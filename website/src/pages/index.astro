@@ -1,4 +1,5 @@
 ---
+import AgentReviews from "@/components/AgentReviews.astro"
 import Base from "@/layouts/Base.astro"
 import { formatPercent, subtestPercent, testPercent } from "@/lib/record"
 import { loadWptSnapshot } from "@/lib/wpt-results"
@@ -13,17 +14,17 @@ const unixCmd =
   "curl -fsSL https://raw.githubusercontent.com/tinybrowser-dev/tinybrowser/main/install.sh | sh"
 const winCmd =
   "irm https://raw.githubusercontent.com/tinybrowser-dev/tinybrowser/main/install.ps1 | iex"
-const startCmd = `tinybrowser start\n# check status or stop explicitly:\ntinybrowser status\ntinybrowser stop`
+const startCmd = `tinybrowser daemon start\n# check status or stop explicitly:\ntinybrowser daemon status\ntinybrowser daemon stop`
 const agentPrompt = `Install tinybrowser (a ~17 MiB headless browser for AI agents) and set it up for browser automation:
 
 1. Install the binary:
    - macOS / Linux: ${unixCmd}
    - Windows (PowerShell): ${winCmd}
-   - Ensure the install directory (~/.local/bin or %LOCALAPPDATA%\\tinybrowser\\bin) is on PATH, then run \`tinybrowser --help\` to inspect all commands, endpoints, flags, and paths.
+   - Ensure the install directory (~/.local/bin or %LOCALAPPDATA%\\tinybrowser\\bin) is on PATH, then run \`tinybrowser --help\`, \`tinybrowser daemon --help\`, and \`tinybrowser daemon start --help\` to inspect all commands, endpoints, flags, and paths.
 2. Start the browser daemon once per profile (stays open across tabs and commands; serves both CDP and W3C WebDriver on one loopback port):
-   - \`tinybrowser start\` (or \`tinybrowser start --port 4444\`)
+   - \`tinybrowser daemon start\` (or \`tinybrowser daemon start --port 4444\`)
      Waits until the server is bound and a renderer is verified ready, then prints \`{"profile","pid","host","port","url"}\` on stdout.
-   - Check or stop explicitly with \`tinybrowser status\` and \`tinybrowser stop\` (use \`tinybrowser serve\` for foreground/supervisor mode).
+   - Check or stop explicitly with \`tinybrowser daemon status\` and \`tinybrowser daemon stop\` (use \`tinybrowser daemon serve\` for foreground/supervisor mode).
 3. Connect over CDP (\`chromium.connectOverCDP("http://127.0.0.1:<port>")\`, using \`browser.contexts()[0].pages()[0]\`) or W3C WebDriver (\`POST http://127.0.0.1:<port>/session\`).`
 ---
 
@@ -59,8 +60,8 @@ const agentPrompt = `Install tinybrowser (a ~17 MiB headless browser for AI agen
     <p class="hook-note">
       Not 100% of web APIs are covered yet. Check the <a href="/wpt">WPT page</a> for full API
       coverage. JavaScript runs on QuickJS without a JIT, so script-heavy pages are slower than in
-      V8. There is no out-of-process iframe isolation yet, and rendering is
-      limited to headless one-shot PNG screenshots without GPU acceleration.
+      V8. There is no out-of-process iframe isolation yet, and rendering is limited to headless
+      one-shot PNG screenshots without GPU acceleration.
     </p>
   </section>
 
@@ -108,6 +109,8 @@ const agentPrompt = `Install tinybrowser (a ~17 MiB headless browser for AI agen
       </a>
     </p>
   </section>
+
+  <AgentReviews />
 
   <script is:inline>
     ;(() => {

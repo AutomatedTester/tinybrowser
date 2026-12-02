@@ -232,6 +232,64 @@ html:not([data-js]) #theme-toggle {
   margin-bottom: var(--space-3);
 }
 
+.reviews {
+  display: grid;
+  gap: var(--space-5);
+  margin-top: var(--space-4);
+}
+
+.review {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  grid-template-areas:
+    ". name"
+    "avatar bubble";
+  align-items: end;
+  column-gap: var(--space-2);
+  row-gap: var(--space-1);
+}
+
+.review-by {
+  grid-area: name;
+  color: var(--fg-1);
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+}
+
+.review-avatar {
+  grid-area: avatar;
+  display: inline-flex;
+  color: var(--fg-0);
+}
+
+.review-avatar svg {
+  width: 1.25rem;
+  height: 1.25rem;
+}
+
+.review-quote {
+  grid-area: bubble;
+  position: relative;
+  justify-self: start;
+  max-inline-size: 85%;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--fg-2);
+  background: var(--bg-1);
+}
+
+.review-quote::before {
+  content: "";
+  position: absolute;
+  bottom: 1px;
+  left: -5px;
+  width: 8px;
+  height: 8px;
+  border-top: 1px solid var(--fg-2);
+  border-left: 1px solid var(--fg-2);
+  background: var(--bg-1);
+  transform: rotate(-45deg);
+}
+
 .section-head {
   display: flex;
   flex-wrap: wrap;

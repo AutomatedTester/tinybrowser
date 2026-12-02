@@ -77,9 +77,9 @@ runner load.
 ## Deploy
 
 `.github/workflows/website.yml` deploys with
-`bunx alchemy deploy --stage production` on two triggers: a push that touches
-`website/**`, and the completion of a `WPT` run (whose publish step may have
-moved the data). The stack in `alchemy.run.ts` is a Cloudflare Worker with
+`bunx alchemy deploy --stage prod --yes` on two triggers: a push that touches
+`website/**`, and the completion of a `CI` or `Release` run (which may have
+published new WPT data or a new `wasm32-wasip2` artifact). The stack in `alchemy.run.ts` is a Cloudflare Worker with
 static assets, served at `tinybrowser.ericc.ch`.
 
 The workflow needs `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` as repo
