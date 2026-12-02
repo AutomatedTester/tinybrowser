@@ -132,6 +132,7 @@ class TinyBrowser(WebDriverBrowser):
         self._ensure_profile()
         command = [
             self.webdriver_binary,
+            "daemon",
             "serve",
             f"--port={self.port}",
             "--resolve=nonexistent.*.test=fail",

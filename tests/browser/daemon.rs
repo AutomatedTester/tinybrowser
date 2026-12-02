@@ -136,14 +136,14 @@ fn run_cli(fixture: &Fixture, args: &[&str]) -> std::process::Output {
 fn start_status_and_stop_manage_detached_daemon() {
     let fixture = Fixture::new("tinybrowser-lifecycle");
 
-    let initial_status = run_cli(&fixture, &["status"]);
+    let initial_status = run_cli(&fixture, &["daemon", "status"]);
     assert_eq!(initial_status.status.code(), Some(1));
     let initial_json: serde_json::Value =
         serde_json::from_slice(&initial_status.stdout).expect("stopped status json");
     assert_eq!(initial_json["running"], serde_json::json!(false));
     assert_eq!(initial_json["profile"], serde_json::json!("default"));
 
-    let started = run_cli(&fixture, &["start"]);
+    let started = run_cli(&fixture, &["daemon", "start"]);
     assert!(
         started.status.success(),
         "start failed: {}",
@@ -157,7 +157,7 @@ fn start_status_and_stop_manage_detached_daemon() {
     assert_eq!(started_json["url"], format!("http://127.0.0.1:{port}"));
     assert!(pid_alive(pid));
 
-    let again = run_cli(&fixture, &["start"]);
+    let again = run_cli(&fixture, &["daemon", "start"]);
     assert!(again.status.success());
     let again_json: serde_json::Value =
         serde_json::from_slice(&again.stdout).expect("second start json");
@@ -166,13 +166,18 @@ fn start_status_and_stop_manage_detached_daemon() {
 
     let conflict = run_cli(
         &fixture,
-        &["start", "--port", &port.wrapping_add(1).to_string()],
+        &[
+            "daemon",
+            "start",
+            "--port",
+            &port.wrapping_add(1).to_string(),
+        ],
     );
     assert_eq!(conflict.status.code(), Some(1));
     let conflict_err = String::from_utf8_lossy(&conflict.stderr);
     assert!(conflict_err.contains("already running"), "{conflict_err}");
 
-    let live_status = run_cli(&fixture, &["status"]);
+    let live_status = run_cli(&fixture, &["daemon", "status"]);
     assert!(live_status.status.success());
     let live_json: serde_json::Value =
         serde_json::from_slice(&live_status.stdout).expect("live status json");
@@ -181,7 +186,7 @@ fn start_status_and_stop_manage_detached_daemon() {
     assert_eq!(live_json["pid"], started_json["pid"]);
     assert_eq!(live_json["port"], started_json["port"]);
 
-    let stopped = run_cli(&fixture, &["stop"]);
+    let stopped = run_cli(&fixture, &["daemon", "stop"]);
     assert!(
         stopped.status.success(),
         "stop failed: {}",
@@ -199,13 +204,13 @@ fn start_status_and_stop_manage_detached_daemon() {
         "daemon.json must be removed on clean stop"
     );
 
-    let stopped_again = run_cli(&fixture, &["stop"]);
+    let stopped_again = run_cli(&fixture, &["daemon", "stop"]);
     assert!(stopped_again.status.success());
     let stopped_again_json: serde_json::Value =
         serde_json::from_slice(&stopped_again.stdout).expect("second stop json");
     assert_eq!(stopped_again_json["stopped"], serde_json::json!(false));
 
-    let after_status = run_cli(&fixture, &["status"]);
+    let after_status = run_cli(&fixture, &["daemon", "status"]);
     assert_eq!(after_status.status.code(), Some(1));
 }
 
@@ -218,7 +223,10 @@ fn daemon_status_stays_ready_during_active_webdriver_session_and_start_reports_b
 
     let busy = TcpListener::bind(("127.0.0.1", 0)).expect("bind busy port");
     let busy_port = busy.local_addr().expect("busy addr").port();
-    let failed = run_cli(&fixture, &["start", "--port", &busy_port.to_string()]);
+    let failed = run_cli(
+        &fixture,
+        &["daemon", "start", "--port", &busy_port.to_string()],
+    );
     assert_eq!(failed.status.code(), Some(1));
     let failed_err = String::from_utf8_lossy(&failed.stderr);
     assert!(
@@ -227,7 +235,7 @@ fn daemon_status_stays_ready_during_active_webdriver_session_and_start_reports_b
     );
     drop(busy);
 
-    let started = run_cli(&fixture, &["--profile", "start", "start"]);
+    let started = run_cli(&fixture, &["daemon", "--profile", "start", "start"]);
     assert!(
         started.status.success(),
         "start with profile named 'start' failed: {}",
@@ -248,7 +256,7 @@ fn daemon_status_stays_ready_during_active_webdriver_session_and_start_reports_b
     stream.read_to_string(&mut response).expect("read session");
     assert!(response.contains("sessionId"), "{response}");
 
-    let status_out = run_cli(&fixture, &["status", "--profile", "start"]);
+    let status_out = run_cli(&fixture, &["daemon", "status", "--profile", "start"]);
     assert!(
         status_out.status.success(),
         "daemon status must remain healthy while a WebDriver session is active: {}",
@@ -259,7 +267,7 @@ fn daemon_status_stays_ready_during_active_webdriver_session_and_start_reports_b
     assert_eq!(status_json["running"], serde_json::json!(true));
     assert_eq!(status_json["ready"], serde_json::json!(true));
 
-    let stopped = run_cli(&fixture, &["stop", "--profile", "start"]);
+    let stopped = run_cli(&fixture, &["daemon", "stop", "--profile", "start"]);
     assert!(
         stopped.status.success(),
         "stop failed: {}",

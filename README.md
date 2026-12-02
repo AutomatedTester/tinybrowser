@@ -40,22 +40,22 @@ Or download an archive directly from [GitHub Releases](https://github.com/tinybr
 
 ```sh
 # Start detached daemon and wait until ready (prints endpoint JSON):
-tinybrowser start
+tinybrowser daemon start
 # -> {"profile":"default","pid":12345,"host":"127.0.0.1","port":41234,"url":"http://127.0.0.1:41234"}
 
 # Named profile or fixed port:
-tinybrowser start --profile agent
-tinybrowser start --port 4444
+tinybrowser daemon start --profile agent
+tinybrowser daemon start --port 4444
 
 # Inspect or stop explicitly:
-tinybrowser status
-tinybrowser stop
+tinybrowser daemon status
+tinybrowser daemon stop
 
 # Run in the foreground (for Docker / systemd / supervisors):
-tinybrowser serve --port 4444
+tinybrowser daemon serve --port 4444
 ```
 
-`tinybrowser start` acquires `$XDG_RUNTIME_DIR/tinybrowser/<profile>/lock`, binds a loopback port, verifies a renderer starts cleanly, writes `$XDG_RUNTIME_DIR/tinybrowser/<profile>/daemon.json`, and prints the endpoint as single-line JSON. Running `start` again for the same profile reuses the running daemon.
+`tinybrowser daemon start` acquires `$XDG_RUNTIME_DIR/tinybrowser/<profile>/lock`, binds a loopback port, verifies a renderer starts cleanly, writes `$XDG_RUNTIME_DIR/tinybrowser/<profile>/daemon.json`, and prints the endpoint as single-line JSON. Running `daemon start` again for the same profile reuses the running daemon.
 
 Connect from Playwright over CDP:
 
@@ -71,7 +71,7 @@ await page.screenshot({ path: "example.png" });
 
 Or connect any W3C WebDriver Classic (`GET /status`, `POST /session`) or BiDi (`WS /session`, `WS /session/<id>`) client to `http://127.0.0.1:<port>`.
 
-Optional flags for `start` and `serve`: `--port <PORT>`, `--profile <NAME>`, `--user-agent <VALUE>`, `--proxy <URI>`, `--resolve <PATTERN=ADDR>`, `--tls-ca <PATH>`, `--no-sandbox`, `--log-level <LEVEL>`, `--log-file <PATH>`, `--verbose`. Run `tinybrowser --help` for full endpoint and path documentation.
+Optional flags for `daemon start` and `daemon serve`: `--port <PORT>`, `--profile <NAME>`, `--user-agent <VALUE>`, `--proxy <URI>`, `--resolve <PATTERN=ADDR>`, `--tls-ca <PATH>`, `--no-sandbox`, `--log-level <LEVEL>`, `--log-file <PATH>`, `--verbose`. Run `tinybrowser --help` or `tinybrowser daemon --help` for full endpoint and path documentation.
 
 ### Embedded Wasm component
 

@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use browser::{Profile, default_data_home};
-use cli::{Cli, Mode};
+use cli::{Cli, DaemonMode, Mode};
 use logging::Level;
 
 fn main() -> ExitCode {
@@ -18,17 +18,20 @@ fn main() -> ExitCode {
             println!("tinybrowser {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
-        Ok(cli::Outcome::Help) => {
-            print!("{}", cli::HELP);
+        Ok(cli::Outcome::Help(spec)) => {
+            print!("{}", spec.render_help());
             ExitCode::SUCCESS
         }
         Ok(cli::Outcome::Run(cli)) => {
-            let mut handshake = if matches!(cli.mode, Mode::Serve(_)) {
+            let mut handshake = if matches!(cli.mode, Mode::Daemon(DaemonMode::Serve(_))) {
                 daemon::HandshakeChannel::from_env()
             } else {
                 None
             };
-            let needs_logger = matches!(cli.mode, Mode::Serve(_) | Mode::Renderer);
+            let needs_logger = matches!(
+                cli.mode,
+                Mode::Daemon(DaemonMode::Serve(_)) | Mode::Renderer
+            );
             if needs_logger && let Err(error) = install_logger(&cli) {
                 if let Some(channel) = handshake.take() {
                     channel.send_failed(&error.to_string());
@@ -63,22 +66,30 @@ fn run(cli: Cli, raw_args: &[OsString], handshake: Option<daemon::HandshakeChann
                 ExitCode::from(1)
             }
         },
-        Mode::Serve(config) => run_browser_process("daemon", handshake, |handshake| async move {
-            let home = default_data_home()?;
-            daemon::serve(
-                &config.profile,
-                &home,
-                config.port,
-                config.network,
-                sandbox,
-                handshake,
-            )
-            .await
-        }),
-        Mode::Start {
+        Mode::Extension => {
+            eprintln!(
+                "error: 'tinybrowser extension' is reserved for future Chrome Web Store extension management and is not yet implemented"
+            );
+            ExitCode::from(1)
+        }
+        Mode::Daemon(DaemonMode::Serve(config)) => {
+            run_browser_process("daemon", handshake, |handshake| async move {
+                let home = default_data_home()?;
+                daemon::serve(
+                    &config.profile,
+                    &home,
+                    config.port,
+                    config.network,
+                    sandbox,
+                    handshake,
+                )
+                .await
+            })
+        }
+        Mode::Daemon(DaemonMode::Start {
             config,
             command_index,
-        } => {
+        }) => {
             let mut serve_args = raw_args.to_vec();
             if let Some(slot) = serve_args.get_mut(command_index) {
                 *slot = OsString::from("serve");
@@ -93,7 +104,7 @@ fn run(cli: Cli, raw_args: &[OsString], handshake: Option<daemon::HandshakeChann
                 }
             }
         }
-        Mode::Stop { profile } => {
+        Mode::Daemon(DaemonMode::Stop { profile }) => {
             match default_data_home().and_then(|home| daemon::stop(&profile, &home)) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error) => {
@@ -102,7 +113,7 @@ fn run(cli: Cli, raw_args: &[OsString], handshake: Option<daemon::HandshakeChann
                 }
             }
         }
-        Mode::Status { profile } => {
+        Mode::Daemon(DaemonMode::Status { profile }) => {
             match default_data_home().and_then(|home| daemon::status(&profile, &home)) {
                 Ok(true) => ExitCode::SUCCESS,
                 Ok(false) => ExitCode::from(1),
@@ -123,8 +134,12 @@ fn install_logger(cli: &Cli) -> Result<(), logging::InstallError> {
     });
     let level = requested.or_else(env_level).unwrap_or(Level::Info);
     let file = cli.log_file.clone().or_else(|| match &cli.mode {
-        Mode::Serve(config) => profile_log_file(&config.profile),
-        Mode::Start { .. } | Mode::Stop { .. } | Mode::Status { .. } | Mode::Renderer => None,
+        Mode::Daemon(DaemonMode::Serve(config)) => profile_log_file(&config.profile),
+        Mode::Daemon(
+            DaemonMode::Start { .. } | DaemonMode::Stop { .. } | DaemonMode::Status { .. },
+        )
+        | Mode::Extension
+        | Mode::Renderer => None,
     });
     logging::install(level, file, std::time::SystemTime::now)
 }

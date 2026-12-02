@@ -32,4 +32,4 @@ See [AGENTS.md](AGENTS.md) for the full set of engineering invariants and [docs/
 
 ## Engine forks
 
-Fixes for `third_party/blitz`, `third_party/html5ever`, and `third_party/rquickjs` live on the `tinybrowser-dev/*` forks and are documented in [docs/upstream.md](docs/upstream.md).
+Fixes for `third_party/blitz`, `third_party/html5ever`, and `third_party/rquickjs` live on the `tinybrowser-dev/*` forks and are documented in [third_party/README.md](third_party/README.md).

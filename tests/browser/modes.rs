@@ -44,10 +44,12 @@ fn short_v_prints_the_version() {
 fn version_short_circuits_anywhere() {
     let fixture = Fixture::new("tinybrowser-version-global");
     for args in [
-        &["start", "--profile=default", "-v"][..],
+        &["daemon", "start", "--profile=default", "-v"][..],
+        &["daemon", "-V"],
+        &["extension", "--version"],
         &["--renderer", "--version"],
-        &["serve", "--port=0", "-V"],
-        &["stop", "-v"],
+        &["daemon", "serve", "--port=0", "-V"],
+        &["daemon", "stop", "-v"],
     ] {
         let output = run(&fixture, args);
         assert!(output.status.success(), "{args:?}");
@@ -70,65 +72,172 @@ fn bare_invocation_prints_help() {
 }
 
 #[test]
+fn bare_daemon_prints_daemon_help() {
+    let fixture = Fixture::new("tinybrowser-bare-daemon-help");
+    let output = run(&fixture, &["daemon"]);
+    assert!(output.status.success());
+    let out = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        out.contains("Usage: tinybrowser daemon <COMMAND> [OPTIONS]"),
+        "{out}"
+    );
+    assert!(out.contains("start"), "{out}");
+    assert!(out.contains("serve"), "{out}");
+}
+
+#[test]
 fn flags_without_command_are_rejected() {
     let fixture = Fixture::new("tinybrowser-missing-cmd");
     let output = run(&fixture, &["--port=0"]);
     assert_eq!(output.status.code(), Some(2));
     let err = String::from_utf8_lossy(&output.stderr);
     assert!(err.contains("missing command"), "{err}");
+
+    let daemon_output = run(&fixture, &["daemon", "--port=0"]);
+    assert_eq!(daemon_output.status.code(), Some(2));
+    let daemon_err = String::from_utf8_lossy(&daemon_output.stderr);
+    assert!(daemon_err.contains("missing subcommand"), "{daemon_err}");
 }
 
 #[test]
 fn rejects_unknown_log_level() {
     let fixture = Fixture::new("tinybrowser-log-level");
-    let output = run(&fixture, &["serve", "--log-level=noisy"]);
+    let output = run(&fixture, &["daemon", "serve", "--log-level=noisy"]);
     assert_eq!(output.status.code(), Some(2));
     let err = String::from_utf8_lossy(&output.stderr);
     assert!(err.contains("unknown log level"), "{err}");
 }
 
 #[test]
-fn help_documents_commands_workflow_endpoints_and_flags() {
+fn help_documents_root_and_subcommands() {
     let fixture = Fixture::new("tinybrowser-help");
     for flag in ["--help", "-h"] {
-        let output = run(&fixture, &[flag]);
-        assert!(output.status.success(), "{flag}");
-        let out = String::from_utf8_lossy(&output.stdout);
+        let root = run(&fixture, &[flag]);
+        assert!(root.status.success(), "{flag}");
+        let out = String::from_utf8_lossy(&root.stdout);
         assert!(
             out.contains("Usage: tinybrowser <COMMAND> [OPTIONS]"),
             "{out}"
         );
         assert!(out.contains("Commands:"), "{out}");
         assert!(
-            out.contains(
-                "\n  start   Start the browser daemon in the background and wait until ready"
-            ),
+            out.contains("\n  daemon     Manage the profile-locked browser daemon"),
             "{out}"
         );
         assert!(
-            out.contains(
-                "\n  status  Report daemon status and endpoint as JSON (exits 1 when stopped)"
-            ),
-            "{out}"
-        );
-        assert!(
-            out.contains("\n  stop    Gracefully stop the running daemon for a profile"),
-            "{out}"
-        );
-        assert!(
-            out.contains("\n  serve   Run the browser daemon in the foreground (for supervisors / containers)"),
+            out.contains("\n  extension  Manage web extensions from the Chrome Web Store"),
             "{out}"
         );
         assert!(out.contains("Workflow:"), "{out}");
-        assert!(
-            out.contains("Endpoints (http://127.0.0.1:<port>):"),
-            "{out}"
-        );
-        assert!(out.contains("--port <PORT>"), "{out}");
-        assert!(out.contains("--profile <NAME>"), "{out}");
-        assert!(out.contains("--no-sandbox"), "{out}");
+        assert!(out.contains("tinybrowser daemon start"), "{out}");
         assert!(out.contains("--renderer"), "{out}");
-        assert!(out.contains("daemon.json"), "{out}");
+
+        let daemon = run(&fixture, &["daemon", flag]);
+        assert!(daemon.status.success(), "daemon {flag}");
+        let daemon_out = String::from_utf8_lossy(&daemon.stdout);
+        assert!(
+            daemon_out.contains("Usage: tinybrowser daemon <COMMAND> [OPTIONS]"),
+            "{daemon_out}"
+        );
+        assert!(
+            daemon_out.contains(
+                "\n  start   Start the browser daemon in the background and wait until ready"
+            ),
+            "{daemon_out}"
+        );
+        assert!(
+            daemon_out.contains(
+                "\n  status  Report daemon status and endpoint as JSON (exits 1 when stopped)"
+            ),
+            "{daemon_out}"
+        );
+        assert!(
+            daemon_out.contains("\n  stop    Gracefully stop the running daemon for a profile"),
+            "{daemon_out}"
+        );
+        assert!(
+            daemon_out.contains(
+                "\n  serve   Run the browser daemon in the foreground (for supervisors / containers)"
+            ),
+            "{daemon_out}"
+        );
+        assert!(
+            daemon_out.contains("Endpoints (http://127.0.0.1:<port>):"),
+            "{daemon_out}"
+        );
+        assert!(daemon_out.contains("daemon.json"), "{daemon_out}");
+
+        let start = run(&fixture, &["daemon", "start", flag]);
+        assert!(start.status.success(), "daemon start {flag}");
+        let start_out = String::from_utf8_lossy(&start.stdout);
+        assert!(
+            start_out.contains("Usage: tinybrowser daemon start [OPTIONS]"),
+            "{start_out}"
+        );
+        assert!(start_out.contains("--port <PORT>"), "{start_out}");
+        assert!(start_out.contains("--profile <NAME>"), "{start_out}");
+        assert!(start_out.contains("--no-sandbox"), "{start_out}");
+
+        let status = run(&fixture, &["daemon", "status", flag]);
+        assert!(status.status.success(), "daemon status {flag}");
+        let status_out = String::from_utf8_lossy(&status.stdout);
+        assert!(
+            status_out.contains("Usage: tinybrowser daemon status [OPTIONS]"),
+            "{status_out}"
+        );
+        assert!(status_out.contains("--profile <NAME>"), "{status_out}");
+        assert!(!status_out.contains("--port <PORT>"), "{status_out}");
+
+        let stop = run(&fixture, &["daemon", "stop", flag]);
+        assert!(stop.status.success(), "daemon stop {flag}");
+        let stop_out = String::from_utf8_lossy(&stop.stdout);
+        assert!(
+            stop_out.contains("Usage: tinybrowser daemon stop [OPTIONS]"),
+            "{stop_out}"
+        );
+        assert!(stop_out.contains("--profile <NAME>"), "{stop_out}");
+        assert!(!stop_out.contains("--port <PORT>"), "{stop_out}");
+
+        let serve = run(&fixture, &["daemon", "serve", flag]);
+        assert!(serve.status.success(), "daemon serve {flag}");
+        let serve_out = String::from_utf8_lossy(&serve.stdout);
+        assert!(
+            serve_out.contains("Usage: tinybrowser daemon serve [OPTIONS]"),
+            "{serve_out}"
+        );
+        assert!(serve_out.contains("--port <PORT>"), "{serve_out}");
+
+        let ext = run(&fixture, &["extension", flag]);
+        assert!(ext.status.success(), "extension {flag}");
+        let ext_out = String::from_utf8_lossy(&ext.stdout);
+        assert!(
+            ext_out.contains("Usage: tinybrowser extension [OPTIONS]"),
+            "{ext_out}"
+        );
+        assert!(ext_out.contains("Chrome Web Store"), "{ext_out}");
+    }
+}
+
+#[test]
+fn extension_command_is_reserved() {
+    let fixture = Fixture::new("tinybrowser-extension-reserved");
+    let output = run(&fixture, &["extension"]);
+    assert_eq!(output.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(err.contains("not yet implemented"), "{err}");
+
+    for args in [
+        &["extension", "install"][..],
+        &["extension", "--profile=default"],
+        &["extension", "--port=4444"],
+    ] {
+        let bad = run(&fixture, args);
+        assert_eq!(bad.status.code(), Some(2), "{args:?}");
+        let bad_err = String::from_utf8_lossy(&bad.stderr);
+        assert!(
+            bad_err.contains("unexpected argument"),
+            "{args:?}: {bad_err}"
+        );
     }
 }
 
@@ -136,14 +245,18 @@ fn help_documents_commands_workflow_endpoints_and_flags() {
 fn unknown_subcommands_and_positionals_are_rejected() {
     let fixture = Fixture::new("tinybrowser-bad-subcommands");
     for args in [
-        &["daemon"][..],
+        &["start"][..],
+        &["stop"],
+        &["status"],
+        &["serve"],
         &["webdriver"],
         &["renderer"],
         &["help"],
-        &["start", "stop"],
+        &["daemon", "help"],
+        &["daemon", "start", "stop"],
         &["--daemon"],
         &["--webdriver=9"],
-        &["--", "start"],
+        &["--", "daemon"],
         &["--", "nonsense"],
     ] {
         let output = run(&fixture, args);
@@ -157,12 +270,12 @@ fn unknown_subcommands_and_positionals_are_rejected() {
 fn stop_and_status_reject_daemon_only_flags() {
     let fixture = Fixture::new("tinybrowser-control-flags");
     for args in [
-        &["stop", "--port=4444"][..],
-        &["status", "--port=4444"],
-        &["stop", "--no-sandbox"],
-        &["status", "--verbose"],
-        &["stop", "--proxy=http://127.0.0.1:1"],
-        &["status", "--resolve=*.test=127.0.0.1"],
+        &["daemon", "stop", "--port=4444"][..],
+        &["daemon", "status", "--port=4444"],
+        &["daemon", "stop", "--no-sandbox"],
+        &["daemon", "status", "--verbose"],
+        &["daemon", "stop", "--proxy=http://127.0.0.1:1"],
+        &["daemon", "status", "--resolve=*.test=127.0.0.1"],
     ] {
         let output = run(&fixture, args);
         assert_eq!(output.status.code(), Some(2), "{args:?}");
@@ -175,11 +288,11 @@ fn stop_and_status_reject_daemon_only_flags() {
 fn repeated_single_value_flags_are_rejected() {
     let fixture = Fixture::new("tinybrowser-repeated-flags");
     for args in [
-        &["serve", "--verbose", "--verbose"][..],
-        &["serve", "--log-level=info", "--log-level=debug"],
-        &["serve", "--profile=a", "--profile=b"],
-        &["serve", "--port=1", "--port=2"],
-        &["serve", "--no-sandbox", "--no-sandbox"],
+        &["daemon", "serve", "--verbose", "--verbose"][..],
+        &["daemon", "serve", "--log-level=info", "--log-level=debug"],
+        &["daemon", "serve", "--profile=a", "--profile=b"],
+        &["daemon", "serve", "--port=1", "--port=2"],
+        &["daemon", "serve", "--no-sandbox", "--no-sandbox"],
         &["--renderer", "--renderer"],
     ] {
         let output = run(&fixture, args);
@@ -192,7 +305,12 @@ fn rejects_an_invalid_proxy_before_starting() {
     let fixture = Fixture::new("tinybrowser-proxy");
     let output = run(
         &fixture,
-        &["start", "--port=0", "--proxy=http://proxy.test/path"],
+        &[
+            "daemon",
+            "start",
+            "--port=0",
+            "--proxy=http://proxy.test/path",
+        ],
     );
     assert_eq!(output.status.code(), Some(2));
     let err = String::from_utf8_lossy(&output.stderr);
@@ -202,7 +320,10 @@ fn rejects_an_invalid_proxy_before_starting() {
 #[test]
 fn rejects_an_invalid_resolve_spec_before_starting() {
     let fixture = Fixture::new("tinybrowser-resolve");
-    let output = run(&fixture, &["start", "--port=0", "--resolve=not-a-spec"]);
+    let output = run(
+        &fixture,
+        &["daemon", "start", "--port=0", "--resolve=not-a-spec"],
+    );
     assert_eq!(output.status.code(), Some(2));
     let err = String::from_utf8_lossy(&output.stderr);
     assert!(err.contains("resolve spec"), "{err}");
@@ -215,7 +336,12 @@ fn rejects_an_unparseable_tls_ca_before_starting() {
     std::fs::write(&ca, b"not a certificate").expect("write CA");
     let output = run(
         &fixture,
-        &["start", "--port=0", &format!("--tls-ca={}", ca.display())],
+        &[
+            "daemon",
+            "start",
+            "--port=0",
+            &format!("--tls-ca={}", ca.display()),
+        ],
     );
     assert_eq!(output.status.code(), Some(2));
     let err = String::from_utf8_lossy(&output.stderr);
@@ -233,6 +359,7 @@ fn rejects_a_missing_tls_ca_file_before_starting() {
     let output = run(
         &fixture,
         &[
+            "daemon",
             "start",
             "--port=0",
             &format!("--tls-ca={}", missing.display()),
@@ -250,19 +377,27 @@ fn rejects_a_missing_tls_ca_file_before_starting() {
 #[test]
 fn help_wins_over_an_unreadable_tls_ca() {
     let fixture = Fixture::new("tinybrowser-help-tls-ca");
-    let output = run(&fixture, &["start", "--tls-ca=/missing", "--help"]);
+    let output = run(
+        &fixture,
+        &["daemon", "start", "--tls-ca=/missing", "--help"],
+    );
     assert!(output.status.success(), "{output:?}");
     let out = String::from_utf8_lossy(&output.stdout);
-    assert!(out.contains("Usage:"), "{out}");
+    assert!(
+        out.contains("Usage: tinybrowser daemon start [OPTIONS]"),
+        "{out}"
+    );
 }
 
 #[test]
 fn renderer_rejects_daemon_flags_and_commands_in_either_order() {
     let fixture = Fixture::new("tinybrowser-renderer-flag-conflict");
     for args in [
-        &["--renderer", "start"][..],
-        &["start", "--renderer"],
-        &["serve", "--renderer"],
+        &["--renderer", "daemon"][..],
+        &["daemon", "--renderer"],
+        &["daemon", "start", "--renderer"],
+        &["daemon", "serve", "--renderer"],
+        &["extension", "--renderer"],
         &["--renderer", "--profile=default"],
         &["--profile=default", "--renderer"],
         &["--renderer", "--port=9"],
@@ -301,7 +436,7 @@ fn log_file_flag_names_the_log_file() {
 #[test]
 fn no_sandbox_rejects_inline_value() {
     let fixture = Fixture::new("tinybrowser-no-sandbox-value");
-    let output = run(&fixture, &["serve", "--no-sandbox=true"]);
+    let output = run(&fixture, &["daemon", "serve", "--no-sandbox=true"]);
     assert_eq!(output.status.code(), Some(2));
     let err = String::from_utf8_lossy(&output.stderr);
     assert!(err.contains("unexpected value for '--no-sandbox'"), "{err}");
@@ -349,6 +484,7 @@ fn no_sandbox_disables_renderer_seccomp_and_logs_warning() {
     let log_path = fixture.data().join("no-sandbox.log");
     let daemon = std::process::Command::new(env!("CARGO_BIN_EXE_tinybrowser"))
         .args([
+            "daemon",
             "serve",
             "--profile=default",
             "--no-sandbox",
@@ -403,9 +539,9 @@ fn no_sandbox_disables_renderer_seccomp_and_logs_warning() {
 fn log_file_rejects_missing_and_repeated_values() {
     let fixture = Fixture::new("tinybrowser-log-file-bad");
     for args in [
-        &["serve", "--log-file"][..],
-        &["serve", "--log-file="],
-        &["serve", "--log-file=a.log", "--log-file=b.log"],
+        &["daemon", "serve", "--log-file"][..],
+        &["daemon", "serve", "--log-file="],
+        &["daemon", "serve", "--log-file=a.log", "--log-file=b.log"],
     ] {
         let output = run(&fixture, args);
         assert_eq!(output.status.code(), Some(2), "{args:?}");
