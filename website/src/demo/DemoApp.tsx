@@ -1494,7 +1494,7 @@ export function DemoApp() {
           out CSS, runs JS in QuickJS-ng, and paints RGBA pixels onto the canvas above.
         </p>
         <p>
-          It's not an iframe — pages with <code>X-Frame-Options</code> or{" "}
+          It's not an iframe. Pages with <code>X-Frame-Options</code> or{" "}
           <code>frame-ancestors</code> still load. Since browser tabs can't open raw TCP sockets,
           HTTP requests go through <code>/api/hop</code>.
         </p>

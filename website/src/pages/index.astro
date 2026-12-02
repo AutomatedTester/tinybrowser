@@ -57,12 +57,12 @@ const agentPrompt = `Install tinybrowser and set it up for browser automation:
     </p>
     <p class="hook">
       It speaks Chrome DevTools Protocol and W3C WebDriver (Classic + BiDi), so Playwright and
-      Selenium <em>should</em> work. It also compiles to WebAssembly, which is how the
+      Selenium *should* work. It also compiles to WebAssembly, which is how the
       <a href="/demo">live demo</a> runs right inside your browser.
     </p>
     <p class="hook-note">
       WEE WOO: still very experimental. Not all Web APIs are implemented yet (check the
-      <a href="/wpt">WPT page</a> for what works), JS runs on QuickJS-ng with no JIT (JS-heavy pages
+      <a href="/wpt">WPT page</a> for what works), JS runs on QuickJS-ng with no JIT (JS heavy pages
       are slower than V8), there's no out-of-process iframe isolation yet, OS sandboxing isn't
       battle-tested, and rendering is headless one-shot PNGs only.
     </p>
