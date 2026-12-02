@@ -17,12 +17,20 @@ dependencies.
 Stylo and related CSS crates (Mozilla Public License 2.0):
 
 - stylo — https://crates.io/crates/stylo
+- stylo_atoms — https://crates.io/crates/stylo_atoms
+- stylo_derive — https://crates.io/crates/stylo_derive
 - stylo_dom — https://crates.io/crates/stylo_dom
 - stylo_static_prefs — https://crates.io/crates/stylo_static_prefs
+- stylo_taffy — https://crates.io/crates/stylo_taffy
 - stylo_traits — https://crates.io/crates/stylo_traits
 - selectors — https://crates.io/crates/selectors
 - cssparser — https://crates.io/crates/cssparser
+- cssparser-macros — https://crates.io/crates/cssparser-macros
 - app_units — https://crates.io/crates/app_units
+- dtoa-short — https://crates.io/crates/dtoa-short
+- to_shmem — https://crates.io/crates/to_shmem
+- to_shmem_derive — https://crates.io/crates/to_shmem_derive
+- uluru — https://crates.io/crates/uluru
 
 License text: https://www.mozilla.org/MPL/2.0/
 
@@ -51,6 +59,10 @@ refresh with `tools/update-public-suffix-list`). Read by the `publicsuffix`
 crate (MIT OR Apache-2.0, https://crates.io/crates/publicsuffix). Upstream
 terms: https://publicsuffix.org/list/ (Mozilla Public License 2.0 for the
 list).
+
+## Apache-2.0 (vendored OpenSSL)
+
+Static Linux and Android builds enabled with the `vendored-tls` feature statically link OpenSSL via `openssl-src` (https://crates.io/crates/openssl-src). OpenSSL 3.x is licensed under the Apache License 2.0 (https://www.apache.org/licenses/LICENSE-2.0).
 
 ## Test-only trees
 
