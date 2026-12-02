@@ -15,7 +15,7 @@ const unixCmd =
 const winCmd =
   "irm https://raw.githubusercontent.com/tinybrowser-dev/tinybrowser/main/install.ps1 | iex"
 const startCmd = `tinybrowser daemon start\n# check status or stop explicitly:\ntinybrowser daemon status\ntinybrowser daemon stop`
-const agentPrompt = `Install tinybrowser (a ~17 MiB headless browser for AI agents) and set it up for browser automation:
+const agentPrompt = `Install tinybrowser and set it up for browser automation:
 
 1. Install the binary:
    - macOS / Linux: ${unixCmd}
@@ -30,7 +30,7 @@ const agentPrompt = `Install tinybrowser (a ~17 MiB headless browser for AI agen
 
 <Base
   title="tinybrowser"
-  description="A headless web browser for AI agents and automated tools in a single ~17 MiB Rust binary."
+  description="A headless web browser for AI agents and automated tools in a single ~19 MB Rust binary."
 >
   <section class="home">
     <h1>tinybrowser</h1>
@@ -41,27 +41,30 @@ const agentPrompt = `Install tinybrowser (a ~17 MiB headless browser for AI agen
 
   <section class="hook-section">
     <p class="hook">
-      tinybrowser is an experimental headless browser for AI agents and automation in a single ~17
-      MiB Rust binary.
+      tinybrowser is an experimental headless browser in a single ~19 MB Rust binary.
       {wptSubtests !== null && wptFiles !== null ? (
         <>
-          {" "}It passes {formatPercent(wptSubtests)} of{" "} <a href="/wpt">Web Platform Tests</a>
-          subtests ({formatPercent(wptFiles)} of files).
+          {" "}
+          Currently passing {formatPercent(wptSubtests)} of{" "}
+          <a href="/wpt">Web Platform Tests</a> subtests ( {formatPercent(wptFiles)} of files).
         </>
       ) : (
-        <> {" "}See the <a href="/wpt">Web Platform Tests</a> page for current coverage. </>
+        <>
+          {" "}
+          See the <a href="/wpt">Web Platform Tests</a> page for current coverage.{" "}
+        </>
       )}
     </p>
     <p class="hook">
-      It serves Chrome DevTools Protocol and W3C WebDriver (Classic and BiDi) on one loopback port,
-      so it works with Playwright and Selenium. Because it is small and compiles to WebAssembly
-      (WASI Preview 2), you can also embed it in a browser, as in the <a href="/demo">live demo</a>.
+      It speaks Chrome DevTools Protocol and W3C WebDriver (Classic + BiDi), so Playwright and
+      Selenium <em>should</em> work. It also compiles to WebAssembly, which is how the
+      <a href="/demo">live demo</a> runs right inside your browser.
     </p>
     <p class="hook-note">
-      Not 100% of web APIs are covered yet. Check the <a href="/wpt">WPT page</a> for full API
-      coverage. JavaScript runs on QuickJS without a JIT, so script-heavy pages are slower than in
-      V8. There is no out-of-process iframe isolation yet, and rendering is limited to headless
-      one-shot PNG screenshots without GPU acceleration.
+      WEE WOO: still very experimental. Not all Web APIs are implemented yet (check the
+      <a href="/wpt">WPT page</a> for what works), JS runs on QuickJS-ng with no JIT (JS-heavy pages
+      are slower than V8), there's no out-of-process iframe isolation yet, OS sandboxing isn't
+      battle-tested, and rendering is headless one-shot PNGs only.
     </p>
   </section>
 

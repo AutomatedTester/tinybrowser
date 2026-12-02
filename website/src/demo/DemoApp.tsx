@@ -452,7 +452,7 @@ export function DemoApp() {
     } catch (error: unknown) {
       const elapsed = Math.round(performance.now() - started)
       updateInspector(
-        `QuickJS interrupted while(true){} after ${elapsed}ms (host browser tab stayed responsive): ${formatError(error)}`,
+        `QuickJS-ng interrupted while(true){} after ${elapsed}ms (host browser tab stayed responsive): ${formatError(error)}`,
       )
       setHint(`Interrupted infinite loop in ${elapsed}ms — host tab never froze.`)
     }
@@ -478,7 +478,7 @@ export function DemoApp() {
     const totalMs = (performance.now() - started).toFixed(1)
     setConsoleOutput(
       [
-        `Spawned ${count} independent QuickJS + Blitz contexts in ${totalMs}ms`,
+        `Spawned ${count} independent QuickJS-ng + Blitz contexts in ${totalMs}ms`,
         "",
         ...results,
       ].join("\n"),
@@ -1490,13 +1490,13 @@ export function DemoApp() {
       <details class="demo-how">
         <summary>How this works</summary>
         <p>
-          This page runs tinybrowser compiled to WebAssembly. It parses HTML, lays out CSS, runs
-          JavaScript in QuickJS, and writes RGBA pixels into the canvas element above.
+          This page runs tinybrowser compiled to WebAssembly right in your tab. It parses HTML, lays
+          out CSS, runs JS in QuickJS-ng, and paints RGBA pixels onto the canvas above.
         </p>
         <p>
-          It is not an iframe. Pages that send <code>X-Frame-Options</code> or{" "}
-          <code>frame-ancestors</code> headers still load. Because browser tabs cannot open raw TCP
-          sockets, HTTP requests go through <code>/api/hop</code>.
+          It's not an iframe — pages with <code>X-Frame-Options</code> or{" "}
+          <code>frame-ancestors</code> still load. Since browser tabs can't open raw TCP sockets,
+          HTTP requests go through <code>/api/hop</code>.
         </p>
       </details>
     </>
