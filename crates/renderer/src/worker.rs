@@ -1441,6 +1441,7 @@ impl Worker {
             | RealmRequest::CookieChanges
             | RealmRequest::WorkerBlocked(_, _)
             | RealmRequest::DeclarativeRefresh(_)
+            | RealmRequest::StopLoading
             | RealmRequest::Binding { .. }
             | RealmRequest::Console { .. }
             | RealmRequest::ExceptionThrown { .. }

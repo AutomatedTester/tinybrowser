@@ -128,6 +128,10 @@ impl<T> TaskQueue<T> {
             .all(std::collections::VecDeque::is_empty)
     }
 
+    pub(crate) fn has_source(&self, source: TaskSource) -> bool {
+        !self.0.borrow().queues[source.index()].is_empty()
+    }
+
     pub(crate) fn append(&self, other: &mut VecDeque<(TaskSource, T)>) {
         while let Some((source, kind)) = other.pop_front() {
             self.push(source, kind);
@@ -213,6 +217,19 @@ mod tests {
         assert_eq!(queue.pop_front_with_source(), Some((TaskSource::Timer, 3)));
         assert!(queue.is_empty());
         assert_ne!(RealmId(1), RealmId::NONE);
+    }
+
+    #[test]
+    fn has_source_reports_each_queued_task_source() {
+        let queue = TaskQueue::default();
+        assert!(!queue.has_source(TaskSource::Timer));
+        queue.push(TaskSource::Timer, 1u32);
+        queue.push(TaskSource::DomManipulation, 2u32);
+        assert!(queue.has_source(TaskSource::Timer));
+        assert!(queue.has_source(TaskSource::DomManipulation));
+        assert!(!queue.has_source(TaskSource::Networking));
+        assert_eq!(queue.pop_front(), Some(1));
+        assert!(!queue.has_source(TaskSource::Timer));
     }
 
     #[test]

@@ -1685,6 +1685,8 @@ impl Tab {
             BrowserEvent::DocumentOpened => {
                 self.record_event(TabEvent::DocumentOpened).await;
             }
+            // https://html.spec.whatwg.org/multipage/browsing-the-web.html#stop-document-loading
+            BrowserEvent::LoadStopped => self.handle_load_stopped(frame).await,
             // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-bindingCalled
             BrowserEvent::Binding { name, payload } => {
                 self.record_event(TabEvent::Binding {
@@ -1749,6 +1751,19 @@ impl Tab {
             return;
         }
         self.commit_main_navigation(url, outgoing_name).await;
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#stop-document-loading
+    async fn handle_load_stopped(&mut self, frame: FrameId) {
+        if frame != FrameId::MAIN {
+            return;
+        }
+        self.cancel_dial();
+        if self.nav.take().is_some() {
+            self.navigation_failed = true;
+            self.record_event(TabEvent::NavigationFailed(NavigationFailure::Aborted))
+                .await;
+        }
     }
 
     async fn handle_renderer_load(&mut self, frame: FrameId) {

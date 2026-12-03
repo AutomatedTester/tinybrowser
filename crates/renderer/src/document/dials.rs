@@ -190,6 +190,14 @@ impl DialLedger {
         }
     }
 
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#abort-a-document — keepalive fetches outlive the document.
+    pub(crate) fn abort_document(&mut self) {
+        self.queued.clear();
+        for (_, dial) in self.in_flight.extract_if(|_, dial| !dial.keepalive) {
+            (dial.cancel)();
+        }
+    }
+
     // https://fetch.spec.whatwg.org/#keepalive-flag
     pub(crate) fn terminate(mut self) {
         self.queued.clear();

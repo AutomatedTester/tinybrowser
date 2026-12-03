@@ -1303,6 +1303,8 @@ pub(crate) enum RealmRequest {
     HistoryTraverse {
         delta: i32,
     },
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#stop-document-loading
+    StopLoading,
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-to-a-fragment
     FragmentNavigation {
         old_url: String,

@@ -94,7 +94,7 @@
     method(name, function() {});
   }
   // https://html.spec.whatwg.org/multipage/window-object.html#dom-window-stop
-  method('stop', function stop() {});
+  method('stop', function stop() { host.__tbStop(); });
   // https://html.spec.whatwg.org/multipage/window-object.html#dom-window-focus
   method('blur', function blur() {});
   method('focus', function focus() {});

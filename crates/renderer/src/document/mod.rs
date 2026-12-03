@@ -533,6 +533,8 @@ pub(crate) struct Document {
     // https://html.spec.whatwg.org/multipage/document-sequences.html#document-tree-child-navigable
     new_frames: Rc<RefCell<Vec<CreatedFrame>>>,
     load_fired: bool,
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#stop-document-loading
+    loading_stopped: bool,
     refresh: RefreshState,
     event_seq: Rc<std::cell::Cell<u64>>,
     events: Vec<(u64, RendererEvent)>,
@@ -766,6 +768,7 @@ impl Document {
             history_updates: Vec::new(),
             new_frames,
             load_fired: false,
+            loading_stopped: false,
             refresh: RefreshState::default(),
             event_seq: Rc::clone(&runtime.event_seq),
             events: Vec::new(),
@@ -2170,6 +2173,24 @@ impl Document {
         }
     }
 
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#stop-document-loading
+    pub(crate) fn stop_loading(&mut self) {
+        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#abort-a-document
+        self.dials.abort_document();
+        if let Some(document) = self.streaming_document() {
+            self::parser::abort(&self.world, document);
+            // https://html.spec.whatwg.org/multipage/parsing.html#abort-a-parser
+            self.set_ready_state(ReadyState::Interactive);
+            self.world.borrow().doc_mut().parser_active = false;
+        }
+        self.deferred_modules.clear();
+        self.stream_guard = None;
+        self.loading_stopped = true;
+        // https://html.spec.whatwg.org/multipage/dom.html#current-document-readiness — Chromium completes the document and skips the load event when loading is stopped.
+        self.set_ready_state(ReadyState::Complete);
+        self.record_event(RendererEvent::Browser(BrowserEvent::LoadStopped));
+    }
+
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#javascript-protocol
     pub(crate) fn load_html(&mut self, input: &str) {
         self.reset_js_realm();
@@ -2319,6 +2340,7 @@ impl Document {
             return;
         }
         self.load_fired = false;
+        self.loading_stopped = false;
         self.load_delay = LoadDelay::default();
         self.stream_guard = Some(self.load_delay.guard());
         self.pending_frame_loads.clear();
@@ -2375,6 +2397,7 @@ impl Document {
             shared.detach_child_frames(self.frame);
         }
         self.load_fired = false;
+        self.loading_stopped = false;
         if let Some(id) = self.refresh.reset() {
             self.timers.remove(id);
         }
@@ -3967,6 +3990,9 @@ impl Document {
         if self.load_fired {
             return false;
         }
+        if self.loading_stopped {
+            return false;
+        }
         if !resolve_layout
             && self
                 .world
@@ -3980,6 +4006,12 @@ impl Document {
             return false;
         }
         if self.load_delay.is_pending() {
+            return false;
+        }
+        // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — UA task-queue choice: timers already due run before the queued load event.
+        if self.timers.has_due(self.world.borrow().runtime.now())
+            || self.tasks.has_source(crate::task_queue::TaskSource::Timer)
+        {
             return false;
         }
         // https://html.spec.whatwg.org/multipage/window-object.html#windowproxy-set
@@ -3997,14 +4029,16 @@ impl Document {
         true
     }
 
-    fn complete_ready_state(&mut self) {
-        if self.world.borrow().main_ready_state() == ReadyState::Complete {
+    fn set_ready_state(&mut self, state: ReadyState) {
+        if self.world.borrow().main_ready_state() == state {
             return;
         }
-        self.world
-            .borrow_mut()
-            .set_main_ready_state(ReadyState::Complete);
+        self.world.borrow_mut().set_main_ready_state(state);
         self.fire_js(crate::js::JsRealm::fire_ready_state_change);
+    }
+
+    fn complete_ready_state(&mut self) {
+        self.set_ready_state(ReadyState::Complete);
     }
 
     fn drain_blitz_fetches(&mut self) {

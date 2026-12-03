@@ -273,6 +273,8 @@ pub enum BrowserEvent {
     },
     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-open-steps
     DocumentOpened,
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#stop-document-loading
+    LoadStopped,
     // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-bindingCalled — the payload is pre-serialized by the page.
     Binding {
         name: String,

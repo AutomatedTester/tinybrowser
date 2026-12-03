@@ -502,6 +502,14 @@ fn process_inserted(
     }
 }
 
+// https://html.spec.whatwg.org/multipage/parsing.html#abort-a-parser
+pub(crate) fn abort(world: &Rc<RefCell<World>>, document: u32) {
+    let world_ref = world.borrow();
+    let mut doc = world_ref.doc_mut();
+    doc.state.active_parser_aborted = true;
+    doc.state.html_parsers.remove(&document);
+}
+
 // https://html.spec.whatwg.org/multipage/parsing.html#the-end
 fn finish(world: &Rc<RefCell<World>>, document: u32) {
     let inserted = {

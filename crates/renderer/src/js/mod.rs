@@ -2423,6 +2423,18 @@ fn install_window_host_functions(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> R
         }),
     )?;
 
+    // https://html.spec.whatwg.org/multipage/window-object.html#dom-window-stop
+    let stop = world.clone();
+    bridge::object(ctx)?.set(
+        "__tbStop",
+        Func::from(move || {
+            stop.borrow()
+                .outbox
+                .borrow_mut()
+                .push_back(RealmRequest::StopLoading);
+        }),
+    )?;
+
     // https://html.spec.whatwg.org/multipage/window-object.html#windowproxy-get
     let bridge = bridge::object(ctx)?;
     bridge.set(

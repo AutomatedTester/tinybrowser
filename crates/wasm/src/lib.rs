@@ -954,6 +954,7 @@ fn to_event(event: RendererEvent) -> Option<Event> {
             | BrowserEvent::FrameAdded { .. }
             | BrowserEvent::FrameRemoved
             | BrowserEvent::DocumentOpened
+            | BrowserEvent::LoadStopped
             | BrowserEvent::Binding { .. }
             | BrowserEvent::Console { .. }
             | BrowserEvent::ExceptionThrown { .. } => None,
