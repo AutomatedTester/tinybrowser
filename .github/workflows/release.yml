@@ -14,6 +14,8 @@
 # The npm packages are packed and tested from the released wasm artifact, then
 # published with npm Trusted Publishing only after `gh release create` has
 # made the binaries downloadable, so `npx tinybrowser` never hits a 404.
+# After npm publishes `@tinybrowser/wasm`, `deploy-executor` deploys
+# `apps/executor` to hosted Executor (when `EXECUTOR_ACCESS_TOKEN` is set).
 #
 # `workflow_dispatch` builds and uploads the artifacts without publishing, so
 # the pipeline can be exercised without cutting a tag.
@@ -71,8 +73,9 @@ jobs:
           fi
           cli_version="$(node -p "require('./packages/cli/package.json').version")"
           wasm_version="$(node -p "require('./packages/wasm/package.json').version")"
-          if [[ "$cli_version" != "$workspace_version" || "$wasm_version" != "$workspace_version" ]]; then
-            echo "::error::version mismatch: Cargo.toml $workspace_version, packages/cli $cli_version, packages/wasm $wasm_version"
+          executor_wasm="$(node -p "require('./apps/executor/package.json').dependencies['@tinybrowser/wasm'] || ''")"
+          if [[ "$cli_version" != "$workspace_version" || "$wasm_version" != "$workspace_version" || "$executor_wasm" != "^$workspace_version" ]]; then
+            echo "::error::version mismatch: Cargo.toml $workspace_version, packages/cli $cli_version, packages/wasm $wasm_version, apps/executor @tinybrowser/wasm=$executor_wasm"
             exit 1
           fi
           tag="${GITHUB_REF_NAME}"
@@ -694,3 +697,50 @@ jobs:
           }
           publish packages/cli/package.json "$(ls npm-artifacts/tinybrowser-[0-9]*.tgz)"
           publish packages/wasm/package.json "$(ls npm-artifacts/tinybrowser-wasm-*.tgz)"
+
+  deploy-executor:
+    name: deploy executor app
+    needs: [verify, publish-npm]
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      EXECUTOR_ACCESS_TOKEN: ${{ secrets.EXECUTOR_ACCESS_TOKEN }}
+      EXECUTOR_HOST: ${{ vars.EXECUTOR_HOST || 'https://api.executor.sh' }}
+      EXECUTOR_ORGANIZATION: ${{ vars.EXECUTOR_ORGANIZATION || 'erick' }}
+      EXECUTOR_APP_ID: ${{ vars.EXECUTOR_APP_ID || 'app_17d4e2bc-664e-40e7-9e24-cbf7de69d810' }}
+      VERSION: ${{ needs.verify.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Skip without token
+        if: env.EXECUTOR_ACCESS_TOKEN == ''
+        run: echo "::notice::EXECUTOR_ACCESS_TOKEN is not set; skipping apps/executor deploy."
+      - name: Wait for @tinybrowser/wasm on npm
+        if: env.EXECUTOR_ACCESS_TOKEN != ''
+        run: |
+          set -euo pipefail
+          for attempt in $(seq 1 12); do
+            if npm view "@tinybrowser/wasm@$VERSION" version >/dev/null 2>&1; then
+              echo "@tinybrowser/wasm@$VERSION is live on npm"
+              exit 0
+            fi
+            echo "waiting for @tinybrowser/wasm@$VERSION on npm (attempt $attempt/12)..."
+            sleep 5
+          done
+          echo "::error::@tinybrowser/wasm@$VERSION did not appear on npm in time"
+          exit 1
+      - name: Deploy apps/executor
+        if: env.EXECUTOR_ACCESS_TOKEN != ''
+        run: |
+          set -euo pipefail
+          npm install -g executor@beta --include=optional
+          executor apps deploy \
+            --host "$EXECUTOR_HOST" \
+            --organization "$EXECUTOR_ORGANIZATION" \
+            --app "$EXECUTOR_APP_ID" \
+            --files ./apps/executor
