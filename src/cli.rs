@@ -311,6 +311,12 @@ const ROOT_SECTIONS: &[HelpSection] = &[
             "2  Command-line usage or flag validation error (details written to stderr)",
         ],
     },
+    HelpSection {
+        heading: "Documentation",
+        lines: &[
+            "Full documentation, WebAssembly cheatsheet, and source pointers: https://tinybrowser.ericc.ch/#documentation",
+        ],
+    },
 ];
 
 const DAEMON_SECTIONS: &[HelpSection] = &[

@@ -65,7 +65,9 @@ nix develop   # optional; otherwise use the pinned nightly
 
 cargo build --release --bin tinybrowser`
 
-const wasmDocs = "https://github.com/tinybrowser-dev/tinybrowser/blob/main/packages/wasm/README.md"
+const repoBlob = "https://github.com/tinybrowser-dev/tinybrowser/blob/main"
+const wasmDocs = `${repoBlob}/packages/wasm/README.md`
+const docsUrl = "https://tinybrowser.ericc.ch/#documentation"
 
 const waitModes = [
   ["load", "the document's load event fired"],
@@ -131,7 +133,8 @@ const agentPrompt = `Install tinybrowser and set it up for browser automation:
      Waits until the server is bound and a renderer is verified ready, then prints \`{"profile","pid","host","port","url"}\` on stdout.
    - Check or stop explicitly with \`tinybrowser daemon status\` and \`tinybrowser daemon stop\` (use \`tinybrowser daemon serve\` for foreground/supervisor mode).
 3. Connect over CDP (\`chromium.connectOverCDP("http://127.0.0.1:<port>")\`, using \`browser.contexts()[0].pages()[0]\`) or W3C WebDriver (\`POST http://127.0.0.1:<port>/session\`).
-4. For the WebAssembly build instead of the native binary: \`npm install @tinybrowser/wasm\`, then read ${wasmDocs}.`
+4. For the WebAssembly build instead of the native binary: \`npm install @tinybrowser/wasm\`, then read ${wasmDocs}.
+5. Treat the source as ground truth. The documentation source pointers (${docsUrl}) map every topic to its file: \`crates/wasm/wit/browser.wit\` for the WIT interface, \`packages/wasm/README.md\` for the loaders and storage state, and \`tinybrowser --help\` for flags and paths.`
 ---
 
 <Base
@@ -227,48 +230,56 @@ const agentPrompt = `Install tinybrowser and set it up for browser automation:
     </p>
   </section>
 
-  <section class="section docs" id="usage">
-    <h2>Use it</h2>
+  <AgentReviews />
+
+  <section class="section docs" id="documentation">
+    <h2>Documentation</h2>
     <p>
-      One daemon per profile, on loopback. It serves Chrome DevTools Protocol and W3C WebDriver from
-      the same port, so Playwright and Selenium clients connect the same way they would to a normal
-      browser.
+      Everything here drives the same engine. The Source pointers table at the end maps each topic
+      to the file that defines it.
+    </p>
+
+    <h3>Daemon and protocols</h3>
+    <p>
+      Run one daemon per profile on loopback. It serves Chrome DevTools Protocol and W3C WebDriver
+      from the same port, so Playwright and Selenium clients connect the same way they connect to
+      any other browser.
     </p>
     <p>
-      <code>start</code> waits until the port is bound and a renderer is ready, then prints the
-      endpoint. The daemon stays up across commands and tabs.
+      <code>daemon start</code> waits until the port is bound and a renderer is ready, then prints
+      the profile, pid, host, port, and url as JSON on stdout. The daemon stays up across commands
+      and tabs.
     </p>
     <div class="install-head">
       <span class="install-label">Start the daemon</span>
       <button type="button" class="copy-btn" data-copy={startCmd} data-label="Copy">Copy</button>
     </div>
     <pre class="code-block"><code>{startCmd}</code></pre>
-    <p>Point Playwright at the printed port:</p>
+    <p>
+      To connect Playwright over CDP, pass the printed URL to <code>chromium.connectOverCDP</code>.
+    </p>
     <div class="install-head">
       <span class="install-label">Connect over CDP</span>
       <button type="button" class="copy-btn" data-copy={cdpCmd} data-label="Copy">Copy</button>
     </div>
     <pre class="code-block"><code>{cdpCmd}</code></pre>
     <p class="muted">
-      WebDriver Classic clients <code>POST /session</code>. BiDi clients connect to{" "}
-      <code>ws://127.0.0.1:&lt;port&gt;/session</code>. <code>tinybrowser daemon serve</code> stays
-      in the foreground for Docker or a supervisor, and <code>tinybrowser --help</code> lists every
-      flag and path.
+      For WebDriver Classic, send <code>POST /session</code> to the same port. For BiDi, connect to
+      <code>ws://127.0.0.1:&lt;port&gt;/session</code>. For Docker or a supervisor,
+      <code>tinybrowser daemon serve</code> stays in the foreground.
     </p>
-  </section>
 
-  <section class="section docs" id="wasm">
-    <h2>WebAssembly</h2>
+    <h3>WebAssembly cheatsheet</h3>
     <p>
-      <code>@tinybrowser/wasm</code> is the same engine as a WASI Preview 2 component, plus a driver
-      that asks you for everything. You pass the component, the module loader, the WASI shims, and
-      the transport. Nothing is fetched, compiled, or instantiated until
+      <code>@tinybrowser/wasm</code> ships the same engine as a WASI Preview 2 component, plus a
+      driver that asks you for everything. You pass the component, the module loader, the WASI
+      shims, and the transport. Nothing is fetched, compiled, or instantiated until
       <code>createTinyBrowser</code> runs, so bundlers have nothing to guess at.
     </p>
     <p>
-      The Node entry needs Node 22+. Bun, browsers, and Workers have their own loaders. Keep
-      <code>core.wasm</code> next to its two companion modules: the glue reads all three from one
-      directory.
+      The Node entry needs Node 22 or later. Bun, browsers, and Workers use their own loaders. Keep
+      <code>core.wasm</code> next to its two companion modules because the glue reads all three from
+      one directory.
     </p>
     <div class="install-head">
       <span class="install-label">Node quickstart</span>
@@ -278,23 +289,25 @@ const agentPrompt = `Install tinybrowser and set it up for browser automation:
     </div>
     <pre class="code-block"><code>{wasmQuickstart}</code></pre>
     <p>
-      That is a real engine in your process. <code>createContext</code> gives you a cookie and
-      storage jar, <code>openTab</code> gives you a tab, and <code>dispose()</code> shuts the whole
-      thing down. The official Executor app in
-      <a href="https://github.com/tinybrowser-dev/tinybrowser/tree/main/apps/executor"
-        >apps/executor</a
-      >
+      That is a real engine in your process. <code>createContext</code> returns a cookie and storage
+      jar, <code>openTab</code> returns a tab, and <code>dispose()</code> shuts the whole thing
+      down. The official Executor app in
+      <a href={`${repoBlob}/apps/executor/README.md`} rel="noreferrer">apps/executor</a>
       runs the same engine inside Executor's <code>workerd</code> isolate and keeps sessions in
       SQLite.
     </p>
     <p>
       A <code>NavigationResult</code> reports <code>ok: true</code> only when the requested
-      <code>waitUntil</code> condition was reached. A timeout, an abort, a step cap, or a failed
-      navigation comes back false with a <code>reason</code>, and an <code>error</code> when there
-      is a message. Every navigation also takes <code>timeoutMs</code> (25 s), <code>maxSteps</code>
-      (10,000), <code>maxIdleSteps</code> (400), and an optional <code>signal</code>.
+      <code>waitUntil</code> condition is reached. <code>reason</code> then names that condition. A
+      timeout, an abort, a step cap, or a failed navigation returns <code>ok: false</code> with
+      <code>reason</code> set to <code>timeout</code>, <code>aborted</code>, <code>step-cap</code>,
+      or <code>navigation-failed</code>, plus an <code>error</code> message when one exists. Every
+      result also carries <code>url</code>, <code>steps</code>, <code>idleSteps</code>, and
+      <code>elapsedMs</code>. Every navigation takes <code>timeoutMs</code> (25 s),
+      <code>maxSteps</code> (10,000), <code>maxIdleSteps</code> (400), and an optional
+      <code>signal</code>.
     </p>
-    <h3><code>waitUntil</code></h3>
+    <h4><code>waitUntil</code> modes</h4>
     <div class="table-scroll">
       <table>
         <thead>
@@ -312,10 +325,11 @@ const agentPrompt = `Install tinybrowser and set it up for browser automation:
       </table>
     </div>
     <p class="muted">
-      <code>goto</code>, <code>mount</code>, <code>back</code>, and <code>forward</code> default to
-      <code>load</code>. <code>waitForIdle</code> defaults to <code>quiet</code>.
+      <code>goto</code>, <code>mount</code>, <code>back</code>, <code>forward</code>, and
+      <code>reload</code> default to <code>load</code>. <code>waitForIdle</code> defaults to
+      <code>quiet</code>.
     </p>
-    <h3>API</h3>
+    <h4>API</h4>
     <div class="table-scroll">
       <table>
         <thead>
@@ -335,20 +349,14 @@ const agentPrompt = `Install tinybrowser and set it up for browser automation:
     <p>
       Screenshots are one-shot: <code>render(width, height)</code> returns
       <code>{"{ width, height, rgba }"}</code> and no PNG encoder. There is no live viewport. During
-      a navigation or <code>waitForIdle</code> the driver pumps the engine for you; when that does
+      a navigation or <code>waitForIdle</code> the driver pumps the engine for you. When that does
       not fit, <code>step()</code> hands you one frame at a time.
     </p>
-    <p>
-      The full reference, including the browser and Workers loaders, the hop transport, and the
-      storage state formats, is in <a href={wasmDocs} rel="noreferrer">packages/wasm/README.md</a>.
-    </p>
-  </section>
 
-  <section class="section docs" id="building-from-source">
-    <h2>Building from source</h2>
+    <h3 id="building-from-source">Build from source</h3>
     <p>
-      Releases cover Linux x86_64, macOS arm64, Windows x86_64, and Android/Termux arm64. Anything
-      else builds from a checkout. <code>rust-toolchain.toml</code> pins the nightly, and
+      Releases cover Linux x86_64, macOS arm64, Windows x86_64, and Android/Termux arm64. Any other
+      target builds from a checkout. <code>rust-toolchain.toml</code> pins the nightly, and
       <code>nix develop</code> gives you the same toolchain without installing it yourself.
     </p>
     <div class="install-head">
@@ -357,12 +365,97 @@ const agentPrompt = `Install tinybrowser and set it up for browser automation:
     </div>
     <pre class="code-block"><code>{buildCmd}</code></pre>
     <p class="muted">
-      The binary lands in <code>target/release/tinybrowser</code>. The Wasm component is a separate
+      The binary lands in <code>target/release/tinybrowser</code>. The WASM component is a separate
       target: <code>cargo build -p tinybrowser-wasm --target wasm32-wasip2 --release</code>.
     </p>
-  </section>
 
-  <AgentReviews />
+    <h3>Source pointers</h3>
+    <p>Each row names the question and the file that answers it.</p>
+    <div class="table-scroll">
+      <table>
+        <thead>
+          <tr>
+            <th>Need / trigger</th>
+            <th>File / URL</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Exact WIT interface: types, resources, host imports</td>
+            <td>
+              <a href={`${repoBlob}/crates/wasm/wit/browser.wit`} rel="noreferrer">
+                <code>crates/wasm/wit/browser.wit</code>
+              </a>
+            </td>
+          </tr>
+          <tr>
+            <td>
+              WASM driver internals: <code>waitUntil</code>, pump budgets, wakeups, public types
+            </td>
+            <td>
+              <a href={`${repoBlob}/packages/wasm/src/driver.ts`} rel="noreferrer">
+                <code>packages/wasm/src/driver.ts</code>
+              </a>
+              ,
+              <a href={`${repoBlob}/packages/wasm/src/types.ts`} rel="noreferrer">
+                <code>packages/wasm/src/types.ts</code>
+              </a>
+            </td>
+          </tr>
+          <tr>
+            <td>Browser loader, Workers loader, hop proxy, storage state JSON schemas</td>
+            <td>
+              <a href={wasmDocs} rel="noreferrer">
+                <code>packages/wasm/README.md</code>
+              </a>
+            </td>
+          </tr>
+          <tr>
+            <td>Every CLI subcommand, flag, environment variable, and path</td>
+            <td>
+              <a href={`${repoBlob}/src/cli.rs`} rel="noreferrer"><code>src/cli.rs</code></a> or
+              <code>tinybrowser --help</code>
+            </td>
+          </tr>
+          <tr>
+            <td>npm launcher target mapping, SHA-256 verification, cache paths</td>
+            <td>
+              <a href={`${repoBlob}/packages/cli/README.md`} rel="noreferrer">
+                <code>packages/cli/README.md</code>
+              </a>
+              ,
+              <a href={`${repoBlob}/packages/cli/bin/tinybrowser.mjs`} rel="noreferrer">
+                <code>packages/cli/bin/tinybrowser.mjs</code>
+              </a>
+            </td>
+          </tr>
+          <tr>
+            <td>Hosted Executor MCP app: Cloudflare Workers, SQLite persistence</td>
+            <td>
+              <a href={`${repoBlob}/apps/executor/index.ts`} rel="noreferrer">
+                <code>apps/executor/index.ts</code>
+              </a>
+              ,
+              <a href={`${repoBlob}/apps/executor/README.md`} rel="noreferrer">
+                <code>apps/executor/README.md</code>
+              </a>
+            </td>
+          </tr>
+          <tr>
+            <td>Live Web Platform Tests coverage and failing tests</td>
+            <td>
+              <a href="/wpt"><code>/wpt</code></a>,{" "}
+              <a
+                href="https://raw.githubusercontent.com/tinybrowser-dev/tinybrowser-wpt-results/main/latest.json"
+                rel="noreferrer"
+                ><code>latest.json</code></a
+              >
+            </td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
 
   <script is:inline>
     ;(() => {

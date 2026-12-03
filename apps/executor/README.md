@@ -1,35 +1,35 @@
 # Tinybrowser Executor app
 
-An Executor app that exposes a stateful headless browser through MCP tools. It
-runs tinybrowser's WebAssembly engine inside Executor's `workerd` isolate and
-stores each session's cookies, localStorage, indexedDB, tab history, and
+The app exposes a stateful headless browser through MCP tools. It runs
+tinybrowser's WebAssembly engine inside Executor's `workerd` isolate. It stores
+each session's cookies, localStorage, indexedDB, tab history, and
 sessionStorage in the app's SQLite database.
 
 ## Tools
 
 | Tool | Kind | Purpose |
 | --- | --- | --- |
-| `browse.navigate` | mutation | Open a URL, wait for a lifecycle state, and return the page. |
-| `browse.eval` | mutation | Evaluate JavaScript, optionally navigating first; skipped when the navigation fails. |
-| `browse.back` | mutation | Move back through the persisted tab history. |
-| `browse.forward` | mutation | Move forward through the persisted tab history. |
-| `sessions.get` | query | Inspect metadata, cookie counts, origins, and tabs. |
-| `sessions.exportState` | query | Export Playwright-compatible `storageState` and optional `tabState`. |
-| `sessions.importState` | mutation | Import `storageState` and optional `tabState`. |
-| `sessions.delete` | mutation | Delete a session and every row it owns. |
+| `browse.navigate` | mutation | Open a URL, wait for a lifecycle state, and return the page |
+| `browse.eval` | mutation | Evaluate JavaScript, optionally navigating first. Skipped when the navigation fails |
+| `browse.back` | mutation | Move back through the persisted tab history |
+| `browse.forward` | mutation | Move forward through the persisted tab history |
+| `sessions.get` | query | Inspect metadata, cookie counts, origins, and tabs |
+| `sessions.exportState` | query | Export Playwright-compatible `storageState` and optional `tabState` |
+| `sessions.importState` | mutation | Import `storageState` and optional `tabState` |
+| `sessions.delete` | mutation | Delete a session and every row it owns |
 
 `sessionId` is the durable identity. `tabId` defaults to `"main"` and keeps its
 own history and sessionStorage. `browse.navigate` and `browse.eval` create a
-session on first use; `browse.back` and `browse.forward` require an existing
+session on first use. `browse.back` and `browse.forward` require an existing
 session.
 
 `browse.navigate`, `browse.back`, and `browse.forward` accept `waitUntil`,
-`timeoutMs`, and `maxSteps`, and return `ok`, `reason`, `url`, `title`, `text`,
+`timeoutMs`, and `maxSteps`. They return `ok`, `reason`, `url`, `title`, `text`,
 `steps`, `idleSteps`, `elapsedMs`, and an optional `error`. `browse.navigate`
 also takes an optional `userAgent` for this and later calls.
 
-`browse.eval` takes `script`, an optional `url` to navigate to first, the eval
-budget `evalTimeoutMs` (default 5000), the navigation budget
+`browse.eval` takes `script` and an optional `url` to navigate to first. It also
+takes the eval budget `evalTimeoutMs` (default 5000), the navigation budget
 `navigationTimeoutMs` (default tinybrowser's 25000 ms), and `waitUntil`. It
 returns the evaluation result as text plus the navigation result. If the
 navigation fails, it skips the eval and returns no `result`.
@@ -43,15 +43,15 @@ executor apps framework
 # {"version":"0.0.1-beta.148"}
 ```
 
-`package.json` must use that exact `apps` version. It also depends on
-`@tinybrowser/wasm@^0.0.12`; install at the repository root:
+`package.json` must use that exact `apps` version. The app also depends on
+`@tinybrowser/wasm@^0.0.12`. Install at the repository root:
 
 ```sh
 bun install
 ```
 
-`node_modules` and lockfiles are ignored by git and are never deployed. The CLI
-sends the directory minus `.git` and `node_modules`.
+Git ignores `node_modules` and lockfiles, and a deploy never includes them. The
+CLI sends the directory minus `.git` and `node_modules`.
 
 ## Typecheck
 
@@ -66,7 +66,7 @@ Executor's build resolves the app with a bundler. The app's own relative
 imports use `.js` specifiers, so the source also works under NodeNext
 resolution.
 
-The tests use `bun:sqlite` and are run separately:
+The tests use `bun:sqlite` and run separately:
 
 ```sh
 bun test
@@ -92,8 +92,8 @@ executor apps deploy --app <app-id> --commit <new-commit>
 ```
 
 A commit saves working source but does not change the running app. Deploy the
-`revision.commit` the commit returns, not the `--expected` commit. Migrations in
-`migrations/` are applied on deploy in one transaction.
+`revision.commit` the commit returns, not the `--expected` commit. Executor
+applies the migrations in `migrations/` on deploy in one transaction.
 
 ## Deploy to Executor Cloud or self-host
 
@@ -104,7 +104,7 @@ executor login
 # executor login --host https://executor.example.com
 ```
 
-Then use the same create, commit, and deploy commands, adding
+Then use the same create, commit, and deploy commands. Add
 `--organization <organization-id>` when the signed-in default is not the target
 organization:
 
@@ -117,7 +117,8 @@ executor apps commit --app <app-id> --organization <org> \
 executor apps deploy --app <app-id> --organization <org> --commit <new-commit>
 ```
 
-After a deploy, start a new `execute` session so the new tools are discovered.
+After a deploy, start a new `execute` session so the agent discovers the new
+tools.
 
 Do not deploy this app until `@tinybrowser/wasm@0.0.12` is on npm. The local
 proof for this milestone is `bun test` plus the TypeScript check above.
@@ -131,16 +132,29 @@ concurrently.
 
 Each call still has its own `ctx.fetch` and `ctx.signal`. A per-owner transport
 router maps each tab's `owner()` to a `createWorkersTransport` bound to that
-call's `ctx.fetch`; the map entry is removed when the tab and context are
+call's `ctx.fetch`. It removes the map entry when the tab and context are
 disposed. This keeps every network hop tied to the call that started it without
-`AsyncLocalStorage` and without re-instantiating the engine. Bodies are capped at
-4 MiB.
+`AsyncLocalStorage` and without re-instantiating the engine. Bodies are capped
+at 4 MiB.
 
-Every call hydrates a fresh `BrowserContext` and `BrowserTab` from SQLite, runs,
-exports the updated storage and tab state, and persists them in one synchronous
-transaction. Nothing awaits inside `ctx.sql.transaction`. Same-session calls
-are last-write-wins; use one session per concurrent worker when that matters.
+Every call hydrates a fresh `BrowserContext` and `BrowserTab` from SQLite, then
+runs the tool. It exports the updated storage and tab state and persists them in
+one synchronous transaction. Nothing awaits inside `ctx.sql.transaction`.
+Same-session calls are last-write-wins, so use one session per concurrent worker
+when that matters.
 
 The schema keeps each cookie, storage entry, history entry, and sessionStorage
-entry in its own row so no normalized row approaches Durable Object SQLite's
-2 MB per-value limit. Page text is returned to the caller and is not stored.
+entry in its own row. That way no normalized row approaches Durable Object
+SQLite's 2 MB per-value limit. The app returns page text to the caller and does
+not store it.
+
+## Source pointers
+
+| Need | Source |
+| --- | --- |
+| MCP tool schemas and handlers | [apps/executor/index.ts](https://github.com/tinybrowser-dev/tinybrowser/blob/main/apps/executor/index.ts) |
+| Isolate browser lifecycle and per-owner fetch routing | [apps/executor/browser.ts](https://github.com/tinybrowser-dev/tinybrowser/blob/main/apps/executor/browser.ts) |
+| SQLite persistence and transaction logic | [apps/executor/store.ts](https://github.com/tinybrowser-dev/tinybrowser/blob/main/apps/executor/store.ts) and [0001_tinybrowser.sql](https://github.com/tinybrowser-dev/tinybrowser/blob/main/apps/executor/migrations/0001_tinybrowser.sql) |
+| Navigation option mapping and eval gating | [apps/executor/navigation.ts](https://github.com/tinybrowser-dev/tinybrowser/blob/main/apps/executor/navigation.ts) |
+| Underlying Wasm driver and WIT contract | [packages/wasm/README.md](https://github.com/tinybrowser-dev/tinybrowser/blob/main/packages/wasm/README.md) and [browser.wit](https://github.com/tinybrowser-dev/tinybrowser/blob/main/crates/wasm/wit/browser.wit) |
+| Full project documentation | [tinybrowser.ericc.ch/#documentation](https://tinybrowser.ericc.ch/#documentation) |

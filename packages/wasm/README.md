@@ -1,8 +1,8 @@
 # @tinybrowser/wasm
 
-Explicit JavaScript driver for the `tinybrowser:browser@0.5.0` WebAssembly
-component. Nothing is fetched, compiled, or instantiated until you ask for it,
-and every input is a value you pass in.
+An explicit JavaScript driver for the `tinybrowser:browser@0.5.0` WebAssembly
+component. The driver fetches, compiles, and instantiates nothing until you ask
+for it, and it takes every input as a value you pass in.
 
 Part of [tinybrowser](https://github.com/tinybrowser-dev/tinybrowser). See
 <https://tinybrowser.ericc.ch> for the project and its live demo.
@@ -16,7 +16,7 @@ bun add @tinybrowser/wasm
 ```
 
 The package ships the transpiled JavaScript glue, the component, and its core
-modules. Rebuild them from this repository when the Rust component changes:
+modules. When the Rust component changes, rebuild them from this repository:
 
 ```sh
 cargo build -p tinybrowser-wasm --target wasm32-wasip2 --release
@@ -28,19 +28,19 @@ bun run build
 `bun run build` transpiles with
 [`jco`](https://github.com/bytecodealliance/jco), optionally optimizes the
 component with `wasm-opt`, and compiles the TypeScript sources into `dist/`.
-Set `WASM_OPT_LEVEL=0` to skip `wasm-opt`, or `TINYBROWSER_WASM_PATH` to point
+Set `WASM_OPT_LEVEL=0` to skip `wasm-opt`. Set `TINYBROWSER_WASM_PATH` to point
 at a different component.
 
 ## Why so much setup
 
-There is no hidden module singleton and no runtime environment detection.
+The driver has no hidden module singleton and no runtime environment detection.
 You supply:
 
-- `instantiate` – the component's generated `instantiate` function.
-- `module` – a function that returns a `WebAssembly.Module` for each core
-  module the generated glue asks for.
-- `transport` – how the engine performs HTTP.
-- `wasi` – the WASI imports the component needs.
+- `instantiate`: the component's generated `instantiate` function.
+- `module`: a function that returns a `WebAssembly.Module` for each core module
+  the generated glue asks for.
+- `transport`: how the engine performs HTTP.
+- `wasi`: the WASI imports the component needs.
 
 This keeps bundler behavior predictable and lets one process host multiple
 independent browsers.
@@ -81,13 +81,13 @@ console.log(result.reason, tab.title(), tab.url());
 browser.dispose();
 ```
 
-`createNodeTransport` uses global `fetch`; pass `{ fetch }` to inject another
-implementation. Keep the directory containing `core.wasm` intact: the glue
+`createNodeTransport` uses global `fetch`. To inject another implementation,
+pass `{ fetch }`. Keep the directory containing `core.wasm` intact. The glue
 also loads two small companion modules from the same directory.
 
 ## Browser
 
-Browsers cannot call cross-origin HTTP directly, so use the hop proxy from the
+Browsers cannot call cross-origin HTTP directly. Use the hop proxy in the
 website (`apps/website/src/pages/api/hop.ts`) and let the proxy enforce its own
 allow-list.
 
@@ -165,17 +165,17 @@ generated glue asks for (`CORE_MODULE_NAMES`), so callers never type
 typecheck without a global `*.wasm` shim.
 
 In `workerd`, call `instantiateWorkers()` lazily inside a request handler, not
-at module scope: `workerd` forbids `crypto.getRandomValues` during global
+at module scope. `workerd` forbids `crypto.getRandomValues` during global
 evaluation, and the WASI shim may use it while instantiating.
 
 `createWorkersModuleLoader(coreModule, auxModules)` is available when you want
-to build `createTinyBrowser` yourself. Workers have no filesystem, so every
-module is supplied as an already-compiled `WebAssembly.Module`.
+to build `createTinyBrowser` yourself. Workers have no filesystem, so you supply
+every module as an already-compiled `WebAssembly.Module`.
 
 ## State
 
 Storage and history are plain JSON-serializable values. Persist them wherever
-you like; the driver never writes to disk or `localStorage` on its own.
+you like. The driver never writes to disk or `localStorage` on its own.
 
 ```ts
 const context = browser.createContext({ storageState });
@@ -189,15 +189,15 @@ const nextTab = tab.exportTabState();
 
 `storageState` matches the Playwright shape: `cookies`, `origins`, and an
 optional `indexedDB`. Cookies use Unix seconds and `expires: -1` for session
-cookies. A leading dot in `domain` encodes a domain cookie; `hostOnly` is
+cookies. A leading dot in `domain` encodes a domain cookie. `hostOnly` is
 included in exported cookies. `sameSite: "Default"` is preserved through the
 `sameSiteRaw` field.
 
 Web Storage keys and values are ordinary JavaScript strings in both directions.
 The engine stores them DOMString-encoded so lone UTF-16 surrogates survive the
-trip through Rust; `encodeDomString` / `decodeDomString` do that conversion and
-`localStorage()` / `sessionStorage()` decode before returning. `indexedDB`
-entries are stored verbatim.
+trip through Rust. `encodeDomString` and `decodeDomString` do that conversion,
+and `localStorage()` and `sessionStorage()` decode before returning. The driver
+stores `indexedDB` entries verbatim.
 
 Both `parseStorageState` and `parseTabState` validate unknown input and throw
 `StateConversionError` with the exact failing path.
@@ -227,14 +227,16 @@ interface NavigationResult {
 }
 ```
 
-`ok` is true only when the requested `waitUntil` condition was reached; it is
-false for `timeout`, `aborted`, `step-cap`, and `navigation-failed`. A timeout
-or an `AbortSignal` cancels every in-flight fetch owned by that tab before
-resolving. `waitForIdle` pumps the event loop without issuing a new navigation.
+`ok` is true only when the driver reached the requested `waitUntil` condition.
+It is false for `timeout`, `aborted`, `step-cap`, and `navigation-failed`. A
+timeout or an `AbortSignal` cancels every in-flight fetch owned by that tab
+before it resolves. `waitForIdle` pumps the event loop without issuing a new
+navigation.
 
 `reload` refetches or remounts the current history entry without changing
-history. `restoreTabState` imports a `TabState` and then `reload`s it, so the
-restored tab shows the saved page and history does not grow by one entry.
+history. `restoreTabState` imports a `TabState` and then calls `reload` on it.
+The restored tab then shows the saved page, and history does not grow by one
+entry.
 
 Lower-level controls are available when the high-level pump does not fit:
 `tab.step()`, `tab.raw`, `tab.dispatchInput()`, `tab.setViewport()`,
@@ -242,25 +244,26 @@ Lower-level controls are available when the high-level pump does not fit:
 
 ## Fetch transports
 
-`createFetchTransport` maps the component's fetch requests onto `fetch`:
+`createFetchTransport` maps the component's fetch requests onto `fetch`. The
+transport:
 
-- forces `redirect: "manual"` and `cache: "no-store"`;
+- forces `redirect: "manual"` and `cache: "no-store"`
 - strips `host`, `connection`, `content-length`, `transfer-encoding`,
-  `keep-alive`, `upgrade`, and optionally `cf-*` headers;
-- strips `content-encoding` and `content-length` from responses and keeps
-  `Set-Cookie` lines separate;
-- enforces `maxBodyBytes` by cancelling the response stream;
-- maps failures to `dns`, `connect`, `tls`, `timeout`, `limit`,
-  `queue-full`, or `cancelled`.
+  `keep-alive`, `upgrade`, and optionally `cf-*` headers
+- strips `content-encoding` and `content-length` from responses, and keeps
+  `Set-Cookie` lines separate
+- enforces `maxBodyBytes` by cancelling the response stream
+- maps failures to `dns`, `connect`, `tls`, `timeout`, `limit`, `queue-full`, or
+  `cancelled`
 
-`onHopStart` / `onHopSettled` receive each exchange for logging or metrics.
+`onHopStart` and `onHopSettled` receive each exchange for logging or metrics.
 `validateUrl` is the last chance to reject a URL before any network call.
 
 `createProxyTransport` posts one JSON hop request to your endpoint and decodes
 the binary frame response from `apps/website/src/pages/api/hop.ts`. It expects
 `application/octet-stream` and maps framed `error` metadata back to the
 component's error variants. The frame code lives in
-`packages/wasm/src/hop-wire.ts`; the website re-exports it from
+`packages/wasm/src/hop-wire.ts`, and the website re-exports it from
 `apps/website/src/lib/hop-wire.ts`.
 
 ## Exports
@@ -277,10 +280,21 @@ component's error variants. The frame code lives in
 | `@tinybrowser/wasm/core2.wasm`, `core3.wasm` | small companion core modules |
 | `@tinybrowser/wasm/component.wasm` | original component |
 
-The API is intentionally verbose. If a convenience helper would hide a fetch,
-a global, or a choice about the environment, it does not belong here.
+The API is intentionally verbose. A convenience helper that would hide a
+fetch, a global, or a choice about the environment does not belong here.
 
-## License & credits
+## Source pointers
+
+| Need | Source |
+| --- | --- |
+| Full WIT contract (resources, types, host imports) | [crates/wasm/wit/browser.wit](https://github.com/tinybrowser-dev/tinybrowser/blob/main/crates/wasm/wit/browser.wit) |
+| Navigation pump, `waitUntil` modes, and wakeups | [packages/wasm/src/driver.ts](https://github.com/tinybrowser-dev/tinybrowser/blob/main/packages/wasm/src/driver.ts) |
+| Public TypeScript types and raw WIT bindings | [packages/wasm/src/types.ts](https://github.com/tinybrowser-dev/tinybrowser/blob/main/packages/wasm/src/types.ts) |
+| Fetch, proxy, and host-bridge transports | [packages/wasm/src/transport.ts](https://github.com/tinybrowser-dev/tinybrowser/blob/main/packages/wasm/src/transport.ts) |
+| Minimal WASI shims | [packages/wasm/src/wasi.ts](https://github.com/tinybrowser-dev/tinybrowser/blob/main/packages/wasm/src/wasi.ts) |
+| Full project documentation and live demo | [tinybrowser.ericc.ch/#documentation](https://tinybrowser.ericc.ch/#documentation) |
+
+## License and credits
 
 MIT. See [LICENSE](LICENSE), [NOTICE](NOTICE), and [CREDITS.md](CREDITS.md).
 The source lives at

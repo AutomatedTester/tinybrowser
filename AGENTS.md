@@ -4,12 +4,12 @@ We are building the smallest, lightest, and fastest headless browser for AI agen
 Maximize web spec conformance per byte.
 
 - WHATWG specs are ground truth. Start every implementation and review from the spec. Follow exact algorithm order and cite the spec URL (`// https://...` or `/// <https://...>`) at the implementation site.
-- Heavily reference mature engines. Read Chromium/Firefox source code via online code search or raw GitHub URLs. Never clone the repositories. When the spec and a shipped browser disagree, state the disagreement in a 1-line comment attached to the spec URL and follow the browser that matches the spec algorithm.
-- No prose comments. Only `// SAFETY:` invariants and spec/RFC URL citations (plus a 1-line spec disagreement or UA-defined constant note attached to the URL) are permitted in code; enforced by `tools/check`.
+- Heavily reference mature engines. Read Chromium or Firefox source code via online code search or raw GitHub URLs. Never clone the repositories. When the spec and a shipped browser disagree, state the disagreement in a 1-line comment attached to the spec URL and follow the browser that matches the spec algorithm.
+- No prose comments. Only `// SAFETY:` invariants and spec or RFC URL citations (plus a 1-line spec disagreement or UA-defined constant note attached to the URL) are permitted in code; enforced by `tools/check`.
 - Breaking changes, churn, and rewrites are always welcome. When code fights you, zoom out and fix the architectural design. Do not work or patch around it.
 - Simplicity is not brevity. A naive short version that skips edge cases is simplistic, not simple. Write the obvious version, even when it takes more lines, and never drop a spec branch or an error path to keep a change small.
 - No lint silencing. Fix the underlying design flaw instead of suppressing compiler or lint diagnostics.
-- Handwritten `unsafe` is prohibited unless runtime safety is proven (`// SAFETY:` invariant, Miri/valgrind checks via `tools/check`) and no safe alternative is as simple, clear, or fast.
+- Handwritten `unsafe` is prohibited unless runtime safety is proven (`// SAFETY:` invariant, Miri and valgrind checks via `tools/check`) and no safe alternative is as simple, clear, or fast.
 - Let upstream bugs fail honestly. Never build tinybrowser workarounds for upstream engine bugs; track gaps as GitHub issues.
 - Keep feedback loop fast. Cargo tests cover tinybrowser internals only (`cargo test --workspace`); never test web-platform spec conformance in cargo tests. Run the smallest slice that answers the question (single files or directories, never full suites). Never run long or whole-suite test runs without explicit approval.
 - A WPT timeout is a failure. The harness budget (`tools/wpt/timeouts.py`) is the speed standard, so a test that cannot finish inside it is too slow and is a work item. Profile and fix the slow path; never raise a budget, pass `--skip-timeout`, or exclude a directory to hide a hang.
@@ -19,7 +19,7 @@ Maximize web spec conformance per byte.
 ## Upstream
 
 - Never open a pull request to upstream for any reason. This is absolute: no upstream PR, no fork-to-upstream PR, no "small patch they would want". Fixes for `DioxusLabs/blitz`, `servo/html5ever`, `DelSkayn/rquickjs`, and `quickjs-ng/quickjs` stay commits on `tinybrowser-dev/*` forks (`git log upstream/<branch>..HEAD` is the live patch list).
-- Keep fork changes small and self-contained so pulling from upstream stays straightforward — not micro-wins, compile/size tricks, or large fork rewrites. Every fork commit needs a spec or crash reason in its commit message. Track unfixed engine gaps and feature work as GitHub issues.
+- Keep fork changes small and self-contained so pulling from upstream stays straightforward. Do not chase micro-wins, compile or size tricks, or large fork rewrites. Every fork commit needs a spec or crash reason in its commit message. Track unfixed engine gaps and feature work as GitHub issues.
 - On fork syncs, upstream wins conflicts: take upstream's shape and re-apply the fork patch on top of it, even where the fork had fixed the code upstream rewrites. The fork carries fixes upstream has not taken yet, not a competing design.
 
 ## Disk
@@ -46,9 +46,9 @@ Maximize web spec conformance per byte.
 
 ## Size and release
 
-- Size is an important constraint, but never try to gain smaller size by removing feature(s).
+- Size is an important constraint, but never remove a feature to gain smaller size.
 - No binary packing. No compressor, stub, or self-extractor step (nothing UPX-like).
-- The toolchain is pinned nightly (`rust-toolchain.toml`) for `[profile.release] rustflags` and in-tree std. Release invariants live in `Cargo.toml`/`build.rs` with their size reason: `panic = "abort"`, `force-unwind-tables=no`, `[unstable] build-std`. Changing one means re-measuring; see `docs/adr/0005-abort-on-panic-without-unwind-tables.md`.
+- The toolchain is pinned nightly (`rust-toolchain.toml`) for `[profile.release] rustflags` and in-tree std. Release invariants live in `Cargo.toml` and `build.rs` with their size reason: `panic = "abort"`, `force-unwind-tables=no`, `[unstable] build-std`. If you change one, re-measure it. See `docs/adr/0005-abort-on-panic-without-unwind-tables.md`.
 - Release never unwinds. Design for it: no cleanup may depend on `Drop` after a panic, never use `catch_unwind` on a production path, and a child process must not outlive its parent (`crates/browser/src/child/mod.rs` exits on channel EOF).
 - A panic must leave a record. The panic hook writes synchronously to the log file before the abort (`crates/logging/src/crash.rs`); the async log queue is lost on abort. Keep crash-path code panic-free.
 
@@ -56,13 +56,13 @@ Maximize web spec conformance per byte.
 
 - Measure the ceiling before designing. Prove what a change can win (stub the code out, read `.text`, count call sites) before writing it.
 - Data over code. Generated glue becomes tables plus shared funnels: monomorphize per IDL type, never per member.
-- Parity gates every refactor. WPT before/after must match exactly (same pass/unexp/timeout/crash counts), and any release-binary change gets a WPT smoke run via `--binary`.
+- Parity gates every refactor. WPT before and after must match exactly: same pass, unexp, timeout, and crash counts. Any release-binary change gets a WPT smoke run with `--binary`.
 - After fixing a bug that no type, check, or test covers, run the `harden-repo` skill so it cannot regress.
 - Delete stale config when its reason expires. Workarounds are removed with the reason recorded in the commit, not left to rot.
 
 ## Types and boundaries
 
-- The browser is the trust boundary. It decides from state it owns; a
+- The browser is the trust boundary. It decides from state it owns. A
   renderer message is a claim to check, never an answer.
 - Parse once into a type. Never stringify a typed value to parse it again, and
   a type with a parser deserializes through that parser at the wire.
@@ -78,14 +78,14 @@ Maximize web spec conformance per byte.
 
 ## Pointers
 
-- **Concept owners**: Read `docs/owners.md` before adding a parser, table, or
-  second copy of a concept; it names the one module each belongs to.
+- **Concept owners**: Read `docs/owners.md` before adding a parser, table, or second copy of a concept. It names the one module each belongs to.
+- **Docs style**: Write all technical documentation for AI agents as well as humans in Google Technical Writing style (active voice, condition before action, sentence-case headings, pointer-first references to source files instead of restating them). Follow the four-tier hierarchy: CLI `--help` (`src/cli.rs`) covers only the CLI and links to `https://tinybrowser.ericc.ch/#documentation`; root `README.md` is the concise GitHub overview linking to the website; the website (`apps/website/src/pages/index.astro`) holds the main cheatsheet and links straight to canonical source files; package and app READMEs (`packages/*/README.md`, `apps/*/README.md`) are self-contained and include source pointers.
 - **The gate**: `tools/check clippy` runs on every push
   (`.github/workflows/ci.yml`) and is what a local change must pass.
   `tools/check` uses `nix develop` when available and the installed toolchain
   otherwise, so the same script runs in CI.
-- **Architecture decisions**: Read `docs/adr/` for hard-to-reverse architectural invariants (IPC boundary, realm-free DOM layer, Rust/JS state ownership, WebIDL codegen funnels, OS-thread dedicated workers, abort-on-panic release profile).
-- **Engine forks & submodules**: Read `third_party/README.md` for submodule maintenance, fork branches, and update workflows.
-- **Linked worktrees**: Run `tools/worktree-init` after `git worktree add`. It shares submodule objects with the canonical checkout and leaves WPT to the harness's canonical-checkout fallback; see `third_party/README.md`. Do not initialize a linked worktree with a bare `git submodule update --init --recursive`; it clones object stores and unused upstream test fixtures again.
-- **WPT & conformance harness**: Read `tools/wpt/README.md` for test runners, scoring, and failure diffing. Check `.github/workflows/ci.yml` runs (`gh run list --workflow=ci.yml`) for regressions.
+- **Architecture decisions**: Read `docs/adr/` for hard-to-reverse architectural invariants (IPC boundary, realm-free DOM layer, Rust and JS state ownership, WebIDL codegen funnels, OS-thread dedicated workers, abort-on-panic release profile).
+- **Engine forks and submodules**: Read `third_party/README.md` for submodule maintenance, fork branches, and update workflows.
+- **Linked worktrees**: Run `tools/worktree-init` after `git worktree add`. It shares submodule objects with the canonical checkout and leaves WPT to the harness's canonical-checkout fallback. See `third_party/README.md`. Do not initialize a linked worktree with a bare `git submodule update --init --recursive`, because it clones object stores and unused upstream test fixtures again.
+- **WPT and conformance harness**: Read `tools/wpt/README.md` for test runners, scoring, and failure diffing. Check `.github/workflows/ci.yml` runs (`gh run list --workflow=ci.yml`) for regressions.
 - **Priorities and gaps**: Read `docs/priorities.md` for ranked tiers. Open engine and feature gaps live in GitHub issues.

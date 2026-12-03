@@ -2,19 +2,23 @@
 
 The public site has the home page (`/`), the embedded Wasm demo (`/demo`), the
 WPT dashboard (`/wpt`), and the Cloudflare Worker (`/api/hop`, `/api/demo/*`).
-Astro, plain CSS, no client framework. Every page is rendered at build time.
-The home page carries the install instructions and the Wasm quickstart; there is
-no separate docs route.
+It uses Astro and plain CSS, with no client framework. Every page renders at
+build time. The home page carries the install instructions and the Wasm
+quickstart. There is no separate docs route.
 
 From the repository root, build the Wasm component:
 
-    cargo build -p tinybrowser-wasm --target wasm32-wasip2 --release
+```sh
+cargo build -p tinybrowser-wasm --target wasm32-wasip2 --release
+```
 
 Then install at the repository root and build from `apps/website/`:
 
-    bun install
-    cd apps/website
-    WPT_RESULTS_DIR=../../wpt-results bun run build
+```sh
+bun install
+cd apps/website
+WPT_RESULTS_DIR=../../wpt-results bun run build
+```
 
 `WPT_RESULTS_DIR` points at a checkout of
 [`tinybrowser-dev/tinybrowser-wpt-results`](https://github.com/tinybrowser-dev/tinybrowser-wpt-results).
@@ -25,23 +29,27 @@ Without a compiled `tinybrowser_wasm.wasm`, `build:wasm` skips transpiling and
 
 ## Local dev
 
-    bun run dev
+```sh
+bun run dev
+```
 
 `bun run dev` syncs WPT data, builds the Wasm assets into `public/wasm/`, and
 starts `alchemy dev` (`Cloudflare.Website.Astro`) on `:4321`. Astro pages hot
-reload and `/api/*` routes (`/api/hop`, `/api/demo/*`) execute inside a local
-`workerd` runtime, so `/demo` gets live HTTP hops and cookies alongside page
-edits.
+reload, and the `/api/*` routes (`/api/hop`, `/api/demo/*`) execute inside a
+local `workerd` runtime. `/demo` therefore gets live HTTP hops and cookies
+alongside page edits.
 
 ## Checks
 
-    bun run check
+```sh
+bun run check
+```
 
 `check` runs contrast, typecheck, lint, format, and build.
 `.github/workflows/website.yml` runs `bun run check` too, then Alchemy builds
-Astro with its Cloudflare adapter and deploys the Worker + static assets.
+Astro with its Cloudflare adapter and deploys the Worker and static assets.
 
-| script             | what it does                                                      |
+| Script             | What it does                                                      |
 | ------------------ | ----------------------------------------------------------------- |
 | `contrast`         | validates the token pairs in `src/styles/themes.css`              |
 | `typecheck`        | `astro sync` + `tsc --noEmit`                                     |
@@ -52,20 +60,20 @@ Astro with its Cloudflare adapter and deploys the Worker + static assets.
 | `build`            | syncs WPT results and builds Wasm assets into `public/`           |
 
 `build:wasm` runs Binaryen `-O2` by default (about a minute). Set
-`WASM_OPT_LEVEL=none` while iterating, or `WASM_OPT_LEVEL=-Oz` to trade speed for
-a smaller core. The emitted filenames are content-hashed and described by
-`public/wasm/manifest.json`, so `/wasm/*` is cached as immutable.
+`WASM_OPT_LEVEL=none` while you iterate, or `WASM_OPT_LEVEL=-Oz` to trade speed
+for a smaller core. The emitted filenames are content-hashed and described by
+`public/wasm/manifest.json`, so the site caches `/wasm/*` as immutable.
 
-`@/` is the only path alias. It points at `src/`. Everything else is a
-relative import.
+`@/` is the only path alias. It points at `src/`. Everything else is a relative
+import.
 
-## The data the page reads
+## Data the page reads
 
 The dashboard is a static snapshot. `scripts/sync-wpt-results.ts` copies the
-record from the results repo into `public/wpt/data` before the Astro build, so
-the files the page reads are also the files a script can fetch:
+record from the results repo into `public/wpt/data` before the Astro build. The
+files the page reads are therefore also the files a script can fetch:
 
-| file                | contents                                               |
+| File                | Contents                                               |
 | ------------------- | ------------------------------------------------------ |
 | `latest.json`       | the newest run: totals, per-folder counters, pin, SHA  |
 | `index.json`        | one entry per run: date, SHA, totals                   |
@@ -75,27 +83,26 @@ the files the page reads are also the files a script can fetch:
 `latest.json`, `index.json`, and `regressions.json` come from
 `python3 tools/wpt/cli.py publish` in the `CI` workflow
 (`.github/workflows/ci.yml`). There is no API version. The shapes above are what
-this site consumes, and if a shape changes, the page changes in the same
-commit.
+this site consumes, so if a shape changes, the page changes in the same commit.
 
 `totals.subtests` is the pinned revision's corpus count. `merge --corpus` adds
-the subtests a run never reported as `subtest_unreported`, so a worker variant
-or a file that errors before testharness starts still counts in the
+the subtests a run never reported as `subtest_unreported`. A worker variant or a
+file that errors before testharness starts therefore still counts in the
 denominator and never in the passing count.
 
 A run produced by a different WPT revision is not comparable, so
 `regressions.json` reports `comparable: false` and an empty diff across a pin
-bump. New `TIMEOUT`s are listed separately from new failures. They flip with
-runner load.
+bump. The report lists new `TIMEOUT`s separately from new failures. They flip
+with runner load.
 
 ## Deploy
 
 `.github/workflows/website.yml` deploys with
-`bunx alchemy deploy --stage prod --yes` on pushes that touch `apps/website/**`,
-on the completion of a `CI` or `Release` run (which may have published new WPT
-data or a new `wasm32-wasip2` artifact), and on `workflow_dispatch`. The stack
-in `alchemy.run.ts` is a Cloudflare Worker with static assets, served at
-`tinybrowser.ericc.ch`.
+`bunx alchemy deploy --stage prod --yes` on pushes that touch `apps/website/**`.
+It also deploys on the completion of a `CI` or `Release` run (which may have
+published new WPT data or a new `wasm32-wasip2` artifact), and on
+`workflow_dispatch`. The stack in `alchemy.run.ts` is a Cloudflare Worker with
+static assets, served at `tinybrowser.ericc.ch`.
 
 The workflow needs `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` as repo
 secrets. Without the token it still builds the site and skips the deploy.

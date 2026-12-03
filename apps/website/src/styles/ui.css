@@ -248,6 +248,14 @@ html:not([data-js]) #theme-toggle {
   margin-top: var(--space-2);
 }
 
+.docs h4 {
+  margin-top: var(--space-5);
+}
+
+.docs h4 + * {
+  margin-top: var(--space-2);
+}
+
 .reviews {
   display: grid;
   gap: var(--space-5);
