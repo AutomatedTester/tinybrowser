@@ -10,10 +10,11 @@ From the repository root, build the Wasm component:
 
     cargo build -p tinybrowser-wasm --target wasm32-wasip2 --release
 
-Then, from `website/`:
+Then install at the repository root and build from `apps/website/`:
 
     bun install
-    WPT_RESULTS_DIR=../wpt-results bun run build
+    cd apps/website
+    WPT_RESULTS_DIR=../../wpt-results bun run build
 
 `WPT_RESULTS_DIR` points at a checkout of
 [`tinybrowser-dev/tinybrowser-wpt-results`](https://github.com/tinybrowser-dev/tinybrowser-wpt-results).
@@ -90,10 +91,10 @@ runner load.
 ## Deploy
 
 `.github/workflows/website.yml` deploys with
-`bunx alchemy deploy --stage prod --yes` on pushes that touch `website/**`, on
-the completion of a `CI` or `Release` run (which may have published new WPT data
-or a new `wasm32-wasip2` artifact), and on `workflow_dispatch`. The stack in
-`alchemy.run.ts` is a Cloudflare Worker with static assets, served at
+`bunx alchemy deploy --stage prod --yes` on pushes that touch `apps/website/**`,
+on the completion of a `CI` or `Release` run (which may have published new WPT
+data or a new `wasm32-wasip2` artifact), and on `workflow_dispatch`. The stack
+in `alchemy.run.ts` is a Cloudflare Worker with static assets, served at
 `tinybrowser.ericc.ch`.
 
 The workflow needs `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` as repo

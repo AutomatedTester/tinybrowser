@@ -428,15 +428,33 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
+      - name: Bun cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-
       - name: Install the wasm toolchain
-        working-directory: packages/wasm
         run: bun install --frozen-lockfile
       - name: Verify the pinned wasm optimizer
         # binaryen is pinned through bun.lock (jco -> binaryen 132), so the
         # release tarball is optimized by the same wasm-opt as a local build
         # instead of whatever the runner image ships.
         working-directory: packages/wasm
-        run: ./node_modules/binaryen/bin/wasm-opt --version
+        run: |
+          set -euo pipefail
+          for bin in \
+            node_modules/.bin/wasm-opt \
+            node_modules/binaryen/bin/wasm-opt \
+            ../../node_modules/.bin/wasm-opt \
+            ../../node_modules/binaryen/bin/wasm-opt; do
+            if [[ -x "$bin" ]]; then
+              "$bin" --version
+              exit 0
+            fi
+          done
+          echo "::error::wasm-opt not found"
+          exit 1
       - name: CLI tests
         run: node --test packages/cli/test/cli.test.mjs
       - name: Build @tinybrowser/wasm

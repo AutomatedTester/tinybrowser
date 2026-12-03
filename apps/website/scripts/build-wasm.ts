@@ -30,13 +30,42 @@ import {
   writeFileSync,
 } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { join, resolve } from "node:path"
 
 import { IS_CI, TINYBROWSER_WASM_PATH, WASM_PUBLIC_DIR, WEBSITE_DIR } from "../src/lib/env.ts"
 
-const jcoBin = join(WEBSITE_DIR, "node_modules/.bin/jco")
-const wasmOptBin = join(WEBSITE_DIR, "node_modules/binaryen/bin/wasm-opt")
-const shimSrc = join(WEBSITE_DIR, "node_modules/@bytecodealliance/preview2-shim/dist/browser")
+const REPO_DIR = resolve(WEBSITE_DIR, "../..")
+
+function firstExisting(candidates: Array<string>): string | undefined {
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate
+  }
+  return undefined
+}
+
+const jcoBin = firstExisting([
+  join(WEBSITE_DIR, "node_modules/.bin/jco"),
+  join(REPO_DIR, "node_modules/.bin/jco"),
+])
+const wasmOptBin = firstExisting([
+  join(WEBSITE_DIR, "node_modules/.bin/wasm-opt"),
+  join(WEBSITE_DIR, "node_modules/binaryen/bin/wasm-opt"),
+  join(REPO_DIR, "node_modules/.bin/wasm-opt"),
+  join(REPO_DIR, "node_modules/binaryen/bin/wasm-opt"),
+])
+const shimSrc = firstExisting([
+  join(WEBSITE_DIR, "node_modules/@bytecodealliance/preview2-shim/dist/browser"),
+  join(REPO_DIR, "node_modules/@bytecodealliance/preview2-shim/dist/browser"),
+])
+
+if (jcoBin === undefined) {
+  throw new Error("build-wasm: missing jco; run bun install at the repository root")
+}
+if (shimSrc === undefined) {
+  throw new Error(
+    "build-wasm: missing @bytecodealliance/preview2-shim; run bun install at the repository root",
+  )
+}
 
 const WASI_SHIMS = ["cli", "clocks", "filesystem", "http", "io", "random", "sockets"] as const
 const wasiShimMaps = WASI_SHIMS.flatMap((name) => ["--map", `wasi:${name}/*=./shims/${name}.js#*`])
@@ -67,11 +96,11 @@ try {
   let componentPath = TINYBROWSER_WASM_PATH
   if (SKIP_OPT) {
     console.warn("build-wasm: WASM_OPT_LEVEL disables wasm-opt; shipping the unoptimized component")
-  } else if (!existsSync(wasmOptBin)) {
+  } else if (wasmOptBin === undefined) {
     if (IS_CI) {
-      throw new Error(`build-wasm: missing ${wasmOptBin} in CI`)
+      throw new Error("build-wasm: missing binaryen wasm-opt in CI")
     }
-    console.warn(`build-wasm: missing ${wasmOptBin}; shipping the unoptimized component`)
+    console.warn("build-wasm: missing binaryen wasm-opt; shipping the unoptimized component")
   } else {
     const optimizedPath = join(workDir, "tinybrowser_wasm_opt.wasm")
     console.log(`build-wasm: optimizing component with wasm-opt ${OPT_LEVEL} (this takes ~1 min)…`)

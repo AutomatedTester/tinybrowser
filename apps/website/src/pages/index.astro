@@ -280,7 +280,12 @@ const agentPrompt = `Install tinybrowser and set it up for browser automation:
     <p>
       That is a real engine in your process. <code>createContext</code> gives you a cookie and
       storage jar, <code>openTab</code> gives you a tab, and <code>dispose()</code> shuts the whole
-      thing down.
+      thing down. The official Executor app in
+      <a href="https://github.com/tinybrowser-dev/tinybrowser/tree/main/apps/executor"
+        >apps/executor</a
+      >
+      runs the same engine inside Executor's <code>workerd</code> isolate and keeps sessions in
+      SQLite.
     </p>
     <p>
       A <code>NavigationResult</code> reports <code>ok: true</code> only when the requested

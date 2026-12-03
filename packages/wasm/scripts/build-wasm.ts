@@ -48,25 +48,35 @@ const skipOpt = new Set(["", "0", "none", "off"]).has(optLevel.toLowerCase());
 const jco = firstExisting([
   process.env.JCO_BIN,
   join(PACKAGE_DIR, "node_modules/.bin/jco"),
-  join(REPO_DIR, "website/node_modules/.bin/jco"),
+  join(REPO_DIR, "node_modules/.bin/jco"),
+  join(REPO_DIR, "apps/website/node_modules/.bin/jco"),
 ]);
 const wasmOpt = firstExisting([
   process.env.WASM_OPT_BIN,
+  join(PACKAGE_DIR, "node_modules/.bin/wasm-opt"),
   join(PACKAGE_DIR, "node_modules/binaryen/bin/wasm-opt"),
-  join(REPO_DIR, "website/node_modules/binaryen/bin/wasm-opt"),
+  join(REPO_DIR, "node_modules/.bin/wasm-opt"),
+  join(REPO_DIR, "node_modules/binaryen/bin/wasm-opt"),
+  join(REPO_DIR, "apps/website/node_modules/.bin/wasm-opt"),
+  join(REPO_DIR, "apps/website/node_modules/binaryen/bin/wasm-opt"),
 ]);
 if (required && !skipOpt && wasmOpt === undefined) {
   throw new Error(
-    "build-wasm: missing wasm-opt while TINYBROWSER_WASM_REQUIRED=1; run `bun install` (jco depends on binaryen)",
+    "build-wasm: missing wasm-opt while TINYBROWSER_WASM_REQUIRED=1; run `bun install` at the repository root (jco depends on binaryen)",
   );
 }
-const tsc = firstExisting([join(PACKAGE_DIR, "node_modules/.bin/tsc")]);
+const tsc = firstExisting([
+  join(PACKAGE_DIR, "node_modules/.bin/tsc"),
+  join(REPO_DIR, "node_modules/.bin/tsc"),
+]);
 
 const WASM_MODULE_DECLARATION =
   "declare const wasmModule: WebAssembly.Module;\nexport default wasmModule;\n";
 
 if (tsc === undefined) {
-  throw new Error("build-wasm: missing tsc; run `bun install` in packages/wasm");
+  throw new Error(
+    "build-wasm: missing tsc; run `bun install` at the repository root",
+  );
 }
 
 rmSync(DIST_DIR, { recursive: true, force: true });

@@ -7,8 +7,9 @@
 #                   aarch64 cross-check, and the Playwright internal bridge spec.
 #     packages    — npm packaging gate: LICENSE/NOTICE/CREDITS parity with the
 #                   repository root, Cargo/CLI/Wasm version parity, CLI tests,
-#                   and the @tinybrowser/wasm typecheck + unit tests (the live
-#                   wasm lane runs at release time, against the built artifact).
+#                   the @tinybrowser/wasm typecheck + unit tests, and the
+#                   Executor app tests (the live wasm lane runs at release
+#                   time, against the built artifact).
 #     sandbox     — macOS & Windows clippy and sandbox tests.
 #     playwright  — upstream Playwright `tests/page/` specs against tinybrowser
 #                   over CDP, gated by `tools/playwright/pw-expectations.json`.
@@ -129,6 +130,14 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
+      - name: Bun cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-
+      - name: Install
+        run: bun install --frozen-lockfile
       - name: License and credits parity
         run: |
           set -euo pipefail
@@ -160,20 +169,15 @@ jobs:
           fi
       - name: CLI tests
         run: node --test packages/cli/test/cli.test.mjs
-      - name: Bun cache
-        uses: actions/cache@v6
-        with:
-          path: ~/.bun/install/cache
-          key: bun-${{ runner.os }}-${{ hashFiles('packages/wasm/bun.lock') }}
-          restore-keys: bun-${{ runner.os }}-
       - name: Wasm package check
         # test/live-wasm.test.ts instantiates a real component from dist/, so it
         # runs in the release `npm-packages` job where the wasm32-wasip2
         # artifact exists. This lane keeps typecheck and unit tests fast.
         working-directory: packages/wasm
-        run: |
-          bun install --frozen-lockfile
-          bun run check:ci
+        run: bun run check:ci
+      - name: Executor tests
+        working-directory: apps/executor
+        run: bun test
 
   check:
     runs-on: ubuntu-24.04

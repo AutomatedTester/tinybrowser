@@ -17,7 +17,8 @@ on:
   push:
     branches: [main]
     paths:
-      - "website/**"
+      - "apps/website/**"
+      - "packages/wasm/src/hop-wire.ts"
       - ".github/workflows/website.yml"
   workflow_run:
     workflows: [CI, Release]
@@ -71,22 +72,28 @@ jobs:
         with:
           bun-version: latest
 
+      - name: Bun cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-
+
       - name: Install
-        working-directory: website
         run: bun install --frozen-lockfile
 
       - name: Check
-        working-directory: website
+        working-directory: apps/website
         run: bun run check
 
       - name: Deploy to Cloudflare
         if: env.CLOUDFLARE_API_TOKEN != ''
-        working-directory: website
+        working-directory: apps/website
         run: bunx alchemy deploy --stage prod --yes
 
       # Without the token there is nowhere to deploy yet, but the site still
       # builds so the push is checked and the log says why nothing shipped.
       - name: Build without deploying
         if: env.CLOUDFLARE_API_TOKEN == ''
-        working-directory: website
+        working-directory: apps/website
         run: echo "::notice::CLOUDFLARE_API_TOKEN is not set; the site built but was not deployed."

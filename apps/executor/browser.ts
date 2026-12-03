@@ -19,6 +19,7 @@ import {
   instantiateWorkers,
 } from "@tinybrowser/wasm/workers";
 
+import type { PageSnapshot } from "./navigation.js";
 import {
   getSession,
   loadStorageState,
@@ -175,12 +176,6 @@ export async function withSessionTab<T>(
 
   if (failure !== undefined) throw failure.error;
   return result as T;
-}
-
-export interface PageSnapshot {
-  readonly url: string;
-  readonly title: string;
-  readonly text: string;
 }
 
 export function pageSnapshot(tab: BrowserTab): PageSnapshot {

@@ -90,7 +90,10 @@ existing Classic session.
 
 For Node, Workers, or the browser, the same engine compiles to WebAssembly and
 ships as [`@tinybrowser/wasm`](packages/wasm/README.md). The
-[live demo](https://tinybrowser.ericc.ch/demo) runs it in your browser.
+[live demo](https://tinybrowser.ericc.ch/demo) runs it in your browser. The
+official Executor app in [apps/executor](apps/executor) runs the Wasm engine
+inside Executor's `workerd` isolate and keeps cookies, storage, and tab history
+in SQLite.
 
 Run `tinybrowser --help` for the full command reference.
 

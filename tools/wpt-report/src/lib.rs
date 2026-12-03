@@ -410,12 +410,13 @@ mod tests {
     #[test]
     fn website_record_types_match_generated_schema() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../website/src/lib/record-types.ts");
-        let actual = std::fs::read_to_string(&path).expect("read website/src/lib/record-types.ts");
+            .join("../../apps/website/src/lib/record-types.ts");
+        let actual =
+            std::fs::read_to_string(&path).expect("read apps/website/src/lib/record-types.ts");
         assert_eq!(
             actual,
             crate::record::emit_typescript(),
-            "website/src/lib/record-types.ts drifted; run: cargo run -p wpt-report -- emit-ts --out website/src/lib/record-types.ts"
+            "apps/website/src/lib/record-types.ts drifted; run: cargo run -p wpt-report -- emit-ts --out apps/website/src/lib/record-types.ts"
         );
     }
 

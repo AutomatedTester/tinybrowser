@@ -20,8 +20,8 @@ modules. Rebuild them from this repository when the Rust component changes:
 
 ```sh
 cargo build -p tinybrowser-wasm --target wasm32-wasip2 --release
-cd packages/wasm
 bun install
+cd packages/wasm
 bun run build
 ```
 
@@ -88,7 +88,7 @@ also loads two small companion modules from the same directory.
 ## Browser
 
 Browsers cannot call cross-origin HTTP directly, so use the hop proxy from the
-website (`website/src/pages/api/hop.ts`) and let the proxy enforce its own
+website (`apps/website/src/pages/api/hop.ts`) and let the proxy enforce its own
 allow-list.
 
 ```ts
@@ -257,10 +257,11 @@ Lower-level controls are available when the high-level pump does not fit:
 `validateUrl` is the last chance to reject a URL before any network call.
 
 `createProxyTransport` posts one JSON hop request to your endpoint and decodes
-the binary frame response from `website/src/pages/api/hop.ts`. It expects
+the binary frame response from `apps/website/src/pages/api/hop.ts`. It expects
 `application/octet-stream` and maps framed `error` metadata back to the
-component's error variants. The frame code is a deliberate copy of
-`website/src/lib/hop-wire.ts`; change both sides together.
+component's error variants. The frame code lives in
+`packages/wasm/src/hop-wire.ts`; the website re-exports it from
+`apps/website/src/lib/hop-wire.ts`.
 
 ## Exports
 

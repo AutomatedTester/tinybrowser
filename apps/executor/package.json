@@ -3,8 +3,16 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "tsc --noEmit"
+  },
   "dependencies": {
     "apps": "0.0.1-beta.148",
     "@tinybrowser/wasm": "^0.0.11"
+  },
+  "devDependencies": {
+    "bun-types": "^1.4.5",
+    "typescript": "7.1.0-beta"
   }
 }

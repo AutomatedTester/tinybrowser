@@ -57,8 +57,10 @@ run_js() {
   echo "js: checked $checked files"
   if command -v oxlint >/dev/null 2>&1; then
     oxlint -c crates/renderer/src/js/.oxlintrc.json crates/renderer/src/js || status=1
-  elif [[ -x website/node_modules/.bin/oxlint ]]; then
-    website/node_modules/.bin/oxlint -c crates/renderer/src/js/.oxlintrc.json crates/renderer/src/js || status=1
+  elif [[ -x node_modules/.bin/oxlint ]]; then
+    node_modules/.bin/oxlint -c crates/renderer/src/js/.oxlintrc.json crates/renderer/src/js || status=1
+  elif [[ -x apps/website/node_modules/.bin/oxlint ]]; then
+    apps/website/node_modules/.bin/oxlint -c crates/renderer/src/js/.oxlintrc.json crates/renderer/src/js || status=1
   elif command -v npx >/dev/null 2>&1; then
     npx --yes "$OXLINT_PIN" -c crates/renderer/src/js/.oxlintrc.json crates/renderer/src/js || status=1
   else

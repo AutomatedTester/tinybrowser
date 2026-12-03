@@ -7,7 +7,7 @@ import {
   evalPage,
   pageOutput,
   type EvalTarget,
-} from "../index.js";
+} from "../navigation.js";
 
 function navigationResult(
   overrides: Partial<NavigationResult> = {},

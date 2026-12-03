@@ -906,7 +906,7 @@ export function DemoApp() {
           "",
           "Build the component locally with:",
           "  cargo build -p tinybrowser-wasm --target wasm32-wasip2 --release",
-          "  cd website && bun run build:wasm",
+          "  cd apps/website && bun run build:wasm",
           "",
           `Detail: ${formatError(error)}`,
         ].join("\n"),

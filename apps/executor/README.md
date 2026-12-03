@@ -44,10 +44,9 @@ executor apps framework
 ```
 
 `package.json` must use that exact `apps` version. It also depends on
-`@tinybrowser/wasm@^0.0.11`; install after that package is published:
+`@tinybrowser/wasm@^0.0.11`; install at the repository root:
 
 ```sh
-cd examples/executor-app
 bun install
 ```
 
@@ -57,10 +56,11 @@ sends the directory minus `.git` and `node_modules`.
 ## Typecheck
 
 ```sh
-npx -y -p typescript@7 tsc --ignoreConfig --noEmit --strict --skipLibCheck \
-  --module esnext --moduleResolution bundler --target es2022 \
-  index.ts browser.ts store.ts wasm.d.ts
+bun run typecheck
 ```
+
+The typecheck reads `@tinybrowser/wasm` types from `packages/wasm/dist`, so run
+`bun run build:wasm` from the repository root first.
 
 Executor's build resolves the app with a bundler. The app's own relative
 imports use `.js` specifiers, so the source also works under NodeNext
@@ -78,7 +78,7 @@ Run deploy commands from the repository root. The local CLI starts the
 background Executor host when needed.
 
 ```sh
-executor apps create --name "Tinybrowser" --files ./examples/executor-app
+executor apps create --name "Tinybrowser" --files ./apps/executor
 executor apps source --app <app-id> | jq -r .revision.commit
 executor apps deploy --app <app-id> --commit <first-commit>
 ```
@@ -86,7 +86,7 @@ executor apps deploy --app <app-id> --commit <first-commit>
 After the first deploy, save and deploy each revision:
 
 ```sh
-executor apps commit --app <app-id> --files ./examples/executor-app \
+executor apps commit --app <app-id> --files ./apps/executor \
   --expected <last-commit> --message "Describe the change"
 executor apps deploy --app <app-id> --commit <new-commit>
 ```
@@ -110,9 +110,9 @@ organization:
 
 ```sh
 executor apps create --name "Tinybrowser" --organization <org> \
-  --files ./examples/executor-app
+  --files ./apps/executor
 executor apps commit --app <app-id> --organization <org> \
-  --files ./examples/executor-app --expected <last-commit> \
+  --files ./apps/executor --expected <last-commit> \
   --message "Describe the change"
 executor apps deploy --app <app-id> --organization <org> --commit <new-commit>
 ```
