@@ -74,4 +74,7 @@ This package is the native CLI only. For Node, Workers, or browser Wasm, use
 
 ## License and credits
 
-MIT. See [LICENSE](LICENSE), [NOTICE](NOTICE), and [CREDITS.md](CREDITS.md).
+MIT. See
+[LICENSE](https://github.com/tinybrowser-dev/tinybrowser/blob/main/LICENSE),
+[NOTICE](https://github.com/tinybrowser-dev/tinybrowser/blob/main/NOTICE), and
+[CREDITS.md](https://github.com/tinybrowser-dev/tinybrowser/blob/main/CREDITS.md).

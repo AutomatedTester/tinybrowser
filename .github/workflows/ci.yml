@@ -5,12 +5,11 @@
 #                   realm-free layer check, parsed-type guards, rustdoc, Python
 #                   stack, workspace tests, wasm32-wasip2 check, the android
 #                   aarch64 cross-check, and the Playwright internal bridge spec.
-#     packages    — npm packaging gate: LICENSE/NOTICE/CREDITS parity with the
-#                   repository root, Cargo/CLI/Wasm version parity, CLI tests
-#                   including the `pack-cli.mjs` platform optional package
-#                   packing tests, the @tinybrowser/wasm typecheck + unit tests,
-#                   and the Executor app tests (the live wasm lane runs at
-#                   release time, against the built artifact).
+#     packages    — npm packaging gate: Cargo/CLI/Wasm/Executor version parity,
+#                   CLI tests including the `pack-cli.mjs` platform optional
+#                   package packing tests, the @tinybrowser/wasm typecheck +
+#                   unit tests, and the Executor app tests (the live wasm lane
+#                   runs at release time, against the built artifact).
 #     sandbox     — macOS & Windows clippy and sandbox tests.
 #     playwright  — upstream Playwright `tests/page/` specs against tinybrowser
 #                   over CDP, gated by `tools/playwright/pw-expectations.json`.
@@ -139,17 +138,6 @@ jobs:
           restore-keys: bun-${{ runner.os }}-
       - name: Install
         run: bun install --frozen-lockfile
-      - name: License and credits parity
-        run: |
-          set -euo pipefail
-          for file in LICENSE NOTICE CREDITS.md; do
-            for package in cli wasm; do
-              if ! cmp -s "$file" "packages/$package/$file"; then
-                echo "::error::packages/$package/$file is out of date; copy $file from the repository root"
-                exit 1
-              fi
-            done
-          done
       - name: Version parity
         run: |
           set -euo pipefail

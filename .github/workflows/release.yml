@@ -13,14 +13,11 @@
 #
 # `npm-packages` packs the released artifacts into the npm packages: the four
 # `@tinybrowser/cli-*` platform optionalDependency packages, the `tinybrowser`
-# meta-package that pins them, and `@tinybrowser/wasm`. `publish-npm` first
+# meta-package that pins them, and `@tinybrowser/wasm`. `publish-github` creates
+# the GitHub Release first so the CLI fallback archives never 404; `publish-npm`
 # publishes the platform packages and `@tinybrowser/wasm`, waits until the
-# platform packages are visible on npm, and then publishes `tinybrowser` last,
-# all after `gh release create` has made the fallback archives downloadable, so
-# `npm install tinybrowser` never resolves a missing optionalDependency and
-# `npx tinybrowser` never hits a 404. Publishing uses npm Trusted Publishing
-# (OIDC) only.
-# After npm publishes `@tinybrowser/wasm`, `deploy-executor` deploys
+# platform packages are visible on npm, and then publishes `tinybrowser` last
+# via npm Trusted Publishing (OIDC); `publish-executor` then deploys
 # `apps/executor` to hosted Executor (when `EXECUTOR_ACCESS_TOKEN` is set).
 #
 # `workflow_dispatch` builds and uploads the artifacts without publishing, so
@@ -92,17 +89,6 @@ jobs:
           echo "version=$workspace_version" >> "$GITHUB_OUTPUT"
           echo "tag=v$workspace_version" >> "$GITHUB_OUTPUT"
           echo "releasing v$workspace_version"
-      - name: Licenses match the repository root
-        run: |
-          set -euo pipefail
-          for file in LICENSE NOTICE CREDITS.md; do
-            for package in cli wasm; do
-              if ! cmp -s "$file" "packages/$package/$file"; then
-                echo "::error::packages/$package/$file differs from $file"
-                exit 1
-              fi
-            done
-          done
 
   linux-x86_64:
     name: linux-x86_64 (static musl)
@@ -748,8 +734,8 @@ jobs:
             dom/nodes/Node-appendChild.html \
             --processes 2
 
-  publish:
-    name: publish
+  publish-github:
+    name: publish github
     needs: [verify, linux-x86_64, macos-aarch64, windows-x86_64, android-aarch64, wasm32-wasip2, smoke]
     # A tag *push* publishes; workflow_dispatch stays a dry run even when it
     # was dispatched on a tag ref.
@@ -842,8 +828,8 @@ jobs:
 
   publish-npm:
     name: publish npm
-    needs: [verify, publish, npm-packages]
-    # After `publish`: when the matching platform package is not installed,
+    needs: [verify, publish-github, npm-packages]
+    # After `publish-github`: when the matching platform package is not installed,
     # `npx tinybrowser` still falls back to the GitHub release archive, so no
     # npm package may exist before that asset does.
     # A tag *push* publishes; workflow_dispatch stays a dry run.
@@ -943,8 +929,8 @@ jobs:
           # missing optionalDependency.
           publish_tarball "npm-artifacts/tinybrowser-${VERSION}.tgz"
 
-  deploy-executor:
-    name: deploy executor app
+  publish-executor:
+    name: publish executor
     needs: [verify, publish-npm]
     if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-24.04

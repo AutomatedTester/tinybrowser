@@ -207,4 +207,7 @@ execFileSync(tsc, ["-p", join(PACKAGE_DIR, "tsconfig.build.json")], {
   stdio: "inherit",
   cwd: PACKAGE_DIR,
 });
+for (const file of ["LICENSE", "NOTICE", "CREDITS.md"]) {
+  cpSync(join(REPO_DIR, file), join(PACKAGE_DIR, file));
+}
 console.log(`build-wasm: ready in ${DIST_DIR}`);

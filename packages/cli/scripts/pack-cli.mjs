@@ -21,6 +21,7 @@ const PACKAGE_JSON_PATH = fileURLToPath(
   new URL("../package.json", import.meta.url),
 );
 const PACKAGE_DIR = dirname(PACKAGE_JSON_PATH);
+const REPO_DIR = resolve(PACKAGE_DIR, "../..");
 const SHARED_FILES = ["LICENSE", "NOTICE", "CREDITS.md"];
 const PLATFORM_FILES = ["bin/", "README.md", ...SHARED_FILES];
 const USAGE = "usage: pack-cli.mjs --binaries-dir <dir> --out-dir <dir>";
@@ -74,7 +75,7 @@ async function binaryPathFor(binariesDir, target) {
 
 async function copySharedFiles(destination) {
   for (const file of SHARED_FILES) {
-    await copyFile(join(PACKAGE_DIR, file), join(destination, file));
+    await copyFile(join(REPO_DIR, file), join(destination, file));
   }
 }
 

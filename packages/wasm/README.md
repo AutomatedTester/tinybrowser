@@ -296,7 +296,10 @@ fetch, a global, or a choice about the environment does not belong here.
 
 ## License and credits
 
-MIT. See [LICENSE](LICENSE), [NOTICE](NOTICE), and [CREDITS.md](CREDITS.md).
+MIT. See
+[LICENSE](https://github.com/tinybrowser-dev/tinybrowser/blob/main/LICENSE),
+[NOTICE](https://github.com/tinybrowser-dev/tinybrowser/blob/main/NOTICE), and
+[CREDITS.md](https://github.com/tinybrowser-dev/tinybrowser/blob/main/CREDITS.md).
 The source lives at
 [tinybrowser-dev/tinybrowser](https://github.com/tinybrowser-dev/tinybrowser),
 and the project site is <https://tinybrowser.ericc.ch>.
