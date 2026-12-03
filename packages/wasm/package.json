@@ -1,6 +1,6 @@
 {
   "name": "@tinybrowser/wasm",
-  "version": "0.0.11",
+  "version": "0.0.12",
   "description": "Explicit JavaScript driver for the tinybrowser WebAssembly component",
   "license": "MIT",
   "publishConfig": {
