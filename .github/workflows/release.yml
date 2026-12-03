@@ -454,6 +454,40 @@ jobs:
             echo "**Full diff**: https://github.com/$REPO/compare/$prev...$TAG"
           } > release-notes.md
           cat release-notes.md
+      - name: Measure the unpacked binaries
+        # Compressed asset sizes understate what a user downloads, so the site quotes
+        # the largest binary, measured inside the archives and published beside them.
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          {
+            echo "{"
+            first=1
+            for archive in dist/*.tar.gz dist/*.zip; do
+              [ -e "$archive" ] || continue
+              unpacked="$(mktemp -d)"
+              case "$archive" in
+                *.zip) unzip -q "$archive" -d "$unpacked" ;;
+                *) tar -xzf "$archive" -C "$unpacked" ;;
+              esac
+              binary="$(find "$unpacked" -type f \( -name tinybrowser -o -name tinybrowser.exe \) -print -quit)"
+              if [ -z "$binary" ]; then
+                rm -rf "$unpacked"
+                continue
+              fi
+              name="$(basename "$archive")"
+              name="${name%.tar.gz}"
+              name="${name%.zip}"
+              [ "$first" -eq 1 ] || echo ","
+              first=0
+              printf '  "%s": %s' "${name#tinybrowser-${VERSION}-}" "$(stat -c %s "$binary")"
+              rm -rf "$unpacked"
+            done
+            echo
+            echo "}"
+          } > dist/sizes.json
+          cat dist/sizes.json
       - name: Release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -463,6 +497,6 @@ jobs:
           cat dist/sha256sums.txt
           gh release create "${{ needs.verify.outputs.tag }}" \
             --repo "${{ github.repository }}" \
-            dist/*.tar.gz dist/*.zip dist/sha256sums.txt \
+            dist/*.tar.gz dist/*.zip dist/sha256sums.txt dist/sizes.json \
             --title "tinybrowser ${{ needs.verify.outputs.version }}" \
             --notes-file release-notes.md

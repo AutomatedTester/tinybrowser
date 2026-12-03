@@ -3,15 +3,17 @@ import "@fontsource-variable/plus-jakarta-sans/wght.css"
 import "@fontsource-variable/jetbrains-mono/wght.css"
 import sans from "@fontsource-variable/plus-jakarta-sans/files/plus-jakarta-sans-latin-wght-normal.woff2"
 import "@/styles/main.css"
+import { binarySizeMb } from "@/lib/release"
 
 interface Props {
   title: string
   description?: string
 }
 
+const sizeMb = await binarySizeMb()
 const {
   title,
-  description = "An experimental headless browser for AI agents in a single ~19 MB Rust binary.",
+  description = `An experimental headless browser for AI agents in a single ~${sizeMb} MB Rust binary.`,
 } = Astro.props
 
 const canonical = new URL(Astro.url.pathname, Astro.site)

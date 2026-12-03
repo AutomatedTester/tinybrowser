@@ -2,10 +2,12 @@
 import AgentReviews from "@/components/AgentReviews.astro"
 import Base from "@/layouts/Base.astro"
 import { formatPercent, subtestPercent, testPercent } from "@/lib/record"
+import { binarySizeMb } from "@/lib/release"
 import { loadWptSnapshot } from "@/lib/wpt-results"
 
 export const prerender = true
 
+const sizeMb = await binarySizeMb()
 const { latest } = loadWptSnapshot()
 const wptSubtests = latest ? subtestPercent(latest.totals) : null
 const wptFiles = latest ? testPercent(latest.totals) : null
@@ -30,7 +32,7 @@ const agentPrompt = `Install tinybrowser and set it up for browser automation:
 
 <Base
   title="tinybrowser"
-  description="A headless web browser for AI agents and automated tools in a single ~19 MB Rust binary."
+  description={`A headless web browser for AI agents and automated tools in a single ~${sizeMb} MB Rust binary.`}
 >
   <section class="home">
     <h1>tinybrowser</h1>
@@ -41,7 +43,7 @@ const agentPrompt = `Install tinybrowser and set it up for browser automation:
 
   <section class="hook-section">
     <p class="hook">
-      tinybrowser is an experimental headless browser in a single ~19 MB Rust binary.
+      tinybrowser is an experimental headless browser in a single ~{sizeMb} MB Rust binary.
       {wptSubtests !== null && wptFiles !== null ? (
         <>
           {" "}
