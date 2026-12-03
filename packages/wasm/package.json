@@ -1,6 +1,6 @@
 {
   "name": "@tinybrowser/wasm",
-  "version": "0.0.10",
+  "version": "0.0.11",
   "description": "Explicit JavaScript driver for the tinybrowser WebAssembly component",
   "license": "MIT",
   "repository": {
@@ -55,6 +55,18 @@
       "default": "./dist/wasm/tinybrowser.core2.wasm"
     },
     "./core3.wasm": {
+      "types": "./dist/wasm/tinybrowser.core3.wasm.d.ts",
+      "default": "./dist/wasm/tinybrowser.core3.wasm"
+    },
+    "./dist/wasm/tinybrowser.core.wasm": {
+      "types": "./dist/wasm/tinybrowser.core.wasm.d.ts",
+      "default": "./dist/wasm/tinybrowser.core.wasm"
+    },
+    "./dist/wasm/tinybrowser.core2.wasm": {
+      "types": "./dist/wasm/tinybrowser.core2.wasm.d.ts",
+      "default": "./dist/wasm/tinybrowser.core2.wasm"
+    },
+    "./dist/wasm/tinybrowser.core3.wasm": {
       "types": "./dist/wasm/tinybrowser.core3.wasm.d.ts",
       "default": "./dist/wasm/tinybrowser.core3.wasm"
     },

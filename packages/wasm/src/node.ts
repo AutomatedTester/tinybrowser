@@ -2,15 +2,15 @@ import { readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { createFetchTransport } from "./transport";
+import { createFetchTransport } from "./transport.js";
 import type {
   FetchLike,
   FetchTransportOptions,
   Transport,
-} from "./transport";
-import type { CoreModuleLoader } from "./types";
-import { createMinimalWasi } from "./wasi";
-import type { MinimalWasiOptions, WasiImports } from "./wasi";
+} from "./transport.js";
+import type { CoreModuleLoader } from "./types.js";
+import { createMinimalWasi } from "./wasi.js";
+import type { MinimalWasiOptions, WasiImports } from "./wasi.js";
 
 export async function loadNodeWasmModule(
   source: string | URL,

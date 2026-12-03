@@ -1,14 +1,14 @@
-import { createTinyBrowser, TinyBrowser } from "./driver";
-import type { TinyBrowserOptions } from "./driver";
-import { createFetchTransport } from "./transport";
+import { createTinyBrowser, TinyBrowser } from "./driver.js";
+import type { TinyBrowserOptions } from "./driver.js";
+import { createFetchTransport } from "./transport.js";
 import type {
   FetchLike,
   FetchTransportOptions,
   Transport,
-} from "./transport";
-import type { CoreModuleLoader } from "./types";
-import { createMinimalWasi } from "./wasi";
-import type { MinimalWasiOptions, WasiImports } from "./wasi";
+} from "./transport.js";
+import type { CoreModuleLoader } from "./types.js";
+import { createMinimalWasi } from "./wasi.js";
+import type { MinimalWasiOptions, WasiImports } from "./wasi.js";
 
 export const CORE_MODULE_NAMES = {
   core: "tinybrowser.core.wasm",

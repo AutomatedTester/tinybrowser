@@ -5,6 +5,6 @@
   "type": "module",
   "dependencies": {
     "apps": "0.0.1-beta.148",
-    "@tinybrowser/wasm": "^0.0.10"
+    "@tinybrowser/wasm": "^0.0.11"
   }
 }

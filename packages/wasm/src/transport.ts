@@ -1,4 +1,4 @@
-import { decodeHopFrame, encodeBase64 } from "./hop-wire";
+import { decodeHopFrame, encodeBase64 } from "./hop-wire.js";
 import type {
   FetchError,
   FetchHeader,
@@ -6,7 +6,7 @@ import type {
   FetchRequest,
   FetchResponse,
   RawEngine,
-} from "./types";
+} from "./types.js";
 
 export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
 

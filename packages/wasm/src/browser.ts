@@ -1,8 +1,8 @@
-import { createProxyTransport } from "./transport";
-import type { FetchLike, ProxyTransportOptions } from "./transport";
-import type { CoreModuleLoader } from "./types";
-import { createMinimalWasi } from "./wasi";
-import type { MinimalWasiOptions, WasiImports } from "./wasi";
+import { createProxyTransport } from "./transport.js";
+import type { FetchLike, ProxyTransportOptions } from "./transport.js";
+import type { CoreModuleLoader } from "./types.js";
+import { createMinimalWasi } from "./wasi.js";
+import type { MinimalWasiOptions, WasiImports } from "./wasi.js";
 
 export { createProxyTransport };
 export type { ProxyTransportOptions };

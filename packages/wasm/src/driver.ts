@@ -5,8 +5,8 @@ import {
   storageStateToWit,
   tabStateFromWit,
   tabStateToWit,
-} from "./state";
-import { BrowserDisposedError } from "./types";
+} from "./state.js";
+import { BrowserDisposedError } from "./types.js";
 import type {
   BudgetOptions,
   CoreModuleLoader,
@@ -25,11 +25,11 @@ import type {
   StorageState,
   TabState,
   WaitUntil,
-} from "./types";
-import { HostBridge } from "./transport";
-import type { Transport } from "./transport";
-import { createMinimalWasi } from "./wasi";
-import type { WasiImports } from "./wasi";
+} from "./types.js";
+import { HostBridge } from "./transport.js";
+import type { Transport } from "./transport.js";
+import { createMinimalWasi } from "./wasi.js";
+import type { WasiImports } from "./wasi.js";
 
 export const HOST_INTERFACE = "tinybrowser:browser/host";
 

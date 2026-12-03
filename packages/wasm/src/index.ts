@@ -40,11 +40,11 @@ export type {
   WitStorageEntry,
   WitStorageState,
   WitTabState,
-} from "./types";
+} from "./types.js";
 export {
   BrowserDisposedError,
   StateConversionError,
-} from "./types";
+} from "./types.js";
 
 export {
   cookieFromWit,
@@ -57,7 +57,7 @@ export {
   storageStateToWit,
   tabStateFromWit,
   tabStateToWit,
-} from "./state";
+} from "./state.js";
 
 export {
   BrowserContext,
@@ -66,15 +66,15 @@ export {
   DEFAULT_NAVIGATION_BUDGET,
   HOST_INTERFACE,
   TinyBrowser,
-} from "./driver";
+} from "./driver.js";
 export type {
   CreateContextOptions,
   IdleOptions,
   NavigationOptions,
   TinyBrowserOptions,
-} from "./driver";
+} from "./driver.js";
 
-export { createFetchTransport, HostBridge } from "./transport";
+export { createFetchTransport, HostBridge } from "./transport.js";
 export type {
   FetchLike,
   FetchTransportOptions,
@@ -82,7 +82,7 @@ export type {
   HopSettledInfo,
   HostBridgeOptions,
   Transport,
-} from "./transport";
+} from "./transport.js";
 
-export { createMinimalWasi, WASI_IMPORT_NAMES, WasiExitError } from "./wasi";
-export type { MinimalWasiOptions, WasiImports } from "./wasi";
+export { createMinimalWasi, WASI_IMPORT_NAMES, WasiExitError } from "./wasi.js";
+export type { MinimalWasiOptions, WasiImports } from "./wasi.js";

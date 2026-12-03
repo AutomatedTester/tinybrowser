@@ -1,4 +1,4 @@
-import { StateConversionError } from "./types";
+import { StateConversionError } from "./types.js";
 import type {
   HistoryEntry,
   IndexedDbOrigin,
@@ -16,7 +16,7 @@ import type {
   WitStorageEntry,
   WitStorageState,
   WitTabState,
-} from "./types";
+} from "./types.js";
 
 type JsonObject = Record<string, unknown>;
 

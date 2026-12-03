@@ -287,7 +287,7 @@ dependencies = [
 
 [[package]]
 name = "browser"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "dial",
  "landlock",
@@ -386,7 +386,7 @@ dependencies = [
 
 [[package]]
 name = "cdp"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "base64",
  "browser",
@@ -494,7 +494,7 @@ dependencies = [
 
 [[package]]
 name = "cookies"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "brotli",
  "brotli-decompressor",
@@ -696,7 +696,7 @@ dependencies = [
 
 [[package]]
 name = "dial"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "base64",
  "bytes",
@@ -741,7 +741,7 @@ dependencies = [
 
 [[package]]
 name = "dom"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "blitz-dom",
  "blitz-html",
@@ -815,7 +815,7 @@ dependencies = [
 
 [[package]]
 name = "enumerated"
-version = "0.0.10"
+version = "0.0.11"
 
 [[package]]
 name = "enumflags2"
@@ -1821,7 +1821,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "logging"
-version = "0.0.10"
+version = "0.0.11"
 
 [[package]]
 name = "macro-string"
@@ -1949,7 +1949,7 @@ dependencies = [
 
 [[package]]
 name = "net"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "async-compression",
  "base64",
@@ -2761,7 +2761,7 @@ dependencies = [
 
 [[package]]
 name = "renderer"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "anyrender",
  "anyrender_svg",
@@ -2948,7 +2948,7 @@ dependencies = [
 
 [[package]]
 name = "secure-context"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "url",
 ]
@@ -3062,7 +3062,7 @@ dependencies = [
 
 [[package]]
 name = "server"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "base64",
  "bytes",
@@ -3599,7 +3599,7 @@ dependencies = [
 
 [[package]]
 name = "tinybrowser"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "browser",
  "cdp",
@@ -3618,7 +3618,7 @@ dependencies = [
 
 [[package]]
 name = "tinybrowser-wasm"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "bytes",
  "dial",
@@ -4104,7 +4104,7 @@ dependencies = [
 
 [[package]]
 name = "webdriver"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "base64",
  "browser",
@@ -4122,7 +4122,7 @@ dependencies = [
 
 [[package]]
 name = "webidl-bindgen"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "oxc_allocator",
  "oxc_ast",
@@ -4138,7 +4138,7 @@ dependencies = [
 
 [[package]]
 name = "webstorage"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "getrandom",
  "serde",
@@ -4388,7 +4388,7 @@ dependencies = [
 
 [[package]]
 name = "wpt-fast"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "rquickjs",
  "wpt-report",
@@ -4396,7 +4396,7 @@ dependencies = [
 
 [[package]]
 name = "wpt-harness"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "bytes",
  "cookies",
@@ -4416,7 +4416,7 @@ dependencies = [
 
 [[package]]
 name = "wpt-report"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "flate2",
  "serde",
