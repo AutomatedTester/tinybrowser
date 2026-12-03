@@ -56,10 +56,13 @@ pub fn serve(sandbox: RendererSandbox) -> io::Result<()> {
             return Err(error);
         }
     };
-    let writer = runtime.block_on(serve_async(input, output));
+    let (reader, writer) = runtime.block_on(serve_async(input, output));
     writer
         .join()
-        .map_err(|_| io::Error::other("writer panicked"))?
+        .map_err(|_| io::Error::other("writer panicked"))??;
+    reader
+        .join()
+        .map_err(|_| io::Error::other("reader panicked"))?
 }
 
 fn send_startup_failed(output: &mut Box<dyn Write + Send>, message: &str) {
@@ -73,7 +76,10 @@ fn send_startup_failed(output: &mut Box<dyn Write + Send>, message: &str) {
 async fn serve_async(
     input: Box<dyn Read + Send>,
     output: Box<dyn Write + Send>,
-) -> thread::JoinHandle<io::Result<()>> {
+) -> (
+    thread::JoinHandle<io::Result<()>>,
+    thread::JoinHandle<io::Result<()>>,
+) {
     let (command_tx, command_rx) = exchange::pair(INBOX_CAPACITY, INBOX_CAPACITY);
     let (out_tx, out_rx) = exchange::blocking_pair(OUTBOX_CONTROL_CAPACITY, OUTBOX_DATA_CAPACITY);
     let stop = Arc::new(Stop::new());
@@ -97,18 +103,18 @@ async fn serve_async(
     let reader_client = Arc::clone(&client);
     let reader_stop = Arc::clone(&stop);
     let reader_wake = Arc::clone(&wake);
-    thread::spawn(move || {
+    let reader = thread::spawn(move || {
         read_messages(
             input,
             &command_tx,
             &reader_client,
             &reader_stop,
             &reader_wake,
-        );
+        )
     });
     session::run(command_rx, &out_tx, client, &stop, Arc::clone(&wake)).await;
     drop(out_tx);
-    writer
+    (reader, writer)
 }
 
 #[cfg(unix)]
@@ -137,15 +143,17 @@ fn read_messages(
     client: &Arc<ServiceClient>,
     stop: &Arc<Stop>,
     wake: &Arc<Notify>,
-) {
+) -> io::Result<()> {
     let mut buffer = Vec::new();
     let mut greeted = false;
+    let mut status = Ok(());
     loop {
         let frame = match read_frame(&mut input, &mut buffer) {
             Ok(Some(frame)) => frame,
             Ok(None) => break,
             Err(error) => {
                 logging::error!(target: "renderer::ipc", "bad host message: {error}");
+                status = Err(error);
                 break;
             }
         };
@@ -196,6 +204,7 @@ fn read_messages(
     wake.notify_one();
     client.close();
     let _result = command_tx.try_send(Frame::Notify(HostNotice::Shutdown));
+    status
 }
 
 fn route_message(

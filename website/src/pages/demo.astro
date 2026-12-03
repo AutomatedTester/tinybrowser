@@ -1,8 +1,9 @@
 ---
 import { existsSync, readFileSync } from "node:fs"
-import { fileURLToPath } from "node:url"
+import { join } from "node:path"
 
 import Base from "@/layouts/Base.astro"
+import { WASM_PUBLIC_DIR } from "@/lib/env"
 
 export const prerender = true
 
@@ -18,7 +19,7 @@ const DEFAULT_WASM_MANIFEST: WasmManifest = {
   coreWasm: "tinybrowser.core.wasm",
 }
 
-const manifestPath = fileURLToPath(new URL("../../public/wasm/manifest.json", import.meta.url))
+const manifestPath = join(WASM_PUBLIC_DIR, "manifest.json")
 const manifest: WasmManifest = existsSync(manifestPath)
   ? (JSON.parse(readFileSync(manifestPath, "utf8")) as WasmManifest)
   : DEFAULT_WASM_MANIFEST
