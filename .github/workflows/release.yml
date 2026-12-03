@@ -716,7 +716,7 @@ jobs:
     env:
       EXECUTOR_ACCESS_TOKEN: ${{ secrets.EXECUTOR_ACCESS_TOKEN }}
       EXECUTOR_HOST: ${{ vars.EXECUTOR_HOST || 'https://api.executor.sh' }}
-      EXECUTOR_ORGANIZATION: ${{ vars.EXECUTOR_ORGANIZATION || 'erick' }}
+      EXECUTOR_ORGANIZATION: ${{ vars.EXECUTOR_ORGANIZATION || '15a1e0f5-3c74-4d88-ae22-f209a6647feb' }}
       EXECUTOR_APP_ID: ${{ vars.EXECUTOR_APP_ID || 'app_17d4e2bc-664e-40e7-9e24-cbf7de69d810' }}
       VERSION: ${{ needs.verify.outputs.version }}
     steps:
