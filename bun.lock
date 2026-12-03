@@ -9,7 +9,7 @@
       "name": "@erick.executor.community/tinybrowser",
       "version": "0.1.0",
       "dependencies": {
-        "@tinybrowser/wasm": "^0.0.12",
+        "@tinybrowser/wasm": "^0.0.13",
         "apps": "0.0.1-beta.148",
       },
       "devDependencies": {
@@ -46,14 +46,14 @@
     },
     "packages/cli": {
       "name": "tinybrowser",
-      "version": "0.0.12",
+      "version": "0.0.13",
       "bin": {
         "tinybrowser": "bin/tinybrowser.mjs",
       },
     },
     "packages/wasm": {
       "name": "@tinybrowser/wasm",
-      "version": "0.0.12",
+      "version": "0.0.13",
       "devDependencies": {
         "@bytecodealliance/jco": "^1.42.0",
         "binaryen": "^132.0.0",
