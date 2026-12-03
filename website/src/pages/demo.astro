@@ -1,14 +1,50 @@
 ---
+import { existsSync, readFileSync } from "node:fs"
+import { fileURLToPath } from "node:url"
+
 import Base from "@/layouts/Base.astro"
 
 export const prerender = true
+
+interface WasmManifest {
+  entry: string
+  host: string
+  coreWasm: string
+}
+
+const DEFAULT_WASM_MANIFEST: WasmManifest = {
+  entry: "tinybrowser.js",
+  host: "host.js",
+  coreWasm: "tinybrowser.core.wasm",
+}
+
+const manifestPath = fileURLToPath(new URL("../../public/wasm/manifest.json", import.meta.url))
+const manifest: WasmManifest = existsSync(manifestPath)
+  ? (JSON.parse(readFileSync(manifestPath, "utf8")) as WasmManifest)
+  : DEFAULT_WASM_MANIFEST
 ---
 
 <Base
   title="Demo · tinybrowser"
   description="tinybrowser compiled to WebAssembly, running in this tab."
 >
-  <div id="demo-root">
+  <Fragment slot="head">
+    <link rel="modulepreload" href={`/wasm/${manifest.entry}`} />
+    <link rel="modulepreload" href={`/wasm/${manifest.host}`} />
+    <link
+      rel="preload"
+      as="fetch"
+      type="application/wasm"
+      href={`/wasm/${manifest.coreWasm}`}
+      crossorigin
+    />
+  </Fragment>
+  <div
+    id="demo-root"
+    data-wasm-entry={manifest.entry}
+    data-wasm-host={manifest.host}
+    data-wasm-core={manifest.coreWasm}
+  >
     <div class="page-head">
       <h1 class="page-title">Demo</h1>
       <p class="run-meta">initializing…</p>

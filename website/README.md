@@ -33,15 +33,20 @@ edits.
 commands, then Alchemy builds Astro with its Cloudflare adapter and deploys the
 Worker + static assets.
 
-| script             | what it does                                                     |
-| ------------------ | ---------------------------------------------------------------- |
-| `contrast`         | validates the token pairs in `src/styles/themes.css`             |
-| `typecheck`        | `astro sync` + `tsc --noEmit`                                    |
-| `lint`             | oxlint                                                           |
-| `format`           | oxfmt in check mode. `format:fix` writes                         |
-| `sync:wpt-results` | copies or fetches WPT results into `public/wpt/data`             |
-| `build:wasm`       | transpiles `tinybrowser_wasm.wasm` with `jco` into `public/wasm` |
-| `build`            | syncs WPT results and builds Wasm assets into `public/`          |
+| script             | what it does                                                      |
+| ------------------ | ----------------------------------------------------------------- |
+| `contrast`         | validates the token pairs in `src/styles/themes.css`              |
+| `typecheck`        | `astro sync` + `tsc --noEmit`                                     |
+| `lint`             | oxlint                                                            |
+| `format`           | oxfmt in check mode. `format:fix` writes                          |
+| `sync:wpt-results` | copies or fetches WPT results into `public/wpt/data`              |
+| `build:wasm`       | optimizes, transpiles, and bundles Wasm assets into `public/wasm` |
+| `build`            | syncs WPT results and builds Wasm assets into `public/`           |
+
+`build:wasm` runs Binaryen `-O2` by default (about a minute). Set
+`WASM_OPT_LEVEL=none` while iterating, or `WASM_OPT_LEVEL=-Oz` to trade speed for
+a smaller core. The emitted filenames are content-hashed and described by
+`public/wasm/manifest.json`, so `/wasm/*` is cached as immutable.
 
 `@/` is the only path alias. It points at `src/`. Everything else is a
 relative import.

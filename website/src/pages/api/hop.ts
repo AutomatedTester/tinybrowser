@@ -3,10 +3,15 @@
  * `fetch` cannot set `Cookie`, read `Set-Cookie`, or return raw 3xx hops, so
  * this Worker endpoint moves the bytes for a single hop while the Rust fetch
  * core inside Wasm owns redirects, cookies, CORS, and `Sec-Fetch-*`.
+ *
+ * Responses use the binary frame in `@/lib/hop-wire` (metadata JSON header +
+ * raw body) so the main thread never allocates a base64 string or a 21 MiB
+ * JSON document for a 16 MiB response.
  */
-import type { APIRoute } from "astro"
+import type { APIContext, APIRoute } from "astro"
 
 import { handleDemoFixture } from "@/lib/demo-fixtures"
+import { encodeHopFrame, type HopFrameMetadata, type HopResponseMetadata } from "@/lib/hop-wire"
 
 export const prerender = false
 
@@ -19,14 +24,9 @@ interface HopRequest {
   maxBodyBytes: number
 }
 
-type HopOutcome =
-  | {
-      status: number
-      http2: boolean
-      headers: Array<[string, string]>
-      body: string
-    }
-  | { error: "dns" | "connect" | "tls" | "timeout" | "limit" | "queue-full" }
+type HopError = "dns" | "connect" | "tls" | "timeout" | "limit" | "queue-full"
+
+type SerializedHop = { metadata: HopResponseMetadata; body: Uint8Array } | { error: HopError }
 
 const ALLOWED_METHODS = new Set(["GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"])
 const STRIPPED_REQUEST_HEADERS = new Set([
@@ -40,12 +40,14 @@ const STRIPPED_REQUEST_HEADERS = new Set([
 const MAX_WORKER_BODY_BYTES = 4 * 1024 * 1024
 const DEFAULT_TIMEOUT_MS = 10_000
 const MAX_TIMEOUT_MS = 15_000
+const CACHE_TTL_SECONDS = 300
+const CACHE_TTL_404_SECONDS = 60
 
-export const POST: APIRoute = ({ request, url }) => handleHop(request, url)
+export const POST: APIRoute = (context) => handleHop(context)
 
 export const ALL: APIRoute = () => new Response("method not allowed", { status: 405 })
 
-async function handleHop(request: Request, requestUrl: URL): Promise<Response> {
+async function handleHop({ request, url: requestUrl }: APIContext): Promise<Response> {
   if (request.headers.get("origin") !== requestUrl.origin) {
     return new Response("forbidden", { status: 403 })
   }
@@ -64,12 +66,12 @@ async function handleHop(request: Request, requestUrl: URL): Promise<Response> {
 
   const method = typeof hop.method === "string" ? hop.method.toUpperCase() : ""
   if (!ALLOWED_METHODS.has(method)) {
-    return Response.json({ error: "connect" } satisfies HopOutcome)
+    return frameHop({ error: "connect" }, new Uint8Array(0), "no-store")
   }
 
   const target = URL.parse(hop.url)
   if (!target || (target.protocol !== "http:" && target.protocol !== "https:")) {
-    return Response.json({ error: "connect" } satisfies HopOutcome)
+    return frameHop({ error: "connect" }, new Uint8Array(0), "no-store")
   }
 
   // Serve same-origin `/api/demo/*` fixtures directly in-worker so the demo
@@ -78,11 +80,15 @@ async function handleHop(request: Request, requestUrl: URL): Promise<Response> {
     const cookie = findHeader(hop.headers, "cookie")
     const name = target.pathname.slice("/api/demo/".length)
     const fixture = handleDemoFixture(name, cookie, target.searchParams)
-    return serializeResponse(fixture, MAX_WORKER_BODY_BYTES, false)
+    const serialized = await serializeResponse(fixture, MAX_WORKER_BODY_BYTES, false)
+    if ("error" in serialized) {
+      return frameHop({ error: serialized.error }, new Uint8Array(0), "no-store")
+    }
+    return frameHop(serialized.metadata, serialized.body, "no-store")
   }
 
   if (target.origin === requestUrl.origin || isBlockedHost(target)) {
-    return Response.json({ error: "connect" } satisfies HopOutcome)
+    return frameHop({ error: "connect" }, new Uint8Array(0), "no-store")
   }
 
   const headers = new Headers()
@@ -103,7 +109,7 @@ async function handleHop(request: Request, requestUrl: URL): Promise<Response> {
       return new Response("bad hop request", { status: 400 })
     }
     if (hop.body.length > maxEncodedBodyChars) {
-      return Response.json({ error: "limit" } satisfies HopOutcome)
+      return frameHop({ error: "limit" }, new Uint8Array(0), "no-store")
     }
     try {
       body = Uint8Array.fromBase64(hop.body)
@@ -111,7 +117,7 @@ async function handleHop(request: Request, requestUrl: URL): Promise<Response> {
       return new Response("bad hop request", { status: 400 })
     }
     if (body.byteLength > MAX_WORKER_BODY_BYTES) {
-      return Response.json({ error: "limit" } satisfies HopOutcome)
+      return frameHop({ error: "limit" }, new Uint8Array(0), "no-store")
     }
   }
   const limit = Math.min(
@@ -127,6 +133,27 @@ async function handleHop(request: Request, requestUrl: URL): Promise<Response> {
     MAX_TIMEOUT_MS,
   )
 
+  const publicGet =
+    method === "GET" &&
+    findHeader(hop.headers, "cookie") === null &&
+    findHeader(hop.headers, "authorization") === null
+  const cache = publicGet ? edgeCache() : null
+  const cacheKey = publicGet
+    ? hopCacheKey(requestUrl, target.href, findHeader(hop.headers, "accept"))
+    : null
+  if (cache !== null && cacheKey !== null) {
+    const cached = await matchEdgeCache(cache, cacheKey)
+    if (cached !== null) {
+      const cachedBodyBytes = Number(cached.headers.get("x-tb-body-bytes") ?? "0")
+      if (cachedBodyBytes <= limit) {
+        const headers = new Headers(cached.headers)
+        headers.set("cache-control", "no-store")
+        return new Response(cached.body, { status: cached.status, headers })
+      }
+      return frameHop({ error: "limit" }, new Uint8Array(0), "no-store")
+    }
+  }
+
   const signal = AbortSignal.timeout(timeoutMs)
   try {
     const upstream = await fetch(target.href, {
@@ -136,12 +163,79 @@ async function handleHop(request: Request, requestUrl: URL): Promise<Response> {
       redirect: "manual",
       signal,
     })
-    return await serializeResponse(upstream, limit, true)
+    const upstreamCacheControl = upstream.headers.get("cache-control")?.toLowerCase() ?? ""
+    const statusCacheable =
+      (upstream.status >= 200 && upstream.status <= 299) || upstream.status === 404
+    const cacheable =
+      publicGet &&
+      statusCacheable &&
+      !upstream.headers.has("set-cookie") &&
+      !upstreamCacheControl.includes("private") &&
+      !upstreamCacheControl.includes("no-store") &&
+      !upstreamCacheControl.includes("no-cache")
+    const serialized = await serializeResponse(upstream, limit, true)
+    if ("error" in serialized) {
+      return frameHop({ error: serialized.error }, new Uint8Array(0), "no-store")
+    }
+    const framed = encodeHopFrame(serialized.metadata, serialized.body)
+    if (cacheable && cache !== null && cacheKey !== null) {
+      const ttl = upstream.status === 404 ? CACHE_TTL_404_SECONDS : CACHE_TTL_SECONDS
+      try {
+        await cache.put(
+          cacheKey,
+          hopResponse(framed, serialized.body.byteLength, `public, max-age=${ttl}`),
+        )
+      } catch {
+        // Edge caching is best effort; workerd dev and private responses can reject it.
+      }
+    }
+    return hopResponse(framed, serialized.body.byteLength, "no-store")
   } catch (error: unknown) {
     if (signal.aborted) {
-      return Response.json({ error: "timeout" } satisfies HopOutcome)
+      return frameHop({ error: "timeout" }, new Uint8Array(0), "no-store")
     }
-    return Response.json({ error: classifyError(error) } satisfies HopOutcome)
+    return frameHop({ error: classifyError(error) }, new Uint8Array(0), "no-store")
+  }
+}
+
+function frameHop(metadata: HopFrameMetadata, body: Uint8Array, cacheControl: string): Response {
+  return hopResponse(encodeHopFrame(metadata, body), body.byteLength, cacheControl)
+}
+
+function hopResponse(
+  framed: Uint8Array<ArrayBuffer>,
+  bodyBytes: number,
+  cacheControl: string,
+): Response {
+  return new Response(framed, {
+    status: 200,
+    headers: {
+      "content-type": "application/octet-stream",
+      "content-length": String(framed.byteLength),
+      "cache-control": cacheControl,
+      "x-tb-body-bytes": String(bodyBytes),
+    },
+  })
+}
+
+function edgeCache(): Cache | null {
+  const registry = (globalThis as { caches?: { default?: Cache } }).caches
+  return registry?.default ?? null
+}
+
+function hopCacheKey(requestUrl: URL, targetHref: string, accept: string | null): string {
+  const key = new URL("/__tb-hop-cache", requestUrl.origin)
+  key.searchParams.set("v", "2")
+  key.searchParams.set("url", targetHref)
+  key.searchParams.set("accept", accept ?? "")
+  return key.href
+}
+
+async function matchEdgeCache(cache: Cache, key: string): Promise<Response | null> {
+  try {
+    return (await cache.match(key)) ?? null
+  } catch {
+    return null
   }
 }
 
@@ -149,10 +243,10 @@ async function serializeResponse(
   upstream: Response,
   limit: number,
   stripEncoding: boolean,
-): Promise<Response> {
+): Promise<SerializedHop> {
   const bytes = await readBounded(upstream.body, limit)
   if (bytes === null) {
-    return Response.json({ error: "limit" } satisfies HopOutcome)
+    return { error: "limit" }
   }
 
   const headers: Array<[string, string]> = []
@@ -171,12 +265,14 @@ async function serializeResponse(
     headers.push(["set-cookie", cookie])
   }
 
-  return Response.json({
-    status: upstream.status,
-    http2: true,
-    headers,
-    body: bytes.toBase64(),
-  } satisfies HopOutcome)
+  return {
+    metadata: {
+      status: upstream.status,
+      http2: true,
+      headers,
+    },
+    body: bytes,
+  }
 }
 
 async function readBounded(

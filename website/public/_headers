@@ -1,0 +1,10 @@
+# Content-hashed Wasm artifacts can be cached forever; names change on deploy.
+/wasm/*.wasm
+  Cache-Control: public, max-age=31536000, immutable
+
+/wasm/*.js
+  Cache-Control: public, max-age=31536000, immutable
+
+# The manifest points at the current hashed names and must stay fresh.
+/wasm/manifest.json
+  Cache-Control: no-cache

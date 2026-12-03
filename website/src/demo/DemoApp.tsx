@@ -50,7 +50,46 @@ const DEFAULT_CHAOS: ChaosConfig = {
   force500: false,
 }
 
+const PROGRESSIVE_PAINT_INTERVAL_MS = 200
+const POST_MOUNT_SETTLE_MS = 350
+const MAX_IDLE_PUMP_STEPS = 400
+const MAX_PUMP_WALL_CLOCK_MS = 25_000
+const MAX_BLANK_FRAME_HOLD_MS = 2_000
+const PUMP_SLICE_MS = 250
+const MIN_LOAD_TICK_MS = 50
+
+interface WasmManifest {
+  entry: string
+  host: string
+  coreWasm: string
+}
+
+const DEFAULT_WASM_MANIFEST: WasmManifest = {
+  entry: "tinybrowser.js",
+  host: "host.js",
+  coreWasm: "tinybrowser.core.wasm",
+}
+
+function readWasmManifest(): WasmManifest {
+  const root = document.getElementById("demo-root")
+  const entry = root?.dataset.wasmEntry
+  const host = root?.dataset.wasmHost
+  const coreWasm = root?.dataset.wasmCore
+  if (entry !== undefined && host !== undefined && coreWasm !== undefined) {
+    return { entry, host, coreWasm }
+  }
+  return DEFAULT_WASM_MANIFEST
+}
+
 const ariaBool = (value: boolean): "true" | "false" => (value ? "true" : "false")
+
+function documentHasContent(tab: WasmTab): boolean {
+  try {
+    return tab.text().trim().length > 0
+  } catch {
+    return false
+  }
+}
 
 export function DemoApp() {
   const [ready, setReady] = createSignal(false)
@@ -106,9 +145,11 @@ export function DemoApp() {
   let sessionB: SessionState | null = null
   let pinnedInspect: InspectHit | null = null
   let hoverMarkIndex: number | null = null
-  let wake: (() => void) | null = null
   let pumpGeneration = 0
   let diffTimer: ReturnType<typeof setTimeout> | null = null
+  let hopsFrame: number | null = null
+  let viewportFrame: number | null = null
+  const wakeByOwner = new Map<number, () => void>()
   const hopMap = new Map<number, HopEntry>()
 
   function getActiveSession(): SessionState | null {
@@ -125,9 +166,21 @@ export function DemoApp() {
     setHops([])
   }
 
+  function refreshHops(): void {
+    setHops(Array.from(hopMap.values()).reverse())
+  }
+
+  function scheduleHopsUpdate(): void {
+    if (!devtoolsOpen() || hopsFrame !== null) return
+    hopsFrame = requestAnimationFrame(() => {
+      hopsFrame = null
+      refreshHops()
+    })
+  }
+
   function recordHopStart(req: HopStart): void {
     hopMap.set(req.id, { id: req.id, owner: req.owner, method: req.method, url: req.url })
-    setHops(Array.from(hopMap.values()).reverse())
+    scheduleHopsUpdate()
   }
 
   function recordHopSettled(record: HopRecord): void {
@@ -138,7 +191,7 @@ export function DemoApp() {
       url: record.url,
       record,
     })
-    setHops(Array.from(hopMap.values()).reverse())
+    scheduleHopsUpdate()
   }
 
   function redrawPrimaryOverlay(hoverHit: InspectHit | null): void {
@@ -175,15 +228,11 @@ export function DemoApp() {
     setSessionEntries(active.tab.sessionStorage(currentUrl))
   }
 
-  function renderStage(): void {
-    if (!sessionA || !canvasEl || !overlayEl) return
+  function renderStage(refreshPanels = true, deferSession: SessionState | null = null): boolean {
+    if (!sessionA || !canvasEl || !overlayEl) return true
     const width = viewportWidth()
     const mode = stageMode()
-
-    if (diffTimer !== null) {
-      clearTimeout(diffTimer)
-      diffTimer = null
-    }
+    let deferredCommitted = true
 
     const primaryResult = paintCanvas({
       session: sessionA,
@@ -194,9 +243,17 @@ export function DemoApp() {
       isPrimary: true,
       paintDiffEnabled: paintDiffEnabled(),
       onClearDiff: () => redrawPrimaryOverlay(null),
+      deferBlankFrame: deferSession === sessionA,
     })
-    setPrimaryMeta(primaryResult.meta)
-    if (primaryResult.diffTimer) diffTimer = primaryResult.diffTimer
+    if (deferSession === sessionA) deferredCommitted = !primaryResult.skipped
+    if (!primaryResult.skipped) {
+      if (diffTimer !== null) {
+        clearTimeout(diffTimer)
+        diffTimer = null
+      }
+      setPrimaryMeta(primaryResult.meta)
+      if (primaryResult.diffTimer) diffTimer = primaryResult.diffTimer
+    }
 
     if (mode === "dual" && canvasBEl && overlayBEl) {
       setPrimaryTitle(`Desktop ${width}×${VIEWPORT_HEIGHT}`)
@@ -210,8 +267,9 @@ export function DemoApp() {
         isPrimary: false,
         paintDiffEnabled: false,
         onClearDiff: () => {},
+        deferBlankFrame: deferSession === sessionA,
       })
-      setSecondaryMeta(sec.meta)
+      if (!sec.skipped) setSecondaryMeta(sec.meta)
       sessionA.tab.setViewport(width, VIEWPORT_HEIGHT)
     } else if (mode === "split" && sessionB && canvasBEl && overlayBEl) {
       setPrimaryTitle("Session A (isolated jar)")
@@ -225,10 +283,17 @@ export function DemoApp() {
         isPrimary: false,
         paintDiffEnabled: false,
         onClearDiff: () => {},
+        deferBlankFrame: deferSession === sessionB,
       })
-      setSecondaryMeta(sec.meta)
+      if (deferSession === sessionB) deferredCommitted = !sec.skipped
+      if (!sec.skipped) setSecondaryMeta(sec.meta)
     } else {
       setPrimaryTitle("Session A")
+    }
+
+    if (!refreshPanels) {
+      redrawPrimaryOverlay(null)
+      return deferredCommitted
     }
 
     if (marksEnabled() || activeTab() === "agent") {
@@ -237,6 +302,7 @@ export function DemoApp() {
       redrawPrimaryOverlay(null)
     }
     refreshStorageView()
+    return deferredCommitted
   }
 
   function updateInspector(extra?: string): void {
@@ -269,7 +335,29 @@ export function DemoApp() {
     }
   }
 
-  async function pumpSession(session: SessionState, generation: number): Promise<boolean> {
+  async function waitForTurn(owner: number, ms: number): Promise<void> {
+    await new Promise<void>((resolve) => {
+      let settled = false
+      let timer: ReturnType<typeof setTimeout> | null = null
+      const finish = (): void => {
+        if (settled) return
+        settled = true
+        if (timer !== null) clearTimeout(timer)
+        if (wakeByOwner.get(owner) === finish) wakeByOwner.delete(owner)
+        resolve()
+      }
+      const previous = wakeByOwner.get(owner)
+      wakeByOwner.set(owner, finish)
+      timer = setTimeout(finish, ms)
+      previous?.()
+    })
+  }
+
+  async function pumpSession(
+    session: SessionState,
+    generation: number,
+    freshNavigation = false,
+  ): Promise<boolean> {
     if (!host) return false
     if (loopPaused()) {
       setStatus("paused · click Step 1 tick")
@@ -278,12 +366,44 @@ export function DemoApp() {
     }
 
     const started = performance.now()
+    const owner = Number(session.tab.owner())
     let steps = 0
+    let idleSteps = 0
+    let lastInFlight = 0
+    // An interaction pump runs against the already-mounted document, so its
+    // content is valid at once. A fresh navigation must not trust the document
+    // the tab still holds from the previous page.
+    let contentCommitted = !freshNavigation
+    let contentAt: number | null = freshNavigation ? null : started
+    let navigatedSeen = false
+    let loadFired = false
+    let lastPaintAt = 0
+    let painted = false
+
+    const settle = (label: string): boolean => {
+      const elapsed = Math.round(performance.now() - started)
+      const currentUrl = safeRead(() => session.tab.url())
+      if (
+        session === getActiveSession() &&
+        (currentUrl.startsWith("http://") || currentUrl.startsWith("https://"))
+      ) {
+        setUrl(currentUrl)
+      }
+      syncHistoryButtons(session.tab)
+      updateInspector(`${label} · steps: ${steps} (idle ${idleSteps}) · ${elapsed}ms`)
+      renderStage()
+      setStatus(`idle · ${elapsed}ms`)
+      return true
+    }
 
     for (;;) {
       if (generation !== pumpGeneration || loopPaused()) return false
+      const now = performance.now()
+      if (now - started >= MAX_PUMP_WALL_CLOCK_MS) return settle("wall clock")
+
       const delay = session.tab.step()
       steps += 1
+      const steppedAt = performance.now()
 
       const events = safeEvents(session.tab)
       const navErr = events.find((item) => item.event.tag === "navigation-failed")
@@ -291,40 +411,103 @@ export function DemoApp() {
         updateInspector(`navigation-failed: ${String(navErr.event.val ?? "unknown")}`)
         setStatus("navigation failed")
         syncHistoryButtons(session.tab)
+        renderStage()
         return false
       }
 
-      if (delay === undefined || delay === null) {
-        if (host.inFlight() === 0) {
-          const elapsed = Math.round(performance.now() - started)
-          const currentUrl = safeRead(() => session.tab.url())
-          if (
-            session === getActiveSession() &&
-            (currentUrl.startsWith("http://") || currentUrl.startsWith("https://"))
-          ) {
-            setUrl(currentUrl)
+      let lifecycleEvent = false
+      for (const entry of events) {
+        if (entry.frame !== 0n) continue
+        const tag = entry.event.tag
+        if (tag === "navigated") {
+          // A new document replaced the painted one, so keep the previous page
+          // visible until the replacement's content is actually mounted.
+          if (contentCommitted) {
+            contentCommitted = false
+            contentAt = null
+            loadFired = false
+            painted = false
+            lastPaintAt = 0
           }
-          syncHistoryButtons(session.tab)
-          updateInspector(`steps: ${steps} · settled in ${elapsed}ms`)
-          renderStage()
-          setStatus(`idle · ${elapsed}ms`)
-          return true
+          navigatedSeen = true
+        } else if (tag === "dom-content-loaded") {
+          lifecycleEvent = true
+        } else if (tag === "load") {
+          loadFired = true
+          lifecycleEvent = true
         }
-        await new Promise<void>((resolve) => {
-          wake = resolve
-        })
+      }
+
+      const inFlight = host.inFlightFor(owner)
+
+      if (
+        !contentCommitted &&
+        (lifecycleEvent || (navigatedSeen && inFlight === 0 && documentHasContent(session.tab)))
+      ) {
+        contentCommitted = true
+        if (contentAt === null) contentAt = steppedAt
+      }
+
+      // Only timer-only iterations while nothing is on the wire count toward the
+      // step cap. A slow network can run timers for minutes without freezing.
+      if (inFlight > 0) {
+        idleSteps = 0
+      } else {
+        if (inFlight < lastInFlight) idleSteps = 0
+        idleSteps += 1
+      }
+      lastInFlight = inFlight
+
+      const sinceContent = contentAt === null ? steppedAt - started : steppedAt - contentAt
+      // The first frame after mount is often still blank; hold the previous
+      // page until the document actually has pixels, then show that frame.
+      const holdingBlank = contentCommitted && !painted && sinceContent < MAX_BLANK_FRAME_HOLD_MS
+      const quiet =
+        contentCommitted &&
+        inFlight === 0 &&
+        !holdingBlank &&
+        (loadFired || sinceContent >= POST_MOUNT_SETTLE_MS)
+      if (quiet) return settle(loadFired ? "load" : "quiet")
+
+      // Never paint a document that has not mounted yet: the previous page stays
+      // visible. Once mounted, paint at once and then on a steady cadence while
+      // subresources keep arriving.
+      if (
+        contentCommitted &&
+        (!painted || steppedAt - lastPaintAt >= PROGRESSIVE_PAINT_INTERVAL_MS)
+      ) {
+        if (renderStage(false, holdingBlank ? session : null)) painted = true
+        lastPaintAt = performance.now()
+      }
+
+      if (idleSteps > MAX_IDLE_PUMP_STEPS) {
+        updateInspector(`stopped after ${idleSteps} idle steps (timer loop)`)
+        if (contentCommitted) renderStage()
+        setStatus("step cap reached")
+        return true
+      }
+
+      if (delay === undefined || delay === null) {
+        if (inFlight === 0) {
+          await waitForTurn(owner, Math.max(0, POST_MOUNT_SETTLE_MS - sinceContent))
+        } else {
+          // Wake at once when a fetch settles, but never sleep past the wall
+          // clock budget so a hanging server still ends the pump.
+          const remaining = MAX_PUMP_WALL_CLOCK_MS - (performance.now() - started)
+          await waitForTurn(owner, Math.min(PUMP_SLICE_MS, Math.max(0, remaining)))
+        }
         continue
       }
 
       const ms = Number(delay)
       if (ms > 0) {
-        await new Promise<void>((resolve) => setTimeout(resolve, Math.min(ms, 250)))
-      }
-      if (steps > 400) {
-        updateInspector(`stopped after ${steps} steps (timer loop)`)
-        renderStage()
-        setStatus("step cap reached")
-        return true
+        // Throttle recurring 16 ms timers while a fetch is in flight; a settled
+        // fetch still wakes the pump immediately via waitForTurn.
+        const wait =
+          inFlight > 0
+            ? Math.max(Math.min(ms, PUMP_SLICE_MS), MIN_LOAD_TICK_MS)
+            : Math.min(ms, PUMP_SLICE_MS)
+        await waitForTurn(owner, wait)
       }
     }
   }
@@ -347,7 +530,7 @@ export function DemoApp() {
       setStatus("error")
       return false
     }
-    return pumpSession(session, gen)
+    return pumpSession(session, gen, true)
   }
 
   async function mountSession(
@@ -368,7 +551,7 @@ export function DemoApp() {
       setStatus("error")
       return false
     }
-    return pumpSession(session, gen)
+    return pumpSession(session, gen, true)
   }
 
   async function openUrlInActive(targetUrl: string): Promise<boolean> {
@@ -511,8 +694,24 @@ export function DemoApp() {
 
   function selectInspectorTab(tab: InspectorTab): void {
     setActiveTab(tab)
+    if (tab === "network") refreshHops()
     if (tab === "storage") refreshStorageView()
     if (tab === "agent") refreshAgentMarks()
+  }
+
+  function toggleDevtools(): void {
+    const next = !devtoolsOpen()
+    setDevtoolsOpen(next)
+    if (next) refreshHops()
+  }
+
+  function scheduleViewportRender(width: number): void {
+    setViewportWidth(width)
+    if (viewportFrame !== null) return
+    viewportFrame = requestAnimationFrame(() => {
+      viewportFrame = null
+      renderStage()
+    })
   }
 
   function stepOnce(): void {
@@ -658,8 +857,9 @@ export function DemoApp() {
 
   async function boot(): Promise<void> {
     setStatus("loading tinybrowser.wasm…")
-    const wasmUrl = new URL("/wasm/tinybrowser.js", window.location.origin).href
-    const hostUrl = new URL("/wasm/host.js", window.location.origin).href
+    const manifest = readWasmManifest()
+    const wasmUrl = new URL(`/wasm/${manifest.entry}`, window.location.origin).href
+    const hostUrl = new URL(`/wasm/${manifest.host}`, window.location.origin).href
     try {
       const [wasmMod, hostMod] = (await Promise.all([
         import(/* @vite-ignore */ wasmUrl),
@@ -672,11 +872,9 @@ export function DemoApp() {
         completeFetch: (id, outcome) => wasmMod.engine.completeFetch(id, outcome),
         onStart: recordHopStart,
         onSettled: recordHopSettled,
-        onWake: () => {
-          if (wake === null) return
-          const resume = wake
-          wake = null
-          resume()
+        onWake: (owner) => {
+          const resume = wakeByOwner.get(owner)
+          if (resume !== undefined) resume()
         },
       })
 
@@ -704,7 +902,7 @@ export function DemoApp() {
       setStatus("wasm bundle not built")
       setConsoleOutput(
         [
-          "Could not load /wasm/tinybrowser.js.",
+          "Could not load the Wasm entry from /wasm/.",
           "",
           "Build the component locally with:",
           "  cargo build -p tinybrowser-wasm --target wasm32-wasip2 --release",
@@ -718,6 +916,8 @@ export function DemoApp() {
 
   onCleanup(() => {
     if (diffTimer !== null) clearTimeout(diffTimer)
+    if (hopsFrame !== null) cancelAnimationFrame(hopsFrame)
+    if (viewportFrame !== null) cancelAnimationFrame(viewportFrame)
   })
   queueMicrotask(() => {
     void boot()
@@ -848,7 +1048,7 @@ export function DemoApp() {
             aria-expanded={ariaBool(devtoolsOpen())}
             aria-pressed={ariaBool(devtoolsOpen())}
             aria-controls="demo-devtools"
-            onClick={() => setDevtoolsOpen((open) => !open)}
+            onClick={() => toggleDevtools()}
           >
             DevTools
           </button>
@@ -1363,6 +1563,7 @@ export function DemoApp() {
                 onClick={() => {
                   const next = !paintDiffEnabled()
                   setPaintDiffEnabled(next)
+                  if (!next && sessionA !== null) sessionA.lastRgba = null
                   setHint(
                     next
                       ? "Paint diff on: changed pixels flash on every re-render."
@@ -1390,8 +1591,7 @@ export function DemoApp() {
                 disabled={!ready()}
                 aria-label="Viewport width"
                 onInput={(e) => {
-                  setViewportWidth(Number.parseInt(e.currentTarget.value, 10))
-                  renderStage()
+                  scheduleViewportRender(Number.parseInt(e.currentTarget.value, 10))
                 }}
               />
               <span class="demo-label">

@@ -96,11 +96,11 @@ export interface HostModule {
     completeFetch?: (id: bigint, outcome: unknown) => boolean
     onStart?: (request: HopStart) => void
     onSettled?: (record: HopRecord) => void
-    onWake?: () => void
+    onWake?: (owner: number) => void
   }): void
   setChaos(next: Partial<ChaosConfig>): ChaosConfig
   getChaos(): ChaosConfig
-  inFlight(): number
+  inFlightFor(owner: bigint | number): number
 }
 
 export type StageMode = "single" | "dual" | "split"
@@ -221,7 +221,8 @@ export function paintCanvas(options: {
   isPrimary: boolean
   paintDiffEnabled: boolean
   onClearDiff: () => void
-}): { meta: string; diffTimer?: ReturnType<typeof setTimeout> } {
+  deferBlankFrame?: boolean
+}): { meta: string; diffTimer?: ReturnType<typeof setTimeout>; skipped: boolean } {
   const {
     session,
     targetCanvas,
@@ -231,19 +232,28 @@ export function paintCanvas(options: {
     isPrimary,
     paintDiffEnabled,
     onClearDiff,
+    deferBlankFrame,
   } = options
   const ctx = targetCanvas.getContext("2d")
-  if (!ctx) return { meta: "" }
+  if (!ctx) return { meta: "", skipped: false }
   const started = performance.now()
   try {
     const frame = session.tab.render(width, height)
+    if (deferBlankFrame === true && isBlankFrame(frame.rgba)) {
+      return { meta: "", skipped: true }
+    }
     targetCanvas.width = frame.width
     targetCanvas.height = frame.height
     targetOverlay.width = frame.width
     targetOverlay.height = frame.height
 
-    const pixels = new Uint8ClampedArray(frame.rgba.byteLength)
-    pixels.set(frame.rgba)
+    // jco returns a fresh unshared ArrayBuffer; view it instead of copying 1 MiB
+    // every frame. A SharedArrayBuffer still needs the copy ImageData expects.
+    const rgba = frame.rgba
+    const pixels =
+      rgba.buffer instanceof ArrayBuffer
+        ? new Uint8ClampedArray(rgba.buffer, rgba.byteOffset, rgba.byteLength)
+        : new Uint8ClampedArray(rgba)
     ctx.putImageData(new ImageData(pixels, frame.width, frame.height), 0, 0)
 
     const elapsed = Math.round(performance.now() - started)
@@ -259,16 +269,27 @@ export function paintCanvas(options: {
     }
 
     if (isPrimary) {
-      session.lastRgba = new Uint8Array(frame.rgba)
+      session.lastRgba = paintDiffEnabled ? new Uint8Array(frame.rgba) : null
     }
 
     return {
       meta: `${frame.width}×${frame.height} RGBA · ${elapsed}ms${diffNote}`,
       diffTimer,
+      skipped: false,
     }
   } catch (error: unknown) {
-    return { meta: `render failed: ${formatError(error)}` }
+    return { meta: `render failed: ${formatError(error)}`, skipped: false }
   }
+}
+
+function isBlankFrame(rgba: Uint8Array): boolean {
+  const stride = 4 * 97
+  for (let i = 0; i < rgba.length; i += stride) {
+    if (!(rgba[i] >= 250 && rgba[i + 1] >= 250 && rgba[i + 2] >= 250 && rgba[i + 3] >= 250)) {
+      return false
+    }
+  }
+  return true
 }
 
 export function canvasPoint(
