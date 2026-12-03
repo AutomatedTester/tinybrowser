@@ -53,6 +53,7 @@ server = { path = "crates/server" }
 webdriver = { path = "crates/webdriver" }
 webstorage = { path = "crates/webstorage" }
 # `[patch.crates-io]` supplies the fork path.
+html5ever = "0.40"
 xml5ever = "0.40"
 markup5ever = "0.40"
 # WOFF/WOFF2 decoding for `@font-face` and `FontFace` sources.
@@ -71,6 +72,9 @@ blitz-paint = { path = "third_party/blitz/packages/blitz-paint" }
 blitz-traits = { path = "third_party/blitz/packages/blitz-traits" }
 # Patched to the blitz fork's copy for `saturating_px` length clamping.
 stylo_taffy = { path = "third_party/blitz/packages/stylo_taffy" }
+# The html5ever fork's tokenizer discards the document BOM exactly once across
+# streaming feeds; the registry release re-strips a U+FEFF at every feed boundary.
+html5ever = { path = "third_party/html5ever/html5ever" }
 # The xml5ever parser fork, shared with blitz-dom so the XML name and
 # processing-instruction grammar has one implementation.
 xml5ever = { path = "third_party/html5ever/xml5ever" }

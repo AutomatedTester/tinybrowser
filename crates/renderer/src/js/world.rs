@@ -34,7 +34,6 @@ pub(crate) struct RealmRegistry {
     pub(crate) observers: super::observers::MutationObservers,
     pub(crate) reactions: super::reactions::CustomElementReactions,
     pub(crate) private_slots: Option<PrivateSlots>,
-    budget: Rc<RefCell<ResourceBudget>>,
     documents: HashMap<u32, Weak<RefCell<World>>>,
     frames: HashMap<(u64, FrameId), Weak<RefCell<World>>>,
     windows: HashMap<crate::protocol::WindowId, Weak<RefCell<World>>>,
@@ -490,30 +489,6 @@ impl RealmRegistry {
     }
 }
 
-#[derive(Default)]
-struct ResourceBudget {
-    pending_stream_bytes: usize,
-}
-
-pub(crate) struct StreamReservation {
-    budget: Rc<RefCell<ResourceBudget>>,
-    bytes: usize,
-}
-
-impl Drop for StreamReservation {
-    fn drop(&mut self) {
-        let mut budget = self.budget.borrow_mut();
-        budget.pending_stream_bytes = budget.pending_stream_bytes.saturating_sub(self.bytes);
-    }
-}
-
-pub(crate) struct HtmlWrite {
-    pub(crate) html: String,
-    _reservation: StreamReservation,
-}
-
-const MAX_PENDING_STREAM_BYTES: usize = 8 * 1024 * 1024;
-
 impl RealmRegistry {
     pub(crate) fn allocate_engine(&mut self) -> u64 {
         self.next_engine = self.next_engine.saturating_add(1);
@@ -721,10 +696,6 @@ impl RealmRegistry {
         self.canvas_nodes.clear();
         self.bitmaps.clear();
     }
-
-    fn budget(&self) -> Rc<RefCell<ResourceBudget>> {
-        Rc::clone(&self.budget)
-    }
 }
 
 #[derive(Clone)]
@@ -809,12 +780,6 @@ impl FrameNavigation {
         self.source = Some(source);
         self
     }
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum DocumentStreamCommand {
-    Open,
-    Close,
 }
 
 #[derive(Clone, Copy, rquickjs::JsLifetime)]
@@ -1163,6 +1128,8 @@ pub(crate) struct DocumentData {
     pub(crate) blob_scope: u64,
     // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-iframe-element:html-element-insertion-steps
     pub(crate) insertion_load_fired: HashSet<NodeId>,
+    // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-write-steps — set by `document.close()` so the renderer publishes the finished frame.
+    pub(crate) stream_closed: bool,
 }
 
 impl DocumentData {
@@ -1218,7 +1185,6 @@ pub(crate) struct World {
     pub(crate) outbox: Outbox,
     // https://html.spec.whatwg.org/multipage/webappapis.html#queue-a-task
     task_sink: crate::task_queue::TaskSink,
-    budget: Rc<RefCell<ResourceBudget>>,
     window_object: Option<Persistent<Object<'static>>>,
     standalone_targets: HashMap<u64, Persistent<Object<'static>>>,
     standalone_listeners: HashMap<u64, Vec<Rc<Listener>>>,
@@ -1339,8 +1305,6 @@ pub(crate) enum RealmRequest {
     WorkerBlocked(crate::worker::WorkerId, Vec<crate::csp::Violation>),
     // https://html.spec.whatwg.org/multipage/semantics.html#attr-meta-http-equiv-refresh
     DeclarativeRefresh(String),
-    HtmlWrite(HtmlWrite),
-    DocumentStream(DocumentStreamCommand),
     // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-bindingCalled
     Binding {
         name: String,
@@ -1419,6 +1383,26 @@ pub(crate) struct DocumentState {
     // https://w3c.github.io/webappsec-csp/#report-violation
     pub(crate) reported_handlers: HashMap<(NodeId, String), String>,
     pub(crate) controls: HashMap<NodeId, ControlState>,
+    // https://html.spec.whatwg.org/multipage/parsing.html#the-input-stream — keyed by document so `document.open()` on an inert document cannot disturb the main parser.
+    pub(crate) html_parsers: HashMap<u32, crate::html_parse::HtmlParser>,
+    // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element — a script the tokenizer finished before the realm existed.
+    pub(crate) pending_inline_script: Option<(u32, BlitzNodeId)>,
+    // https://html.spec.whatwg.org/multipage/parsing.html#script-nesting-level
+    pub(crate) script_nesting_level: usize,
+    // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#throw-on-dynamic-markup-insertion-counter
+    pub(crate) throw_on_dynamic_markup_insertion: usize,
+    // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#ignore-opens-during-unload-counter
+    pub(crate) ignore_opens_during_unload: usize,
+    // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#ignore-destructive-writes-counter
+    pub(crate) ignore_destructive_writes: usize,
+    // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#active-parser-was-aborted
+    pub(crate) active_parser_aborted: bool,
+    // https://html.spec.whatwg.org/multipage/scripting.html#pending-parsing-blocking-script
+    pub(crate) pending_blocking_script: Option<NodeId>,
+    // https://html.spec.whatwg.org/multipage/scripting.html#list-of-scripts-that-will-execute-when-the-document-has-finished-parsing
+    pub(crate) deferred_parser_scripts: Vec<NodeId>,
+    // https://html.spec.whatwg.org/multipage/parsing.html#the-end — `document.close()` finished the tokenizer; the document still owes the end steps.
+    pub(crate) parser_end_pending: HashSet<u32>,
 }
 
 // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#the-constraint-validation-api
@@ -1472,6 +1456,16 @@ impl DocumentState {
         self.dialog_return_values.clear();
         self.dialog_previously_focused.clear();
         self.form_past_names.borrow_mut().clear();
+        self.html_parsers.clear();
+        self.pending_inline_script = None;
+        self.script_nesting_level = 0;
+        self.throw_on_dynamic_markup_insertion = 0;
+        self.ignore_opens_during_unload = 0;
+        self.ignore_destructive_writes = 0;
+        self.active_parser_aborted = false;
+        self.pending_blocking_script = None;
+        self.deferred_parser_scripts.clear();
+        self.parser_end_pending.clear();
     }
 
     fn forget_document(&mut self, document: u32) {
@@ -1587,6 +1581,7 @@ impl World {
             state: DocumentState::default(),
             blob_scope: runtime.next_blob_scope(),
             insertion_load_fired: HashSet::new(),
+            stream_closed: false,
         }));
         let win = Rc::new(RefCell::new(WindowData {
             frame,
@@ -1617,7 +1612,6 @@ impl World {
             timer_string: Cell::new(false),
             outbox: Rc::new(RefCell::new(VecDeque::new())),
             task_sink: crate::task_queue::TaskSink::noop(),
-            budget: runtime.registry.borrow().budget(),
             window_object: None,
             standalone_targets: HashMap::new(),
             standalone_listeners: HashMap::new(),
@@ -1660,7 +1654,6 @@ impl World {
             timer_string: Cell::new(false),
             outbox: Rc::clone(&main.outbox),
             task_sink: main.task_sink.clone(),
-            budget: Rc::clone(&main.budget),
             window_object: None,
             standalone_targets: HashMap::new(),
             standalone_listeners: HashMap::new(),
@@ -3030,23 +3023,6 @@ impl World {
             .push_back(RealmRequest::WorkerBlocked(worker, violations));
     }
 
-    pub(crate) fn queue_write(&mut self, html: String) -> std::result::Result<(), ()> {
-        if !self.reserve_stream_bytes(html.len()) {
-            return Err(());
-        }
-        let reservation = StreamReservation {
-            budget: Rc::clone(&self.budget),
-            bytes: html.len(),
-        };
-        self.outbox
-            .borrow_mut()
-            .push_back(RealmRequest::HtmlWrite(HtmlWrite {
-                html,
-                _reservation: reservation,
-            }));
-        Ok(())
-    }
-
     pub(crate) fn pop_outbox(&self) -> Option<RealmRequest> {
         self.outbox.borrow_mut().pop_front()
     }
@@ -3091,9 +3067,7 @@ impl World {
         outbox.retain(|request| {
             matches!(
                 request,
-                RealmRequest::HtmlWrite(_)
-                    | RealmRequest::DocumentStream(_)
-                    | RealmRequest::ClearTimer(_)
+                RealmRequest::ClearTimer(_)
                     | RealmRequest::AbortFetch(_)
                     | RealmRequest::HistoryPush { .. }
                     | RealmRequest::HistoryTraverse { .. }
@@ -3217,24 +3191,6 @@ impl World {
             blitz_dom::node::ImageData::Svg(svg) => Some(crate::render::svg_natural_size(svg)),
             blitz_dom::node::ImageData::None => None,
         }
-    }
-
-    pub(crate) fn queue_document_stream(&mut self, command: DocumentStreamCommand) {
-        self.outbox
-            .borrow_mut()
-            .push_back(RealmRequest::DocumentStream(command));
-    }
-
-    pub(crate) fn reserve_stream_bytes(&self, bytes: usize) -> bool {
-        let mut budget = self.budget.borrow_mut();
-        let Some(total) = budget.pending_stream_bytes.checked_add(bytes) else {
-            return false;
-        };
-        if total > MAX_PENDING_STREAM_BYTES {
-            return false;
-        }
-        budget.pending_stream_bytes = total;
-        true
     }
 
     pub(crate) fn create_object_url(

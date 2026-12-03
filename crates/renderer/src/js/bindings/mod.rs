@@ -3461,7 +3461,34 @@ mod realm_tests {
     }
 
     #[test]
-    fn replace_document_releases_writes_and_keeps_cancellations() {
+    fn document_write_inserts_at_the_parser_position() {
+        let services: Arc<dyn BrowserServices> = Arc::new(NullServices::default());
+        let mut engine = crate::engine::Engine::new(
+            services,
+            Arc::new(Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+        );
+        mount_html(
+            &mut engine,
+            "<title>t</title>\
+             <script src=\"data:text/javascript,window.__harness=1\"></script>\
+             <script src=\"data:text/javascript,window.__report=1\"></script>\
+             <script>document.write(\"<i i\"); \
+             document.write(\"d='test'>Filler Text\"); \
+             globalThis.__written = document.body && document.body.firstChild && \
+             document.body.firstChild.localName;</script><div id=\"log\"></div>",
+        );
+        assert_eq!(
+            engine
+                .eval_in(FrameId::MAIN, "String(__written)")
+                .expect("written node"),
+            "i"
+        );
+    }
+
+    #[test]
+    fn replace_document_keeps_cancellations() {
         let services: Arc<dyn BrowserServices> = Arc::new(NullServices::default());
         let shared = SharedJsRuntime::default();
         let documents = Rc::new(RefCell::new(crate::documents::DocumentStore::default()));
@@ -3484,10 +3511,6 @@ mod realm_tests {
                     realm: crate::task_queue::RealmId(1),
                 },
             ));
-        world
-            .borrow_mut()
-            .queue_write("x".repeat(7 * 1024 * 1024))
-            .expect("reserve write");
         world.borrow_mut().replace_document(crate::parse_html(
             "<!doctype html><p>new</p>",
             blitz_dom::DocumentConfig::default(),
@@ -3501,13 +3524,6 @@ mod realm_tests {
                 }
             ))
         ));
-        assert!(
-            world
-                .borrow_mut()
-                .queue_write("y".repeat(7 * 1024 * 1024))
-                .is_ok(),
-            "the replaced document's write must release its budget"
-        );
     }
 
     #[test]

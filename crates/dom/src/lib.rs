@@ -8,6 +8,7 @@ pub mod css;
 pub mod documents;
 pub mod dom;
 pub mod dom_string;
+pub mod html_parse;
 pub mod names;
 pub mod protocol;
 pub mod sniff;
@@ -64,6 +65,21 @@ impl Parsed {
             content_type,
             xml_document: content_type != "text/html",
             ready_state: ReadyState::Complete,
+            url: None,
+            character_set: "UTF-8",
+        }
+    }
+
+    // https://html.spec.whatwg.org/multipage/parsing.html#creating-and-inserting-nodes — the streaming parser fills this document as tokens arrive.
+    #[must_use]
+    pub fn empty_html(config: blitz_dom::DocumentConfig) -> Self {
+        Self {
+            id: 0,
+            document: BlitzDocument::new(config),
+            quirks_mode: QuirksMode::NoQuirks,
+            content_type: "text/html",
+            xml_document: false,
+            ready_state: ReadyState::Loading,
             url: None,
             character_set: "UTF-8",
         }

@@ -3,7 +3,7 @@ use std::sync::Arc;
 pub use ::dom::dom;
 pub use ::dom::{
     DocumentLoadState, INVALID_BASE_URL, Parsed, ReadyState, RedirectGate, csp, css, documents,
-    dom_string, integrity_verifies, names, parse_html, protocol, sniff, xml,
+    dom_string, html_parse, integrity_verifies, names, parse_html, protocol, sniff, xml,
 };
 mod document;
 mod embedded;

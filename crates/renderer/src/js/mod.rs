@@ -23,12 +23,13 @@ mod observers;
 mod reactions;
 
 pub(crate) use bindings::ResourceTiming;
+pub(crate) use bindings::prepare_classic_script;
 pub(crate) use bindings::selector_matching_elements;
 pub(crate) use bindings::{bounding_rect, element_at_point, element_client_rects};
 pub(crate) use bridge::js_number;
 pub use runtime::Stop;
 pub(crate) use runtime::{FrameRuntime, SharedRuntime};
-pub(crate) use world::{DocumentStreamCommand, FrameNavigation, NavigationTarget, RealmRegistry};
+pub(crate) use world::{FrameNavigation, NavigationTarget, RealmRegistry};
 
 use enumerated::Enumerated;
 use std::cell::{Cell, OnceCell, RefCell};
@@ -1448,6 +1449,16 @@ impl JsRealm {
         let outcome = self.with_budget_outer(deadline, checkpoint, operation);
         self.budget_depth.set(0);
         outcome
+    }
+
+    // https://html.spec.whatwg.org/multipage/parsing.html#script-nesting-level
+    pub(crate) fn with_parser_turn<T>(&self, operation: impl FnOnce() -> T) -> T {
+        let mut slot = None;
+        let _ = self.with_budget(None, MicrotaskCheckpoint::Perform, || {
+            slot = Some(operation());
+            Ok(())
+        });
+        slot.expect("the parser turn operation always runs")
     }
 
     fn with_budget_outer<T>(

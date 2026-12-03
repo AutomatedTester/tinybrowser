@@ -14,8 +14,7 @@ use url::Url;
 use crate::Parsed;
 use crate::ReadyState;
 use crate::js::{
-    DocumentStreamCommand, FrameNavigation, FrameRuntime, JsFetchId, JsRuntimeHandle, PageTimerId,
-    PolicyContainer, World,
+    FrameNavigation, FrameRuntime, JsFetchId, JsRuntimeHandle, PageTimerId, PolicyContainer, World,
 };
 use crate::messaging::{DocumentId, SharedHandle};
 use crate::protocol::TargetOrigin;
@@ -33,6 +32,7 @@ pub(crate) mod dial;
 mod dials;
 pub(crate) mod dom;
 mod drain;
+pub(crate) mod parser;
 mod state;
 
 mod intern;
@@ -130,12 +130,6 @@ enum Task {
     RejectionTasks(crate::task_queue::RealmId),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RealmReset {
-    Navigation,
-    Reopen,
-}
-
 // https://html.spec.whatwg.org/multipage/webappapis.html#queue-a-global-task
 // https://html.spec.whatwg.org/multipage/webappapis.html#concept-task-runnable
 pub(crate) struct WindowMessage {
@@ -209,12 +203,6 @@ pub(crate) struct CompletedDial {
     pub(crate) started: std::time::Instant,
     pub(crate) ancestors: Vec<Url>,
     pub(crate) integrity: Option<String>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ParserOwner {
-    Carrier,
-    Script,
 }
 
 struct ActiveParse {
@@ -558,16 +546,14 @@ pub(crate) struct Document {
     init_scripts_deferred: bool,
     defer_js: bool,
     active_parse: Option<ActiveParse>,
+    // https://html.spec.whatwg.org/multipage/parsing.html#delay-the-load-event
+    stream_guard: Option<LoadDelayGuard>,
     parse_walk: Option<ParseWalk>,
-    stream_publish: Option<bool>,
     executed_scripts: HashSet<crate::dom::tree::NodeId>,
     parser_eof: bool,
-    parser_owner: ParserOwner,
     decoder: Option<dial::ResponseDecoder>,
     response: ResponseStage,
     csp: CspState,
-    // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element
-    parser_blocked_script: Option<crate::dom::tree::NodeId>,
     deferred_modules: Vec<DeferredModule>,
     stop: Arc<crate::js::Stop>,
 }
@@ -792,15 +778,13 @@ impl Document {
             init_scripts_deferred: false,
             defer_js: false,
             active_parse: None,
+            stream_guard: None,
             parse_walk: None,
-            stream_publish: None,
             executed_scripts: HashSet::new(),
             parser_eof: true,
-            parser_owner: ParserOwner::Carrier,
             decoder: None,
             response: ResponseStage::default(),
             csp: CspState::default(),
-            parser_blocked_script: None,
             deferred_modules: Vec::new(),
             stop: Arc::clone(&runtime.stop),
         }
@@ -1167,7 +1151,8 @@ impl Document {
     }
 
     pub(crate) fn take_stream_publish(&mut self) -> Option<bool> {
-        self.stream_publish.take()
+        let closed = std::mem::take(&mut self.world.borrow().doc_mut().stream_closed);
+        closed.then_some(true)
     }
 
     pub(crate) fn fire_node_load(&mut self, id: crate::dom::tree::NodeId) {
@@ -1965,26 +1950,54 @@ impl Document {
         }
     }
 
-    fn start_parser(
-        &mut self,
-        input: &str,
-        eof: bool,
-        owner: ParserOwner,
-        decoder: Option<dial::ResponseDecoder>,
-    ) {
+    // https://html.spec.whatwg.org/multipage/parsing.html#the-input-stream
+    fn streams_html(&self) -> bool {
+        self.response
+            .content_type
+            .as_deref()
+            .and_then(crate::sniff::extract_mime_type)
+            .is_some_and(|mime| {
+                mime.split(';')
+                    .next()
+                    .is_some_and(|essence| essence.trim_ascii().eq_ignore_ascii_case("text/html"))
+            })
+            // https://mimesniff.spec.whatwg.org/#xml-mime-type
+            && self
+                .response
+                .content_type
+                .as_deref()
+                .and_then(crate::xml::navigated_content_type)
+                .is_none()
+    }
+
+    // https://html.spec.whatwg.org/multipage/parsing.html#creating-and-inserting-nodes
+    fn start_streaming_parser(&mut self) {
+        let mut parsed = Parsed::empty_html(self.blitz_config());
+        parsed.character_set = "UTF-8";
+        if let Some(header) = self.response.content_type.as_deref() {
+            parsed.content_type = crate::xml::document_content_type(header);
+        }
+        let document = self.world.borrow_mut().replace_document(parsed);
+        self.register_document(document);
+        self.apply_viewport();
+        self.install_policy();
+        self::parser::start(&self.world, document);
         self.world.borrow().doc_mut().parser_active = true;
-        self.parser_eof = eof;
-        self.decoder = decoder;
-        self.parser_owner = owner;
-        self.response.reset_for_parse();
+        self.stream_guard = Some(self.load_delay.guard());
+        // https://html.spec.whatwg.org/multipage/parsing.html#the-input-stream — parser-inserted scripts need the realm before the first token.
+        self.ensure_js_ok();
+    }
+
+    // https://html.spec.whatwg.org/multipage/parsing.html#the-input-stream
+    fn start_buffered_parser(&mut self) {
         self.active_parse = Some(ActiveParse {
-            buffer: input.to_owned(),
+            buffer: String::new(),
             delay: self.load_delay.guard(),
         });
     }
 
     pub(crate) fn install_head(&mut self, head: &ResponseHead, origin: Option<url::Origin>) {
-        self.reset_js_realm(RealmReset::Navigation);
+        self.reset_js_realm();
         // https://w3c.github.io/webappsec-csp/#create-violation-for-global
         self.csp.http_status = head.source.status();
         self.set_reporting_endpoints(head.source.reporting_endpoints());
@@ -2005,22 +2018,24 @@ impl Document {
             doc.base_url = None;
             doc.inherited_cookie_url = None;
         }
-        self.start_parser(
-            "",
-            false,
-            ParserOwner::Carrier,
-            // https://fetch.spec.whatwg.org/#concept-header-extract-mime-type
-            Some(dial::ResponseDecoder::new(
-                head.content_type
-                    .as_deref()
-                    .and_then(crate::sniff::extract_mime_type),
-            )),
-        );
+        self.response.reset_for_parse();
         let top_level = {
             let shared = self.shared.lock();
             shared.tree.top_level(self.frame) == self.frame
         };
         self.response.stage_head(head, top_level);
+        // https://fetch.spec.whatwg.org/#concept-header-extract-mime-type
+        self.decoder = Some(dial::ResponseDecoder::new(
+            head.content_type
+                .as_deref()
+                .and_then(crate::sniff::extract_mime_type),
+        ));
+        self.parser_eof = false;
+        if self.streams_html() {
+            self.start_streaming_parser();
+        } else {
+            self.start_buffered_parser();
+        }
         // https://html.spec.whatwg.org/multipage/document-lifecycle.html#creating-and-initializing-a-document-object
         if let Some(refresh) = head.source.refresh() {
             self.start_declarative_refresh(refresh);
@@ -2068,12 +2083,53 @@ impl Document {
         self.write_text(&text);
     }
 
+    // https://html.spec.whatwg.org/multipage/parsing.html#the-input-stream
+    fn streaming_document(&self) -> Option<u32> {
+        let document = self.world.borrow().main_document_id()?;
+        self::parser::has_parser(&self.world, document).then_some(document)
+    }
+
     pub(crate) fn write_text(&mut self, text: &str) {
         if text.is_empty() {
             return;
         }
-        if let Some(parse) = self.active_parse.as_mut() {
+        if let Some(document) = self.streaming_document() {
+            // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#script-created-parser — a `document.open()` aborted the network parse; its remaining bytes are dead.
+            if self::parser::network_open(&self.world, document) {
+                self::parser::push_network(&self.world, document, text);
+                self.drive_streaming_parser(document);
+            }
+        } else if let Some(parse) = self.active_parse.as_mut() {
             parse.buffer.push_str(text);
+        }
+    }
+
+    // https://html.spec.whatwg.org/multipage/parsing.html#the-input-stream
+    fn drive_parser_in_turn(&self, document: u32, close_input: bool) -> self::parser::Drive {
+        let world = &self.world;
+        let drive = || {
+            if close_input {
+                self::parser::close_input(world, document)
+            } else {
+                self::parser::drive(world, document)
+            }
+        };
+        match self.js.as_ref() {
+            Some(js) => js.with_parser_turn(drive),
+            None => drive(),
+        }
+    }
+
+    // https://html.spec.whatwg.org/multipage/parsing.html#the-input-stream
+    fn drive_streaming_parser(&mut self, document: u32) {
+        if self.js.is_none() && !self.ensure_js_ok() {
+            return;
+        }
+        let outcome = self.drive_parser_in_turn(document, false);
+        self.adopt_js_work();
+        self.deliver_mutations();
+        if outcome == self::parser::Drive::Finished {
+            self.finish_streaming_document(document);
         }
     }
 
@@ -2084,24 +2140,45 @@ impl Document {
             self.write_text(&text);
         }
         self.parser_eof = true;
-        self.finish_parse();
+        if let Some(document) = self.streaming_document() {
+            if self::parser::network_open(&self.world, document) {
+                let outcome = self.drive_parser_in_turn(document, true);
+                self.adopt_js_work();
+                self.deliver_mutations();
+                if outcome == self::parser::Drive::Finished {
+                    self.finish_streaming_document(document);
+                }
+            }
+        } else {
+            self.finish_parse();
+        }
     }
 
     pub(crate) fn abort_body(&mut self) {
         self.decoder = None;
         self.parser_eof = true;
-        self.finish_parse();
+        if let Some(document) = self.streaming_document() {
+            if self::parser::network_open(&self.world, document) {
+                let outcome = self.drive_parser_in_turn(document, true);
+                self.adopt_js_work();
+                if outcome == self::parser::Drive::Finished {
+                    self.finish_streaming_document(document);
+                }
+            }
+        } else {
+            self.finish_parse();
+        }
     }
 
-    // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-open-steps
-    pub(crate) fn reopen_document(&mut self) {
-        self.reset_js_realm(RealmReset::Reopen);
-        self.start_parser("", false, ParserOwner::Script, None);
-    }
-
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#javascript-protocol
     pub(crate) fn load_html(&mut self, input: &str) {
-        self.reset_js_realm(RealmReset::Navigation);
-        self.start_parser(input, true, ParserOwner::Carrier, None);
+        self.reset_js_realm();
+        self.response.reset_for_parse();
+        self.start_buffered_parser();
+        if let Some(parse) = self.active_parse.as_mut() {
+            parse.buffer.push_str(input);
+        }
+        self.parser_eof = true;
         self.finish_parse();
     }
 
@@ -2236,7 +2313,7 @@ impl Document {
         }
     }
 
-    fn reset_js_realm(&mut self, reason: RealmReset) {
+    fn reset_js_realm(&mut self) {
         // https://html.spec.whatwg.org/multipage/webappapis.html#concept-task-runnable
         for task in self.tasks.take_all() {
             match task {
@@ -2249,25 +2326,20 @@ impl Document {
                 _ => {}
             }
         }
-        if reason == RealmReset::Navigation {
-            self.shared.lock().begin_document(self.frame);
-            // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-evaluate
-            self.world
-                .borrow()
-                .win()
-                .evaluation_replies
-                .borrow_mut()
-                .clear();
-        }
+        self.shared.lock().begin_document(self.frame);
+        // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-evaluate
+        self.world
+            .borrow()
+            .win()
+            .evaluation_replies
+            .borrow_mut()
+            .clear();
         let old = std::mem::replace(
             &mut self.dials,
             DialLedger::new(Arc::clone(&self.stop), Arc::clone(&self.wake)),
         );
         old.terminate();
         self.load_delay = LoadDelay::default();
-        if reason == RealmReset::Reopen {
-            self.record_event(RendererEvent::Browser(BrowserEvent::RealmReplaced));
-        }
         self.events.retain(|(_, event)| {
             !matches!(
                 event,
@@ -2311,36 +2383,22 @@ impl Document {
         self.world.borrow_mut().realm_context = None;
         self.init_scripts_deferred = false;
         self.active_parse = None;
-        self.parse_walk = None;
-        self.stream_publish = None;
-        self.executed_scripts.clear();
+        self.stream_guard = None;
         self.parser_eof = true;
         {
             let world = self.world.borrow();
             let mut doc = world.doc_mut();
             doc.parser_active = false;
             doc.state.current_script = None;
+            doc.state.html_parsers.clear();
+            doc.state.pending_inline_script = None;
+            doc.state.pending_blocking_script = None;
+            doc.state.deferred_parser_scripts.clear();
+            doc.state.parser_end_pending.clear();
             doc.import_map.clear();
         }
-        if reason == RealmReset::Reopen {
-            self.world.borrow().clear_outbox_for_open();
-        } else {
-            self.world.borrow().clear_outbox();
-        }
-        self.parser_blocked_script = None;
+        self.world.borrow().clear_outbox();
         self.deferred_modules.clear();
-    }
-
-    pub(crate) fn apply_document_stream(&mut self, command: DocumentStreamCommand) {
-        match command {
-            DocumentStreamCommand::Open => self.reopen_document(),
-            // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#closing-the-input-stream
-            DocumentStreamCommand::Close => {
-                if self.parser_owner == ParserOwner::Script {
-                    self.end_body();
-                }
-            }
-        }
     }
 
     fn eval_classic(
@@ -2352,12 +2410,25 @@ impl Document {
     ) {
         // https://html.spec.whatwg.org/multipage/webappapis.html#run-a-classic-script
         let previous = self.world.borrow().doc().state.current_script;
-        self.world.borrow().doc_mut().state.current_script = element;
+        {
+            let world = self.world.borrow();
+            let mut doc = world.doc_mut();
+            doc.state.current_script = element;
+            doc.state.script_nesting_level += 1;
+        }
         if !self.ensure_js_ok() {
+            self.world.borrow().doc_mut().state.script_nesting_level -= 1;
             return;
         }
         self.fire_js(|js| js.eval_classic_script(source, base_line, filename));
-        self.world.borrow().doc_mut().state.current_script = previous;
+        {
+            let world = self.world.borrow();
+            let mut doc = world.doc_mut();
+            doc.state.script_nesting_level = doc.state.script_nesting_level.saturating_sub(1);
+            // https://html.spec.whatwg.org/multipage/webappapis.html#clean-up-after-running-a-script
+            doc.state.throw_on_dynamic_markup_insertion = 0;
+            doc.state.current_script = previous;
+        }
         self.adopt_js_work();
     }
 
@@ -2528,6 +2599,59 @@ impl Document {
     }
 
     // https://html.spec.whatwg.org/multipage/parsing.html#the-end
+    fn finish_streaming_document(&mut self, document: u32) {
+        let pending = self
+            .world
+            .borrow()
+            .doc()
+            .state
+            .parser_end_pending
+            .contains(&document);
+        if !pending || self.world.borrow().main_document_id() != Some(document) {
+            return;
+        }
+        self.response.sniff_content_type();
+        let charset = self.response.character_set;
+        let content_type = self.response.content_type.clone();
+        {
+            let world = self.world.borrow();
+            let Some(mut parsed) = world.main_document_mut() else {
+                return;
+            };
+            parsed.character_set = charset;
+            if let Some(header) = content_type.as_deref() {
+                parsed.content_type = crate::xml::document_content_type(header);
+            }
+            // https://html.spec.whatwg.org/multipage/parsing.html#the-initial-insertion-mode
+            parsed.quirks_mode = match parsed.document.base.quirks_mode() {
+                blitz_dom::StyleQuirksMode::Quirks => markup5ever::interface::QuirksMode::Quirks,
+                blitz_dom::StyleQuirksMode::LimitedQuirks => {
+                    markup5ever::interface::QuirksMode::LimitedQuirks
+                }
+                blitz_dom::StyleQuirksMode::NoQuirks => {
+                    markup5ever::interface::QuirksMode::NoQuirks
+                }
+            };
+            crate::dom::forms::initialize_controls(&mut parsed);
+        }
+        self.stream_guard = None;
+        {
+            let world = self.world.borrow();
+            let mut doc = world.doc_mut();
+            doc.parser_active = false;
+            doc.state.parser_end_pending.remove(&document);
+        }
+        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#scroll-to-fragid
+        self.update_url_target();
+        // https://w3c.github.io/webappsec-csp/#should-block-inline
+        // https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-content-attributes
+        self.check_parser_handler_attributes();
+        self.deliver_mutations();
+        self.fire_document_end();
+        let _ = self.check_load();
+    }
+
+    // https://html.spec.whatwg.org/multipage/parsing.html#the-end
     fn finish_parse(&mut self) {
         if !self.parser_eof {
             return;
@@ -2667,6 +2791,15 @@ impl Document {
         self.deliver_mutations();
         self.fire_document_end();
         let _ = self.check_load();
+    }
+
+    // https://html.spec.whatwg.org/multipage/scripting.html#pending-parsing-blocking-script
+    fn resume_unblocked_parser(&mut self) {
+        if let Some(document) = self.streaming_document() {
+            self.drive_streaming_parser(document);
+        } else {
+            self.resume_scripts();
+        }
     }
 
     // https://w3c.github.io/webappsec-csp/#meta-element
@@ -2957,7 +3090,7 @@ impl Document {
         if crate::csp::blocks(&violations) {
             return false;
         }
-        self.parser_blocked_script = Some(id);
+        self.world.borrow().doc_mut().state.pending_blocking_script = Some(id);
         let options = self.world.borrow().subresource_options(id);
         let mut dial = QueuedDial::new(
             DialContext::ClassicScript { element: id },
@@ -3167,10 +3300,14 @@ impl Document {
                     status: outcome.status,
                 });
                 let unblocks_parser = self
-                    .parser_blocked_script
+                    .world
+                    .borrow()
+                    .doc()
+                    .state
+                    .pending_blocking_script
                     .is_none_or(|waiting| waiting == element);
                 if unblocks_parser {
-                    self.parser_blocked_script = None;
+                    self.world.borrow().doc_mut().state.pending_blocking_script = None;
                 }
                 // https://w3c.github.io/webappsec-csp/#should-block-response
                 let blocked = redirected
@@ -3209,7 +3346,7 @@ impl Document {
                     self.fire_js(|js| js.fire_node_error(element));
                 }
                 if unblocks_parser {
-                    self.resume_scripts();
+                    self.resume_unblocked_parser();
                 }
             }
             DialContext::FrameLoad { embedder, sandbox } => {
@@ -3367,14 +3504,18 @@ impl Document {
             }
             DialContext::ClassicScript { element } => {
                 let unblocks_parser = self
-                    .parser_blocked_script
+                    .world
+                    .borrow()
+                    .doc()
+                    .state
+                    .pending_blocking_script
                     .is_none_or(|waiting| waiting == element);
                 if unblocks_parser {
-                    self.parser_blocked_script = None;
+                    self.world.borrow().doc_mut().state.pending_blocking_script = None;
                 }
                 self.fire_js(|js| js.fire_node_error(element));
                 if unblocks_parser {
-                    self.resume_scripts();
+                    self.resume_unblocked_parser();
                 }
             }
             DialContext::FrameLoad { .. } | DialContext::CspReport => {}
@@ -3622,12 +3763,30 @@ impl Document {
             .borrow_mut()
             .set_main_ready_state(ReadyState::Interactive);
         self.fire_js(crate::js::JsRealm::fire_ready_state_change);
+        // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-document-write — a write during the "interactive" event opened a new document.
+        if self.world.borrow().main_ready_state() != ReadyState::Interactive {
+            return;
+        }
+        // https://html.spec.whatwg.org/multipage/scripting.html#list-of-scripts-that-will-execute-when-the-document-has-finished-parsing
+        self.run_parser_deferred_scripts();
         self.run_deferred_modules();
         self.fire_js(crate::js::JsRealm::fire_dom_content_loaded);
+        if self.world.borrow().main_ready_state() != ReadyState::Interactive {
+            return;
+        }
         self.adopt_js_work();
         self.record_event(RendererEvent::Browser(BrowserEvent::DomContentLoaded));
         // https://html.spec.whatwg.org/multipage/parsing.html#delay-the-load-event
         self.adopt_pending_frames();
+    }
+
+    // https://html.spec.whatwg.org/multipage/scripting.html#list-of-scripts-that-will-execute-when-the-document-has-finished-parsing
+    fn run_parser_deferred_scripts(&mut self) {
+        let scripts =
+            std::mem::take(&mut self.world.borrow().doc_mut().state.deferred_parser_scripts);
+        for element in scripts {
+            self.queue_dynamic_script(element);
+        }
     }
 
     // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-the-descendants-of-and-link-a-module-script
@@ -3764,6 +3923,16 @@ impl Document {
 
     // https://html.spec.whatwg.org/multipage/parsing.html#the-end
     pub(crate) fn check_load(&mut self) -> bool {
+        // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#closing-the-input-stream — `document.close()` finished the tokenizer inside a script; the end steps still belong to the document.
+        let pending_end = {
+            let world = self.world.borrow();
+            world
+                .main_document_id()
+                .filter(|document| world.doc().state.parser_end_pending.contains(document))
+        };
+        if let Some(document) = pending_end {
+            self.finish_streaming_document(document);
+        }
         self.check_load_inner(true)
     }
 

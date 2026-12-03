@@ -22,6 +22,7 @@ blitz-dom = { version = "=0.3.0-beta.5", default-features = false, features = [
 blitz-html = "=0.3.0-beta.5"
 blitz-traits = "=0.3.0-beta.5"
 encoding_rs = "0.8"
+html5ever = { workspace = true }
 markup5ever = { workspace = true }
 net = { workspace = true }
 parley = { version = "0.13", default-features = false, features = ["libm"] }

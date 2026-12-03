@@ -364,9 +364,6 @@ impl Document {
                 self.deliver_csp_violations(&violations);
                 self.push_worker_load_failed(worker);
             }
-            RealmRequest::HtmlWrite(write) => {
-                self.write_text(&write.html);
-            }
             RealmRequest::Binding { name, payload } => {
                 // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-bindingCalled
                 self.record_event(RendererEvent::Browser(BrowserEvent::Binding {
@@ -394,11 +391,6 @@ impl Document {
                     line,
                     column,
                 }));
-            }
-            RealmRequest::DocumentStream(command) => {
-                let closed = matches!(command, crate::js::DocumentStreamCommand::Close);
-                self.apply_document_stream(command);
-                self.stream_publish = Some(self.stream_publish.unwrap_or(false) || closed);
             }
         }
     }
@@ -450,7 +442,7 @@ impl Document {
         }));
     }
 
-    fn queue_dynamic_script(&mut self, element: NodeId) {
+    pub(super) fn queue_dynamic_script(&mut self, element: NodeId) {
         // https://html.spec.whatwg.org/multipage/browsers.html#sandboxed-scripts-browsing-context-flag
         if self.world.borrow().doc().sandbox.scripts_disabled() {
             return;

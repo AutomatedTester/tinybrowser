@@ -32,7 +32,7 @@ use crate::dom::tree::{
 };
 
 use super::super::adopt_into_document;
-use crate::js::world::{DocumentStreamCommand, NodeReference, SameObject};
+use crate::js::world::{NodeReference, SameObject};
 
 use crate::ReadyState;
 
@@ -1082,20 +1082,49 @@ impl JsNode {
 
     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-document-open
     pub(super) fn open_document<'js>(&self, ctx: Ctx<'js>) -> Result<Value<'js>> {
-        world_for_node(&ctx, self.handle.get().0)?
-            .borrow_mut()
-            .queue_document_stream(DocumentStreamCommand::Open);
-        wrap_node(&ctx, self.handle.get().0)
+        let id = self.handle.get().0;
+        let world = world_for_node(&ctx, id)?;
+        if document_is_xml(&world, id.document) {
+            return Err(throw_dom(
+                &ctx,
+                "InvalidStateError",
+                "document.open is not allowed on an XML document",
+            ));
+        }
+        crate::document::parser::open(&world, id.document).map_err(|_| {
+            throw_dom(
+                &ctx,
+                "InvalidStateError",
+                "document.open is not allowed while a custom element constructor runs",
+            )
+        })?;
+        wrap_node(&ctx, id)
     }
 
     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-write-steps
     pub(super) fn write(&self, ctx: Ctx<'_>, text: Vec<WebIdlString>) -> Result<()> {
         // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-document-write
         let html: String = text.iter().map(|part| part.0.as_str()).collect();
-        world_for_node(&ctx, self.handle.get().0)?
-            .borrow_mut()
-            .queue_write(html)
-            .map_err(|()| Exception::throw_range(&ctx, "document stream budget exceeded"))
+        let id = self.handle.get().0;
+        let world = world_for_node(&ctx, id)?;
+        if document_is_xml(&world, id.document) {
+            return Err(throw_dom(
+                &ctx,
+                "InvalidStateError",
+                "document.write is not allowed on an XML document",
+            ));
+        }
+        crate::document::parser::write(&world, id.document, &html).map_err(|error| match error {
+            crate::document::parser::WriteError::InvalidState => throw_dom(
+                &ctx,
+                "InvalidStateError",
+                "document.write is not allowed from an XML document",
+            ),
+            crate::document::parser::WriteError::Overflow => Exception::throw_range(
+                &ctx,
+                "document.write buffered more markup than the parser can hold",
+            ),
+        })
     }
 
     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-document-writeln
@@ -1103,17 +1132,46 @@ impl JsNode {
         // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-document-writeln
         let mut html: String = text.iter().map(|part| part.0.as_str()).collect();
         html.push('\n');
-        world_for_node(&ctx, self.handle.get().0)?
-            .borrow_mut()
-            .queue_write(html)
-            .map_err(|()| Exception::throw_range(&ctx, "document stream budget exceeded"))
+        let id = self.handle.get().0;
+        let world = world_for_node(&ctx, id)?;
+        if document_is_xml(&world, id.document) {
+            return Err(throw_dom(
+                &ctx,
+                "InvalidStateError",
+                "document.writeln is not allowed on an XML document",
+            ));
+        }
+        crate::document::parser::write(&world, id.document, &html).map_err(|error| match error {
+            crate::document::parser::WriteError::InvalidState => throw_dom(
+                &ctx,
+                "InvalidStateError",
+                "document.writeln is not allowed from an XML document",
+            ),
+            crate::document::parser::WriteError::Overflow => Exception::throw_range(
+                &ctx,
+                "document.write buffered more markup than the parser can hold",
+            ),
+        })
     }
 
     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-document-close
     pub(super) fn close_document(&self, ctx: Ctx<'_>) -> Result<()> {
-        world_for_node(&ctx, self.handle.get().0)?
-            .borrow_mut()
-            .queue_document_stream(DocumentStreamCommand::Close);
+        let id = self.handle.get().0;
+        let world = world_for_node(&ctx, id)?;
+        if document_is_xml(&world, id.document) {
+            return Err(throw_dom(
+                &ctx,
+                "InvalidStateError",
+                "document.close is not allowed on an XML document",
+            ));
+        }
+        crate::document::parser::close(&world, id.document).map_err(|_| {
+            throw_dom(
+                &ctx,
+                "InvalidStateError",
+                "document.close is not allowed while a custom element constructor runs",
+            )
+        })?;
         Ok(())
     }
 
@@ -2183,6 +2241,17 @@ pub(super) fn apply_meta_csp(ctx: &Ctx<'_>, id: NodeId) {
     world.borrow_mut().apply_meta_policy(id);
 }
 
+// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-document-write
+fn document_is_xml(world: &Rc<RefCell<World>>, document: u32) -> bool {
+    world
+        .borrow()
+        .document(NodeId {
+            document,
+            node: blitz_traits::node_id::NodeId::default(),
+        })
+        .is_some_and(|parsed| parsed.xml_document)
+}
+
 // https://html.spec.whatwg.org/multipage/webappapis.html#prepare-the-script-element
 pub(crate) fn prepare_classic_script(ctx: &Ctx<'_>, id: NodeId) -> Result<()> {
     enum Kind {
@@ -2255,8 +2324,16 @@ pub(crate) fn prepare_classic_script(ctx: &Ctx<'_>, id: NodeId) -> Result<()> {
     if crate::csp::blocks(&violations) {
         return Ok(());
     }
-    let previous = world(ctx)?.borrow().doc().state.current_script;
-    world(ctx)?.borrow().doc_mut().state.current_script = Some(id);
+    let previous = {
+        let world = world(ctx)?;
+        let world_ref = world.borrow();
+        let mut doc = world_ref.doc_mut();
+        let previous = doc.state.current_script;
+        // https://html.spec.whatwg.org/multipage/parsing.html#script-nesting-level
+        doc.state.script_nesting_level += 1;
+        doc.state.current_script = Some(id);
+        previous
+    };
     let mut options = EvalOptions::default();
     options.strict = false;
     let filename = world_for_node(ctx, id)?
@@ -2270,7 +2347,15 @@ pub(crate) fn prepare_classic_script(ctx: &Ctx<'_>, id: NodeId) -> Result<()> {
         // https://html.spec.whatwg.org/multipage/webappapis.html#run-a-classic-script
         crate::js::report_script_error(ctx, &error, base_line, &filename);
     }
-    world(ctx)?.borrow().doc_mut().state.current_script = previous;
+    {
+        let world = world(ctx)?;
+        let world_ref = world.borrow();
+        let mut doc = world_ref.doc_mut();
+        doc.state.script_nesting_level = doc.state.script_nesting_level.saturating_sub(1);
+        // https://html.spec.whatwg.org/multipage/webappapis.html#clean-up-after-running-a-script
+        doc.state.throw_on_dynamic_markup_insertion = 0;
+        doc.state.current_script = previous;
+    }
     Ok(())
 }
 
