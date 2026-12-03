@@ -11,6 +11,7 @@ import {
   stat,
   writeFile,
 } from "node:fs/promises";
+import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 
 import {
@@ -26,6 +27,7 @@ const PINNED_VERSION = JSON.parse(
   readFileSync(new URL("../package.json", import.meta.url), "utf8"),
 ).version;
 const VERSION_PATTERN = /^[0-9A-Za-z][0-9A-Za-z._+-]*$/;
+const nodeRequire = createRequire(import.meta.url);
 
 function resolveVersion(env) {
   const raw = env.TINYBROWSER_VERSION;
@@ -44,6 +46,26 @@ async function isFile(path) {
     return (await stat(path)).isFile();
   } catch {
     return false;
+  }
+}
+
+async function resolveOptionalBinary(descriptor, version) {
+  try {
+    const packageJsonPath = nodeRequire.resolve(
+      `${descriptor.packageName}/package.json`,
+    );
+    const pkg = JSON.parse(await readFile(packageJsonPath, "utf8"));
+    if (pkg.version !== version) {
+      return null;
+    }
+    const binaryPath = join(
+      dirname(packageJsonPath),
+      "bin",
+      descriptor.binaryName,
+    );
+    return (await isFile(binaryPath)) ? binaryPath : null;
+  } catch {
+    return null;
   }
 }
 
@@ -220,13 +242,19 @@ function runBinary(binary, args) {
 async function main() {
   const env = process.env;
   const args = process.argv.slice(2);
+  if (env.TINYBROWSER_BINARY) {
+    await runBinary(env.TINYBROWSER_BINARY, args);
+    return;
+  }
+  const version = resolveVersion(env);
+  const descriptor = detectTarget(process.platform, process.arch, env);
+  const optionalBinary =
+    version === PINNED_VERSION
+      ? await resolveOptionalBinary(descriptor, version)
+      : null;
   const binary =
-    env.TINYBROWSER_BINARY ||
-    (await ensureCachedBinary({
-      version: resolveVersion(env),
-      descriptor: detectTarget(process.platform, process.arch, env),
-      env,
-    }));
+    optionalBinary ??
+    (await ensureCachedBinary({ version, descriptor, env }));
   await runBinary(binary, args);
 }
 

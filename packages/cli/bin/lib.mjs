@@ -7,32 +7,88 @@ const BUILD_FROM_SOURCE =
 
 const ARM64 = new Set(["arm64", "aarch64"]);
 
-function describeTarget(triple, archiveExtension, binaryName) {
-  return Object.freeze({ triple, archiveExtension, binaryName });
+function describeTarget({
+  packageName,
+  os,
+  cpu,
+  triple,
+  archiveExtension,
+  binaryName,
+  label,
+}) {
+  return Object.freeze({
+    packageName,
+    os,
+    cpu,
+    triple,
+    archiveExtension,
+    binaryName,
+    label,
+  });
 }
+
+export const PLATFORM_TARGETS = Object.freeze([
+  describeTarget({
+    packageName: "@tinybrowser/cli-linux-x64",
+    os: "linux",
+    cpu: "x64",
+    triple: "x86_64-unknown-linux-musl",
+    archiveExtension: "tar.gz",
+    binaryName: "tinybrowser",
+    label: "Linux x64",
+  }),
+  describeTarget({
+    packageName: "@tinybrowser/cli-darwin-arm64",
+    os: "darwin",
+    cpu: "arm64",
+    triple: "aarch64-apple-darwin",
+    archiveExtension: "tar.gz",
+    binaryName: "tinybrowser",
+    label: "macOS arm64",
+  }),
+  describeTarget({
+    packageName: "@tinybrowser/cli-win32-x64",
+    os: "win32",
+    cpu: "x64",
+    triple: "x86_64-pc-windows-msvc",
+    archiveExtension: "zip",
+    binaryName: "tinybrowser.exe",
+    label: "Windows x64",
+  }),
+  describeTarget({
+    packageName: "@tinybrowser/cli-android-arm64",
+    os: "android",
+    cpu: "arm64",
+    triple: "aarch64-linux-android",
+    archiveExtension: "tar.gz",
+    binaryName: "tinybrowser",
+    label: "Android/Termux arm64",
+  }),
+]);
 
 export function detectTarget(
   platform = process.platform,
   arch = process.arch,
   env = process.env,
 ) {
-  if (platform === "linux" && arch === "x64") {
-    return describeTarget("x86_64-unknown-linux-musl", "tar.gz", "tinybrowser");
-  }
-  if (platform === "darwin" && ARM64.has(arch)) {
-    return describeTarget("aarch64-apple-darwin", "tar.gz", "tinybrowser");
-  }
-  if (platform === "win32" && arch === "x64") {
-    return describeTarget("x86_64-pc-windows-msvc", "zip", "tinybrowser.exe");
-  }
   const termux =
     platform === "linux" && ARM64.has(arch) && Boolean(env.TERMUX_VERSION);
-  if ((platform === "android" && ARM64.has(arch)) || termux) {
-    return describeTarget("aarch64-linux-android", "tar.gz", "tinybrowser");
+  const resolvedPlatform =
+    platform === "android" || termux ? "android" : platform;
+  const resolvedCpu = ARM64.has(arch) ? "arm64" : arch;
+  const target = PLATFORM_TARGETS.find(
+    (candidate) =>
+      candidate.os === resolvedPlatform && candidate.cpu === resolvedCpu,
+  );
+  if (target) {
+    return target;
   }
+  const supported = PLATFORM_TARGETS.map((candidate) => candidate.label).join(
+    ", ",
+  );
   throw new Error(
     `no prebuilt tinybrowser binary for ${platform}/${arch} ` +
-      "(supported: Linux x64, macOS arm64, Windows x64, Android/Termux arm64). " +
+      `(supported: ${supported}). ` +
       `Build from source: ${BUILD_FROM_SOURCE}`,
   );
 }
