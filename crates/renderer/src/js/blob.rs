@@ -2,26 +2,13 @@ use std::sync::OnceLock;
 
 use rquickjs::{CompiledScript, Ctx, Exception, Result, context::EvalOptions};
 
-static BUNDLE: ShimBundle = ShimBundle {
-    compressed: include_bytes!(concat!(env!("OUT_DIR"), "/js_blobs/shims.br")),
-    decompressed: OnceLock::new(),
-};
+static SHIMS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/js_blobs/shims.br"));
 
-struct ShimBundle {
-    compressed: &'static [u8],
-    decompressed: OnceLock<Box<[u8]>>,
-}
-
-impl ShimBundle {
-    fn bytes(&'static self, ctx: &Ctx<'_>) -> Result<&'static [u8]> {
-        if let Some(bytes) = self.decompressed.get() {
-            return Ok(bytes);
-        }
-        let mut bytes = Vec::new();
-        brotli_decompressor::BrotliDecompress(&mut &self.compressed[..], &mut bytes)
-            .map_err(|err| Exception::throw_internal(ctx, &err.to_string()))?;
-        Ok(self.decompressed.get_or_init(|| bytes.into_boxed_slice()))
-    }
+fn decompress(ctx: &Ctx<'_>) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    brotli_decompressor::BrotliDecompress(&mut &SHIMS[..], &mut bytes)
+        .map_err(|err| Exception::throw_internal(ctx, &err.to_string()))?;
+    Ok(bytes)
 }
 
 pub(crate) struct ShimBlob {
@@ -53,12 +40,13 @@ impl ShimBlob {
         if let Some(cached) = self.compiled.get() {
             return Ok(cached);
         }
-        let bytes = BUNDLE.bytes(ctx)?;
+        let bytes = decompress(ctx)?;
         let source = std::str::from_utf8(&bytes[self.offset..self.offset + self.len])
             .map_err(|err| Exception::throw_internal(ctx, &err.to_string()))?;
         let mut options = EvalOptions::default();
         options.filename = Some(filename.to_owned());
         let compiled = ctx.compile_script(wrap(source), options)?;
+        drop(bytes);
         Ok(self.compiled.get_or_init(|| compiled))
     }
 }

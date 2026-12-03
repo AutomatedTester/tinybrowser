@@ -524,8 +524,6 @@ pub(crate) struct Document {
     tasks: crate::task_queue::TaskQueue<Task>,
     toggles: crate::task_queue::ToggleCoalescer,
     ui_events: UiEventQueue,
-    // https://drafts.csswg.org/cssom-view/#run-the-scroll-steps
-    scroll_epoch: u64,
     timers: crate::timers::TimerQueue<Option<(crate::task_queue::RealmId, PageTimerId)>>,
     dials: DialLedger,
     // https://html.spec.whatwg.org/multipage/images.html#update-the-image-data
@@ -769,7 +767,6 @@ impl Document {
             tasks,
             toggles,
             ui_events: UiEventQueue::default(),
-            scroll_epoch: 0,
             timers: crate::timers::TimerQueue::default(),
             dials: DialLedger::new(Arc::clone(&runtime.stop), Arc::clone(&runtime.wake)),
             deferred_image_events: VecDeque::new(),
@@ -3417,20 +3414,12 @@ impl Document {
                 None => Vec::new(),
             }
         };
-        if !events.is_empty() {
-            self.scroll_epoch = self.scroll_epoch.wrapping_add(1);
-        }
         if self.ui_events.push_scroll(events) {
             self.tasks.push(
                 crate::task_queue::TaskSource::UserInteraction,
                 Task::ScrollEvents,
             );
         }
-    }
-
-    // https://drafts.csswg.org/cssom-view/#run-the-scroll-steps
-    pub(crate) fn scroll_epoch(&self) -> u64 {
-        self.scroll_epoch
     }
 
     // https://drafts.csswg.org/css-animations-1/#events

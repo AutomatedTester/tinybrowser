@@ -434,12 +434,6 @@ impl RealmRegistry {
         })
     }
 
-    pub(crate) fn document_has_canvases(&self, doc_id: u32) -> bool {
-        self.canvas_nodes
-            .keys()
-            .any(|node| node.document_id() == doc_id)
-    }
-
     pub(crate) fn document_canvas_snapshots(
         &self,
         doc_id: u32,

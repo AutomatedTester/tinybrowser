@@ -672,9 +672,8 @@ impl<'js> parent_node_generated::ParentNode<'js> for JsNode {
             let Some(parsed) = parsed.document(scope) else {
                 return Ok(Value::new_null(ctx));
             };
-            let list =
-                super::super::cached_selector_list(&parsed.document.base, parsed.id, &selectors)
-                    .map_err(|err| select_error(&ctx, &err))?;
+            let list = super::super::cached_selector_list(&parsed.document.base, &selectors)
+                .map_err(|err| select_error(&ctx, &err))?;
             parsed
                 .document
                 .base
@@ -703,12 +702,9 @@ impl<'js> parent_node_generated::ParentNode<'js> for JsNode {
             // https://dom.spec.whatwg.org/#dom-parentnode-queryselectorall
             match parsed.document(scope) {
                 Some(parsed) => {
-                    let list = super::super::cached_selector_list(
-                        &parsed.document.base,
-                        parsed.id,
-                        &selectors,
-                    )
-                    .map_err(|err| select_error(&ctx, &err))?;
+                    let list =
+                        super::super::cached_selector_list(&parsed.document.base, &selectors)
+                            .map_err(|err| select_error(&ctx, &err))?;
                     parsed
                         .document
                         .base
@@ -1277,7 +1273,7 @@ impl JsNode {
             return Ok(false);
         };
         let selectors = selector_matching_elements(&selectors.0);
-        let list = super::super::cached_selector_list(&parsed.document.base, parsed.id, &selectors)
+        let list = super::super::cached_selector_list(&parsed.document.base, &selectors)
             .map_err(|err| select_error(&ctx, &err))?;
         Ok(parsed
             .document
@@ -1299,9 +1295,8 @@ impl JsNode {
                 return Ok(Value::new_null(ctx));
             };
             let selectors = selector_matching_elements(&selectors.0);
-            let list =
-                super::super::cached_selector_list(&parsed.document.base, parsed.id, &selectors)
-                    .map_err(|err| select_error(&ctx, &err))?;
+            let list = super::super::cached_selector_list(&parsed.document.base, &selectors)
+                .map_err(|err| select_error(&ctx, &err))?;
             let node = self.handle.get().0.node;
             parsed
                 .document

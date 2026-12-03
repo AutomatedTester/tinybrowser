@@ -34,11 +34,6 @@ use crate::worker::{
     WorkerError, WorkerHandle, WorkerId, WorkerRequest,
 };
 
-// https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-captureScreenshot
-const RENDER_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
-// https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-captureScreenshot
-const SCREENSHOT_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
-
 struct SharedRealm {
     id: WorkerId,
     // https://html.spec.whatwg.org/multipage/workers.html#shared-worker-creation-steps
@@ -113,45 +108,6 @@ pub struct Engine {
     shared_workers: HashMap<SharedWorkerKey, SharedRealm>,
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-captureScreenshot
     scene: crate::render::ScenePainter,
-    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-captureScreenshot
-    render_cache: HashMap<FrameId, CachedFrame>,
-    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-captureScreenshot
-    screenshot_cache: HashMap<FrameId, CachedScreenshot>,
-}
-
-// https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-captureScreenshot
-#[derive(PartialEq, Eq)]
-struct RenderKey {
-    width: u32,
-    height: u32,
-    omit_background: bool,
-    document: usize,
-    generation: u64,
-    layout_epoch: u64,
-    scroll_epoch: u64,
-    viewport_scroll: (u64, u64),
-    viewport_size: (u32, u32),
-    hidpi_scale: u32,
-    zoom: u32,
-    dark: bool,
-}
-
-struct CachedFrame {
-    key: RenderKey,
-    image: crate::render::RgbaImage,
-}
-
-// https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-captureScreenshot
-#[derive(PartialEq)]
-struct ScreenshotKey {
-    render: RenderKey,
-    format: crate::ScreenshotFormat,
-    clip: Option<crate::ScreenshotClip>,
-}
-
-struct CachedScreenshot {
-    key: ScreenshotKey,
-    bytes: Vec<u8>,
 }
 
 struct JsWaiter {
@@ -241,8 +197,6 @@ impl Engine {
             js_waiters: Vec::new(),
             shared_workers: HashMap::new(),
             scene: crate::render::ScenePainter::new(),
-            render_cache: HashMap::new(),
-            screenshot_cache: HashMap::new(),
         }
     }
 
@@ -330,8 +284,6 @@ impl Engine {
             js_waiters: Vec::new(),
             shared_workers: HashMap::new(),
             scene: crate::render::ScenePainter::new(),
-            render_cache: HashMap::new(),
-            screenshot_cache: HashMap::new(),
         }
     }
 
@@ -1193,50 +1145,10 @@ impl Engine {
         request: &crate::ScreenshotRequest,
     ) -> Result<Vec<u8>, TabError> {
         // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-captureScreenshot
-        let (width, height) = capture_sides(request.viewport_width, request.viewport_height)?;
-        let key = self.screenshot_key(frame, width, height, request);
-        if let Some(key) = &key
-            && let Some(cached) = self.screenshot_cache.get(&frame)
-            && cached.key == *key
-        {
-            return Ok(cached.bytes.clone());
-        }
         let image = self.render_frame(frame, request)?;
-        let bytes = crate::render::encode_screenshot(&image, request.format).map_err(|error| {
-            TabError::Render {
-                message: error.to_string(),
-            }
-        })?;
-        let key = self.screenshot_key(frame, width, height, request);
-        if let Some(key) = key
-            && bytes.len() <= SCREENSHOT_CACHE_MAX_BYTES
-        {
-            self.screenshot_cache.insert(
-                frame,
-                CachedScreenshot {
-                    key,
-                    bytes: bytes.clone(),
-                },
-            );
-        } else {
-            self.screenshot_cache.remove(&frame);
-        }
-        Ok(bytes)
-    }
-
-    fn screenshot_key(
-        &self,
-        frame: FrameId,
-        width: u32,
-        height: u32,
-        request: &crate::ScreenshotRequest,
-    ) -> Option<ScreenshotKey> {
-        self.render_key(frame, width, height, request.omit_background)
-            .map(|render| ScreenshotKey {
-                render,
-                format: request.format,
-                clip: request.clip,
-            })
+        crate::render::encode_screenshot(&image, request.format).map_err(|error| TabError::Render {
+            message: error.to_string(),
+        })
     }
 
     pub fn render_frame(
@@ -1246,13 +1158,6 @@ impl Engine {
     ) -> Result<crate::RgbaImage, TabError> {
         // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-captureScreenshot
         let (width, height) = capture_sides(request.viewport_width, request.viewport_height)?;
-        let key = self.render_key(frame, width, height, request.omit_background);
-        if let Some(key) = &key
-            && let Some(cached) = self.render_cache.get(&frame)
-            && cached.key == *key
-        {
-            return crop(cached.image.clone(), request);
-        }
         let document = self
             .frames
             .get(&frame)
@@ -1302,61 +1207,7 @@ impl Engine {
         {
             document.bump_layout_epoch();
         }
-        let key = key.map(|mut key| {
-            key.layout_epoch = self
-                .frames
-                .get(&frame)
-                .map_or(key.layout_epoch, crate::document::Document::layout_epoch);
-            key
-        });
-        if let Some(key) = key
-            && image.data.len() <= RENDER_CACHE_MAX_BYTES
-        {
-            self.render_cache.insert(
-                frame,
-                CachedFrame {
-                    key,
-                    image: image.clone(),
-                },
-            );
-        }
         crop(image, request)
-    }
-
-    fn render_key(
-        &self,
-        frame: FrameId,
-        width: u32,
-        height: u32,
-        omit_background: bool,
-    ) -> Option<RenderKey> {
-        let document = self.frames.get(&frame)?;
-        let world = document.world();
-        let world = world.borrow();
-        let parsed = world.main_document()?;
-        let base = &parsed.document.base;
-        if base.has_changes() || base.is_animating() {
-            return None;
-        }
-        if world.registry().borrow().document_has_canvases(parsed.id) {
-            return None;
-        }
-        let viewport = base.viewport();
-        let scroll = base.viewport_scroll();
-        Some(RenderKey {
-            width,
-            height,
-            omit_background,
-            document: base.id(),
-            generation: parsed.document.side.mutation_generation,
-            layout_epoch: document.layout_epoch(),
-            scroll_epoch: document.scroll_epoch(),
-            viewport_scroll: (scroll.x.to_bits(), scroll.y.to_bits()),
-            viewport_size: viewport.window_size,
-            hidpi_scale: viewport.hidpi_scale.to_bits(),
-            zoom: viewport.zoom.to_bits(),
-            dark: viewport.color_scheme == blitz_traits::shell::ColorScheme::Dark,
-        })
     }
 
     pub fn take_events(&mut self) -> Result<Vec<(FrameId, RendererEvent)>, TabError> {
@@ -1959,8 +1810,6 @@ impl Engine {
 
     // https://fetch.spec.whatwg.org/#keepalive-flag
     fn drop_frame_document(&mut self, frame: FrameId) {
-        self.render_cache.remove(&frame);
-        self.screenshot_cache.remove(&frame);
         if let Some(mut document) = self.frames.remove(&frame) {
             document.flush_keepalive_fetches();
         }
@@ -4432,14 +4281,14 @@ mod messaging_tests {
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-captureScreenshot
     #[test]
-    fn a_cached_screenshot_never_hides_a_later_document_change() {
+    fn render_frame_reflects_document_mutations_and_viewport_changes() {
         let mut engine = engine();
         engine
             .mount_frame(
                 FrameId::MAIN,
                 &mount(
-                    "https://example.test/screenshot-cache",
-                    "<!doctype html><body style=\"margin:0\"><div style=\"width:64px;height:64px;background:rgb(200,10,10)\"></div>",
+                    "https://example.test/render-frame",
+                    "<!doctype html><body style=\"margin:0\"><div style=\"width:200px;height:200px;background:rgb(200,10,10)\"></div>",
                 ),
             )
             .expect("mount");
@@ -4448,7 +4297,7 @@ mod messaging_tests {
         }
         let request = crate::ScreenshotRequest {
             viewport_width: 64,
-            viewport_height: 64,
+            viewport_height: 48,
             clip: None,
             format: crate::ScreenshotFormat::Png,
             omit_background: false,
@@ -4456,16 +4305,12 @@ mod messaging_tests {
         let first = engine
             .render_frame(FrameId::MAIN, &request)
             .expect("first render");
+        assert_eq!((first.width, first.height), (64, 48));
+        let center = ((24 * 64 + 32) * 4) as usize;
+        let pixel = &first.data[center..center + 4];
         assert!(
-            engine.render_cache.contains_key(&FrameId::MAIN),
-            "the first settled render must populate the frame cache"
-        );
-        let repeated = engine
-            .render_frame(FrameId::MAIN, &request)
-            .expect("repeated render");
-        assert_eq!(
-            first.data, repeated.data,
-            "an unchanged frame renders the same pixels"
+            pixel[0] > 180 && pixel[1] < 60 && pixel[2] < 60 && pixel[3] == 255,
+            "expected the red background, got {pixel:?}"
         );
         engine
             .eval_in(
@@ -4474,143 +4319,37 @@ mod messaging_tests {
             )
             .expect("mutate");
         let _ready = engine.drain_ready();
-        let changed = engine
+        let mutated = engine
             .render_frame(FrameId::MAIN, &request)
-            .expect("render after change");
-        assert_ne!(
-            first.data, changed.data,
-            "a cached frame must not outlive the document mutation"
+            .expect("render after mutation");
+        let pixel = &mutated.data[center..center + 4];
+        assert!(
+            pixel[0] < 60 && pixel[1] < 60 && pixel[2] > 180,
+            "the repaint must reflect the DOM mutation, got {pixel:?}"
         );
-    }
-
-    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-captureScreenshot
-    #[test]
-    fn a_settled_resource_arrival_invalidates_both_render_caches() {
-        let mut engine = engine();
-        engine
-            .mount_frame(
-                FrameId::MAIN,
-                &mount(
-                    "https://example.test/layout-epoch",
-                    "<!doctype html><body style=\"margin:0\"><div style=\"width:64px;height:64px;background:rgb(200,10,10)\"></div>",
-                ),
-            )
-            .expect("mount");
-        for _ in 0..5 {
-            let _ready = engine.drain_ready();
-        }
-        let request = crate::ScreenshotRequest {
-            viewport_width: 64,
-            viewport_height: 64,
+        let wider = crate::ScreenshotRequest {
+            viewport_width: 96,
+            viewport_height: 72,
             clip: None,
             format: crate::ScreenshotFormat::Png,
             omit_background: false,
         };
-        let painted = engine
+        let resized = engine
+            .render_frame(FrameId::MAIN, &wider)
+            .expect("render at a new viewport");
+        assert_eq!((resized.width, resized.height), (96, 72));
+        let center = ((36 * 96 + 48) * 4) as usize;
+        let pixel = &resized.data[center..center + 4];
+        assert!(
+            pixel[0] < 60 && pixel[1] < 60 && pixel[2] > 180,
+            "the resized render must still show the mutated background, got {pixel:?}"
+        );
+        let restored = engine
             .render_frame(FrameId::MAIN, &request)
-            .expect("render");
-        let encoded = engine
-            .screenshot_frame(FrameId::MAIN, &request)
-            .expect("screenshot");
-        let poisoned = vec![0xab; painted.data.len()];
-        engine
-            .render_cache
-            .get_mut(&FrameId::MAIN)
-            .expect("the settled render populates the frame cache")
-            .image
-            .data = poisoned.clone();
-        engine
-            .screenshot_cache
-            .get_mut(&FrameId::MAIN)
-            .expect("the settled screenshot populates the encoded cache")
-            .bytes = poisoned.clone();
-        let cached = engine
-            .render_frame(FrameId::MAIN, &request)
-            .expect("cached render");
+            .expect("render at the original viewport");
         assert_eq!(
-            cached.data, poisoned,
-            "an unchanged layout epoch must serve the cached frame"
-        );
-        let cached_bytes = engine
-            .screenshot_frame(FrameId::MAIN, &request)
-            .expect("cached screenshot");
-        assert_eq!(
-            cached_bytes, poisoned,
-            "an unchanged layout epoch must serve the cached screenshot"
-        );
-        // https://drafts.csswg.org/cssom-view/#run-the-resize-steps
-        engine
-            .frames
-            .get_mut(&FrameId::MAIN)
-            .expect("frame")
-            .bump_layout_epoch();
-        let repainted = engine
-            .render_frame(FrameId::MAIN, &request)
-            .expect("repaint after a settled resource arrival");
-        assert_eq!(
-            repainted.data, painted.data,
-            "the settled frame must repaint instead of serving the pre-arrival cache"
-        );
-        let reencoded = engine
-            .screenshot_frame(FrameId::MAIN, &request)
-            .expect("re-encode after a settled resource arrival");
-        assert_eq!(
-            reencoded, encoded,
-            "the settled screenshot must re-encode instead of serving the pre-arrival cache"
-        );
-    }
-
-    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-captureScreenshot
-    #[test]
-    fn repeated_screenshot_returns_the_encoded_cache_entry() {
-        let mut engine = engine();
-        engine
-            .mount_frame(
-                FrameId::MAIN,
-                &mount(
-                    "https://example.test/encoded-screenshot-cache",
-                    "<!doctype html><body style=\"margin:0\"><div style=\"width:64px;height:64px;background:rgb(200,10,10)\"></div>",
-                ),
-            )
-            .expect("mount");
-        for _ in 0..5 {
-            let _ready = engine.drain_ready();
-        }
-        let request = crate::ScreenshotRequest {
-            viewport_width: 64,
-            viewport_height: 64,
-            clip: None,
-            format: crate::ScreenshotFormat::Png,
-            omit_background: false,
-        };
-        let first = engine
-            .screenshot_frame(FrameId::MAIN, &request)
-            .expect("first screenshot");
-        let cached = engine
-            .screenshot_cache
-            .get_mut(&FrameId::MAIN)
-            .expect("the first screenshot must populate the encoded cache");
-        cached.bytes = b"cached-bytes".to_vec();
-        let repeated = engine
-            .screenshot_frame(FrameId::MAIN, &request)
-            .expect("repeated screenshot");
-        assert_eq!(
-            repeated, b"cached-bytes",
-            "an unchanged screenshot must come from the encoded cache"
-        );
-        engine
-            .eval_in(
-                FrameId::MAIN,
-                "document.querySelector('div').style.background = 'rgb(10,10,200)'",
-            )
-            .expect("mutate");
-        let _ready = engine.drain_ready();
-        let changed = engine
-            .screenshot_frame(FrameId::MAIN, &request)
-            .expect("screenshot after change");
-        assert_ne!(
-            first, changed,
-            "a cached screenshot must not outlive the document mutation"
+            restored.data, mutated.data,
+            "the probe viewport must be restored after every render"
         );
     }
 

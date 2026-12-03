@@ -80,9 +80,12 @@ impl CollectionQuery {
 
     fn ids(&self, ctx: &Ctx<'_>) -> Result<std::rc::Rc<Vec<NodeId>>> {
         // https://dom.spec.whatwg.org/#concept-collection
+        // https://html.spec.whatwg.org/multipage/nav-history-apis.html#named-access-on-the-window-object
         if matches!(
             &self.kind,
-            CollectionKind::Static(_) | CollectionKind::SelectedOptions
+            CollectionKind::Static(_)
+                | CollectionKind::SelectedOptions
+                | CollectionKind::WindowNamed(_)
         ) {
             return query_ids(ctx, self.scope.0, &self.kind).map(std::rc::Rc::new);
         }

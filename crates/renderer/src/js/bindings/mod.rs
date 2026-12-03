@@ -126,11 +126,10 @@ pub(crate) fn forget_registry_contexts(contexts: &[usize]) {
 
 pub(super) fn cached_selector_list(
     base: &blitz_dom::BaseDocument,
-    document: u32,
     selectors: &str,
 ) -> std::result::Result<blitz_dom::SelectorList, style_traits::ParseError> {
     const SELECTOR_CACHE_LIMIT: usize = 64;
-    let key = (document, selectors.to_owned());
+    let key = (base.id(), selectors.to_owned());
     if let Some(list) = SELECTOR_CACHE.with(|cache| cache.borrow_mut().get(&key)) {
         return Ok(list);
     }
@@ -149,12 +148,12 @@ pub(super) fn cached_selector_list(
 }
 
 struct SelectorCache {
-    entries: HashMap<(u32, String), blitz_dom::SelectorList>,
-    order: std::collections::VecDeque<(u32, String)>,
+    entries: HashMap<(usize, String), blitz_dom::SelectorList>,
+    order: std::collections::VecDeque<(usize, String)>,
 }
 
 impl SelectorCache {
-    fn get(&mut self, key: &(u32, String)) -> Option<blitz_dom::SelectorList> {
+    fn get(&mut self, key: &(usize, String)) -> Option<blitz_dom::SelectorList> {
         self.entries.get(key).cloned()
     }
 }
