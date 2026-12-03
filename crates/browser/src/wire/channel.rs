@@ -3,13 +3,13 @@ use std::io::{self, Read, Write};
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const PROTOCOL_VERSION: u8 = 26;
+pub const PROTOCOL_VERSION: u8 = 27;
 
 pub const HEADER_BYTES: usize = 16;
 
 pub const MAX_CONTROL_BYTES: usize = 16 * 1024 * 1024;
 
-pub const MAX_BODY_CHUNK_BYTES: usize = 64 * 1024;
+pub const MAX_BODY_CHUNK_BYTES: usize = 256 * 1024;
 
 const KIND_CONTROL: u8 = 0;
 const KIND_REQUEST_CHUNK: u8 = 1;
@@ -577,6 +577,27 @@ mod tests {
             back,
             crate::exchange::Frame::Call { id, .. } if id.get() == 7
         ));
+    }
+
+    #[test]
+    fn a_stream_chunk_body_round_trips() {
+        let bytes = (0..=255).collect::<Vec<u8>>();
+        let message: crate::wire::ToRenderer = crate::exchange::Frame::Reply {
+            id: crate::exchange::RequestId::new(3),
+            body: crate::wire::ServiceReply::StreamChunk(Ok(Some(crate::wire::BodyChunk::new(
+                bytes.clone(),
+            )))),
+        };
+        let back: crate::wire::ToRenderer = round_trip(&message);
+        let crate::exchange::Frame::Reply { body, .. } = back else {
+            panic!("expected a reply frame");
+        };
+        match body {
+            crate::wire::ServiceReply::StreamChunk(Ok(Some(chunk))) => {
+                assert_eq!(chunk.into_bytes(), bytes);
+            }
+            other => panic!("expected a stream chunk, got {other:?}"),
+        }
     }
 
     #[test]

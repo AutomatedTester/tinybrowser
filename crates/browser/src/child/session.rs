@@ -277,7 +277,7 @@ fn handle_request(
                 body: RendererReply { assignment, reply },
             },
         ),
-        Handled::Screenshot(png) => stream_screenshot(outbox, id, assignment, &png),
+        Handled::Screenshot(png) => stream_screenshot(outbox, id, assignment, png),
     }
 }
 
@@ -706,7 +706,7 @@ fn stream_screenshot(
     outbox: &exchange::BlockingSender<FromRenderer>,
     id: RequestId,
     assignment: RendererAssignmentId,
-    png: &[u8],
+    png: Vec<u8>,
 ) -> bool {
     let Ok(len) = u32::try_from(png.len()) else {
         return send_to_browser(
@@ -722,15 +722,24 @@ fn stream_screenshot(
             },
         );
     };
-    for chunk in png.chunks(MAX_BODY_CHUNK_BYTES) {
+    if png.len() <= MAX_BODY_CHUNK_BYTES {
         if outbox
-            .try_send(Frame::ResponseChunk {
-                id,
-                bytes: chunk.to_vec(),
-            })
+            .try_send(Frame::ResponseChunk { id, bytes: png })
             .is_err()
         {
             return false;
+        }
+    } else {
+        for chunk in png.chunks(MAX_BODY_CHUNK_BYTES) {
+            if outbox
+                .try_send(Frame::ResponseChunk {
+                    id,
+                    bytes: chunk.to_vec(),
+                })
+                .is_err()
+            {
+                return false;
+            }
         }
     }
     send_to_browser(

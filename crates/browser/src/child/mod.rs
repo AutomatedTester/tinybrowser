@@ -23,9 +23,9 @@ use url::Url;
 use crate::exchange::{self, BlockingClient, Frame, RequestId};
 use crate::wire::channel::{FrameKind, decode_control, read_frame, write_frame};
 use crate::wire::{
-    BrowserCall, BrowsingContextCall, FromRenderer, HostNotice, MessagingCall, NetworkCall,
-    RendererAssignmentId, RendererNotice, RendererReply, ServiceCall, ServiceReply, StorageCall,
-    ToRenderer,
+    BodyChunk, BrowserCall, BrowsingContextCall, FromRenderer, HostNotice, MessagingCall,
+    NetworkCall, RendererAssignmentId, RendererNotice, RendererReply, ServiceCall, ServiceReply,
+    StorageCall, ToRenderer,
 };
 use renderer::{OpenerPolicy, WindowId};
 
@@ -300,7 +300,9 @@ impl NetworkHost for HostServices {
         stream: renderer::StreamId,
     ) -> Result<Option<Vec<u8>>, renderer::DialFailure> {
         match self.call(ServiceCall::Network(NetworkCall::DialRead { id: stream })) {
-            Some(ServiceReply::StreamChunk(result)) => result,
+            Some(ServiceReply::StreamChunk(result)) => {
+                result.map(|chunk| chunk.map(BodyChunk::into_bytes))
+            }
             _ => Err(renderer::DialFailure::Connect),
         }
     }

@@ -16,9 +16,9 @@ use crate::manager::RendererId;
 use crate::site::Site;
 use crate::storage::SessionStorage;
 use crate::wire::{
-    BrowserCall, BrowsingContextCall, Command as RendererCommand, FromRenderer, HostNotice,
-    MessagingCall, NetworkCall, RendererAssignmentId, RendererCall, RendererNotice, RendererReply,
-    Reply, ResponseStart, ServiceCall, ServiceReply, StorageCall, ToRenderer,
+    BodyChunk, BrowserCall, BrowsingContextCall, Command as RendererCommand, FromRenderer,
+    HostNotice, MessagingCall, NetworkCall, RendererAssignmentId, RendererCall, RendererNotice,
+    RendererReply, Reply, ResponseStart, ServiceCall, ServiceReply, StorageCall, ToRenderer,
 };
 use renderer::{BrowserEvent, FrameId, Mount, StorageChange, StorageKey, StorageKind, TabError};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite};
@@ -78,11 +78,16 @@ pub(crate) struct ResponseWriter {
 
 impl ResponseWriter {
     pub(crate) async fn write(&self, payload: Vec<u8>) -> Result<(), TabError> {
-        if payload.len() > crate::wire::channel::MAX_BODY_CHUNK_BYTES {
-            return Err(TabError::RendererUnavailable {
-                message: "response chunk exceeds IPC limit".into(),
-            });
+        if payload.len() <= crate::wire::channel::MAX_BODY_CHUNK_BYTES {
+            return self.send(payload).await;
         }
+        for chunk in payload.chunks(crate::wire::channel::MAX_BODY_CHUNK_BYTES) {
+            self.send(chunk.to_vec()).await?;
+        }
+        Ok(())
+    }
+
+    async fn send(&self, payload: Vec<u8>) -> Result<(), TabError> {
         if let Ok(result) = timeout(request_timeout(), self.upload.write(payload)).await {
             result.map_err(|_| TabError::ActorStopped)
         } else {
@@ -248,12 +253,8 @@ impl RendererHandle {
         let response = self
             .start_response(assignment, frame, generation, &mount)
             .await?;
-        for chunk in mount
-            .body
-            .chunks(crate::wire::channel::MAX_BODY_CHUNK_BYTES)
-        {
-            response.write(chunk.to_vec()).await?;
-        }
+        let Mount { body, .. } = mount;
+        response.write(body).await?;
         response.finish().await
     }
 
@@ -458,11 +459,11 @@ async fn reader_task(
             }
             crate::wire::channel::FrameKind::RequestChunk => Frame::RequestChunk {
                 id: RequestId::new(frame.request),
-                bytes: buffer.clone(),
+                bytes: std::mem::take(&mut buffer),
             },
             crate::wire::channel::FrameKind::ResponseChunk => Frame::ResponseChunk {
                 id: RequestId::new(frame.request),
-                bytes: buffer.clone(),
+                bytes: std::mem::take(&mut buffer),
             },
         };
         if let Some(ready_tx) = ready.take() {
@@ -605,7 +606,11 @@ async fn route_service_call(
             return route_dial_call(context, id, assignment_id, &assignment, request);
         }
         ServiceCall::Network(NetworkCall::DialRead { id: stream }) => {
-            let result = assignment.network.read_stream(assignment_id, stream).await;
+            let result = assignment
+                .network
+                .read_stream(assignment_id, stream)
+                .await
+                .map(|chunk| chunk.map(BodyChunk::new));
             send_reply(&context.responder, id, ServiceReply::StreamChunk(result)).await?;
         }
         ServiceCall::Network(NetworkCall::CancelStream { id: stream }) => {

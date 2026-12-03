@@ -350,9 +350,23 @@ pub enum MessagingCall {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct BodyChunk(#[serde(with = "net::wire_bytes::vec_u8")] Vec<u8>);
+
+impl BodyChunk {
+    pub(crate) fn new(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+
+    pub(crate) fn into_bytes(self) -> Vec<u8> {
+        self.0
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum ServiceReply {
     Dial(Box<Result<DialOutcome, DialFailure>>),
-    StreamChunk(Result<Option<Vec<u8>>, DialFailure>),
+    StreamChunk(Result<Option<BodyChunk>, DialFailure>),
     Cookie(String),
     CookieStore(Vec<renderer::ScriptCookie>),
     StorageValue(Option<String>),

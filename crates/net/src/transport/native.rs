@@ -5,8 +5,9 @@ use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::str::FromStr;
-use std::sync::{Arc, Mutex, PoisonError};
-use std::task::{Context, Poll};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::task::{Context, Poll, Waker};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http_body_util::combinators::BoxBody;
@@ -14,10 +15,11 @@ use http_body_util::{BodyExt, Empty, Full};
 use hyper::header::HeaderValue;
 use hyper_tls::HttpsConnector;
 use hyper_util::client::legacy::Client;
+use hyper_util::client::legacy::connect::Connect;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::connect::dns::{GaiResolver, Name};
 use hyper_util::client::legacy::connect::proxy::Tunnel;
-use hyper_util::rt::TokioExecutor;
+use hyper_util::rt::{TokioExecutor, TokioTimer};
 use percent_encoding::percent_decode_str;
 use tower_service::Service;
 use url::Url;
@@ -279,9 +281,94 @@ pub(crate) struct HttpEngine {
     system: GaiResolver,
     pinned: Arc<Mutex<BoundedHostMap<Vec<SocketAddr>>>>,
     host_spaces: Arc<Mutex<BoundedHostMap<AddressSpace>>>,
+    dial_gates: Arc<Mutex<BoundedHostMap<Arc<DialGate>>>>,
 }
 
 type ProxiedClient = Client<HttpsConnector<Tunnel<HttpConnector<HostResolver>>>, RequestBody>;
+
+const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+
+// https://www.rfc-editor.org/rfc/rfc9113#section-3.3 — 60 s of freshness keeps a possibly closed connection from fanning a burst out into parallel dials
+const ESTABLISHED_FRESH: Duration = Duration::from_secs(60);
+
+struct DialGate {
+    state: Mutex<DialGateState>,
+}
+
+struct DialGateState {
+    idle: bool,
+    established: Option<Instant>,
+    waiters: Vec<Waker>,
+}
+
+struct DialGateGuard<'a> {
+    gate: &'a DialGate,
+}
+
+impl DialGate {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(DialGateState {
+                idle: true,
+                established: None,
+                waiters: Vec::new(),
+            }),
+        }
+    }
+
+    fn established_recently(state: &DialGateState) -> bool {
+        state
+            .established
+            .is_some_and(|at| at.elapsed() < ESTABLISHED_FRESH)
+    }
+
+    fn poll_enter(&self, cx: &mut Context<'_>) -> Poll<Option<DialGateGuard<'_>>> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if Self::established_recently(&state) {
+            return Poll::Ready(None);
+        }
+        if state.idle {
+            state.idle = false;
+            return Poll::Ready(Some(DialGateGuard { gate: self }));
+        }
+        if !state
+            .waiters
+            .iter()
+            .any(|waiter| waiter.will_wake(cx.waker()))
+        {
+            state.waiters.push(cx.waker().clone());
+        }
+        Poll::Pending
+    }
+
+    async fn enter(&self) -> Option<DialGateGuard<'_>> {
+        std::future::poll_fn(|cx| self.poll_enter(cx)).await
+    }
+
+    fn mark_established(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .established = Some(Instant::now());
+    }
+
+    fn release(&self) {
+        let waiters = {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.idle = true;
+            std::mem::take(&mut state.waiters)
+        };
+        for waiter in waiters {
+            waiter.wake();
+        }
+    }
+}
+
+impl Drop for DialGateGuard<'_> {
+    fn drop(&mut self) {
+        self.gate.release();
+    }
+}
 
 impl fmt::Debug for HttpEngine {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -304,6 +391,19 @@ impl TrustedCa {
 }
 
 fn tls_connector(cas: &[TrustedCa]) -> tokio_native_tls::TlsConnector {
+    static DEFAULT_TLS: OnceLock<tokio_native_tls::TlsConnector> = OnceLock::new();
+    if cas.is_empty() {
+        return DEFAULT_TLS.get_or_init(|| build_tls_connector(&[])).clone();
+    }
+    build_tls_connector(cas)
+}
+
+#[cfg(test)]
+static TLS_BUILDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn build_tls_connector(cas: &[TrustedCa]) -> tokio_native_tls::TlsConnector {
+    #[cfg(test)]
+    TLS_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut tls = native_tls::TlsConnector::builder();
     for ca in cas {
         tls.add_root_certificate(ca.0.clone());
@@ -313,6 +413,28 @@ fn tls_connector(cas: &[TrustedCa]) -> tokio_native_tls::TlsConnector {
         .build()
         .expect("openssl tls connector");
     tokio_native_tls::TlsConnector::from(tls)
+}
+
+fn origin_key(url: &Url) -> String {
+    format!(
+        "{}://{}:{}",
+        url.scheme(),
+        url.host_str().unwrap_or_default(),
+        url.port_or_known_default().unwrap_or_default()
+    )
+}
+
+fn http_client<C>(connector: C) -> Client<C, RequestBody>
+where
+    C: Connect + Clone + Send + Sync + 'static,
+{
+    let mut builder = Client::builder(TokioExecutor::new());
+    builder
+        .pool_idle_timeout(POOL_IDLE_TIMEOUT)
+        .pool_timer(TokioTimer::new())
+        // https://www.rfc-editor.org/rfc/rfc9113#section-5.2
+        .http2_adaptive_window(true);
+    builder.build(connector)
 }
 
 impl HttpEngine {
@@ -326,6 +448,8 @@ impl HttpEngine {
         };
         let mut http = HttpConnector::new_with_resolver(resolver);
         http.enforce_http(false);
+        // https://www.rfc-editor.org/rfc/rfc896 — Nagle delays the small h2 frames and handshake records a page load is made of
+        http.set_nodelay(true);
         let tls = tls_connector(tls_cas);
         let proxied = proxy.map(|proxy| {
             let mut tunnel = Tunnel::new(proxy.destination.clone(), http.clone());
@@ -333,10 +457,10 @@ impl HttpEngine {
                 tunnel = tunnel.with_auth(auth.clone());
             }
             let connector = HttpsConnector::from((tunnel, tls.clone()));
-            Client::builder(TokioExecutor::new()).build(connector)
+            http_client(connector)
         });
         let connector = HttpsConnector::from((http, tls));
-        let client = Client::builder(TokioExecutor::new()).build(connector);
+        let client = http_client(connector);
         Self {
             client,
             proxied,
@@ -344,7 +468,21 @@ impl HttpEngine {
             system,
             pinned,
             host_spaces: Arc::new(Mutex::new(BoundedHostMap::new(MAX_HOST_SPACES))),
+            dial_gates: Arc::new(Mutex::new(BoundedHostMap::new(MAX_HOST_SPACES))),
         }
+    }
+
+    fn dial_gate(&self, key: &str) -> Arc<DialGate> {
+        let mut gates = self
+            .dial_gates
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(gate) = gates.get(key) {
+            return Arc::clone(gate);
+        }
+        let gate = Arc::new(DialGate::new());
+        gates.insert(key.to_owned(), Arc::clone(&gate));
+        gate
     }
 
     fn initiator_space(&self, initiator: Option<&url::Origin>) -> Option<AddressSpace> {
@@ -494,11 +632,20 @@ impl Transport for HttpEngine {
                 request.headers_mut().append(name.clone(), value.clone());
             }
 
-            let request_future = match &self.proxied {
-                Some(proxied) => proxied.request(request),
-                None => self.client.request(request),
+            let gate = self.dial_gate(&origin_key(&wire_url));
+            // https://www.rfc-editor.org/rfc/rfc9113#section-3.3 — one h2 connection carries every concurrent request to an origin
+            let attempt = async {
+                let _permit = gate.enter().await;
+                let result = match &self.proxied {
+                    Some(proxied) => proxied.request(request).await,
+                    None => self.client.request(request).await,
+                };
+                if result.is_ok() {
+                    gate.mark_established();
+                }
+                result
             };
-            let response = match within(budget.clone(), TimeoutKind::Global, request_future).await {
+            let response = match within(budget.clone(), TimeoutKind::Global, attempt).await {
                 Ok(Ok(response)) => response,
                 Ok(Err(error)) => return Err(map_client_error(error, &host)),
                 Err(error) => return Err(error),
@@ -622,6 +769,56 @@ fn map_client_error(error: hyper_util::client::legacy::Error, host: &str) -> Net
 mod tests {
     use super::{AddressSpace, classify_ip, is_cloud_metadata};
     use std::net::IpAddr;
+
+    #[test]
+    fn the_default_tls_connector_is_built_once_per_process() {
+        use std::sync::atomic::Ordering;
+
+        let before = super::TLS_BUILDS.load(Ordering::Relaxed);
+        super::tls_connector(&[]);
+        super::tls_connector(&[]);
+        assert!(
+            super::TLS_BUILDS.load(Ordering::Relaxed) - before <= 1,
+            "two default connectors share one SSL_CTX"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_first_requests_to_an_origin_wait_for_one_dial() {
+        let gate = std::sync::Arc::new(super::DialGate::new());
+        let first = gate.enter().await;
+        assert!(first.is_some(), "the first request dials");
+        let waiter = {
+            let gate = std::sync::Arc::clone(&gate);
+            tokio::spawn(async move { gate.enter().await.is_some() })
+        };
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished(), "a second dial is not started");
+        gate.mark_established();
+        drop(first);
+        assert!(
+            !waiter.await.expect("join"),
+            "the waiter joins the established connection instead of dialing"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_dial_hands_the_gate_to_the_next_waiter() {
+        let gate = std::sync::Arc::new(super::DialGate::new());
+        let first = gate.enter().await;
+        assert!(first.is_some(), "the first request dials");
+        let waiter = {
+            let gate = std::sync::Arc::clone(&gate);
+            tokio::spawn(async move { gate.enter().await.is_some() })
+        };
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished(), "a second dial is not started");
+        drop(first);
+        assert!(
+            waiter.await.expect("join"),
+            "a failed dial lets the next request dial"
+        );
+    }
 
     #[test]
     fn ip_address_spaces_and_metadata_are_classified() {

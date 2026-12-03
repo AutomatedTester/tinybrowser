@@ -12,6 +12,7 @@ pub mod referrer;
 #[cfg(feature = "native")]
 mod resolve;
 mod transport;
+pub mod wire_bytes;
 
 pub use client::{
     Agent, AgentOptions, Body, Clock, ClockSource, Request, RequestOverrides, Response,

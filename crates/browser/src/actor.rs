@@ -1080,12 +1080,10 @@ impl Tab {
                             if capture_body {
                                 captured.extend_from_slice(&chunk);
                             }
-                            for piece in chunk.chunks(crate::wire::channel::MAX_BODY_CHUNK_BYTES) {
-                                if let Err(error) = stream.write(piece.to_vec()).await {
-                                    drop(stream);
-                                    self.drop_renderer();
-                                    return Err(error);
-                                }
+                            if let Err(error) = stream.write(chunk).await {
+                                drop(stream);
+                                self.drop_renderer();
+                                return Err(error);
                             }
                         }
                         Ok(None) => break,
