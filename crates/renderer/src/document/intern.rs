@@ -3,13 +3,21 @@ use std::time::{Duration, Instant as WallClock};
 use super::{Document, ScriptValue};
 use crate::protocol::TabError;
 
+const MAX_REMOTE_SCRIPT_TIMEOUT: Duration = Duration::from_hours(24);
+
+fn remote_script_deadline(timeout: Duration) -> WallClock {
+    WallClock::now()
+        .checked_add(timeout.min(MAX_REMOTE_SCRIPT_TIMEOUT))
+        .unwrap_or_else(WallClock::now)
+}
+
 impl Document {
     pub(crate) fn execute_remote(
         &mut self,
         source: crate::ScriptSource<&str>,
         timeout: Option<Duration>,
     ) -> Result<crate::RemoteValue, TabError> {
-        let deadline = timeout.map(|duration| WallClock::now() + duration);
+        let deadline = timeout.map(remote_script_deadline);
         let value = self.execute_script_deadline(source, deadline)?;
         Ok(self.intern_script(value))
     }

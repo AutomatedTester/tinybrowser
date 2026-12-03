@@ -147,3 +147,46 @@ impl Drop for EmbeddedRenderer {
         self.engine.shutdown();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::EmbeddedRenderer;
+    use crate::protocol::{Mount, ResponseHead, ScriptFailure, TabError, TabState};
+    use crate::test_services::NullServices;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    fn renderer() -> EmbeddedRenderer {
+        let services: Arc<dyn crate::BrowserServices> = Arc::new(NullServices::default());
+        let mut renderer = EmbeddedRenderer::new(services, net::ValidIdentity::default());
+        renderer
+            .mount_for_test(&Mount {
+                head: ResponseHead::local(
+                    "https://example.test/".parse().expect("URL"),
+                    Some("text/html".into()),
+                    None,
+                ),
+                tab: TabState::default(),
+                body: b"<!doctype html><title>timeout</title>".to_vec(),
+            })
+            .expect("mount");
+        renderer
+    }
+
+    #[test]
+    fn execute_interrupts_a_busy_loop_at_its_budget() {
+        let mut renderer = renderer();
+        let result = renderer.execute("while (true) {}", Some(Duration::from_millis(50)));
+        assert!(
+            matches!(&result, Err(TabError::Script(ScriptFailure::Interrupted))),
+            "expected Interrupted, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn execute_accepts_a_timeout_past_instant_range() {
+        let mut renderer = renderer();
+        let result = renderer.execute("1 + 1", Some(Duration::from_millis(u64::MAX)));
+        assert_eq!(result, Ok(crate::RemoteValue::Number(2.0)));
+    }
+}

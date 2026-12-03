@@ -1,0 +1,75 @@
+{
+  "name": "@tinybrowser/wasm",
+  "version": "0.0.10",
+  "description": "Explicit JavaScript driver for the tinybrowser WebAssembly component",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tinybrowser-dev/tinybrowser.git"
+  },
+  "type": "module",
+  "sideEffects": false,
+  "engines": {
+    "node": ">=22"
+  },
+  "files": [
+    "dist/",
+    "README.md",
+    "LICENSE",
+    "NOTICE",
+    "CREDITS.md"
+  ],
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./workers": {
+      "types": "./dist/workers.d.ts",
+      "import": "./dist/workers.js"
+    },
+    "./node": {
+      "types": "./dist/node.d.ts",
+      "import": "./dist/node.js"
+    },
+    "./browser": {
+      "types": "./dist/browser.d.ts",
+      "import": "./dist/browser.js"
+    },
+    "./wasi": {
+      "types": "./dist/wasi-entry.d.ts",
+      "import": "./dist/wasi-entry.js"
+    },
+    "./instantiate": {
+      "types": "./dist/wasm/tinybrowser.d.ts",
+      "import": "./dist/wasm/tinybrowser.js"
+    },
+    "./core.wasm": {
+      "types": "./dist/wasm/tinybrowser.core.wasm.d.ts",
+      "default": "./dist/wasm/tinybrowser.core.wasm"
+    },
+    "./core2.wasm": {
+      "types": "./dist/wasm/tinybrowser.core2.wasm.d.ts",
+      "default": "./dist/wasm/tinybrowser.core2.wasm"
+    },
+    "./core3.wasm": {
+      "types": "./dist/wasm/tinybrowser.core3.wasm.d.ts",
+      "default": "./dist/wasm/tinybrowser.core3.wasm"
+    },
+    "./component.wasm": "./dist/wasm/tinybrowser.component.wasm",
+    "./package.json": "./package.json"
+  },
+  "scripts": {
+    "build": "bun run scripts/build-wasm.ts",
+    "test": "bun test",
+    "typecheck": "tsc --noEmit",
+    "check": "bun run typecheck && bun run test"
+  },
+  "devDependencies": {
+    "@bytecodealliance/jco": "^1.42.0",
+    "bun-types": "^1.4.5",
+    "typescript": "7.1.0-beta"
+  }
+}

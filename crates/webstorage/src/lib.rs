@@ -455,6 +455,41 @@ impl<K: Copy + Eq + Hash> SessionStorage<K> {
             .get_mut(origin)?
             .clear()
     }
+
+    #[must_use]
+    pub fn export(&self, namespace: K) -> Vec<(String, String, String)> {
+        let namespaces = self
+            .namespaces
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(areas) = namespaces.get(&namespace) else {
+            return Vec::new();
+        };
+        let mut rows = Vec::new();
+        for (origin, area) in areas {
+            for (key, value) in area.entries() {
+                rows.push((origin.to_string(), key.to_owned(), value.to_owned()));
+            }
+        }
+        rows.sort();
+        rows
+    }
+
+    pub fn import(&self, namespace: K, rows: impl IntoIterator<Item = (String, String, String)>) {
+        let mut namespaces = self
+            .namespaces
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let areas = namespaces.entry(namespace).or_default();
+        areas.clear();
+        for (origin, key, value) in rows {
+            let Some(origin) = StorageKey::parse(&origin) else {
+                continue;
+            };
+            let _result =
+                set_bounded_area(areas, &origin, &key, &value, SESSION_STORAGE_QUOTA_BYTES);
+        }
+    }
 }
 
 pub struct StorageService<K> {
@@ -577,8 +612,8 @@ impl<K: Copy + Eq + Hash> StorageService<K> {
 #[cfg(test)]
 mod tests {
     use super::{
-        STORAGE_QUOTA_BYTES, StorageAreas, StorageChange, StorageError, StorageKey, StorageKind,
-        StorageService,
+        SESSION_STORAGE_QUOTA_BYTES, STORAGE_QUOTA_BYTES, SessionStorage, StorageAreas,
+        StorageChange, StorageError, StorageKey, StorageKind, StorageService,
     };
 
     #[test]
@@ -663,6 +698,165 @@ mod tests {
         assert_eq!(
             service.set(StorageKind::Local, 1, &origin, "big", &huge),
             Err(StorageError::QuotaExceeded)
+        );
+    }
+
+    #[test]
+    fn session_storage_export_import_round_trips_sorted_rows() {
+        let storage: SessionStorage<u64> = SessionStorage::default();
+        storage.create(7);
+        let origin = StorageKey::parse("https://app.test").expect("a tuple origin");
+        let _ = storage.set(7, &origin, "b", "2");
+        let _ = storage.set(7, &origin, "a", "1");
+
+        let rows = storage.export(7);
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    "https://app.test".to_owned(),
+                    "a".to_owned(),
+                    "1".to_owned()
+                ),
+                (
+                    "https://app.test".to_owned(),
+                    "b".to_owned(),
+                    "2".to_owned()
+                ),
+            ],
+            "export drops the sort in (origin, key, value) order"
+        );
+
+        storage.remove_namespace(7);
+        storage.import(7, rows.clone());
+        assert_eq!(
+            storage.export(7),
+            rows,
+            "import drops a key or value from the exported rows"
+        );
+    }
+
+    #[test]
+    fn session_storage_import_normalizes_origins() {
+        let storage: SessionStorage<u64> = SessionStorage::default();
+        storage.import(
+            1,
+            vec![
+                (
+                    "https://example.test/a?b#c".to_owned(),
+                    "one".to_owned(),
+                    "1".to_owned(),
+                ),
+                (
+                    "HTTPS://EXAMPLE.TEST/".to_owned(),
+                    "two".to_owned(),
+                    "2".to_owned(),
+                ),
+                (
+                    "about:blank".to_owned(),
+                    "opaque".to_owned(),
+                    "3".to_owned(),
+                ),
+            ],
+        );
+        let key = StorageKey::parse("https://example.test").expect("a tuple origin");
+        assert_eq!(
+            storage.get(1, &key, "one").as_deref(),
+            Some("1"),
+            "import keeps the raw origin instead of parsing it"
+        );
+        assert_eq!(
+            storage.get(1, &key, "two").as_deref(),
+            Some("2"),
+            "import treats two spellings of one origin as different areas"
+        );
+        assert_eq!(storage.export(1).len(), 2, "import stores an opaque origin");
+    }
+
+    #[test]
+    fn session_storage_export_import_isolates_namespaces() {
+        let storage: SessionStorage<u64> = SessionStorage::default();
+        storage.create(1);
+        storage.create(2);
+        let origin = StorageKey::parse("https://app.test").expect("a tuple origin");
+        let _ = storage.set(1, &origin, "one", "1");
+        let _ = storage.set(2, &origin, "two", "2");
+
+        let rows = storage.export(1);
+        assert_eq!(
+            rows.len(),
+            1,
+            "export reads every namespace instead of the requested one"
+        );
+        storage.import(3, rows.clone());
+        assert_eq!(
+            storage.export(1),
+            rows,
+            "importing another namespace mutates the source namespace"
+        );
+        assert_eq!(
+            storage.export(2),
+            vec![(
+                "https://app.test".to_owned(),
+                "two".to_owned(),
+                "2".to_owned()
+            )],
+            "import overwrites a namespace it was not given"
+        );
+        assert_eq!(
+            storage.export(3),
+            rows,
+            "import does not create the target namespace"
+        );
+    }
+
+    #[test]
+    fn session_storage_import_replaces_existing_namespace_areas() {
+        let storage: SessionStorage<u64> = SessionStorage::default();
+        let old = StorageKey::parse("https://old.test").expect("a tuple origin");
+        let new = StorageKey::parse("https://new.test").expect("a tuple origin");
+        storage.create(5);
+        let _ = storage.set(5, &old, "stale", "1");
+        storage.import(
+            5,
+            vec![(
+                "https://new.test".to_owned(),
+                "fresh".to_owned(),
+                "2".to_owned(),
+            )],
+        );
+
+        assert_eq!(
+            storage.get(5, &old, "stale"),
+            None,
+            "import merges into the existing areas instead of replacing them"
+        );
+        assert_eq!(storage.get(5, &new, "fresh").as_deref(), Some("2"));
+    }
+
+    #[test]
+    fn session_storage_import_enforces_namespace_quota() {
+        let storage: SessionStorage<u64> = SessionStorage::default();
+        let origin = StorageKey::parse("https://app.test").expect("a tuple origin");
+        let huge = "x".repeat(SESSION_STORAGE_QUOTA_BYTES + 1);
+        storage.import(
+            1,
+            vec![("https://app.test".to_owned(), "big".to_owned(), huge)],
+        );
+
+        assert_eq!(
+            storage.export(1),
+            Vec::new(),
+            "import bounds rows by the aggregate quota instead of the session quota"
+        );
+        assert_eq!(
+            storage.set(1, &origin, "small", "v"),
+            Ok(Some(StorageChange {
+                key: Some("small".to_owned()),
+                old_value: None,
+                new_value: Some("v".to_owned()),
+            })),
+            "a rejected oversized row must not consume the namespace quota"
         );
     }
 }

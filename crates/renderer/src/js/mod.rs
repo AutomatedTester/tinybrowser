@@ -54,6 +54,8 @@ const MAX_RUNTIME_MEMORY: usize = 256 * 1024 * 1024;
 const MAX_WORKER_RUNTIME_MEMORY: usize = 64 * 1024 * 1024;
 const MAX_RUNTIME_STACK: usize = 512 * 1024;
 const DEFAULT_SCRIPT_BUDGET: Duration = Duration::from_secs(20);
+// https://github.com/quickjs-ng/quickjs/blob/master/quickjs.c#L578 — UA-chosen 50 interrupt polls per millisecond, far above real QuickJS poll rates, so wall-clock runs are not cut early while a frozen host clock still bounds a CPU loop.
+const JS_INTERRUPT_POLLS_PER_MS: u64 = 50;
 pub const TURN_SCRIPT_BUDGET: Duration = Duration::from_secs(45);
 
 #[derive(Clone, Copy)]
@@ -1425,6 +1427,14 @@ impl JsRealm {
         })
     }
 
+    fn interrupt_poll_ceiling(budget: Duration) -> u64 {
+        let polls = budget
+            .as_nanos()
+            .saturating_mul(u128::from(JS_INTERRUPT_POLLS_PER_MS))
+            / 1_000_000;
+        u64::try_from(polls).unwrap_or(u64::MAX)
+    }
+
     fn with_budget<T>(
         &self,
         deadline: Option<Instant>,
@@ -1456,16 +1466,23 @@ impl JsRealm {
             .turn_deadline
             .get()
             .map_or(entry, |turn| entry.min(turn));
+        let budget = deadline.saturating_duration_since(Instant::now());
+        let poll_ceiling = Self::interrupt_poll_ceiling(budget);
         let interrupted = Rc::new(Cell::new(false));
         let flag = Rc::clone(&interrupted);
+        let polls = Rc::new(Cell::new(0_u64));
+        let poll_count = Rc::clone(&polls);
         let stop = Arc::clone(&self.stop);
         let terminate = self.terminate.clone();
         self.runtime.set_interrupt_handler(Some(Box::new(move || {
+            let poll = poll_count.get().saturating_add(1);
+            poll_count.set(poll);
             let should_interrupt = stop.is_set()
                 || terminate
                     .as_ref()
                     .is_some_and(|terminate| terminate.load(Ordering::Relaxed))
-                || Instant::now() >= deadline;
+                || Instant::now() >= deadline
+                || poll >= poll_ceiling;
             flag.set(should_interrupt);
             should_interrupt
         })));

@@ -1,0 +1,28 @@
+{
+  "name": "tinybrowser",
+  "version": "0.0.10",
+  "description": "TinyBrowser native headless browser CLI launcher",
+  "license": "MIT",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tinybrowser-dev/tinybrowser.git"
+  },
+  "bin": {
+    "tinybrowser": "bin/tinybrowser.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "files": [
+    "bin/",
+    "README.md",
+    "LICENSE",
+    "NOTICE",
+    "CREDITS.md"
+  ],
+  "dependencies": {},
+  "scripts": {
+    "test": "node --test test/cli.test.mjs"
+  }
+}

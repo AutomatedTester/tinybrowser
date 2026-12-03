@@ -25,8 +25,16 @@ pub use engine::{DEFAULT_VIEWPORT, Engine, EngineGroup, decode_data_url, decode_
 pub use render::RgbaImage;
 
 #[derive(Clone)]
-#[cfg_attr(not(target_os = "linux"), derive(Default))]
 pub struct Fonts(parley::FontContext);
+
+#[cfg(not(target_os = "linux"))]
+impl Default for Fonts {
+    fn default() -> Self {
+        let mut font_ctx = parley::FontContext::default();
+        font_ctx.collection.make_shared();
+        Self(font_ctx)
+    }
+}
 
 #[cfg(target_os = "linux")]
 static LINUX_SYSTEM_FONTS: std::sync::OnceLock<(Fonts, Vec<std::path::PathBuf>)> =
@@ -588,6 +596,7 @@ fn discover_linux_fonts() -> (Vec<std::path::PathBuf>, Vec<fontconfig_parser::Al
 fn load_linux_system_fonts() -> (Fonts, Vec<std::path::PathBuf>) {
     let (unique_dirs, aliases) = discover_linux_fonts();
     let mut font_ctx = parley::FontContext::default();
+    font_ctx.collection.make_shared();
     font_ctx.collection.load_fonts_from_paths(&unique_dirs);
     let first_family = font_ctx.collection.family_ids().next();
     apply_linux_generic_families(&mut font_ctx, &aliases, first_family);
@@ -652,6 +661,61 @@ pub use protocol::{
 };
 pub use remote::RemoteValue;
 pub use storage::PendingStorageEvent;
+
+#[cfg(test)]
+mod shared_font_tests {
+    use super::Fonts;
+    use std::sync::Arc;
+
+    static REGISTERED: &[u8] = include_bytes!("../testdata/tiny.ttf");
+    static FALLBACK: &[u8] = include_bytes!("../testdata/tiny-fallback.ttf");
+
+    #[test]
+    fn a_clone_sees_fonts_registered_after_default() {
+        let mut fonts = Fonts::default();
+        let mut clone = fonts.clone();
+        assert!(
+            clone
+                .0
+                .collection
+                .family_by_name("Tinybrowser Test")
+                .is_none(),
+            "the fixture family starts unregistered"
+        );
+        let data: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(REGISTERED);
+        assert_eq!(fonts.register_font(data), 1);
+        assert!(
+            clone
+                .0
+                .collection
+                .family_by_name("Tinybrowser Test")
+                .is_some()
+        );
+        assert!(clone.has_families());
+    }
+
+    #[test]
+    fn a_clone_sees_fallback_fonts_registered_after_default() {
+        let mut fonts = Fonts::default();
+        let mut clone = fonts.clone();
+        assert!(
+            clone
+                .0
+                .collection
+                .family_by_name("Tinybrowser Fallback")
+                .is_none(),
+            "the fixture family starts unregistered"
+        );
+        assert_eq!(fonts.register_fallback_font(FALLBACK.to_vec()), 1);
+        assert!(
+            clone
+                .0
+                .collection
+                .family_by_name("Tinybrowser Fallback")
+                .is_some()
+        );
+    }
+}
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {

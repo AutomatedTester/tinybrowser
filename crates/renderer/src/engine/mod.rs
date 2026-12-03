@@ -19,6 +19,8 @@ use crate::js::world::same_document_url;
 
 pub const DEFAULT_VIEWPORT: (u32, u32) = (800, 600);
 
+const MAX_DRAIN_STEPS: usize = 10_000;
+
 use crate::documents::DocumentStore;
 use crate::js::{
     FrameNavigation, NavigationReferrer, NavigationTarget, PolicyContainer, RealmRegistry,
@@ -1302,13 +1304,15 @@ impl Engine {
         // https://html.spec.whatwg.org/multipage/webappapis.html#task-queue
         let _turn = self.runtime.open_turn(script_deadline);
         self.reconcile_frames();
+        let mut steps = 0_usize;
         loop {
             if self.runtime.stop.is_set() {
                 return false;
             }
-            if std::time::Instant::now() >= yield_deadline {
+            if steps >= MAX_DRAIN_STEPS || std::time::Instant::now() >= yield_deadline {
                 return self.has_ready_work();
             }
+            steps += 1;
             self.drain_storage_events();
             let mut ran = false;
             let frames: Vec<FrameId> = self.frames.keys().copied().collect();

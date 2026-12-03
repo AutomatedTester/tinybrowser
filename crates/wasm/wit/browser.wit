@@ -6,7 +6,7 @@
 /// for one hop and reports what came back. It must not add policy of its own,
 /// because every rule it would re-apply was already applied to the request it
 /// receives.
-package tinybrowser:browser@0.4.0;
+package tinybrowser:browser@0.5.0;
 
 interface types {
     /// One header field, name and value verbatim.
@@ -218,12 +218,43 @@ interface engine {
         secure: bool,
         http-only: bool,
         same-site: string,
+        /// Expiry as Unix epoch seconds; absent for a session cookie.
+        expires: option<s64>,
+        /// CHIPS partition-key site; absent for an unpartitioned cookie.
+        partition-key: option<string>,
     }
 
     /// One key/value entry from Web Storage.
     record storage-entry {
         key: string,
         value: string,
+    }
+
+    /// Every Web Storage entry belonging to one origin.
+    record origin-storage {
+        origin: string,
+        entries: list<storage-entry>,
+    }
+
+    /// A context's cookies and per-origin `localStorage` and `IndexedDB`.
+    record storage-state {
+        cookies: list<cookie>,
+        local-storage: list<origin-storage>,
+        indexed-db: list<origin-storage>,
+    }
+
+    /// One session history entry: a network URL or a locally mounted document.
+    variant history-entry {
+        remote(string),
+        local(tuple<string, string>),
+    }
+
+    /// A tab's URL, session history, and per-origin `sessionStorage`.
+    record tab-state {
+        url: string,
+        history: list<history-entry>,
+        history-index: u32,
+        session-storage: list<origin-storage>,
     }
 
     /// One isolated browser context owning its own cookie jar, HTTP cache,
@@ -241,6 +272,13 @@ interface engine {
         /// Returns every cookie currently stored in this context's jar,
         /// including `HttpOnly` cookies inaccessible to page script.
         cookies: func() -> list<cookie>;
+        /// Returns this context's cookies, `localStorage`, and `IndexedDB`.
+        export-storage-state: func() -> storage-state;
+        /// Replaces this context's cookies, `localStorage`, and `IndexedDB`.
+        ///
+        /// Fails without changing the context when a cookie `same-site` value
+        /// or an origin is invalid.
+        import-storage-state: func(state: storage-state) -> result<_, string>;
         /// Parses and stores a `Set-Cookie` header value for `url`.
         set-cookie: func(url: string, header: string) -> result<bool, string>;
         /// Removes all cookies from this context's jar.
@@ -326,11 +364,19 @@ interface engine {
         session-storage: func(origin: string) -> list<storage-entry>;
         /// Clears all `sessionStorage` entries for this tab at the given origin URL.
         clear-session-storage: func(origin: string);
+        /// Returns this tab's URL, session history, and `sessionStorage`
+        /// without starting any network work.
+        export-tab-state: func() -> result<tab-state, string>;
+        /// Replaces this tab's session history and `sessionStorage`.
+        ///
+        /// Fails without changing the tab when the URL, an origin, or the
+        /// history index is invalid.
+        import-tab-state: func(state: tab-state) -> result<_, string>;
     }
 
     /// Registers a font file (TTF, OTF, WOFF, or WOFF2) into the shared font
-    /// database used by tabs created afterwards. Returns the number of
-    /// registered families (0 if the bytes did not parse).
+    /// database used by every tab, including tabs already open. Returns the
+    /// number of registered families (0 if the bytes did not parse).
     register-font: func(data: list<u8>) -> u32;
 
     /// Delivers one exchange's outcome, returning whether it was expected.

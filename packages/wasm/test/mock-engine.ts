@@ -1,0 +1,460 @@
+import type {
+  CoreModuleLoader,
+  EngineExports,
+  FetchOutcome,
+  FetchRequest,
+  FrameEvent,
+  InputEvent,
+  Instantiate,
+  RawContext,
+  RawEngine,
+  RawTab,
+  RenderedFrame,
+  WitCookie,
+  WitHistoryEntry,
+  WitOriginStorage,
+  WitStorageEntry,
+  WitStorageState,
+  WitTabState,
+} from "../src/types";
+
+export interface MockScenario {
+  network?: boolean;
+  neverLoad?: boolean;
+  navigationError?: string;
+  stepDelay?: bigint;
+  htmlText?: string;
+  staleEvents?: boolean;
+}
+
+export interface MockState {
+  scenario: MockScenario;
+  contexts: MockContext[];
+  tabs: MockTab[];
+  fonts: Uint8Array[];
+  completions: Array<{ id: bigint; outcome: FetchOutcome }>;
+  startFetchCalls: FetchRequest[];
+  cancelFetchCalls: bigint[];
+  startFetch: ((request: FetchRequest) => boolean) | undefined;
+  cancelFetch: ((id: bigint) => void) | undefined;
+  stopCalls: number;
+  nextFetchId: bigint;
+  nextOwner: bigint;
+  evalBoundedCalls: Array<{ source: string; timeoutMs: bigint }>;
+  renderCalls: number;
+  importedStorageStates: WitStorageState[];
+  importedTabStates: WitTabState[];
+  completeFetchResult: boolean;
+  gotoSawPendingEvents: boolean;
+}
+
+export class MockTab implements RawTab {
+  readonly state: MockState;
+  readonly ownerValue: bigint;
+  readonly #events: FrameEvent[] = [];
+  readonly #sessionStorage = new Map<string, WitStorageEntry[]>();
+  #url: string;
+  #title = "Mock Tab";
+  #text: string;
+  #userAgent = "tinybrowser";
+  #history: WitHistoryEntry[];
+  #historyIndex = 0;
+  #pendingFetchId: bigint | undefined;
+  #fetchCompleted = false;
+  #loadEmitted = false;
+  #navigationErrorPending: string | undefined;
+
+  constructor(state: MockState, url: string, html: string) {
+    this.state = state;
+    this.ownerValue = state.nextOwner;
+    state.nextOwner += 1n;
+    this.#url = url;
+    this.#text = html;
+    this.#history = [{ tag: "remote", val: url }];
+    if (state.scenario.staleEvents === true) {
+      this.#events.push({ frame: 0n, event: { tag: "dom-content-loaded" } });
+      this.#events.push({ frame: 0n, event: { tag: "load" } });
+    }
+  }
+
+  mount(url: string, html: string): void {
+    this.#url = url;
+    this.#text = html.length === 0 ? (this.state.scenario.htmlText ?? "") : html;
+    this.#events.push({ frame: 0n, event: { tag: "navigated", val: url } });
+    this.#loadEmitted = false;
+    this.#history = [{ tag: "remote", val: url }];
+    this.#historyIndex = 0;
+  }
+
+  goto(url: string): void {
+    if (this.#events.length > 0) this.state.gotoSawPendingEvents = true;
+    this.#url = url;
+    this.#text = this.state.scenario.htmlText ?? "mock document";
+    this.#events.push({ frame: 0n, event: { tag: "navigated", val: url } });
+    this.#loadEmitted = false;
+    this.#history = this.#history.slice(0, this.#historyIndex + 1);
+    this.#history.push({ tag: "remote", val: url });
+    this.#historyIndex = this.#history.length - 1;
+
+    if (this.state.scenario.navigationError !== undefined) {
+      this.#navigationErrorPending = this.state.scenario.navigationError;
+      return;
+    }
+    if (this.state.scenario.network === true) this.#startFetch();
+  }
+
+  back(): boolean {
+    if (this.#historyIndex <= 0) return false;
+    this.#historyIndex -= 1;
+    this.#restoreHistoryUrl();
+    return true;
+  }
+
+  forward(): boolean {
+    if (this.#historyIndex >= this.#history.length - 1) return false;
+    this.#historyIndex += 1;
+    this.#restoreHistoryUrl();
+    return true;
+  }
+
+  canGoBack(): boolean {
+    return this.#historyIndex > 0;
+  }
+
+  canGoForward(): boolean {
+    return this.#historyIndex < this.#history.length - 1;
+  }
+
+  owner(): bigint {
+    return this.ownerValue;
+  }
+
+  url(): string {
+    return this.#url;
+  }
+
+  title(): string {
+    return this.#title;
+  }
+
+  text(): string {
+    return this.#text;
+  }
+
+  eval(source: string): string {
+    return source;
+  }
+
+  evalBounded(source: string, timeoutMs: bigint): string {
+    this.state.evalBoundedCalls.push({ source, timeoutMs });
+    return source;
+  }
+
+  dispatchInput(_event: InputEvent): void {}
+
+  setUserAgent(value?: string): void {
+    this.#userAgent = value ?? "tinybrowser";
+  }
+
+  userAgent(): string {
+    return this.#userAgent;
+  }
+
+  setViewport(_width: number, _height: number): void {}
+
+  render(width: number, height: number): RenderedFrame {
+    this.state.renderCalls += 1;
+    return {
+      width,
+      height,
+      rgba: new Uint8Array(width * height * 4),
+    };
+  }
+
+  step(): bigint | undefined {
+    if (this.#navigationErrorPending !== undefined) {
+      const message = this.#navigationErrorPending;
+      this.#navigationErrorPending = undefined;
+      this.#events.push({
+        frame: 0n,
+        event: { tag: "navigation-failed", val: message },
+      });
+      return this.state.scenario.stepDelay;
+    }
+
+    if (this.state.scenario.neverLoad === true) {
+      return this.state.scenario.stepDelay ?? 0n;
+    }
+
+    if (this.#pendingFetchId !== undefined && !this.#fetchCompleted) {
+      return undefined;
+    }
+
+    if (this.#pendingFetchId !== undefined) {
+      this.#pendingFetchId = undefined;
+      this.#emitLifecycle();
+      return 0n;
+    }
+
+    if (!this.#loadEmitted) {
+      this.#emitLifecycle();
+      return 0n;
+    }
+
+    return this.state.scenario.stepDelay;
+  }
+
+  events(): FrameEvent[] {
+    return this.#events.splice(0, this.#events.length);
+  }
+
+  sessionStorage(origin: string): WitStorageEntry[] {
+    const entries = this.#sessionStorage.get(origin) ?? [];
+    return entries.map(({ key, value }) => ({ key, value }));
+  }
+
+  clearSessionStorage(origin: string): void {
+    this.#sessionStorage.delete(origin);
+  }
+
+  exportTabState(): WitTabState {
+    return {
+      url: this.#url,
+      history: this.#history.map((entry) =>
+        entry.tag === "remote"
+          ? { tag: "remote", val: entry.val }
+          : { tag: "local", val: [entry.val[0], entry.val[1]] },
+      ),
+      historyIndex: this.#historyIndex,
+      sessionStorage: [...this.#sessionStorage].map(([origin, entries]) => ({
+        origin,
+        entries: entries.map(({ key, value }) => ({ key, value })),
+      })),
+    };
+  }
+
+  importTabState(state: WitTabState): void {
+    this.state.importedTabStates.push(state);
+    this.#url = state.url;
+    this.#history = state.history;
+    this.#historyIndex = state.historyIndex;
+    this.#sessionStorage.clear();
+    for (const origin of state.sessionStorage) {
+      this.#sessionStorage.set(origin.origin, origin.entries);
+    }
+  }
+
+  receiveFetch(id: bigint): boolean {
+    if (this.#pendingFetchId !== id) return false;
+    this.#fetchCompleted = true;
+    return true;
+  }
+
+  [Symbol.dispose](): void {}
+
+  #emitLifecycle(): void {
+    this.#loadEmitted = true;
+    this.#text = this.state.scenario.htmlText ?? "mock document";
+    this.#events.push({ frame: 0n, event: { tag: "dom-content-loaded" } });
+    this.#events.push({ frame: 0n, event: { tag: "load" } });
+  }
+
+  #startFetch(): void {
+    const id = this.state.nextFetchId;
+    this.state.nextFetchId += 1n;
+    this.#pendingFetchId = id;
+    const request: FetchRequest = {
+      id,
+      owner: this.ownerValue,
+      method: "GET",
+      url: this.#url,
+      headers: [{ name: "accept", value: "text/html" }],
+      maxBodyBytes: 1_000_000n,
+    };
+    this.state.startFetchCalls.push(request);
+    const started =
+      this.state.startFetch === undefined
+        ? false
+        : this.state.startFetch(request);
+    if (!started) {
+      this.#pendingFetchId = undefined;
+      this.#fetchCompleted = true;
+    }
+  }
+
+  #restoreHistoryUrl(): void {
+    const entry = this.#history[this.#historyIndex];
+    if (entry === undefined) return;
+    this.#url = entry.tag === "remote" ? entry.val : entry.val[1];
+    this.#events.push({ frame: 0n, event: { tag: "navigated", val: this.#url } });
+    this.#loadEmitted = false;
+  }
+}
+
+export class MockContext implements RawContext {
+  readonly state: MockState;
+  readonly #userAgent: string;
+  readonly #cookies: WitCookie[] = [];
+  readonly #localStorage = new Map<string, WitStorageEntry[]>();
+  readonly #indexedDb = new Map<string, WitStorageEntry[]>();
+
+  constructor(state: MockState, userAgent?: string) {
+    this.state = state;
+    this.#userAgent = userAgent ?? "tinybrowser";
+    state.contexts.push(this);
+  }
+
+  userAgent(): string {
+    return this.#userAgent;
+  }
+
+  openTab(url: string, html: string): RawTab {
+    const tab = new MockTab(this.state, url, html);
+    this.state.tabs.push(tab);
+    return tab;
+  }
+
+  cookies(): WitCookie[] {
+    return this.#cookies.map((cookie) => ({ ...cookie }));
+  }
+
+  setCookie(_url: string, _header: string): boolean {
+    return true;
+  }
+
+  clearCookies(): void {
+    this.#cookies.length = 0;
+  }
+
+  localStorage(origin: string): WitStorageEntry[] {
+    const entries = this.#localStorage.get(origin) ?? [];
+    return entries.map(({ key, value }) => ({ key, value }));
+  }
+
+  clearLocalStorage(origin: string): void {
+    this.#localStorage.delete(origin);
+  }
+
+  exportStorageState(): WitStorageState {
+    return {
+      cookies: this.#cookies.map((cookie) => ({ ...cookie })),
+      localStorage: [...this.#localStorage].map(([origin, entries]) => ({
+        origin,
+        entries: entries.map(({ key, value }) => ({ key, value })),
+      })),
+      indexedDb: [...this.#indexedDb].map(([origin, entries]) => ({
+        origin,
+        entries: entries.map(({ key, value }) => ({ key, value })),
+      })),
+    };
+  }
+
+  importStorageState(state: WitStorageState): void {
+    this.state.importedStorageStates.push(state);
+    this.#cookies.length = 0;
+    this.#cookies.push(...state.cookies);
+    this.#localStorage.clear();
+    for (const origin of state.localStorage) {
+      this.#localStorage.set(origin.origin, origin.entries);
+    }
+    this.#indexedDb.clear();
+    for (const origin of state.indexedDb) {
+      this.#indexedDb.set(origin.origin, origin.entries);
+    }
+  }
+
+  [Symbol.dispose](): void {}
+}
+
+export function createMockState(scenario: MockScenario = {}): MockState {
+  return {
+    scenario,
+    contexts: [],
+    tabs: [],
+    fonts: [],
+    completions: [],
+    startFetchCalls: [],
+    cancelFetchCalls: [],
+    startFetch: undefined,
+    cancelFetch: undefined,
+    stopCalls: 0,
+    nextFetchId: 1n,
+    nextOwner: 1n,
+    evalBoundedCalls: [],
+    renderCalls: 0,
+    importedStorageStates: [],
+    importedTabStates: [],
+    completeFetchResult: false,
+    gotoSawPendingEvents: false,
+  };
+}
+
+export function createMockEngine(state: MockState): RawEngine {
+  return {
+    Context: class extends MockContext {
+      constructor(userAgent?: string) {
+        super(state, userAgent);
+      }
+    },
+    registerFont: (data: Uint8Array): number => {
+      state.fonts.push(data);
+      return 1;
+    },
+    completeFetch: (id: bigint, outcome: FetchOutcome): boolean => {
+      state.completions.push({ id, outcome });
+      const tab = state.tabs.find((candidate) => candidate.receiveFetch(id));
+      return tab === undefined ? state.completeFetchResult : true;
+    },
+  };
+}
+
+export function createMockInstantiate(
+  state: MockState,
+  engine: RawEngine = createMockEngine(state),
+): Instantiate {
+  return async (_module, imports): Promise<EngineExports> => {
+    const host: unknown = Reflect.get(imports, "tinybrowser:browser/host");
+    if (typeof host !== "object" || host === null) {
+      throw new Error("mock instantiate is missing tinybrowser:browser/host");
+    }
+    const startFetch: unknown = Reflect.get(host, "startFetch");
+    const cancelFetch: unknown = Reflect.get(host, "cancelFetch");
+    if (typeof startFetch !== "function" || typeof cancelFetch !== "function") {
+      throw new Error("mock instantiate is missing host functions");
+    }
+    state.startFetch = (request) =>
+      Boolean(Reflect.apply(startFetch, host, [request]));
+    state.cancelFetch = (id) => {
+      state.cancelFetchCalls.push(id);
+      Reflect.apply(cancelFetch, host, [id]);
+    };
+    return {
+      engine,
+      _util: {
+        stop: () => {
+          state.stopCalls += 1;
+        },
+      },
+    };
+  };
+}
+
+export interface MockModule {
+  state: MockState;
+  engine: RawEngine;
+  instantiate: Instantiate;
+}
+
+export function createMockModule(scenario: MockScenario = {}): MockModule {
+  const state = createMockState(scenario);
+  const engine = createMockEngine(state);
+  return {
+    state,
+    engine,
+    instantiate: createMockInstantiate(state, engine),
+  };
+}
+
+export const unusedModuleLoader: CoreModuleLoader = () => {
+  throw new Error("the mock instantiate does not load core modules");
+};
