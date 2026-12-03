@@ -3489,6 +3489,88 @@ mod realm_tests {
     }
 
     #[test]
+    fn parser_inserted_iframe_has_a_document_before_the_next_script() {
+        let services: Arc<dyn BrowserServices> = Arc::new(NullServices::default());
+        let mut engine = crate::engine::Engine::new(
+            services,
+            Arc::new(Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+        );
+        mount_html(
+            &mut engine,
+            "<iframe src=about:blank></iframe>\
+             <script>globalThis.__frame = frames[0] && frames[0].document && \
+             frames[0].document.documentElement.tagName;</script>",
+        );
+        assert_eq!(
+            engine
+                .eval_in(FrameId::MAIN, "String(__frame)")
+                .expect("frame document"),
+            "HTML"
+        );
+    }
+
+    #[test]
+    fn document_write_inserted_iframe_has_a_document_before_the_next_script() {
+        let services: Arc<dyn BrowserServices> = Arc::new(NullServices::default());
+        let mut engine = crate::engine::Engine::new(
+            services,
+            Arc::new(Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+        );
+        mount_html(
+            &mut engine,
+            "<script>document.write('<iframe src=about:blank></iframe>\
+             <script>globalThis.__frame = frames[0] && frames[0].document && \
+             frames[0].document.documentElement.tagName;<\\/script>');</script>",
+        );
+        assert_eq!(
+            engine
+                .eval_in(FrameId::MAIN, "String(__frame)")
+                .expect("frame document"),
+            "HTML"
+        );
+    }
+
+    #[test]
+    fn parser_inserted_input_value_is_sanitized_before_the_next_script() {
+        let services: Arc<dyn BrowserServices> = Arc::new(NullServices::default());
+        let mut engine = crate::engine::Engine::new(
+            services,
+            Arc::new(Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+        );
+        mount_html(
+            &mut engine,
+            "<input id=i type=number value=\" 1 \">\
+             <input id=t value=\"a\nb\">\
+             <template><input id=ti value=\"c\nd\"></template>\
+             <script>globalThis.__n = document.getElementById('i').value; \
+             globalThis.__t = document.getElementById('t').value; \
+             globalThis.__ti = document.querySelector('template').content.firstChild.value;</script>",
+        );
+        assert_eq!(
+            engine
+                .eval_in(FrameId::MAIN, "String(__n)")
+                .expect("number"),
+            ""
+        );
+        assert_eq!(
+            engine.eval_in(FrameId::MAIN, "String(__t)").expect("text"),
+            "ab"
+        );
+        assert_eq!(
+            engine
+                .eval_in(FrameId::MAIN, "String(__ti)")
+                .expect("template"),
+            "cd"
+        );
+    }
+
+    #[test]
     fn replace_document_keeps_cancellations() {
         let services: Arc<dyn BrowserServices> = Arc::new(NullServices::default());
         let shared = SharedJsRuntime::default();

@@ -380,8 +380,10 @@ pub(crate) fn drain_inserted(world: &Rc<RefCell<World>>, document: u32) {
 enum InsertedKind {
     Other,
     Option,
+    Input,
     Base,
     Meta,
+    Iframe,
 }
 
 struct InsertedNode {
@@ -422,10 +424,14 @@ fn process_inserted(
                 InsertedKind::Other
             } else if crate::dom::tree::is_html_element(base, node, "option") {
                 InsertedKind::Option
+            } else if crate::dom::tree::is_html_element(base, node, "input") {
+                InsertedKind::Input
             } else if crate::dom::tree::is_html_element(base, node, "base") {
                 InsertedKind::Base
             } else if crate::dom::tree::is_html_element(base, node, "meta") {
                 InsertedKind::Meta
+            } else if crate::dom::tree::is_child_navigable_container(base, node) {
+                InsertedKind::Iframe
             } else {
                 InsertedKind::Other
             };
@@ -454,6 +460,27 @@ fn process_inserted(
             crate::dom::forms::options_inserted(&mut parsed, options);
         }
     }
+    // https://html.spec.whatwg.org/multipage/input.html#value-sanitization-algorithm
+    let inputs: Vec<blitz_traits::node_id::NodeId> = inserted
+        .iter()
+        .filter(|node| matches!(node.kind, InsertedKind::Input))
+        .map(|node| node.id.node)
+        .collect();
+    if !inputs.is_empty() {
+        let world_ref = world.borrow();
+        if let Some(mut parsed) = world_ref.document_mut_by_id(document) {
+            for input in inputs {
+                crate::dom::input::sync_sanitized_value(&mut parsed.document, input);
+            }
+        }
+    }
+    // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-iframe-element:html-element-insertion-steps
+    for node in inserted
+        .iter()
+        .filter(|node| matches!(node.kind, InsertedKind::Iframe))
+    {
+        crate::js::world::World::materialize_iframe(world, node.id);
+    }
     // https://html.spec.whatwg.org/multipage/semantics.html#the-base-element
     // https://html.spec.whatwg.org/multipage/semantics.html#meta-referrer
     // https://w3c.github.io/webappsec-csp/#meta-element
@@ -467,7 +494,10 @@ fn process_inserted(
                 world_ref.apply_meta_referrer(node.id);
                 world_ref.apply_meta_policy(node.id);
             }
-            InsertedKind::Other | InsertedKind::Option => {}
+            InsertedKind::Iframe
+            | InsertedKind::Other
+            | InsertedKind::Option
+            | InsertedKind::Input => {}
         }
     }
 }
