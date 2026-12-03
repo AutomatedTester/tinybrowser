@@ -1,4 +1,4 @@
-use rquickjs::{Class, Ctx, FromJs, Persistent, Result, Value, prelude::Func};
+use rquickjs::{Class, Ctx, FromJs, Persistent, Result, Value};
 
 use super::range::{JsRange, wrap_range};
 use super::{host_node_id, world};
@@ -7,12 +7,30 @@ use crate::dom::range::{BoundaryPoint, RangeState};
 
 pub(crate) fn install(ctx: &Ctx<'_>) -> Result<()> {
     let host = crate::js::bridge::object(ctx)?;
-    host.set("__tbSelectionRange", Func::from(selection_range))?;
-    host.set("__tbSelectionDirection", Func::from(selection_direction))?;
-    host.set("__tbSelectionAddRange", Func::from(add_range))?;
-    host.set("__tbSelectionSetRange", Func::from(set_range))?;
-    host.set("__tbSelectionRemoveRange", Func::from(remove_range))?;
-    host.set("__tbSelectionClear", Func::from(clear))?;
+    host.set(
+        "__tbSelectionRange",
+        crate::js::host_fn::function(host.ctx(), 1, wrap_selection_range)?,
+    )?;
+    host.set(
+        "__tbSelectionDirection",
+        crate::js::host_fn::function(host.ctx(), 1, wrap_selection_direction)?,
+    )?;
+    host.set(
+        "__tbSelectionAddRange",
+        crate::js::host_fn::function(host.ctx(), 2, wrap_add_range)?,
+    )?;
+    host.set(
+        "__tbSelectionSetRange",
+        crate::js::host_fn::function(host.ctx(), 6, wrap_set_range)?,
+    )?;
+    host.set(
+        "__tbSelectionRemoveRange",
+        crate::js::host_fn::function(host.ctx(), 2, wrap_remove_range)?,
+    )?;
+    host.set(
+        "__tbSelectionClear",
+        crate::js::host_fn::function(host.ctx(), 1, wrap_clear)?,
+    )?;
     Ok(())
 }
 
@@ -238,3 +256,10 @@ fn clear<'js>(ctx: Ctx<'js>, document: Value<'js>) -> Result<()> {
         .remove(&document.document);
     Ok(())
 }
+
+crate::js::host_fn::host_fn!(wrap_selection_range = selection_range(ctx, document: Value<'js>) -> try Value<'js>);
+crate::js::host_fn::host_fn!(wrap_selection_direction = selection_direction(ctx, document: Value<'js>) -> try &'static str);
+crate::js::host_fn::host_fn!(wrap_add_range = add_range(ctx, document: Value<'js>, candidate: Value<'js>) -> try ());
+crate::js::host_fn::host_fn!(wrap_set_range = set_range(ctx, document: Value<'js>, start: Value<'js>, start_offset: u32, end: Value<'js>, end_offset: u32, direction: String) -> try ());
+crate::js::host_fn::host_fn!(wrap_remove_range = remove_range(ctx, document: Value<'js>, candidate: Value<'js>) -> try bool);
+crate::js::host_fn::host_fn!(wrap_clear = clear(ctx, document: Value<'js>) -> try ());

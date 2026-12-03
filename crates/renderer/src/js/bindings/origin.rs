@@ -1,11 +1,17 @@
 // https://html.spec.whatwg.org/multipage/browsers.html#the-origin-interface
 
-use rquickjs::{Ctx, Object, Result, prelude::Func};
+use rquickjs::{Ctx, Object, Result};
 
 pub(super) fn install(ctx: &Ctx<'_>) -> Result<()> {
     let bridge = crate::js::bridge::object(ctx)?;
-    bridge.set("__tbOriginFromString", Func::from(origin_from_string))?;
-    bridge.set("__tbOriginSameSite", Func::from(origin_same_site))?;
+    bridge.set(
+        "__tbOriginFromString",
+        crate::js::host_fn::function(bridge.ctx(), 1, wrap_origin_from_string)?,
+    )?;
+    bridge.set(
+        "__tbOriginSameSite",
+        crate::js::host_fn::function(bridge.ctx(), 2, wrap_origin_same_site)?,
+    )?;
     Ok(())
 }
 
@@ -65,3 +71,6 @@ mod tests {
         ));
     }
 }
+
+crate::js::host_fn::host_fn!(wrap_origin_from_string = origin_from_string(ctx, value: String) -> try Object<'_>);
+crate::js::host_fn::host_fn!(wrap_origin_same_site = origin_same_site(left: String, right: String) -> bool);

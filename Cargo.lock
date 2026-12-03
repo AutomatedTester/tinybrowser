@@ -141,12 +141,6 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "base64"
-version = "0.22.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
-
-[[package]]
-name = "base64"
 version = "0.23.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
@@ -172,7 +166,6 @@ dependencies = [
  "cursor-icon",
  "debug_timer",
  "euclid",
- "html-escape",
  "icu_casemap",
  "icu_locale_core",
  "icu_properties",
@@ -199,7 +192,6 @@ dependencies = [
  "svgtypes",
  "taffy",
  "thin-vec",
- "thread_local",
  "url",
  "usvg",
  "web-time",
@@ -396,7 +388,7 @@ dependencies = [
 name = "cdp"
 version = "0.0.8"
 dependencies = [
- "base64 0.23.1",
+ "base64",
  "browser",
  "futures-util",
  "http",
@@ -504,6 +496,8 @@ dependencies = [
 name = "cookies"
 version = "0.0.8"
 dependencies = [
+ "brotli",
+ "brotli-decompressor",
  "publicsuffix",
  "secure-context",
  "serde",
@@ -704,7 +698,7 @@ dependencies = [
 name = "dial"
 version = "0.0.8"
 dependencies = [
- "base64 0.23.1",
+ "base64",
  "bytes",
  "httpdate",
  "net",
@@ -1138,12 +1132,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e17592d60ebacc7d5e169f4663c5f84f9161cc90328abcfe8456f41e4dfcb284"
 
 [[package]]
-name = "html-escape"
-version = "0.2.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c9356095b4b41197bba32173600e1582792cda618f65d12f68e2e77d273413c5"
-
-[[package]]
 name = "html5ever"
 version = "0.40.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1252,7 +1240,7 @@ version = "0.1.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ddc03d96684f9226b8a787cdb71488417b53ab5ea8fdb1dac946cb9431cc8bff"
 dependencies = [
- "base64 0.23.1",
+ "base64",
  "bytes",
  "futures-channel",
  "futures-util",
@@ -1964,7 +1952,7 @@ name = "net"
 version = "0.0.8"
 dependencies = [
  "async-compression",
- "base64 0.23.1",
+ "base64",
  "bytes",
  "cookies",
  "enumerated",
@@ -2775,19 +2763,21 @@ dependencies = [
 name = "renderer"
 version = "0.0.8"
 dependencies = [
+ "anyrender",
  "anyrender_svg",
  "anyrender_tiny_skia",
- "base64 0.23.1",
+ "base64",
  "blitz-dom",
  "blitz-html",
  "blitz-paint",
  "blitz-traits",
+ "brotli",
+ "brotli-decompressor",
  "data-url",
  "dom",
  "encoding_rs",
  "enumerated",
  "fixed_decimal",
- "flate2",
  "fontconfig-parser",
  "getrandom",
  "icu_calendar",
@@ -2805,6 +2795,7 @@ dependencies = [
  "net",
  "num-traits",
  "parley",
+ "peniko",
  "percent-encoding",
  "png",
  "rquickjs",
@@ -3073,7 +3064,7 @@ dependencies = [
 name = "server"
 version = "0.0.8"
 dependencies = [
- "base64 0.23.1",
+ "base64",
  "bytes",
  "http",
  "http-body-util",
@@ -3581,15 +3572,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "thread_local"
-version = "1.1.10"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1ad99c4c6d32803332c548b1af0540b357b3f5fc0be8f6c6bfe8b2e6ae784070"
-dependencies = [
- "cfg-if",
-]
-
-[[package]]
 name = "tiny-skia"
 version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3929,7 +3911,7 @@ version = "0.50.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bdb896f04730b97805bbc3191fc57e4bf03face0f14577dd42e783c4d8c98802"
 dependencies = [
- "base64 0.23.1",
+ "base64",
  "data-url",
  "flate2",
  "fontdb",
@@ -4124,7 +4106,7 @@ dependencies = [
 name = "webdriver"
 version = "0.0.8"
 dependencies = [
- "base64 0.22.1",
+ "base64",
  "browser",
  "futures-util",
  "getrandom",

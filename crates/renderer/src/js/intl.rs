@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::OnceLock;
 
 use fixed_decimal::{
     Decimal, FloatPrecision, Sign, SignDisplay, SignedRoundingMode, UnsignedRoundingMode,
@@ -70,7 +71,17 @@ struct DateTimeFormatInput {
     time_style: u8,
 }
 
-const ICU_DATA: &[u8] = include_bytes!("intl_data.postcard");
+const ICU_DATA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/js_blobs/intl_data.br"));
+
+fn icu_data() -> std::io::Result<&'static [u8]> {
+    static DATA: OnceLock<Box<[u8]>> = OnceLock::new();
+    if let Some(data) = DATA.get() {
+        return Ok(data);
+    }
+    let mut data = Vec::new();
+    brotli_decompressor::BrotliDecompress(&mut &ICU_DATA[..], &mut data)?;
+    Ok(DATA.get_or_init(|| data.into_boxed_slice()))
+}
 
 // https://402.ecma-international.org/#sec-intl-object
 // https://searchfox.org/firefox-main/source/js/src/builtin/intl/NumberFormat.cpp#1128-1307
@@ -96,7 +107,8 @@ fn intl_data(ctx: &Ctx<'_>) -> Result<(Rc<LocaleCanonicalizer>, Rc<IntlProvider>
         if let Some(data) = slot.as_ref() {
             return Ok((Rc::clone(&data.canonicalizer), Rc::clone(&data.provider)));
         }
-        let blob = BlobDataProvider::try_new_from_static_blob(ICU_DATA)
+        let icu = icu_data().map_err(|err| Exception::throw_internal(ctx, &err.to_string()))?;
+        let blob = BlobDataProvider::try_new_from_static_blob(icu)
             .map_err(|err| Exception::throw_internal(ctx, &err.to_string()))?;
         let canonicalizer = Rc::new(
             LocaleCanonicalizer::try_new_common_with_buffer_provider(&blob)
@@ -587,5 +599,16 @@ fn format_combined(
             YMD::short().with_time_hms(),
             datetime
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use icu_provider_blob::BlobDataProvider;
+
+    #[test]
+    fn compressed_icu_blob_deserializes() {
+        let blob = super::icu_data().expect("decompress the ICU blob");
+        BlobDataProvider::try_new_from_static_blob(blob).expect("the ICU blob is valid postcard");
     }
 }

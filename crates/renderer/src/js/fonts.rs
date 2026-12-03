@@ -3,21 +3,33 @@
 use std::sync::Arc;
 
 use parley::fontique::{Blob, Collection, CollectionOptions};
-use rquickjs::{
-    Ctx, Result, TypedArray,
-    prelude::{Func, Opt},
-};
+use rquickjs::{Ctx, Result, TypedArray, prelude::Opt};
 
 use crate::js::bindings::world;
 use crate::js::world::{FontFamilyEntry, FontRegistration};
 
 pub(crate) fn install(ctx: &Ctx<'_>) -> Result<()> {
     let bridge = crate::js::bridge::object(ctx)?;
-    bridge.set("__tbRegisterFont", Func::from(register_font))?;
-    bridge.set("__tbUnregisterFont", Func::from(unregister_font))?;
-    bridge.set("__tbValidateFont", Func::from(validate_font))?;
-    bridge.set("__tbFontFamilyAvailable", Func::from(family_available))?;
-    bridge.set("__tbFontFaceStatus", Func::from(font_face_status))?;
+    bridge.set(
+        "__tbRegisterFont",
+        crate::js::host_fn::function(bridge.ctx(), 2, wrap_register_font)?,
+    )?;
+    bridge.set(
+        "__tbUnregisterFont",
+        crate::js::host_fn::function(bridge.ctx(), 1, wrap_unregister_font)?,
+    )?;
+    bridge.set(
+        "__tbValidateFont",
+        crate::js::host_fn::function(bridge.ctx(), 1, wrap_validate_font)?,
+    )?;
+    bridge.set(
+        "__tbFontFamilyAvailable",
+        crate::js::host_fn::function(bridge.ctx(), 1, wrap_family_available)?,
+    )?;
+    bridge.set(
+        "__tbFontFaceStatus",
+        crate::js::host_fn::function(bridge.ctx(), 2, wrap_font_face_status)?,
+    )?;
     Ok(())
 }
 
@@ -203,3 +215,9 @@ fn unregister(collection: &mut parley::fontique::Collection, fonts: &[FontFamily
         }
     }
 }
+
+crate::js::host_fn::host_fn!(wrap_register_font = register_font(ctx, family: String, data: TypedArray<'_, u8>, weight: Opt<String>, style: Opt<String>, stretch: Opt<String>) -> try u32);
+crate::js::host_fn::host_fn!(wrap_unregister_font = unregister_font(ctx, token: u32) -> try ());
+crate::js::host_fn::host_fn!(wrap_validate_font = validate_font(data: TypedArray<'_, u8>) -> bool);
+crate::js::host_fn::host_fn!(wrap_family_available = family_available(ctx, family: String) -> try bool);
+crate::js::host_fn::host_fn!(wrap_font_face_status = font_face_status(ctx, sheet: u64, path: Vec<usize>) -> try &'static str);

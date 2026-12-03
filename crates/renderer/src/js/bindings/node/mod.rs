@@ -26,9 +26,7 @@ mod select_props;
 mod zoom;
 
 pub(super) use core::{compare_node_position, insert_converted_node};
-pub(super) use document::{
-    construct_node, construct_node_in_frame, create_node, install_custom_construction,
-};
+pub(super) use document::{create_node, install_custom_construction};
 
 pub(super) fn install(ctx: &Ctx<'_>) -> Result<()> {
     core::install(ctx)?;

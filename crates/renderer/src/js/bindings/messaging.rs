@@ -26,43 +26,64 @@ pub(crate) fn install_messaging(ctx: &Ctx<'_>) -> Result<()> {
 
     globals.set(
         "__tbPostWindowMessage",
-        rquickjs::prelude::Func::from(post_window_message),
+        crate::js::host_fn::function(globals.ctx(), 4, wrap_post_window_message)?,
     )?;
     globals.set(
         "__tbValidateTargetOrigin",
-        rquickjs::prelude::Func::from(validate_target_origin),
+        crate::js::host_fn::function(globals.ctx(), 1, wrap_validate_target_origin)?,
     )?;
-    globals.set("__tbPortNew", rquickjs::prelude::Func::from(port_new))?;
-    globals.set("__tbPortPost", rquickjs::prelude::Func::from(port_post))?;
-    globals.set("__tbPortStart", rquickjs::prelude::Func::from(port_start))?;
-    globals.set("__tbPortClose", rquickjs::prelude::Func::from(port_close))?;
-    globals.set("__tbPortDetach", rquickjs::prelude::Func::from(port_detach))?;
-    globals.set("__tbPortAdopt", rquickjs::prelude::Func::from(port_adopt))?;
-    globals.set("__tbPortPeer", rquickjs::prelude::Func::from(port_peer))?;
+    globals.set(
+        "__tbPortNew",
+        crate::js::host_fn::function(globals.ctx(), 0, wrap_port_new)?,
+    )?;
+    globals.set(
+        "__tbPortPost",
+        crate::js::host_fn::function(globals.ctx(), 3, wrap_port_post)?,
+    )?;
+    globals.set(
+        "__tbPortStart",
+        crate::js::host_fn::function(globals.ctx(), 1, wrap_port_start)?,
+    )?;
+    globals.set(
+        "__tbPortClose",
+        crate::js::host_fn::function(globals.ctx(), 1, wrap_port_close)?,
+    )?;
+    globals.set(
+        "__tbPortDetach",
+        crate::js::host_fn::function(globals.ctx(), 1, wrap_port_detach)?,
+    )?;
+    globals.set(
+        "__tbPortAdopt",
+        crate::js::host_fn::function(globals.ctx(), 1, wrap_port_adopt)?,
+    )?;
+    globals.set(
+        "__tbPortPeer",
+        crate::js::host_fn::function(globals.ctx(), 1, wrap_port_peer)?,
+    )?;
     install_frame_functions(&globals)?;
     globals.set(
         "__tbRegisterSharedBuffer",
-        rquickjs::prelude::Func::from(register_shared_buffer),
+        crate::js::host_fn::function(globals.ctx(), 1, wrap_register_shared_buffer)?,
     )?;
     globals.set(
         "__tbCreateSharedBuffer",
-        rquickjs::prelude::Func::from(create_shared_buffer),
+        crate::js::host_fn::function(globals.ctx(), 4, wrap_create_shared_buffer)?,
     )?;
     globals.set(
         "__tbBeginSharedSerialization",
-        rquickjs::prelude::Func::from(begin_shared_serialization),
+        crate::js::host_fn::function(globals.ctx(), 0, wrap_begin_shared_serialization)?,
     )?;
     globals.set(
         "__tbFinishSharedSerialization",
-        rquickjs::prelude::Func::from(finish_shared_serialization),
+        crate::js::host_fn::function(globals.ctx(), 0, wrap_finish_shared_serialization)?,
     )?;
     globals.set(
         "__tbAbortSharedSerialization",
-        rquickjs::prelude::Func::from(abort_shared_serialization),
+        crate::js::host_fn::function(globals.ctx(), 0, wrap_abort_shared_serialization)?,
     )?;
     globals.set(
         "__tbClearSharedBuffers",
-        rquickjs::prelude::Func::from(clear_shared_buffers),
+        crate::js::host_fn::function(globals.ctx(), 0, wrap_clear_shared_buffers)?,
     )?;
     Ok(())
 }
@@ -70,87 +91,99 @@ pub(crate) fn install_messaging(ctx: &Ctx<'_>) -> Result<()> {
 fn install_frame_functions(globals: &Object<'_>) -> Result<()> {
     globals.set(
         "__tbFrameParent",
-        rquickjs::prelude::Func::from(frame_parent),
+        crate::js::host_fn::function(globals.ctx(), 1, wrap_frame_parent)?,
     )?;
-    globals.set("__tbFrameTop", rquickjs::prelude::Func::from(frame_top))?;
+    globals.set(
+        "__tbFrameTop",
+        crate::js::host_fn::function(globals.ctx(), 1, wrap_frame_top)?,
+    )?;
     globals.set(
         "__tbFrameChildCount",
-        rquickjs::prelude::Func::from(frame_child_count),
+        crate::js::host_fn::function(globals.ctx(), 1, wrap_frame_child_count)?,
     )?;
-    globals.set("__tbFrameChild", rquickjs::prelude::Func::from(frame_child))?;
+    globals.set(
+        "__tbFrameChild",
+        crate::js::host_fn::function(globals.ctx(), 2, wrap_frame_child)?,
+    )?;
     globals.set(
         "__tbFrameGlobal",
-        rquickjs::prelude::Func::from(frame_global),
+        crate::js::host_fn::function(globals.ctx(), 1, wrap_frame_global)?,
     )?;
     globals.set(
         "__tbFrameDocument",
-        rquickjs::prelude::Func::from(frame_document),
+        crate::js::host_fn::function(globals.ctx(), 1, wrap_frame_document)?,
     )?;
     globals.set(
         "__tbFrameRegistered",
-        rquickjs::prelude::Func::from(frame_registered),
+        crate::js::host_fn::function(globals.ctx(), 1, wrap_frame_registered)?,
     )?;
-    globals.set("__tbFrameName", rquickjs::prelude::Func::from(frame_name))?;
+    globals.set(
+        "__tbFrameName",
+        crate::js::host_fn::function(globals.ctx(), 1, wrap_frame_name)?,
+    )?;
     globals.set(
         "__tbFrameSameOrigin",
-        rquickjs::prelude::Func::from(frame_same_origin),
+        crate::js::host_fn::function(globals.ctx(), 1, wrap_frame_same_origin)?,
     )?;
     globals.set(
         "__tbFrameLocation",
-        rquickjs::prelude::Func::from(frame_location),
+        crate::js::host_fn::function(globals.ctx(), 1, wrap_frame_location)?,
     )?;
     globals.set(
         "__tbFrameSetLocation",
-        rquickjs::prelude::Func::from(frame_set_location),
+        crate::js::host_fn::function(globals.ctx(), 2, wrap_frame_set_location)?,
     )?;
     globals.set(
         "__tbSetFrameName",
-        rquickjs::prelude::Func::from(set_frame_name),
+        crate::js::host_fn::function(globals.ctx(), 2, wrap_set_frame_name)?,
     )?;
     globals.set(
         "__tbBroadcastChannelId",
-        rquickjs::prelude::Func::from(broadcast_channel_id),
+        crate::js::host_fn::function(globals.ctx(), 0, wrap_broadcast_channel_id)?,
     )?;
     globals.set(
         "__tbBroadcastPost",
-        rquickjs::prelude::Func::from(broadcast_post),
+        crate::js::host_fn::function(globals.ctx(), 3, wrap_broadcast_post)?,
     )?;
     globals.set(
         "__tbIsOutOfBoundsView",
-        rquickjs::prelude::Func::from(is_out_of_bounds_view),
+        crate::js::host_fn::function(globals.ctx(), 1, wrap_is_out_of_bounds_view)?,
     )?;
-    globals.set("__tbCloseFrame", rquickjs::prelude::Func::from(close_frame))?;
+    globals.set(
+        "__tbCloseFrame",
+        crate::js::host_fn::function(globals.ctx(), 1, wrap_close_frame)?,
+    )?;
     globals.set(
         "__tbFrameAwaitingReplay",
-        rquickjs::prelude::Func::from(frame_awaiting_replay),
+        crate::js::host_fn::function(globals.ctx(), 1, wrap_frame_awaiting_replay)?,
     )?;
     globals.set(
         "__tbFrameAddEventListener",
-        rquickjs::prelude::Func::from(frame_add_event_listener),
+        crate::js::host_fn::function(globals.ctx(), 3, wrap_frame_add_event_listener)?,
     )?;
     globals.set(
         "__tbFrameRemoveEventListener",
-        rquickjs::prelude::Func::from(frame_remove_event_listener),
+        crate::js::host_fn::function(globals.ctx(), 3, wrap_frame_remove_event_listener)?,
     )?;
     globals.set(
         "__tbFrameDispatchEvent",
-        rquickjs::prelude::Func::from(frame_dispatch_event),
+        crate::js::host_fn::function(globals.ctx(), 2, wrap_frame_dispatch_event)?,
     )?;
     globals.set(
         "__tbFrameElement",
-        rquickjs::prelude::Func::from(frame_element),
+        crate::js::host_fn::function(globals.ctx(), 0, wrap_frame_element)?,
     )?;
     globals.set(
         "__tbFrameViewportSize",
-        rquickjs::prelude::Func::from(frame_viewport_size),
+        crate::js::host_fn::function(globals.ctx(), 1, wrap_frame_viewport_size)?,
     )?;
     globals.set(
         "__tbFrameViewportScroll",
-        rquickjs::prelude::Func::from(frame_viewport_scroll),
+        crate::js::host_fn::function(globals.ctx(), 1, wrap_frame_viewport_scroll)?,
     )?;
     globals.set(
         "__tbFrameScrollViewport",
-        rquickjs::prelude::Func::from(frame_scroll_viewport),
+        crate::js::host_fn::function(globals.ctx(), 4, wrap_frame_scroll_viewport)?,
     )?;
     Ok(())
 }
@@ -1180,3 +1213,43 @@ fn protocol_id(value: f64) -> Option<u64> {
 fn protocol_ids(values: Vec<f64>) -> Option<Vec<u64>> {
     values.into_iter().map(protocol_id).collect()
 }
+
+crate::js::host_fn::host_fn!(wrap_post_window_message = post_window_message(ctx, target: f64, target_origin: String, payload: String, ports: Vec<f64>) -> try ());
+crate::js::host_fn::host_fn!(wrap_validate_target_origin = validate_target_origin(ctx, target_origin: String) -> try ());
+crate::js::host_fn::host_fn!(wrap_port_new = port_new(ctx, ) -> try Vec<f64>);
+crate::js::host_fn::host_fn!(wrap_port_post = port_post(ctx, endpoint: f64, payload: String, ports: Vec<f64>) -> try ());
+crate::js::host_fn::host_fn!(wrap_port_start = port_start(ctx, endpoint: f64) -> try ());
+crate::js::host_fn::host_fn!(wrap_port_close = port_close(ctx, endpoint: f64) -> try ());
+crate::js::host_fn::host_fn!(wrap_port_detach = port_detach(ctx, endpoint: f64) -> try bool);
+crate::js::host_fn::host_fn!(wrap_port_adopt = port_adopt(ctx, endpoint: f64) -> try Option<bool>);
+crate::js::host_fn::host_fn!(wrap_port_peer = port_peer(ctx, endpoint: f64) -> try Option<f64>);
+crate::js::host_fn::host_fn!(wrap_register_shared_buffer = register_shared_buffer(ctx, value: Value<'_>) -> try Option<u64>);
+crate::js::host_fn::host_fn!(wrap_create_shared_buffer = create_shared_buffer(ctx, index: u64, byte_length: u64, max_byte_length: u64, local: bool) -> try Option<rquickjs::ArrayBuffer<'_>>);
+crate::js::host_fn::host_fn!(wrap_begin_shared_serialization = begin_shared_serialization(ctx, ) -> ());
+crate::js::host_fn::host_fn!(wrap_finish_shared_serialization = finish_shared_serialization(ctx, ) -> ());
+crate::js::host_fn::host_fn!(wrap_abort_shared_serialization = abort_shared_serialization(ctx, ) -> ());
+crate::js::host_fn::host_fn!(wrap_clear_shared_buffers = clear_shared_buffers(ctx, ) -> ());
+crate::js::host_fn::host_fn!(wrap_frame_parent = frame_parent(ctx, frame: f64) -> try Option<f64>);
+crate::js::host_fn::host_fn!(wrap_frame_top = frame_top(ctx, frame: f64) -> try Option<f64>);
+crate::js::host_fn::host_fn!(wrap_frame_child_count = frame_child_count(ctx, frame: f64) -> try f64);
+crate::js::host_fn::host_fn!(wrap_frame_child = frame_child(ctx, frame: f64, index: f64) -> try Option<f64>);
+crate::js::host_fn::host_fn!(wrap_frame_global = frame_global(ctx, frame: f64) -> try Option<Object<'_>>);
+crate::js::host_fn::host_fn!(wrap_frame_document = frame_document(ctx, frame: f64) -> try Value<'_>);
+crate::js::host_fn::host_fn!(wrap_frame_registered = frame_registered(ctx, frame: f64) -> try bool);
+crate::js::host_fn::host_fn!(wrap_frame_name = frame_name(ctx, frame: f64) -> try String);
+crate::js::host_fn::host_fn!(wrap_frame_same_origin = frame_same_origin(ctx, frame: f64) -> try bool);
+crate::js::host_fn::host_fn!(wrap_frame_location = frame_location(ctx, frame: f64) -> try Option<Object<'_>>);
+crate::js::host_fn::host_fn!(wrap_frame_set_location = frame_set_location(ctx, frame: f64, value: Value<'_>) -> try ());
+crate::js::host_fn::host_fn!(wrap_set_frame_name = set_frame_name(ctx, frame: f64, name: String) -> try ());
+crate::js::host_fn::host_fn!(wrap_broadcast_channel_id = broadcast_channel_id(ctx, ) -> try f64);
+crate::js::host_fn::host_fn!(wrap_broadcast_post = broadcast_post(ctx, name: String, payload: String, channel: u64) -> ());
+crate::js::host_fn::host_fn!(wrap_is_out_of_bounds_view = is_out_of_bounds_view(value: rquickjs::Value<'_>) -> bool);
+crate::js::host_fn::host_fn!(wrap_close_frame = close_frame(ctx, frame: f64) -> ());
+crate::js::host_fn::host_fn!(wrap_frame_awaiting_replay = frame_awaiting_replay(ctx, frame: f64) -> try bool);
+crate::js::host_fn::host_fn!(wrap_frame_add_event_listener = frame_add_event_listener(ctx, frame: f64, typ: Value<'js>, callback: Value<'js>, options: rquickjs::function::Opt<Value<'js>>) -> try ());
+crate::js::host_fn::host_fn!(wrap_frame_remove_event_listener = frame_remove_event_listener(ctx, frame: f64, typ: Value<'js>, callback: Value<'js>, options: rquickjs::function::Opt<Value<'js>>) -> try ());
+crate::js::host_fn::host_fn!(wrap_frame_dispatch_event = frame_dispatch_event(ctx, frame: f64, event: rquickjs::Class<'js, crate::js::events::JsEvent>) -> try bool);
+crate::js::host_fn::host_fn!(wrap_frame_element = frame_element(ctx, ) -> try Value<'_>);
+crate::js::host_fn::host_fn!(wrap_frame_viewport_size = frame_viewport_size(ctx, frame: f64) -> Vec<f64>);
+crate::js::host_fn::host_fn!(wrap_frame_viewport_scroll = frame_viewport_scroll(ctx, frame: f64) -> Vec<f64>);
+crate::js::host_fn::host_fn!(wrap_frame_scroll_viewport = frame_scroll_viewport(ctx, frame: f64, x: f64, y: f64, behavior: String) -> ());

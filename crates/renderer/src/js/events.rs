@@ -447,22 +447,23 @@ pub(crate) fn remove_capture(
 }
 
 pub(crate) fn install_event_target_bridge(ctx: &Ctx<'_>) -> Result<()> {
-    super::bridge::object(ctx)?.set(
+    let bridge = super::bridge::object(ctx)?;
+    bridge.set(
         "__tbDispatchTargetTrusted",
-        rquickjs::prelude::Func::from(dispatch_trusted_bridge),
+        crate::js::host_fn::function(ctx, 2, wrap_dispatch_trusted_bridge)?,
     )?;
     // https://dom.spec.whatwg.org/#concept-event-listener-inner-invoke
-    super::bridge::object(ctx)?.set(
+    bridge.set(
         "__tbCurrentEvent",
-        rquickjs::prelude::Func::from(current_event),
+        crate::js::host_fn::function(ctx, 0, wrap_current_event)?,
     )?;
-    super::bridge::object(ctx)?.set(
+    bridge.set(
         "__tbEventDispatching",
-        rquickjs::prelude::Func::from(event_dispatching_bridge),
+        crate::js::host_fn::function(ctx, 1, wrap_event_dispatching_bridge)?,
     )?;
-    super::bridge::object(ctx)?.set(
+    bridge.set(
         "__tbIsEvent",
-        rquickjs::prelude::Func::from(is_event_bridge),
+        crate::js::host_fn::function(ctx, 1, wrap_is_event_bridge)?,
     )?;
     Ok(())
 }
@@ -2710,3 +2711,7 @@ fn same_callback(
         _ => Ok(false),
     }
 }
+crate::js::host_fn::host_fn!(wrap_dispatch_trusted_bridge = dispatch_trusted_bridge(ctx, target: Object<'js>, event: Class<'js, JsEvent>) -> try bool);
+crate::js::host_fn::host_fn!(wrap_current_event = current_event(ctx) -> try Value<'js>);
+crate::js::host_fn::host_fn!(wrap_event_dispatching_bridge = event_dispatching_bridge(ctx, event: Class<'js, JsEvent>) -> bool);
+crate::js::host_fn::host_fn!(wrap_is_event_bridge = is_event_bridge(ctx, value: Value<'js>) -> bool);

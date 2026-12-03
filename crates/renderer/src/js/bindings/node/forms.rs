@@ -1417,7 +1417,7 @@ fn form_controls(
 pub(super) fn install(ctx: &Ctx<'_>) -> Result<()> {
     crate::js::bridge::object(ctx)?.set(
         "__tbSetSelectionRange",
-        rquickjs::prelude::Func::from(set_selection_range_host),
+        crate::js::host_fn::function(ctx, 4, wrap_set_selection_range_host)?,
     )?;
     html_form_element_generated::install(ctx)?;
     html_input_element_generated::install(ctx)?;
@@ -1433,3 +1433,4 @@ pub(super) fn install(ctx: &Ctx<'_>) -> Result<()> {
     html_legend_element_generated::install(ctx)?;
     Ok(())
 }
+crate::js::host_fn::host_fn!(wrap_set_selection_range_host = set_selection_range_host(ctx, node: Value<'js>, start: u32, end: u32, direction: Option<String>) -> try ());

@@ -4,21 +4,54 @@
 
 use base64::Engine as _;
 use encoding_rs::{CoderResult, DecoderResult, Encoding};
-use rquickjs::{Ctx, Exception, Object, Result, TypedArray, Value, prelude::Func};
+use rquickjs::{Ctx, Exception, Object, Result, TypedArray, Value};
 
 pub(super) fn install(ctx: &Ctx<'_>) -> Result<()> {
     let host = super::bridge::object(ctx)?;
-    host.set("__tbUtf8Encode", Func::from(utf8_encode))?;
-    host.set("__tbEncodeInto", Func::from(encode_into))?;
-    host.set("__tbDecode", Func::from(decode))?;
-    host.set("__tbDecodeXmlResponse", Func::from(decode_xml_response))?;
-    host.set("__tbDecoderInit", Func::from(decoder_init))?;
-    host.set("__tbDecoderDecode", Func::from(decoder_decode))?;
-    host.set("__tbDecoderFree", Func::from(decoder_free))?;
-    host.set("__tbAtob", Func::from(atob))?;
-    host.set("__tbBtoa", Func::from(btoa))?;
-    host.set("__tbBase64Encode", Func::from(base64_encode))?;
-    host.set("__tbEncodingName", Func::from(encoding_name))?;
+    host.set(
+        "__tbUtf8Encode",
+        crate::js::host_fn::function(host.ctx(), 1, wrap_utf8_encode)?,
+    )?;
+    host.set(
+        "__tbEncodeInto",
+        crate::js::host_fn::function(host.ctx(), 2, wrap_encode_into)?,
+    )?;
+    host.set(
+        "__tbDecode",
+        crate::js::host_fn::function(host.ctx(), 4, wrap_decode)?,
+    )?;
+    host.set(
+        "__tbDecodeXmlResponse",
+        crate::js::host_fn::function(host.ctx(), 2, wrap_decode_xml_response)?,
+    )?;
+    host.set(
+        "__tbDecoderInit",
+        crate::js::host_fn::function(host.ctx(), 2, wrap_decoder_init)?,
+    )?;
+    host.set(
+        "__tbDecoderDecode",
+        crate::js::host_fn::function(host.ctx(), 4, wrap_decoder_decode)?,
+    )?;
+    host.set(
+        "__tbDecoderFree",
+        crate::js::host_fn::function(host.ctx(), 1, wrap_decoder_free)?,
+    )?;
+    host.set(
+        "__tbAtob",
+        crate::js::host_fn::function(host.ctx(), 1, wrap_atob)?,
+    )?;
+    host.set(
+        "__tbBtoa",
+        crate::js::host_fn::function(host.ctx(), 1, wrap_btoa)?,
+    )?;
+    host.set(
+        "__tbBase64Encode",
+        crate::js::host_fn::function(host.ctx(), 1, wrap_base64_encode)?,
+    )?;
+    host.set(
+        "__tbEncodingName",
+        crate::js::host_fn::function(host.ctx(), 1, wrap_encoding_name)?,
+    )?;
     Ok(())
 }
 
@@ -260,3 +293,15 @@ fn reserve_output(decoder: &mut encoding_rs::Decoder, output: &mut String, remai
             .max(4),
     );
 }
+
+crate::js::host_fn::host_fn!(wrap_utf8_encode = utf8_encode(ctx, input: Value<'js>) -> try TypedArray<'js, u8>);
+crate::js::host_fn::host_fn!(wrap_encode_into = encode_into(ctx, source: Value<'js>, max: usize) -> try Object<'js>);
+crate::js::host_fn::host_fn!(wrap_decode = decode(ctx, source: TypedArray<'js, u8>, label: String, fatal: bool, ignore_bom: bool) -> try String);
+crate::js::host_fn::host_fn!(wrap_decode_xml_response = decode_xml_response(ctx, source: TypedArray<'js, u8>, content_type: String) -> try String);
+crate::js::host_fn::host_fn!(wrap_decoder_init = decoder_init(ctx, label: String, ignore_bom: bool) -> try u64);
+crate::js::host_fn::host_fn!(wrap_decoder_decode = decoder_decode(ctx, id: u64, source: TypedArray<'js, u8>, fatal: bool, stream: bool) -> try String);
+crate::js::host_fn::host_fn!(wrap_decoder_free = decoder_free(ctx, id: u64) -> ());
+crate::js::host_fn::host_fn!(wrap_atob = atob(ctx, input: Value<'js>) -> try Option<String>);
+crate::js::host_fn::host_fn!(wrap_btoa = btoa(ctx, input: Value<'js>) -> try Option<String>);
+crate::js::host_fn::host_fn!(wrap_base64_encode = base64_encode(ctx, source: Value<'js>) -> try Option<String>);
+crate::js::host_fn::host_fn!(wrap_encoding_name = encoding_name(label: String) -> Option<String>);

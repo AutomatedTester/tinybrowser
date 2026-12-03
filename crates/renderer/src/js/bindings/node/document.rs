@@ -1672,15 +1672,15 @@ pub(in crate::js::bindings) fn install_custom_construction(ctx: &Ctx<'_>) -> Res
     let globals = crate::js::bridge::object(ctx)?;
     globals.set(
         "__tbPushCustomConstruction",
-        rquickjs::prelude::Func::from(push_custom_construction),
+        crate::js::host_fn::function(globals.ctx(), 1, wrap_push_custom_construction)?,
     )?;
     globals.set(
         "__tbDiscardCustomConstruction",
-        rquickjs::prelude::Func::from(discard_custom_construction),
+        crate::js::host_fn::function(globals.ctx(), 1, wrap_discard_custom_construction)?,
     )?;
     globals.set(
         "__tbHasCustomConstruction",
-        rquickjs::prelude::Func::from(has_custom_construction),
+        crate::js::host_fn::function(globals.ctx(), 0, wrap_has_custom_construction)?,
     )?;
     Ok(())
 }
@@ -2668,3 +2668,7 @@ mod domain_tests {
         assert_eq!(registrable_domain_suffix("", "www.example.com"), None);
     }
 }
+
+crate::js::host_fn::host_fn!(wrap_push_custom_construction = push_custom_construction(ctx, value: Value<'js>) -> try ());
+crate::js::host_fn::host_fn!(wrap_discard_custom_construction = discard_custom_construction(ctx, value: Value<'js>) -> try ());
+crate::js::host_fn::host_fn!(wrap_has_custom_construction = has_custom_construction(ctx, ) -> try bool);

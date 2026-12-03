@@ -283,30 +283,38 @@ pub(crate) fn compile(
         }
     }
     let implemented: BTreeSet<String> = implementations.keys().cloned().collect();
-    implementations
-        .into_values()
-        .map(|mut implementation| {
-            implementation.elect(&classes, &usage, "(discovered)")?;
-            let kind = if classes.contains_key(&implementation.payload.to_string()) {
-                InterfaceKind::Partial
-            } else {
-                InterfaceKind::Complete
-            };
-            let interface = lower(&database, &implementation, kind, &implemented, reflected)
-                .map_err(|error| Error(format!("{}: {error}", implementation.interface)))?;
-            let generated = crate::emit::interface(&interface);
-            let syntax = syn::parse2(generated).map_err(|error| {
-                Error(format!(
-                    "invalid generated contract for {}: {error}",
-                    implementation.interface
-                ))
-            })?;
-            Ok(Binding {
-                interface: implementation.interface,
-                rust: prettyplease::unparse(&syntax),
-            })
-        })
-        .collect()
+    let mut pool = crate::emit::StringPool::new();
+    let mut generated = Vec::new();
+    for mut implementation in implementations.into_values() {
+        implementation.elect(&classes, &usage, "(discovered)")?;
+        let kind = if classes.contains_key(&implementation.payload.to_string()) {
+            InterfaceKind::Partial
+        } else {
+            InterfaceKind::Complete
+        };
+        let interface = lower(&database, &implementation, kind, &implemented, reflected)
+            .map_err(|error| Error(format!("{}: {error}", implementation.interface)))?;
+        let binding = crate::emit::interface(&interface, &mut pool)
+            .map_err(|error| Error(format!("{}: {error}", implementation.interface)))?;
+        let syntax = syn::parse2(binding).map_err(|error| {
+            Error(format!(
+                "invalid generated contract for {}: {error}",
+                implementation.interface
+            ))
+        })?;
+        generated.push(Binding {
+            interface: implementation.interface,
+            rust: prettyplease::unparse(&syntax),
+        });
+    }
+    generated.push(Binding {
+        interface: "bindings_strings".to_owned(),
+        rust: prettyplease::unparse(
+            &syn::parse2(pool.tokens(generated.len()))
+                .map_err(|error| Error(format!("invalid generated string pool: {error}")))?,
+        ),
+    });
+    Ok(generated)
 }
 
 fn declared_modules(items: &[syn::Item], declared: &mut BTreeSet<String>) {

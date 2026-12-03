@@ -10,7 +10,7 @@ use crate::js::world::Handle;
 
 use markup5ever::{LocalName, QualName};
 
-use rquickjs::{Ctx, Exception, Result, Value, class::Trace, prelude::Func};
+use rquickjs::{Ctx, Exception, Result, Value, class::Trace};
 
 // https://dom.spec.whatwg.org/#interface-domimplementation
 #[derive(Trace, rquickjs::JsLifetime)]
@@ -291,14 +291,19 @@ fn parse_string_document<'js>(
 
 // https://xhr.spec.whatwg.org/#document-response
 pub(super) fn install_xhr_parse(ctx: &Ctx<'_>) -> Result<()> {
-    crate::js::bridge::object(ctx)?.set("__tbXhrParseDocument", Func::from(xhr_parse_document))?;
+    crate::js::bridge::object(ctx)?.set(
+        "__tbXhrParseDocument",
+        crate::js::host_fn::function(ctx, 3, wrap_xhr_parse_document)?,
+    )?;
     Ok(())
 }
 
 // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-document-parsehtmlunsafe
 pub(super) fn install_document_parse(ctx: &Ctx<'_>) -> Result<()> {
-    crate::js::bridge::object(ctx)?
-        .set("__tbParseHTMLDocument", Func::from(parse_html_document))?;
+    crate::js::bridge::object(ctx)?.set(
+        "__tbParseHTMLDocument",
+        crate::js::host_fn::function(ctx, 1, wrap_parse_html_document)?,
+    )?;
     Ok(())
 }
 
@@ -374,3 +379,5 @@ impl<'js> xml_serializer_generated::XMLSerializer<'js> for JsXmlSerializer {
         crate::js::bindings::dom_string(&ctx, &text)
     }
 }
+crate::js::host_fn::host_fn!(wrap_xhr_parse_document = xhr_parse_document(ctx, source: rquickjs::String<'js>, content_type: String, url: String) -> try Value<'js>);
+crate::js::host_fn::host_fn!(wrap_parse_html_document = parse_html_document(ctx, source: Value<'js>) -> try Value<'js>);

@@ -50,7 +50,10 @@ pub(crate) fn install(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Result<()> {
     let table = Object::new(ctx.clone())?;
     table.set_prototype(None)?;
     bridge.set("__tb_handles", table)?;
-    bridge.set("evaluatePage", Func::from(evaluate_page))?;
+    bridge.set(
+        "evaluatePage",
+        crate::js::host_fn::function(ctx, 1, wrap_evaluate_page)?,
+    )?;
     let isolated_world = Rc::clone(world);
     bridge.set(
         "__tb_mint",
@@ -257,3 +260,5 @@ mod tests {
         );
     }
 }
+
+crate::js::host_fn::host_fn!(wrap_evaluate_page = evaluate_page(ctx, source: String) -> try Value<'js>);

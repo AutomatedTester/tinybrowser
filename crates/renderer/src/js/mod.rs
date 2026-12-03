@@ -12,6 +12,7 @@ mod events;
 
 pub(crate) use events::handler_attribute_violations;
 pub(crate) mod fonts;
+mod host_fn;
 mod intl;
 pub(crate) mod modules;
 mod runtime;
@@ -1787,7 +1788,10 @@ impl JsRealm {
     }
 
     fn install_crypto_host_functions(ctx: &Ctx<'_>) -> Result<(), JsError> {
-        bridge::object(ctx)?.set("__tbRandomBytes", Func::from(random_bytes))?;
+        bridge::object(ctx)?.set(
+            "__tbRandomBytes",
+            crate::js::host_fn::function(ctx, 1, wrap_random_bytes)?,
+        )?;
         Ok(())
     }
 
@@ -2066,7 +2070,10 @@ impl JsRealm {
             }),
         )?;
 
-        bridge::object(ctx)?.set("__tbCookieAverse", Func::from(cookie_averse))?;
+        bridge::object(ctx)?.set(
+            "__tbCookieAverse",
+            crate::js::host_fn::function(ctx, 1, wrap_cookie_averse)?,
+        )?;
 
         bridge::object(ctx)?.set(
             "__cookieSet",
@@ -2105,27 +2112,19 @@ impl JsRealm {
         // https://cookiestore.spec.whatwg.org/#set-a-cookie
         bridge::object(ctx)?.set(
             "__tbCookieStorePublicSuffix",
-            Func::from(|domain: String| net::is_public_suffix(&domain)),
+            crate::js::host_fn::function(ctx, 1, wrap_cookie_store_public_suffix)?,
         )?;
 
         // https://cookiestore.spec.whatwg.org/#set-a-cookie
         bridge::object(ctx)?.set(
             "__tbCookieStoreParseDomain",
-            Func::from(|domain: String| {
-                url::Host::parse(&domain).ok().map(|host| host.to_string())
-            }),
+            crate::js::host_fn::function(ctx, 1, wrap_cookie_store_parse_domain)?,
         )?;
 
         // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#is-a-registrable-domain-suffix-of-or-is-equal-to
         bridge::object(ctx)?.set(
             "__tbCookieStoreIsIp",
-            Func::from(|host: String| {
-                let bare = host
-                    .strip_prefix('[')
-                    .and_then(|rest| rest.strip_suffix(']'))
-                    .unwrap_or(&host);
-                bare.parse::<std::net::IpAddr>().is_ok()
-            }),
+            crate::js::host_fn::function(ctx, 1, wrap_cookie_store_is_ip)?,
         )?;
 
         // https://html.spec.whatwg.org/multipage/webappapis.html#api-base-url
@@ -2237,7 +2236,7 @@ impl JsRealm {
 
         bridge::object(ctx)?.set(
             "__tbParseUrl",
-            Func::from(|input: String| url::Url::parse(&input).ok().map(|url| url.to_string())),
+            crate::js::host_fn::function(ctx, 1, wrap_parse_url)?,
         )?;
 
         bridge::object(ctx)?.set(
@@ -2396,12 +2395,31 @@ fn install_window_host_functions(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> R
     )?;
 
     // https://html.spec.whatwg.org/multipage/window-object.html#windowproxy-get
-    bridge::object(ctx)?.set("__tbWindowGlobal", Func::from(window_global))?;
-    bridge::object(ctx)?.set("__tbWindowDocument", Func::from(window_document))?;
-    bridge::object(ctx)?.set("__tbWindowName", Func::from(window_name))?;
-    bridge::object(ctx)?.set("__tbSetWindowName", Func::from(set_window_name))?;
-    bridge::object(ctx)?.set("__tbOwnWindow", Func::from(window_own_id))?;
-    bridge::object(ctx)?.set("__tbWindowOpenerId", Func::from(window_opener_id))?;
+    let bridge = bridge::object(ctx)?;
+    bridge.set(
+        "__tbWindowGlobal",
+        crate::js::host_fn::function(ctx, 1, wrap_window_global)?,
+    )?;
+    bridge.set(
+        "__tbWindowDocument",
+        crate::js::host_fn::function(ctx, 1, wrap_window_document)?,
+    )?;
+    bridge.set(
+        "__tbWindowName",
+        crate::js::host_fn::function(ctx, 1, wrap_window_name)?,
+    )?;
+    bridge.set(
+        "__tbSetWindowName",
+        crate::js::host_fn::function(ctx, 2, wrap_set_window_name)?,
+    )?;
+    bridge.set(
+        "__tbOwnWindow",
+        crate::js::host_fn::function(ctx, 0, wrap_window_own_id)?,
+    )?;
+    bridge.set(
+        "__tbWindowOpenerId",
+        crate::js::host_fn::function(ctx, 1, wrap_window_opener_id)?,
+    )?;
 
     // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#simple-dialogs
     let prompt_world = world.clone();
@@ -2973,21 +2991,16 @@ fn install_mime_host_functions(ctx: &Ctx<'_>) -> Result<(), JsError> {
     // https://mimesniff.spec.whatwg.org/#parse-a-mime-type
     bridge::object(ctx)?.set(
         "__tbParseMimeType",
-        Func::from(|value: String| -> String { crate::sniff::parse_serialized_mime_type(&value) }),
+        crate::js::host_fn::function(ctx, 1, wrap_parse_mime_type)?,
     )?;
     bridge::object(ctx)?.set(
         "__tbMimeTypeParts",
-        Func::from(|value: String| -> Vec<String> {
-            crate::sniff::mime_type_parts(&value)
-                .map_or_else(Vec::new, |(essence, boundary)| vec![essence, boundary])
-        }),
+        crate::js::host_fn::function(ctx, 1, wrap_mime_type_parts)?,
     )?;
     // https://fetch.spec.whatwg.org/#concept-header-extract-mime-type
     bridge::object(ctx)?.set(
         "__tbExtractMimeType",
-        Func::from(|value: String| -> String {
-            crate::sniff::extract_mime_type(&value).unwrap_or_default()
-        }),
+        crate::js::host_fn::function(ctx, 1, wrap_extract_mime_type)?,
     )?;
     Ok(())
 }
@@ -2995,24 +3008,15 @@ fn install_mime_host_functions(ctx: &Ctx<'_>) -> Result<(), JsError> {
 fn install_header_policy_host_functions(ctx: &Ctx<'_>) -> Result<(), JsError> {
     bridge::object(ctx)?.set(
         "__tbIsForbiddenRequestHeader",
-        Func::from(|name: String, value: String| {
-            net::isomorphic_encode(&value)
-                .is_some_and(|value| net::cors::is_forbidden_request_header(&name, &value))
-        }),
+        crate::js::host_fn::function(ctx, 2, wrap_is_forbidden_request_header)?,
     )?;
     bridge::object(ctx)?.set(
         "__tbIsNoCorsSafelistedHeader",
-        Func::from(|name: String, value: String| {
-            net::isomorphic_encode(&value)
-                .is_some_and(|value| net::cors::is_no_cors_safelisted_request_header(&name, &value))
-        }),
+        crate::js::host_fn::function(ctx, 2, wrap_is_no_cors_safelisted_header)?,
     )?;
     bridge::object(ctx)?.set(
         "__tbIsCorsSafelistedMethod",
-        Func::from(|method: String| {
-            net::Method::parse(&method)
-                .is_ok_and(|method| net::cors::is_cors_safelisted_method(&method))
-        }),
+        crate::js::host_fn::function(ctx, 1, wrap_is_cors_safelisted_method)?,
     )?;
     Ok(())
 }
@@ -3552,3 +3556,70 @@ fn millis(delay: f64) -> u32 {
     let duration = Duration::from_secs_f64((delay / 1000.0).clamp(0.0, 86_400.0));
     u32::try_from(duration.as_millis()).unwrap_or(u32::MAX)
 }
+
+crate::js::host_fn::host_fn!(wrap_random_bytes = random_bytes(ctx, length: usize) -> try TypedArray<'js, u8>);
+crate::js::host_fn::host_fn!(wrap_cookie_averse = cookie_averse(ctx, document: Value<'js>) -> bool);
+crate::js::host_fn::host_fn!(wrap_window_global = window_global(ctx, window: u64) -> try Option<Object<'js>>);
+crate::js::host_fn::host_fn!(wrap_window_document = window_document(ctx, window: u64) -> try Value<'js>);
+crate::js::host_fn::host_fn!(wrap_window_name = window_name(ctx, window: u64) -> try String);
+crate::js::host_fn::host_fn!(wrap_set_window_name = set_window_name(ctx, window: u64, name: String) -> try ());
+crate::js::host_fn::host_fn!(wrap_window_own_id = window_own_id(ctx) -> try Option<u64>);
+crate::js::host_fn::host_fn!(wrap_window_opener_id = window_opener_id(ctx, window: u64) -> try Option<u64>);
+
+fn cookie_store_public_suffix(domain: String) -> bool {
+    net::is_public_suffix(&domain)
+}
+
+fn cookie_store_parse_domain(domain: String) -> Option<String> {
+    url::Host::parse(&domain).ok().map(|host| host.to_string())
+}
+
+fn cookie_store_is_ip(host: String) -> bool {
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(&host);
+    bare.parse::<std::net::IpAddr>().is_ok()
+}
+
+fn parse_url(input: String) -> Option<String> {
+    url::Url::parse(&input).ok().map(|url| url.to_string())
+}
+
+fn parse_mime_type(value: String) -> String {
+    crate::sniff::parse_serialized_mime_type(&value)
+}
+
+fn mime_type_parts(value: String) -> Vec<String> {
+    crate::sniff::mime_type_parts(&value)
+        .map_or_else(Vec::new, |(essence, boundary)| vec![essence, boundary])
+}
+
+fn extract_mime_type(value: String) -> String {
+    crate::sniff::extract_mime_type(&value).unwrap_or_default()
+}
+
+fn is_forbidden_request_header(name: String, value: String) -> bool {
+    net::isomorphic_encode(&value)
+        .is_some_and(|value| net::cors::is_forbidden_request_header(&name, &value))
+}
+
+fn is_no_cors_safelisted_header(name: String, value: String) -> bool {
+    net::isomorphic_encode(&value)
+        .is_some_and(|value| net::cors::is_no_cors_safelisted_request_header(&name, &value))
+}
+
+fn is_cors_safelisted_method(method: String) -> bool {
+    net::Method::parse(&method).is_ok_and(|method| net::cors::is_cors_safelisted_method(&method))
+}
+
+crate::js::host_fn::host_fn!(wrap_cookie_store_public_suffix = cookie_store_public_suffix(domain: String) -> bool);
+crate::js::host_fn::host_fn!(wrap_cookie_store_parse_domain = cookie_store_parse_domain(domain: String) -> Option<String>);
+crate::js::host_fn::host_fn!(wrap_cookie_store_is_ip = cookie_store_is_ip(host: String) -> bool);
+crate::js::host_fn::host_fn!(wrap_parse_url = parse_url(input: String) -> Option<String>);
+crate::js::host_fn::host_fn!(wrap_parse_mime_type = parse_mime_type(value: String) -> String);
+crate::js::host_fn::host_fn!(wrap_mime_type_parts = mime_type_parts(value: String) -> Vec<String>);
+crate::js::host_fn::host_fn!(wrap_extract_mime_type = extract_mime_type(value: String) -> String);
+crate::js::host_fn::host_fn!(wrap_is_forbidden_request_header = is_forbidden_request_header(name: String, value: String) -> bool);
+crate::js::host_fn::host_fn!(wrap_is_no_cors_safelisted_header = is_no_cors_safelisted_header(name: String, value: String) -> bool);
+crate::js::host_fn::host_fn!(wrap_is_cors_safelisted_method = is_cors_safelisted_method(method: String) -> bool);

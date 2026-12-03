@@ -2,7 +2,6 @@ use std::collections::HashSet;
 use std::env;
 use std::fmt::Write as _;
 use std::fs;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 const SINGLES: &[(&str, &str)] = &[
@@ -38,7 +37,13 @@ fn main() {
     let out = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR is set")).join("js_blobs");
     fs::create_dir_all(&out).expect("create js_blobs dir");
 
+    let postcard = root.join("src/js/intl_data.postcard");
+    println!("cargo:rerun-if-changed={}", postcard.display());
+    let icu = fs::read(&postcard).expect("read ICU data");
+    fs::write(out.join("intl_data.br"), compress(&icu)).expect("write ICU data");
+
     let mut manifest = String::new();
+    let mut blobs: Vec<(&str, Vec<u8>)> = Vec::new();
 
     for (blob, order) in [
         ("web_bundle.deflate", "order.txt"),
@@ -90,7 +95,7 @@ fn main() {
             };
             worker.javascript(name, &bundle)
         };
-        write_blob(&out, blob, bundle.as_bytes());
+        blobs.push((blob, bundle.into_bytes()));
         writeln!(
             manifest,
             "{blob}\tbundle\t{WEB_PREFIX}|{WEB_SUFFIX}\t{}",
@@ -104,17 +109,40 @@ fn main() {
         let text = fs::read_to_string(root.join(input))
             .unwrap_or_else(|err| panic!("read shim {input}: {err}"));
         let text = contracts.javascript(input, &text);
-        write_blob(&out, blob, text.as_bytes());
+        blobs.push((blob, text.into_bytes()));
         writeln!(manifest, "{blob}\tsingle\t{input}").expect("write manifest line");
     }
+
+    let mut packed = Vec::new();
+    for (name, bytes) in &blobs {
+        let offset = packed.len();
+        packed.extend_from_slice(bytes);
+        let mut descriptor = [0_u8; 8];
+        descriptor[..4].copy_from_slice(
+            &u32::try_from(offset)
+                .expect("shim offset fits in u32")
+                .to_le_bytes(),
+        );
+        descriptor[4..].copy_from_slice(
+            &u32::try_from(bytes.len())
+                .expect("shim length fits in u32")
+                .to_le_bytes(),
+        );
+        fs::write(out.join(name), descriptor).expect("write blob descriptor");
+    }
+    fs::write(out.join("shims.br"), compress(&packed)).expect("write packed shims");
     fs::write(out.join("manifest.txt"), manifest).expect("write manifest");
 }
 
-fn write_blob(out: &Path, name: &str, bytes: &[u8]) {
-    let mut encoder = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::best());
-    encoder.write_all(bytes).expect("deflate shim");
-    let compressed = encoder.finish().expect("finish deflate");
-    fs::write(out.join(name), compressed).expect("write blob");
+fn compress(bytes: &[u8]) -> Vec<u8> {
+    let params = brotli::enc::BrotliEncoderParams {
+        quality: 11,
+        lgwin: 22,
+        ..brotli::enc::BrotliEncoderParams::default()
+    };
+    let mut compressed = Vec::new();
+    brotli::BrotliCompress(&mut &bytes[..], &mut compressed, &params).expect("brotli compress");
+    compressed
 }
 
 struct Contracts {

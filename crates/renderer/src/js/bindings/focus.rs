@@ -894,34 +894,40 @@ pub(crate) fn install_webdriver_bridge(ctx: &Ctx<'_>) -> Result<()> {
     let globals = crate::js::bridge::object(ctx)?;
     globals.set(
         "__tb_webdriver_element",
-        rquickjs::prelude::Func::from(webdriver_element),
+        crate::js::host_fn::function(globals.ctx(), 1, wrap_webdriver_element)?,
     )?;
     globals.set(
         "__tbActivate",
-        rquickjs::prelude::Func::from(activate_element),
+        crate::js::host_fn::function(globals.ctx(), 1, wrap_activate_element)?,
     )?;
     globals.set(
         "__tbSetNativeValue",
-        rquickjs::prelude::Func::from(set_native_value),
+        crate::js::host_fn::function(globals.ctx(), 2, wrap_set_native_value)?,
     )?;
     globals.set(
         "__tbUserActivationActive",
-        rquickjs::prelude::Func::from(user_activation_active),
+        crate::js::host_fn::function(globals.ctx(), 0, wrap_user_activation_active)?,
     )?;
     globals.set(
         "__tbUserActivationSticky",
-        rquickjs::prelude::Func::from(user_activation_sticky),
+        crate::js::host_fn::function(globals.ctx(), 0, wrap_user_activation_sticky)?,
     )?;
     globals.set(
         "__tbConsumeUserActivation",
-        rquickjs::prelude::Func::from(consume_user_activation),
+        crate::js::host_fn::function(globals.ctx(), 0, wrap_consume_user_activation)?,
     )?;
-    globals.set("__tbSetActive", rquickjs::prelude::Func::from(set_active))?;
+    globals.set(
+        "__tbSetActive",
+        crate::js::host_fn::function(globals.ctx(), 2, wrap_set_active)?,
+    )?;
     globals.set(
         "__tbWebDriverSetActiveElement",
-        rquickjs::prelude::Func::from(webdriver_set_active_element),
+        crate::js::host_fn::function(globals.ctx(), 1, wrap_webdriver_set_active_element)?,
     )?;
-    globals.set("__tbFocusNext", rquickjs::prelude::Func::from(focus_next))?;
+    globals.set(
+        "__tbFocusNext",
+        crate::js::host_fn::function(globals.ctx(), 1, wrap_focus_next)?,
+    )?;
     Ok(())
 }
 
@@ -1160,3 +1166,13 @@ fn set_native_value<'a>(ctx: Ctx<'a>, element: Value<'a>, value: LegacyNullStrin
     }
     Ok(())
 }
+
+crate::js::host_fn::host_fn!(wrap_activate_element = activate_element(ctx, element: Value<'js>) -> try ());
+crate::js::host_fn::host_fn!(wrap_set_native_value = set_native_value(ctx, element: Value<'js>, value: LegacyNullString) -> try ());
+crate::js::host_fn::host_fn!(wrap_user_activation_active = user_activation_active(ctx, ) -> try bool);
+crate::js::host_fn::host_fn!(wrap_user_activation_sticky = user_activation_sticky(ctx, ) -> try bool);
+crate::js::host_fn::host_fn!(wrap_consume_user_activation = consume_user_activation(ctx, ) -> try bool);
+crate::js::host_fn::host_fn!(wrap_set_active = set_active(ctx, element: Value<'js>, active: bool) -> try ());
+crate::js::host_fn::host_fn!(wrap_webdriver_set_active_element = webdriver_set_active_element(ctx, element: Value<'js>) -> try ());
+crate::js::host_fn::host_fn!(wrap_focus_next = focus_next(ctx, backward: bool) -> try ());
+crate::js::host_fn::host_fn!(wrap_webdriver_element = webdriver_element(ctx, remote_id: f64) -> try Value<'js>);

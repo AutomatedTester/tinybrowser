@@ -91,6 +91,11 @@ blitz-html = "=0.3.0-beta.5"
 blitz-paint = "=0.3.0-beta.5"
 stylo_taffy = "=0.3.0-beta.5"
 anyrender_tiny_skia = "0.1.0"
+# `PaintScene`'s signatures name `peniko`'s `Fill`, `StyleRef`, and `FontData`,
+# so the culling wrapper names that crate directly too. Both are already in
+# Cargo.lock (anyrender 0.15.0, peniko 0.6.1) through anyrender_tiny_skia.
+anyrender = "0.15.0"
+peniko = "0.6"
 # SVG <img> sources must be rasterized into pixels for drawImage; the SVG
 # renderer is already linked through blitz-paint, so this adds no new code.
 # Match the requirements blitz-paint declares so a Blitz bump cannot pull a
@@ -113,9 +118,10 @@ skrifa = "0.49"
 # payloads as BMP, and the choice belongs to the embedder, not the Blitz fork.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 blitz-traits = "=0.3.0-beta.5"
-# Inflates the build-compressed JS shims (`js::blob`). Same instance `png`
-# already retains, so this adds no new crate to the binary.
-flate2 = "1"
+# Inflates the build-compressed JS shims (`js::blob`) and the ICU blob
+# (`js::intl`). Already in the dependency graph through `net`'s
+# `async-compression`, so this adds no new crate to the binary.
+brotli-decompressor = "6"
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 blitz-dom = { version = "=0.3.0-beta.5", default-features = false, features = ["system-fonts"] }
@@ -124,9 +130,9 @@ blitz-dom = { version = "=0.3.0-beta.5", default-features = false, features = ["
 fontconfig-parser = "0.5"
 
 [build-dependencies]
-# Compresses the embedded JS shims in `build.rs`. Host-side only: nothing
-# here ships in the binary.
-flate2 = "1"
+# Compresses the embedded JS shims and ICU blob in `build.rs`. Host-side only:
+# nothing here ships in the binary.
+brotli = "9"
 webidl-bindgen = { path = "../webidl-bindgen" }
 
 [dev-dependencies]

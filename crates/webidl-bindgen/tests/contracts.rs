@@ -82,7 +82,13 @@ fn contracts_follow_implementations_and_resolved_declarations() {
     ",
     }];
     let bindings = compile_contracts(&idl, &rust).expect("compile fixture");
-    assert_eq!(bindings.len(), 1);
+    assert_eq!(
+        bindings
+            .iter()
+            .filter(|binding| binding.interface != "bindings_strings")
+            .count(),
+        1
+    );
     assert_eq!(bindings[0].interface, "Sample");
     assert_eq!(generated_trait(&bindings[0].rust).replace(' ', ""), quote::quote! {
         pub(crate) trait Sample<'js> {
@@ -533,7 +539,10 @@ fn reflect_attributes_install_without_implementation() {
         text: "#[rquickjs::class] struct Payload; impl<'js> group_generated::Group<'js> for Payload {}",
     }];
     let bindings = compile_contracts(&idl, &rust).expect("compile reflect");
-    let source = squash(&bindings[0].rust);
+    let source: String = bindings
+        .iter()
+        .map(|binding| squash(&binding.rust))
+        .collect();
     for fragment in [
         "ReflectKind::GetBool",
         "ReflectKind::GetString",
@@ -541,7 +550,10 @@ fn reflect_attributes_install_without_implementation() {
         "\"disabled\"",
         "\"label\"",
     ] {
-        assert!(source.contains(&squash(fragment)), "missing {fragment}");
+        assert!(
+            source.contains(&squash(fragment)),
+            "missing {fragment}: {source}"
+        );
     }
 }
 
@@ -571,7 +583,7 @@ fn reflect_conflicts_and_unsupported_shapes() {
         }];
         let bindings = compile_contracts(&idl, &empty).expect("unsupported reflect stays absent");
         assert!(
-            !bindings[0].rust.contains("ReflectBinding"),
+            !bindings[0].rust.contains("ReflectBinding::new("),
             "unexpected reflection for {text}"
         );
     }
@@ -809,7 +821,9 @@ fn reflect_explicit_content_name() {
     }];
     let bindings = compile_contracts(&idl, &rust).expect("compile named reflect");
     assert!(
-        bindings[0].rust.replace(' ', "").contains("\"for\""),
+        bindings
+            .iter()
+            .any(|binding| binding.rust.replace(' ', "").contains("\"for\"")),
         "missing explicit content name"
     );
 }
@@ -878,13 +892,13 @@ fn native_secure_context_resolves_from_every_declaration_site() {
     ",
     }];
     let bindings = compile_contracts(&idl, &rust).expect("compile secure members");
-    let generated = bindings[0].rust.replace(' ', "");
+    let generated = squash(&bindings[0].rust);
     assert_eq!(
-        generated.matches("secure_context:true").count(),
+        generated.matches(",true,").count(),
         2,
         "one gated attribute and one gated operation: {generated}"
     );
-    assert_eq!(generated.matches("secure_context:false").count(), 2);
+    assert_eq!(generated.matches(",false,").count(), 2);
 
     let interface = [Source {
         name: "fixture.idl",
@@ -916,15 +930,15 @@ fn native_secure_context_resolves_from_every_declaration_site() {
             text: "impl<'js> sample_generated::Sample<'js> for Payload { fn get_flag(&self, ctx: &Ctx<'js>) -> Result<bool> { Ok(true) } fn get_open(&self, ctx: &Ctx<'js>) -> Result<bool> { Ok(true) } }",
         }];
         let bindings = compile_contracts(&idl, &scoped_rust).expect("compile scoped secure member");
-        let generated = bindings[0].rust.replace(' ', "");
+        let generated = squash(&bindings[0].rust);
         let table = &generated[generated.find("constMEMBERS").unwrap_or(0)..];
         assert_eq!(
-            generated.matches("secure_context:true").count(),
+            generated.matches(",true,").count(),
             1,
             "scoped member must be gated: {table}"
         );
         assert_eq!(
-            generated.matches("secure_context:false").count(),
+            generated.matches(",false,").count(),
             1,
             "plain member must stay: {table}"
         );
@@ -1142,8 +1156,10 @@ fn a_secure_context_constant_is_gated_where_it_is_installed() {
     let bindings = compile_contracts(&idl, &rust).expect("compile secure constant");
     let source = squash(&bindings[0].rust);
     for fragment in [
-        "CONSTANTS:&[host::Constant]=&[host::Constant{name:\"SECRET\",value:7u16,secure_context:true,},]",
-        "host::Member{name:\"open\",secure_context:false",
+        "CONSTANTS:&[host::Constant]=&[host::Constant::new(host::StrRef::new(",
+        "7u16,true",
+        "host::Member::attribute(host::StrRef::new(",
+        ",false,",
     ] {
         assert!(
             source.contains(&squash(fragment)),
@@ -1167,8 +1183,10 @@ fn an_interface_secure_context_gates_the_interface_not_its_members() {
     let source = squash(&bindings[0].rust);
     for fragment in [
         "if!host::is_secure_context(ctx)?{returnOk(None);}",
-        "host::Member{name:\"open\",secure_context:false",
-        "host::Member{name:\"secret\",secure_context:true",
+        "host::Member::attribute(host::StrRef::new(",
+        ",false,",
+        "host::Member::method(host::StrRef::new(",
+        ",true,",
     ] {
         assert!(
             source.contains(&squash(fragment)),
@@ -1214,7 +1232,10 @@ fn reflected_enumerated_members_are_generated_from_the_table() {
         Some("Sad"),
     )];
     let bindings = compile_contracts_with_reflection(&idl, &rust, &table).expect("compile");
-    let source = squash(&bindings[0].rust);
+    let source: String = bindings
+        .iter()
+        .map(|binding| squash(&binding.rust))
+        .collect();
     assert!(
         !generated_trait(&bindings[0].rust).contains("get_mood"),
         "a generated reflected getter is not a trait method"
@@ -1223,8 +1244,7 @@ fn reflected_enumerated_members_are_generated_from_the_table() {
         "ReflectKind::GetEnumerated",
         "<crate::js::bindings::enumerated::Mood as crate::js::bindings::enumerated::Enumerated>::KEYWORD_STRS",
         "\"mood\"",
-        "missing:Some(crate::js::bindings::enumerated::Mood::Happy.as_keyword(),)",
-        "invalid:Some(crate::js::bindings::enumerated::Mood::Sad.as_keyword(),)",
+        "constSTRINGS:&[&str]=&[crate::js::bindings::enumerated::Mood::Happy.as_keyword(),crate::js::bindings::enumerated::Mood::Sad.as_keyword(),]",
     ] {
         assert!(
             source.contains(&squash(fragment)),
@@ -1240,10 +1260,13 @@ fn reflected_enumerated_members_are_generated_from_the_table() {
         Some("Happy"),
     )];
     let swapped = compile_contracts_with_reflection(&idl, &rust, &swapped).expect("compile");
-    let swapped = squash(&swapped[0].rust);
+    let swapped: String = swapped
+        .iter()
+        .map(|binding| squash(&binding.rust))
+        .collect();
     assert!(
         swapped.contains(&squash(
-            "missing:Some(crate::js::bindings::enumerated::Mood::Sad.as_keyword(),)"
+            "constSTRINGS:&[&str]=&[crate::js::bindings::enumerated::Mood::Sad.as_keyword(),crate::js::bindings::enumerated::Mood::Happy.as_keyword(),]"
         )),
         "the table's missing default is the one emitted: {swapped}"
     );

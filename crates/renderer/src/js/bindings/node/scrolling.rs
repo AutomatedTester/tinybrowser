@@ -287,19 +287,19 @@ pub(crate) fn install(ctx: &Ctx<'_>) -> Result<()> {
     let bridge = crate::js::bridge::object(ctx)?;
     bridge.set(
         "__tb_viewport_scroll",
-        rquickjs::prelude::Func::from(viewport_scroll_offset),
+        crate::js::host_fn::function(bridge.ctx(), 0, wrap_viewport_scroll_offset)?,
     )?;
     bridge.set(
         "__tb_scroll_viewport",
-        rquickjs::prelude::Func::from(scroll_viewport),
+        crate::js::host_fn::function(bridge.ctx(), 3, wrap_scroll_viewport)?,
     )?;
     bridge.set(
         "__tb_element_scroll_position",
-        rquickjs::prelude::Func::from(host_element_scroll_position),
+        crate::js::host_fn::function(bridge.ctx(), 2, wrap_host_element_scroll_position)?,
     )?;
     bridge.set(
         "__tb_scroll_element",
-        rquickjs::prelude::Func::from(host_scroll_element),
+        crate::js::host_fn::function(bridge.ctx(), 4, wrap_host_scroll_element)?,
     )?;
     Ok(())
 }
@@ -361,3 +361,8 @@ fn host_scroll_element<'js>(ctx: Ctx<'js>, element: Value<'js>, x: f64, y: f64, 
     let behavior = scroll_behavior(&behavior);
     element_scroll(&ctx, id, x, y, behavior);
 }
+
+crate::js::host_fn::host_fn!(wrap_viewport_scroll_offset = viewport_scroll_offset(ctx, ) -> Vec<f64>);
+crate::js::host_fn::host_fn!(wrap_scroll_viewport = scroll_viewport(ctx, x: f64, y: f64, behavior: String) -> ());
+crate::js::host_fn::host_fn!(wrap_host_element_scroll_position = host_element_scroll_position(ctx, element: Value<'js>, vertical: bool) -> f64);
+crate::js::host_fn::host_fn!(wrap_host_scroll_element = host_scroll_element(ctx, element: Value<'js>, x: f64, y: f64, behavior: String) -> ());

@@ -15,7 +15,7 @@ pub(crate) use state::{
 use rquickjs::atom::PredefinedAtom;
 use rquickjs::function::This;
 use rquickjs::object::{Accessor, Property};
-use rquickjs::prelude::{Func, Opt, Rest};
+use rquickjs::prelude::{Opt, Rest};
 use rquickjs::{
     Array, Class, Coerced, Ctx, Exception, FromJs, Function, Object, Result, TypedArray, Value,
 };
@@ -161,34 +161,37 @@ pub(crate) fn offscreen_canvas_id<'js>(
 
 pub(crate) fn install(ctx: &Ctx<'_>) -> Result<()> {
     let host = crate::js::bridge::object(ctx)?;
-    host.set("__tbOffscreenCanvasNew", Func::from(offscreen_canvas_new))?;
+    host.set(
+        "__tbOffscreenCanvasNew",
+        crate::js::host_fn::function(host.ctx(), 2, wrap_offscreen_canvas_new)?,
+    )?;
     host.set(
         "__tbOffscreenCanvasWidth",
-        Func::from(offscreen_canvas_width),
+        crate::js::host_fn::function(host.ctx(), 1, wrap_offscreen_canvas_width)?,
     )?;
     host.set(
         "__tbOffscreenCanvasHeight",
-        Func::from(offscreen_canvas_height),
+        crate::js::host_fn::function(host.ctx(), 1, wrap_offscreen_canvas_height)?,
     )?;
     host.set(
         "__tbOffscreenCanvasSetWidth",
-        Func::from(offscreen_canvas_set_width),
+        crate::js::host_fn::function(host.ctx(), 2, wrap_offscreen_canvas_set_width)?,
     )?;
     host.set(
         "__tbOffscreenCanvasSetHeight",
-        Func::from(offscreen_canvas_set_height),
+        crate::js::host_fn::function(host.ctx(), 2, wrap_offscreen_canvas_set_height)?,
     )?;
     host.set(
         "__tbOffscreenCanvasContext",
-        Func::from(offscreen_canvas_context),
+        crate::js::host_fn::function(host.ctx(), 1, wrap_offscreen_canvas_context)?,
     )?;
     host.set(
         "__tbOffscreenCanvasTransferToImageBitmap",
-        Func::from(offscreen_transfer_to_image_bitmap),
+        crate::js::host_fn::function(host.ctx(), 1, wrap_offscreen_transfer_to_image_bitmap)?,
     )?;
     host.set(
         "__tbOffscreenCanvasDetach",
-        Func::from(offscreen_canvas_detach),
+        crate::js::host_fn::function(host.ctx(), 1, wrap_offscreen_canvas_detach)?,
     )?;
     let ctor = Function::new(ctx.clone(), || {})?;
     let prototype = Object::new(ctx.clone())?;
@@ -201,8 +204,14 @@ pub(crate) fn install(ctx: &Ctx<'_>) -> Result<()> {
     install_image_data(ctx)?;
     install_image_bitmap(ctx)?;
     let host = crate::js::bridge::object(ctx)?;
-    host.set("__tbImageBitmapPixels", Func::from(image_bitmap_pixels))?;
-    host.set("__tbImageBitmapFrom", Func::from(image_bitmap_from))?;
+    host.set(
+        "__tbImageBitmapPixels",
+        crate::js::host_fn::function(host.ctx(), 1, wrap_image_bitmap_pixels)?,
+    )?;
+    host.set(
+        "__tbImageBitmapFrom",
+        crate::js::host_fn::function(host.ctx(), 4, wrap_image_bitmap_from)?,
+    )?;
     Ok(())
 }
 
@@ -361,9 +370,15 @@ fn install_gradient_objects(ctx: &Ctx<'_>) -> Result<()> {
     for name in ["CanvasGradient", "CanvasPattern"] {
         let prototype = Object::new(ctx.clone())?;
         if name == "CanvasGradient" {
-            prototype.set("addColorStop", Func::from(add_color_stop))?;
+            prototype.set(
+                "addColorStop",
+                crate::js::host_fn::function(prototype.ctx(), 2, wrap_add_color_stop)?,
+            )?;
         } else {
-            prototype.set("setTransform", Func::from(set_pattern_transform))?;
+            prototype.set(
+                "setTransform",
+                crate::js::host_fn::function(prototype.ctx(), 1, wrap_set_pattern_transform)?,
+            )?;
         }
         let ctor = Function::new(ctx.clone(), || {})?;
         ctor.set("prototype", prototype.clone())?;
@@ -400,10 +415,22 @@ fn install_text_metrics_objects(ctx: &Ctx<'_>) -> Result<()> {
     ] {
         metrics.prop(name, Accessor::from(getter))?;
     }
-    metrics.set("getTextClusters", Func::from(get_text_clusters))?;
-    metrics.set("getActualBoundingBox", Func::from(get_actual_bounding_box))?;
-    metrics.set("getSelectionRects", Func::from(get_selection_rects))?;
-    metrics.set("getIndexFromOffset", Func::from(get_index_from_offset))?;
+    metrics.set(
+        "getTextClusters",
+        crate::js::host_fn::function(metrics.ctx(), 0, wrap_get_text_clusters)?,
+    )?;
+    metrics.set(
+        "getActualBoundingBox",
+        crate::js::host_fn::function(metrics.ctx(), 0, wrap_get_actual_bounding_box)?,
+    )?;
+    metrics.set(
+        "getSelectionRects",
+        crate::js::host_fn::function(metrics.ctx(), 0, wrap_get_selection_rects)?,
+    )?;
+    metrics.set(
+        "getIndexFromOffset",
+        crate::js::host_fn::function(metrics.ctx(), 1, wrap_get_index_from_offset)?,
+    )?;
 
     let cluster = Object::new(ctx.clone())?;
     cluster.prop("begin", Accessor::from(cluster_begin))?;
@@ -2374,7 +2401,10 @@ fn install_image_bitmap(ctx: &Ctx<'_>) -> Result<()> {
         "height",
         Accessor::new(image_bitmap_height, image_data_read_only),
     )?;
-    prototype.prop("close", Func::from(image_bitmap_close))?;
+    prototype.prop(
+        "close",
+        crate::js::host_fn::function(prototype.ctx(), 0, wrap_image_bitmap_close)?,
+    )?;
     // https://html.spec.whatwg.org/multipage/canvas.html#imagebitmap
     prototype.prop(
         PredefinedAtom::SymbolToStringTag,
@@ -2386,11 +2416,11 @@ fn install_image_bitmap(ctx: &Ctx<'_>) -> Result<()> {
     let host = crate::js::bridge::object(ctx)?;
     host.set(
         "createImageBitmapDecode",
-        Func::from(create_image_bitmap_decode),
+        crate::js::host_fn::function(host.ctx(), 1, wrap_create_image_bitmap_decode)?,
     )?;
     host.set(
         "createImageBitmapFromSource",
-        Func::from(create_image_bitmap_from_source),
+        crate::js::host_fn::function(host.ctx(), 1, wrap_create_image_bitmap_from_source)?,
     )?;
     Ok(())
 }
@@ -4504,3 +4534,23 @@ mod tests {
         assert!(cache.entries.len() <= MAX_SVG_RASTER_ENTRIES);
     }
 }
+
+crate::js::host_fn::host_fn!(wrap_offscreen_canvas_new = offscreen_canvas_new(ctx, width: f64, height: f64) -> try f64);
+crate::js::host_fn::host_fn!(wrap_offscreen_canvas_width = offscreen_canvas_width(ctx, raw: f64) -> try u32);
+crate::js::host_fn::host_fn!(wrap_offscreen_canvas_height = offscreen_canvas_height(ctx, raw: f64) -> try u32);
+crate::js::host_fn::host_fn!(wrap_offscreen_canvas_set_width = offscreen_canvas_set_width(ctx, raw: f64, value: f64) -> try ());
+crate::js::host_fn::host_fn!(wrap_offscreen_canvas_set_height = offscreen_canvas_set_height(ctx, raw: f64, value: f64) -> try ());
+crate::js::host_fn::host_fn!(wrap_offscreen_canvas_context = offscreen_canvas_context(ctx, raw: f64, options: Opt<Value<'js>>) -> try Value<'js>);
+crate::js::host_fn::host_fn!(wrap_offscreen_transfer_to_image_bitmap = offscreen_transfer_to_image_bitmap(ctx, raw: f64) -> try Value<'_>);
+crate::js::host_fn::host_fn!(wrap_offscreen_canvas_detach = offscreen_canvas_detach(ctx, raw: f64) -> try ());
+crate::js::host_fn::host_fn!(wrap_image_bitmap_pixels = image_bitmap_pixels(ctx, image: Value<'js>) -> try Value<'js>);
+crate::js::host_fn::host_fn!(wrap_image_bitmap_from = image_bitmap_from(ctx, width: u32, height: u32, origin_clean: bool, data: Value<'js>) -> try Value<'js>);
+crate::js::host_fn::host_fn!(wrap_add_color_stop = add_color_stop(this: This<Object<'_>>, offset: Coerced<f64>, color: CanvasString) -> try ());
+crate::js::host_fn::host_fn!(wrap_set_pattern_transform = set_pattern_transform(this: This<Object<'js>>, matrix: Value<'js>) -> try ());
+crate::js::host_fn::host_fn!(wrap_get_text_clusters = get_text_clusters(this: This<Object<'js>>, args: rquickjs::function::Rest<Value<'js>>) -> try Array<'js>);
+crate::js::host_fn::host_fn!(wrap_get_actual_bounding_box = get_actual_bounding_box(this: This<Object<'js>>, args: rquickjs::function::Rest<Value<'js>>) -> try Value<'js>);
+crate::js::host_fn::host_fn!(wrap_get_selection_rects = get_selection_rects(this: This<Object<'js>>, args: rquickjs::function::Rest<Value<'js>>) -> try Array<'js>);
+crate::js::host_fn::host_fn!(wrap_get_index_from_offset = get_index_from_offset(this: This<Object<'_>>, offset: Coerced<f64>) -> try u32);
+crate::js::host_fn::host_fn!(wrap_image_bitmap_close = image_bitmap_close(this: This<Object<'_>>) -> try ());
+crate::js::host_fn::host_fn!(wrap_create_image_bitmap_decode = create_image_bitmap_decode(ctx, bytes: Value<'js>, options: Opt<Value<'js>>) -> try Value<'js>);
+crate::js::host_fn::host_fn!(wrap_create_image_bitmap_from_source = create_image_bitmap_from_source(ctx, source: Value<'js>, options: Opt<Value<'js>>) -> try Value<'js>);

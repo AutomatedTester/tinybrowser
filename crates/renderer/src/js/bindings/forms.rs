@@ -25,126 +25,144 @@ fn optional<'js, T: IntoJs<'js>>(value: Option<T>, ctx: &Ctx<'js>) -> Result<Val
 pub(super) fn install(_ctx: &Ctx<'_>, globals: &Object<'_>) -> Result<()> {
     globals.set(
         "__tbFormEntries",
-        rquickjs::prelude::Func::from(form_entries),
+        crate::js::host_fn::function(globals.ctx(), 1, wrap_form_entries)?,
     )?;
     globals.set(
         "__tbFormNavigate",
-        rquickjs::prelude::Func::from(form_navigate),
+        crate::js::host_fn::function(globals.ctx(), 6, wrap_form_navigate)?,
     )?;
-    globals.set("__tbFormPlan", rquickjs::prelude::Func::from(form_plan))?;
+    globals.set(
+        "__tbFormPlan",
+        crate::js::host_fn::function(globals.ctx(), 1, wrap_form_plan)?,
+    )?;
     globals.set(
         "__tbSetInputFiles",
-        rquickjs::prelude::Func::from(set_input_files),
+        crate::js::host_fn::function(globals.ctx(), 2, wrap_set_input_files)?,
     )?;
     globals.set(
         "__tbInputFileList",
-        rquickjs::prelude::Func::from(input_file_list),
+        crate::js::host_fn::function(globals.ctx(), 1, wrap_input_file_list)?,
     )?;
     globals.set(
         "__tbInputFileObjects",
-        rquickjs::prelude::Func::from(input_file_objects),
+        crate::js::host_fn::function(globals.ctx(), 1, wrap_input_file_objects)?,
     )?;
     globals.set(
         "__tbEncodeFormBytes",
-        rquickjs::prelude::Func::from(encode_form_bytes_js),
+        crate::js::host_fn::function(globals.ctx(), 2, wrap_encode_form_bytes_js)?,
     )?;
     globals.set(
         "__tbUrlEncodeForm",
-        rquickjs::prelude::Func::from(|text: String, label: String| urlencode_form(&text, &label)),
+        crate::js::host_fn::function(globals.ctx(), 2, wrap_urlencode)?,
     )?;
     globals.set(
         "__tbSetOptionSelectedness",
-        rquickjs::prelude::Func::from(store_option_selectedness),
+        crate::js::host_fn::function(globals.ctx(), 2, wrap_store_option_selectedness)?,
     )?;
     globals.set(
         "__tbFormCanSubmit",
-        rquickjs::prelude::Func::from(form_can_submit),
+        crate::js::host_fn::function(globals.ctx(), 1, wrap_form_can_submit)?,
     )?;
     globals.set(
         "__tbFireSubmitEvent",
-        rquickjs::prelude::Func::from(fire_submit_event_js),
+        crate::js::host_fn::function(globals.ctx(), 2, wrap_fire_submit_event_js)?,
     )?;
     globals.set(
         "__tbSameOriginWithTop",
-        rquickjs::prelude::Func::from(same_origin_with_top),
+        crate::js::host_fn::function(globals.ctx(), 0, wrap_same_origin_with_top)?,
     )?;
-    globals.set("__tbParseFloat", rquickjs::prelude::Func::from(parse_float))?;
+    globals.set(
+        "__tbParseFloat",
+        crate::js::host_fn::function(globals.ctx(), 1, wrap_parse_float)?,
+    )?;
     globals.set(
         "__tbParseNonNegativeInteger",
-        rquickjs::prelude::Func::from(parse_non_negative_integer_js),
+        crate::js::host_fn::function(globals.ctx(), 1, wrap_parse_non_negative_integer_js)?,
     )?;
     globals.set(
         "__tbValueInUnits",
-        rquickjs::prelude::Func::from(value_in_units_js),
+        crate::js::host_fn::function(globals.ctx(), 2, wrap_value_in_units_js)?,
     )?;
     globals.set(
         "__tbValueAsNumber",
-        rquickjs::prelude::Func::from(value_as_number_js),
+        crate::js::host_fn::function(globals.ctx(), 2, wrap_value_as_number_js)?,
     )?;
     globals.set(
         "__tbStepMismatch",
-        rquickjs::prelude::Func::from(step_mismatch_js),
+        crate::js::host_fn::function(globals.ctx(), 1, wrap_step_mismatch_js)?,
     )?;
     globals.set(
         "__tbDecimalScale",
-        rquickjs::prelude::Func::from(decimal_scale_js),
+        crate::js::host_fn::function(globals.ctx(), 1, wrap_decimal_scale_js)?,
     )?;
     globals.set(
         "__tbDefaultStep",
-        rquickjs::prelude::Func::from(default_step_js),
+        crate::js::host_fn::function(globals.ctx(), 1, wrap_default_step_js)?,
     )?;
     globals.set(
         "__tbNumberBufferState",
-        rquickjs::prelude::Func::from(number_buffer_state_js),
+        crate::js::host_fn::function(globals.ctx(), 1, wrap_number_buffer_state_js)?,
     )?;
     install_control_state(globals)?;
     Ok(())
 }
 
 fn install_control_state(globals: &Object<'_>) -> Result<()> {
-    globals.set("__tbUserEdited", rquickjs::prelude::Func::from(user_edited))?;
+    globals.set(
+        "__tbUserEdited",
+        crate::js::host_fn::function(globals.ctx(), 1, wrap_user_edited)?,
+    )?;
     globals.set(
         "__tbMarkUserEdited",
-        rquickjs::prelude::Func::from(mark_user_edited),
+        crate::js::host_fn::function(globals.ctx(), 1, wrap_mark_user_edited)?,
     )?;
-    globals.set("__tbBadInput", rquickjs::prelude::Func::from(bad_input))?;
+    globals.set(
+        "__tbBadInput",
+        crate::js::host_fn::function(globals.ctx(), 1, wrap_bad_input)?,
+    )?;
     globals.set(
         "__tbSetBadInput",
-        rquickjs::prelude::Func::from(set_bad_input),
+        crate::js::host_fn::function(globals.ctx(), 2, wrap_set_bad_input)?,
     )?;
     globals.set(
         "__tbCustomValidity",
-        rquickjs::prelude::Func::from(custom_validity),
+        crate::js::host_fn::function(globals.ctx(), 1, wrap_custom_validity)?,
     )?;
     globals.set(
         "__tbSetCustomValidity",
-        rquickjs::prelude::Func::from(set_custom_validity),
+        crate::js::host_fn::function(globals.ctx(), 2, wrap_set_custom_validity)?,
     )?;
     globals.set(
         "__tbNumberBuffer",
-        rquickjs::prelude::Func::from(number_buffer),
+        crate::js::host_fn::function(globals.ctx(), 1, wrap_number_buffer)?,
     )?;
     globals.set(
         "__tbSetNumberBuffer",
-        rquickjs::prelude::Func::from(set_number_buffer),
+        crate::js::host_fn::function(globals.ctx(), 2, wrap_set_number_buffer)?,
     )?;
-    globals.set("__tbCaret", rquickjs::prelude::Func::from(caret))?;
-    globals.set("__tbSetCaret", rquickjs::prelude::Func::from(set_caret))?;
+    globals.set(
+        "__tbCaret",
+        crate::js::host_fn::function(globals.ctx(), 1, wrap_caret)?,
+    )?;
+    globals.set(
+        "__tbSetCaret",
+        crate::js::host_fn::function(globals.ctx(), 2, wrap_set_caret)?,
+    )?;
     globals.set(
         "__tbOutputValueMode",
-        rquickjs::prelude::Func::from(output_value_mode),
+        crate::js::host_fn::function(globals.ctx(), 1, wrap_output_value_mode)?,
     )?;
     globals.set(
         "__tbSetOutputValueMode",
-        rquickjs::prelude::Func::from(set_output_value_mode),
+        crate::js::host_fn::function(globals.ctx(), 2, wrap_set_output_value_mode)?,
     )?;
     globals.set(
         "__tbOutputDefaultValue",
-        rquickjs::prelude::Func::from(output_default_value),
+        crate::js::host_fn::function(globals.ctx(), 1, wrap_output_default_value)?,
     )?;
     globals.set(
         "__tbSetOutputDefaultValue",
-        rquickjs::prelude::Func::from(set_output_default_value),
+        crate::js::host_fn::function(globals.ctx(), 2, wrap_set_output_default_value)?,
     )?;
     Ok(())
 }
@@ -646,3 +664,41 @@ pub(super) fn form_navigate<'js>(
     world_rc.borrow_mut().queue_frame_navigation(navigation);
     Ok(())
 }
+
+crate::js::host_fn::host_fn!(wrap_form_entries = form_entries(ctx, form: Value<'js>, submitter: Opt<Value<'js>>) -> try Array<'js>);
+crate::js::host_fn::host_fn!(wrap_form_navigate = form_navigate(ctx, url: String, target: String, method: String, body: TypedArray<'js, u8>, content_type: Option<String>, form: Value<'js>) -> try ());
+crate::js::host_fn::host_fn!(wrap_form_plan = form_plan(ctx, form: Value<'js>, submitter: Opt<Value<'js>>) -> try Value<'js>);
+crate::js::host_fn::host_fn!(wrap_set_input_files = set_input_files(ctx, element: Value<'js>, files: Value<'js>) -> try ());
+crate::js::host_fn::host_fn!(wrap_input_file_list = input_file_list(ctx, element: Value<'js>) -> try Value<'js>);
+crate::js::host_fn::host_fn!(wrap_input_file_objects = input_file_objects(ctx, element: Value<'js>) -> try Array<'js>);
+crate::js::host_fn::host_fn!(wrap_encode_form_bytes_js = encode_form_bytes_js(ctx, text: String, label: String) -> try TypedArray<'_, u8>);
+crate::js::host_fn::host_fn!(wrap_store_option_selectedness = store_option_selectedness(ctx, element: Value<'js>, selected: bool) -> try ());
+crate::js::host_fn::host_fn!(wrap_form_can_submit = form_can_submit(ctx, form: Value<'js>) -> bool);
+crate::js::host_fn::host_fn!(wrap_fire_submit_event_js = fire_submit_event_js(ctx, form: Value<'js>, event: Value<'js>) -> try bool);
+crate::js::host_fn::host_fn!(wrap_same_origin_with_top = same_origin_with_top(ctx, ) -> try bool);
+crate::js::host_fn::host_fn!(wrap_parse_float = parse_float(ctx, value: String) -> try Value<'_>);
+crate::js::host_fn::host_fn!(wrap_parse_non_negative_integer_js = parse_non_negative_integer_js(ctx, value: String) -> try Value<'_>);
+crate::js::host_fn::host_fn!(wrap_value_in_units_js = value_in_units_js(ctx, type_name: String, text: String) -> try Value<'_>);
+crate::js::host_fn::host_fn!(wrap_value_as_number_js = value_as_number_js(ctx, type_name: String, text: String) -> try Value<'_>);
+crate::js::host_fn::host_fn!(wrap_step_mismatch_js = step_mismatch_js(ctx, element: Value<'js>) -> try bool);
+crate::js::host_fn::host_fn!(wrap_decimal_scale_js = decimal_scale_js(ctx, value: String) -> try Value<'_>);
+crate::js::host_fn::host_fn!(wrap_default_step_js = default_step_js(ctx, type_name: String) -> try Value<'_>);
+crate::js::host_fn::host_fn!(wrap_number_buffer_state_js = number_buffer_state_js(text: String) -> u8);
+crate::js::host_fn::host_fn!(wrap_user_edited = user_edited(ctx, element: Value<'js>) -> bool);
+crate::js::host_fn::host_fn!(wrap_mark_user_edited = mark_user_edited(ctx, element: Value<'js>) -> ());
+crate::js::host_fn::host_fn!(wrap_bad_input = bad_input(ctx, element: Value<'js>) -> bool);
+crate::js::host_fn::host_fn!(wrap_set_bad_input = set_bad_input(ctx, element: Value<'js>, value: bool) -> ());
+crate::js::host_fn::host_fn!(wrap_custom_validity = custom_validity(ctx, element: Value<'js>) -> try Value<'js>);
+crate::js::host_fn::host_fn!(wrap_set_custom_validity = set_custom_validity(ctx, element: Value<'js>, message: rquickjs::String<'js>) -> ());
+crate::js::host_fn::host_fn!(wrap_number_buffer = number_buffer(ctx, element: Value<'js>) -> try Value<'js>);
+crate::js::host_fn::host_fn!(wrap_set_number_buffer = set_number_buffer(ctx, element: Value<'js>, value: String) -> ());
+crate::js::host_fn::host_fn!(wrap_caret = caret(ctx, element: Value<'js>) -> try Value<'js>);
+crate::js::host_fn::host_fn!(wrap_set_caret = set_caret(ctx, element: Value<'js>, position: u32) -> ());
+crate::js::host_fn::host_fn!(wrap_output_value_mode = output_value_mode(ctx, element: Value<'js>) -> bool);
+crate::js::host_fn::host_fn!(wrap_set_output_value_mode = set_output_value_mode(ctx, element: Value<'js>, value: bool) -> ());
+crate::js::host_fn::host_fn!(wrap_output_default_value = output_default_value(ctx, element: Value<'js>) -> try Value<'js>);
+crate::js::host_fn::host_fn!(wrap_set_output_default_value = set_output_default_value(ctx, element: Value<'js>, value: rquickjs::String<'js>) -> ());
+fn urlencode(text: String, label: String) -> String {
+    urlencode_form(&text, &label)
+}
+crate::js::host_fn::host_fn!(wrap_urlencode = urlencode(text: String, label: String) -> String);

@@ -1,6 +1,6 @@
 // https://html.spec.whatwg.org/multipage/links.html#url-decomposition-idl-attributes
 
-use rquickjs::{Ctx, Result, prelude::Func};
+use rquickjs::{Ctx, Result};
 
 use std::borrow::Cow;
 use std::fmt::Write as _;
@@ -19,28 +19,52 @@ const SEARCH: u32 = 7;
 const HASH: u32 = 8;
 
 pub(super) fn install(ctx: &Ctx<'_>) -> Result<()> {
-    super::bridge::object(ctx)?.set(
+    let bridge = super::bridge::object(ctx)?;
+    bridge.set(
         "__tbUrlParts",
-        Func::from(|spec: String, base: String, label: String| parts(&spec, &base, &label)),
+        crate::js::host_fn::function(ctx, 3, wrap_url_parts)?,
     )?;
-    super::bridge::object(ctx)?.set(
+    bridge.set(
         "__tbUrlSetPart",
-        Func::from(
-            |spec: String, base: String, part: u32, value: String, label: String| {
-                set_part(&spec, &base, part, &value, &label)
-            },
-        ),
+        crate::js::host_fn::function(ctx, 5, wrap_url_set_part)?,
     )?;
-    super::bridge::object(ctx)?.set(
+    bridge.set(
         "__tbParseParams",
-        Func::from(|input: String| parse_params(&input)),
+        crate::js::host_fn::function(ctx, 1, wrap_url_parse_params)?,
     )?;
-    super::bridge::object(ctx)?.set(
+    bridge.set(
         "__tbSerializeParams",
-        Func::from(|pairs: Vec<Vec<String>>| serialize_params(&pairs)),
+        crate::js::host_fn::function(ctx, 1, wrap_url_serialize_params)?,
     )?;
     Ok(())
 }
+
+fn url_parts(spec: String, base: String, label: String) -> Option<Vec<String>> {
+    parts(&spec, &base, &label)
+}
+
+fn url_set_part(
+    spec: String,
+    base: String,
+    part: u32,
+    value: String,
+    label: String,
+) -> Option<String> {
+    set_part(&spec, &base, part, &value, &label)
+}
+
+fn url_parse_params(input: String) -> Vec<Vec<String>> {
+    parse_params(&input)
+}
+
+fn url_serialize_params(pairs: Vec<Vec<String>>) -> String {
+    serialize_params(&pairs)
+}
+
+crate::js::host_fn::host_fn!(wrap_url_parts = url_parts(spec: String, base: String, label: String) -> Option<Vec<String>>);
+crate::js::host_fn::host_fn!(wrap_url_set_part = url_set_part(spec: String, base: String, part: u32, value: String, label: String) -> Option<String>);
+crate::js::host_fn::host_fn!(wrap_url_parse_params = url_parse_params(input: String) -> Vec<Vec<String>>);
+crate::js::host_fn::host_fn!(wrap_url_serialize_params = url_serialize_params(pairs: Vec<Vec<String>>) -> String);
 
 // https://url.spec.whatwg.org/#concept-urlencoded-parser
 fn parse_params(input: &str) -> Vec<Vec<String>> {

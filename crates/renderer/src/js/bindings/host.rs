@@ -13,35 +13,182 @@ pub(crate) use crate::js::world::NodeReference;
 pub(crate) type Dispatch = for<'a, 'js> fn(Operation, &Params<'a, 'js>) -> Result<Value<'js>>;
 
 #[derive(Clone, Copy)]
-pub(crate) struct Operation(usize);
+pub(crate) struct Operation(u16);
 
 impl Operation {
-    pub(crate) const fn new(index: usize) -> Self {
+    pub(crate) const fn new(index: u16) -> Self {
         Self(index)
     }
 
-    pub(crate) const fn index(self) -> usize {
-        self.0
+    pub(crate) fn index(self) -> usize {
+        usize::from(self.0)
     }
 }
 
+#[repr(transparent)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StrRef(u32);
+
+impl StrRef {
+    const OFFSET_MASK: u32 = 0x00FF_FFFF;
+    const LEN_SHIFT: u32 = 24;
+
+    pub(crate) const fn new(offset: u32, len: u8) -> Self {
+        Self(offset | (len as u32) << Self::LEN_SHIFT)
+    }
+
+    pub(crate) fn get(self) -> &'static str {
+        let offset = usize::try_from(self.0 & Self::OFFSET_MASK).unwrap_or(usize::MAX);
+        let len = usize::try_from(self.0 >> Self::LEN_SHIFT).unwrap_or(0);
+        crate::js::bindings::STRINGS
+            .get(offset..offset + len)
+            .unwrap_or_default()
+    }
+}
+
+#[repr(C)]
 pub(crate) struct Member {
-    pub(crate) name: &'static str,
+    name: StrRef,
+    flags: u8,
+    first: u16,
+    second: u16,
+}
+
+impl Member {
+    const SECURE_CONTEXT: u8 = 1 << 0;
+    const METHOD: u8 = 1 << 1;
+    const NO_SETTER: u16 = u16::MAX;
+
+    pub(crate) const fn attribute(
+        name: StrRef,
+        secure_context: bool,
+        getter: AccessorTarget,
+        setter: Option<AccessorTarget>,
+    ) -> Self {
+        Self {
+            name,
+            flags: if secure_context {
+                Self::SECURE_CONTEXT
+            } else {
+                0
+            },
+            first: getter.code(),
+            second: match setter {
+                Some(setter) => setter.code(),
+                None => Self::NO_SETTER,
+            },
+        }
+    }
+
+    pub(crate) const fn method(
+        name: StrRef,
+        secure_context: bool,
+        operation: Operation,
+        length: u16,
+    ) -> Self {
+        Self {
+            name,
+            flags: Self::METHOD
+                | if secure_context {
+                    Self::SECURE_CONTEXT
+                } else {
+                    0
+                },
+            first: operation.0,
+            second: length,
+        }
+    }
+
+    pub(crate) fn name(&self) -> &'static str {
+        self.name.get()
+    }
+
     // https://webidl.spec.whatwg.org/#SecureContext
-    pub(crate) secure_context: bool,
-    pub(crate) kind: MemberKind,
+    pub(crate) fn secure_context(&self) -> bool {
+        self.flags & Self::SECURE_CONTEXT != 0
+    }
+
+    pub(crate) fn kind(&self) -> MemberKind {
+        if self.flags & Self::METHOD != 0 {
+            return MemberKind::Method {
+                operation: Operation(self.first),
+                length: usize::from(self.second),
+            };
+        }
+        MemberKind::Attribute {
+            getter: AccessorTarget::from_code(self.first),
+            setter: (self.second != Self::NO_SETTER)
+                .then(|| AccessorTarget::from_code(self.second)),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
 pub(crate) enum AccessorTarget {
     Operation(Operation),
-    Reflect(&'static ReflectBinding),
+    Reflect(u16),
 }
 
+impl AccessorTarget {
+    const REFLECT: u16 = 1 << 15;
+
+    const fn code(self) -> u16 {
+        match self {
+            Self::Operation(operation) => operation.0,
+            Self::Reflect(index) => index | Self::REFLECT,
+        }
+    }
+
+    const fn from_code(code: u16) -> Self {
+        if code & Self::REFLECT == 0 {
+            Self::Operation(Operation(code))
+        } else {
+            Self::Reflect(code & !Self::REFLECT)
+        }
+    }
+}
+
+#[repr(C)]
 pub(crate) struct ReflectBinding {
-    pub(crate) interface: &'static str,
-    pub(crate) content: &'static str,
-    pub(crate) kind: ReflectKind,
+    interface: StrRef,
+    content: StrRef,
+    kind: ReflectKind,
+}
+
+impl ReflectBinding {
+    pub(crate) const fn new(interface: StrRef, content: StrRef, kind: ReflectKind) -> Self {
+        Self {
+            interface,
+            content,
+            kind,
+        }
+    }
+
+    fn interface(&self) -> &'static str {
+        self.interface.get()
+    }
+
+    fn content(&self) -> &'static str {
+        self.content.get()
+    }
+}
+
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+pub(crate) struct OptIndex(u16);
+
+impl OptIndex {
+    pub(crate) const fn none() -> Self {
+        Self(u16::MAX)
+    }
+
+    pub(crate) const fn new(index: u16) -> Self {
+        Self(index)
+    }
+
+    pub(crate) fn get(self) -> Option<u16> {
+        (self.0 != u16::MAX).then_some(self.0)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -50,9 +197,9 @@ pub(crate) enum ReflectKind {
     GetBool,
     GetUrl,
     GetEnumerated {
-        keywords: &'static [&'static str],
-        missing: Option<&'static str>,
-        invalid: Option<&'static str>,
+        keywords: u16,
+        missing: OptIndex,
+        invalid: OptIndex,
         nullable: bool,
     },
     SetString {
@@ -92,11 +239,140 @@ pub(crate) enum MemberKind {
     },
 }
 
+#[repr(C)]
 pub(crate) struct Constant {
-    pub(crate) name: &'static str,
-    pub(crate) value: u16,
+    name: StrRef,
+    value: u16,
+    flags: u8,
+}
+
+impl Constant {
+    const SECURE_CONTEXT: u8 = 1 << 0;
+
+    pub(crate) const fn new(name: StrRef, value: u16, secure_context: bool) -> Self {
+        Self {
+            name,
+            value,
+            flags: if secure_context {
+                Self::SECURE_CONTEXT
+            } else {
+                0
+            },
+        }
+    }
+
+    pub(crate) fn name(&self) -> &'static str {
+        self.name.get()
+    }
+
+    pub(crate) fn value(&self) -> u16 {
+        self.value
+    }
+
     // https://webidl.spec.whatwg.org/#SecureContext
-    pub(crate) secure_context: bool,
+    pub(crate) fn secure_context(&self) -> bool {
+        self.flags & Self::SECURE_CONTEXT != 0
+    }
+}
+
+pub(crate) struct Interface {
+    pub(crate) name: &'static str,
+    pub(crate) members: &'static [Member],
+    pub(crate) constants: &'static [Constant],
+    pub(crate) reflects: &'static [ReflectBinding],
+    pub(crate) keywords: &'static [&'static [&'static str]],
+    pub(crate) strings: &'static [&'static str],
+}
+
+#[cfg(test)]
+thread_local! {
+    static REGISTERED_TABLES: std::cell::RefCell<Vec<&'static Interface>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn register_table(table: &'static Interface) {
+    #[cfg(test)]
+    REGISTERED_TABLES.with(|tables| {
+        let mut tables = tables.borrow_mut();
+        if !tables.iter().any(|existing| std::ptr::eq(*existing, table)) {
+            tables.push(table);
+        }
+    });
+    #[cfg(not(test))]
+    let _ = table;
+}
+
+#[cfg(test)]
+pub(crate) fn validate_registered_tables(expected: usize) {
+    REGISTERED_TABLES.with(|tables| {
+        let tables = tables.borrow();
+        assert_eq!(
+            tables.len(),
+            expected,
+            "every generated interface table must be installed"
+        );
+        for table in tables.iter().copied() {
+            assert!(!table.name.is_empty(), "empty interface name");
+            for member in table.members {
+                let name = member.name();
+                assert!(!name.is_empty(), "empty member name in {}", table.name);
+                match member.kind() {
+                    MemberKind::Attribute { getter, setter } => {
+                        validate_accessor(table, getter);
+                        if let Some(setter) = setter {
+                            validate_accessor(table, setter);
+                        }
+                    }
+                    MemberKind::Method { .. } => {}
+                }
+            }
+            for constant in table.constants {
+                assert!(
+                    !constant.name().is_empty(),
+                    "empty constant name in {}",
+                    table.name
+                );
+            }
+            for binding in table.reflects {
+                assert!(
+                    !binding.interface().is_empty() && !binding.content().is_empty(),
+                    "empty reflection string in {}",
+                    table.name
+                );
+                if let ReflectKind::GetEnumerated {
+                    keywords,
+                    missing,
+                    invalid,
+                    ..
+                } = binding.kind
+                {
+                    assert!(
+                        usize::from(keywords) < table.keywords.len(),
+                        "keyword list out of bounds in {}",
+                        table.name
+                    );
+                    for index in [missing, invalid].into_iter().filter_map(OptIndex::get) {
+                        assert!(
+                            usize::from(index) < table.strings.len(),
+                            "reflection string out of bounds in {}",
+                            table.name
+                        );
+                    }
+                }
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+fn validate_accessor(table: &'static Interface, target: AccessorTarget) {
+    if let AccessorTarget::Reflect(index) = target {
+        assert!(
+            usize::from(index) < table.reflects.len(),
+            "reflection index out of bounds in {}",
+            table.name
+        );
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -121,11 +397,15 @@ impl NativeFunc for HostCall {
 }
 
 #[derive(Clone, Copy)]
-struct ReflectCall(&'static ReflectBinding);
+struct ReflectCall {
+    binding: &'static ReflectBinding,
+    keywords: &'static [&'static [&'static str]],
+    strings: &'static [&'static str],
+}
 
 impl NativeFunc for ReflectCall {
     fn call<'js>(&self, params: Params<'_, 'js>) -> Result<Value<'js>> {
-        reflect_dispatch(self.0, &params)
+        reflect_dispatch(self.binding, self.keywords, self.strings, &params)
     }
 }
 
@@ -136,15 +416,14 @@ pub(crate) fn is_secure_context(ctx: &Ctx<'_>) -> Result<bool> {
 
 pub(crate) fn prototype<'js>(
     ctx: &Ctx<'js>,
-    name: &'static str,
+    table: &'static Interface,
     parent_intrinsic: Option<&str>,
-    members: &[Member],
-    constants: &[Constant],
     dispatch: Option<Dispatch>,
 ) -> Result<Object<'js>> {
     // https://webidl.spec.whatwg.org/#interface-prototype-object
     let realm = world(ctx)?;
-    if let Some(prototype) = realm.borrow().brand(name) {
+    register_table(table);
+    if let Some(prototype) = realm.borrow().brand(table.name) {
         return prototype.restore(ctx);
     }
     let prototype = Object::new(ctx.clone())?;
@@ -153,15 +432,15 @@ pub(crate) fn prototype<'js>(
         let parent: Object = constructor.get("prototype")?;
         prototype.set_prototype(Some(&parent))?;
     }
-    install_members(&prototype, members, constants, dispatch)?;
+    install_members(&prototype, table, dispatch)?;
     // https://webidl.spec.whatwg.org/#interface-prototype-object
     prototype.prop(
         PredefinedAtom::SymbolToStringTag,
-        Property::from(name).configurable(),
+        Property::from(table.name).configurable(),
     )?;
     realm
         .borrow_mut()
-        .intern_brand(name, Persistent::save(ctx, prototype.clone()));
+        .intern_brand(table.name, Persistent::save(ctx, prototype.clone()));
     Ok(prototype)
 }
 
@@ -170,20 +449,21 @@ pub(crate) fn prototype<'js>(
 pub(crate) fn install_interface(
     ctx: &Ctx<'_>,
     name: &str,
-    members: &[Member],
-    constants: &[Constant],
+    table: &'static Interface,
     unscopables: &[&str],
     dispatch: Option<Dispatch>,
 ) -> Result<()> {
     let constructor: Object = ctx.globals().get(name)?;
+    register_table(table);
     let prototype: Object = constructor.get("prototype")?;
-    install_members(&prototype, members, constants, dispatch)?;
-    install_constants(&constructor, constants)?;
+    install_members(&prototype, table, dispatch)?;
+    install_constants(&constructor, table.constants)?;
     install_unscopables(&prototype, unscopables)
 }
 
 fn install_accessor<'js>(
     ctx: &Ctx<'js>,
+    table: &'static Interface,
     target: AccessorTarget,
     dispatch: Option<Dispatch>,
 ) -> Result<Function<'js>> {
@@ -194,36 +474,48 @@ fn install_accessor<'js>(
             })?;
             Function::new_native(ctx.clone(), HostCall::new(dispatch, operation))
         }
-        AccessorTarget::Reflect(binding) => Function::new_native(ctx.clone(), ReflectCall(binding)),
+        AccessorTarget::Reflect(index) => {
+            let binding = table
+                .reflects
+                .get(usize::from(index))
+                .ok_or_else(|| Exception::throw_internal(ctx, "missing reflection binding"))?;
+            Function::new_native(
+                ctx.clone(),
+                ReflectCall {
+                    binding,
+                    keywords: table.keywords,
+                    strings: table.strings,
+                },
+            )
+        }
     }
 }
 
 pub(crate) fn install_members(
     prototype: &Object<'_>,
-    members: &[Member],
-    constants: &[Constant],
+    table: &'static Interface,
     dispatch: Option<Dispatch>,
 ) -> Result<()> {
     // https://webidl.spec.whatwg.org/#es-attributes
     // https://webidl.spec.whatwg.org/#es-operations
     let ctx = prototype.ctx();
     let secure_context = is_secure_context(ctx)?;
-    for member in members {
-        if member.secure_context && !secure_context {
+    for member in table.members {
+        if member.secure_context() && !secure_context {
             continue;
         }
-        match member.kind {
+        match member.kind() {
             MemberKind::Attribute { getter, setter } => {
-                let getter = install_accessor(ctx, getter, dispatch)?
-                    .with_name(format!("get {}", member.name))?;
+                let getter = install_accessor(ctx, table, getter, dispatch)?
+                    .with_name(format!("get {}", member.name()))?;
                 let setter = setter
                     .map(|target| {
-                        install_accessor(ctx, target, dispatch)?
-                            .with_name(format!("set {}", member.name))?
+                        install_accessor(ctx, table, target, dispatch)?
+                            .with_name(format!("set {}", member.name()))?
                             .with_length(1)
                     })
                     .transpose()?;
-                prototype.prop(member.name, Attribute { getter, setter })?;
+                prototype.prop(member.name(), Attribute { getter, setter })?;
             }
             MemberKind::Method { operation, length } => {
                 let dispatch = dispatch.ok_or_else(|| {
@@ -231,10 +523,10 @@ pub(crate) fn install_members(
                 })?;
                 let function =
                     Function::new_native(ctx.clone(), HostCall::new(dispatch, operation))?
-                        .with_name(member.name)?
+                        .with_name(member.name())?
                         .with_length(length)?;
                 prototype.prop(
-                    member.name,
+                    member.name(),
                     Property::from(function)
                         .writable()
                         .enumerable()
@@ -243,7 +535,7 @@ pub(crate) fn install_members(
             }
         }
     }
-    install_constants(prototype, constants)
+    install_constants(prototype, table.constants)
 }
 
 // https://webidl.spec.whatwg.org/#es-operations
@@ -298,20 +590,25 @@ enum ReflectWrite<'js> {
 
 // https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#reflect
 #[inline(never)]
-fn reflect_dispatch<'js>(binding: &ReflectBinding, params: &Params<'_, 'js>) -> Result<Value<'js>> {
+fn reflect_dispatch<'js>(
+    binding: &ReflectBinding,
+    keyword_lists: &'static [&'static [&'static str]],
+    strings: &'static [&'static str],
+    params: &Params<'_, 'js>,
+) -> Result<Value<'js>> {
     let ctx = params.ctx();
     let receiver = receiver::<super::JsNode>(params)?;
     let node_id = receiver.borrow().node_id();
-    require_node_interface(ctx, node_id, binding.interface)?;
+    require_node_interface(ctx, node_id, binding.interface())?;
     let (write, reactions) = match binding.kind {
         ReflectKind::GetString => {
-            return ret(reflect_string(ctx, node_id, binding.content)?, ctx);
+            return ret(reflect_string(ctx, node_id, binding.content())?, ctx);
         }
         ReflectKind::GetBool => {
-            return ret(reflect_bool(ctx, node_id, binding.content)?, ctx);
+            return ret(reflect_bool(ctx, node_id, binding.content())?, ctx);
         }
         ReflectKind::GetUrl => {
-            let result = reflect_url_string(ctx, node_id, binding.content)?;
+            let result = reflect_url_string(ctx, node_id, binding.content())?;
             return ret_usv(&result, ctx);
         }
         ReflectKind::GetEnumerated {
@@ -320,10 +617,20 @@ fn reflect_dispatch<'js>(binding: &ReflectBinding, params: &Params<'_, 'js>) -> 
             invalid,
             nullable,
         } => {
+            let keywords = keyword_lists
+                .get(usize::from(keywords))
+                .copied()
+                .ok_or_else(|| Exception::throw_internal(ctx, "missing keyword list"))?;
+            let missing = missing
+                .get()
+                .and_then(|index| strings.get(usize::from(index)).copied());
+            let invalid = invalid
+                .get()
+                .and_then(|index| strings.get(usize::from(index)).copied());
             return reflect_enumerated_value(
                 ctx,
                 node_id,
-                binding.content,
+                binding.content(),
                 keywords,
                 missing,
                 invalid,
@@ -375,14 +682,14 @@ fn reflect_dispatch<'js>(binding: &ReflectBinding, params: &Params<'_, 'js>) -> 
         crate::js::reactions::enter(ctx)?;
     }
     let outcome = match write {
-        ReflectWrite::String(value) => reflect_set_string(ctx, node_id, binding.content, &value),
+        ReflectWrite::String(value) => reflect_set_string(ctx, node_id, binding.content(), &value),
         ReflectWrite::EnumeratedNullable(value) => {
-            reflect_set_enumerated_nullable(ctx, node_id, binding.content, value)
+            reflect_set_enumerated_nullable(ctx, node_id, binding.content(), value)
         }
-        ReflectWrite::Bool(value) => reflect_set_bool(ctx, node_id, binding.content, value),
-        ReflectWrite::Long(value) => reflect_set_long(ctx, node_id, binding.content, value),
-        ReflectWrite::Ulong(value) => reflect_set_ulong(ctx, node_id, binding.content, value),
-        ReflectWrite::Double(value) => reflect_set_double(ctx, node_id, binding.content, value),
+        ReflectWrite::Bool(value) => reflect_set_bool(ctx, node_id, binding.content(), value),
+        ReflectWrite::Long(value) => reflect_set_long(ctx, node_id, binding.content(), value),
+        ReflectWrite::Ulong(value) => reflect_set_ulong(ctx, node_id, binding.content(), value),
+        ReflectWrite::Double(value) => reflect_set_double(ctx, node_id, binding.content(), value),
     };
     let result = outcome.map(|()| ret_undefined(ctx));
     if reactions {
@@ -558,10 +865,9 @@ pub(crate) fn instance_in_world<'js, T: JsClass<'js>>(
 
 pub(crate) fn constructor<'js>(
     ctx: &Ctx<'js>,
-    name: &str,
+    table: &'static Interface,
     length: usize,
     prototype: &Object<'js>,
-    constants: &[Constant],
     callback: HostCall,
 ) -> Result<Constructor<'js>> {
     // https://webidl.spec.whatwg.org/#es-interface-call
@@ -574,9 +880,9 @@ pub(crate) fn constructor<'js>(
     let constructor = function.into_value().into_constructor().ok_or_else(|| {
         Exception::throw_internal(ctx, "native interface object is not a constructor")
     })?;
-    constructor.set_name(name)?;
+    constructor.set_name(table.name)?;
     constructor.set_length(length)?;
-    install_constants(&constructor, constants)?;
+    install_constants(&constructor, table.constants)?;
     Ok(constructor)
 }
 
@@ -600,10 +906,13 @@ pub(crate) fn install_constants(target: &Object<'_>, constants: &[Constant]) -> 
     // https://webidl.spec.whatwg.org/#define-the-constants
     let secure_context = is_secure_context(target.ctx())?;
     for constant in constants {
-        if constant.secure_context && !secure_context {
+        if constant.secure_context() && !secure_context {
             continue;
         }
-        target.prop(constant.name, Property::from(constant.value).enumerable())?;
+        target.prop(
+            constant.name(),
+            Property::from(constant.value()).enumerable(),
+        )?;
     }
     Ok(())
 }
@@ -673,7 +982,7 @@ pub(crate) fn node_argument<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<N
     if let Some(id) = super::host_node_id(ctx, value) {
         return Ok(NodeReference::Tree(id));
     }
-    if let Ok(attr) = Class::<super::JsAttr>::from_value(value) {
+    if let Some(attr) = super::attr_class(value) {
         let attr = attr.borrow();
         return Ok(NodeReference::Attribute {
             scope: attr.scope.0,

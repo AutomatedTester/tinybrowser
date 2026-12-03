@@ -1171,8 +1171,13 @@ pub fn is_public_suffix(domain: &str) -> bool {
 fn suffix_list() -> &'static publicsuffix::List {
     static LIST: OnceLock<publicsuffix::List> = OnceLock::new();
     LIST.get_or_init(|| {
-        publicsuffix::List::from_bytes(include_bytes!("public_suffix_list.dat"))
-            .expect("the vendored public suffix list is valid")
+        let mut bytes = Vec::new();
+        brotli_decompressor::BrotliDecompress(
+            &mut &include_bytes!(concat!(env!("OUT_DIR"), "/public_suffix_list.br"))[..],
+            &mut bytes,
+        )
+        .expect("the vendored public suffix list decompresses");
+        publicsuffix::List::from_bytes(&bytes).expect("the vendored public suffix list is valid")
     })
 }
 

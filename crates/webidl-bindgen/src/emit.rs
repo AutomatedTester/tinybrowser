@@ -1,6 +1,8 @@
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
 
+use std::collections::BTreeMap;
+
 use crate::model::{
     ArgumentArity, Attribute, ConstructorArgumentKind, Dictionary, DictionaryField,
     DictionaryFieldType, Enumeration, GetterMapping, Interface, InterfaceKind, Operation,
@@ -8,7 +10,10 @@ use crate::model::{
     ReturnType, Setter, Union, UnionDefault, UnionMemberType,
 };
 
-pub(crate) fn interface(interface: &Interface) -> TokenStream {
+pub(crate) fn interface(
+    interface: &Interface,
+    pool: &mut StringPool,
+) -> Result<TokenStream, crate::Error> {
     let contract = &interface.contract;
     let rust = &interface.rust;
     let module = module_name(&interface.name);
@@ -21,7 +26,7 @@ pub(crate) fn interface(interface: &Interface) -> TokenStream {
     let dictionaries = interface.dictionaries.iter().map(dictionary);
     let enumerations = interface.enumerations.iter().map(enumeration);
     let unions = interface.unions.iter().map(union);
-    let tables = member_tables(interface);
+    let tables = member_tables(interface, pool)?;
     let unscopables = unscopables(interface);
     let (routes, groups) = dispatch_groups(interface, &payload, "dispatch");
     let (alternate_dispatch, alternate_groups) = alternate_dispatch(interface);
@@ -83,7 +88,7 @@ pub(crate) fn interface(interface: &Interface) -> TokenStream {
             use rquickjs::{Ctx, Result};
         }
     };
-    quote! {
+    Ok(quote! {
         pub(crate) mod #module {
             #imports
 
@@ -96,152 +101,401 @@ pub(crate) fn interface(interface: &Interface) -> TokenStream {
             #unscopables
             #dispatch_fn
         }
+    })
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Interned {
+    offset: u32,
+    len: u8,
+}
+
+impl Interned {
+    fn str_ref(self) -> TokenStream {
+        let offset = self.offset;
+        let len = self.len;
+        quote! { host::StrRef::new(#offset, #len) }
     }
 }
 
-fn optional_keyword(path: Option<&syn::Path>) -> TokenStream {
-    if let Some(path) = path {
-        quote! { Some(#path.as_keyword()) }
-    } else {
-        quote! { None }
+#[derive(Default)]
+pub(crate) struct StringPool {
+    text: String,
+    segments: Vec<String>,
+    entries: BTreeMap<String, Interned>,
+}
+
+impl StringPool {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn intern(&mut self, value: &str) -> Result<Interned, crate::Error> {
+        if let Some(interned) = self.entries.get(value) {
+            return Ok(*interned);
+        }
+        let len = u8::try_from(value.len()).map_err(|_| {
+            crate::Error(format!(
+                "WebIDL string exceeds the 255-byte StrRef limit: {value}"
+            ))
+        })?;
+        let offset = u32::try_from(self.text.len())
+            .map_err(|_| crate::Error("WebIDL string pool exceeds u32 offsets".to_owned()))?;
+        if offset > 0x00FF_FFFF {
+            return Err(crate::Error(
+                "WebIDL string pool exceeds the 24-bit StrRef offset limit".to_owned(),
+            ));
+        }
+        self.text.push_str(value);
+        let interned = Interned { offset, len };
+        self.segments.push(value.to_owned());
+        self.entries.insert(value.to_owned(), interned);
+        Ok(interned)
+    }
+
+    pub(crate) fn tokens(&self, interface_count: usize) -> TokenStream {
+        let segments = &self.segments;
+        quote! {
+            pub(crate) const INTERFACE_COUNT: usize = #interface_count;
+            pub(crate) const STRINGS: &str = concat!(#(#segments),*);
+        }
     }
 }
 
-fn reflect_getter_target(interface: &str, attribute: &Attribute) -> Option<TokenStream> {
+struct ReflectSpec {
+    content: String,
+    kind: ReflectKindSpec,
+}
+
+enum ReflectKindSpec {
+    GetString,
+    GetBool,
+    GetUrl,
+    GetEnumerated {
+        keywords: syn::Path,
+        missing: Option<syn::Path>,
+        invalid: Option<syn::Path>,
+        nullable: bool,
+    },
+    SetString {
+        legacy_null: bool,
+        reactions: bool,
+    },
+    SetUsvString {
+        reactions: bool,
+    },
+    SetEnumeratedNullable {
+        reactions: bool,
+    },
+    SetBool {
+        reactions: bool,
+    },
+    SetLong {
+        reactions: bool,
+    },
+    SetUlong {
+        reactions: bool,
+    },
+    SetDouble {
+        restricted: bool,
+        reactions: bool,
+    },
+}
+
+fn reflect_getter_target(attribute: &Attribute) -> Option<ReflectSpec> {
     let (content, kind) = match &attribute.mapping {
         GetterMapping::Method => return None,
         GetterMapping::Reflect { content } => {
             let kind = match attribute.return_type {
-                ReturnType::String | ReturnType::UsvString => {
-                    quote! { host::ReflectKind::GetString }
-                }
-                ReturnType::Boolean => quote! { host::ReflectKind::GetBool },
+                ReturnType::String | ReturnType::UsvString => ReflectKindSpec::GetString,
+                ReturnType::Boolean => ReflectKindSpec::GetBool,
                 _ => unreachable!("validated reflect mapping"),
             };
             (content.as_str(), kind)
         }
-        GetterMapping::ReflectUrl { content } => {
-            (content.as_str(), quote! { host::ReflectKind::GetUrl })
-        }
+        GetterMapping::ReflectUrl { content } => (content.as_str(), ReflectKindSpec::GetUrl),
         GetterMapping::ReflectEnumerated {
             content,
             type_path,
             missing,
             invalid,
         } => {
-            let missing = optional_keyword(missing.as_ref());
-            let invalid = optional_keyword(invalid.as_ref());
             let nullable = matches!(attribute.return_type, ReturnType::NullableString);
-            let kind = quote! {
-                host::ReflectKind::GetEnumerated {
-                    keywords: <#type_path as crate::js::bindings::enumerated::Enumerated>::KEYWORD_STRS,
-                    missing: #missing,
-                    invalid: #invalid,
-                    nullable: #nullable,
-                }
-            };
-            (content.as_str(), kind)
+            (
+                content.as_str(),
+                ReflectKindSpec::GetEnumerated {
+                    keywords: type_path.clone(),
+                    missing: missing.clone(),
+                    invalid: invalid.clone(),
+                    nullable,
+                },
+            )
         }
     };
-    Some(quote! {
-        host::AccessorTarget::Reflect(&host::ReflectBinding {
-            interface: #interface,
-            content: #content,
-            kind: #kind,
-        })
+    Some(ReflectSpec {
+        content: content.to_owned(),
+        kind,
     })
 }
 
-fn reflect_setter_target(interface: &str, attribute: &Attribute) -> Option<TokenStream> {
-    let Some(Setter::Reflect { content }) = &attribute.setter else {
+fn reflect_setter_target(attribute: &Attribute) -> Option<ReflectSpec> {
+    let Setter::Reflect { content } = attribute.setter.as_ref()? else {
         return None;
     };
     let reactions = attribute.reactions;
     let kind = match attribute.return_type {
         ReturnType::String => {
             let legacy_null = attribute.legacy_null_to_empty;
-            quote! { host::ReflectKind::SetString { legacy_null: #legacy_null, reactions: #reactions } }
+            ReflectKindSpec::SetString {
+                legacy_null,
+                reactions,
+            }
         }
-        ReturnType::UsvString => {
-            quote! { host::ReflectKind::SetUsvString { reactions: #reactions } }
-        }
-        ReturnType::NullableString => {
-            quote! { host::ReflectKind::SetEnumeratedNullable { reactions: #reactions } }
-        }
-        ReturnType::Boolean => quote! { host::ReflectKind::SetBool { reactions: #reactions } },
-        ReturnType::Long => quote! { host::ReflectKind::SetLong { reactions: #reactions } },
-        ReturnType::UnsignedLong => {
-            quote! { host::ReflectKind::SetUlong { reactions: #reactions } }
-        }
-        ReturnType::Double => {
-            quote! { host::ReflectKind::SetDouble { restricted: false, reactions: #reactions } }
-        }
-        ReturnType::RestrictedDouble => {
-            quote! { host::ReflectKind::SetDouble { restricted: true, reactions: #reactions } }
-        }
+        ReturnType::UsvString => ReflectKindSpec::SetUsvString { reactions },
+        ReturnType::NullableString => ReflectKindSpec::SetEnumeratedNullable { reactions },
+        ReturnType::Boolean => ReflectKindSpec::SetBool { reactions },
+        ReturnType::Long => ReflectKindSpec::SetLong { reactions },
+        ReturnType::UnsignedLong => ReflectKindSpec::SetUlong { reactions },
+        ReturnType::Double => ReflectKindSpec::SetDouble {
+            restricted: false,
+            reactions,
+        },
+        ReturnType::RestrictedDouble => ReflectKindSpec::SetDouble {
+            restricted: true,
+            reactions,
+        },
         _ => unreachable!("validated reflect mapping"),
     };
-    Some(quote! {
-        host::AccessorTarget::Reflect(&host::ReflectBinding {
-            interface: #interface,
-            content: #content,
-            kind: #kind,
-        })
+    Some(ReflectSpec {
+        content: content.clone(),
+        kind,
     })
 }
 
-fn member_tables(interface: &Interface) -> TokenStream {
-    let interface_name = interface.name.as_str();
-    let attributes_members = interface
-        .attributes
-        .iter()
-        .enumerate()
-        .map(|(index, attribute)| {
-            let id = index * 2 + 1;
-            let name = &attribute.name;
-            let getter = reflect_getter_target(interface_name, attribute)
-                .unwrap_or_else(|| quote! { host::AccessorTarget::Operation(host::Operation::new(#id)) });
-            let setter = if let Some(reflect) = reflect_setter_target(interface_name, attribute) {
-                quote! { Some(#reflect) }
-            } else if attribute.setter.is_some() {
-                let id = id + 1;
-                quote! { Some(host::AccessorTarget::Operation(host::Operation::new(#id))) }
-            } else {
-                quote! { None }
-            };
-            let secure_context = attribute.exposure.secure_context;
-            quote! { host::Member { name: #name, secure_context: #secure_context, kind: host::MemberKind::Attribute {
-                getter: #getter, setter: #setter,
-            } } }
+struct TableBuilder<'a> {
+    pool: &'a mut StringPool,
+    interface: Interned,
+    reflects: Vec<TokenStream>,
+    keywords: Vec<(String, syn::Path)>,
+    strings: Vec<(String, syn::Path)>,
+}
+
+impl TableBuilder<'_> {
+    fn str_ref(&mut self, value: &str) -> Result<TokenStream, crate::Error> {
+        Ok(self.pool.intern(value)?.str_ref())
+    }
+
+    fn push_reflect(&mut self, spec: ReflectSpec) -> Result<u16, crate::Error> {
+        let interface = self.interface.str_ref();
+        let content = self.str_ref(&spec.content)?;
+        let kind = self.reflect_kind(spec.kind)?;
+        let index = u16::try_from(self.reflects.len())
+            .map_err(|_| crate::Error("too many reflection bindings".to_owned()))?;
+        self.reflects.push(quote! {
+            host::ReflectBinding::new(#interface, #content, #kind)
         });
-    let operation_members = interface.operations.iter().enumerate().map(|(index, operation)| {
-        let id = interface.attributes.len() * 2 + index + 1;
-        let name = &operation.name;
-        let length = operation
-        .arguments
-        .iter()
-        .take_while(|argument| argument.arity == ArgumentArity::Required)
-        .count();
+        Ok(index)
+    }
+
+    fn reflect_kind(&mut self, kind: ReflectKindSpec) -> Result<TokenStream, crate::Error> {
+        Ok(match kind {
+            ReflectKindSpec::GetString => quote! { host::ReflectKind::GetString },
+            ReflectKindSpec::GetBool => quote! { host::ReflectKind::GetBool },
+            ReflectKindSpec::GetUrl => quote! { host::ReflectKind::GetUrl },
+            ReflectKindSpec::GetEnumerated {
+                keywords,
+                missing,
+                invalid,
+                nullable,
+            } => {
+                let keywords = self.keyword_index(keywords)?;
+                let missing = self.string_index(missing)?;
+                let invalid = self.string_index(invalid)?;
+                quote! {
+                    host::ReflectKind::GetEnumerated {
+                        keywords: #keywords,
+                        missing: #missing,
+                        invalid: #invalid,
+                        nullable: #nullable,
+                    }
+                }
+            }
+            ReflectKindSpec::SetString {
+                legacy_null,
+                reactions,
+            } => quote! {
+                host::ReflectKind::SetString {
+                    legacy_null: #legacy_null,
+                    reactions: #reactions,
+                }
+            },
+            ReflectKindSpec::SetUsvString { reactions } => quote! {
+                host::ReflectKind::SetUsvString { reactions: #reactions }
+            },
+            ReflectKindSpec::SetEnumeratedNullable { reactions } => quote! {
+                host::ReflectKind::SetEnumeratedNullable { reactions: #reactions }
+            },
+            ReflectKindSpec::SetBool { reactions } => quote! {
+                host::ReflectKind::SetBool { reactions: #reactions }
+            },
+            ReflectKindSpec::SetLong { reactions } => quote! {
+                host::ReflectKind::SetLong { reactions: #reactions }
+            },
+            ReflectKindSpec::SetUlong { reactions } => quote! {
+                host::ReflectKind::SetUlong { reactions: #reactions }
+            },
+            ReflectKindSpec::SetDouble {
+                restricted,
+                reactions,
+            } => quote! {
+                host::ReflectKind::SetDouble {
+                    restricted: #restricted,
+                    reactions: #reactions,
+                }
+            },
+        })
+    }
+
+    fn keyword_index(&mut self, path: syn::Path) -> Result<TokenStream, crate::Error> {
+        let key = quote!(#path).to_string();
+        let index = self
+            .keywords
+            .iter()
+            .position(|(name, _)| *name == key)
+            .unwrap_or_else(|| {
+                let index = self.keywords.len();
+                self.keywords.push((key, path));
+                index
+            });
+        let index =
+            u16::try_from(index).map_err(|_| crate::Error("too many keyword lists".to_owned()))?;
+        Ok(quote! { #index })
+    }
+
+    fn string_index(&mut self, path: Option<syn::Path>) -> Result<TokenStream, crate::Error> {
+        let Some(path) = path else {
+            return Ok(quote! { host::OptIndex::none() });
+        };
+        self.string_path_index(path)
+    }
+
+    fn string_path_index(&mut self, path: syn::Path) -> Result<TokenStream, crate::Error> {
+        let key = quote!(#path).to_string();
+        let index = self
+            .strings
+            .iter()
+            .position(|(name, _)| *name == key)
+            .unwrap_or_else(|| {
+                let index = self.strings.len();
+                self.strings.push((key, path));
+                index
+            });
+        let index = u16::try_from(index)
+            .map_err(|_| crate::Error("too many reflected strings".to_owned()))?;
+        Ok(quote! { host::OptIndex::new(#index) })
+    }
+}
+
+fn member_tables(
+    interface: &Interface,
+    pool: &mut StringPool,
+) -> Result<TokenStream, crate::Error> {
+    let interface_name = interface.name.as_str();
+    let interface_ref = pool.intern(interface_name)?;
+    let mut builder = TableBuilder {
+        pool,
+        interface: interface_ref,
+        reflects: Vec::new(),
+        keywords: Vec::new(),
+        strings: Vec::new(),
+    };
+    let mut members = Vec::new();
+    for (index, attribute) in interface.attributes.iter().enumerate() {
+        let id = operation_index(index * 2 + 1)?;
+        let name = builder.str_ref(&attribute.name)?;
+        let getter = if let Some(spec) = reflect_getter_target(attribute) {
+            let index = builder.push_reflect(spec)?;
+            quote! { host::AccessorTarget::Reflect(#index) }
+        } else {
+            quote! { host::AccessorTarget::Operation(host::Operation::new(#id)) }
+        };
+        let setter = if let Some(spec) = reflect_setter_target(attribute) {
+            let index = builder.push_reflect(spec)?;
+            quote! { Some(host::AccessorTarget::Reflect(#index)) }
+        } else if attribute.setter.is_some() {
+            let id = operation_index(index * 2 + 2)?;
+            quote! { Some(host::AccessorTarget::Operation(host::Operation::new(#id))) }
+        } else {
+            quote! { None }
+        };
+        let secure_context = attribute.exposure.secure_context;
+        members.push(quote! {
+            host::Member::attribute(#name, #secure_context, #getter, #setter)
+        });
+    }
+    for (index, operation) in interface.operations.iter().enumerate() {
+        let id = operation_index(interface.attributes.len() * 2 + index + 1)?;
+        let name = builder.str_ref(&operation.name)?;
+        let length = u16::try_from(
+            operation
+                .arguments
+                .iter()
+                .take_while(|argument| argument.arity == ArgumentArity::Required)
+                .count(),
+        )
+        .map_err(|_| crate::Error("operation length exceeds u16".to_owned()))?;
         let secure_context = operation.exposure.secure_context;
-        quote! { host::Member { name: #name, secure_context: #secure_context, kind: host::MemberKind::Method { operation: host::Operation::new(#id), length: #length } } }
-    });
-    let stringifier = interface.stringifier.as_ref().map(|_| {
-        let id = interface.attributes.len() * 2 + interface.operations.len() + 1;
-        quote! { host::Member { name: "toString", secure_context: false, kind: host::MemberKind::Method { operation: host::Operation::new(#id), length: 0 } } }
-    });
-    let members = attributes_members
-        .chain(operation_members)
-        .chain(stringifier);
-    let constants = interface.constants.iter().map(|constant| {
-        let name = &constant.name;
+        members.push(quote! {
+            host::Member::method(#name, #secure_context, host::Operation::new(#id), #length)
+        });
+    }
+    if interface.stringifier.is_some() {
+        let id = operation_index(interface.attributes.len() * 2 + interface.operations.len() + 1)?;
+        let name = builder.str_ref("toString")?;
+        members.push(quote! {
+            host::Member::method(#name, false, host::Operation::new(#id), 0)
+        });
+    }
+    let mut constants = Vec::new();
+    for constant in &interface.constants {
+        let name = builder.str_ref(&constant.name)?;
         let value = constant.value;
         let secure_context = constant.exposure.secure_context;
-        quote! { host::Constant { name: #name, value: #value, secure_context: #secure_context } }
-    });
-    quote! {
+        constants.push(quote! {
+            host::Constant::new(#name, #value, #secure_context)
+        });
+    }
+    let reflect_bindings = &builder.reflects;
+    let keyword_paths: Vec<&syn::Path> = builder.keywords.iter().map(|(_, path)| path).collect();
+    let string_paths: Vec<&syn::Path> = builder.strings.iter().map(|(_, path)| path).collect();
+    let name = syn::LitStr::new(interface_name, proc_macro2::Span::call_site());
+    Ok(quote! {
         const MEMBERS: &[host::Member] = &[#(#members),*];
         const CONSTANTS: &[host::Constant] = &[#(#constants),*];
+        const REFLECTS: &[host::ReflectBinding] = &[#(#reflect_bindings),*];
+        const KEYWORDS: &[&[&str]] =
+            &[#(<#keyword_paths as crate::js::bindings::enumerated::Enumerated>::KEYWORD_STRS),*];
+        const STRINGS: &[&str] = &[#(#string_paths.as_keyword()),*];
+        static TABLE: host::Interface = host::Interface {
+            name: #name,
+            members: MEMBERS,
+            constants: CONSTANTS,
+            reflects: REFLECTS,
+            keywords: KEYWORDS,
+            strings: STRINGS,
+        };
+    })
+}
+
+fn operation_index(index: usize) -> Result<u16, crate::Error> {
+    let index =
+        u16::try_from(index).map_err(|_| crate::Error("operation index exceeds u16".to_owned()))?;
+    if index >= 1 << 15 {
+        return Err(crate::Error(
+            "operation index exceeds the 15-bit accessor encoding".to_owned(),
+        ));
     }
+    Ok(index)
 }
 
 fn receiver_check(interface: &Interface, rust: &proc_macro2::Ident) -> TokenStream {
@@ -475,7 +729,7 @@ fn definition(
 
                 fn prototype(ctx: &Ctx<'js>) -> Result<Option<rquickjs::Object<'js>>> {
                     #prototype_gate
-                    let prototype = host::prototype(ctx, #name, #parent, MEMBERS, CONSTANTS, Some(dispatch))?;
+                    let prototype = host::prototype(ctx, &TABLE, #parent, Some(dispatch))?;
                     host::install_unscopables(&prototype, UNSCOPABLES)?;
                     Ok(Some(prototype))
                 }
@@ -485,7 +739,7 @@ fn definition(
                     let prototype = Self::prototype(ctx)?.ok_or_else(|| {
                         rquickjs::Exception::throw_internal(ctx, "native interface has no prototype")
                     })?;
-                    let constructor = host::constructor(ctx, #name, #required, &prototype, CONSTANTS,
+                    let constructor = host::constructor(ctx, &TABLE, #required, &prototype,
                         host::HostCall::new(dispatch, host::Operation::new(0)))?;
                     #constructor_parent
                     Ok(Some(constructor))
@@ -513,8 +767,7 @@ fn definition(
                         host::install_interface(
                             ctx,
                             #targets,
-                            MEMBERS,
-                            CONSTANTS,
+                            &TABLE,
                             UNSCOPABLES,
                             #dispatcher,
                         )?;

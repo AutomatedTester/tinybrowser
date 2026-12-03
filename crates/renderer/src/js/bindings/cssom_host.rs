@@ -16,39 +16,39 @@ pub(super) fn install(ctx: &Ctx<'_>) -> Result<()> {
 fn install_style_functions(bridge: &Object<'_>) -> Result<()> {
     bridge.set(
         "__tb_css_supports_declaration",
-        rquickjs::prelude::Func::from(css_supports_declaration),
+        crate::js::host_fn::function(bridge.ctx(), 2, wrap_css_supports_declaration)?,
     )?;
     bridge.set(
         "__tb_css_supports_condition",
-        rquickjs::prelude::Func::from(css_supports_condition),
+        crate::js::host_fn::function(bridge.ctx(), 1, wrap_css_supports_condition)?,
     )?;
     bridge.set(
         "__tb_style_property_supported",
-        rquickjs::prelude::Func::from(style_property_supported),
+        crate::js::host_fn::function(bridge.ctx(), 1, wrap_style_property_supported)?,
     )?;
     bridge.set(
         "__tb_inline_style_css_text",
-        rquickjs::prelude::Func::from(inline_style_css_text),
+        crate::js::host_fn::function(bridge.ctx(), 1, wrap_inline_style_css_text)?,
     )?;
     bridge.set(
         "__tb_inline_style_property_names",
-        rquickjs::prelude::Func::from(inline_style_property_names),
+        crate::js::host_fn::function(bridge.ctx(), 1, wrap_inline_style_property_names)?,
     )?;
     bridge.set(
         "__tb_inline_style_get_property",
-        rquickjs::prelude::Func::from(inline_style_get_property),
+        crate::js::host_fn::function(bridge.ctx(), 2, wrap_inline_style_get_property)?,
     )?;
     bridge.set(
         "__tb_inline_style_set_css_text",
-        rquickjs::prelude::Func::from(inline_style_set_css_text),
+        crate::js::host_fn::function(bridge.ctx(), 2, wrap_inline_style_set_css_text)?,
     )?;
     bridge.set(
         "__tb_inline_style_set_property",
-        rquickjs::prelude::Func::from(inline_style_set_property),
+        crate::js::host_fn::function(bridge.ctx(), 4, wrap_inline_style_set_property)?,
     )?;
     bridge.set(
         "__tb_inline_style_remove_property",
-        rquickjs::prelude::Func::from(inline_style_remove_property),
+        crate::js::host_fn::function(bridge.ctx(), 2, wrap_inline_style_remove_property)?,
     )?;
     Ok(())
 }
@@ -56,87 +56,87 @@ fn install_style_functions(bridge: &Object<'_>) -> Result<()> {
 fn install_sheet_functions(bridge: &Object<'_>) -> Result<()> {
     bridge.set(
         "__tb_sheet_owner_nodes",
-        rquickjs::prelude::Func::from(sheet_owner_nodes),
+        crate::js::host_fn::function(bridge.ctx(), 1, wrap_sheet_owner_nodes)?,
     )?;
     bridge.set(
         "__tb_node_sheet_id",
-        rquickjs::prelude::Func::from(node_sheet_id),
+        crate::js::host_fn::function(bridge.ctx(), 1, wrap_node_sheet_id)?,
     )?;
     bridge.set(
         "__tb_sheet_generation",
-        rquickjs::prelude::Func::from(sheet_generation),
+        crate::js::host_fn::function(bridge.ctx(), 0, wrap_sheet_generation)?,
     )?;
     bridge.set(
         "__tb_sheet_origin_state",
-        rquickjs::prelude::Func::from(sheet_origin_state),
+        crate::js::host_fn::function(bridge.ctx(), 2, wrap_sheet_origin_state)?,
     )?;
     bridge.set(
         "__tb_sheet_disabled",
-        rquickjs::prelude::Func::from(sheet_disabled),
+        crate::js::host_fn::function(bridge.ctx(), 2, wrap_sheet_disabled)?,
     )?;
     bridge.set(
         "__tb_set_sheet_disabled",
-        rquickjs::prelude::Func::from(set_sheet_disabled),
+        crate::js::host_fn::function(bridge.ctx(), 3, wrap_set_sheet_disabled)?,
     )?;
     bridge.set(
         "__tb_sheet_rule_count",
-        rquickjs::prelude::Func::from(sheet_rule_count),
+        crate::js::host_fn::function(bridge.ctx(), 3, wrap_sheet_rule_count)?,
     )?;
     bridge.set(
         "__tb_sheet_rule_info",
-        rquickjs::prelude::Func::from(sheet_rule_info),
+        crate::js::host_fn::function(bridge.ctx(), 3, wrap_sheet_rule_info)?,
     )?;
     bridge.set(
         "__tb_sheet_style_css_text",
-        rquickjs::prelude::Func::from(sheet_style_css_text),
+        crate::js::host_fn::function(bridge.ctx(), 3, wrap_sheet_style_css_text)?,
     )?;
     bridge.set(
         "__tb_sheet_style_get_property",
-        rquickjs::prelude::Func::from(sheet_style_get_property),
+        crate::js::host_fn::function(bridge.ctx(), 4, wrap_sheet_style_get_property)?,
     )?;
     bridge.set(
         "__tb_sheet_style_names",
-        rquickjs::prelude::Func::from(sheet_style_names),
+        crate::js::host_fn::function(bridge.ctx(), 3, wrap_sheet_style_names)?,
     )?;
     bridge.set(
         "__tb_sheet_style_set_property",
-        rquickjs::prelude::Func::from(sheet_style_set_property),
+        crate::js::host_fn::function(bridge.ctx(), 6, wrap_sheet_style_set_property)?,
     )?;
     bridge.set(
         "__tb_sheet_style_set_css_text",
-        rquickjs::prelude::Func::from(sheet_style_set_css_text),
+        crate::js::host_fn::function(bridge.ctx(), 4, wrap_sheet_style_set_css_text)?,
     )?;
     bridge.set(
         "__tb_sheet_rule_set_selector_text",
-        rquickjs::prelude::Func::from(sheet_rule_set_selector_text),
+        crate::js::host_fn::function(bridge.ctx(), 4, wrap_sheet_rule_set_selector_text)?,
     )?;
     bridge.set(
         "__tb_sheet_rule_set_media",
-        rquickjs::prelude::Func::from(sheet_rule_set_media),
+        crate::js::host_fn::function(bridge.ctx(), 4, wrap_sheet_rule_set_media)?,
     )?;
     bridge.set(
         "__tb_sheet_rule_set_key_text",
-        rquickjs::prelude::Func::from(sheet_rule_set_key_text),
+        crate::js::host_fn::function(bridge.ctx(), 4, wrap_sheet_rule_set_key_text)?,
     )?;
     bridge.set(
         "__tb_sheet_rule_set_name",
-        rquickjs::prelude::Func::from(sheet_rule_set_name),
+        crate::js::host_fn::function(bridge.ctx(), 4, wrap_sheet_rule_set_name)?,
     )?;
     bridge.set(
         "__tb_sheet_find_keyframe",
-        rquickjs::prelude::Func::from(sheet_find_keyframe),
+        crate::js::host_fn::function(bridge.ctx(), 4, wrap_sheet_find_keyframe)?,
     )?;
     bridge.set(
         "__tb_sheet_import_sheet",
-        rquickjs::prelude::Func::from(sheet_import_sheet),
+        crate::js::host_fn::function(bridge.ctx(), 3, wrap_sheet_import_sheet)?,
     )?;
     bridge.set(
         "__tb_sheet_insert_rule",
-        rquickjs::prelude::Func::from(sheet_insert_rule),
+        crate::js::host_fn::function(bridge.ctx(), 5, wrap_sheet_insert_rule)?,
     )?;
     bridge.set(
         "__tb_sheet_delete_rule",
-        rquickjs::prelude::Func::from(sheet_delete_rule),
+        crate::js::host_fn::function(bridge.ctx(), 4, wrap_sheet_delete_rule)?,
     )?;
     install_constructable_sheet_functions(bridge)
 }
@@ -145,31 +145,31 @@ fn install_sheet_functions(bridge: &Object<'_>) -> Result<()> {
 fn install_constructable_sheet_functions(bridge: &Object<'_>) -> Result<()> {
     bridge.set(
         "__tb_create_sheet",
-        rquickjs::prelude::Func::from(create_sheet),
+        crate::js::host_fn::function(bridge.ctx(), 5, wrap_create_sheet)?,
     )?;
     bridge.set(
         "__tb_replace_sheet",
-        rquickjs::prelude::Func::from(replace_sheet),
+        crate::js::host_fn::function(bridge.ctx(), 4, wrap_replace_sheet)?,
     )?;
     bridge.set(
         "__tb_sheet_media_text",
-        rquickjs::prelude::Func::from(sheet_media_text),
+        crate::js::host_fn::function(bridge.ctx(), 2, wrap_sheet_media_text)?,
     )?;
     bridge.set(
         "__tb_set_sheet_media_text",
-        rquickjs::prelude::Func::from(set_sheet_media_text),
+        crate::js::host_fn::function(bridge.ctx(), 3, wrap_set_sheet_media_text)?,
     )?;
     bridge.set(
         "__tb_cssom_sheet_disabled",
-        rquickjs::prelude::Func::from(cssom_sheet_disabled),
+        crate::js::host_fn::function(bridge.ctx(), 2, wrap_cssom_sheet_disabled)?,
     )?;
     bridge.set(
         "__tb_set_cssom_sheet_disabled",
-        rquickjs::prelude::Func::from(set_cssom_sheet_disabled),
+        crate::js::host_fn::function(bridge.ctx(), 3, wrap_set_cssom_sheet_disabled)?,
     )?;
     bridge.set(
         "__tb_set_adopted_sheets",
-        rquickjs::prelude::Func::from(set_adopted_sheets),
+        crate::js::host_fn::function(bridge.ctx(), 2, wrap_set_adopted_sheets)?,
     )?;
     Ok(())
 }
@@ -1195,3 +1195,41 @@ fn css_supports_condition(text: String) -> bool {
 fn style_property_supported(name: String) -> bool {
     crate::css::supports::property_supported(&name)
 }
+
+crate::js::host_fn::host_fn!(wrap_css_supports_declaration = css_supports_declaration(property: String, value: String) -> bool);
+crate::js::host_fn::host_fn!(wrap_css_supports_condition = css_supports_condition(text: String) -> bool);
+crate::js::host_fn::host_fn!(wrap_style_property_supported = style_property_supported(name: String) -> bool);
+crate::js::host_fn::host_fn!(wrap_inline_style_css_text = inline_style_css_text(ctx, element: Value<'js>) -> try Value<'js>);
+crate::js::host_fn::host_fn!(wrap_inline_style_property_names = inline_style_property_names(ctx, element: Value<'js>) -> try Value<'js>);
+crate::js::host_fn::host_fn!(wrap_inline_style_get_property = inline_style_get_property(ctx, element: Value<'js>, name: String) -> try Value<'js>);
+crate::js::host_fn::host_fn!(wrap_inline_style_set_css_text = inline_style_set_css_text(ctx, element: Value<'js>, text: String) -> try ());
+crate::js::host_fn::host_fn!(wrap_inline_style_set_property = inline_style_set_property(ctx, element: Value<'js>, name: String, value: String, important: bool) -> try bool);
+crate::js::host_fn::host_fn!(wrap_inline_style_remove_property = inline_style_remove_property(ctx, element: Value<'js>, name: String) -> try bool);
+crate::js::host_fn::host_fn!(wrap_sheet_owner_nodes = sheet_owner_nodes(ctx, document: Value<'js>) -> try Array<'js>);
+crate::js::host_fn::host_fn!(wrap_node_sheet_id = node_sheet_id(ctx, element: Value<'js>) -> f64);
+crate::js::host_fn::host_fn!(wrap_sheet_generation = sheet_generation(ctx, ) -> f64);
+crate::js::host_fn::host_fn!(wrap_sheet_origin_state = sheet_origin_state(ctx, element: Value<'js>, id: f64) -> f64);
+crate::js::host_fn::host_fn!(wrap_sheet_disabled = sheet_disabled(ctx, element: Value<'js>, id: f64) -> bool);
+crate::js::host_fn::host_fn!(wrap_set_sheet_disabled = set_sheet_disabled(ctx, element: Value<'js>, id: f64, disabled: bool) -> bool);
+crate::js::host_fn::host_fn!(wrap_sheet_rule_count = sheet_rule_count(ctx, element: Value<'js>, id: f64, path: String) -> f64);
+crate::js::host_fn::host_fn!(wrap_sheet_rule_info = sheet_rule_info(ctx, element: Value<'js>, id: f64, path: String) -> try Value<'js>);
+crate::js::host_fn::host_fn!(wrap_sheet_style_css_text = sheet_style_css_text(ctx, element: Value<'js>, id: f64, path: String) -> String);
+crate::js::host_fn::host_fn!(wrap_sheet_style_get_property = sheet_style_get_property(ctx, element: Value<'js>, id: f64, path: String, name: String) -> try Value<'js>);
+crate::js::host_fn::host_fn!(wrap_sheet_style_names = sheet_style_names(ctx, element: Value<'js>, id: f64, path: String) -> try Value<'js>);
+crate::js::host_fn::host_fn!(wrap_sheet_style_set_property = sheet_style_set_property(ctx, element: Value<'js>, id: f64, path: String, name: String, value: String, important: bool) -> try ());
+crate::js::host_fn::host_fn!(wrap_sheet_style_set_css_text = sheet_style_set_css_text(ctx, element: Value<'js>, id: f64, path: String, text: String) -> try ());
+crate::js::host_fn::host_fn!(wrap_sheet_rule_set_selector_text = sheet_rule_set_selector_text(ctx, element: Value<'js>, id: f64, path: String, selectors: String) -> try ());
+crate::js::host_fn::host_fn!(wrap_sheet_rule_set_media = sheet_rule_set_media(ctx, element: Value<'js>, id: f64, path: String, text: String) -> try ());
+crate::js::host_fn::host_fn!(wrap_sheet_rule_set_key_text = sheet_rule_set_key_text(ctx, element: Value<'js>, id: f64, path: String, text: String) -> try ());
+crate::js::host_fn::host_fn!(wrap_sheet_rule_set_name = sheet_rule_set_name(ctx, element: Value<'js>, id: f64, path: String, name: String) -> try ());
+crate::js::host_fn::host_fn!(wrap_sheet_find_keyframe = sheet_find_keyframe(ctx, element: Value<'js>, id: f64, path: String, select: String) -> i32);
+crate::js::host_fn::host_fn!(wrap_sheet_import_sheet = sheet_import_sheet(ctx, element: Value<'js>, id: f64, path: String) -> f64);
+crate::js::host_fn::host_fn!(wrap_sheet_insert_rule = sheet_insert_rule(ctx, element: Value<'js>, id: f64, path: String, rule: String, index: f64) -> try f64);
+crate::js::host_fn::host_fn!(wrap_sheet_delete_rule = sheet_delete_rule(ctx, element: Value<'js>, id: f64, path: String, index: f64) -> try ());
+crate::js::host_fn::host_fn!(wrap_create_sheet = create_sheet(ctx, address: Value<'js>, css: String, media: String, base_url: Option<String>, disabled: bool) -> f64);
+crate::js::host_fn::host_fn!(wrap_replace_sheet = replace_sheet(ctx, address: Value<'js>, id: f64, css: String, base_url: Option<String>) -> bool);
+crate::js::host_fn::host_fn!(wrap_sheet_media_text = sheet_media_text(ctx, address: Value<'js>, id: f64) -> String);
+crate::js::host_fn::host_fn!(wrap_set_sheet_media_text = set_sheet_media_text(ctx, address: Value<'js>, id: f64, text: String) -> bool);
+crate::js::host_fn::host_fn!(wrap_cssom_sheet_disabled = cssom_sheet_disabled(ctx, address: Value<'js>, id: f64) -> bool);
+crate::js::host_fn::host_fn!(wrap_set_cssom_sheet_disabled = set_cssom_sheet_disabled(ctx, address: Value<'js>, id: f64, disabled: bool) -> bool);
+crate::js::host_fn::host_fn!(wrap_set_adopted_sheets = set_adopted_sheets(ctx, address: Value<'js>, ids: Array<'js>) -> bool);

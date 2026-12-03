@@ -13,3 +13,10 @@ publicsuffix = "2.3.0"
 serde = { version = "1", features = ["derive"] }
 secure-context = { workspace = true }
 url = "2"
+# Inflates the build-compressed public suffix list. Already in the dependency
+# graph through `net`'s `async-compression`, so this adds no new crate.
+brotli-decompressor = "6"
+
+[build-dependencies]
+# Compresses the vendored public suffix list in `build.rs`. Host-side only.
+brotli = "9"
