@@ -36,9 +36,10 @@ function sizeLabel(bytes: number): string {
   return `${(bytes / 1024 / 1024).toFixed(2)} MiB`;
 }
 
+const configuredComponent = (process.env.TINYBROWSER_WASM_PATH ?? "").trim();
 const componentPath = resolve(
   PACKAGE_DIR,
-  process.env.TINYBROWSER_WASM_PATH ?? DEFAULT_COMPONENT,
+  configuredComponent === "" ? DEFAULT_COMPONENT : configuredComponent,
 );
 const required = process.env.TINYBROWSER_WASM_REQUIRED === "1";
 const optLevel = (process.env.WASM_OPT_LEVEL ?? "-O2").trim();
@@ -54,6 +55,11 @@ const wasmOpt = firstExisting([
   join(PACKAGE_DIR, "node_modules/binaryen/bin/wasm-opt"),
   join(REPO_DIR, "website/node_modules/binaryen/bin/wasm-opt"),
 ]);
+if (required && !skipOpt && wasmOpt === undefined) {
+  throw new Error(
+    "build-wasm: missing wasm-opt while TINYBROWSER_WASM_REQUIRED=1; run `bun install` (jco depends on binaryen)",
+  );
+}
 const tsc = firstExisting([join(PACKAGE_DIR, "node_modules/.bin/tsc")]);
 
 const WASM_MODULE_DECLARATION =

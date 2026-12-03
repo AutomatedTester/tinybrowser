@@ -77,7 +77,7 @@ jobs:
 
       - name: Check
         working-directory: website
-        run: bun run contrast && bun run typecheck && bun run lint && bun run build
+        run: bun run check
 
       - name: Deploy to Cloudflare
         if: env.CLOUDFLARE_API_TOKEN != ''

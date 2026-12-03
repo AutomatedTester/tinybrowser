@@ -5,6 +5,10 @@
 #                   realm-free layer check, parsed-type guards, rustdoc, Python
 #                   stack, workspace tests, wasm32-wasip2 check, the android
 #                   aarch64 cross-check, and the Playwright internal bridge spec.
+#     packages    — npm packaging gate: LICENSE/NOTICE/CREDITS parity with the
+#                   repository root, Cargo/CLI/Wasm version parity, CLI tests,
+#                   and the @tinybrowser/wasm typecheck + unit tests (the live
+#                   wasm lane runs at release time, against the built artifact).
 #     sandbox     — macOS & Windows clippy and sandbox tests.
 #     playwright  — upstream Playwright `tests/page/` specs against tinybrowser
 #                   over CDP, gated by `tools/playwright/pw-expectations.json`.
@@ -112,6 +116,64 @@ jobs:
           echo "playwright=$pw" >> "$GITHUB_OUTPUT"
           echo "wpt=$wpt" >> "$GITHUB_OUTPUT"
           echo "playwright=$pw wpt=$wpt"
+
+  packages:
+    name: packages
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - name: License and credits parity
+        run: |
+          set -euo pipefail
+          for file in LICENSE NOTICE CREDITS.md; do
+            for package in cli wasm; do
+              if ! cmp -s "$file" "packages/$package/$file"; then
+                echo "::error::packages/$package/$file is out of date; copy $file from the repository root"
+                exit 1
+              fi
+            done
+          done
+      - name: Version parity
+        run: |
+          set -euo pipefail
+          cargo_version="$(awk '
+            $0 == "[workspace.package]" { inside = 1; next }
+            /^\[/ { inside = 0 }
+            inside && /^version = / { gsub(/"/, "", $3); print $3; exit }
+          ' Cargo.toml)"
+          cli_version="$(node -p "require('./packages/cli/package.json').version")"
+          wasm_version="$(node -p "require('./packages/wasm/package.json').version")"
+          if [[ -z "$cargo_version" ]]; then
+            echo "::error::Cargo.toml has no [workspace.package] version"
+            exit 1
+          fi
+          if [[ "$cli_version" != "$cargo_version" || "$wasm_version" != "$cargo_version" ]]; then
+            echo "::error::version mismatch: Cargo.toml $cargo_version, packages/cli $cli_version, packages/wasm $wasm_version; bump all three together"
+            exit 1
+          fi
+      - name: CLI tests
+        run: node --test packages/cli/test/cli.test.mjs
+      - name: Bun cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('packages/wasm/bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-
+      - name: Wasm package check
+        # test/live-wasm.test.ts instantiates a real component from dist/, so it
+        # runs in the release `npm-packages` job where the wasm32-wasip2
+        # artifact exists. This lane keeps typecheck and unit tests fast.
+        working-directory: packages/wasm
+        run: |
+          bun install --frozen-lockfile
+          bun run check:ci
 
   check:
     runs-on: ubuntu-24.04

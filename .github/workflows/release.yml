@@ -5,10 +5,15 @@
 # `force-unwind-tables=no`, LTO, strip), so nothing here repacks, compresses,
 # or strips it afterwards (docs/adr/0005-abort-on-panic-without-unwind-tables.md).
 #
-# A tag must name the version in `Cargo.toml`, and the built binary must pass a
+# A tag must name the version in `Cargo.toml` and in both npm package
+# manifests (`packages/cli`, `packages/wasm`), and the built binary must pass a
 # smoke run of the webdriver lane before it is published: the release profile
 # is a different codegen shape from the `wpt` profile the suite of record uses,
 # and AGENTS.md requires a `--binary` smoke for any release-binary change.
+#
+# The npm packages are packed and tested from the released wasm artifact, then
+# published with npm Trusted Publishing only after `gh release create` has
+# made the binaries downloadable, so `npx tinybrowser` never hits a 404.
 #
 # `workflow_dispatch` builds and uploads the artifacts without publishing, so
 # the pipeline can be exercised without cutting a tag.
@@ -43,7 +48,7 @@ jobs:
       tag: ${{ steps.version.outputs.tag }}
     steps:
       - uses: actions/checkout@v7
-      - name: Tag names the Cargo version
+      - name: Tag names the Cargo and npm package versions
         id: version
         run: |
           set -euo pipefail
@@ -64,14 +69,31 @@ jobs:
             echo "::error::Cargo.toml must set [workspace.package] version and inherit it in [package]"
             exit 1
           fi
+          cli_version="$(node -p "require('./packages/cli/package.json').version")"
+          wasm_version="$(node -p "require('./packages/wasm/package.json').version")"
+          if [[ "$cli_version" != "$workspace_version" || "$wasm_version" != "$workspace_version" ]]; then
+            echo "::error::version mismatch: Cargo.toml $workspace_version, packages/cli $cli_version, packages/wasm $wasm_version"
+            exit 1
+          fi
           tag="${GITHUB_REF_NAME}"
           if [[ "$GITHUB_REF_TYPE" == "tag" && "$tag" != "v$workspace_version" ]]; then
-            echo "::error::tag '$tag' does not name Cargo.toml version 'v$workspace_version'"
+            echo "::error::tag '$tag' does not name the Cargo and npm package versions 'v$workspace_version'"
             exit 1
           fi
           echo "version=$workspace_version" >> "$GITHUB_OUTPUT"
           echo "tag=v$workspace_version" >> "$GITHUB_OUTPUT"
           echo "releasing v$workspace_version"
+      - name: Licenses match the repository root
+        run: |
+          set -euo pipefail
+          for file in LICENSE NOTICE CREDITS.md; do
+            for package in cli wasm; do
+              if ! cmp -s "$file" "packages/$package/$file"; then
+                echo "::error::packages/$package/$file differs from $file"
+                exit 1
+              fi
+            done
+          done
 
   linux-x86_64:
     name: linux-x86_64 (static musl)
@@ -383,6 +405,99 @@ jobs:
           path: dist/${{ steps.package.outputs.name }}.tar.gz
           retention-days: 7
 
+  npm-packages:
+    name: npm packages
+    needs: [verify, wasm32-wasip2]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Download the wasm component
+        uses: actions/download-artifact@v8
+        with:
+          name: tinybrowser-${{ needs.verify.outputs.version }}-wasm32-wasip2
+          path: wasm-artifact
+      - name: Unpack the wasm component
+        run: |
+          set -euo pipefail
+          tar -xzf wasm-artifact/*.tar.gz -C wasm-artifact --strip-components=1
+          ls -lh wasm-artifact/tinybrowser.wasm
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - name: Install the wasm toolchain
+        working-directory: packages/wasm
+        run: bun install --frozen-lockfile
+      - name: Verify the pinned wasm optimizer
+        # binaryen is pinned through bun.lock (jco -> binaryen 132), so the
+        # release tarball is optimized by the same wasm-opt as a local build
+        # instead of whatever the runner image ships.
+        working-directory: packages/wasm
+        run: ./node_modules/binaryen/bin/wasm-opt --version
+      - name: CLI tests
+        run: node --test packages/cli/test/cli.test.mjs
+      - name: Build @tinybrowser/wasm
+        working-directory: packages/wasm
+        env:
+          TINYBROWSER_WASM_REQUIRED: "1"
+          TINYBROWSER_WASM_PATH: ${{ github.workspace }}/wasm-artifact/tinybrowser.wasm
+        run: bun run build
+      - name: Check @tinybrowser/wasm
+        working-directory: packages/wasm
+        run: bun run check
+      - name: Verify the build output
+        working-directory: packages/wasm
+        run: |
+          set -euo pipefail
+          for file in \
+            dist/index.js dist/index.d.ts \
+            dist/node.js dist/node.d.ts \
+            dist/workers.js dist/workers.d.ts \
+            dist/wasm/tinybrowser.js \
+            dist/wasm/tinybrowser.core.wasm \
+            dist/wasm/tinybrowser.core2.wasm \
+            dist/wasm/tinybrowser.core3.wasm \
+            dist/wasm/tinybrowser.component.wasm; do
+            if [[ ! -s "$file" ]]; then
+              echo "::error::missing build output $file"
+              exit 1
+            fi
+          done
+      - name: Pack the npm tarballs
+        run: |
+          set -euo pipefail
+          mkdir -p npm-artifacts
+          ( cd packages/cli && npm pack --dry-run && npm pack --pack-destination "$GITHUB_WORKSPACE/npm-artifacts" )
+          ( cd packages/wasm && npm pack --dry-run && npm pack --pack-destination "$GITHUB_WORKSPACE/npm-artifacts" )
+          ls -lh npm-artifacts
+      - name: Verify the tarballs carry the wasm payload
+        run: |
+          set -euo pipefail
+          tarball="$(ls npm-artifacts/tinybrowser-wasm-*.tgz)"
+          tar -tzf "$tarball" > pack-contents.txt
+          for file in \
+            package/dist/index.js \
+            package/dist/wasm/tinybrowser.js \
+            package/dist/wasm/tinybrowser.core.wasm \
+            package/dist/wasm/tinybrowser.core2.wasm \
+            package/dist/wasm/tinybrowser.core3.wasm \
+            package/dist/wasm/tinybrowser.component.wasm \
+            package/LICENSE package/NOTICE package/CREDITS.md; do
+            if ! grep -qx "$file" pack-contents.txt; then
+              echo "::error::$tarball is missing $file"
+              exit 1
+            fi
+          done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: npm-packages
+          path: npm-artifacts/*.tgz
+          if-no-files-found: error
+          retention-days: 7
+
   smoke:
     name: smoke the release binary
     needs: [verify, linux-x86_64]
@@ -421,7 +536,9 @@ jobs:
   publish:
     name: publish
     needs: [verify, linux-x86_64, macos-aarch64, windows-x86_64, android-aarch64, wasm32-wasip2, smoke]
-    if: github.ref_type == 'tag'
+    # A tag *push* publishes; workflow_dispatch stays a dry run even when it
+    # was dispatched on a tag ref.
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -500,3 +617,62 @@ jobs:
             dist/*.tar.gz dist/*.zip dist/sha256sums.txt dist/sizes.json \
             --title "tinybrowser ${{ needs.verify.outputs.version }}" \
             --notes-file release-notes.md
+
+  publish-npm:
+    name: publish npm
+    needs: [verify, publish, npm-packages]
+    # After `publish`: `npx tinybrowser` downloads its binary from the GitHub
+    # release, so the npm package must never exist before that asset does.
+    # A tag *push* publishes; workflow_dispatch stays a dry run.
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      # npm Trusted Publishing exchanges this OIDC token for a short-lived
+      # publish token. Do not set NODE_AUTH_TOKEN: a token would take
+      # precedence and the provenance attestation would not be attached.
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: npm-packages
+          path: npm-artifacts
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          registry-url: https://registry.npmjs.org
+      - name: Check npm supports trusted publishing
+        run: |
+          set -euo pipefail
+          required=11.5.1
+          actual="$(npm --version)"
+          if ! printf '%s\n%s\n' "$required" "$actual" | sort -V -C; then
+            echo "::error::npm $actual is older than $required; npm Trusted Publishing needs >= $required"
+            exit 1
+          fi
+      - name: Publish both packages
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          publish() {
+            local manifest="$1"
+            local tarball="$2"
+            local name version published
+            name="$(node -p "require('./$manifest').name")"
+            version="$(node -p "require('./$manifest').version")"
+            if [[ "$version" != "$VERSION" ]]; then
+              echo "::error::$name is at $version but the release is $VERSION"
+              exit 1
+            fi
+            # A retried run must not fail on a package it already published.
+            if published="$(npm view "$name@$version" version 2>/dev/null)"; then
+              echo "$name@$version is already published; skipping ($published)"
+              return 0
+            fi
+            npm publish "$tarball" --provenance --access public
+          }
+          publish packages/cli/package.json "$(ls npm-artifacts/tinybrowser-[0-9]*.tgz)"
+          publish packages/wasm/package.json "$(ls npm-artifacts/tinybrowser-wasm-*.tgz)"

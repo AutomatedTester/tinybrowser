@@ -3,6 +3,9 @@
   "version": "0.0.11",
   "description": "tinybrowser native headless browser CLI launcher",
   "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
   "type": "module",
   "repository": {
     "type": "git",
