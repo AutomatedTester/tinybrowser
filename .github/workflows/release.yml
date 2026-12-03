@@ -633,11 +633,18 @@ jobs:
           set -euo pipefail
           ( cd dist && sha256sum ./*.tar.gz ./*.zip | sed 's| \./| |' > sha256sums.txt )
           cat dist/sha256sums.txt
-          gh release create "${{ needs.verify.outputs.tag }}" \
-            --repo "${{ github.repository }}" \
-            dist/*.tar.gz dist/*.zip dist/sha256sums.txt dist/sizes.json \
-            --title "tinybrowser ${{ needs.verify.outputs.version }}" \
-            --notes-file release-notes.md
+          if gh release view "${{ needs.verify.outputs.tag }}" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "${{ needs.verify.outputs.tag }}" \
+              --repo "${{ github.repository }}" \
+              --clobber \
+              dist/*.tar.gz dist/*.zip dist/sha256sums.txt dist/sizes.json
+          else
+            gh release create "${{ needs.verify.outputs.tag }}" \
+              --repo "${{ github.repository }}" \
+              dist/*.tar.gz dist/*.zip dist/sha256sums.txt dist/sizes.json \
+              --title "tinybrowser ${{ needs.verify.outputs.version }}" \
+              --notes-file release-notes.md
+          fi
 
   publish-npm:
     name: publish npm
@@ -663,7 +670,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
-          registry-url: https://registry.npmjs.org
       - name: Check npm supports trusted publishing
         run: |
           set -euo pipefail
@@ -680,7 +686,8 @@ jobs:
           set -euo pipefail
           publish() {
             local manifest="$1"
-            local tarball="$2"
+            local tarball
+            tarball="$(realpath "$2")"
             local name version published
             name="$(node -p "require('./$manifest').name")"
             version="$(node -p "require('./$manifest').version")"
