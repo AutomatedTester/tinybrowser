@@ -953,7 +953,7 @@ fn to_event(event: RendererEvent) -> Option<Event> {
             BrowserEvent::NavigationStarted { .. }
             | BrowserEvent::FrameAdded { .. }
             | BrowserEvent::FrameRemoved
-            | BrowserEvent::RealmReplaced
+            | BrowserEvent::DocumentOpened
             | BrowserEvent::Binding { .. }
             | BrowserEvent::Console { .. }
             | BrowserEvent::ExceptionThrown { .. } => None,

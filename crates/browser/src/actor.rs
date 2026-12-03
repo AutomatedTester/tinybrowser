@@ -72,7 +72,7 @@ pub enum TabEvent {
         body: Vec<u8>,
     },
     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-open-steps
-    RealmReplaced,
+    DocumentOpened,
     // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-bindingCalled
     Binding {
         name: String,
@@ -1682,8 +1682,8 @@ impl Tab {
                 let _result = self.traverse(HistoryStep::Delta(*delta), frame).await;
             }
             // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-open-steps
-            BrowserEvent::RealmReplaced => {
-                self.record_event(TabEvent::RealmReplaced).await;
+            BrowserEvent::DocumentOpened => {
+                self.record_event(TabEvent::DocumentOpened).await;
             }
             // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-bindingCalled
             BrowserEvent::Binding { name, payload } => {

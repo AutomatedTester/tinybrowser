@@ -1263,6 +1263,17 @@ impl EventTargetState {
             .retain(|(node, _), _| node.is_none_or(|node| node.document_id() != document));
     }
 
+    // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-open-steps
+    fn clear_document(&mut self, document: u32) {
+        self.listeners.retain(|key, _| match key {
+            EventTargetKey::Node(node) => node.document_id() != document,
+            EventTargetKey::Attribute { scope, .. } => scope.document_id() != document,
+            EventTargetKey::Window | EventTargetKey::Standalone(_) => true,
+        });
+        self.handlers
+            .retain(|(node, _), _| node.is_none_or(|node| node.document_id() != document));
+    }
+
     fn forget_realm(&mut self, realm: crate::task_queue::RealmId) {
         for list in self.listeners.values_mut() {
             list.retain(|listener| listener.realm != realm);
@@ -1277,6 +1288,8 @@ impl EventTargetState {
 }
 
 pub(crate) enum RealmRequest {
+    // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-open-steps
+    DocumentOpened(u32),
     Timer(super::TimeoutRequest),
     ClearTimer(super::ClearTimeoutRequest),
     Fetch(Box<super::JsFetchRequest>),
@@ -3077,6 +3090,18 @@ impl World {
         });
     }
 
+    // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-open-steps
+    pub(crate) fn clear_document_event_targets(&self, document: u32) {
+        self.win.borrow_mut().events.clear_document(document);
+    }
+
+    // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-open-steps
+    pub(crate) fn queue_document_opened(&self, document: u32) {
+        self.outbox
+            .borrow_mut()
+            .push_back(RealmRequest::DocumentOpened(document));
+    }
+
     // https://w3c.github.io/webappsec-csp/#meta-element
     pub(crate) fn apply_meta_policy(&mut self, id: NodeId) {
         if self.doc.borrow().state.applied_csp_metas.contains(&id) {
@@ -3090,6 +3115,22 @@ impl World {
             if doc.state.applied_csp_metas.insert(id) {
                 doc.policy.csp.push_meta(&content);
             }
+        }
+    }
+
+    // https://html.spec.whatwg.org/multipage/semantics.html#meta-referrer
+    pub(crate) fn apply_meta_referrer(&mut self, id: NodeId) {
+        let policy = self.document(id).and_then(|parsed| {
+            let base = &parsed.document.base;
+            let name = crate::dom::tree::attr(base, id.node, "name").unwrap_or_default();
+            if !name.eq_ignore_ascii_case("referrer") {
+                return None;
+            }
+            let content = crate::dom::tree::attr(base, id.node, "content").unwrap_or_default();
+            net::ReferrerPolicy::from_meta(content)
+        });
+        if let Some(policy) = policy {
+            self.doc.borrow_mut().policy.referrer_policy = Some(policy);
         }
     }
 

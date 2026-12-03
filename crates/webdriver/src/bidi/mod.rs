@@ -974,7 +974,7 @@ async fn forward_nav_tab_event(
         | TabEvent::ExceptionThrown { .. }
         | TabEvent::Binding { .. }
         | TabEvent::NavigationResponded { .. }
-        | TabEvent::RealmReplaced
+        | TabEvent::DocumentOpened
         | TabEvent::Crashed => return,
     };
     emit_nav_event(
@@ -1052,7 +1052,7 @@ async fn forward_tab_event(
             forward_channel_binding(state, tab_id, &main_ctx, &payload).await;
         }
         TabEvent::NavigationResponded { .. }
-        | TabEvent::RealmReplaced
+        | TabEvent::DocumentOpened
         | TabEvent::Crashed
         | TabEvent::Binding { .. } => {}
     }

@@ -315,6 +315,7 @@ impl Document {
 
     fn apply_realm_request(&mut self, request: RealmRequest) {
         match request {
+            RealmRequest::DocumentOpened(document) => self.document_opened(document),
             RealmRequest::Timer(timeout) => {
                 let now = self.world.borrow().runtime.now();
                 let page_id =

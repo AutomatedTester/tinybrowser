@@ -530,10 +530,10 @@ impl Conn {
                 };
                 self.push_navigation_responded(&mut messages, tab_id, response, timestamp, sess);
             }
-            TabEvent::RealmReplaced => {
-                // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-open-steps
-                let url = tab.document_url().await.unwrap_or_default();
-                self.push_execution_contexts(&mut messages, tab_id, &url, sess);
+            TabEvent::DocumentOpened => {
+                // https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-documentOpened
+                self.push_document_opened(&mut messages, &tab, sess).await;
+                self.push_lifecycle_event(&mut messages, tab_id, "init", timestamp, sess);
             }
             TabEvent::Binding { name, payload } => {
                 self.push_binding_called(&mut messages, tab_id, &name, &payload, sess);
@@ -860,6 +860,29 @@ impl Conn {
         messages.push(navigated);
         self.push_execution_contexts(messages, tab_id, &url, session);
         let _ = tab.execute_browser_script(RUNTIME_CLEAR_HANDLES).await;
+    }
+
+    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-documentOpened
+    async fn push_document_opened(
+        &mut self,
+        messages: &mut Vec<Value>,
+        tab: &TabHandle,
+        session: Option<&str>,
+    ) {
+        let tab_id = tab.id();
+        let url = tab.document_url().await.unwrap_or_default();
+        let mut opened = json!({
+            "method": "Page.documentOpened",
+            "params": {"frame": {
+                "id": tab_id.to_string(),
+                "loaderId": self.current_loader(tab_id),
+                "url": url,
+                "securityOrigin": url_security_origin(&url),
+                "mimeType": "text/html",
+            }},
+        });
+        attach_session(&mut opened, session);
+        messages.push(opened);
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-executionContextsCleared

@@ -271,8 +271,8 @@ pub enum BrowserEvent {
     HistoryTraversal {
         delta: i32,
     },
-    // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-open-steps — the renderer replaces the realm the spec keeps, so the replacement is announced.
-    RealmReplaced,
+    // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-open-steps
+    DocumentOpened,
     // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-bindingCalled — the payload is pre-serialized by the page.
     Binding {
         name: String,

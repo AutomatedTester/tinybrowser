@@ -788,7 +788,7 @@ fn runtime_reports_console_calls_from_page_scripts() {
 }
 
 #[test]
-fn document_open_announces_replaced_contexts() {
+fn document_open_announces_a_new_document_without_replacing_the_realm() {
     let (_fixture, mut client) = start();
 
     let created = client
@@ -814,7 +814,7 @@ fn document_open_announces_replaced_contexts() {
         .call(
             "Runtime.evaluate",
             &json!({
-                "expression": "document.open(); document.write('<p>replaced</p>'); document.close(); 'reopened'",
+                "expression": "document.open(); document.write('<p>reopened</p>'); document.close(); 'reopened'",
                 "returnByValue": true,
             }),
             Some(&session),
@@ -822,8 +822,9 @@ fn document_open_announces_replaced_contexts() {
         .expect("reopen");
 
     let deadline = Instant::now() + Duration::from_secs(2);
+    let mut opened_frame = None;
+    let mut loaded = false;
     let mut cleared = false;
-    let mut created_contexts = Vec::new();
     while Instant::now() < deadline {
         let Some(event) = client
             .read_event(Duration::from_millis(200))
@@ -832,23 +833,88 @@ fn document_open_announces_replaced_contexts() {
             continue;
         };
         match event["method"].as_str() {
-            Some("Runtime.executionContextsCleared") => cleared = true,
-            Some("Runtime.executionContextCreated") => {
-                created_contexts.push(event["params"]["context"].clone());
+            Some("Page.documentOpened") => {
+                opened_frame = Some(event["params"]["frame"].clone());
             }
+            Some("Page.loadEventFired") => loaded = true,
+            Some("Runtime.executionContextsCleared") => cleared = true,
             _ => {}
         }
-        if cleared && !created_contexts.is_empty() {
+        if opened_frame.is_some() && loaded {
             break;
         }
     }
-    assert!(cleared, "executionContextsCleared after document.open");
+    let frame = opened_frame.expect("Page.documentOpened after document.open");
+    assert_eq!(frame["id"], json!(target_id));
+    assert_eq!(frame["url"], json!("about:blank"));
     assert!(
-        created_contexts
-            .iter()
-            .any(|context| context["auxData"]["isDefault"] == json!(true)),
-        "a fresh default context is announced, got {created_contexts:?}"
+        loaded,
+        "document.close() fires Page.loadEventFired for the reopened document"
     );
+    assert!(
+        !cleared,
+        "document.open keeps the realm, so no executionContextsCleared"
+    );
+}
+
+#[test]
+fn document_close_finishes_after_a_pending_blocking_script() {
+    let script = TestServer::start(
+        vec![(
+            "/blocking.js",
+            ok("text/javascript", b"window.__ran = true;"),
+        )],
+        None,
+    );
+    let (_fixture, mut client) = start();
+
+    let created = client
+        .call("Target.createTarget", &json!({"url": "about:blank"}), None)
+        .expect("create");
+    let target_id = created["targetId"].as_str().expect("target id").to_owned();
+    let attached = client
+        .call(
+            "Target.attachToTarget",
+            &json!({"targetId": target_id, "flatten": true}),
+            None,
+        )
+        .expect("attach");
+    let session = attached["sessionId"].as_str().expect("session").to_owned();
+
+    client
+        .call("Page.enable", &json!({}), Some(&session))
+        .expect("page enable");
+    let expression = format!(
+        "document.open(); document.write('<scr' + 'ipt src=\"http://{}/blocking.js\"></scr' + 'ipt>'); document.close();",
+        script.address()
+    );
+    client
+        .call(
+            "Runtime.evaluate",
+            &json!({"expression": expression, "returnByValue": true}),
+            Some(&session),
+        )
+        .expect("reopen");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut loaded = false;
+    while Instant::now() < deadline {
+        let Some(event) = client
+            .read_event(Duration::from_millis(200))
+            .expect("read event")
+        else {
+            continue;
+        };
+        if event["method"] == json!("Page.loadEventFired") {
+            loaded = true;
+            break;
+        }
+    }
+    assert!(
+        loaded,
+        "document.close() still finishes the document after its blocking script"
+    );
+    assert_eq!(evaluate(&mut client, &session, "window.__ran"), json!(true));
 }
 
 // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-createIsolatedWorld

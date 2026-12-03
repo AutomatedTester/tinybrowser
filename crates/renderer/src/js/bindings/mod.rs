@@ -9,6 +9,7 @@ pub(crate) use bindings_strings::{INTERFACE_COUNT, STRINGS};
 const _: () = assert!(INTERFACE_COUNT > 0);
 
 mod attributes;
+pub(crate) use attributes::install_parsed_handlers;
 mod clone;
 mod collections;
 mod cssom_host;

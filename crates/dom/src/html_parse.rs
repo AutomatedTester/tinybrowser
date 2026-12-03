@@ -19,6 +19,8 @@ pub struct DocumentHandle {
     id: u32,
     // https://github.com/servo/html5ever/blob/main/markup5ever/interface/tree_builder.rs — `TreeSink::elem_name` returns a borrow tied to `&self`; the name lives in the store, so stage it here for the length of that borrow.
     elem_name: RefCell<Option<QualName>>,
+    // https://html.spec.whatwg.org/multipage/parsing.html#creating-and-inserting-nodes
+    inserted: Rc<RefCell<Vec<NodeId>>>,
 }
 
 impl DocumentHandle {
@@ -27,6 +29,7 @@ impl DocumentHandle {
             store,
             id,
             elem_name: RefCell::new(None),
+            inserted: Rc::new(RefCell::new(Vec::new())),
         }
     }
 }
@@ -50,6 +53,11 @@ impl DocMutator for DocumentHandle {
             name.as_ref().expect("TreeSink::elem_name staged its name")
         })
     }
+
+    // https://html.spec.whatwg.org/multipage/parsing.html#creating-and-inserting-nodes
+    fn on_node_inserted(&self, node: NodeId) {
+        self.inserted.borrow_mut().push(node);
+    }
 }
 
 // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-document-write — bound the text a blocked parser can accumulate.
@@ -62,6 +70,8 @@ pub enum ParseChunk {
 
 pub struct HtmlParser {
     tokenizer: Tokenizer<TreeBuilder<NodeId, DocumentHtmlParser<DocumentHandle>>>,
+    // https://html.spec.whatwg.org/multipage/parsing.html#creating-and-inserting-nodes
+    inserted: Rc<RefCell<Vec<NodeId>>>,
     // https://html.spec.whatwg.org/multipage/parsing.html#the-input-stream
     network_input: BufferQueue,
     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-write-steps
@@ -100,8 +110,10 @@ impl HtmlParser {
                 quirks_mode: QuirksMode::NoQuirks,
             },
         };
+        let inserted = Rc::clone(&handle.inserted);
         Self {
             tokenizer: blitz_html::streaming_tokenizer(handle, opts),
+            inserted,
             network_input: BufferQueue::default(),
             script_input: BufferQueue::default(),
             network_closed: false,
@@ -165,6 +177,12 @@ impl HtmlParser {
     // https://html.spec.whatwg.org/multipage/parsing.html#the-end
     pub fn close_network(&mut self) {
         self.network_closed = true;
+    }
+
+    // https://html.spec.whatwg.org/multipage/parsing.html#creating-and-inserting-nodes
+    #[must_use]
+    pub fn take_inserted_nodes(&self) -> Vec<NodeId> {
+        std::mem::take(&mut self.inserted.borrow_mut())
     }
 
     #[must_use]

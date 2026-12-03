@@ -1443,7 +1443,8 @@ impl Worker {
             | RealmRequest::DeclarativeRefresh(_)
             | RealmRequest::Binding { .. }
             | RealmRequest::Console { .. }
-            | RealmRequest::ExceptionThrown { .. } => {}
+            | RealmRequest::ExceptionThrown { .. }
+            | RealmRequest::DocumentOpened(_) => {}
         }
     }
 

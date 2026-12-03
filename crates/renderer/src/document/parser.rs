@@ -171,6 +171,9 @@ pub(crate) fn open(world: &Rc<RefCell<World>>, document: u32) -> Result<(), Writ
             .borrow_mut()
             .set_main_ready_state(crate::ReadyState::Loading);
     }
+    // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-open-steps
+    world.borrow().clear_document_event_targets(document);
+    world.borrow().queue_document_opened(document);
     clear_children(world, document);
     start_script_created(world, document);
     Ok(())
@@ -198,7 +201,7 @@ fn clear_children(world: &Rc<RefCell<World>>, document: u32) {
 pub(crate) fn close(world: &Rc<RefCell<World>>, document: u32) -> Result<Drive, WriteError> {
     {
         let world_ref = world.borrow();
-        let doc = world_ref.doc_mut();
+        let mut doc = world_ref.doc_mut();
         if doc.state.throw_on_dynamic_markup_insertion > 0 {
             return Err(WriteError::InvalidState);
         }
@@ -213,6 +216,10 @@ pub(crate) fn close(world: &Rc<RefCell<World>>, document: u32) -> Result<Drive, 
         }
         // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#closing-the-input-stream — insert the explicit EOF, but wait for a pending parsing-blocking script.
         if doc.state.pending_blocking_script.is_some() {
+            // https://html.spec.whatwg.org/multipage/parsing.html#the-input-stream — the script's completion must find the stream already closed so the resumed parser can finish the document.
+            if let Some(parser) = doc.state.html_parsers.get_mut(&document) {
+                parser.close_network();
+            }
             return Ok(Drive::Blocked);
         }
     }
@@ -250,6 +257,8 @@ enum Feed {
 
 fn drive_input(world: &Rc<RefCell<World>>, document: u32, feed: Feed) -> Drive {
     loop {
+        // https://html.spec.whatwg.org/multipage/parsing.html#creating-and-inserting-nodes — handlers, base, meta and option selectedness must exist before a parser-inserted script runs.
+        drain_inserted(world, document);
         if let Some(pending) = take_pending_inline_script(world, document) {
             if !prepare(world, document, pending) {
                 return Drive::Blocked;
@@ -273,6 +282,8 @@ fn drive_input(world: &Rc<RefCell<World>>, document: u32, feed: Feed) -> Drive {
                 (parser.feed_network(), parser.network_closed())
             }
         };
+        // https://html.spec.whatwg.org/multipage/parsing.html#creating-and-inserting-nodes
+        drain_inserted(world, document);
         match chunk {
             ParseChunk::Script(node) => {
                 if !prepare(world, document, node) {
@@ -353,15 +364,129 @@ fn prepare(world: &Rc<RefCell<World>>, document: u32, node: blitz_traits::node_i
     }
 }
 
+// https://html.spec.whatwg.org/multipage/parsing.html#creating-and-inserting-nodes
+pub(crate) fn drain_inserted(world: &Rc<RefCell<World>>, document: u32) {
+    let nodes = {
+        let world_ref = world.borrow();
+        let mut doc = world_ref.doc_mut();
+        doc.state
+            .html_parsers
+            .get_mut(&document)
+            .map_or_default(|parser| parser.take_inserted_nodes())
+    };
+    process_inserted(world, document, nodes);
+}
+
+enum InsertedKind {
+    Other,
+    Option,
+    Base,
+    Meta,
+}
+
+struct InsertedNode {
+    id: NodeId,
+    handler: bool,
+    kind: InsertedKind,
+}
+
+// https://html.spec.whatwg.org/multipage/parsing.html#creating-and-inserting-nodes
+fn process_inserted(
+    world: &Rc<RefCell<World>>,
+    document: u32,
+    nodes: Vec<blitz_traits::node_id::NodeId>,
+) {
+    if nodes.is_empty() {
+        return;
+    }
+    let inserted: Vec<InsertedNode> = {
+        let world_ref = world.borrow();
+        let Some(parsed) = world_ref.document(NodeId::from_raw((document, 0))) else {
+            return;
+        };
+        let base = &parsed.document.base;
+        let mut inserted = Vec::new();
+        for node in nodes {
+            let Some(tree) = base.get_node(node) else {
+                continue;
+            };
+            let Some(element) = tree.data.downcast_element() else {
+                continue;
+            };
+            let id = NodeId { document, node };
+            let handler = element.attrs.iter().any(|attribute| {
+                attribute.name.ns == markup5ever::ns!()
+                    && crate::dom::tree::is_handler_attribute_name(attribute.name.local.as_ref())
+            });
+            let kind = if !crate::dom::tree::is_connected(base, node) {
+                InsertedKind::Other
+            } else if crate::dom::tree::is_html_element(base, node, "option") {
+                InsertedKind::Option
+            } else if crate::dom::tree::is_html_element(base, node, "base") {
+                InsertedKind::Base
+            } else if crate::dom::tree::is_html_element(base, node, "meta") {
+                InsertedKind::Meta
+            } else {
+                InsertedKind::Other
+            };
+            inserted.push(InsertedNode { id, handler, kind });
+        }
+        inserted
+    };
+    // https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-content-attributes
+    let context = world.borrow().realm_context.clone();
+    if let Some(context) = context {
+        for node in inserted.iter().filter(|node| node.handler) {
+            context.with(|ctx| {
+                let _ = crate::js::install_parsed_handlers(&ctx, node.id);
+            });
+        }
+    }
+    // https://html.spec.whatwg.org/multipage/form-elements.html#the-select-element
+    let options: Vec<blitz_traits::node_id::NodeId> = inserted
+        .iter()
+        .filter(|node| matches!(node.kind, InsertedKind::Option))
+        .map(|node| node.id.node)
+        .collect();
+    if !options.is_empty() {
+        let world_ref = world.borrow();
+        if let Some(mut parsed) = world_ref.document_mut_by_id(document) {
+            crate::dom::forms::options_inserted(&mut parsed, options);
+        }
+    }
+    // https://html.spec.whatwg.org/multipage/semantics.html#the-base-element
+    // https://html.spec.whatwg.org/multipage/semantics.html#meta-referrer
+    // https://w3c.github.io/webappsec-csp/#meta-element
+    let mut world_ref = world.borrow_mut();
+    for node in inserted {
+        match node.kind {
+            InsertedKind::Base => {
+                world_ref.apply_base_element(node.id);
+            }
+            InsertedKind::Meta => {
+                world_ref.apply_meta_referrer(node.id);
+                world_ref.apply_meta_policy(node.id);
+            }
+            InsertedKind::Other | InsertedKind::Option => {}
+        }
+    }
+}
+
 // https://html.spec.whatwg.org/multipage/parsing.html#the-end
 fn finish(world: &Rc<RefCell<World>>, document: u32) {
-    let world_ref = world.borrow();
-    let mut doc = world_ref.doc_mut();
-    if let Some(parser) = doc.state.html_parsers.remove(&document) {
+    let inserted = {
+        let world_ref = world.borrow();
+        let mut doc = world_ref.doc_mut();
+        let Some(parser) = doc.state.html_parsers.remove(&document) else {
+            return;
+        };
         parser.finish();
+        let inserted = parser.take_inserted_nodes();
         if doc.document == Some(document) {
             doc.state.parser_end_pending.insert(document);
             doc.stream_closed = true;
         }
-    }
+        inserted
+    };
+    process_inserted(world, document, inserted);
 }

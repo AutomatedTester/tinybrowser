@@ -2178,31 +2178,10 @@ pub(super) fn register_inserted_iframes(ctx: &Ctx<'_>, inserted: &[NodeId]) -> R
 // https://html.spec.whatwg.org/multipage/semantics.html#meta-referrer
 // https://w3c.github.io/webappsec-referrer-policy/#parse-referrer-policy-from-meta
 pub(crate) fn apply_meta_referrer(ctx: &Ctx<'_>, id: NodeId) {
-    let policy = {
-        let world = world(ctx);
-        let Ok(world) = world else {
-            return;
-        };
-        let world = world.borrow();
-        let Some(parsed) = world.document(id) else {
-            return;
-        };
-        let base = &parsed.document.base;
-        let name = crate::dom::tree::attr(base, id.node, "name").unwrap_or_default();
-        if !name.eq_ignore_ascii_case("referrer") {
-            return;
-        }
-        net::ReferrerPolicy::from_meta(
-            crate::dom::tree::attr(base, id.node, "content").unwrap_or_default(),
-        )
-    };
-    let Some(policy) = policy else {
-        return;
-    };
     let Ok(world) = world(ctx) else {
         return;
     };
-    world.borrow().doc_mut().policy.referrer_policy = Some(policy);
+    world.borrow_mut().apply_meta_referrer(id);
 }
 
 // https://html.spec.whatwg.org/multipage/semantics.html#attr-meta-http-equiv-refresh

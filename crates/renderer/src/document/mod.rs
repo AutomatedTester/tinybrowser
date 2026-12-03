@@ -2313,6 +2313,28 @@ impl Document {
         }
     }
 
+    // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-open-steps
+    fn document_opened(&mut self, document: u32) {
+        if self.world.borrow().main_document_id() != Some(document) {
+            return;
+        }
+        self.load_fired = false;
+        self.load_delay = LoadDelay::default();
+        self.stream_guard = Some(self.load_delay.guard());
+        self.pending_frame_loads.clear();
+        if let Some(id) = self.refresh.reset() {
+            self.timers.remove(id);
+        }
+        self.events.retain(|(_, event)| {
+            !matches!(
+                event,
+                RendererEvent::Browser(BrowserEvent::Load | BrowserEvent::DomContentLoaded)
+            )
+        });
+        // https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-documentOpened
+        self.record_event(RendererEvent::Browser(BrowserEvent::DocumentOpened));
+    }
+
     fn reset_js_realm(&mut self) {
         // https://html.spec.whatwg.org/multipage/webappapis.html#concept-task-runnable
         for task in self.tasks.take_all() {
@@ -2641,6 +2663,8 @@ impl Document {
             doc.parser_active = false;
             doc.state.parser_end_pending.remove(&document);
         }
+        // https://html.spec.whatwg.org/multipage/parsing.html#creating-and-inserting-nodes
+        self::parser::drain_inserted(&self.world, document);
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#scroll-to-fragid
         self.update_url_target();
         // https://w3c.github.io/webappsec-csp/#should-block-inline
@@ -2807,22 +2831,6 @@ impl Document {
         self.world.borrow_mut().apply_meta_policy(id);
     }
 
-    // https://html.spec.whatwg.org/multipage/semantics.html#meta-referrer
-    fn apply_meta_referrer(&mut self, id: crate::dom::tree::NodeId) {
-        let policy = self.world.borrow().document(id).and_then(|parsed| {
-            let base = &parsed.document.base;
-            let name = crate::dom::tree::attr(base, id.node, "name").unwrap_or_default();
-            if !name.eq_ignore_ascii_case("referrer") {
-                return None;
-            }
-            let content = crate::dom::tree::attr(base, id.node, "content").unwrap_or_default();
-            net::ReferrerPolicy::from_meta(content)
-        });
-        if let Some(policy) = policy {
-            self.world.borrow().doc_mut().policy.referrer_policy = Some(policy);
-        }
-    }
-
     pub(in crate::document) fn inline_script_violations(
         &self,
         source: &str,
@@ -2984,7 +2992,7 @@ impl Document {
                     continue;
                 }
                 ParseStep::Meta(id) => {
-                    self.apply_meta_referrer(id);
+                    self.world.borrow_mut().apply_meta_referrer(id);
                     self.apply_meta_csp(id);
                     continue;
                 }
