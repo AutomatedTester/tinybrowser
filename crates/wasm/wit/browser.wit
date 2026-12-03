@@ -316,6 +316,10 @@ interface engine {
         back: func() -> result<bool, string>;
         /// Navigates to the next history entry if available.
         forward: func() -> result<bool, string>;
+        /// Reloads the current history entry without changing the session
+        /// history: a remote entry is fetched again, a local entry is mounted
+        /// again.
+        reload: func() -> result<_, string>;
         /// Whether `back` has a previous entry to navigate to.
         can-go-back: func() -> bool;
         /// Whether `forward` has a next entry to navigate to.

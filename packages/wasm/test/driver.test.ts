@@ -50,6 +50,15 @@ function hangingTransport(onAbort: () => void): Transport {
   };
 }
 
+function delayedTransport(delayMs: number): Transport {
+  return {
+    exchange: async () => {
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+      return okOutcome();
+    },
+  };
+}
+
 interface CreateBrowserOptions {
   transport?: Transport;
   fonts?: readonly Uint8Array[];
@@ -240,8 +249,128 @@ describe("driver navigation", () => {
       maxIdleSteps: 3,
     });
 
+    expect(result.ok).toBe(false);
     expect(result.reason).toBe("step-cap");
     expect(result.steps).toBe(4);
+    browser.dispose();
+  });
+
+  test("settles networkidle without exhausting maxIdleSteps", async () => {
+    const { browser } = await createBrowser({ network: true });
+    const tab = browser
+      .createContext()
+      .openTab("http://tinybrowser.invalid/", "");
+    await tab.goto("https://example.com/");
+
+    const result = await tab.waitForIdle({
+      waitUntil: "networkidle",
+      maxIdleSteps: 3,
+      timeoutMs: 5_000,
+    });
+
+    expect(result.ok).toBe(true);
+    expect(result.reason).toBe("networkidle");
+    expect(result.idleSteps).toBeGreaterThan(0);
+    browser.dispose();
+  });
+
+  test("settles networkidle with zero-delay steps and a small idle budget", async () => {
+    const { browser } = await createBrowser({
+      network: true,
+      stepDelay: 0n,
+    });
+    const tab = browser
+      .createContext()
+      .openTab("http://tinybrowser.invalid/", "");
+
+    const result = await tab.goto("https://example.com/", {
+      waitUntil: "networkidle",
+      maxIdleSteps: 3,
+      timeoutMs: 5_000,
+    });
+
+    expect(result.ok).toBe(true);
+    expect(result.reason).toBe("networkidle");
+    expect(result.idleSteps).toBeGreaterThan(0);
+    browser.dispose();
+  });
+
+  test("a committed load that never fires load stops at the step cap", async () => {
+    const { browser } = await createBrowser({
+      neverLoad: true,
+      stepDelay: 1n,
+      htmlText: "content",
+    });
+    const tab = browser
+      .createContext()
+      .openTab("http://tinybrowser.invalid/", "");
+
+    const result = await tab.goto("https://example.com/", {
+      maxIdleSteps: 3,
+      timeoutMs: 2_000,
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.reason).toBe("step-cap");
+    browser.dispose();
+  });
+
+  test("yields to a pending fetch instead of exhausting maxSteps at zero delay", async () => {
+    const { browser } = await createBrowser(
+      { network: true, neverLoad: true, stepDelay: 0n },
+      { transport: hangingTransport(() => {}) },
+    );
+    const tab = browser
+      .createContext()
+      .openTab("http://tinybrowser.invalid/", "");
+
+    const result = await tab.goto("https://example.com/", {
+      maxSteps: 100,
+      timeoutMs: 200,
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.reason).toBe("timeout");
+    expect(result.steps).toBeLessThan(100);
+    browser.dispose();
+  });
+
+  test("a settled fetch wakes the pump before the poll slice ends", async () => {
+    const { browser } = await createBrowser(
+      { network: true },
+      { transport: delayedTransport(30) },
+    );
+    const tab = browser
+      .createContext()
+      .openTab("http://tinybrowser.invalid/", "");
+
+    const result = await tab.goto("https://example.com/", {
+      timeoutMs: 5_000,
+    });
+
+    expect(result.ok).toBe(true);
+    expect(result.reason).toBe("load");
+    expect(result.elapsedMs).toBeLessThan(200);
+    browser.dispose();
+  });
+
+  test("starts the networkidle window when a delayed fetch finishes", async () => {
+    const { browser } = await createBrowser(
+      { network: true },
+      { transport: delayedTransport(400) },
+    );
+    const tab = browser
+      .createContext()
+      .openTab("http://tinybrowser.invalid/", "");
+
+    const result = await tab.goto("https://example.com/", {
+      waitUntil: "networkidle",
+      timeoutMs: 5_000,
+    });
+
+    expect(result.ok).toBe(true);
+    expect(result.reason).toBe("networkidle");
+    expect(result.elapsedMs).toBeGreaterThanOrEqual(900);
     browser.dispose();
   });
 
@@ -460,8 +589,11 @@ describe("driver lifecycle", () => {
       .openTab("http://tinybrowser.invalid/", "");
     const state: TabState = {
       url: "https://example.com/next",
-      history: [{ tag: "remote", val: "https://example.com/next" }],
-      historyIndex: 0,
+      history: [
+        { tag: "remote", val: "https://example.com/" },
+        { tag: "remote", val: "https://example.com/next" },
+      ],
+      historyIndex: 1,
       sessionStorage: [
         {
           origin: "https://example.com",
@@ -481,6 +613,41 @@ describe("driver lifecycle", () => {
 
     const restored = await tab.restoreTabState(state, { timeoutMs: 2_000 });
     expect(restored.ok).toBe(true);
+    expect(restored.reason).toBe("load");
+    expect(restored.url).toBe("https://example.com/next");
+    expect(module.state.reloadCalls).toBe(1);
+    expect(tab.exportTabState()).toEqual(state);
+    browser.dispose();
+  });
+
+  test("openTab defaults to a blank document", async () => {
+    const { browser, module } = await createBrowser();
+    const tab = browser.createContext().openTab();
+
+    expect(module.state.tabs).toHaveLength(1);
+    expect(tab.url()).toBe("about:blank");
+    expect(tab.exportTabState()).toEqual({
+      url: "about:blank",
+      history: [{ tag: "remote", val: "about:blank" }],
+      historyIndex: 0,
+      sessionStorage: [],
+    });
+    browser.dispose();
+  });
+
+  test("reload pumps a fresh navigation without touching history", async () => {
+    const { browser, module } = await createBrowser();
+    const tab = browser.createContext().openTab();
+
+    const result = await tab.reload({ waitUntil: "load" });
+
+    expect(result.ok).toBe(true);
+    expect(result.reason).toBe("load");
+    expect(result.url).toBe("about:blank");
+    expect(module.state.reloadCalls).toBe(1);
+    expect(tab.exportTabState().history).toEqual([
+      { tag: "remote", val: "about:blank" },
+    ]);
     browser.dispose();
   });
 });

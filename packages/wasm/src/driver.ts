@@ -184,7 +184,7 @@ export class TinyBrowser {
   readonly raw: RawEngine;
   readonly bridge: HostBridge;
   readonly #root: EngineExports;
-  readonly #wakeups = new OwnerWakeups();
+  readonly #wakeups: OwnerWakeups;
   readonly #contexts = new Set<BrowserContext>();
   readonly #loadFonts: (() => Promise<readonly Uint8Array[]>) | undefined;
   #fontsLoading: Promise<void> | undefined;
@@ -195,11 +195,13 @@ export class TinyBrowser {
   constructor(
     root: EngineExports,
     bridge: HostBridge,
+    wakeups: OwnerWakeups,
     options: TinyBrowserOptions,
   ) {
     this.#root = root;
     this.raw = root.engine;
     this.bridge = bridge;
+    this.#wakeups = wakeups;
     this.#loadFonts = options.loadFonts;
     for (const font of options.fonts ?? []) {
       this.#fontFamilyCount += this.raw.registerFont(font);
@@ -294,7 +296,7 @@ export class BrowserContext {
     return this.raw.userAgent();
   }
 
-  openTab(url: string, html: string): BrowserTab {
+  openTab(url = "about:blank", html = ""): BrowserTab {
     this.#assertLive();
     const rawTab = this.raw.openTab(url, html);
     let tab: BrowserTab;
@@ -582,12 +584,26 @@ export class BrowserTab {
     this.raw.importTabState(tabStateToWit(state));
   }
 
+  reload(options: NavigationOptions = {}): Promise<NavigationResult> {
+    this.#assertLive();
+    const startedAt = nowMs();
+    try {
+      this.raw.events();
+      this.raw.reload();
+    } catch (error) {
+      return Promise.resolve(
+        this.#failureResult(startedAt, "navigation-failed", formatError(error)),
+      );
+    }
+    return this.#pump(true, options, "load", startedAt);
+  }
+
   restoreTabState(
     state: TabState,
-    options: IdleOptions = {},
+    options: NavigationOptions = {},
   ): Promise<NavigationResult> {
     this.importTabState(state);
-    return this.waitForIdle(options);
+    return this.reload(options);
   }
 
   dispose(): void {
@@ -652,7 +668,8 @@ export class BrowserTab {
     let navigatedSeen = false;
     let loadFired = false;
     let domContentLoaded = false;
-    let lastNetworkActivity = startedAt;
+    let networkIdleSince: number | null = null;
+    let steppedAt = startedAt;
 
     const finish = (
       ok: boolean,
@@ -668,6 +685,52 @@ export class BrowserTab {
       ...(error === undefined ? {} : { error }),
     });
 
+    const remainingBudgetMs = (): number =>
+      Math.max(0, timeoutMs - (nowMs() - startedAt));
+
+    const idleWaitMs = (): number => {
+      const budget = remainingBudgetMs();
+      switch (waitUntil) {
+        case "networkidle":
+          if (!contentCommitted) return Math.min(budget, 1);
+          return Math.min(
+            budget,
+            PUMP_SLICE_MS,
+            Math.max(
+              0,
+              NETWORK_IDLE_MS - (nowMs() - (networkIdleSince ?? steppedAt)),
+            ),
+          );
+        case "quiet":
+          if (!contentCommitted) return Math.min(budget, 1);
+          return Math.min(
+            budget,
+            PUMP_SLICE_MS,
+            Math.max(
+              0,
+              POST_MOUNT_SETTLE_MS - (nowMs() - (contentAt ?? startedAt)),
+            ),
+          );
+        case "load":
+        case "domcontentloaded":
+          return Math.min(budget, 1);
+        default: {
+          const exhaustive: never = waitUntil;
+          return exhaustive;
+        }
+      }
+    };
+
+    const waitBudgeted = async (waitMs: number): Promise<void> => {
+      const budget = remainingBudgetMs();
+      if (budget === 0) return;
+      await this.#wakeups.wait(
+        owner,
+        Math.max(1, Math.min(waitMs, budget)),
+        signal,
+      );
+    };
+
     for (;;) {
       if (signal?.aborted === true) {
         this.#bridge.cancelOwner(owner);
@@ -680,12 +743,12 @@ export class BrowserTab {
         return finish(false, "timeout");
       }
       if (steps >= maxSteps) {
-        return finish(contentCommitted, "step-cap");
+        return finish(false, "step-cap");
       }
 
       const delay = tab.step();
       steps += 1;
-      const steppedAt = nowMs();
+      steppedAt = nowMs();
       const events = tab.events();
 
       let navigationFailed: string | undefined;
@@ -740,9 +803,10 @@ export class BrowserTab {
 
       if (inFlight > 0) {
         idleSteps = 0;
-        lastNetworkActivity = steppedAt;
+        networkIdleSince = null;
       } else {
         if (inFlight < lastInFlight) idleSteps = 0;
+        networkIdleSince ??= steppedAt;
         idleSteps += 1;
       }
       lastInFlight = inFlight;
@@ -761,7 +825,8 @@ export class BrowserTab {
           case "networkidle":
             if (
               inFlight === 0 &&
-              steppedAt - lastNetworkActivity >= NETWORK_IDLE_MS
+              networkIdleSince !== null &&
+              steppedAt - networkIdleSince >= NETWORK_IDLE_MS
             ) {
               return finish(true, "networkidle");
             }
@@ -782,31 +847,30 @@ export class BrowserTab {
       }
 
       if (idleSteps > maxIdleSteps) {
-        return finish(contentCommitted, "step-cap");
+        return finish(false, "step-cap");
       }
 
       if (delay === undefined) {
         const waitMs =
-          inFlight === 0
-            ? Math.max(0, POST_MOUNT_SETTLE_MS - sinceContent)
-            : Math.min(
-                PUMP_SLICE_MS,
-                Math.max(0, timeoutMs - (nowMs() - startedAt)),
-              );
-        await this.#wakeups.wait(owner, waitMs, signal);
+          inFlight > 0
+            ? Math.min(PUMP_SLICE_MS, remainingBudgetMs())
+            : idleWaitMs();
+        await waitBudgeted(waitMs);
         continue;
       }
 
       const delayMs = Number(delay);
-      if (delayMs > 0) {
-        const waitMs =
-          inFlight > 0
-            ? Math.max(
-                Math.min(delayMs, PUMP_SLICE_MS),
-                MIN_LOAD_TICK_MS,
-              )
-            : Math.min(delayMs, PUMP_SLICE_MS);
-        await this.#wakeups.wait(owner, waitMs, signal);
+      if (inFlight > 0) {
+        await waitBudgeted(
+          Math.max(MIN_LOAD_TICK_MS, Math.min(delayMs, PUMP_SLICE_MS)),
+        );
+      } else if (delayMs > 0) {
+        await waitBudgeted(Math.min(delayMs, PUMP_SLICE_MS));
+      } else if (
+        contentCommitted &&
+        (waitUntil === "networkidle" || waitUntil === "quiet")
+      ) {
+        await waitBudgeted(Math.max(1, idleWaitMs()));
       }
     }
   }
@@ -819,9 +883,13 @@ export class BrowserTab {
 export async function createTinyBrowser(
   options: TinyBrowserOptions,
 ): Promise<TinyBrowser> {
+  const wakeups = new OwnerWakeups();
   const bridge = new HostBridge({
     transport: options.transport,
-    ...(options.onWake === undefined ? {} : { onWake: options.onWake }),
+    onWake: (owner) => {
+      wakeups.wake(owner);
+      options.onWake?.(owner);
+    },
     ...(options.onError === undefined ? {} : { onError: options.onError }),
   });
   const wasi = options.wasi ?? createMinimalWasi();
@@ -835,5 +903,5 @@ export async function createTinyBrowser(
 
   const root = await options.instantiate(options.module, imports);
   bridge.bind(root.engine);
-  return new TinyBrowser(root, bridge, options);
+  return new TinyBrowser(root, bridge, wakeups, options);
 }

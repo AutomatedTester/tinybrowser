@@ -23,6 +23,7 @@ const FONT_PATH = fileURLToPath(
 const LOGIN_PATH = "/login";
 const APP_PATH = "/app";
 const CHECK_PATH = "/check";
+const RESTORE_PATH = "/restore";
 const HANG_PATH = "/hang";
 
 interface LiveServer {
@@ -98,6 +99,13 @@ async function startLiveServer(): Promise<LiveServer> {
       response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
       response.end(
         `<!doctype html><html><body><div id="cookies">${cookie}</div></body></html>`,
+      );
+      return;
+    }
+    if (url === RESTORE_PATH) {
+      response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      response.end(
+        '<!doctype html><html><head><title>Restored title</title></head><body><p id="mark">restored page</p></body></html>',
       );
       return;
     }
@@ -342,6 +350,49 @@ describe("live Wasm integration", () => {
       } finally {
         tab.dispose();
         context.dispose();
+      }
+    });
+  });
+
+  test("restoreTabState loads the saved entry without growing history", async () => {
+    await withBrowser(async (browser) => {
+      const restoreUrl = `${live.baseUrl}${RESTORE_PATH}`;
+      const context = browser.createContext();
+      const tab = context.openTab();
+      let saved: TabState;
+      try {
+        const navigation = await tab.goto(restoreUrl, { waitUntil: "load" });
+        expect(navigation.ok).toBe(true);
+        expect(tab.title()).toBe("Restored title");
+        saved = tab.exportTabState();
+        expect(saved.url).toBe(restoreUrl);
+        expect(saved.historyIndex).toBe(saved.history.length - 1);
+      } finally {
+        tab.dispose();
+        context.dispose();
+      }
+
+      const restoredContext = browser.createContext();
+      const restored = restoredContext.openTab();
+      try {
+        const result = await restored.restoreTabState(saved, {
+          waitUntil: "load",
+        });
+        expect(result.ok).toBe(true);
+        expect(result.reason).toBe("load");
+        expect(restored.url()).toBe(restoreUrl);
+        expect(restored.title()).toBe("Restored title");
+        expect(
+          restored.eval("document.getElementById('mark').textContent"),
+        ).toBe("restored page");
+
+        const after = restored.exportTabState();
+        expect(after.history).toEqual(saved.history);
+        expect(after.historyIndex).toBe(saved.historyIndex);
+        expect(after.history.length).toBe(saved.history.length);
+      } finally {
+        restored.dispose();
+        restoredContext.dispose();
       }
     });
   });

@@ -21,7 +21,6 @@ import {
 
 import {
   pageSnapshot,
-  restoreCurrentPage,
   withSessionTab,
   type PageSnapshot,
 } from "./browser.js";
@@ -142,6 +141,7 @@ const navigationOutput = object({
   title: string(),
   text: string(),
   steps: number(),
+  idleSteps: number(),
   elapsedMs: number(),
   error: string().optional(),
 });
@@ -220,9 +220,9 @@ function parseWaitUntil(value: string | undefined): WaitUntil | undefined {
 
 function navigationOptions(
   input: {
-    readonly waitUntil?: string;
-    readonly timeoutMs?: number;
-    readonly maxSteps?: number;
+    readonly waitUntil?: string | undefined;
+    readonly timeoutMs?: number | undefined;
+    readonly maxSteps?: number | undefined;
   },
   signal: AbortSignal,
 ): NavigationOptions {
@@ -235,7 +235,7 @@ function navigationOptions(
   };
 }
 
-function navigationResultJson(result: NavigationResult): {
+export interface NavigationResultJson {
   ok: boolean;
   reason: string;
   url: string;
@@ -243,7 +243,11 @@ function navigationResultJson(result: NavigationResult): {
   idleSteps: number;
   elapsedMs: number;
   error?: string;
-} {
+}
+
+function navigationResultJson(
+  result: NavigationResult,
+): NavigationResultJson {
   return {
     ok: result.ok,
     reason: result.reason,
@@ -255,12 +259,7 @@ function navigationResultJson(result: NavigationResult): {
   };
 }
 
-function pageOutput(
-  sessionId: string,
-  tabId: string,
-  page: PageSnapshot,
-  result: NavigationResult,
-): {
+export interface PageOutput {
   sessionId: string;
   tabId: string;
   ok: boolean;
@@ -269,9 +268,17 @@ function pageOutput(
   title: string;
   text: string;
   steps: number;
+  idleSteps: number;
   elapsedMs: number;
   error?: string;
-} {
+}
+
+export function pageOutput(
+  sessionId: string,
+  tabId: string,
+  page: PageSnapshot,
+  result: NavigationResult,
+): PageOutput {
   return {
     sessionId,
     tabId,
@@ -281,8 +288,61 @@ function pageOutput(
     title: page.title,
     text: page.text,
     steps: result.steps,
+    idleSteps: result.idleSteps,
     elapsedMs: result.elapsedMs,
     ...(result.error === undefined ? {} : { error: result.error }),
+  };
+}
+
+const DEFAULT_EVAL_TIMEOUT_MS = 5000;
+
+export interface EvalTarget {
+  evalBounded(source: string, timeoutMs: number): string;
+}
+
+export interface BrowseEvalInput {
+  readonly waitUntil?: string | undefined;
+  readonly evalTimeoutMs?: number | undefined;
+  readonly navigationTimeoutMs?: number | undefined;
+}
+
+export function evalNavigationOptions(
+  input: BrowseEvalInput,
+  signal: AbortSignal,
+): NavigationOptions {
+  return navigationOptions(
+    {
+      ...(input.waitUntil === undefined ? {} : { waitUntil: input.waitUntil }),
+      ...(input.navigationTimeoutMs === undefined
+        ? {}
+        : { timeoutMs: input.navigationTimeoutMs }),
+    },
+    signal,
+  );
+}
+
+export interface EvalPageOutput {
+  result?: string;
+  navigation?: NavigationResultJson;
+}
+
+export function evalPage(
+  target: EvalTarget,
+  input: BrowseEvalInput & { readonly script: string },
+  navigation: NavigationResult | undefined,
+): EvalPageOutput {
+  const result =
+    navigation !== undefined && !navigation.ok
+      ? undefined
+      : target.evalBounded(
+          input.script,
+          input.evalTimeoutMs ?? DEFAULT_EVAL_TIMEOUT_MS,
+        );
+  return {
+    ...(result === undefined ? {} : { result }),
+    ...(navigation === undefined
+      ? {}
+      : { navigation: navigationResultJson(navigation) }),
   };
 }
 
@@ -342,8 +402,12 @@ const evaluate = mutation(
         description:
           "JavaScript source to evaluate in the page's main world. The result is returned as text.",
       }),
-      timeoutMs: number({
+      evalTimeoutMs: number({
         description: "Evaluation budget in milliseconds. Defaults to 5000.",
+      }).optional(),
+      navigationTimeoutMs: number({
+        description:
+          "Navigation budget in milliseconds. Defaults to tinybrowser's 25000 ms.",
       }).optional(),
       waitUntil: waitUntilSchema,
     }),
@@ -351,7 +415,7 @@ const evaluate = mutation(
       sessionId: string(),
       tabId: string(),
       url: string(),
-      result: string(),
+      result: string().optional(),
       navigation: navigationResultSchema.optional(),
     }),
   },
@@ -364,24 +428,16 @@ const evaluate = mutation(
         fetch: (url, init) => ctx.fetch(url, init),
       },
       async ({ tab, storedState }) => {
-        const options = navigationOptions(input, ctx.signal);
+        const options = evalNavigationOptions(input, ctx.signal);
         const navigation =
           input.url === undefined
-            ? await restoreCurrentPage(
-                tab,
-                storedState ?? emptyTabState,
-                options,
-              )
+            ? await tab.restoreTabState(storedState ?? emptyTabState, options)
             : await tab.goto(input.url, options);
-        const result = tab.evalBounded(input.script, input.timeoutMs ?? 5000);
         return {
           sessionId: input.sessionId,
           tabId: input.tabId,
           url: tab.url(),
-          result,
-          ...(navigation === undefined
-            ? {}
-            : { navigation: navigationResultJson(navigation) }),
+          ...evalPage(tab, input, navigation),
         };
       },
     ),

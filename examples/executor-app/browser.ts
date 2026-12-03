@@ -8,8 +8,6 @@ import {
   type FetchLike,
   type FetchOutcome,
   type FetchRequest,
-  type NavigationOptions,
-  type NavigationResult,
   type TabState,
   type TinyBrowser,
   type Transport,
@@ -130,7 +128,7 @@ export async function withSessionTab<T>(
   const context = engine.createContext(
     userAgent === undefined ? { storageState } : { storageState, userAgent },
   );
-  const tab = context.openTab("about:blank", "");
+  const tab = context.openTab();
   const owner = tab.owner();
   ownerTransport.register(owner, options.fetch);
 
@@ -177,28 +175,6 @@ export async function withSessionTab<T>(
 
   if (failure !== undefined) throw failure.error;
   return result as T;
-}
-
-export async function restoreCurrentPage(
-  tab: BrowserTab,
-  state: TabState,
-  options: NavigationOptions = {},
-): Promise<NavigationResult | undefined> {
-  const entry = state.history[state.historyIndex];
-  if (entry === undefined) {
-    if (state.url === "about:blank") return undefined;
-    return tab.goto(state.url, options);
-  }
-  switch (entry.tag) {
-    case "remote":
-      return tab.goto(entry.val, options);
-    case "local":
-      return tab.mount(entry.val[0], entry.val[1], options);
-    default: {
-      const exhaustive: never = entry;
-      return exhaustive;
-    }
-  }
 }
 
 export interface PageSnapshot {

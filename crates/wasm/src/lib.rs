@@ -329,6 +329,8 @@ impl GuestContext for Context {
 
 type PendingNavigation = Arc<Mutex<Option<Result<Mount, String>>>>;
 
+const BLANK_URL: &str = "about:blank";
+
 #[derive(Clone)]
 enum HistoryEntry {
     Remote(String),
@@ -435,6 +437,15 @@ impl GuestTab for Tab {
         };
         self.restore_entry(&entry)?;
         Ok(true)
+    }
+
+    fn reload(&self) -> Result<(), String> {
+        let entry = {
+            let history = self.history.borrow();
+            history.entries.get(history.index).cloned()
+        };
+        let entry = entry.ok_or_else(|| "tab has no current history entry".to_owned())?;
+        self.restore_entry(&entry)
     }
 
     fn can_go_back(&self) -> bool {
@@ -786,6 +797,8 @@ impl Tab {
 
     fn restore_entry(&self, entry: &HistoryEntry) -> Result<(), String> {
         match entry {
+            // https://url.spec.whatwg.org/#about:blank
+            HistoryEntry::Remote(url) if url == BLANK_URL => self.mount_entry(BLANK_URL, ""),
             HistoryEntry::Remote(url) => self.goto_url(url),
             HistoryEntry::Local { url, html } => self.mount_entry(url, html),
         }
@@ -1807,6 +1820,101 @@ mod tests {
             history.entries[0].url(),
             "https://seeded.test/page",
             "import does not seed the history from a non-empty URL"
+        );
+    }
+
+    #[test]
+    fn import_tab_state_restores_metadata_without_navigating() {
+        let context = Arc::new(ContextState::new(net::ValidIdentity::default()));
+        let tab = tab(&context, "https://one.test/page");
+        tab.import_tab_state(WitTabState {
+            url: "https://two.test/next".to_owned(),
+            history: vec![
+                WitHistoryEntry::Local((
+                    "https://one.test/page".to_owned(),
+                    "<p>one</p>".to_owned(),
+                )),
+                WitHistoryEntry::Remote("https://two.test/next".to_owned()),
+            ],
+            history_index: 1,
+            session_storage: Vec::new(),
+        })
+        .expect("import");
+
+        assert_eq!(
+            tab.url().expect("url"),
+            "https://one.test/page",
+            "import starts a navigation to the restored entry"
+        );
+        assert!(
+            tab.active_navigation_dial.borrow().is_none(),
+            "import starts a navigation dial"
+        );
+    }
+
+    #[test]
+    fn reload_restores_the_current_entry_without_touching_history() {
+        let context = Arc::new(ContextState::new(net::ValidIdentity::default()));
+        let tab = tab(&context, "https://one.test/page");
+        tab.import_tab_state(WitTabState {
+            url: "https://two.test/next".to_owned(),
+            history: vec![
+                WitHistoryEntry::Local((
+                    "https://one.test/page".to_owned(),
+                    "<p>one</p>".to_owned(),
+                )),
+                WitHistoryEntry::Local((
+                    "https://two.test/next".to_owned(),
+                    "<p>two</p>".to_owned(),
+                )),
+            ],
+            history_index: 1,
+            session_storage: Vec::new(),
+        })
+        .expect("import");
+
+        tab.reload().expect("reload");
+
+        {
+            let history = tab.history.borrow();
+            assert_eq!(
+                history.entries.len(),
+                2,
+                "reload duplicates or truncates the history"
+            );
+            assert_eq!(history.index, 1, "reload moves the history index");
+        }
+        assert_eq!(
+            tab.url().expect("url"),
+            "https://two.test/next",
+            "reload does not restore the current entry"
+        );
+        assert_eq!(
+            tab.text().expect("text"),
+            "two",
+            "reload does not mount the current entry"
+        );
+    }
+
+    #[test]
+    fn reload_of_a_blank_entry_mounts_the_blank_document() {
+        let context = Arc::new(ContextState::new(net::ValidIdentity::default()));
+        let tab = tab(&context, "https://one.test/page");
+        tab.import_tab_state(WitTabState {
+            url: "about:blank".to_owned(),
+            history: vec![WitHistoryEntry::Remote("about:blank".to_owned())],
+            history_index: 0,
+            session_storage: Vec::new(),
+        })
+        .expect("import");
+
+        tab.reload().expect("reload");
+
+        assert_eq!(tab.url().expect("url"), "about:blank");
+        assert_eq!(tab.text().expect("text"), "");
+        assert!(
+            tab.active_navigation_dial.borrow().is_none(),
+            "reload of about:blank starts a network navigation"
         );
     }
 }

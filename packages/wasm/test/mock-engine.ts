@@ -42,6 +42,7 @@ export interface MockState {
   nextOwner: bigint;
   evalBoundedCalls: Array<{ source: string; timeoutMs: bigint }>;
   renderCalls: number;
+  reloadCalls: number;
   importedStorageStates: WitStorageState[];
   importedTabStates: WitTabState[];
   completeFetchResult: boolean;
@@ -115,6 +116,25 @@ export class MockTab implements RawTab {
     this.#historyIndex += 1;
     this.#restoreHistoryUrl();
     return true;
+  }
+
+  reload(): void {
+    this.state.reloadCalls += 1;
+    const entry = this.#history[this.#historyIndex];
+    if (entry === undefined) return;
+    if (entry.tag === "remote") {
+      this.#url = entry.val;
+      this.#text = this.state.scenario.htmlText ?? "mock document";
+    } else {
+      this.#url = entry.val[0];
+      this.#text =
+        entry.val[1].length === 0
+          ? (this.state.scenario.htmlText ?? "")
+          : entry.val[1];
+    }
+    this.#events.push({ frame: 0n, event: { tag: "navigated", val: this.#url } });
+    this.#loadEmitted = false;
+    if (this.state.scenario.network === true) this.#startFetch();
   }
 
   canGoBack(): boolean {
@@ -382,6 +402,7 @@ export function createMockState(scenario: MockScenario = {}): MockState {
     nextOwner: 1n,
     evalBoundedCalls: [],
     renderCalls: 0,
+    reloadCalls: 0,
     importedStorageStates: [],
     importedTabStates: [],
     completeFetchResult: false,

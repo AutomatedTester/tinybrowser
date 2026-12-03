@@ -138,6 +138,7 @@ export interface RawTab extends Partial<Disposable> {
   goto(url: string): void;
   back(): boolean;
   forward(): boolean;
+  reload(): void;
   canGoBack(): boolean;
   canGoForward(): boolean;
   owner(): bigint;
