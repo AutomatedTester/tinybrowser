@@ -1,5 +1,5 @@
 use image::ImageEncoder;
-use png::{BitDepth, ColorType, Encoder};
+use png::{BitDepth, ColorType, Compression, Encoder, Filter};
 
 use crate::protocol::ScreenshotFormat;
 use crate::render::{RenderError, RgbaImage};
@@ -21,6 +21,9 @@ pub fn encode_png(image: &RgbaImage) -> Result<Vec<u8>, RenderError> {
         let mut encoder = Encoder::new(&mut out, image.width, image.height);
         encoder.set_color(ColorType::Rgba);
         encoder.set_depth(BitDepth::Eight);
+        encoder.set_compression(Compression::Fast);
+        // https://www.w3.org/TR/png-3/#9Filter-types — Sub is a single subtraction per byte and avoids the per-row trial encodes of Adaptive
+        encoder.set_filter(Filter::Sub);
         let mut writer = encoder.write_header().map_err(|_| RenderError::Encode)?;
         writer
             .write_image_data(&image.data)

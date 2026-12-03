@@ -672,11 +672,13 @@ impl<'js> parent_node_generated::ParentNode<'js> for JsNode {
             let Some(parsed) = parsed.document(scope) else {
                 return Ok(Value::new_null(ctx));
             };
+            let list =
+                super::super::cached_selector_list(&parsed.document.base, parsed.id, &selectors)
+                    .map_err(|err| select_error(&ctx, &err))?;
             parsed
                 .document
                 .base
-                .query_selector_in(scope.node, &selectors)
-                .map_err(|err| select_error(&ctx, &err))?
+                .query_selector_in_raw(scope.node, &list)
                 .map(|node| NodeId {
                     document: parsed.id,
                     node,
@@ -699,27 +701,29 @@ impl<'js> parent_node_generated::ParentNode<'js> for JsNode {
         let ids = {
             let parsed = world.borrow();
             // https://dom.spec.whatwg.org/#dom-parentnode-queryselectorall
-            parsed
-                .document(scope)
-                .map(|parsed| {
+            match parsed.document(scope) {
+                Some(parsed) => {
+                    let list = super::super::cached_selector_list(
+                        &parsed.document.base,
+                        parsed.id,
+                        &selectors,
+                    )
+                    .map_err(|err| select_error(&ctx, &err))?;
                     parsed
                         .document
                         .base
-                        .query_selector_all_in(scope.node, &selectors)
-                        .map_err(|err| select_error(&ctx, &err))
-                        .map(|ids| {
-                            ids.into_iter()
-                                .map(|node| {
-                                    Handle(NodeId {
-                                        document: parsed.id,
-                                        node,
-                                    })
-                                })
-                                .collect::<Vec<_>>()
+                        .query_selector_all_in_raw(scope.node, &list)
+                        .into_iter()
+                        .map(|node| {
+                            Handle(NodeId {
+                                document: parsed.id,
+                                node,
+                            })
                         })
-                })
-                .transpose()?
-                .unwrap_or_default()
+                        .collect()
+                }
+                None => Vec::new(),
+            }
         };
         live_collection(&ctx, scope, CollectionKind::Static(ids), None)
     }
@@ -1273,11 +1277,13 @@ impl JsNode {
             return Ok(false);
         };
         let selectors = selector_matching_elements(&selectors.0);
-        parsed
+        let list = super::super::cached_selector_list(&parsed.document.base, parsed.id, &selectors)
+            .map_err(|err| select_error(&ctx, &err))?;
+        Ok(parsed
             .document
             .base
-            .matches_selector(self.handle.get().0.node, &selectors)
-            .map_err(|err| select_error(&ctx, &err))
+            .get_node(self.handle.get().0.node)
+            .is_some_and(|node| node.matches_selector_raw(&list)))
     }
 
     // https://dom.spec.whatwg.org/#dom-element-closest
@@ -1293,11 +1299,15 @@ impl JsNode {
                 return Ok(Value::new_null(ctx));
             };
             let selectors = selector_matching_elements(&selectors.0);
+            let list =
+                super::super::cached_selector_list(&parsed.document.base, parsed.id, &selectors)
+                    .map_err(|err| select_error(&ctx, &err))?;
+            let node = self.handle.get().0.node;
             parsed
                 .document
                 .base
-                .closest(self.handle.get().0.node, &selectors)
-                .map_err(|err| select_error(&ctx, &err))?
+                .get_node(node)
+                .and_then(|node| node.closest_raw(&list))
                 .map(|node| NodeId {
                     document: parsed.id,
                     node,

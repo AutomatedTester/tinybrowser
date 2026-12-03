@@ -1,5 +1,13 @@
 use rquickjs::function::Constructor;
 
+mod bindings_strings {
+    include!(concat!(env!("OUT_DIR"), "/bindings_strings", ".rs"));
+}
+
+pub(crate) use bindings_strings::{INTERFACE_COUNT, STRINGS};
+
+const _: () = assert!(INTERFACE_COUNT > 0);
+
 mod attributes;
 mod clone;
 mod collections;
@@ -63,6 +71,8 @@ use rquickjs::{
     prelude::This,
 };
 
+use node::element::{insert_html_unsafe_host, set_html_unsafe_host};
+
 use super::events::{self, JsEvent, JsEventTarget};
 
 use super::world::{Handle, RealmRegistry, WeakReferences, World};
@@ -72,6 +82,14 @@ thread_local! {
         RefCell::new(HashMap::new());
     static REALM_REGISTRIES: RefCell<HashMap<usize, Weak<RefCell<RealmRegistry>>>> =
         RefCell::new(HashMap::new());
+}
+
+pub(super) fn attr_class<'js>(value: &Value<'js>) -> Option<Class<'js, JsAttr<'js>>> {
+    if value.is_proxy() {
+        return None;
+    }
+    let object = value.as_object()?;
+    object.into_class::<JsAttr>().ok()
 }
 
 fn register_world(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) {
@@ -91,10 +109,9 @@ fn register_world(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) {
 }
 
 pub(crate) fn forget_world(context: &rquickjs::Context) {
+    let context = context.as_raw().as_ptr() as usize;
     REALM_WORLDS.with(|worlds| {
-        worlds
-            .borrow_mut()
-            .remove(&(context.as_raw().as_ptr() as usize));
+        worlds.borrow_mut().remove(&context);
     });
 }
 
@@ -104,6 +121,48 @@ pub(crate) fn forget_registry_contexts(contexts: &[usize]) {
         for context in contexts {
             registries.remove(context);
         }
+    });
+}
+
+pub(super) fn cached_selector_list(
+    base: &blitz_dom::BaseDocument,
+    document: u32,
+    selectors: &str,
+) -> std::result::Result<blitz_dom::SelectorList, style_traits::ParseError> {
+    const SELECTOR_CACHE_LIMIT: usize = 64;
+    let key = (document, selectors.to_owned());
+    if let Some(list) = SELECTOR_CACHE.with(|cache| cache.borrow_mut().get(&key)) {
+        return Ok(list);
+    }
+    let list = base.try_parse_selector_list(selectors)?;
+    SELECTOR_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.entries.len() >= SELECTOR_CACHE_LIMIT
+            && let Some(oldest) = cache.order.pop_front()
+        {
+            cache.entries.remove(&oldest);
+        }
+        cache.order.push_back(key.clone());
+        cache.entries.insert(key, list.clone());
+    });
+    Ok(list)
+}
+
+struct SelectorCache {
+    entries: HashMap<(u32, String), blitz_dom::SelectorList>,
+    order: std::collections::VecDeque<(u32, String)>,
+}
+
+impl SelectorCache {
+    fn get(&mut self, key: &(u32, String)) -> Option<blitz_dom::SelectorList> {
+        self.entries.get(key).cloned()
+    }
+}
+
+thread_local! {
+    static SELECTOR_CACHE: RefCell<SelectorCache> = RefCell::new(SelectorCache {
+        entries: HashMap::new(),
+        order: std::collections::VecDeque::new(),
     });
 }
 
@@ -739,18 +798,19 @@ fn install_common(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Result<()> {
     world.borrow().win_mut().event_clock = (std::time::Instant::now(), performance_now);
     Class::<JsEvent>::define(&globals)?;
     crate::js::bridge::evaluate_shim(ctx, &events::EVENT_CTOR_SHIM)?;
-    crate::js::bridge::object(ctx)?.set(
+    let bridge = crate::js::bridge::object(ctx)?;
+    bridge.set(
         "__tb_new_custom_event",
-        rquickjs::prelude::Func::from(events::construct_custom_event),
+        crate::js::host_fn::function(ctx, 0, wrap_construct_custom_event)?,
     )?;
-    crate::js::bridge::object(ctx)?.set(
+    bridge.set(
         "__tb_init_custom_event",
-        rquickjs::prelude::Func::from(events::init_custom_event),
+        crate::js::host_fn::function(ctx, 0, wrap_init_custom_event)?,
     )?;
     crate::js::bridge::evaluate_shim(ctx, &events::CUSTOM_EVENT_SHIM)?;
-    crate::js::bridge::object(ctx)?.set(
+    bridge.set(
         "__tb_new_security_policy_violation_event",
-        rquickjs::prelude::Func::from(events::construct_security_policy_violation_event),
+        crate::js::host_fn::function(ctx, 0, wrap_construct_security_policy_violation_event)?,
     )?;
     crate::js::bridge::evaluate_shim(ctx, &events::SECURITY_POLICY_VIOLATION_EVENT_SHIM)?;
     Class::<JsEventTarget>::define(&globals)?;
@@ -762,19 +822,19 @@ fn install_common(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Result<()> {
     capture_host_primitives(ctx, &globals, world)?;
     globals.set(
         "addEventListener",
-        rquickjs::prelude::Func::from(window_add_event_listener),
+        crate::js::host_fn::function(ctx, 2, wrap_window_add_event_listener)?,
     )?;
     globals.set(
         "removeEventListener",
-        rquickjs::prelude::Func::from(window_remove_event_listener),
+        crate::js::host_fn::function(ctx, 2, wrap_window_remove_event_listener)?,
     )?;
     globals.set(
         "dispatchEvent",
-        rquickjs::prelude::Func::from(window_dispatch_event),
+        crate::js::host_fn::function(ctx, 1, wrap_window_dispatch_event)?,
     )?;
-    crate::js::bridge::object(ctx)?.set(
+    bridge.set(
         "__tbDispatchTrusted",
-        rquickjs::prelude::Func::from(window_dispatch_trusted_event),
+        crate::js::host_fn::function(ctx, 1, wrap_window_dispatch_trusted_event)?,
     )?;
     Ok(())
 }
@@ -811,27 +871,27 @@ fn install_document(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Result<()> {
         .set("__tb_bodyWindowHandlers", BODY_WINDOW_HANDLERS.to_vec())?;
     crate::js::bridge::object(ctx)?.set(
         "__tbGetNodeHandler",
-        rquickjs::prelude::Func::from(get_node_handler),
+        crate::js::host_fn::function(ctx, 2, wrap_get_node_handler)?,
     )?;
     crate::js::bridge::object(ctx)?.set(
         "__tbSetNodeHandler",
-        rquickjs::prelude::Func::from(set_node_handler),
+        crate::js::host_fn::function(ctx, 3, wrap_set_node_handler)?,
     )?;
     crate::js::bridge::object(ctx)?.set(
         "__tbGetWindowReflectingHandler",
-        rquickjs::prelude::Func::from(get_window_reflecting_handler),
+        crate::js::host_fn::function(ctx, 2, wrap_get_window_reflecting_handler)?,
     )?;
     crate::js::bridge::object(ctx)?.set(
         "__tbSetWindowReflectingHandler",
-        rquickjs::prelude::Func::from(set_window_reflecting_handler),
+        crate::js::host_fn::function(ctx, 3, wrap_set_window_reflecting_handler)?,
     )?;
     crate::js::bridge::object(ctx)?.set(
         "__tbGetWindowHandler",
-        rquickjs::prelude::Func::from(get_window_handler),
+        crate::js::host_fn::function(ctx, 1, wrap_get_window_handler)?,
     )?;
     crate::js::bridge::object(ctx)?.set(
         "__tbSetWindowHandler",
-        rquickjs::prelude::Func::from(set_window_handler),
+        crate::js::host_fn::function(ctx, 2, wrap_set_window_handler)?,
     )?;
     install_brands(ctx)?;
     node::install(ctx)?;
@@ -861,51 +921,55 @@ fn install_document(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Result<()> {
 }
 
 fn install_host_functions(ctx: &Ctx<'_>) -> Result<()> {
-    crate::js::bridge::object(ctx)?.set("__tbIdentity", rquickjs::prelude::Func::from(identity))?;
-    crate::js::bridge::object(ctx)?.set(
+    let bridge = crate::js::bridge::object(ctx)?;
+    bridge.set(
+        "__tbIdentity",
+        crate::js::host_fn::function(ctx, 0, wrap_identity)?,
+    )?;
+    bridge.set(
         "__tb_deliver_mutations",
-        rquickjs::prelude::Func::from(deliver_mutations),
+        crate::js::host_fn::function(ctx, 0, wrap_deliver_mutations)?,
     )?;
-    crate::js::bridge::object(ctx)?.set(
+    bridge.set(
         "__tb_viewport_size",
-        rquickjs::prelude::Func::from(viewport_size),
+        crate::js::host_fn::function(ctx, 0, wrap_viewport_size)?,
     )?;
-    crate::js::bridge::object(ctx)?.set(
+    bridge.set(
         "__tb_construct",
-        rquickjs::prelude::Func::from(construct_node),
+        crate::js::host_fn::function(ctx, 1, wrap_construct_node)?,
     )?;
-    crate::js::bridge::object(ctx)?.set(
+    bridge.set(
         "__tb_construct_in_frame",
-        rquickjs::prelude::Func::from(construct_node_in_frame),
+        crate::js::host_fn::function(ctx, 2, wrap_construct_node_in_frame)?,
     )?;
-    crate::js::bridge::object(ctx)?.set(
+    bridge.set(
         "__tb_resolved_style",
-        rquickjs::prelude::Func::from(resolved_style),
+        crate::js::host_fn::function(ctx, 3, wrap_resolved_style)?,
     )?;
-    crate::js::bridge::object(ctx)?.set(
+    bridge.set(
         "__tb_has_computed_style",
-        rquickjs::prelude::Func::from(has_computed_style),
+        crate::js::host_fn::function(ctx, 1, wrap_has_computed_style)?,
     )?;
-    crate::js::bridge::object(ctx)?.set(
+    bridge.set(
         "__tb_parse_pseudo_element",
-        rquickjs::prelude::Func::from(parse_pseudo_element),
+        crate::js::host_fn::function(ctx, 1, wrap_parse_pseudo_element)?,
     )?;
-    crate::js::bridge::object(ctx)?.set(
+    bridge.set(
         "__tb_computed_style_names",
-        rquickjs::prelude::Func::from(computed_style_names),
+        crate::js::host_fn::function(ctx, 2, wrap_computed_style_names)?,
     )?;
-    crate::js::bridge::object(ctx)?.set(
+    bridge.set(
         "__tbMarkHTMLDDA",
-        rquickjs::prelude::Func::from(mark_html_dda),
+        crate::js::host_fn::function(ctx, 1, wrap_mark_html_dda)?,
     )?;
     node::scrolling::install(ctx)?;
     crate::js::bridge::object(ctx)?.set(
         "__tbSetHTMLUnsafe",
-        rquickjs::prelude::Func::from(node::element::set_html_unsafe_host),
+        crate::js::host_fn::function(ctx, 3, wrap_set_html_unsafe_host)?,
     )?;
     crate::js::bridge::object(ctx)?.set(
         "__tbInsertHTMLUnsafe",
-        rquickjs::prelude::Func::from(node::element::insert_html_unsafe_host),
+        crate::js::host_fn::function(ctx, 4, wrap_insert_html_unsafe_host)?,
     )?;
     parsing::install_xhr_parse(ctx)?;
     parsing::install_document_parse(ctx)?;
@@ -1133,10 +1197,14 @@ fn capture_host_primitives<'js>(
     Ok(())
 }
 
-pub(crate) fn host_node_id<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Option<NodeId> {
-    Class::<JsNode>::from_js(ctx, value.clone())
-        .ok()
-        .map(|node| node.borrow().node_id())
+pub(crate) fn host_node_id<'js>(_ctx: &Ctx<'js>, value: &Value<'js>) -> Option<NodeId> {
+    // https://webidl.spec.whatwg.org/#es-platform-objects
+    if value.is_proxy() {
+        return None;
+    }
+    let object = value.as_object()?;
+    let node = object.as_class::<JsNode>()?;
+    Some(node.borrow().node_id())
 }
 
 // https://w3c.github.io/webdriver/#elements
@@ -1333,13 +1401,12 @@ fn wrap_with_brand<'js>(ctx: &Ctx<'js>, id: NodeId, brand: &str) -> Result<Value
         handle: std::cell::Cell::new(Handle(id)),
         legacy: std::cell::Cell::new(node::LegacyShape::of_brand(brand)),
     };
-    let class = if let Some(prototype) = node_wrapper_prototype(ctx, id, brand)? {
-        host::instance_proto(value, prototype)?
-    } else {
-        let prototype = Class::<JsNode>::prototype(ctx)?
-            .ok_or_else(|| Exception::throw_internal(ctx, "native Node class has no prototype"))?;
-        host::instance_proto(value, prototype)?
+    let prototype = match node_wrapper_prototype(ctx, id, brand)? {
+        Some(prototype) => prototype,
+        None => Class::<JsNode>::prototype(ctx)?
+            .ok_or_else(|| Exception::throw_internal(ctx, "native Node class has no prototype"))?,
     };
+    let class = host::instance_proto(value, prototype)?;
     Ok(Class::into_value(class))
 }
 
@@ -2077,10 +2144,7 @@ pub(super) fn live_collection<'js>(
     kind: CollectionKind,
     brand: Option<&str>,
 ) -> Result<Value<'js>> {
-    let query = CollectionQuery {
-        scope: Handle(scope),
-        kind,
-    };
+    let query = CollectionQuery::new(Handle(scope), kind);
     match brand {
         None => match &query.kind {
             CollectionKind::Static(handles) => static_node_list(ctx, handles),
@@ -2114,6 +2178,12 @@ pub(super) fn find_element_by_id(
     if id.is_empty() {
         return None;
     }
+    if scope == base.root_node().id
+        && let Some(node) = base.get_element_by_id(id)
+        && !in_shadow_tree(base, node)
+    {
+        return Some(NodeId { document, node });
+    }
     let mut stack = vec![scope];
     while let Some(current) = stack.pop() {
         let Some(node) = base.get_node(current) else {
@@ -2134,13 +2204,28 @@ pub(super) fn find_element_by_id(
     None
 }
 
+// https://dom.spec.whatwg.org/#concept-shadow-including-tree-order
+fn in_shadow_tree(base: &blitz_dom::BaseDocument, node: crate::dom::tree::BlitzId) -> bool {
+    let mut current = Some(node);
+    while let Some(id) = current {
+        let Some(tree) = base.get_node(id) else {
+            return false;
+        };
+        if matches!(tree.data, NodeData::ShadowRoot { .. }) {
+            return true;
+        }
+        current = tree.parent;
+    }
+    false
+}
+
 #[cfg(test)]
 mod realm_tests {
     use std::cell::RefCell;
     use std::rc::Rc;
     use std::sync::Arc;
 
-    use rquickjs::{Persistent, Value};
+    use rquickjs::{Ctx, Persistent, Value};
     use url::Url;
 
     use super::{world, wrap_node};
@@ -3988,4 +4073,194 @@ mod realm_tests {
         drop(main);
         drop(shared);
     }
+
+    // https://webidl.spec.whatwg.org/#idl-names
+    #[test]
+    fn every_generated_interface_table_resolves_its_string_pool() {
+        let services: Arc<dyn BrowserServices> = Arc::new(NullServices::default());
+        let shared = SharedJsRuntime::default();
+        let stop = Arc::new(Stop::new());
+        let documents = Rc::new(RefCell::new(crate::documents::DocumentStore::default()));
+        let registry = Rc::new(RefCell::new(crate::js::RealmRegistry::default()));
+        let world = world_with_document(
+            &shared,
+            &services,
+            &documents,
+            &registry,
+            "https://a.test/",
+            "<!doctype html><p></p>",
+        );
+        let realm = JsRealm::new(&shared.handle(), world, stop).expect("realm");
+        crate::js::bindings::host::validate_registered_tables(crate::js::bindings::INTERFACE_COUNT);
+        drop(realm);
+        drop(shared);
+    }
+
+    // https://webidl.spec.whatwg.org/#es-platform-objects
+    #[test]
+    fn class_probes_reject_unrelated_values_without_leaving_an_exception() {
+        fn assert_no_pending_exception(ctx: &Ctx<'_>) {
+            assert!(
+                !ctx.has_exception(),
+                "a class probe must not leave an exception pending"
+            );
+            assert_eq!(
+                ctx.catch().type_of(),
+                rquickjs::Type::Uninitialized,
+                "catch() on a clean context yields the uninitialized placeholder"
+            );
+        }
+
+        let services: Arc<dyn BrowserServices> = Arc::new(NullServices::default());
+        let shared = SharedJsRuntime::default();
+        let stop = Arc::new(Stop::new());
+        let documents = Rc::new(RefCell::new(crate::documents::DocumentStore::default()));
+        let registry = Rc::new(RefCell::new(crate::js::RealmRegistry::default()));
+        let world = world_with_document(
+            &shared,
+            &services,
+            &documents,
+            &registry,
+            "https://probe.test/",
+            "<!doctype html><body><div id=probe data-probe=yes></div></body>",
+        );
+        let realm = JsRealm::new(&shared.handle(), world, stop).expect("realm");
+        realm.context.with(|ctx| {
+            let plain: rquickjs::Array = ctx
+                .eval("Array.from({ length: 10000 }, (_, index) => ({ index }))")
+                .expect("plain objects");
+            let nodes: rquickjs::Array = ctx
+                .eval("[document.documentElement, document.body, document.getElementById('probe')]")
+                .expect("nodes");
+            let attr: Value = ctx
+                .eval("document.getElementById('probe').getAttributeNode('data-probe')")
+                .expect("attr");
+            for index in 0..plain.len() {
+                let value: Value = plain.get(index).expect("plain value");
+                assert!(
+                    super::attr_class(&value).is_none(),
+                    "a plain object is not an Attr"
+                );
+                assert!(
+                    super::host_node_id(&ctx, &value).is_none(),
+                    "a plain object is not a Node"
+                );
+            }
+            assert_no_pending_exception(&ctx);
+            for index in 0..nodes.len() {
+                let value: Value = nodes.get(index).expect("node value");
+                assert!(super::attr_class(&value).is_none(), "a Node is not an Attr");
+                assert!(
+                    super::host_node_id(&ctx, &value).is_some(),
+                    "a Node must resolve"
+                );
+            }
+            assert!(super::attr_class(&attr).is_some(), "an Attr must resolve");
+            assert!(
+                super::host_node_id(&ctx, &attr).is_none(),
+                "an Attr is not a Node"
+            );
+            let stripped: Value = ctx
+                .eval(
+                    "(() => { const probe = document.getElementById('probe');\
+                     Object.setPrototypeOf(probe, null);\
+                     return probe; })()",
+                )
+                .expect("prototype-stripped node");
+            assert!(
+                super::attr_class(&stripped).is_none(),
+                "a Node is not an Attr"
+            );
+            assert!(
+                super::host_node_id(&ctx, &stripped).is_some(),
+                "the class id lives on the object, not its prototype"
+            );
+            assert_no_pending_exception(&ctx);
+        });
+        drop(realm);
+        drop(shared);
+    }
+}
+
+crate::js::host_fn::host_fn!(wrap_deliver_mutations = deliver_mutations(ctx) -> try ());
+crate::js::host_fn::host_fn!(wrap_identity = identity(ctx) -> try Object<'js>);
+crate::js::host_fn::host_fn!(wrap_viewport_size = viewport_size(ctx) -> Vec<f64>);
+crate::js::host_fn::host_fn!(wrap_resolved_style = resolved_style(ctx, element: Value<'js>, property: rquickjs::String<'js>, pseudo: i32) -> String);
+crate::js::host_fn::host_fn!(wrap_has_computed_style = has_computed_style(ctx, element: Value<'js>) -> bool);
+crate::js::host_fn::host_fn!(wrap_parse_pseudo_element = parse_pseudo_element(text: String) -> i32);
+crate::js::host_fn::host_fn!(wrap_computed_style_names = computed_style_names(ctx, element: Value<'js>, pseudo: i32) -> try Array<'js>);
+crate::js::host_fn::host_fn!(wrap_mark_html_dda = mark_html_dda(object: rquickjs::Object<'js>) -> ());
+crate::js::host_fn::host_fn!(wrap_window_add_event_listener = window_add_event_listener(ctx, this: rquickjs::prelude::This<Value<'js>>, typ: Value<'js>, callback: Value<'js>, options: rquickjs::prelude::Opt<Value<'js>>) -> try ());
+crate::js::host_fn::host_fn!(wrap_window_remove_event_listener = window_remove_event_listener(ctx, this: rquickjs::prelude::This<Value<'js>>, typ: Value<'js>, callback: Value<'js>, options: rquickjs::prelude::Opt<Value<'js>>) -> try ());
+crate::js::host_fn::host_fn!(wrap_window_dispatch_event = window_dispatch_event(ctx, this: rquickjs::prelude::This<Value<'js>>, event: Class<'js, JsEvent>) -> try bool);
+crate::js::host_fn::host_fn!(wrap_window_dispatch_trusted_event = window_dispatch_trusted_event(ctx, event: Class<'js, JsEvent>) -> try bool);
+crate::js::host_fn::host_fn!(wrap_get_node_handler = get_node_handler(ctx, node: Value<'js>, name: String) -> try Value<'js>);
+crate::js::host_fn::host_fn!(wrap_set_node_handler = set_node_handler(ctx, node: Value<'js>, name: String, value: Value<'js>) -> try ());
+crate::js::host_fn::host_fn!(wrap_get_window_reflecting_handler = get_window_reflecting_handler(ctx, node: Value<'js>, name: String) -> try Value<'js>);
+crate::js::host_fn::host_fn!(wrap_set_window_reflecting_handler = set_window_reflecting_handler(ctx, node: Value<'js>, name: String, value: Value<'js>) -> try ());
+crate::js::host_fn::host_fn!(wrap_get_window_handler = get_window_handler(ctx, name: String) -> try Value<'js>);
+crate::js::host_fn::host_fn!(wrap_set_window_handler = set_window_handler(ctx, name: String, value: Value<'js>) -> try ());
+crate::js::host_fn::host_fn!(wrap_set_html_unsafe_host = set_html_unsafe_host(ctx, value: Value<'js>, html: String, run_scripts: bool) -> try ());
+crate::js::host_fn::host_fn!(wrap_insert_html_unsafe_host = insert_html_unsafe_host(ctx, value: Value<'js>, html: String, position: String, run_scripts: bool) -> try ());
+
+fn wrap_construct_custom_event<'js>(
+    params: rquickjs::function::Params<'_, 'js>,
+) -> Result<Value<'js>> {
+    let ctx = params.ctx().clone();
+    params.check_params(rquickjs::function::ParamRequirement::any())?;
+    let mut access = params.access();
+    let args = <rquickjs::function::Rest<Value<'js>> as rquickjs::function::FromParam>::from_param(
+        &mut access,
+    )?;
+    events::construct_custom_event(ctx, args)
+}
+
+fn wrap_init_custom_event<'js>(params: rquickjs::function::Params<'_, 'js>) -> Result<Value<'js>> {
+    let ctx = params.ctx().clone();
+    params.check_params(rquickjs::function::ParamRequirement::any())?;
+    let mut access = params.access();
+    let args = <rquickjs::function::Rest<Value<'js>> as rquickjs::function::FromParam>::from_param(
+        &mut access,
+    )?;
+    crate::js::host_fn::finish(events::init_custom_event(ctx.clone(), args)?, &ctx)
+}
+
+fn wrap_construct_security_policy_violation_event<'js>(
+    params: rquickjs::function::Params<'_, 'js>,
+) -> Result<Value<'js>> {
+    let ctx = params.ctx().clone();
+    params.check_params(rquickjs::function::ParamRequirement::any())?;
+    let mut access = params.access();
+    let args = <rquickjs::function::Rest<Value<'js>> as rquickjs::function::FromParam>::from_param(
+        &mut access,
+    )?;
+    events::construct_security_policy_violation_event(ctx, args)
+}
+
+fn wrap_construct_node<'js>(params: rquickjs::function::Params<'_, 'js>) -> Result<Value<'js>> {
+    let ctx = params.ctx().clone();
+    params.check_params(rquickjs::function::ParamRequirement::single())?;
+    let mut access = params.access();
+    let name = <WebIdlString as rquickjs::function::FromParam>::from_param(&mut access)?;
+    let args = <rquickjs::function::Rest<Value<'js>> as rquickjs::function::FromParam>::from_param(
+        &mut access,
+    )?;
+    node::document::construct_node(ctx, name, args)
+}
+
+fn wrap_construct_node_in_frame<'js>(
+    params: rquickjs::function::Params<'_, 'js>,
+) -> Result<Value<'js>> {
+    let ctx = params.ctx().clone();
+    params.check_params(
+        rquickjs::function::ParamRequirement::single()
+            .combine(rquickjs::function::ParamRequirement::single()),
+    )?;
+    let mut access = params.access();
+    let frame = <f64 as rquickjs::function::FromParam>::from_param(&mut access)?;
+    let name = <WebIdlString as rquickjs::function::FromParam>::from_param(&mut access)?;
+    let args = <rquickjs::function::Rest<Value<'js>> as rquickjs::function::FromParam>::from_param(
+        &mut access,
+    )?;
+    node::document::construct_node_in_frame(ctx, frame, name, args)
 }

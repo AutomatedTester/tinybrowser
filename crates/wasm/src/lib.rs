@@ -422,12 +422,23 @@ impl GuestTab for Tab {
             }
         }
         let mut renderer = self.renderer.borrow_mut();
-        let delay = if renderer.drain_ready() {
-            Some(Duration::ZERO)
-        } else {
-            renderer.time_until_deadline()
-        };
-        delay.map(|delay| {
+        let started = std::time::Instant::now();
+        let mut ran = false;
+        for _ in 0..32 {
+            if !renderer.drain_ready() {
+                break;
+            }
+            ran = true;
+            if started.elapsed() >= Duration::from_millis(8)
+                || lock(&self.pending_navigation).is_some()
+            {
+                break;
+            }
+        }
+        if ran {
+            return Some(0);
+        }
+        renderer.time_until_deadline().map(|delay| {
             let milliseconds = delay.as_nanos().saturating_add(999_999) / 1_000_000;
             u64::try_from(milliseconds).unwrap_or(u64::MAX)
         })

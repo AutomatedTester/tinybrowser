@@ -56,6 +56,8 @@ pub(crate) struct RealmRegistry {
     pub(crate) svg_rasters: super::canvas::SvgRasterCache,
     next_bitmap: u64,
     next_decoder: u64,
+    last_wrapper_prune_epoch: u64,
+    last_wrapper_prune_len: usize,
 }
 
 pub(crate) struct PrivateSlots {
@@ -432,6 +434,12 @@ impl RealmRegistry {
         })
     }
 
+    pub(crate) fn document_has_canvases(&self, doc_id: u32) -> bool {
+        self.canvas_nodes
+            .keys()
+            .any(|node| node.document_id() == doc_id)
+    }
+
     pub(crate) fn document_canvas_snapshots(
         &self,
         doc_id: u32,
@@ -591,6 +599,14 @@ impl RealmRegistry {
         if self.wrappers.len() <= 256 {
             return;
         }
+        let epoch = documents.mutation_epoch();
+        let grown = self.wrappers.len() >= self.last_wrapper_prune_len.saturating_add(256);
+        let mutated = epoch.wrapping_sub(self.last_wrapper_prune_epoch) >= 64;
+        if !grown && !mutated {
+            return;
+        }
+        self.last_wrapper_prune_epoch = epoch;
+        self.last_wrapper_prune_len = self.wrappers.len();
         self.wrappers.retain(|node| documents.contains_node(*node));
         self.same_object
             .retain(|(node, _)| documents.contains_node(*node));

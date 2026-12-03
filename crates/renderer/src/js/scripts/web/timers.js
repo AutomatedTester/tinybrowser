@@ -74,31 +74,54 @@ globalThis.setInterval = function(handler, ms, ...args) {
 globalThis.clearInterval = globalThis.clearTimeout;
 // https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#dom-animationframeprovider-requestanimationframe
 let pendingFrameCallbacks = 0;
-const activeFrameCallbacks = Object.create(null);
+let frameCallbacks = Object.create(null);
+let runningFrameCallbacks = null;
+let frameOrder = [];
+let frameBatchTimer = 0;
+let nextFrameHandle = 1;
+const runFrameCallbacks = function() {
+  // https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#run-the-animation-frame-callbacks
+  frameBatchTimer = 0;
+  const handles = frameOrder;
+  const callbacks = frameCallbacks;
+  frameOrder = [];
+  frameCallbacks = Object.create(null);
+  runningFrameCallbacks = callbacks;
+  const now = globalThis.performance ? globalThis.performance.now() : Date.now();
+  for (let index = 0; index < handles.length; index++) {
+    const handle = handles[index];
+    const callback = callbacks[handle];
+    if (!callback) continue;
+    delete callbacks[handle];
+    pendingFrameCallbacks -= 1;
+    callback(now);
+  }
+  runningFrameCallbacks = null;
+};
 globalThis.requestAnimationFrame = function(fn) {
   if (typeof fn !== 'function') {
     throw new TypeError('requestAnimationFrame requires a callback');
   }
+  const handle = nextFrameHandle;
+  nextFrameHandle += 1;
+  frameCallbacks[handle] = fn;
+  frameOrder[frameOrder.length] = handle;
   pendingFrameCallbacks += 1;
-  let handle = 0;
-  handle = __tbTimer(function() {
-    if (!activeFrameCallbacks[handle]) return;
-    delete activeFrameCallbacks[handle];
-    pendingFrameCallbacks -= 1;
-    // https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#run-the-animation-frame-callbacks
-    const now = globalThis.performance ? globalThis.performance.now() : Date.now();
-    fn(now);
-  }, 16, [], false) + 1;
-  activeFrameCallbacks[handle] = true;
+  if (!frameBatchTimer) {
+    frameBatchTimer = __tbTimer(runFrameCallbacks, 16, [], false);
+  }
   return handle;
 };
 globalThis.cancelAnimationFrame = function(id) {
+  // https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#dom-animationframeprovider-cancelanimationframe
   const handle = Number(id);
-  if (activeFrameCallbacks[handle]) {
-    delete activeFrameCallbacks[handle];
+  if (frameCallbacks[handle]) {
+    delete frameCallbacks[handle];
+    pendingFrameCallbacks -= 1;
+  } else if (runningFrameCallbacks && runningFrameCallbacks[handle]) {
+    delete runningFrameCallbacks[handle];
     pendingFrameCallbacks -= 1;
   }
-  globalThis.clearTimeout(handle - 1);
 };
 // https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#run-the-animation-frame-callbacks
 host.__tbPendingFrameCallbacks = function() {

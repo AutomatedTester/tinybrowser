@@ -419,7 +419,58 @@ enum ParseStep {
     Script(crate::dom::tree::NodeId),
 }
 
+// https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element
+struct ParseWalk {
+    document: u32,
+    generation: u64,
+    stack: Vec<crate::dom::tree::BlitzId>,
+}
+
 type SubresourceKey = (Url, Option<blitz_traits::net::CorsSetting>);
+
+const SUBRESOURCE_CACHE_CAPACITY: usize = 4 * 1024 * 1024;
+const SUBRESOURCE_ENTRY_MAX: usize = 2 * 1024 * 1024;
+
+// https://html.spec.whatwg.org/multipage/links.html#link-type-stylesheet
+#[derive(Default)]
+struct SubresourceBytes {
+    entries: HashMap<SubresourceKey, Vec<u8>>,
+    order: VecDeque<SubresourceKey>,
+    total: usize,
+}
+
+impl SubresourceBytes {
+    fn get(&self, key: &SubresourceKey) -> Option<&[u8]> {
+        self.entries.get(key).map(Vec::as_slice)
+    }
+
+    fn insert(&mut self, key: SubresourceKey, value: Vec<u8>) {
+        if value.len() > SUBRESOURCE_ENTRY_MAX {
+            return;
+        }
+        if let Some(previous) = self.entries.remove(&key) {
+            self.total = self.total.saturating_sub(previous.len());
+            self.order.retain(|entry| entry != &key);
+        }
+        while self.total + value.len() > SUBRESOURCE_CACHE_CAPACITY {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(evicted) = self.entries.remove(&oldest) {
+                self.total = self.total.saturating_sub(evicted.len());
+            }
+        }
+        self.total += value.len();
+        self.order.push_back(key.clone());
+        self.entries.insert(key, value);
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+        self.total = 0;
+    }
+}
 
 // https://fetch.spec.whatwg.org/#concept-request-client
 struct BlitzRequest {
@@ -454,7 +505,7 @@ pub(crate) struct Document {
     blitz_response_pending: bool,
     // https://html.spec.whatwg.org/multipage/links.html#link-type-stylesheet
     // https://drafts.csswg.org/css-fonts-4/#font-face-rule
-    subresource_bytes: HashMap<SubresourceKey, Vec<u8>>,
+    subresource_bytes: SubresourceBytes,
     // https://w3c.github.io/webappsec-referrer-policy/#integration-with-css
     style_policies: HashMap<String, net::ReferrerPolicy>,
     frame: FrameId,
@@ -464,11 +515,17 @@ pub(crate) struct Document {
     name_resolved: bool,
     // https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setDeviceMetricsOverride
     pub(crate) viewport_size: (u32, u32),
+    // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-iframe-element
+    // https://drafts.csswg.org/cssom-view/#dom-window-innerwidth
+    layout_epoch: u64,
+    parent_layout_epoch: u64,
     shared: SharedHandle,
     url: Url,
     tasks: crate::task_queue::TaskQueue<Task>,
     toggles: crate::task_queue::ToggleCoalescer,
     ui_events: UiEventQueue,
+    // https://drafts.csswg.org/cssom-view/#run-the-scroll-steps
+    scroll_epoch: u64,
     timers: crate::timers::TimerQueue<Option<(crate::task_queue::RealmId, PageTimerId)>>,
     dials: DialLedger,
     // https://html.spec.whatwg.org/multipage/images.html#update-the-image-data
@@ -503,6 +560,7 @@ pub(crate) struct Document {
     init_scripts_deferred: bool,
     defer_js: bool,
     active_parse: Option<ActiveParse>,
+    parse_walk: Option<ParseWalk>,
     stream_publish: Option<bool>,
     executed_scripts: HashSet<crate::dom::tree::NodeId>,
     parser_eof: bool,
@@ -698,17 +756,20 @@ impl Document {
             image_settle_rx: settle_rx,
             blitz_requests: HashMap::new(),
             blitz_response_pending: false,
-            subresource_bytes: HashMap::new(),
+            subresource_bytes: SubresourceBytes::default(),
             style_policies: HashMap::new(),
             frame,
             committed: false,
             name_resolved: false,
             viewport_size: crate::engine::DEFAULT_VIEWPORT,
+            layout_epoch: 0,
+            parent_layout_epoch: u64::MAX,
             shared: runtime.shared.clone(),
             url: document_url,
             tasks,
             toggles,
             ui_events: UiEventQueue::default(),
+            scroll_epoch: 0,
             timers: crate::timers::TimerQueue::default(),
             dials: DialLedger::new(Arc::clone(&runtime.stop), Arc::clone(&runtime.wake)),
             deferred_image_events: VecDeque::new(),
@@ -734,6 +795,7 @@ impl Document {
             init_scripts_deferred: false,
             defer_js: false,
             active_parse: None,
+            parse_walk: None,
             stream_publish: None,
             executed_scripts: HashSet::new(),
             parser_eof: true,
@@ -1013,31 +1075,73 @@ impl Document {
     }
 
     pub(crate) fn take_removed_containers(&mut self) -> Vec<crate::dom::tree::NodeId> {
-        let (connected, connected_images) = self
-            .world
-            .borrow()
-            .with_main_document(|parsed| {
-                let base = &parsed.document.base;
-                let document = parsed.id;
-                let mut containers = Vec::new();
-                let mut images = Vec::new();
-                let mut stack = vec![base.root_node().id];
-                while let Some(id) = stack.pop() {
-                    if crate::dom::tree::is_connected(base, id) {
-                        if crate::dom::tree::is_child_navigable_container(base, id) {
-                            containers.push(crate::dom::tree::NodeId { document, node: id });
-                        }
-                        if crate::dom::tree::is_html_element(base, id, "img") {
-                            images.push(crate::dom::tree::NodeId { document, node: id });
-                        }
-                    }
-                    if let Some(node) = base.get_node(id) {
-                        stack.extend(node.children.iter().rev().copied());
+        let (connected, disconnected_images) = {
+            let world = self.world.borrow();
+            let Some(mut parsed) = world.main_document_mut() else {
+                return Vec::new();
+            };
+            let document = parsed.id;
+            let (added, removed) = parsed.document.take_tree_changes(document);
+            if added.is_empty() && removed.is_empty() {
+                return Vec::new();
+            }
+            let ::dom::documents::BlitzDocument { base, side } = &mut parsed.document;
+            for root in &removed {
+                let mut stack = vec![root.node];
+                while let Some(node) = stack.pop() {
+                    side.tracked_containers.remove(&node);
+                    side.tracked_images.remove(&node);
+                    if let Some(tree) = base.get_node(node) {
+                        stack.extend(tree.children.iter().copied());
                     }
                 }
-                (containers, images)
-            })
-            .unwrap_or_default();
+            }
+            for root in &added {
+                let mut stack = vec![root.node];
+                while let Some(node) = stack.pop() {
+                    if crate::dom::tree::is_child_navigable_container(base, node) {
+                        side.tracked_containers.insert(node);
+                    }
+                    // https://html.spec.whatwg.org/multipage/images.html#update-the-image-data
+                    if crate::dom::tree::is_html_element(base, node, "img") {
+                        side.tracked_images.insert(node);
+                    }
+                    if let Some(tree) = base.get_node(node) {
+                        stack.extend(tree.children.iter().copied());
+                    }
+                }
+            }
+            // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#dom-iframe-contentdocument
+            side.tracked_containers
+                .retain(|node| crate::dom::tree::is_connected(base, *node));
+            side.tracked_images
+                .retain(|node| crate::dom::tree::is_connected(base, *node));
+            let connected: std::collections::HashSet<crate::dom::tree::NodeId> = side
+                .tracked_containers
+                .iter()
+                .map(|node| crate::dom::tree::NodeId {
+                    document,
+                    node: *node,
+                })
+                .collect();
+            let images: std::collections::HashSet<crate::dom::tree::NodeId> = side
+                .tracked_images
+                .iter()
+                .map(|node| crate::dom::tree::NodeId {
+                    document,
+                    node: *node,
+                })
+                .collect();
+            let previous = std::mem::replace(&mut self.connected_images, images);
+            let disconnected: std::collections::HashSet<crate::dom::tree::NodeId> = previous
+                .into_iter()
+                .filter(|element| !self.connected_images.contains(element))
+                .collect();
+            (connected, disconnected)
+        };
+        for element in disconnected_images {
+            self.disconnect_image(element);
+        }
         let shared = self.shared.lock();
         let known: std::collections::HashSet<crate::dom::tree::NodeId> = shared
             .tree
@@ -1046,24 +1150,11 @@ impl Document {
             .filter_map(|child| shared.tree.container(*child))
             .collect();
         drop(shared);
-        let connected_set: std::collections::HashSet<crate::dom::tree::NodeId> =
-            connected.iter().copied().collect();
-        let removed = known
+        known
             .iter()
-            .filter(|container| !connected_set.contains(container))
+            .filter(|container| !connected.contains(container))
             .copied()
-            .collect();
-        let connected_image_set: std::collections::HashSet<crate::dom::tree::NodeId> =
-            connected_images.iter().copied().collect();
-        let previous = std::mem::replace(&mut self.connected_images, connected_image_set);
-        let disconnected: Vec<crate::dom::tree::NodeId> = previous
-            .into_iter()
-            .filter(|element| !self.connected_images.contains(element))
-            .collect();
-        for element in disconnected {
-            self.disconnect_image(element);
-        }
-        removed
+            .collect()
     }
 
     pub(crate) fn take_frame_navigations(&mut self) -> Vec<FrameNavigation> {
@@ -2209,6 +2300,9 @@ impl Document {
         self.csp.clear_pending_events();
         self.image_load_delays.clear();
         self.connected_images.clear();
+        if let Some(mut parsed) = self.world.borrow().main_document_mut() {
+            parsed.document.invalidate_tree_tracking();
+        }
         self.timers.retain(|_, handle| handle.is_none());
         self.js_timers.clear();
         self.toggles.clear();
@@ -2220,6 +2314,7 @@ impl Document {
         self.world.borrow_mut().realm_context = None;
         self.init_scripts_deferred = false;
         self.active_parse = None;
+        self.parse_walk = None;
         self.stream_publish = None;
         self.executed_scripts.clear();
         self.parser_eof = true;
@@ -2402,15 +2497,7 @@ impl Document {
     pub(crate) fn set_viewport(&mut self, width: u32, height: u32) {
         self.viewport_size = (width, height);
         self.apply_viewport();
-        {
-            let world = self.world.borrow();
-            if let Some(mut parsed) = world.main_document_mut() {
-                crate::render::resolve_until_settled(
-                    &mut parsed.document.base,
-                    world.runtime.animation_seconds(),
-                );
-            }
-        }
+        self.settle_layout();
         // https://drafts.csswg.org/cssom-view/#evaluate-media-queries-and-report-changes
         // https://drafts.csswg.org/cssom-view/#run-the-resize-steps
         self.fire_js(super::js::JsRealm::report_media_changes);
@@ -2430,12 +2517,12 @@ impl Document {
             reason = "viewport sides are at most 4096, exactly representable"
         )]
         let mut content = (viewport_width as f32, viewport_height as f32);
+        self.settle_layout();
         let world = self.world.borrow();
         let Some(mut parsed) = world.main_document_mut() else {
             return content;
         };
         let base = &mut parsed.document.base;
-        crate::render::resolve_until_settled(base, world.runtime.animation_seconds());
         // https://drafts.csswg.org/cssom-view/#scrolling-element
         let root = base.root_element();
         content.0 = content.0.max(root.scroll_width());
@@ -2528,9 +2615,6 @@ impl Document {
                 let Some(element) = tree.data.downcast_element() else {
                     continue;
                 };
-                if !crate::dom::tree::is_connected(base, node) {
-                    continue;
-                }
                 let id = crate::dom::tree::NodeId { document, node };
                 for attribute in element.attrs.iter() {
                     if !attribute.name.ns.is_empty() {
@@ -2698,60 +2782,66 @@ impl Document {
     }
 
     // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element
-    fn parse_steps(&self) -> Vec<ParseStep> {
+    fn next_parse_step(&mut self) -> Option<ParseStep> {
         let world = self.world.borrow();
         let Some(parsed) = world.main_document() else {
-            return Vec::new();
+            self.parse_walk = None;
+            return None;
         };
         let base = &parsed.document.base;
         let document = parsed.id;
-        let mut steps = Vec::new();
-        let mut stack = vec![base.root_node().id];
-        while let Some(id) = stack.pop() {
+        let generation = parsed.document.tree_generation();
+        let root = base.root_node().id;
+        let walk = self.parse_walk.get_or_insert_with(|| ParseWalk {
+            document,
+            generation,
+            stack: vec![root],
+        });
+        if walk.document != document || walk.generation != generation {
+            walk.document = document;
+            walk.generation = generation;
+            walk.stack.clear();
+            walk.stack.push(root);
+        }
+        while let Some(id) = walk.stack.pop() {
             let Some(node) = base.get_node(id) else {
                 continue;
             };
+            walk.stack.extend(node.children.iter().rev().copied());
             let node_id = crate::dom::tree::NodeId { document, node: id };
             // https://html.spec.whatwg.org/multipage/semantics.html#meta-referrer
             let referrer_meta = crate::dom::tree::is_html_element(base, id, "meta")
                 && crate::dom::tree::attr(base, id, "name")
                     .is_some_and(|name| name.eq_ignore_ascii_case("referrer"));
             if referrer_meta || crate::csp::meta_policy(base, id).is_some() {
-                steps.push(ParseStep::Meta(node_id));
+                return Some(ParseStep::Meta(node_id));
             }
             // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#document-base-url
             if crate::dom::tree::is_html_element(base, id, "base")
                 && crate::dom::tree::attr(base, id, "href").is_some()
             {
-                steps.push(ParseStep::Base(node_id));
+                return Some(ParseStep::Base(node_id));
             }
             // https://html.spec.whatwg.org/multipage/scripting.html#parser-inserted
             if crate::dom::tree::is_html_element(base, id, "script")
                 && !world.doc().sandbox.scripts_disabled()
                 && world.is_parser_inserted(node_id)
             {
-                steps.push(ParseStep::Script(node_id));
+                return Some(ParseStep::Script(node_id));
             }
-            stack.extend(node.children.iter().rev().copied());
         }
-        steps
+        self.parse_walk = None;
+        None
     }
 
     // https://html.spec.whatwg.org/multipage/scripting.html#pending-parsing-blocking-script
     // https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-intext
     // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element
     fn run_scripts(&mut self) -> bool {
-        let steps = self.parse_steps();
-        let has_script = steps
-            .iter()
-            .any(|step| matches!(step, ParseStep::Script(_)));
-        if has_script && !self.ensure_js_ok() {
-            return false;
-        }
         let mut parse_base = self.fallback_base_url();
         let mut base_seen = false;
         let _turn = self.js.as_ref().map(crate::js::JsRealm::enter_turn);
-        for step in steps {
+        while let Some(step) = self.next_parse_step() {
             let id = match step {
                 ParseStep::Base(id) => {
                     if !base_seen {
@@ -2770,6 +2860,9 @@ impl Document {
                 }
                 ParseStep::Script(id) => id,
             };
+            if !self.ensure_js_ok() {
+                return false;
+            }
             if !self.executed_scripts.insert(id) {
                 continue;
             }
@@ -3324,12 +3417,20 @@ impl Document {
                 None => Vec::new(),
             }
         };
+        if !events.is_empty() {
+            self.scroll_epoch = self.scroll_epoch.wrapping_add(1);
+        }
         if self.ui_events.push_scroll(events) {
             self.tasks.push(
                 crate::task_queue::TaskSource::UserInteraction,
                 Task::ScrollEvents,
             );
         }
+    }
+
+    // https://drafts.csswg.org/cssom-view/#run-the-scroll-steps
+    pub(crate) fn scroll_epoch(&self) -> u64 {
+        self.scroll_epoch
     }
 
     // https://drafts.csswg.org/css-animations-1/#events
@@ -3349,16 +3450,24 @@ impl Document {
         }
     }
 
-    fn settle_blitz_layout(&mut self) {
+    fn settle_layout(&mut self) -> Option<u32> {
         let passes = {
             let world = self.world.borrow();
-            let Some(mut parsed) = world.main_document_mut() else {
-                return;
-            };
+            let mut parsed = world.main_document_mut()?;
             crate::render::resolve_until_settled(
                 &mut parsed.document.base,
                 world.runtime.animation_seconds(),
             )
+        };
+        if passes > 0 {
+            self.bump_layout_epoch();
+        }
+        Some(passes)
+    }
+
+    fn settle_blitz_layout(&mut self) {
+        let Some(passes) = self.settle_layout() else {
+            return;
         };
         #[cfg(test)]
         {
@@ -3406,6 +3515,24 @@ impl Document {
         }
     }
 
+    // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-iframe-element
+    // https://drafts.csswg.org/cssom-view/#dom-window-innerwidth
+    pub(crate) fn layout_epoch(&self) -> u64 {
+        self.layout_epoch
+    }
+
+    pub(crate) fn bump_layout_epoch(&mut self) {
+        self.layout_epoch = self.layout_epoch.wrapping_add(1);
+    }
+
+    pub(crate) fn frame_viewport_epoch(&self) -> u64 {
+        self.parent_layout_epoch
+    }
+
+    pub(crate) fn set_frame_viewport_epoch(&mut self, epoch: u64) {
+        self.parent_layout_epoch = epoch;
+    }
+
     #[cfg(test)]
     pub(crate) fn blitz_resolve_passes(&self) -> u64 {
         self.blitz_resolve_passes
@@ -3418,6 +3545,7 @@ impl Document {
 
     // https://html.spec.whatwg.org/multipage/images.html#updating-the-image-data
     fn pump_blitz_messages(&mut self) {
+        let arrived = self.blitz_response_pending;
         {
             let world = self.world.borrow();
             if let Some(mut parsed) = world.main_document_mut() {
@@ -3425,6 +3553,9 @@ impl Document {
             }
         }
         self.blitz_response_pending = false;
+        if arrived {
+            self.bump_layout_epoch();
+        }
     }
 
     // https://html.spec.whatwg.org/multipage/semantics.html#the-link-element
@@ -3644,17 +3775,39 @@ impl Document {
 
     // https://html.spec.whatwg.org/multipage/parsing.html#the-end
     pub(crate) fn check_load(&mut self) -> bool {
+        self.check_load_inner(true)
+    }
+
+    // https://html.spec.whatwg.org/multipage/parsing.html#the-end
+    fn check_load_after_task(&mut self) -> bool {
+        self.check_load_inner(false)
+    }
+
+    // https://html.spec.whatwg.org/multipage/parsing.html#the-end
+    fn check_load_inner(&mut self, resolve_layout: bool) -> bool {
         self.pump_blitz_messages();
-        // https://html.spec.whatwg.org/multipage/images.html#update-the-image-data
-        self.settle_blitz_layout();
-        self.blitz_shell.take_redraw();
-        self.drain_image_settlements();
+        if resolve_layout {
+            // https://html.spec.whatwg.org/multipage/images.html#update-the-image-data
+            self.settle_blitz_layout();
+        } else {
+            self.blitz_shell.take_redraw();
+            self.drain_image_settlements();
+        }
         self.drain_blitz_fetches();
         if !self.world.borrow().doc().parser_active {
             self.tasks.append(&mut self.deferred_image_events);
             self.tasks.append(&mut self.csp.pending_events);
         }
         if self.load_fired {
+            return false;
+        }
+        if !resolve_layout
+            && self
+                .world
+                .borrow()
+                .with_main_document(|parsed| parsed.document.base.has_changes())
+                .unwrap_or(false)
+        {
             return false;
         }
         if self.world.borrow().main_ready_state() == ReadyState::Loading {
@@ -3704,7 +3857,7 @@ impl Document {
                 && let Some(cached) = self
                     .subresource_bytes
                     .get(&(incoming.url.clone(), incoming.crossorigin))
-                    .cloned()
+                    .map(<[u8]>::to_vec)
             {
                 self.blitz_response_pending = true;
                 Box::new(handler).bytes(
@@ -3915,6 +4068,7 @@ impl Document {
     // https://html.spec.whatwg.org/multipage/images.html#update-the-image-data
     fn drain_image_settlements(&mut self) {
         let document = self.world.borrow().main_document().map(|parsed| parsed.id);
+        let mut settled_image = false;
         while let Ok(settlement) = self.image_settle_rx.try_recv() {
             let Some(document) = document else {
                 continue;
@@ -3931,15 +4085,20 @@ impl Document {
                 blitz_dom::ImageOutcome::Loaded => {
                     self.image_load_delays.remove(&element);
                     self.queue_image_event(Task::NodeLoad(element));
+                    settled_image = true;
                 }
                 blitz_dom::ImageOutcome::Failed => {
                     self.image_load_delays.remove(&element);
                     self.queue_image_event(Task::NodeError(element));
+                    settled_image = true;
                 }
                 blitz_dom::ImageOutcome::Aborted => {
                     self.image_load_delays.remove(&element);
                 }
             }
+        }
+        if settled_image {
+            self.bump_layout_epoch();
         }
     }
 

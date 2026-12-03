@@ -4,7 +4,6 @@ use rquickjs::{
     Atom, Ctx, Exception, Function, Object, Result, Value,
     class::{ExoticSetResult, Trace},
     object::Property,
-    prelude::Func,
 };
 
 use crate::documents::JournalEntry;
@@ -57,11 +56,66 @@ pub(crate) enum CollectionKind {
 pub(crate) struct CollectionQuery {
     pub(crate) scope: Handle,
     pub(crate) kind: CollectionKind,
+    // https://dom.spec.whatwg.org/#concept-collection
+    #[qjs(skip_trace)]
+    cache: std::cell::RefCell<Option<CollectionCache>>,
+}
+
+struct CollectionCache {
+    document: u32,
+    node: BlitzId,
+    generation: u64,
+    nodes: usize,
+    ids: std::rc::Rc<Vec<NodeId>>,
 }
 
 impl CollectionQuery {
-    fn ids(&self, ctx: &Ctx<'_>) -> Result<Vec<NodeId>> {
-        query_ids(ctx, self.scope.0, &self.kind)
+    pub(crate) fn new(scope: Handle, kind: CollectionKind) -> Self {
+        Self {
+            scope,
+            kind,
+            cache: std::cell::RefCell::new(None),
+        }
+    }
+
+    fn ids(&self, ctx: &Ctx<'_>) -> Result<std::rc::Rc<Vec<NodeId>>> {
+        // https://dom.spec.whatwg.org/#concept-collection
+        if matches!(
+            &self.kind,
+            CollectionKind::Static(_) | CollectionKind::SelectedOptions
+        ) {
+            return query_ids(ctx, self.scope.0, &self.kind).map(std::rc::Rc::new);
+        }
+        let registry = super::realm_registry(ctx)?;
+        let scope = registry.borrow_mut().live_node_id(self.scope.0);
+        let Some(owner) = registry.borrow().owner_world(scope) else {
+            return Ok(std::rc::Rc::new(Vec::new()));
+        };
+        let owner = owner.borrow();
+        let Some(parsed) = owner.document(scope) else {
+            return Ok(std::rc::Rc::new(Vec::new()));
+        };
+        let generation = parsed.document.side.mutation_generation;
+        let nodes = parsed.document.base.tree().len();
+        if let Some(cache) = self.cache.borrow().as_ref()
+            && cache.document == scope.document
+            && cache.node == scope.node
+            && cache.generation == generation
+            && cache.nodes == nodes
+        {
+            return Ok(std::rc::Rc::clone(&cache.ids));
+        }
+        drop(parsed);
+        drop(owner);
+        let ids = std::rc::Rc::new(query_ids(ctx, scope, &self.kind)?);
+        *self.cache.borrow_mut() = Some(CollectionCache {
+            document: scope.document,
+            node: scope.node,
+            generation,
+            nodes,
+            ids: std::rc::Rc::clone(&ids),
+        });
+        Ok(ids)
     }
 
     fn item<'js>(&self, ctx: &Ctx<'js>, index: usize) -> Result<Value<'js>> {
@@ -1449,8 +1503,15 @@ pub(super) fn static_node_list<'js>(ctx: &Ctx<'js>, handles: &[Handle]) -> Resul
 }
 
 pub(crate) fn install_collection_brand(ctx: &Ctx<'_>) -> Result<()> {
-    crate::js::bridge::object(ctx)?.set("__tbWindowNamedValue", Func::from(window_named_value))?;
-    crate::js::bridge::object(ctx)?.set("__tbWindowNamedHas", Func::from(window_named_has))?;
+    let bridge = crate::js::bridge::object(ctx)?;
+    bridge.set(
+        "__tbWindowNamedValue",
+        crate::js::host_fn::function(ctx, 1, wrap_window_named_value)?,
+    )?;
+    bridge.set(
+        "__tbWindowNamedHas",
+        crate::js::host_fn::function(ctx, 1, wrap_window_named_has)?,
+    )?;
     crate::js::bridge::evaluate_shim(ctx, &COLLECTIONS_SHIM)?;
     Ok(())
 }
@@ -1469,7 +1530,7 @@ fn window_named_value(ctx: Ctx<'_>, name: String) -> Result<Value<'_>> {
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-window-nameditem
     {
         let owner = world.borrow();
-        for id in &ids {
+        for id in &*ids {
             if navigable_target_name(&owner, *id).is_some_and(|target| target == name)
                 && let Some(window) = frame_window(&ctx, *id)?
             {
@@ -1528,7 +1589,7 @@ fn named_item<'js>(ctx: &Ctx<'js>, query: &CollectionQuery, name: &str) -> Resul
     }
     let ids = query.ids(ctx)?;
     let registry = super::realm_registry(ctx)?;
-    for id in &ids {
+    for id in &*ids {
         let owner = registry.borrow().owner_world(*id);
         let Some(owner) = owner else {
             continue;
@@ -1544,7 +1605,7 @@ fn named_item<'js>(ctx: &Ctx<'js>, query: &CollectionQuery, name: &str) -> Resul
             return wrap_node(ctx, *id);
         }
     }
-    for id in &ids {
+    for id in &*ids {
         let owner = registry.borrow().owner_world(*id);
         let Some(owner) = owner else {
             continue;
@@ -1612,3 +1673,5 @@ pub(super) fn named_key_visible(object: &Value<'_>, name: &str) -> Result<bool> 
     }
     Ok(true)
 }
+crate::js::host_fn::host_fn!(wrap_window_named_value = window_named_value(ctx, name: String) -> try Value<'js>);
+crate::js::host_fn::host_fn!(wrap_window_named_has = window_named_has(ctx, name: String) -> try bool);

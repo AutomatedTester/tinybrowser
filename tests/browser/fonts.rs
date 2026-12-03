@@ -2,11 +2,12 @@
 
 use crate::fixture::{TestServer, evaluate, ok, open_page, poll_until};
 
-const PAGE: &str = "<!doctype html><span id=probe>XXXX</span>";
+const PAGE: &str = "<!doctype html><span id=probe>XXXX</span><span id=missing>XXXX</span>";
 const INJECT: &str = "window.__ready = null;\
 const s = document.createElement('style');\
 s.textContent = \"@font-face { font-family: held; src: url('/ahem.ttf'); }\
-@font-face { font-family: gone; src: url('/missing.ttf'); } #probe { font: 50px held; }\";\
+@font-face { font-family: gone; src: url('/missing.ttf'); } #probe { font: 50px held; }\
+#missing { font: 50px gone; }\";\
 document.head.appendChild(s);\
 document.body.offsetWidth;\
 document.fonts.ready.then(() => { window.__ready = JSON.stringify({\
@@ -60,8 +61,9 @@ fn fonts_ready_waits_for_the_engine_fetch_of_a_css_face() {
         &mut client,
         &session,
         "new Promise(done => { const s = document.createElement('style');\
-         s.textContent = \"@font-face { font-family: late; src: url('/ahem.ttf'); }\";\
+         s.textContent = \"@font-face { font-family: late; src: url('/ahem.ttf'); } #probe { font: 50px late; }\";\
          document.head.appendChild(s);\
+         document.body.offsetWidth;\
          document.fonts.ready.then(() => done([...document.fonts].filter(f => f.family === 'late').map(f => f.status))); })",
     );
     assert_eq!(late, serde_json::json!(["loaded"]));

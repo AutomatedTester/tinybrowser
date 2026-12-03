@@ -18,6 +18,15 @@ pub struct SideTables {
     recording: bool,
     // https://dom.spec.whatwg.org/#dom-xpathresult-invaliditeratorstate
     pub mutation_generation: u64,
+    // https://dom.spec.whatwg.org/#concept-tree
+    pub tree_generation: u64,
+    pub added_roots: Vec<blitz_traits::node_id::NodeId>,
+    pub removed_roots: Vec<blitz_traits::node_id::NodeId>,
+    // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-iframe-element
+    pub tracked_containers: HashSet<blitz_traits::node_id::NodeId>,
+    // https://html.spec.whatwg.org/multipage/images.html#update-the-image-data
+    pub tracked_images: HashSet<blitz_traits::node_id::NodeId>,
+    pub tree_roots_initialized: bool,
     // https://html.spec.whatwg.org/multipage/scripting.html#already-started
     started_scripts: HashSet<blitz_traits::node_id::NodeId>,
     // https://html.spec.whatwg.org/multipage/form-elements.html#selectedness-setting-algorithm
@@ -142,6 +151,17 @@ impl BlitzDocument {
     pub fn record(&mut self, entry: JournalEntry) {
         // https://dom.spec.whatwg.org/#dom-xpathresult-invaliditeratorstate
         self.side.mutation_generation = self.side.mutation_generation.wrapping_add(1);
+        if let JournalEntry::ChildList { added, removed, .. } = &entry {
+            self.side.tree_generation = self.side.tree_generation.wrapping_add(1);
+            if self.side.tree_roots_initialized {
+                self.side
+                    .added_roots
+                    .extend(added.iter().map(|node| node.node));
+                self.side
+                    .removed_roots
+                    .extend(removed.iter().map(|node| node.node));
+            }
+        }
         if self.side.recording {
             let position = self.side.next_journal_position;
             self.side.next_journal_position = self.side.next_journal_position.wrapping_add(1);
@@ -151,6 +171,38 @@ impl BlitzDocument {
 
     pub fn set_recording(&mut self, recording: bool) {
         self.side.recording = recording;
+    }
+
+    // https://dom.spec.whatwg.org/#concept-tree
+    pub fn take_tree_changes(&mut self, document: u32) -> (Vec<NodeId>, Vec<NodeId>) {
+        let mut added: Vec<NodeId> = std::mem::take(&mut self.side.added_roots)
+            .into_iter()
+            .map(|node| NodeId { document, node })
+            .collect();
+        let removed: Vec<NodeId> = std::mem::take(&mut self.side.removed_roots)
+            .into_iter()
+            .map(|node| NodeId { document, node })
+            .collect();
+        if !self.side.tree_roots_initialized {
+            self.side.tree_roots_initialized = true;
+            added.push(NodeId {
+                document,
+                node: self.base.root_node().id,
+            });
+        }
+        (added, removed)
+    }
+
+    pub fn tree_generation(&self) -> u64 {
+        self.side.tree_generation
+    }
+
+    pub fn invalidate_tree_tracking(&mut self) {
+        self.side.tree_roots_initialized = false;
+        self.side.added_roots.clear();
+        self.side.removed_roots.clear();
+        self.side.tracked_containers.clear();
+        self.side.tracked_images.clear();
     }
 
     pub fn mark_enumerated_null(&mut self, id: blitz_traits::node_id::NodeId, name: &str) {
@@ -532,19 +584,40 @@ impl BlitzDocument {
 
 #[derive(Default)]
 pub struct DocumentStore {
-    documents: HashMap<u32, Parsed>,
+    documents: Vec<Option<Parsed>>,
     next_id: u32,
 }
 
 impl DocumentStore {
+    fn index(id: u32) -> Option<usize> {
+        usize::try_from(id).ok().filter(|index| *index != 0)
+    }
+
+    fn slot_mut(&mut self, id: u32) -> Option<&mut Option<Parsed>> {
+        let index = Self::index(id)?;
+        if self.documents.len() <= index {
+            self.documents.resize_with(index + 1, || None);
+        }
+        self.documents.get_mut(index)
+    }
+
     pub fn values_mut(&mut self) -> impl Iterator<Item = &mut Parsed> {
-        self.documents.values_mut()
+        self.documents.iter_mut().flatten()
+    }
+
+    #[must_use]
+    pub fn mutation_epoch(&self) -> u64 {
+        self.documents
+            .iter()
+            .flatten()
+            .map(|parsed| parsed.document.side.mutation_generation)
+            .fold(0, u64::wrapping_add)
     }
 
     // https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#reflecting-content-attributes-in-idl-attributes:element
     pub fn retarget_element_references(&mut self, adopted: &[(NodeId, NodeId)]) {
         let mut entries = Vec::new();
-        for parsed in self.documents.values_mut() {
+        for parsed in self.documents.iter_mut().flatten() {
             let document = parsed.id;
             for (key, reference) in parsed.document.take_element_references() {
                 entries.push((document, key, reference));
@@ -559,7 +632,7 @@ impl DocumentStore {
                 adopted,
             );
             let reference = reference.retargeted(adopted);
-            if let Some(parsed) = self.documents.get_mut(&element.document) {
+            if let Some(parsed) = self.get_mut(element.document) {
                 parsed
                     .document
                     .insert_element_reference(element.node, name, reference);
@@ -569,31 +642,44 @@ impl DocumentStore {
 
     pub fn insert(&mut self, mut parsed: Parsed) -> u32 {
         if parsed.id == 0 {
-            self.next_id = self.next_id.wrapping_add(1);
+            loop {
+                self.next_id = self.next_id.wrapping_add(1);
+                if self.next_id != 0 {
+                    break;
+                }
+            }
             parsed.id = self.next_id;
         }
         let id = parsed.id;
-        self.documents.insert(id, parsed);
+        if let Some(slot) = self.slot_mut(id) {
+            *slot = Some(parsed);
+        }
         id
     }
 
     #[must_use]
     pub fn get(&self, id: u32) -> Option<&Parsed> {
-        self.documents.get(&id)
+        let index = Self::index(id)?;
+        self.documents.get(index)?.as_ref()
     }
 
     pub fn get_mut(&mut self, id: u32) -> Option<&mut Parsed> {
-        self.documents.get_mut(&id)
+        let index = Self::index(id)?;
+        self.documents.get_mut(index)?.as_mut()
     }
 
     pub fn remove(&mut self, id: u32) -> Option<Parsed> {
-        self.documents.remove(&id)
+        let index = Self::index(id)?;
+        let removed = self.documents.get_mut(index)?.take();
+        while self.documents.last().is_some_and(Option::is_none) {
+            self.documents.pop();
+        }
+        removed
     }
 
     #[must_use]
     pub fn contains_node(&self, id: NodeId) -> bool {
-        self.documents
-            .get(&id.document)
+        self.get(id.document)
             .is_some_and(|parsed| parsed.document.base.get_node(id.node).is_some())
     }
 }

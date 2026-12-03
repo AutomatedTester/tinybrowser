@@ -40,7 +40,7 @@ impl Document {
         self.run_task(task);
         self.pump_blitz_messages();
         if !self.load_fired && !self.world.borrow().doc().parser_active {
-            let _ = self.check_load();
+            let _ = self.check_load_after_task();
         }
         self.world.borrow().prune_dead_wrappers();
         // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#dom-iframe-contentdocument
