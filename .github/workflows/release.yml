@@ -746,15 +746,24 @@ jobs:
         run: |
           set -euo pipefail
           npm install -g executor@beta --include=optional
+          expected="$(
+            executor apps source \
+              --host "$EXECUTOR_HOST" \
+              --organization "$EXECUTOR_ORGANIZATION" \
+              --app "$EXECUTOR_APP_ID" \
+              | node -p "JSON.parse(require('fs').readFileSync(0, 'utf8')).revision.commit"
+          )"
           commit="$(
             executor apps commit \
               --host "$EXECUTOR_HOST" \
               --organization "$EXECUTOR_ORGANIZATION" \
               --app "$EXECUTOR_APP_ID" \
+              --expected "$expected" \
+              --message "Release v$VERSION" \
               --files ./apps/executor \
               | node -p "JSON.parse(require('fs').readFileSync(0, 'utf8')).revision.commit"
           )"
-          echo "committed apps/executor revision $commit"
+          echo "committed apps/executor revision $commit (parent $expected)"
           executor apps deploy \
             --host "$EXECUTOR_HOST" \
             --organization "$EXECUTOR_ORGANIZATION" \
