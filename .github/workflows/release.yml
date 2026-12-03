@@ -734,13 +734,27 @@ jobs:
           done
           echo "::error::@tinybrowser/wasm@$VERSION did not appear on npm in time"
           exit 1
-      - name: Deploy apps/executor
+      - name: Deploy and publish apps/executor
         if: env.EXECUTOR_ACCESS_TOKEN != ''
         run: |
           set -euo pipefail
           npm install -g executor@beta --include=optional
+          commit="$(
+            executor apps commit \
+              --host "$EXECUTOR_HOST" \
+              --organization "$EXECUTOR_ORGANIZATION" \
+              --app "$EXECUTOR_APP_ID" \
+              --files ./apps/executor \
+              | node -p "JSON.parse(require('fs').readFileSync(0, 'utf8')).revision.commit"
+          )"
+          echo "committed apps/executor revision $commit"
           executor apps deploy \
             --host "$EXECUTOR_HOST" \
             --organization "$EXECUTOR_ORGANIZATION" \
             --app "$EXECUTOR_APP_ID" \
-            --files ./apps/executor
+            --commit "$commit"
+          executor apps publish \
+            --host "$EXECUTOR_HOST" \
+            --organization "$EXECUTOR_ORGANIZATION" \
+            --app "$EXECUTOR_APP_ID" \
+            --commit "$commit"

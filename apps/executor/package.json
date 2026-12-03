@@ -1,6 +1,7 @@
 {
-  "name": "tinybrowser-executor",
+  "name": "@erick.executor.community/tinybrowser",
   "version": "0.1.0",
+  "description": "Headless browser for AI agents powered by tinybrowser WebAssembly",
   "private": true,
   "type": "module",
   "scripts": {
