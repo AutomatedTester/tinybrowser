@@ -4,9 +4,14 @@ Explicit JavaScript driver for the `tinybrowser:browser@0.5.0` WebAssembly
 component. Nothing is fetched, compiled, or instantiated until you ask for it,
 and every input is a value you pass in.
 
+Part of [tinybrowser](https://github.com/tinybrowser-dev/tinybrowser). See
+<https://tinybrowser.ericc.ch> for the project and its live demo.
+
 ## Install
 
 ```sh
+npm install @tinybrowser/wasm
+# or
 bun add @tinybrowser/wasm
 ```
 
@@ -64,7 +69,7 @@ const browser = await createTinyBrowser({
 });
 
 const context = browser.createContext({ userAgent: "my-agent/1.0" });
-const tab = context.openTab("http://tinybrowser.invalid/", "");
+const tab = context.openTab();
 
 const result = await tab.goto("https://example.com/", {
   waitUntil: "load",
@@ -108,7 +113,7 @@ const browser = await createTinyBrowser({
   }),
 });
 
-const tab = browser.createContext().openTab("http://tinybrowser.invalid/", "");
+const tab = browser.createContext().openTab();
 await tab.goto("https://example.com/");
 ```
 
@@ -144,7 +149,7 @@ export default {
 
     const tab = browser
       .createContext()
-      .openTab("http://tinybrowser.invalid/", "");
+      .openTab();
     await tab.goto("https://example.com/");
     const title = tab.title();
     browser.dispose();
@@ -174,7 +179,7 @@ you like; the driver never writes to disk or `localStorage` on its own.
 
 ```ts
 const context = browser.createContext({ storageState });
-const tab = context.openTab("http://tinybrowser.invalid/", "");
+const tab = context.openTab();
 await tab.restoreTabState(tabState);
 
 // Later:
@@ -199,7 +204,8 @@ Both `parseStorageState` and `parseTabState` validate unknown input and throw
 
 ## Navigation
 
-`goto`, `mount`, `back`, and `forward` return a `NavigationResult`:
+`goto`, `mount`, `back`, `forward`, `reload`, and `restoreTabState` return a
+`NavigationResult`:
 
 ```ts
 interface NavigationResult {
@@ -221,9 +227,14 @@ interface NavigationResult {
 }
 ```
 
-`ok` is false for every non-load reason. A timeout or an `AbortSignal` cancels
-every in-flight fetch owned by that tab before resolving. `waitForIdle` pumps
-the event loop without issuing a new navigation.
+`ok` is true only when the requested `waitUntil` condition was reached; it is
+false for `timeout`, `aborted`, `step-cap`, and `navigation-failed`. A timeout
+or an `AbortSignal` cancels every in-flight fetch owned by that tab before
+resolving. `waitForIdle` pumps the event loop without issuing a new navigation.
+
+`reload` refetches or remounts the current history entry without changing
+history. `restoreTabState` imports a `TabState` and then `reload`s it, so the
+restored tab shows the saved page and history does not grow by one entry.
 
 Lower-level controls are available when the high-level pump does not fit:
 `tab.step()`, `tab.raw`, `tab.dispatchInput()`, `tab.setViewport()`,
@@ -267,3 +278,10 @@ component's error variants. The frame code is a deliberate copy of
 
 The API is intentionally verbose. If a convenience helper would hide a fetch,
 a global, or a choice about the environment, it does not belong here.
+
+## License & credits
+
+MIT. See [LICENSE](LICENSE), [NOTICE](NOTICE), and [CREDITS.md](CREDITS.md).
+The source lives at
+[tinybrowser-dev/tinybrowser](https://github.com/tinybrowser-dev/tinybrowser),
+and the project site is <https://tinybrowser.ericc.ch>.

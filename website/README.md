@@ -3,8 +3,15 @@
 The public site has the home page (`/`), the embedded Wasm demo (`/demo`), the
 WPT dashboard (`/wpt`), and the Cloudflare Worker (`/api/hop`, `/api/demo/*`).
 Astro, plain CSS, no client framework. Every page is rendered at build time.
+The home page carries the install instructions and the Wasm quickstart; there is
+no separate docs route.
+
+From the repository root, build the Wasm component:
 
     cargo build -p tinybrowser-wasm --target wasm32-wasip2 --release
+
+Then, from `website/`:
+
     bun install
     WPT_RESULTS_DIR=../wpt-results bun run build
 
@@ -29,9 +36,9 @@ edits.
 
     bun run check
 
-`check` runs contrast, typecheck, lint, format, and build. CI runs the same
-commands, then Alchemy builds Astro with its Cloudflare adapter and deploys the
-Worker + static assets.
+`check` runs contrast, typecheck, lint, format, and build.
+`.github/workflows/website.yml` runs `bun run check` too, then Alchemy builds
+Astro with its Cloudflare adapter and deploys the Worker + static assets.
 
 | script             | what it does                                                      |
 | ------------------ | ----------------------------------------------------------------- |
@@ -65,9 +72,10 @@ the files the page reads are also the files a script can fetch:
 | `failures.jsonl.gz` | every failing test and subtest, one JSON object a line |
 
 `latest.json`, `index.json`, and `regressions.json` come from
-`uv run tools/wpt/cli.py publish` in the `WPT` workflow. There is no API
-version. The shapes above are what this site consumes, and if a shape changes,
-the page changes in the same commit.
+`python3 tools/wpt/cli.py publish` in the `CI` workflow
+(`.github/workflows/ci.yml`). There is no API version. The shapes above are what
+this site consumes, and if a shape changes, the page changes in the same
+commit.
 
 `totals.subtests` is the pinned revision's corpus count. `merge --corpus` adds
 the subtests a run never reported as `subtest_unreported`, so a worker variant
@@ -82,13 +90,14 @@ runner load.
 ## Deploy
 
 `.github/workflows/website.yml` deploys with
-`bunx alchemy deploy --stage prod --yes` on two triggers: a push that touches
-`website/**`, and the completion of a `CI` or `Release` run (which may have
-published new WPT data or a new `wasm32-wasip2` artifact). The stack in `alchemy.run.ts` is a Cloudflare Worker with
-static assets, served at `tinybrowser.ericc.ch`.
+`bunx alchemy deploy --stage prod --yes` on pushes that touch `website/**`, on
+the completion of a `CI` or `Release` run (which may have published new WPT data
+or a new `wasm32-wasip2` artifact), and on `workflow_dispatch`. The stack in
+`alchemy.run.ts` is a Cloudflare Worker with static assets, served at
+`tinybrowser.ericc.ch`.
 
 The workflow needs `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` as repo
-secrets.
+secrets. Without the token it still builds the site and skips the deploy.
 
 ## Theme
 

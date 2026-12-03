@@ -232,6 +232,22 @@ html:not([data-js]) #theme-toggle {
   margin-bottom: var(--space-3);
 }
 
+.docs > * + * {
+  margin-top: var(--space-4);
+}
+
+.docs .install-head + .code-block {
+  margin-top: 0;
+}
+
+.docs h3 {
+  margin-top: var(--space-6);
+}
+
+.docs h3 + * {
+  margin-top: var(--space-2);
+}
+
 .reviews {
   display: grid;
   gap: var(--space-5);
