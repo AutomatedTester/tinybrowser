@@ -44,7 +44,7 @@ executor apps framework
 ```
 
 `package.json` must use that exact `apps` version. The app also depends on
-`@tinybrowser/wasm@^0.0.13`. Install at the repository root:
+`@tinybrowser/wasm@^0.0.14`. Install at the repository root:
 
 ```sh
 bun install
@@ -120,7 +120,7 @@ executor apps deploy --app <app-id> --organization <org> --commit <new-commit>
 After a deploy, start a new `execute` session so the agent discovers the new
 tools.
 
-Do not deploy this app until `@tinybrowser/wasm@0.0.13` is on npm. The local
+Do not deploy this app until `@tinybrowser/wasm@0.0.14` is on npm. The local
 proof for this milestone is `bun test` plus the TypeScript check above.
 
 ## Runtime design
