@@ -55,12 +55,10 @@
     }
     if (value === globalThis || value === globalThis.window) return fromGlobal();
     // https://html.spec.whatwg.org/multipage/browsers.html#the-origin-interface
-    if (typeof host.__tbOriginOfMessageEvent === 'function') {
-      const origin = host.__tbOriginOfMessageEvent(value);
-      if (origin === null) return null;
-      if (typeof origin === 'string') {
-        return origin === 'null' ? newOpaque() : fromString(origin);
-      }
+    const origin = host.__tbOriginOfMessageEvent(value);
+    if (origin === null) return null;
+    if (typeof origin === 'string') {
+      return origin === 'null' ? newOpaque() : fromString(origin);
     }
     return null;
   };

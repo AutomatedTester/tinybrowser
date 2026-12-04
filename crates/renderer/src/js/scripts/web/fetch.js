@@ -256,7 +256,6 @@ globalThis.Headers = class Headers {
 Object.defineProperty(globalThis.Headers.prototype, Symbol.toStringTag, { value: 'Headers', writable: false, enumerable: false, configurable: true });
 const __tbHeadersConstructor = globalThis.Headers;
 const __tbHeadersGet = __tbHeadersConstructor.prototype.get;
-const __tbHeadersAppend = __tbHeadersConstructor.prototype.append;
 // https://fetch.spec.whatwg.org/#concept-headers-guard
 const __tbMakeHeaders = (entries, guard) => {
   const headers = Object.create(__tbHeadersConstructor.prototype);

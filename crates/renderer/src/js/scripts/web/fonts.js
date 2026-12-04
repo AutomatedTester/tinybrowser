@@ -235,12 +235,6 @@ function __tbFontNormalizeVariant(raw) {
   return text.length === 0 ? 'normal' : text;
 }
 
-function __tbFontDescriptor(descriptors, key, lower) {
-  const value = descriptors[key];
-  if (value === undefined || value === null || value === '') return null;
-  return __tbApply(lower ? __tbStringToLowerCase : __tbStringTrim, __tbStringCtor(value), []);
-}
-
 // https://drafts.csswg.org/css-font-loading/#font-face-constructor
 function __tbFontDescriptors(descriptors) {
   const state = {

@@ -370,7 +370,7 @@
     // https://html.spec.whatwg.org/multipage/webappapis.html#report-an-exception
     worker.dispatchEvent(event);
     Promise.resolve().then(() => {
-      if (!event.defaultPrevented && typeof host.__tbReportError === 'function') {
+      if (!event.defaultPrevented) {
         host.__tbReportError(message, filename, lineno, colno);
       }
     });

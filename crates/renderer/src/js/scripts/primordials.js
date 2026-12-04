@@ -99,8 +99,6 @@ const __tbToDOMString = value => {
   }
   return __tbStringCtor(value);
 };
-const __tbWeakMapGet = WeakMap.prototype.get;
-const __tbWeakMapSet = WeakMap.prototype.set;
 const __tbMapConstructor = Map;
 const __tbMapGet = Map.prototype.get;
 const __tbMapSet = Map.prototype.set;

@@ -5,7 +5,6 @@ const __tbIDLString = value => {
 };
 const __tbIDLCharCodeAt = String.prototype.charCodeAt;
 const __tbIDLFromCharCode = String.fromCharCode;
-const __tbIDLFromCodePoint = String.fromCodePoint;
 const __tbIDLUSVString = value => {
   // https://webidl.spec.whatwg.org/#es-USVString
   const string = __tbIDLString(value);
@@ -94,7 +93,6 @@ const __tbIDLResult = (value, type) => {
   if (typeof value !== type) throw new TypeError('algorithm result does not match IDL');
   return value;
 };
-const __tbIDLInteger = Number.isInteger;
 const __tbIDLBoolean = value => Boolean(value);
 const __tbIDLUnsignedLong = value => value >>> 0;
 const __tbIDLUnsignedLongLong = value => {
