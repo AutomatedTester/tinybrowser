@@ -297,7 +297,6 @@ dependencies = [
  "postcard",
  "renderer",
  "seccompiler",
- "secure-context",
  "serde",
  "tokio",
  "url",

@@ -366,7 +366,7 @@ fn cache_mode_headers(request: &DialRequest, outbound: &mut Request) {
 }
 
 // https://wicg.github.io/user-preference-media-features-headers/#sec-ch-prefers-color-scheme
-pub const SEC_CH_PREFERS_COLOR_SCHEME: &str = "dark";
+const SEC_CH_PREFERS_COLOR_SCHEME: &str = "dark";
 
 // https://fetch.spec.whatwg.org/#concept-main-fetch
 const NAVIGATION_ACCEPT: &str = "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8";

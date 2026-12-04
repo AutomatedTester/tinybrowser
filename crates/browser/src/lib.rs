@@ -50,5 +50,3 @@ pub use renderer::{
     RemoteValue, ResourceLimit, ScreenshotClip, ScreenshotFormat, ScreenshotRequest, ScriptFailure,
     ScriptSource, TabError, TimeZone, Viewport,
 };
-
-pub use dial::SEC_CH_PREFERS_COLOR_SCHEME;

@@ -42,9 +42,7 @@ impl EmbeddedRenderer {
     }
 
     pub fn mount(&mut self, mount: &Mount) -> Result<(), TabError> {
-        self.engine.mount_frame(FrameId::MAIN, mount)?;
-        let _yielded = self.drain_until(std::time::Instant::now() + crate::TURN_SCRIPT_BUDGET);
-        Ok(())
+        self.mount_bounded(mount, crate::TURN_SCRIPT_BUDGET)
     }
 
     pub fn mount_bounded(&mut self, mount: &Mount, budget: Duration) -> Result<(), TabError> {
