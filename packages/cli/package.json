@@ -1,6 +1,6 @@
 {
   "name": "tinybrowser",
-  "version": "0.0.14",
+  "version": "0.0.15",
   "description": "tinybrowser native headless browser CLI",
   "license": "MIT",
   "publishConfig": {
