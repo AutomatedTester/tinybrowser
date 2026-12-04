@@ -1102,6 +1102,22 @@ export class BrowserTab {
 
   reload(options: NavigationOptions = {}): Promise<NavigationResult> {
     this.#assertLive();
+    return this.#reload(options, "load");
+  }
+
+  restoreTabState(
+    state: TabState,
+    options: NavigationOptions = {},
+  ): Promise<NavigationResult> {
+    this.#assertLive();
+    this.importTabState(state);
+    return this.#reload(options, "quiet");
+  }
+
+  #reload(
+    options: NavigationOptions,
+    defaultWaitUntil: WaitUntil,
+  ): Promise<NavigationResult> {
     const startedAt = nowMs();
     try {
       this.#run(() => {
@@ -1113,15 +1129,7 @@ export class BrowserTab {
         this.#failureResult(startedAt, "navigation-failed", formatError(error)),
       );
     }
-    return this.#pump(true, options, "load", startedAt);
-  }
-
-  restoreTabState(
-    state: TabState,
-    options: NavigationOptions = {},
-  ): Promise<NavigationResult> {
-    this.importTabState(state);
-    return this.reload(options);
+    return this.#pump(true, options, defaultWaitUntil, startedAt);
   }
 
   dispose(): void {

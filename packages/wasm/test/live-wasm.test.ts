@@ -27,6 +27,9 @@ const LOGIN_PATH = "/login";
 const APP_PATH = "/app";
 const CHECK_PATH = "/check";
 const RESTORE_PATH = "/restore";
+const BOOT_PATH = "/boot";
+const BOOT_TIMEOUT_PATH = "/boot-timeout";
+const BOOT_STATE_PATH = "/boot-state";
 const HANG_PATH = "/hang";
 const AX_PATH = "/ax";
 const BLOCKED_PATH = "/blocked";
@@ -216,6 +219,56 @@ async function startLiveServer(): Promise<LiveServer> {
       response.end(
         '<!doctype html><html><head><title>Restored title</title></head><body><p id="mark">restored page</p></body></html>',
       );
+      return;
+    }
+    if (url === BOOT_PATH) {
+      response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      response.end(`<!doctype html>
+<html>
+<body>
+<p id="mark">booting</p>
+<script>
+  addEventListener("load", () => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("GET", "${BOOT_STATE_PATH}");
+    xhr.timeout = 5000;
+    xhr.onloadend = () => {
+      document.getElementById("mark").textContent = "booted:" + xhr.status;
+    };
+    xhr.send();
+  });
+</script>
+</body>
+</html>`);
+      return;
+    }
+    if (url === BOOT_TIMEOUT_PATH) {
+      response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      response.end(`<!doctype html>
+<html>
+<body>
+<p id="mark">booting</p>
+<script>
+  addEventListener("load", () => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("GET", "${HANG_PATH}");
+    xhr.timeout = 300;
+    xhr.ontimeout = () => {
+      document.getElementById("mark").textContent = "timed-out";
+    };
+    xhr.send();
+  });
+</script>
+</body>
+</html>`);
+      return;
+    }
+    if (url === BOOT_STATE_PATH) {
+      setTimeout(() => {
+        if (response.destroyed || response.writableEnded) return;
+        response.writeHead(200, { "content-type": "text/plain" });
+        response.end("state");
+      }, 500);
       return;
     }
     if (url === HANG_PATH) {
@@ -525,6 +578,66 @@ describe("live Wasm integration", () => {
         expect(after.history).toEqual(saved.history);
         expect(after.historyIndex).toBe(saved.historyIndex);
         expect(after.history.length).toBe(saved.history.length);
+      } finally {
+        restored.dispose();
+        restoredContext.dispose();
+      }
+    });
+  });
+
+  test("restoreTabState settles a boot XHR started after load", async () => {
+    await withBrowser(async (browser) => {
+      const bootUrl = `${live.baseUrl}${BOOT_PATH}`;
+      const context = browser.createContext();
+      const tab = context.openTab();
+      let saved: TabState;
+      try {
+        const navigation = await tab.goto(bootUrl, { waitUntil: "load" });
+        expect(navigation.ok).toBe(true);
+        saved = tab.exportTabState();
+      } finally {
+        tab.dispose();
+        context.dispose();
+      }
+
+      const restoredContext = browser.createContext();
+      const restored = restoredContext.openTab();
+      try {
+        const result = await restored.restoreTabState(saved);
+        expect(result.ok).toBe(true);
+        expect(
+          restored.eval("document.getElementById('mark').textContent"),
+        ).toBe("booted:200");
+      } finally {
+        restored.dispose();
+        restoredContext.dispose();
+      }
+    });
+  });
+
+  test("restoreTabState pumps a boot XHR until its timeout fires", async () => {
+    await withBrowser(async (browser) => {
+      const bootUrl = `${live.baseUrl}${BOOT_TIMEOUT_PATH}`;
+      const context = browser.createContext();
+      const tab = context.openTab();
+      let saved: TabState;
+      try {
+        const navigation = await tab.goto(bootUrl, { waitUntil: "load" });
+        expect(navigation.ok).toBe(true);
+        saved = tab.exportTabState();
+      } finally {
+        tab.dispose();
+        context.dispose();
+      }
+
+      const restoredContext = browser.createContext();
+      const restored = restoredContext.openTab();
+      try {
+        const result = await restored.restoreTabState(saved);
+        expect(result.ok).toBe(true);
+        expect(
+          restored.eval("document.getElementById('mark').textContent"),
+        ).toBe("timed-out");
       } finally {
         restored.dispose();
         restoredContext.dispose();

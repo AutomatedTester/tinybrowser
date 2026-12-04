@@ -245,7 +245,10 @@ previous navigation and aborts the old document's requests, and
 `reload` refetches or remounts the current history entry without changing
 history. `restoreTabState` imports a `TabState` and then calls `reload` on it.
 The restored tab then shows the saved page, and history does not grow by one
-entry.
+entry. `restoreTabState` defaults to `quiet` rather than `load`: a resumed
+context is disposed by its caller, so the restore waits for the page's own
+post-load boot, including a boot request's timeout, before it returns. Pass
+`waitUntil: "load"` to stop at the load event instead.
 
 Lower-level controls are available when the high-level pump does not fit:
 `tab.step()`, `tab.raw`, `tab.dispatchInput()`, `tab.lastResponse()`,
