@@ -43,6 +43,12 @@ Maximize web spec conformance per byte.
 
 - Check `df -h /mnt/ssd` before a long build, test, or WPT run. Below ~10G
   free, run `mbx gc` first.
+- Linked worktrees live on `/mnt/ssd` too: `~/.t3/worktrees` is a link to
+  `/mnt/ssd/t3-worktrees`. Never create a worktree elsewhere on the root
+  filesystem. `tools/worktree-init` refuses to run below 10 GiB free.
+- A linked worktree stays a source checkout. Do not run `bun install`,
+  `tools/playwright/upstream-setup.mjs`, or a local WPT suite there unless the
+  task cannot be verified on CI; push and let GitHub Actions verify instead.
 
 ## Size and release
 

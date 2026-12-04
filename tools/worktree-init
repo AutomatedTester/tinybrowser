@@ -32,6 +32,17 @@ if [[ "$GIT_DIR" == "$COMMON_DIR" ]]; then
   exit 2
 fi
 
+# Worktree checkouts, dependency installs, and runs grow inside the worktree,
+# and a full root filesystem takes the agent host down with it. Refuse to start
+# on a filesystem that is already below the AGENTS.md floor.
+MIN_FREE_GIB=10
+FREE_GIB=$(( $(df -Pk "$ROOT" | awk 'NR == 2 { print $4 }') / 1024 / 1024 ))
+if (( FREE_GIB < MIN_FREE_GIB )); then
+  echo "worktree-init: only ${FREE_GIB} GiB free on the filesystem holding $ROOT" >&2
+  echo "worktree-init: need ${MIN_FREE_GIB} GiB; free space or put the worktree on a larger disk" >&2
+  exit 1
+fi
+
 # The main worktree is the first porcelain entry; cli.py uses the same rule.
 WORKTREES="$(git worktree list --porcelain)"
 PRIMARY="${WORKTREES%%$'\n'*}"
