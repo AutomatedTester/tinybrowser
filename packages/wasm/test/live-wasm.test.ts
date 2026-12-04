@@ -31,6 +31,8 @@ const HANG_PATH = "/hang";
 const AX_PATH = "/ax";
 const BLOCKED_PATH = "/blocked";
 const BLOCKED_SCRIPT_PATH = "/blocked.js";
+const MODULE_PATH = "/module";
+const MODULE_SCRIPT_PATH = "/module.js";
 const ECHO_PATH = "/echo";
 const MULTI_PATH = "/multi";
 
@@ -160,6 +162,20 @@ async function startLiveServer(): Promise<LiveServer> {
     if (url === BLOCKED_SCRIPT_PATH) {
       response.writeHead(200, { "content-type": "text/javascript" });
       response.end("window.__blockedScript = true;");
+      return;
+    }
+    if (url === MODULE_PATH) {
+      response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      response.end(
+        `<!doctype html><html><body><p id="mark">module page</p><script type="module" src="${MODULE_SCRIPT_PATH}"></script></body></html>`,
+      );
+      return;
+    }
+    if (url === MODULE_SCRIPT_PATH) {
+      response.writeHead(200, { "content-type": "text/javascript" });
+      response.end(
+        "document.getElementById('mark').dataset.moduleRan = 'yes';",
+      );
       return;
     }
     if (url === ECHO_PATH) {
@@ -930,6 +946,28 @@ describe("live Wasm 0.7.0 surface", () => {
         });
         expect(disabled.ok).toBe(true);
         context.setCacheDisabled(false);
+      } finally {
+        tab.dispose();
+        context.dispose();
+      }
+    });
+  });
+
+  test("an external module script does not stall navigation", async () => {
+    await withBrowser(async (browser) => {
+      const context = browser.createContext();
+      const tab = context.openTab("http://module.test/");
+      try {
+        const navigation = await tab.goto(`${live.baseUrl}${MODULE_PATH}`, {
+          waitUntil: "load",
+          timeoutMs: 5_000,
+        });
+        expect(navigation.ok).toBe(true);
+        expect(navigation.reason).toBe("load");
+        expect(navigation.elapsedMs).toBeLessThan(5_000);
+        expect(tab.eval("document.getElementById('mark').textContent")).toBe(
+          "module page",
+        );
       } finally {
         tab.dispose();
         context.dispose();

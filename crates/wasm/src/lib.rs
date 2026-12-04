@@ -1693,6 +1693,15 @@ impl NetworkHost for WasmServices {
         let registry = Arc::clone(&self.registry);
         Box::new(move || registry.cancel(id))
     }
+
+    // https://fetch.spec.whatwg.org/#synchronous-flag — the host settles exchanges on the JS event loop this call blocks, so a blocking dial can never finish; fail it now instead of waiting out the deadline.
+    fn dial_blocking(
+        &self,
+        _request: DialRequest,
+        _timeout: Duration,
+    ) -> Result<DialOutcome, DialFailure> {
+        Err(DialFailure::Connect)
+    }
 }
 
 impl StorageHost for WasmServices {
