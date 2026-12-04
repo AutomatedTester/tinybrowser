@@ -33,11 +33,7 @@ pub struct Journal {
 impl Journal {
     pub fn open(path: &Path) -> io::Result<(Self, Resumed)> {
         let resumed = read(path)?;
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .read(true)
-            .open(path)?;
+        let file = OpenOptions::new().create(true).append(true).open(path)?;
         Ok((
             Self {
                 file: Mutex::new(file),

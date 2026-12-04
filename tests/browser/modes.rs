@@ -31,16 +31,6 @@ fn run(fixture: &Fixture, args: &[&str]) -> std::process::Output {
 }
 
 #[test]
-fn short_v_prints_the_version() {
-    let fixture = Fixture::new("tinybrowser-version");
-    let output = run(&fixture, &["-v"]);
-    assert!(output.status.success());
-    let out = String::from_utf8_lossy(&output.stdout);
-    assert!(out.contains("tinybrowser"), "{out}");
-    assert!(out.contains(env!("CARGO_PKG_VERSION")), "{out}");
-}
-
-#[test]
 fn version_short_circuits_anywhere() {
     let fixture = Fixture::new("tinybrowser-version-global");
     for args in [

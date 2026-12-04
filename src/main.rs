@@ -73,7 +73,7 @@ fn run(cli: Cli, raw_args: &[OsString], handshake: Option<daemon::HandshakeChann
             ExitCode::from(1)
         }
         Mode::Daemon(DaemonMode::Serve(config)) => {
-            run_browser_process("daemon", handshake, |handshake| async move {
+            run_browser_process(handshake, |handshake| async move {
                 let home = default_data_home()?;
                 daemon::serve(
                     &config.profile,
@@ -160,7 +160,6 @@ fn profile_log_file(profile: &Profile) -> Option<PathBuf> {
 }
 
 fn run_browser_process<F>(
-    target: &'static str,
     handshake: Option<daemon::HandshakeChannel>,
     build: impl FnOnce(Option<daemon::HandshakeChannel>) -> F,
 ) -> ExitCode
@@ -177,14 +176,14 @@ where
             if let Some(channel) = handshake {
                 channel.send_failed(&format!("runtime failed: {error}"));
             }
-            logging::error!(target: target, "runtime failed: {error}");
+            logging::error!(target: "daemon", "runtime failed: {error}");
             return ExitCode::from(1);
         }
     };
     match runtime.block_on(build(handshake)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            logging::error!(target: target, "{error}");
+            logging::error!(target: "daemon", "{error}");
             ExitCode::from(1)
         }
     }
