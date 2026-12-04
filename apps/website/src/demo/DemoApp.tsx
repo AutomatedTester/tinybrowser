@@ -320,12 +320,20 @@ export function DemoApp() {
     note(result.error, "error")
   }
 
+  function applyViewport(session: SessionState, width: number, height: number): void {
+    if (session.viewport?.width === width && session.viewport.height === height) return
+    session.tab.setViewport(width, height)
+    session.viewport = { width, height }
+  }
+
   function renderStage(refreshPanels = true, deferSession: SessionState | null = null): boolean {
     if (!sessionA || !canvasEl || !overlayEl) return true
     const width = viewportWidth()
     const height = viewportHeight()
     const mode = stageMode()
     let deferredCommitted = true
+    applyViewport(sessionA, width, height)
+    if (sessionB) applyViewport(sessionB, width, height)
 
     const primaryResult = paintCanvas({
       session: sessionA,
@@ -416,6 +424,7 @@ export function DemoApp() {
       lastRgba: null,
       navigated: false,
       contentReady: false,
+      viewport: null,
     }
     watchSession(session)
     return session

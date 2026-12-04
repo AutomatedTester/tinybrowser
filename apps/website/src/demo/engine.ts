@@ -43,6 +43,7 @@ export interface SessionState {
   lastSource: { kind: "url"; url: string } | { kind: "html"; url: string; html: string }
   navigated: boolean
   contentReady: boolean
+  viewport: { width: number; height: number } | null
 }
 
 export interface HopEntry {
