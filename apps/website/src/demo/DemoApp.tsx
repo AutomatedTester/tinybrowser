@@ -37,6 +37,7 @@ import {
   safeRead,
   type HopEntry,
   type SessionSlot,
+  type SessionPump,
   type SessionState,
   type StageMode,
   type UserAgentPreset,
@@ -164,7 +165,6 @@ export function DemoApp() {
   let consoleSeq = 0
   let swallowPointerUp = false
   let overlayRefs: Array<RefLabel> | null = null
-  let pumpController: AbortController | null = null
   let lastRenderError: string | null = null
   let diffTimer: ReturnType<typeof setTimeout> | null = null
   let hopsFrame: number | null = null
@@ -425,6 +425,7 @@ export function DemoApp() {
       navigated: false,
       contentReady: false,
       viewport: null,
+      pump: null,
     }
     watchSession(session)
     return session
@@ -468,33 +469,60 @@ export function DemoApp() {
     return session.contentReady
   }
 
-  async function runPump(
+  function runPump(
     session: SessionState,
     pump: {
       freshNavigation: boolean
       run: (signal: AbortSignal) => Promise<NavigationResult>
     },
   ): Promise<boolean> {
-    const { freshNavigation } = pump
-    pumpController?.abort()
+    const previous = session.pump
+    previous?.controller.abort()
     const controller = new AbortController()
-    pumpController = controller
-    if (loopPaused()) controller.abort()
-    if (freshNavigation) {
+    const done = (async () => {
+      if (previous !== null) await previous.settled
+      if (loopPaused()) controller.abort()
+      return drivePump(session, pump, controller.signal)
+    })()
+    const entry: SessionPump = {
+      controller,
+      settled: done.then(
+        () => undefined,
+        () => undefined,
+      ),
+      settleAgain: false,
+    }
+    session.pump = entry
+    void entry.settled.then(() => {
+      if (session.pump !== entry) return
+      session.pump = null
+      if (entry.settleAgain && !controller.signal.aborted) settleSession(session)
+    })
+    return done
+  }
+
+  async function drivePump(
+    session: SessionState,
+    pump: {
+      freshNavigation: boolean
+      run: (signal: AbortSignal) => Promise<NavigationResult>
+    },
+    signal: AbortSignal,
+  ): Promise<boolean> {
+    if (pump.freshNavigation) {
       session.navigated = false
       session.contentReady = false
     }
     const ticker = setInterval(() => {
-      if (controller.signal.aborted || !contentReady(session)) return
+      if (signal.aborted || !contentReady(session)) return
       renderStage(false, session)
     }, PROGRESSIVE_PAINT_INTERVAL_MS)
     let result: NavigationResult
     try {
-      result = await pump.run(controller.signal)
+      result = await pump.run(signal)
     } finally {
       clearInterval(ticker)
     }
-    if (pumpController === controller) pumpController = null
     if (session === getActiveSession()) setUrl(result.url)
     syncHistoryButtons(session.tab)
     switch (result.reason) {
@@ -526,6 +554,11 @@ export function DemoApp() {
   }
 
   function settleSession(session: SessionState): void {
+    const running = session.pump
+    if (running !== null && !running.controller.signal.aborted) {
+      running.settleAgain = true
+      return
+    }
     void runPump(session, {
       freshNavigation: false,
       run: (signal) => session.tab.waitForIdle({ signal, waitUntil: "quiet" }),
@@ -790,7 +823,8 @@ export function DemoApp() {
     setLoopPaused(next)
     flush()
     if (next) {
-      pumpController?.abort()
+      sessionA?.pump?.controller.abort()
+      sessionB?.pump?.controller.abort()
       return
     }
     const active = getActiveSession()

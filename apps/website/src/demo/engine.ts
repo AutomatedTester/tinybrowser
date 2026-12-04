@@ -44,6 +44,13 @@ export interface SessionState {
   navigated: boolean
   contentReady: boolean
   viewport: { width: number; height: number } | null
+  pump: SessionPump | null
+}
+
+export interface SessionPump {
+  controller: AbortController
+  settled: Promise<void>
+  settleAgain: boolean
 }
 
 export interface HopEntry {

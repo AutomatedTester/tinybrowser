@@ -918,7 +918,6 @@ body:has(.demo) astro-dev-toolbar {
   font-size: var(--text-sm);
 }
 
-
 .lab-viewport > .lab-canvas-stack {
   flex: 1 1 auto;
 }
