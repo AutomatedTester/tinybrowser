@@ -30,15 +30,9 @@ impl Status {
             Self::Skip => "SKIP",
         }
     }
-
-    #[must_use]
-    pub fn is_hard(self) -> bool {
-        matches!(self, Self::Timeout | Self::Error)
-    }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Kind {
     Testharness,
     Crashtest,

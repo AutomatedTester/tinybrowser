@@ -4458,7 +4458,6 @@ name = "wpt-harness"
 version = "0.0.16"
 dependencies = [
  "bytes",
- "cookies",
  "dial",
  "http-body-util",
  "net",

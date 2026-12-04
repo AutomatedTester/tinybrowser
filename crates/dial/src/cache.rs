@@ -70,11 +70,6 @@ pub struct Validators {
 }
 
 impl Validators {
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.etag.is_none() && self.last_modified.is_none() && self.range.is_none()
-    }
-
     pub fn apply(&self, request: &mut Request) -> Result<(), DialFailure> {
         if let Some(etag) = self.etag.as_deref().and_then(isomorphic_encode) {
             request
@@ -243,8 +238,8 @@ impl HttpCache {
 
     fn miss(mode: RequestCache, stored: Option<CachedResponse>) -> CacheDecision {
         let validators = match &stored {
-            Some(entry) if !matches!(mode, RequestCache::Reload) => validators(entry),
-            _ => Validators::default(),
+            Some(entry) => validators(entry),
+            None => Validators::default(),
         };
         CacheDecision::Miss {
             mode,
@@ -1293,8 +1288,7 @@ mod tests {
     fn a_fresh_entry_answers_and_a_stale_one_does_not() {
         let manual = ManualClock::new();
         let cache = HttpCache::new(manual.clock());
-        let mut first = request(RequestCache::Default, "http://a.test/data");
-        first.method = Method::GET;
+        let first = request(RequestCache::Default, "http://a.test/data");
         store(
             &cache,
             &first,
@@ -1310,8 +1304,7 @@ mod tests {
     fn a_cache_hit_does_not_claim_a_stored_cookie() {
         let manual = ManualClock::new();
         let cache = HttpCache::new(manual.clock());
-        let mut first = request(RequestCache::Default, "http://a.test/data");
-        first.method = Method::GET;
+        let first = request(RequestCache::Default, "http://a.test/data");
         let mut stored = outcome(&[("cache-control", "max-age=60")], b"hit");
         stored.cookies_stored = true;
         store(&cache, &first, &stored);
@@ -1325,8 +1318,7 @@ mod tests {
     #[test]
     fn an_invalid_expires_is_stale_even_with_a_heuristic_last_modified() {
         let cache = HttpCache::new(Clock::default());
-        let mut first = request(RequestCache::Default, "http://a.test/data");
-        first.method = Method::GET;
+        let first = request(RequestCache::Default, "http://a.test/data");
         store(
             &cache,
             &first,
@@ -1345,8 +1337,7 @@ mod tests {
     fn a_private_cache_ignores_s_maxage() {
         let manual = ManualClock::new();
         let cache = HttpCache::new(manual.clock());
-        let mut first = request(RequestCache::Default, "http://a.test/data");
-        first.method = Method::GET;
+        let first = request(RequestCache::Default, "http://a.test/data");
         store(
             &cache,
             &first,
@@ -1363,8 +1354,7 @@ mod tests {
     fn request_directives_narrow_the_stored_response() {
         let manual = ManualClock::new();
         let cache = HttpCache::new(manual.clock());
-        let mut first = request(RequestCache::Default, "http://a.test/data");
-        first.method = Method::GET;
+        let first = request(RequestCache::Default, "http://a.test/data");
         store(
             &cache,
             &first,
@@ -1372,12 +1362,10 @@ mod tests {
         );
         for directive in ["max-age=0", "no-cache", "no-store", "min-fresh=4000"] {
             let mut narrowed = request(RequestCache::Default, "http://a.test/data");
-            narrowed.method = Method::GET;
             narrowed.headers = vec![("cache-control".to_owned(), directive.to_owned())];
             assert!(hit(&cache, &narrowed).is_none(), "{directive} must miss");
         }
         let mut stale_ok = request(RequestCache::Default, "http://a.test/data");
-        stale_ok.method = Method::GET;
         manual.advance(10);
         stale_ok.headers = vec![("cache-control".to_owned(), "max-stale=60".to_owned())];
         store(
@@ -1394,8 +1382,7 @@ mod tests {
     #[test]
     fn only_if_cached_mode_without_an_entry_is_a_network_error() {
         let cache = HttpCache::new(Clock::default());
-        let mut request = request(RequestCache::OnlyIfCached, "http://a.test/data");
-        request.method = Method::GET;
+        let request = request(RequestCache::OnlyIfCached, "http://a.test/data");
         assert!(
             matches!(decision(&cache, &request), Err(DialFailure::Connect)),
             "an only-if-cached miss is a network error"
@@ -1406,16 +1393,14 @@ mod tests {
     fn only_if_cached_mode_serves_a_stale_entry() {
         let manual = ManualClock::new();
         let cache = HttpCache::new(manual.clock());
-        let mut first = request(RequestCache::Default, "http://a.test/data");
-        first.method = Method::GET;
+        let first = request(RequestCache::Default, "http://a.test/data");
         store(
             &cache,
             &first,
             &outcome(&[("cache-control", "max-age=1")], b"x"),
         );
         manual.advance(60);
-        let mut stale = request(RequestCache::OnlyIfCached, "http://a.test/data");
-        stale.method = Method::GET;
+        let stale = request(RequestCache::OnlyIfCached, "http://a.test/data");
         assert_eq!(
             hit(&cache, &stale)
                 .expect("a stale entry answers")
@@ -1428,7 +1413,6 @@ mod tests {
     fn the_only_if_cached_directive_without_an_entry_is_a_504() {
         let cache = HttpCache::new(Clock::default());
         let mut request = request(RequestCache::Default, "http://a.test/data");
-        request.method = Method::GET;
         request.headers = vec![("cache-control".to_owned(), "only-if-cached".to_owned())];
         let outcome = hit(&cache, &request).expect("a synthetic response");
         assert_eq!(outcome.status, 504);
@@ -1438,8 +1422,7 @@ mod tests {
     #[test]
     fn a_304_revalidation_offers_both_validators() {
         let cache = HttpCache::new(Clock::default());
-        let mut first = request(RequestCache::Default, "http://a.test/data");
-        first.method = Method::GET;
+        let first = request(RequestCache::Default, "http://a.test/data");
         store(
             &cache,
             &first,
@@ -1465,7 +1448,6 @@ mod tests {
     fn vary_keeps_each_representation() {
         let cache = HttpCache::new(Clock::default());
         let mut one = request(RequestCache::Default, "http://a.test/data");
-        one.method = Method::GET;
         one.headers = vec![("foo".to_owned(), "1".to_owned())];
         let mut two = one.clone();
         two.headers = vec![("foo".to_owned(), "2".to_owned())];
@@ -1479,8 +1461,7 @@ mod tests {
     #[test]
     fn no_vary_search_matches_a_different_query() {
         let cache = HttpCache::new(Clock::default());
-        let mut first = request(RequestCache::Default, "http://a.test/data?a=1&b=2");
-        first.method = Method::GET;
+        let first = request(RequestCache::Default, "http://a.test/data?a=1&b=2");
         store(
             &cache,
             &first,
@@ -1492,19 +1473,16 @@ mod tests {
                 b"x",
             ),
         );
-        let mut second = request(RequestCache::Default, "http://a.test/data?a=9&b=8");
-        second.method = Method::GET;
+        let second = request(RequestCache::Default, "http://a.test/data?a=9&b=8");
         assert!(hit(&cache, &second).is_some());
-        let mut other_path = request(RequestCache::Default, "http://a.test/other?a=9");
-        other_path.method = Method::GET;
+        let other_path = request(RequestCache::Default, "http://a.test/other?a=9");
         assert!(hit(&cache, &other_path).is_none());
     }
 
     #[test]
     fn an_unsafe_response_invalidates_its_content_location() {
         let cache = HttpCache::new(Clock::default());
-        let mut get = request(RequestCache::Default, "http://a.test/data");
-        get.method = Method::GET;
+        let get = request(RequestCache::Default, "http://a.test/data");
         store(
             &cache,
             &get,
@@ -1528,15 +1506,13 @@ mod tests {
     #[test]
     fn a_range_request_is_sliced_from_a_stored_body() {
         let cache = HttpCache::new(Clock::default());
-        let mut first = request(RequestCache::Default, "http://a.test/data");
-        first.method = Method::GET;
+        let first = request(RequestCache::Default, "http://a.test/data");
         store(
             &cache,
             &first,
             &outcome(&[("cache-control", "max-age=60")], b"0123456789"),
         );
         let mut ranged = request(RequestCache::Default, "http://a.test/data");
-        ranged.method = Method::GET;
         ranged.headers = vec![("range".to_owned(), "bytes=2-5".to_owned())];
         let hit = hit(&cache, &ranged).expect("a partial hit");
         assert_eq!(hit.status, 206);
@@ -1547,7 +1523,6 @@ mod tests {
     fn a_complete_request_asks_to_complete_a_stored_partial_response() {
         let cache = HttpCache::new(Clock::default());
         let mut first = request(RequestCache::Default, "http://a.test/data");
-        first.method = Method::GET;
         first.headers = vec![("range".to_owned(), "bytes=0-4".to_owned())];
         let mut partial = outcome(
             &[
@@ -1559,8 +1534,7 @@ mod tests {
         partial.status = 206;
         partial.status_text = "Partial Content".to_owned();
         store(&cache, &first, &partial);
-        let mut complete = request(RequestCache::Default, "http://a.test/data");
-        complete.method = Method::GET;
+        let complete = request(RequestCache::Default, "http://a.test/data");
         let CacheDecision::Miss { validators, .. } = decision(&cache, &complete).expect("read")
         else {
             panic!("a partial response cannot answer a complete request");
@@ -1576,8 +1550,7 @@ mod tests {
         let cache = HttpCache::new(manual.clock());
         let mut requests = Vec::new();
         for index in 0..=MAX_ENTRIES {
-            let mut item = request(RequestCache::Default, &format!("http://a.test/{index}"));
-            item.method = Method::GET;
+            let item = request(RequestCache::Default, &format!("http://a.test/{index}"));
             store(
                 &cache,
                 &item,
@@ -1596,13 +1569,11 @@ mod tests {
     #[test]
     fn a_same_origin_request_is_not_answered_by_a_cross_origin_redirect() {
         let cache = HttpCache::new(Clock::default());
-        let mut first = request(RequestCache::Default, "http://a.test/data");
-        first.method = Method::GET;
+        let first = request(RequestCache::Default, "http://a.test/data");
         let mut redirected = outcome(&[("cache-control", "max-age=60")], b"x");
         redirected.final_url = Url::parse("http://b.test/data").expect("URL");
         store(&cache, &first, &redirected);
         let mut same_origin = request(RequestCache::Default, "http://a.test/data");
-        same_origin.method = Method::GET;
         same_origin.policy = RequestPolicy::Fetch(net::CorsRequest {
             mode: CorsMode::SameOrigin,
             credentials: net::cors::CredentialsMode::SameOrigin,
@@ -1617,8 +1588,7 @@ mod tests {
     #[test]
     fn vary_compares_the_headers_that_went_on_the_wire() {
         let cache = HttpCache::new(Clock::default());
-        let mut first = request(RequestCache::Default, "http://a.test/data");
-        first.method = Method::GET;
+        let first = request(RequestCache::Default, "http://a.test/data");
         let mut logged_in = first.headers.clone();
         logged_in.push(("cookie".to_owned(), "sid=1".to_owned()));
         cache.remember(
@@ -1669,8 +1639,7 @@ mod tests {
     fn a_hit_reports_its_current_age() {
         let manual = ManualClock::new();
         let cache = HttpCache::new(manual.clock());
-        let mut first = request(RequestCache::Default, "http://a.test/data");
-        first.method = Method::GET;
+        let first = request(RequestCache::Default, "http://a.test/data");
         store(
             &cache,
             &first,
@@ -1688,7 +1657,6 @@ mod tests {
     fn only_a_stored_prefix_is_completed() {
         let cache = HttpCache::new(Clock::default());
         let mut request_with_range = request(RequestCache::Default, "http://a.test/data");
-        request_with_range.method = Method::GET;
         request_with_range.headers = vec![("range".to_owned(), "bytes=4-8".to_owned())];
         let mut middle = outcome(
             &[
@@ -1699,8 +1667,7 @@ mod tests {
         );
         middle.status = 206;
         store(&cache, &request_with_range, &middle);
-        let mut plain = request(RequestCache::Default, "http://a.test/data");
-        plain.method = Method::GET;
+        let plain = request(RequestCache::Default, "http://a.test/data");
         assert!(
             hit(&cache, &plain).is_none(),
             "a middle range does not answer a plain request"
@@ -1720,7 +1687,6 @@ mod tests {
     fn a_stored_partial_covering_everything_answers_a_plain_request() {
         let cache = HttpCache::new(Clock::default());
         let mut ranged = request(RequestCache::Default, "http://a.test/data");
-        ranged.method = Method::GET;
         ranged.headers = vec![("range".to_owned(), "bytes=0-4".to_owned())];
         let mut whole = outcome(
             &[
@@ -1731,8 +1697,7 @@ mod tests {
         );
         whole.status = 206;
         store(&cache, &ranged, &whole);
-        let mut plain = request(RequestCache::Default, "http://a.test/data");
-        plain.method = Method::GET;
+        let plain = request(RequestCache::Default, "http://a.test/data");
         let hit = hit(&cache, &plain).expect("a complete representation");
         assert_eq!(hit.status, 200);
         assert_eq!(hit.body_bytes(), b"01234");
@@ -1741,8 +1706,7 @@ mod tests {
     #[test]
     fn a_range_is_not_sliced_when_if_range_names_another_representation() {
         let cache = HttpCache::new(Clock::default());
-        let mut first = request(RequestCache::Default, "http://a.test/data");
-        first.method = Method::GET;
+        let first = request(RequestCache::Default, "http://a.test/data");
         store(
             &cache,
             &first,
@@ -1753,7 +1717,6 @@ mod tests {
         );
         // https://fetch.spec.whatwg.org/#http-network-or-cache-fetch
         let mut conditional = request(RequestCache::ForceCache, "http://a.test/data");
-        conditional.method = Method::GET;
         conditional.headers = vec![
             ("range".to_owned(), "bytes=0-1".to_owned()),
             ("if-range".to_owned(), "\"other\"".to_owned()),
@@ -1770,15 +1733,13 @@ mod tests {
     #[test]
     fn force_cache_still_validates_a_no_cache_directive() {
         let cache = HttpCache::new(Clock::default());
-        let mut first = request(RequestCache::Default, "http://a.test/data");
-        first.method = Method::GET;
+        let first = request(RequestCache::Default, "http://a.test/data");
         store(
             &cache,
             &first,
             &outcome(&[("cache-control", "max-age=60")], b"x"),
         );
         let mut forced = request(RequestCache::ForceCache, "http://a.test/data");
-        forced.method = Method::GET;
         forced.headers = vec![("cache-control".to_owned(), "no-cache".to_owned())];
         let CacheDecision::Miss { .. } = decision(&cache, &forced).expect("read") else {
             panic!("a no-cache directive is not answered from the cache");
@@ -1788,8 +1749,7 @@ mod tests {
     #[test]
     fn invalidation_stays_in_its_partition() {
         let cache = HttpCache::new(Clock::default());
-        let mut get = request(RequestCache::Default, "http://a.test/data");
-        get.method = Method::GET;
+        let get = request(RequestCache::Default, "http://a.test/data");
         cache.remember(
             &get,
             &get.headers,
@@ -1818,11 +1778,10 @@ mod tests {
     #[test]
     fn no_vary_search_decodes_keys_and_ignores_unknown_members() {
         let cache = HttpCache::new(Clock::default());
-        let mut first = request(
+        let first = request(
             RequestCache::Default,
             "http://a.test/data?%C3%A9+%E6%B0%97=1&b=2",
         );
-        first.method = Method::GET;
         store(
             &cache,
             &first,
@@ -1837,17 +1796,15 @@ mod tests {
                 b"x",
             ),
         );
-        let mut same = request(
+        let same = request(
             RequestCache::Default,
             "http://a.test/data?%C3%A9%20%E6%B0%97=9&b=2",
         );
-        same.method = Method::GET;
         assert!(hit(&cache, &same).is_some(), "the decoded key matches");
-        let mut other = request(
+        let other = request(
             RequestCache::Default,
             "http://b.test/data?%C3%A9+%E6%B0%97=9&b=2",
         );
-        other.method = Method::GET;
         assert!(hit(&cache, &other).is_none(), "another host never matches");
     }
 
@@ -1865,8 +1822,7 @@ mod tests {
             cache.may_store(&post, &post.headers, &head),
             "a successful POST with a Content-Location needs its body"
         );
-        let mut saved = request(RequestCache::Default, "http://a.test/data");
-        saved.method = Method::GET;
+        let saved = request(RequestCache::Default, "http://a.test/data");
         assert!(
             hit(&cache, &saved).is_none(),
             "the head alone stores nothing"
