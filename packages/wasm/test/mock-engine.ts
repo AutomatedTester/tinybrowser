@@ -1,17 +1,31 @@
 import type {
+  AxNode,
+  AxTree,
+  AxTreeOptions,
+  ContentSize,
   CoreModuleLoader,
+  DomError,
+  DomRect,
   EngineExports,
   FetchHeader,
   FetchOutcome,
   FetchRequest,
   FrameEvent,
-  InputEvent,
+  FrameInfo,
   Instantiate,
   NavigationResponse,
+  NodeHandle,
+  NodeState,
+  PromptKind,
+  PromptOutcome,
   RawContext,
   RawEngine,
+  RawInputEvent,
+  RawOpenedTab,
+  RawScreenshotRequest,
   RawTab,
   RenderedFrame,
+  UploadFile,
   WitCookie,
   WitHistoryEntry,
   WitOriginStorage,
@@ -28,6 +42,11 @@ export interface MockScenario {
   htmlText?: string;
   staleEvents?: boolean;
   response?: { status: number; headers: FetchHeader[] };
+  prompt?: {
+    kind: PromptKind;
+    message: string;
+    defaultValue?: string;
+  };
 }
 
 export interface MockState {
@@ -50,7 +69,62 @@ export interface MockState {
   importedTabStates: WitTabState[];
   contextInitScripts: string[];
   tabInitScripts: string[];
-  inputEvents: InputEvent[];
+  initScriptId: bigint;
+  contextInitScriptIds: Map<bigint, string>;
+  tabInitScriptIds: Map<bigint, string>;
+  bindingNames: string[];
+  inputEvents: RawInputEvent[];
+  evalInCalls: Array<{ frame: bigint; source: string }>;
+  evalBoundedInCalls: Array<{
+    frame: bigint;
+    source: string;
+    timeoutMs: bigint;
+  }>;
+  axTreeCalls: Array<AxTreeOptions | undefined>;
+  axTreeValue: AxTree;
+  axNodeValue: AxNode | undefined;
+  nodeBoxValue: DomRect | undefined;
+  nodeQuadsValue: DomRect[];
+  nodeStateValue: NodeState | undefined;
+  nodeAttributesValue: Array<[string, string]>;
+  focusNodeValue: NodeHandle | undefined;
+  hitTestValue: NodeHandle | undefined;
+  querySelectorValue: NodeHandle | undefined;
+  querySelectorAllValue: NodeHandle[];
+  queryCalls: Array<{ root: NodeHandle | undefined; selector: string }>;
+  scrollCalls: NodeHandle[];
+  domError: DomError | undefined;
+  framesValue: FrameInfo[];
+  contentSizeValue: ContentSize;
+  generationValue: bigint;
+  fileInputs: Array<{
+    selector: string;
+    files: UploadFile[];
+    append: boolean;
+  }>;
+  extraHeaders: FetchHeader[];
+  blockedUrls: string[];
+  stopLoadingCalls: number;
+  cacheCleared: number;
+  cacheDisabled: boolean | undefined;
+  screenshotRequests: RawScreenshotRequest[];
+  screenshotResult: Uint8Array;
+  openedTabs: RawOpenedTab[];
+  closedTabs: bigint[];
+  userPrompt:
+    | ((
+        frame: bigint,
+        kind: PromptKind,
+        message: string,
+        defaultValue: string | undefined,
+      ) => PromptOutcome)
+    | undefined;
+  promptCalls: Array<{
+    frame: bigint;
+    kind: PromptKind;
+    message: string;
+    defaultValue: string | undefined;
+  }>;
   completeFetchResult: boolean;
   gotoSawPendingEvents: boolean;
 }
@@ -71,11 +145,15 @@ export class MockTab implements RawTab {
   #loadEmitted = false;
   #navigationErrorPending: string | undefined;
   #lastResponse: NavigationResponse | undefined;
+  readonly #windowId: bigint;
+  #windowOpener: bigint | undefined;
+  #closed = false;
 
   constructor(state: MockState, url: string, html: string) {
     this.state = state;
     this.ownerValue = state.nextOwner;
     state.nextOwner += 1n;
+    this.#windowId = this.ownerValue;
     this.#url = url;
     this.#text = html;
     this.#history = [{ tag: "remote", val: url }];
@@ -172,6 +250,16 @@ export class MockTab implements RawTab {
   }
 
   eval(source: string): string {
+    const prompt = this.state.scenario.prompt;
+    if (prompt !== undefined && this.state.userPrompt !== undefined) {
+      const outcome = this.state.userPrompt(
+        0n,
+        prompt.kind,
+        prompt.message,
+        prompt.defaultValue,
+      );
+      return JSON.stringify(outcome);
+    }
     return source;
   }
 
@@ -180,8 +268,147 @@ export class MockTab implements RawTab {
     return source;
   }
 
-  dispatchInput(event: InputEvent): void {
+  evalIn(frame: bigint, source: string): string {
+    this.state.evalInCalls.push({ frame, source });
+    return source;
+  }
+
+  evalBoundedIn(frame: bigint, source: string, timeoutMs: bigint): string {
+    this.state.evalBoundedInCalls.push({ frame, source, timeoutMs });
+    return source;
+  }
+
+  frames(): FrameInfo[] {
+    return this.state.framesValue;
+  }
+
+  contentSize(frame: bigint): ContentSize {
+    this.#throwDom();
+    void frame;
+    return this.state.contentSizeValue;
+  }
+
+  documentGeneration(frame: bigint): bigint {
+    this.#throwDom();
+    void frame;
+    return this.state.generationValue;
+  }
+
+  axTree(options: AxTreeOptions | undefined): AxTree {
+    this.state.axTreeCalls.push(options);
+    return this.state.axTreeValue;
+  }
+
+  axNode(node: NodeHandle): AxNode {
+    this.#throwDom();
+    void node;
+    if (this.state.axNodeValue === undefined) {
+      throw new Error("mock axNodeValue is not configured");
+    }
+    return this.state.axNodeValue;
+  }
+
+  nodeBox(node: NodeHandle): DomRect | undefined {
+    this.#throwDom();
+    void node;
+    return this.state.nodeBoxValue;
+  }
+
+  nodeQuads(node: NodeHandle): DomRect[] {
+    this.#throwDom();
+    void node;
+    return this.state.nodeQuadsValue;
+  }
+
+  nodeState(node: NodeHandle): NodeState {
+    this.#throwDom();
+    void node;
+    if (this.state.nodeStateValue === undefined) {
+      throw new Error("mock nodeStateValue is not configured");
+    }
+    return this.state.nodeStateValue;
+  }
+
+  nodeAttributes(node: NodeHandle): Array<[string, string]> {
+    this.#throwDom();
+    void node;
+    return this.state.nodeAttributesValue;
+  }
+
+  scrollIntoView(node: NodeHandle): void {
+    this.#throwDom();
+    this.state.scrollCalls.push(node);
+  }
+
+  focusNode(node: NodeHandle): NodeHandle | undefined {
+    this.#throwDom();
+    void node;
+    return this.state.focusNodeValue;
+  }
+
+  hitTest(x: number, y: number): NodeHandle | undefined {
+    void x;
+    void y;
+    return this.state.hitTestValue;
+  }
+
+  querySelector(
+    root: NodeHandle | undefined,
+    selector: string,
+  ): NodeHandle | undefined {
+    this.#throwDom();
+    this.state.queryCalls.push({ root, selector });
+    return this.state.querySelectorValue;
+  }
+
+  querySelectorAll(
+    root: NodeHandle | undefined,
+    selector: string,
+  ): NodeHandle[] {
+    this.#throwDom();
+    this.state.queryCalls.push({ root, selector });
+    return this.state.querySelectorAllValue;
+  }
+
+  setFileInput(
+    selector: string,
+    files: UploadFile[],
+    append: boolean,
+  ): void {
+    this.state.fileInputs.push({ selector, files, append });
+  }
+
+  setExtraHeaders(headers: FetchHeader[]): void {
+    this.state.extraHeaders = headers;
+  }
+
+  setBlockedUrls(patterns: string[]): void {
+    this.state.blockedUrls = patterns;
+  }
+
+  stopLoading(): void {
+    this.state.stopLoadingCalls += 1;
+  }
+
+  screenshot(request: RawScreenshotRequest): Uint8Array {
+    this.state.screenshotRequests.push(request);
+    return this.state.screenshotResult;
+  }
+
+  dispatchInput(event: RawInputEvent): void {
     this.state.inputEvents.push(event);
+  }
+
+  windowId(): bigint | undefined {
+    return this.#windowId;
+  }
+
+  windowOpener(): bigint | undefined {
+    return this.#windowOpener;
+  }
+
+  isClosed(): boolean {
+    return this.#closed;
   }
 
   setUserAgent(value?: string): void {
@@ -285,8 +512,29 @@ export class MockTab implements RawTab {
     };
   }
 
-  addInitScript(script: string): void {
+  addInitScript(script: string): bigint {
+    const id = this.state.initScriptId;
+    this.state.initScriptId += 1n;
     this.state.tabInitScripts.push(script);
+    this.state.tabInitScriptIds.set(id, script);
+    return id;
+  }
+
+  removeInitScript(id: bigint): void {
+    const script = this.state.tabInitScriptIds.get(id);
+    if (script === undefined) return;
+    this.state.tabInitScriptIds.delete(id);
+    const index = this.state.tabInitScripts.indexOf(script);
+    if (index >= 0) this.state.tabInitScripts.splice(index, 1);
+  }
+
+  addBinding(name: string): void {
+    this.state.bindingNames.push(name);
+  }
+
+  close(): void {
+    this.#closed = true;
+    this.state.closedTabs.push(this.#windowId);
   }
 
   receiveFetch(id: bigint): boolean {
@@ -296,6 +544,17 @@ export class MockTab implements RawTab {
   }
 
   [Symbol.dispose](): void {}
+
+  #throwDom(): void {
+    const payload = this.state.domError;
+    if (payload === undefined) return;
+    const error = new Error("mock dom error");
+    Object.defineProperty(error, "payload", {
+      value: payload,
+      enumerable: false,
+    });
+    throw error;
+  }
 
   #emitLifecycle(): void {
     this.#loadEmitted = true;
@@ -421,8 +680,38 @@ export class MockContext implements RawContext {
     }
   }
 
-  addInitScript(script: string): void {
+  addInitScript(script: string): bigint {
+    const id = this.state.initScriptId;
+    this.state.initScriptId += 1n;
     this.state.contextInitScripts.push(script);
+    this.state.contextInitScriptIds.set(id, script);
+    return id;
+  }
+
+  removeInitScript(id: bigint): void {
+    const script = this.state.contextInitScriptIds.get(id);
+    if (script === undefined) return;
+    this.state.contextInitScriptIds.delete(id);
+    const index = this.state.contextInitScripts.indexOf(script);
+    if (index >= 0) this.state.contextInitScripts.splice(index, 1);
+  }
+
+  clearCache(): void {
+    this.state.cacheCleared += 1;
+  }
+
+  setCacheDisabled(disabled: boolean): void {
+    this.state.cacheDisabled = disabled;
+  }
+
+  takeOpenedTabs(): RawOpenedTab[] {
+    return this.state.openedTabs.splice(0, this.state.openedTabs.length);
+  }
+
+  takeClosedTabs(): BigUint64Array {
+    return new BigUint64Array(
+      this.state.closedTabs.splice(0, this.state.closedTabs.length),
+    );
   }
 
   [Symbol.dispose](): void {}
@@ -449,7 +738,46 @@ export function createMockState(scenario: MockScenario = {}): MockState {
     importedTabStates: [],
     contextInitScripts: [],
     tabInitScripts: [],
+    initScriptId: 1n,
+    contextInitScriptIds: new Map(),
+    tabInitScriptIds: new Map(),
+    bindingNames: [],
     inputEvents: [],
+    evalInCalls: [],
+    evalBoundedInCalls: [],
+    axTreeCalls: [],
+    axTreeValue: {
+      nodes: [],
+      truncated: false,
+      mutationEpoch: 0n,
+    },
+    axNodeValue: undefined,
+    nodeBoxValue: undefined,
+    nodeQuadsValue: [],
+    nodeStateValue: undefined,
+    nodeAttributesValue: [],
+    focusNodeValue: undefined,
+    hitTestValue: undefined,
+    querySelectorValue: undefined,
+    querySelectorAllValue: [],
+    queryCalls: [],
+    scrollCalls: [],
+    domError: undefined,
+    framesValue: [{ id: 0n, url: "about:blank" }],
+    contentSizeValue: { width: 0, height: 0 },
+    generationValue: 1n,
+    fileInputs: [],
+    extraHeaders: [],
+    blockedUrls: [],
+    stopLoadingCalls: 0,
+    cacheCleared: 0,
+    cacheDisabled: undefined,
+    screenshotRequests: [],
+    screenshotResult: new Uint8Array([137, 80, 78, 71]),
+    openedTabs: [],
+    closedTabs: [],
+    userPrompt: undefined,
+    promptCalls: [],
     completeFetchResult: false,
     gotoSawPendingEvents: false,
   };
@@ -485,7 +813,12 @@ export function createMockInstantiate(
     }
     const startFetch: unknown = Reflect.get(host, "startFetch");
     const cancelFetch: unknown = Reflect.get(host, "cancelFetch");
-    if (typeof startFetch !== "function" || typeof cancelFetch !== "function") {
+    const userPrompt: unknown = Reflect.get(host, "userPrompt");
+    if (
+      typeof startFetch !== "function" ||
+      typeof cancelFetch !== "function" ||
+      typeof userPrompt !== "function"
+    ) {
       throw new Error("mock instantiate is missing host functions");
     }
     state.startFetch = (request) =>
@@ -493,6 +826,15 @@ export function createMockInstantiate(
     state.cancelFetch = (id) => {
       state.cancelFetchCalls.push(id);
       Reflect.apply(cancelFetch, host, [id]);
+    };
+    state.userPrompt = (frame, kind, message, defaultValue) => {
+      state.promptCalls.push({ frame, kind, message, defaultValue });
+      return Reflect.apply(userPrompt, host, [
+        frame,
+        kind,
+        message,
+        defaultValue,
+      ]) as PromptOutcome;
     };
     return {
       engine,

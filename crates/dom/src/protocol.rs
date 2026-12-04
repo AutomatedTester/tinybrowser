@@ -729,7 +729,24 @@ pub enum DomRequest {
     },
     GetStyleSheets,
     GetStorageKey,
-    GetFullAxTree,
+    GetFullAxTree {
+        options: AxTreeOptions,
+    },
+    GetAxNode {
+        node: u64,
+    },
+    GetViewportBox {
+        node: u64,
+    },
+    GetViewportQuads {
+        node: u64,
+    },
+    GetNodeState {
+        node: u64,
+    },
+    FocusNode {
+        node: u64,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -776,25 +793,28 @@ pub struct DomStyleSheet {
 }
 
 // https://chromedevtools.github.io/devtools-protocol/tot/Accessibility/#type-AXNode
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum AxPropertyValue {
     Bool(bool),
     Int(i64),
+    Float(f64),
     String(String),
+    NodeIds(Vec<u64>),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AxProperty {
     pub name: String,
     pub value: AxPropertyValue,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AxNode {
     pub node_id: String,
     pub ignored: bool,
     pub role: String,
     pub name: Option<String>,
+    pub description: Option<String>,
     pub value: Option<String>,
     pub properties: Vec<AxProperty>,
     pub parent_id: Option<String>,
@@ -802,23 +822,121 @@ pub struct AxNode {
     pub backend_dom_node_id: Option<u64>,
 }
 
+// https://chromedevtools.github.io/devtools-protocol/tot/Accessibility/#method-getFullAXTree
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AxTreeOptions {
+    pub root: Option<u64>,
+    pub include_ignored: bool,
+    pub include_text: bool,
+    pub max_nodes: Option<u32>,
+}
+
+impl Default for AxTreeOptions {
+    fn default() -> Self {
+        Self {
+            root: None,
+            include_ignored: true,
+            include_text: true,
+            max_nodes: None,
+        }
+    }
+}
+
+// https://drafts.csswg.org/cssom-view/#dom-domrect
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DomRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag is an independent CDP node predicate"
+)]
+pub struct DomNodeState {
+    pub node_type: u8,
+    pub tag_name: String,
+    pub namespace: String,
+    pub connected: bool,
+    pub in_shadow_tree: bool,
+    pub has_shadow_root: bool,
+    pub visible: bool,
+    pub enabled: bool,
+    pub editable: bool,
+    pub focusable: bool,
+    pub focused: bool,
+    pub value: Option<String>,
+    pub checked: Option<bool>,
+    pub indeterminate: Option<bool>,
+    pub selected: Option<bool>,
+    pub invalid: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum DomReply {
-    Document { root: DomNode },
-    NodeId { node_id: u64 },
-    NodeIds { node_ids: Vec<u64> },
-    Described { node: Option<DomNode> },
-    OuterHtml { outer_html: String },
-    Attributes { attributes: Vec<String> },
-    Resolved { object: Option<DomRemoteNode> },
-    NodeForLocation { node_id: u64 },
-    BoxModel { model: Option<DomBoxModel> },
-    ContentQuads { quads: Vec<[f64; 8]> },
+    Document {
+        root: DomNode,
+    },
+    NodeId {
+        node_id: u64,
+    },
+    NodeIds {
+        node_ids: Vec<u64>,
+    },
+    Described {
+        node: Option<DomNode>,
+    },
+    OuterHtml {
+        outer_html: String,
+    },
+    Attributes {
+        attributes: Vec<String>,
+    },
+    Resolved {
+        object: Option<DomRemoteNode>,
+    },
+    NodeForLocation {
+        node_id: u64,
+    },
+    BoxModel {
+        model: Option<DomBoxModel>,
+    },
+    ContentQuads {
+        quads: Vec<[f64; 8]>,
+    },
     Unit,
-    ComputedStyle { properties: Vec<(String, String)> },
-    StyleSheets { sheets: Vec<DomStyleSheet> },
-    StorageKey { key: String },
-    AxTree { nodes: Vec<AxNode> },
+    ComputedStyle {
+        properties: Vec<(String, String)>,
+    },
+    StyleSheets {
+        sheets: Vec<DomStyleSheet>,
+    },
+    StorageKey {
+        key: String,
+    },
+    AxTree {
+        nodes: Vec<AxNode>,
+        truncated: bool,
+        mutation_epoch: u64,
+    },
+    AxNode {
+        node: Option<AxNode>,
+    },
+    ViewportBox {
+        rect: Option<DomRect>,
+    },
+    ViewportQuads {
+        quads: Vec<DomRect>,
+    },
+    NodeState {
+        state: Option<DomNodeState>,
+    },
+    Focused {
+        node_id: Option<u64>,
+    },
 }
 
 pub type DialCompletion = Box<dyn FnOnce(Result<DialOutcome, DialFailure>) + Send + 'static>;

@@ -23,6 +23,7 @@ export interface RoleStepOptions {
   pressed?: boolean;
   expanded?: boolean;
   level?: number;
+  includeHidden?: boolean;
 }
 
 export interface FilterStepOptions {
@@ -710,357 +711,6 @@ const queryAllElements = function (scopes) {
   }
   return result;
 };
-const isTopLevelLandmark = function (element) {
-  let node = parentAcross(element);
-  while (node) {
-    const name = node.localName ? node.localName.toLowerCase() : "";
-    if (
-      name === "article" ||
-      name === "aside" ||
-      name === "main" ||
-      name === "nav" ||
-      name === "section"
-    ) {
-      return false;
-    }
-    node = parentAcross(node);
-  }
-  return true;
-};
-const explicitRole = function (element) {
-  const value = element.getAttribute ? element.getAttribute("role") : null;
-  if (!value) {
-    return "";
-  }
-  const tokens = normalizeText(value).split(" ");
-  if (tokens.length === 0 || !tokens[0]) {
-    return "";
-  }
-  return tokens[0].toLowerCase();
-};
-const getRole = function (element) {
-  const explicit = explicitRole(element);
-  if (explicit) {
-    return explicit;
-  }
-  const tag = element.localName ? element.localName.toLowerCase() : "";
-  if (tag === "a" || tag === "area") {
-    return element.hasAttribute("href") ? "link" : "";
-  }
-  if (tag === "button" || tag === "summary") {
-    return "button";
-  }
-  if (tag === "input") {
-    const type = (element.getAttribute("type") || "text").toLowerCase();
-    if (type === "hidden") {
-      return "";
-    }
-    if (type === "checkbox") {
-      return "checkbox";
-    }
-    if (type === "radio") {
-      return "radio";
-    }
-    if (
-      type === "button" ||
-      type === "submit" ||
-      type === "reset" ||
-      type === "image"
-    ) {
-      return "button";
-    }
-    if (type === "search") {
-      return "searchbox";
-    }
-    if (type === "number") {
-      return "spinbutton";
-    }
-    if (type === "range") {
-      return "slider";
-    }
-    return "textbox";
-  }
-  if (tag === "textarea") {
-    return "textbox";
-  }
-  if (tag === "select") {
-    const multiple =
-      element.hasAttribute("multiple") ||
-      Number(element.getAttribute("size") || "0") > 1;
-    return multiple ? "listbox" : "combobox";
-  }
-  if (tag === "option") {
-    return "option";
-  }
-  if (/^h[1-6]$/.test(tag)) {
-    return "heading";
-  }
-  if (tag === "img") {
-    return element.getAttribute("alt") === "" ? "" : "img";
-  }
-  if (tag === "nav") {
-    return "navigation";
-  }
-  if (tag === "main") {
-    return "main";
-  }
-  if (tag === "header") {
-    return isTopLevelLandmark(element) ? "banner" : "";
-  }
-  if (tag === "footer") {
-    return isTopLevelLandmark(element) ? "contentinfo" : "";
-  }
-  if (tag === "aside") {
-    return "complementary";
-  }
-  if (tag === "article") {
-    return "article";
-  }
-  if (tag === "section") {
-    return element.getAttribute("aria-label") ||
-      element.getAttribute("aria-labelledby")
-      ? "region"
-      : "";
-  }
-  if (tag === "form") {
-    return element.getAttribute("aria-label") ||
-      element.getAttribute("aria-labelledby")
-      ? "form"
-      : "";
-  }
-  if (tag === "ul" || tag === "ol") {
-    return "list";
-  }
-  if (tag === "li") {
-    return "listitem";
-  }
-  if (tag === "table") {
-    return "table";
-  }
-  if (tag === "tr") {
-    return "row";
-  }
-  if (tag === "th") {
-    return "columnheader";
-  }
-  if (tag === "td") {
-    return "cell";
-  }
-  if (tag === "dialog") {
-    return "dialog";
-  }
-  if (tag === "progress") {
-    return "progressbar";
-  }
-  if (tag === "hr") {
-    return "separator";
-  }
-  return "";
-};
-const getRoleLevel = function (element) {
-  const raw = element.getAttribute ? element.getAttribute("aria-level") : null;
-  if (raw !== null) {
-    const parsed = parseInt(raw, 10);
-    if (!Number.isNaN(parsed)) {
-      return parsed;
-    }
-  }
-  const tag = element.localName ? element.localName.toLowerCase() : "";
-  if (/^h[1-6]$/.test(tag)) {
-    return parseInt(tag.slice(1), 10);
-  }
-  return null;
-};
-const getChecked = function (element) {
-  const aria = element.getAttribute ? element.getAttribute("aria-checked") : null;
-  if (aria === "true" || aria === "false" || aria === "mixed") {
-    return aria;
-  }
-  const tag = element.localName ? element.localName.toLowerCase() : "";
-  if (tag === "input") {
-    const type = (element.getAttribute("type") || "text").toLowerCase();
-    if (type === "checkbox" || type === "radio") {
-      return element.checked ? "true" : "false";
-    }
-  }
-  return null;
-};
-const getSelected = function (element) {
-  const aria = element.getAttribute ? element.getAttribute("aria-selected") : null;
-  if (aria === "true" || aria === "false") {
-    return aria;
-  }
-  const tag = element.localName ? element.localName.toLowerCase() : "";
-  if (tag === "option") {
-    return element.selected ? "true" : "false";
-  }
-  return null;
-};
-const getPressed = function (element) {
-  const aria = element.getAttribute ? element.getAttribute("aria-pressed") : null;
-  if (aria === "true" || aria === "false" || aria === "mixed") {
-    return aria;
-  }
-  return null;
-};
-const getExpanded = function (element) {
-  const aria = element.getAttribute ? element.getAttribute("aria-expanded") : null;
-  if (aria === "true" || aria === "false") {
-    return aria;
-  }
-  return null;
-};
-const elementById = function (element, id) {
-  const root = element.getRootNode ? element.getRootNode() : null;
-  if (root && root.getElementById) {
-    return root.getElementById(id);
-  }
-  return null;
-};
-const textOfIds = function (element, ids) {
-  const tokens = normalizeText(ids).split(" ");
-  const parts = [];
-  for (let index = 0; index < tokens.length; index += 1) {
-    const token = tokens[index];
-    if (!token) {
-      continue;
-    }
-    const target = elementById(element, token);
-    if (!target) {
-      continue;
-    }
-    const text = elementText(target);
-    if (text) {
-      parts.push(text);
-    }
-  }
-  return normalizeText(parts.join(" "));
-};
-const labelTextFor = function (element) {
-  if (element.labels && element.labels.length > 0) {
-    const parts = [];
-    for (let index = 0; index < element.labels.length; index += 1) {
-      const text = elementText(element.labels[index]);
-      if (text) {
-        parts.push(text);
-      }
-    }
-    const combined = normalizeText(parts.join(" "));
-    if (combined) {
-      return combined;
-    }
-  }
-  const id = element.getAttribute ? element.getAttribute("id") : null;
-  if (id) {
-    const root = element.getRootNode ? element.getRootNode() : null;
-    if (root && root.querySelectorAll) {
-      const labels = root.querySelectorAll("label[for]");
-      for (let index = 0; index < labels.length; index += 1) {
-        const label = labels[index];
-        if (label && label.htmlFor === id) {
-          const text = elementText(label);
-          if (text) {
-            return text;
-          }
-        }
-      }
-    }
-  }
-  let node = parentAcross(element);
-  while (node) {
-    const name = node.localName ? node.localName.toLowerCase() : "";
-    if (name === "label") {
-      return elementText(node);
-    }
-    node = parentAcross(node);
-  }
-  return "";
-};
-const nameFromContent = function (role) {
-  return (
-    role === "button" ||
-    role === "link" ||
-    role === "heading" ||
-    role === "listitem" ||
-    role === "option" ||
-    role === "cell" ||
-    role === "columnheader" ||
-    role === "row" ||
-    role === "checkbox" ||
-    role === "radio" ||
-    role === "tab" ||
-    role === "menuitem" ||
-    role === "switch"
-  );
-};
-const getAccessibleName = function (element) {
-  if (!element || !element.getAttribute) {
-    return "";
-  }
-  const labelledby = element.getAttribute("aria-labelledby");
-  if (labelledby) {
-    const text = textOfIds(element, labelledby);
-    if (text) {
-      return text;
-    }
-  }
-  const ariaLabel = element.getAttribute("aria-label");
-  if (ariaLabel && normalizeText(ariaLabel)) {
-    return normalizeText(ariaLabel);
-  }
-  const tag = element.localName ? element.localName.toLowerCase() : "";
-  const type =
-    tag === "input"
-      ? (element.getAttribute("type") || "text").toLowerCase()
-      : "";
-  const labelable =
-    tag === "button" ||
-    tag === "input" ||
-    tag === "meter" ||
-    tag === "output" ||
-    tag === "progress" ||
-    tag === "select" ||
-    tag === "textarea";
-  if (labelable) {
-    const labelText = labelTextFor(element);
-    if (labelText) {
-      return labelText;
-    }
-  }
-  if (tag === "img" || tag === "area" || (tag === "input" && type === "image")) {
-    const alt = element.getAttribute("alt");
-    if (alt && normalizeText(alt)) {
-      return normalizeText(alt);
-    }
-  }
-  if (
-    tag === "input" &&
-    (type === "button" || type === "submit" || type === "reset")
-  ) {
-    const value = element.getAttribute("value");
-    if (value && normalizeText(value)) {
-      return normalizeText(value);
-    }
-  }
-  const role = getRole(element);
-  if (nameFromContent(role)) {
-    const text = elementText(element);
-    if (text) {
-      return text;
-    }
-  }
-  const title = element.getAttribute("title");
-  if (title && normalizeText(title)) {
-    return normalizeText(title);
-  }
-  if (role === "textbox" || role === "searchbox") {
-    const placeholder = element.getAttribute("placeholder");
-    if (placeholder && normalizeText(placeholder)) {
-      return normalizeText(placeholder);
-    }
-  }
-  return "";
-};
 const isVisible = function (element) {
   if (!element || !element.isConnected) {
     return false;
@@ -1204,6 +854,16 @@ const requireAttached = function (element) {
     throw makeError("missing", "element is not attached", 0);
   }
 };
+const isCheckedElement = function (element) {
+  const aria = element.getAttribute ? element.getAttribute("aria-checked") : null;
+  if (aria === "true") {
+    return true;
+  }
+  if (aria === "false") {
+    return false;
+  }
+  return element.checked === true;
+};
 const preparePointer = function (element, operation) {
   requireAttached(element);
   if (!isVisible(element)) {
@@ -1226,7 +886,7 @@ const preparePointer = function (element, operation) {
     height: rect.height,
     cx: rect.left + rect.width / 2,
     cy: rect.top + rect.height / 2,
-    checked: element.checked === true || getChecked(element) === "true",
+    checked: isCheckedElement(element),
     tag: tag,
     type: type,
   };
@@ -1377,7 +1037,7 @@ const inspectElement = function (element) {
     type: type,
     visible: isVisible(element),
     enabled: !isDisabled(element),
-    checked: element.checked === true || getChecked(element) === "true",
+    checked: isCheckedElement(element),
     value: typeof element.value === "string" ? element.value : null,
     textContent:
       typeof element.textContent === "string" ? element.textContent : "",
@@ -1387,39 +1047,6 @@ const inspectElement = function (element) {
       typeof element.innerHTML === "string" ? element.innerHTML : "",
     box: box,
   };
-};
-const isLabelableElement = function (element) {
-  const tag = element.localName ? element.localName.toLowerCase() : "";
-  if (tag === "input") {
-    return (element.getAttribute("type") || "text").toLowerCase() !== "hidden";
-  }
-  return (
-    tag === "button" ||
-    tag === "meter" ||
-    tag === "output" ||
-    tag === "progress" ||
-    tag === "select" ||
-    tag === "textarea"
-  );
-};
-const labelControl = function (label) {
-  if (label.control) {
-    return label.control;
-  }
-  const forId = label.getAttribute("for");
-  if (forId) {
-    const root = label.getRootNode ? label.getRootNode() : null;
-    if (root && root.getElementById) {
-      const control = root.getElementById(forId);
-      if (control) {
-        return control;
-      }
-    }
-  }
-  const descendant = label.querySelector(
-    "button,input,select,textarea,meter,output,progress",
-  );
-  return descendant || null;
 };
 const queryCss = function (selector, scopes) {
   const seen = new Set();
@@ -1446,56 +1073,6 @@ const queryAttribute = function (name, spec, scopes) {
     return textMatches(spec, normalizeText(value));
   });
 };
-const queryRole = function (step, scopes) {
-  const role = String(step.role || "").toLowerCase();
-  const options = step.options || {};
-  const elements = queryAllElements(scopes);
-  return elements.filter(function (element) {
-    if (getRole(element) !== role) {
-      return false;
-    }
-    if (
-      options.level !== undefined &&
-      getRoleLevel(element) !== options.level
-    ) {
-      return false;
-    }
-    if (
-      options.checked !== undefined &&
-      getChecked(element) !== (options.checked ? "true" : "false")
-    ) {
-      return false;
-    }
-    if (
-      options.selected !== undefined &&
-      getSelected(element) !== (options.selected ? "true" : "false")
-    ) {
-      return false;
-    }
-    if (
-      options.pressed !== undefined &&
-      getPressed(element) !== (options.pressed ? "true" : "false")
-    ) {
-      return false;
-    }
-    if (
-      options.expanded !== undefined &&
-      getExpanded(element) !== (options.expanded ? "true" : "false")
-    ) {
-      return false;
-    }
-    if (
-      options.disabled !== undefined &&
-      isDisabled(element) !== options.disabled
-    ) {
-      return false;
-    }
-    if (options.name !== undefined && !textMatches(options.name, getAccessibleName(element))) {
-      return false;
-    }
-    return true;
-  });
-};
 const queryText = function (spec, scopes) {
   const elements = queryAllElements(scopes);
   const matched = [];
@@ -1519,43 +1096,6 @@ const queryText = function (spec, scopes) {
   }
   return matched.filter(function (element) {
     return keep.has(element);
-  });
-};
-const queryLabel = function (spec, scopes) {
-  const elements = queryAllElements(scopes);
-  const matched = new Set();
-  for (let index = 0; index < elements.length; index += 1) {
-    const element = elements[index];
-    const tag = element.localName ? element.localName.toLowerCase() : "";
-    if (tag === "label" && textMatches(spec, elementText(element))) {
-      const control = labelControl(element);
-      if (control) {
-        matched.add(control);
-      }
-    }
-  }
-  for (let index = 0; index < elements.length; index += 1) {
-    const element = elements[index];
-    if (!isLabelableElement(element)) {
-      continue;
-    }
-    let name = "";
-    const labelledby = element.getAttribute("aria-labelledby");
-    if (labelledby) {
-      name = textOfIds(element, labelledby);
-    }
-    if (!name) {
-      const ariaLabel = element.getAttribute("aria-label");
-      if (ariaLabel) {
-        name = normalizeText(ariaLabel);
-      }
-    }
-    if (name && textMatches(spec, name)) {
-      matched.add(element);
-    }
-  }
-  return elements.filter(function (element) {
-    return matched.has(element);
   });
 };
 const filterMatches = function (element, options) {
@@ -1592,13 +1132,13 @@ const queryStep = function (step, scopes) {
     return queryCss(step.selector, scopes);
   }
   if (step.kind === "role") {
-    return queryRole(step, scopes);
+    throw makeError("selector", "role steps are resolved by the accessibility engine");
   }
   if (step.kind === "text") {
     return queryText(step.text, scopes);
   }
   if (step.kind === "label") {
-    return queryLabel(step.text, scopes);
+    throw makeError("selector", "label steps are resolved by the accessibility engine");
   }
   if (step.kind === "placeholder") {
     return queryAttribute("placeholder", step.text, scopes);

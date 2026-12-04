@@ -73,6 +73,7 @@ async function boundBridge(
     "tinybrowser:browser/host": {
       startFetch: bridge.startFetch,
       cancelFetch: bridge.cancelFetch,
+      userPrompt: () => ({ tag: "dismissed" }),
     },
   });
   module.state.completeFetchResult = true;
@@ -93,6 +94,52 @@ function okOutcome(): FetchOutcome {
 }
 
 describe("fetch transport", () => {
+  test("replays a bodyless GET once when a kept-alive socket closed", async () => {
+    let calls = 0;
+    const transport = createFetchTransport({
+      fetch: async () => {
+        calls += 1;
+        if (calls === 1) {
+          throw new TypeError("fetch failed", {
+            cause: Object.assign(new Error("other side closed"), {
+              code: "UND_ERR_SOCKET",
+            }),
+          });
+        }
+        return new Response("ok");
+      },
+    });
+    const outcome = await transport.exchange(
+      makeRequest(),
+      new AbortController().signal,
+    );
+    expect(outcome.tag).toBe("ok");
+    expect(calls).toBe(2);
+  });
+
+  test("does not replay a request that carries a body", async () => {
+    let calls = 0;
+    const transport = createFetchTransport({
+      fetch: async () => {
+        calls += 1;
+        throw new TypeError("fetch failed", {
+          cause: Object.assign(new Error("other side closed"), {
+            code: "UND_ERR_SOCKET",
+          }),
+        });
+      },
+    });
+    const outcome = await transport.exchange(
+      makeRequest({
+        method: "POST",
+        body: encoder.encode("payload"),
+      }),
+      new AbortController().signal,
+    );
+    expect(outcome).toEqual({ tag: "err", val: "connect" });
+    expect(calls).toBe(1);
+  });
+
   test("forces manual redirects and no-store caching", async () => {
     let init: RequestInit | undefined;
     const transport = createFetchTransport({

@@ -12,6 +12,7 @@ pub mod referrer;
 #[cfg(feature = "native")]
 mod resolve;
 mod transport;
+mod wildcard;
 pub mod wire_bytes;
 
 pub use client::{
@@ -44,6 +45,7 @@ pub use resolve::{InvalidResolveRule, ResolveRule};
 #[cfg(feature = "native")]
 pub use transport::native::{InvalidCa, InvalidProxy, Proxy, TrustedCa};
 pub use transport::{HopBudget, Transport, WireBody, WireRequest, WireResponse, buffered_body};
+pub use wildcard::wildcard_matches;
 
 #[must_use]
 pub fn origin_url(origin: &url::Origin) -> Option<url::Url> {

@@ -6,25 +6,47 @@ import {
   tabStateFromWit,
   tabStateToWit,
 } from "./state.js";
-import { BrowserDisposedError } from "./types.js";
+import { BrowserDisposedError, DomNodeError } from "./types.js";
 import type {
+  AxNode,
+  AxTree,
+  AxTreeOptions,
   BudgetOptions,
+  ContentSize,
   CoreModuleLoader,
+  DomError,
+  DomRect,
   EngineExports,
+  FetchHeader,
+  FrameEvent,
+  FrameInfo,
   InputEvent,
   Instantiate,
+  KeyInput,
   NavigationReason,
   NavigationResponse,
   NavigationResult,
+  NodeHandle,
+  NodeState,
+  PromptHandler,
+  PromptKind,
+  PromptOutcome,
+  PromptRequest,
   RawContext,
   RawEngine,
+  RawInputEvent,
+  RawOpenedTab,
+  RawPointerEvent,
+  RawScreenshotRequest,
   RawTab,
   RenderedFrame,
+  ScreenshotRequest,
   StepResult,
   StorageCookie,
   StorageEntry,
   StorageState,
   TabState,
+  UploadFile,
   WaitUntil,
 } from "./types.js";
 import { HostBridge } from "./transport.js";
@@ -54,11 +76,13 @@ export interface TinyBrowserOptions {
   loadFonts?: () => Promise<readonly Uint8Array[]>;
   onWake?: (owner: bigint) => void;
   onError?: (error: unknown) => void;
+  onUserPrompt?: PromptHandler;
 }
 
 export interface CreateContextOptions {
   userAgent?: string;
   storageState?: StorageState;
+  onUserPrompt?: PromptHandler;
 }
 
 export interface NavigationOptions extends BudgetOptions {
@@ -69,20 +93,222 @@ export interface IdleOptions extends BudgetOptions {
   waitUntil?: "networkidle" | "quiet";
 }
 
+export interface OpenedTab {
+  id: bigint;
+  opener?: bigint;
+  tab: BrowserTab;
+}
+
 interface BrowserContextInit {
   raw: RawContext;
   bridge: HostBridge;
   wakeups: OwnerWakeups;
+  router: PromptRouter;
   ensureFonts: () => Promise<void>;
   onDispose: () => void;
 }
 
 interface BrowserTabInit {
   raw: RawTab;
+  context: BrowserContext;
   bridge: HostBridge;
   wakeups: OwnerWakeups;
+  router: PromptRouter;
   ensureFonts: () => Promise<void>;
   onDispose: () => void;
+}
+
+interface PromptScope {
+  tab?: BrowserTab;
+  context?: BrowserContext;
+}
+
+class PromptRouter {
+  readonly #global: PromptHandler | undefined;
+  #active: PromptScope | undefined;
+
+  constructor(handler: PromptHandler | undefined) {
+    this.#global = handler;
+  }
+
+  run<T>(scope: PromptScope, operation: () => T): T {
+    const previous = this.#active;
+    this.#active = scope;
+    try {
+      return operation();
+    } finally {
+      this.#active = previous;
+    }
+  }
+
+  handle(
+    frame: bigint,
+    kind: PromptKind,
+    message: string,
+    defaultValue: string | undefined,
+  ): PromptOutcome {
+    const scope = this.#active;
+    const handler =
+      scope?.tab?.promptHandler ??
+      scope?.context?.promptHandler ??
+      this.#global;
+    if (handler === undefined) return { tag: "dismissed" };
+    const prompt: PromptRequest = {
+      frame,
+      kind,
+      message,
+      ...(defaultValue === undefined ? {} : { defaultValue }),
+    };
+    return handler(prompt);
+  }
+}
+
+function frameId(frame: bigint | number | undefined): bigint {
+  if (frame === undefined) return 0n;
+  if (typeof frame === "bigint") {
+    if (frame < 0n || frame > 18_446_744_073_709_551_615n) {
+      throw new RangeError("frame must be an unsigned 64-bit integer");
+    }
+    return frame;
+  }
+  if (!Number.isSafeInteger(frame) || frame < 0) {
+    throw new RangeError("frame must be a non-negative safe integer");
+  }
+  return BigInt(frame);
+}
+
+function modifiers(value: number | undefined): number {
+  const resolved = value ?? 0;
+  if (!Number.isInteger(resolved) || resolved < 0 || resolved > 255) {
+    throw new RangeError("modifiers must be an unsigned 8-bit integer");
+  }
+  return resolved;
+}
+
+function rawPointerEvent(payload: {
+  x: number;
+  y: number;
+  button: number;
+  modifiers?: number;
+}): RawPointerEvent {
+  return {
+    x: payload.x,
+    y: payload.y,
+    button: payload.button,
+    modifiers: modifiers(payload.modifiers),
+  };
+}
+
+function rawInputEvent(event: InputEvent): RawInputEvent {
+  switch (event.tag) {
+    case "pointer-move":
+      return { tag: "pointer-move", val: rawPointerEvent(event.val) };
+    case "pointer-down":
+      return { tag: "pointer-down", val: rawPointerEvent(event.val) };
+    case "pointer-up":
+      return { tag: "pointer-up", val: rawPointerEvent(event.val) };
+    case "double-click":
+      return { tag: "double-click", val: rawPointerEvent(event.val) };
+    case "touch-start":
+      return { tag: "touch-start", val: rawPointerEvent(event.val) };
+    case "touch-move":
+      return { tag: "touch-move", val: rawPointerEvent(event.val) };
+    case "touch-end":
+      return { tag: "touch-end", val: rawPointerEvent(event.val) };
+    case "touch-cancel":
+      return { tag: "touch-cancel", val: rawPointerEvent(event.val) };
+    case "wheel":
+      return {
+        tag: "wheel",
+        val: {
+          x: event.val.x,
+          y: event.val.y,
+          deltaX: event.val.deltaX,
+          deltaY: event.val.deltaY,
+          modifiers: modifiers(event.val.modifiers),
+        },
+      };
+    case "key-down":
+      return { tag: "key-down", val: rawKeyEvent(event.val) };
+    case "key-up":
+      return { tag: "key-up", val: rawKeyEvent(event.val) };
+    case "insert-text":
+      return { tag: "insert-text", val: event.val };
+    default: {
+      const exhaustive: never = event;
+      return exhaustive;
+    }
+  }
+}
+
+function rawKeyEvent(value: KeyInput): { key: string; modifiers: number } {
+  if (typeof value === "string") return { key: value, modifiers: 0 };
+  return { key: value.key, modifiers: modifiers(value.modifiers) };
+}
+
+function domErrorPayload(error: unknown): DomError | undefined {
+  if (!(error instanceof Error)) return undefined;
+  const payload: unknown = Reflect.get(error, "payload");
+  if (typeof payload !== "object" || payload === null) return undefined;
+  switch (Reflect.get(payload, "tag")) {
+    case "stale":
+      return { tag: "stale" };
+    case "missing":
+      return { tag: "missing" };
+    case "failed": {
+      const reason: unknown = Reflect.get(payload, "val");
+      return typeof reason === "string" ? { tag: "failed", val: reason } : undefined;
+    }
+    default:
+      return undefined;
+  }
+}
+
+function withDomErrors<T>(operation: () => T): T {
+  try {
+    return operation();
+  } catch (error) {
+    const payload = domErrorPayload(error);
+    if (payload === undefined) throw error;
+    throw new DomNodeError(payload);
+  }
+}
+
+function rawAxTreeOptions(
+  options: Partial<AxTreeOptions> | undefined,
+): AxTreeOptions | undefined {
+  if (options === undefined) return undefined;
+  return {
+    ...(options.root === undefined ? {} : { root: options.root }),
+    includeIgnored: options.includeIgnored ?? true,
+    includeText: options.includeText ?? true,
+    maxNodes: options.maxNodes ?? 0,
+    includeFrames: options.includeFrames ?? false,
+  };
+}
+
+function rawScreenshotRequest(
+  request: ScreenshotRequest,
+): RawScreenshotRequest {
+  const format = request.format ?? { tag: "png" };
+  let rawFormat: RawScreenshotRequest["format"];
+  if (format.tag === "png") {
+    rawFormat = { tag: "png" };
+  } else {
+    const quality = format.quality ?? 90;
+    if (!Number.isInteger(quality) || quality < 0 || quality > 100) {
+      throw new RangeError("screenshot jpeg quality must be an integer 0-100");
+    }
+    rawFormat = { tag: "jpeg", val: quality };
+  }
+  return {
+    frame: frameId(request.frame),
+    width: dimension(request.width, "screenshot width"),
+    height: dimension(request.height, "screenshot height"),
+    ...(request.clip === undefined ? {} : { clip: request.clip }),
+    format: rawFormat,
+    omitBackground: request.omitBackground ?? false,
+  };
 }
 
 class OwnerWakeups {
@@ -186,6 +412,7 @@ export class TinyBrowser {
   readonly bridge: HostBridge;
   readonly #root: EngineExports;
   readonly #wakeups: OwnerWakeups;
+  readonly #router: PromptRouter;
   readonly #contexts = new Set<BrowserContext>();
   readonly #loadFonts: (() => Promise<readonly Uint8Array[]>) | undefined;
   #fontsLoading: Promise<void> | undefined;
@@ -197,12 +424,14 @@ export class TinyBrowser {
     root: EngineExports,
     bridge: HostBridge,
     wakeups: OwnerWakeups,
+    router: PromptRouter,
     options: TinyBrowserOptions,
   ) {
     this.#root = root;
     this.raw = root.engine;
     this.bridge = bridge;
     this.#wakeups = wakeups;
+    this.#router = router;
     this.#loadFonts = options.loadFonts;
     for (const font of options.fonts ?? []) {
       this.#fontFamilyCount += this.raw.registerFont(font);
@@ -225,11 +454,15 @@ export class TinyBrowser {
       raw: rawContext,
       bridge: this.bridge,
       wakeups: this.#wakeups,
+      router: this.#router,
       ensureFonts: () => this.#ensureLazyFonts(),
       onDispose: () => {
         this.#contexts.delete(context);
       },
     });
+    if (options.onUserPrompt !== undefined) {
+      context.setPromptHandler(options.onUserPrompt);
+    }
     if (witState !== undefined) rawContext.importStorageState(witState);
     this.#contexts.add(context);
     return context;
@@ -283,17 +516,29 @@ export class BrowserContext {
   readonly raw: RawContext;
   readonly #bridge: HostBridge;
   readonly #wakeups: OwnerWakeups;
+  readonly #router: PromptRouter;
   readonly #ensureFonts: () => Promise<void>;
   readonly #onDispose: () => void;
   readonly #tabs = new Set<BrowserTab>();
+  #promptHandler: PromptHandler | undefined;
   #disposed = false;
 
   constructor(init: BrowserContextInit) {
     this.raw = init.raw;
     this.#bridge = init.bridge;
     this.#wakeups = init.wakeups;
+    this.#router = init.router;
     this.#ensureFonts = init.ensureFonts;
     this.#onDispose = init.onDispose;
+  }
+
+  get promptHandler(): PromptHandler | undefined {
+    return this.#promptHandler;
+  }
+
+  setPromptHandler(handler: PromptHandler | null): void {
+    this.#assertLive();
+    this.#promptHandler = handler ?? undefined;
   }
 
   userAgent(): string {
@@ -303,19 +548,20 @@ export class BrowserContext {
 
   openTab(url = "about:blank", html = ""): BrowserTab {
     this.#assertLive();
-    const rawTab = this.raw.openTab(url, html);
-    let tab: BrowserTab;
-    tab = new BrowserTab({
-      raw: rawTab,
-      bridge: this.#bridge,
-      wakeups: this.#wakeups,
-      ensureFonts: this.#ensureFonts,
-      onDispose: () => {
-        this.#tabs.delete(tab);
-      },
-    });
-    this.#tabs.add(tab);
-    return tab;
+    const rawTab = this.#router.run({ context: this }, () =>
+      this.raw.openTab(url, html),
+    );
+    return this.#wrapTab(rawTab);
+  }
+
+  takeOpenedTabs(): OpenedTab[] {
+    this.#assertLive();
+    return this.raw.takeOpenedTabs().map((entry) => this.#wrapOpenedTab(entry));
+  }
+
+  takeClosedTabs(): bigint[] {
+    this.#assertLive();
+    return Array.from(this.raw.takeClosedTabs());
   }
 
   cookies(): StorageCookie[] {
@@ -356,14 +602,24 @@ export class BrowserContext {
     this.raw.importStorageState(storageStateToWit(state));
   }
 
-  addInitScript(script: string): void {
+  addInitScript(script: string): bigint {
     this.#assertLive();
-    if (this.raw.addInitScript === undefined) {
-      throw new Error(
-        "this tinybrowser component does not expose addInitScript",
-      );
-    }
-    this.raw.addInitScript(script);
+    return this.raw.addInitScript(script);
+  }
+
+  removeInitScript(id: bigint): void {
+    this.#assertLive();
+    this.raw.removeInitScript(id);
+  }
+
+  clearCache(): void {
+    this.#assertLive();
+    this.raw.clearCache();
+  }
+
+  setCacheDisabled(disabled: boolean): void {
+    this.#assertLive();
+    this.raw.setCacheDisabled(disabled);
   }
 
   isDisposed(): boolean {
@@ -383,6 +639,31 @@ export class BrowserContext {
     this.dispose();
   }
 
+  #wrapTab(rawTab: RawTab): BrowserTab {
+    let tab: BrowserTab;
+    tab = new BrowserTab({
+      raw: rawTab,
+      context: this,
+      bridge: this.#bridge,
+      wakeups: this.#wakeups,
+      router: this.#router,
+      ensureFonts: this.#ensureFonts,
+      onDispose: () => {
+        this.#tabs.delete(tab);
+      },
+    });
+    this.#tabs.add(tab);
+    return tab;
+  }
+
+  #wrapOpenedTab(entry: RawOpenedTab): OpenedTab {
+    return {
+      id: entry.id,
+      ...(entry.opener === undefined ? {} : { opener: entry.opener }),
+      tab: this.#wrapTab(entry.tab),
+    };
+  }
+
   #assertLive(): void {
     if (this.#disposed) throw new BrowserDisposedError("BrowserContext");
   }
@@ -390,20 +671,40 @@ export class BrowserContext {
 
 export class BrowserTab {
   readonly raw: RawTab;
+  readonly #context: BrowserContext;
   readonly #bridge: HostBridge;
   readonly #wakeups: OwnerWakeups;
+  readonly #router: PromptRouter;
   readonly #ensureFonts: () => Promise<void>;
   readonly #onDispose: () => void;
   readonly #owner: bigint;
+  #promptHandler: PromptHandler | undefined;
+  #eventListener: ((event: FrameEvent) => void) | undefined;
   #disposed = false;
 
   constructor(init: BrowserTabInit) {
     this.raw = init.raw;
+    this.#context = init.context;
     this.#bridge = init.bridge;
     this.#wakeups = init.wakeups;
+    this.#router = init.router;
     this.#ensureFonts = init.ensureFonts;
     this.#onDispose = init.onDispose;
     this.#owner = init.raw.owner();
+  }
+
+  get promptHandler(): PromptHandler | undefined {
+    return this.#promptHandler;
+  }
+
+  setPromptHandler(handler: PromptHandler | null): void {
+    this.#assertLive();
+    this.#promptHandler = handler ?? undefined;
+  }
+
+  setEventListener(listener: ((event: FrameEvent) => void) | null): void {
+    this.#assertLive();
+    this.#eventListener = listener ?? undefined;
   }
 
   owner(): bigint {
@@ -450,8 +751,10 @@ export class BrowserTab {
     this.#assertLive();
     const startedAt = nowMs();
     try {
-      this.raw.events();
-      this.raw.goto(url);
+      this.#run(() => {
+        this.#deliverEvents(this.raw.events());
+        this.raw.goto(url);
+      });
     } catch (error) {
       return Promise.resolve(
         this.#failureResult(startedAt, "navigation-failed", formatError(error)),
@@ -468,8 +771,10 @@ export class BrowserTab {
     this.#assertLive();
     const startedAt = nowMs();
     try {
-      this.raw.events();
-      this.raw.mount(url, html);
+      this.#run(() => {
+        this.#deliverEvents(this.raw.events());
+        this.raw.mount(url, html);
+      });
     } catch (error) {
       return Promise.resolve(
         this.#failureResult(startedAt, "navigation-failed", formatError(error)),
@@ -483,8 +788,10 @@ export class BrowserTab {
     const startedAt = nowMs();
     let moved: boolean;
     try {
-      this.raw.events();
-      moved = this.raw.back();
+      moved = this.#run(() => {
+        this.#deliverEvents(this.raw.events());
+        return this.raw.back();
+      });
     } catch (error) {
       return Promise.resolve(
         this.#failureResult(startedAt, "navigation-failed", formatError(error)),
@@ -507,8 +814,10 @@ export class BrowserTab {
     const startedAt = nowMs();
     let moved: boolean;
     try {
-      this.raw.events();
-      moved = this.raw.forward();
+      moved = this.#run(() => {
+        this.#deliverEvents(this.raw.events());
+        return this.raw.forward();
+      });
     } catch (error) {
       return Promise.resolve(
         this.#failureResult(startedAt, "navigation-failed", formatError(error)),
@@ -539,8 +848,9 @@ export class BrowserTab {
 
   step(): StepResult {
     this.#assertLive();
-    const delay = this.raw.step();
+    const delay = this.#run(() => this.raw.step());
     const events = this.raw.events();
+    this.#deliverEvents(events);
     const inFlight = this.#bridge.inFlightFor(this.#owner);
     const delayMs = delay === undefined ? null : Number(delay);
     return {
@@ -554,18 +864,155 @@ export class BrowserTab {
 
   eval(source: string): string {
     this.#assertLive();
-    return this.raw.eval(source);
+    return this.#run(() => this.raw.eval(source));
   }
 
   evalBounded(source: string, timeoutMs: number): string {
     this.#assertLive();
     const timeout = budgetValue(timeoutMs, 1, "evalBounded timeoutMs");
-    return this.raw.evalBounded(source, BigInt(timeout));
+    return this.#run(() => this.raw.evalBounded(source, BigInt(timeout)));
+  }
+
+  evalIn(frame: bigint | number, source: string): string {
+    this.#assertLive();
+    return this.#run(() =>
+      this.raw.evalIn(frameId(frame), source),
+    );
+  }
+
+  evalBoundedIn(
+    frame: bigint | number,
+    source: string,
+    timeoutMs?: number,
+  ): string {
+    this.#assertLive();
+    const timeout = budgetValue(
+      timeoutMs,
+      DEFAULT_NAVIGATION_BUDGET.timeoutMs,
+      "evalBoundedIn timeoutMs",
+    );
+    return this.#run(() =>
+      this.raw.evalBoundedIn(frameId(frame), source, BigInt(timeout)),
+    );
+  }
+
+  frames(): FrameInfo[] {
+    this.#assertLive();
+    return this.raw.frames();
+  }
+
+  contentSize(frame: bigint | number = 0n): ContentSize {
+    this.#assertLive();
+    return this.raw.contentSize(frameId(frame));
+  }
+
+  documentGeneration(frame: bigint | number = 0n): bigint {
+    this.#assertLive();
+    return this.raw.documentGeneration(frameId(frame));
+  }
+
+  axTree(options?: Partial<AxTreeOptions>): AxTree {
+    this.#assertLive();
+    return this.raw.axTree(rawAxTreeOptions(options));
+  }
+
+  axNode(node: NodeHandle): AxNode {
+    this.#assertLive();
+    return withDomErrors(() => this.raw.axNode(node));
+  }
+
+  nodeBox(node: NodeHandle): DomRect | null {
+    this.#assertLive();
+    return withDomErrors(() => this.raw.nodeBox(node)) ?? null;
+  }
+
+  nodeQuads(node: NodeHandle): DomRect[] {
+    this.#assertLive();
+    return withDomErrors(() => this.raw.nodeQuads(node));
+  }
+
+  nodeState(node: NodeHandle): NodeState {
+    this.#assertLive();
+    return withDomErrors(() => this.raw.nodeState(node));
+  }
+
+  nodeAttributes(node: NodeHandle): Array<[string, string]> {
+    this.#assertLive();
+    return withDomErrors(() => this.raw.nodeAttributes(node));
+  }
+
+  scrollIntoView(node: NodeHandle): void {
+    this.#assertLive();
+    withDomErrors(() => this.#run(() => this.raw.scrollIntoView(node)));
+  }
+
+  focusNode(node: NodeHandle): NodeHandle | null {
+    this.#assertLive();
+    return withDomErrors(() => this.#run(() => this.raw.focusNode(node))) ?? null;
+  }
+
+  hitTest(x: number, y: number): NodeHandle | null {
+    this.#assertLive();
+    return this.raw.hitTest(x, y) ?? null;
+  }
+
+  querySelector(selector: string, root?: NodeHandle): NodeHandle | null {
+    this.#assertLive();
+    return withDomErrors(() => this.raw.querySelector(root, selector)) ?? null;
+  }
+
+  querySelectorAll(selector: string, root?: NodeHandle): NodeHandle[] {
+    this.#assertLive();
+    return withDomErrors(() => this.raw.querySelectorAll(root, selector));
+  }
+
+  setFileInput(
+    selector: string,
+    files: UploadFile[],
+    append = false,
+  ): void {
+    this.#assertLive();
+    this.#run(() => this.raw.setFileInput(selector, files, append));
+  }
+
+  setExtraHeaders(headers: FetchHeader[]): void {
+    this.#assertLive();
+    this.raw.setExtraHeaders(headers);
+  }
+
+  setBlockedUrls(patterns: string[]): void {
+    this.#assertLive();
+    this.raw.setBlockedUrls(patterns);
+  }
+
+  stopLoading(): void {
+    this.#assertLive();
+    this.#run(() => this.raw.stopLoading());
+  }
+
+  screenshot(request: ScreenshotRequest): Uint8Array {
+    this.#assertLive();
+    return this.raw.screenshot(rawScreenshotRequest(request));
   }
 
   dispatchInput(event: InputEvent): void {
     this.#assertLive();
-    this.raw.dispatchInput(event);
+    this.#run(() => this.raw.dispatchInput(rawInputEvent(event)));
+  }
+
+  windowId(): bigint | null {
+    this.#assertLive();
+    return this.raw.windowId() ?? null;
+  }
+
+  windowOpener(): bigint | null {
+    this.#assertLive();
+    return this.raw.windowOpener() ?? null;
+  }
+
+  isClosed(): boolean {
+    if (this.#disposed) return true;
+    return this.raw.isClosed();
   }
 
   setViewport(width: number, height: number): void {
@@ -605,7 +1052,7 @@ export class BrowserTab {
 
   lastResponse(): NavigationResponse | null {
     this.#assertLive();
-    const response = this.raw.lastResponse?.();
+    const response = this.raw.lastResponse();
     if (response === undefined) return null;
     return {
       url: response.url,
@@ -614,14 +1061,19 @@ export class BrowserTab {
     };
   }
 
-  addInitScript(script: string): void {
+  addInitScript(script: string): bigint {
     this.#assertLive();
-    if (this.raw.addInitScript === undefined) {
-      throw new Error(
-        "this tinybrowser component does not expose addInitScript",
-      );
-    }
-    this.raw.addInitScript(script);
+    return this.raw.addInitScript(script);
+  }
+
+  removeInitScript(id: bigint): void {
+    this.#assertLive();
+    this.raw.removeInitScript(id);
+  }
+
+  addBinding(name: string): void {
+    this.#assertLive();
+    this.raw.addBinding(name);
   }
 
   waitForWake(delayMs: number, signal?: AbortSignal): Promise<void> {
@@ -633,8 +1085,10 @@ export class BrowserTab {
     this.#assertLive();
     const startedAt = nowMs();
     try {
-      this.raw.events();
-      this.raw.reload();
+      this.#run(() => {
+        this.#deliverEvents(this.raw.events());
+        this.raw.reload();
+      });
     } catch (error) {
       return Promise.resolve(
         this.#failureResult(startedAt, "navigation-failed", formatError(error)),
@@ -804,10 +1258,11 @@ export class BrowserTab {
         return finish(false, "step-cap");
       }
 
-      const delay = tab.step();
+      const delay = this.#run(() => tab.step());
       steps += 1;
       steppedAt = nowMs();
       const events = tab.events();
+      this.#deliverEvents(events);
 
       let navigationFailed: string | undefined;
       let lifecycleEvent = false;
@@ -933,6 +1388,16 @@ export class BrowserTab {
     }
   }
 
+  #run<T>(operation: () => T): T {
+    return this.#router.run({ tab: this, context: this.#context }, operation);
+  }
+
+  #deliverEvents(events: readonly FrameEvent[]): void {
+    const listener = this.#eventListener;
+    if (listener === undefined) return;
+    for (const event of events) listener(event);
+  }
+
   #assertLive(): void {
     if (this.#disposed) throw new BrowserDisposedError("BrowserTab");
   }
@@ -951,15 +1416,22 @@ export async function createTinyBrowser(
     ...(options.onError === undefined ? {} : { onError: options.onError }),
   });
   const wasi = options.wasi ?? createMinimalWasi();
+  const router = new PromptRouter(options.onUserPrompt);
   const imports = {
     ...wasi,
     [HOST_INTERFACE]: {
       startFetch: bridge.startFetch,
       cancelFetch: bridge.cancelFetch,
+      userPrompt: (
+        frame: bigint,
+        kind: PromptKind,
+        message: string,
+        defaultValue: string | undefined,
+      ): PromptOutcome => router.handle(frame, kind, message, defaultValue),
     },
   };
 
   const root = await options.instantiate(options.module, imports);
   bridge.bind(root.engine);
-  return new TinyBrowser(root, bridge, wakeups, options);
+  return new TinyBrowser(root, bridge, wakeups, router, options);
 }

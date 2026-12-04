@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { readFile as readTextFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { after, before, describe, test } from "node:test";
@@ -24,6 +26,10 @@ const NEXT_PATH = "/next";
 const API_PATH = "/api";
 const CHECK_PATH = "/check";
 const MISSING_PATH = "/missing";
+const FEATURES_PATH = "/features";
+const FRAME_PATH = "/frame";
+const POPUP_PATH = "/popup";
+const HEADERS_PATH = "/headers";
 
 const FORM_HTML = `<!doctype html>
 <html>
@@ -107,6 +113,46 @@ const FORM_HTML = `<!doctype html>
 </body>
 </html>`;
 
+
+const FEATURES_HTML = `<!doctype html>
+<html>
+<head><title>Features</title></head>
+<body>
+<label for="name">Name</label>
+<input id="name" type="text">
+<input id="agree" type="checkbox">
+<select id="choice">
+  <option value="a">Alpha</option>
+  <option value="b">Beta</option>
+</select>
+<button id="shift" type="button">Shift</button>
+<button id="boom" type="button">Boom</button>
+<button id="confirm" type="button">Confirm</button>
+<button id="open" type="button">Open</button>
+<iframe id="frame" src="/frame" style="width:200px;height:100px"></iframe>
+<input id="file" type="file">
+<div id="tall" style="height:1600px">tall</div>
+<script>
+  document.getElementById("shift").addEventListener("click", (event) => {
+    window.__shift = event.shiftKey;
+  });
+  document.getElementById("boom").addEventListener("click", () => {
+    setTimeout(() => { throw new Error("boom"); }, 0);
+  });
+  document.getElementById("confirm").addEventListener("click", () => {
+    document.title = confirm("sure") ? "yes" : "no";
+  });
+  document.getElementById("open").addEventListener("click", () => {
+    window.open("/popup", "_blank");
+  });
+  document.body.addEventListener("pointerdown", (event) => {
+    if (event.pointerType === "touch") window.__touch = true;
+  });
+  console.log("feature-console", 7);
+</script>
+</body>
+</html>`;
+
 let live;
 let engine;
 let browser;
@@ -133,6 +179,30 @@ async function startLiveServer() {
     if (url === API_PATH) {
       response.writeHead(200, { "content-type": "application/json" });
       response.end(JSON.stringify({ ok: true, count: 7 }));
+      return;
+    }
+    if (url === FEATURES_PATH) {
+      response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      response.end(FEATURES_HTML);
+      return;
+    }
+    if (url === FRAME_PATH) {
+      response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      response.end(
+        '<!doctype html><html><head><title>Frame Title</title></head><body><p id="ft">frame text</p></body></html>',
+      );
+      return;
+    }
+    if (url === POPUP_PATH) {
+      response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      response.end('<!doctype html><html><body><p id="pt">popup</p></body></html>');
+      return;
+    }
+    if (url === HEADERS_PATH) {
+      response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      response.end(
+        `<!doctype html><html><body><p id="h">${request.headers["x-probe"] ?? "none"}</p></body></html>`,
+      );
       return;
     }
     if (url === CHECK_PATH) {
@@ -196,6 +266,7 @@ describe("live Wasm Playwright", () => {
     browser = createPlaywright(engine, {
       defaultTimeoutMs: 10_000,
       defaultNavigationTimeoutMs: 15_000,
+      readFile: async (initPath) => await readTextFile(initPath, "utf8"),
     });
   });
 
@@ -567,6 +638,256 @@ describe("live Wasm Playwright", () => {
           assert.ok(cookies.includes("session=abc"));
         } finally {
           await restored.close();
+        }
+      });
+    },
+    { timeout: 30_000 },
+  );
+
+  test(
+    "events report console, pageerror, load, domcontentloaded and dialog",
+    async () => {
+      await withPage(async (page) => {
+        const messages = [];
+        const errors = [];
+        let loads = 0;
+        let domContentLoaded = 0;
+        page.on("console", (message) => messages.push(message.text()));
+        page.on("pageerror", (error) => errors.push(error.message));
+        page.on("load", () => {
+          loads += 1;
+        });
+        page.on("domcontentloaded", () => {
+          domContentLoaded += 1;
+        });
+        await page.goto(`${live.baseUrl}${FEATURES_PATH}`);
+        await page.waitForTimeout(100);
+        assert.ok(messages.some((message) => message.includes("feature-console")));
+        assert.ok(loads > 0);
+        assert.ok(domContentLoaded > 0);
+
+        await page.locator("#boom").click();
+        await page.waitForTimeout(100);
+        assert.ok(errors.some((message) => message.includes("boom")));
+
+        const dialogs = [];
+        page.on("dialog", (dialog) => {
+          dialogs.push([dialog.type(), dialog.message()]);
+          void dialog.accept();
+        });
+        await page.locator("#confirm").click();
+        await page.waitForTimeout(50);
+        assert.deepEqual(dialogs, [["confirm", "sure"]]);
+        assert.equal(await page.title(), "yes");
+      });
+    },
+    { timeout: 30_000 },
+  );
+
+  test(
+    "popups are pages on the context with an opener and a close event",
+    async () => {
+      await withPage(async (page, context) => {
+        await page.goto(`${live.baseUrl}${FEATURES_PATH}`);
+        const popupPromise = page.waitForEvent("popup");
+        await page.locator("#open").click();
+        const popup = await popupPromise;
+        assert.equal(popup.opener(), page);
+        assert.ok(context.pages().includes(popup));
+        await page.waitForTimeout(200);
+        await popup.waitForLoadState("load");
+        assert.equal(popup.url(), `${live.baseUrl}${POPUP_PATH}`);
+        const closed = new Promise((resolve) => {
+          popup.on("close", () => resolve());
+        });
+        await popup.close();
+        await closed;
+        assert.ok(!context.pages().includes(popup));
+      });
+    },
+    { timeout: 30_000 },
+  );
+
+  test(
+    "frames expose url, parent, children, title, evaluate and content",
+    async () => {
+      await withPage(async (page) => {
+        const attached = page.waitForEvent("frameattached");
+        await page.goto(`${live.baseUrl}${FEATURES_PATH}`);
+        assert.ok(await attached);
+        const main = page.mainFrame();
+        const child = page.frame({ url: `${live.baseUrl}${FRAME_PATH}` });
+        assert.ok(child, "expected a child frame");
+        assert.equal(page.frames().length, 2);
+        assert.ok(main.childFrames().includes(child));
+        assert.equal(child.parentFrame(), main);
+        assert.equal(await child.title(), "Frame Title");
+        assert.equal(
+          await child.evaluate(
+            () => document.getElementById("ft")?.textContent ?? "",
+          ),
+          "frame text",
+        );
+        assert.ok((await child.content()).includes("frame text"));
+      });
+    },
+    { timeout: 30_000 },
+  );
+
+  test(
+    "exposeBinding and exposeFunction bridge page calls",
+    async () => {
+      await withPage(async (page) => {
+        await page.goto(`${live.baseUrl}${FEATURES_PATH}`);
+        await page.exposeFunction("add", (left, right) => Number(left) + Number(right));
+        await page.exposeBinding("triple", (_source, value) => Number(value) * 3);
+        assert.equal(await page.evaluate(() => window.add(2, 3)), 5);
+        assert.equal(await page.evaluate(() => window.triple(4)), 12);
+      });
+    },
+    { timeout: 30_000 },
+  );
+
+  test(
+    "extra HTTP headers reach the server from the context and the page",
+    async () => {
+      await withPage(async (page, context) => {
+        await context.setExtraHTTPHeaders({ "x-probe": "context" });
+        const second = await context.newPage();
+        try {
+          await second.goto(`${live.baseUrl}${HEADERS_PATH}`);
+          assert.equal(await second.locator("#h").textContent(), "context");
+        } finally {
+          await second.close();
+        }
+        await page.setExtraHTTPHeaders({ "x-probe": "page" });
+        await page.goto(`${live.baseUrl}${HEADERS_PATH}`);
+        assert.equal(await page.locator("#h").textContent(), "page");
+      });
+    },
+    { timeout: 30_000 },
+  );
+
+  test(
+    "setInputFiles uploads and clears through page and locator",
+    async () => {
+      await withPage(async (page) => {
+        await page.goto(`${live.baseUrl}${FEATURES_PATH}`);
+        await page.setInputFiles("#file", {
+          name: "probe.txt",
+          mimeType: "text/plain",
+          buffer: new TextEncoder().encode("probe"),
+        });
+        assert.equal(
+          await page.evaluate(
+            () => document.getElementById("file")?.files?.length ?? 0,
+          ),
+          1,
+        );
+        await page.locator("#file").setInputFiles([]);
+        assert.equal(
+          await page.evaluate(
+            () => document.getElementById("file")?.files?.length ?? 0,
+          ),
+          0,
+        );
+      });
+    },
+    { timeout: 30_000 },
+  );
+
+  test(
+    "modifiers and the touchscreen dispatch trusted input",
+    async () => {
+      await withPage(async (page) => {
+        await page.goto(`${live.baseUrl}${FEATURES_PATH}`);
+        await page
+          .getByRole("button", { name: "Shift" })
+          .click({ modifiers: ["Shift"] });
+        assert.equal(await page.evaluate(() => window.__shift), true);
+        await page.touchscreen.tap(10, 10);
+        assert.equal(await page.evaluate(() => window.__touch), true);
+      });
+    },
+    { timeout: 30_000 },
+  );
+
+  test(
+    "ariaSnapshot describes the page and a locator",
+    async () => {
+      await withPage(async (page) => {
+        await page.goto(`${live.baseUrl}${FEATURES_PATH}`);
+        assert.ok((await page.ariaSnapshot()).includes('- button "Shift"'));
+        assert.equal(
+          await page.getByRole("button", { name: "Shift" }).ariaSnapshot(),
+          '- button "Shift"',
+        );
+      });
+    },
+    { timeout: 30_000 },
+  );
+
+  test(
+    "screenshots support jpeg, full page and clip",
+    async () => {
+      await withPage(async (page) => {
+        await page.setViewportSize({ width: 640, height: 480 });
+        await page.goto(`${live.baseUrl}${FEATURES_PATH}`);
+        const jpeg = await page.screenshot({ type: "jpeg", quality: 50 });
+        assert.deepEqual(Array.from(jpeg.slice(0, 2)), [0xff, 0xd8]);
+        const full = await page.screenshot({ fullPage: true });
+        assert.ok(readPng(full).height > 480);
+        const clip = await page.screenshot({
+          clip: { x: 0, y: 0, width: 40, height: 50 },
+        });
+        assert.deepEqual(readPng(clip), { width: 40, height: 50 });
+      });
+    },
+    { timeout: 30_000 },
+  );
+
+  test(
+    "role locators fill, check, select and screenshot through engine handles",
+    async () => {
+      await withPage(async (page) => {
+        await page.goto(`${live.baseUrl}${FEATURES_PATH}`);
+        await page.getByRole("textbox", { name: "Name" }).fill("Ada");
+        assert.equal(await page.locator("#name").inputValue(), "Ada");
+        await page.getByRole("checkbox").check();
+        assert.equal(await page.locator("#agree").isChecked(), true);
+        assert.deepEqual(await page.getByRole("combobox").selectOption("b"), ["b"]);
+        assert.equal(await page.locator("#choice").inputValue(), "b");
+        assert.ok(
+          (await page.getByRole("button", { name: "Shift" }).screenshot()) instanceof
+            Uint8Array,
+        );
+      });
+    },
+    { timeout: 30_000 },
+  );
+
+  test(
+    "addInitScript accepts content, a path and a disposable",
+    async () => {
+      await withPage(async (page) => {
+        await page.addInitScript({ content: "window.__content = 1" });
+        const disposable = await page.addInitScript(() => {
+          window.__disposed = 1;
+        });
+        await disposable.dispose();
+        const initPath = join(tmpdir(), `tb-init-${Date.now()}.js`);
+        await writeFile(initPath, "window.__fromPath = 1");
+        try {
+          await page.addInitScript({ path: initPath });
+          await page.goto(`${live.baseUrl}${FEATURES_PATH}`);
+          const values = await page.evaluate(() => [
+            window.__content,
+            window.__fromPath,
+            window.__disposed,
+          ]);
+          assert.deepEqual(values, [1, 1, null]);
+        } finally {
+          await rm(initPath);
         }
       });
     },

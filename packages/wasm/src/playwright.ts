@@ -6,8 +6,17 @@ import type {
   NavigationOptions,
   TinyBrowser,
 } from "./driver.js";
-import { encodePng } from "./png.js";
-import type { PngClip } from "./png.js";
+import {
+  ariaSnapshot,
+  axFlag,
+  axIntegerProperty,
+  axNodeText,
+  axTristate,
+  handleKey,
+  matchesTextSpec,
+  normalizeRole,
+  sameHandle,
+} from "./playwright-ax.js";
 import { mapKeyToWebDriver, parseKeyChord } from "./playwright-keys.js";
 import {
   compileLocatorScript,
@@ -21,14 +30,25 @@ import type {
   RoleStepOptions,
   TextMatchSpec,
 } from "./playwright-selectors.js";
+import { DomNodeError } from "./types.js";
 import type {
+  AxNode,
+  ContentSize,
   FetchHeader,
+  FrameEvent,
+  FrameInfo,
   NavigationResponse,
   NavigationResult,
+  NodeHandle,
+  NodeState,
+  PromptOutcome,
   SameSitePolicy,
+  ScreenshotClip,
+  ScreenshotRequest,
   StepResult,
   StorageCookie,
   StorageState,
+  UploadFile,
   WaitUntil,
 } from "./types.js";
 
@@ -148,6 +168,7 @@ export interface CreatePlaywrightOptions {
   defaultNavigationTimeoutMs?: number;
   testIdAttribute?: string;
   defaultViewport?: ViewportSize | null;
+  readFile?: (path: string) => Promise<string>;
 }
 
 export interface PlaywrightContextOptions {
@@ -162,10 +183,18 @@ export interface PlaywrightGotoOptions {
   signal?: AbortSignal;
 }
 
+export type PlaywrightModifier =
+  | "Alt"
+  | "Control"
+  | "ControlOrMeta"
+  | "Meta"
+  | "Shift";
+
 export interface PlaywrightActionOptions {
   timeout?: number;
   force?: boolean;
   signal?: AbortSignal;
+  modifiers?: readonly PlaywrightModifier[];
 }
 
 export interface PlaywrightClickOptions extends PlaywrightActionOptions {
@@ -180,7 +209,12 @@ export interface PlaywrightWaitForOptions {
 }
 
 export interface PlaywrightScreenshotOptions {
-  clip?: PngClip;
+  type?: "png" | "jpeg";
+  quality?: number;
+  clip?: ScreenshotClip;
+  fullPage?: boolean;
+  omitBackground?: boolean;
+  timeout?: number;
 }
 
 export interface PlaywrightRoleOptions {
@@ -192,6 +226,35 @@ export interface PlaywrightRoleOptions {
   pressed?: boolean;
   expanded?: boolean;
   level?: number;
+  includeHidden?: boolean;
+}
+
+export interface FilePayload {
+  name: string;
+  mimeType: string;
+  buffer: Uint8Array;
+  lastModified?: number;
+}
+
+export type FilePayloads = FilePayload | readonly FilePayload[] | readonly [];
+
+export interface PlaywrightKeyboardOptions {
+  modifiers?: readonly PlaywrightModifier[];
+  delay?: number;
+}
+
+export interface PlaywrightMouseOptions {
+  button?: "left" | "middle" | "right";
+  modifiers?: readonly PlaywrightModifier[];
+}
+
+export interface PlaywrightInitScript {
+  path?: string;
+  content?: string;
+}
+
+export interface PlaywrightDisposable {
+  dispose(): Promise<void>;
 }
 
 export interface PlaywrightTextOptions {
@@ -290,6 +353,52 @@ function serializeInitScript(
 ): string {
   if (typeof script === "string") return script;
   return `(${script.toString()})(${JSON.stringify(arg)})`;
+}
+
+async function initScriptSource(
+  script: string | ((arg?: unknown) => unknown) | PlaywrightInitScript,
+  arg: unknown,
+  readFile: ((path: string) => Promise<string>) | undefined,
+): Promise<string> {
+  if (typeof script === "string" || typeof script === "function") {
+    return serializeInitScript(script, arg);
+  }
+  if (script.content !== undefined) return script.content;
+  if (script.path !== undefined) {
+    if (readFile === undefined) {
+      throw new PlaywrightError(
+        "addInitScript({ path }) requires a readFile option",
+      );
+    }
+    return readFile(script.path);
+  }
+  throw new PlaywrightError(
+    "Either path or content property must be present",
+  );
+}
+
+function bindingKey(name: string): string {
+  return `__tb_binding_${name}`;
+}
+
+function toFetchHeaders(headers: Record<string, string>): FetchHeader[] {
+  return Object.entries(headers).map(([name, value]) => ({ name, value }));
+}
+
+function toUploadFiles(files: FilePayloads): UploadFile[] {
+  if (!Array.isArray(files)) {
+    return [toUploadFile(files as FilePayload)];
+  }
+  return (files as readonly FilePayload[]).map(toUploadFile);
+}
+
+function toUploadFile(file: FilePayload): UploadFile {
+  return {
+    name: file.name,
+    data: file.buffer,
+    mimeType: file.mimeType,
+    lastModified: BigInt(file.lastModified ?? Date.now()),
+  };
 }
 
 function cookieKey(cookie: StorageCookie): string {
@@ -661,7 +770,572 @@ function roleStepOptions(
   if (options?.pressed !== undefined) result.pressed = options.pressed;
   if (options?.expanded !== undefined) result.expanded = options.expanded;
   if (options?.level !== undefined) result.level = options.level;
+  if (options?.includeHidden !== undefined) {
+    result.includeHidden = options.includeHidden;
+  }
   return result;
+}
+
+function modifierMask(
+  modifiers: readonly PlaywrightModifier[] | undefined,
+): number {
+  let mask = 0;
+  for (const modifier of modifiers ?? []) {
+    switch (modifier) {
+      case "Alt":
+        mask |= 1;
+        break;
+      case "Control":
+      case "ControlOrMeta":
+        mask |= 2;
+        break;
+      case "Meta":
+        mask |= 4;
+        break;
+      case "Shift":
+        mask |= 8;
+        break;
+      default: {
+        const exhaustive: never = modifier;
+        return exhaustive;
+      }
+    }
+  }
+  return mask;
+}
+
+function delay(milliseconds: number): Promise<void> {
+  if (milliseconds <= 0) return Promise.resolve();
+  return new Promise((resolve) => setTimeout(resolve, milliseconds));
+}
+
+class RetryableLocatorError extends PlaywrightError {
+  readonly kind: string;
+
+  constructor(kind: string, message: string) {
+    super(message);
+    this.name = "RetryableLocatorError";
+    this.kind = kind;
+  }
+}
+
+function isRetryableDomError(error: unknown): boolean {
+  return (
+    error instanceof DomNodeError &&
+    (error.code === "stale" || error.code === "missing")
+  );
+}
+
+function dedupeHandles(handles: readonly NodeHandle[]): NodeHandle[] {
+  const seen = new Set<string>();
+  const result: NodeHandle[] = [];
+  for (const handle of handles) {
+    const key = handleKey(handle);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(handle);
+  }
+  return result;
+}
+
+function roleNodeMatches(
+  node: AxNode,
+  role: string,
+  options: RoleStepOptions | undefined,
+): boolean {
+  if (normalizeRole(node.role) !== normalizeRole(role)) return false;
+  if (node.ignored && options?.includeHidden !== true) return false;
+  if (
+    options?.name !== undefined &&
+    !matchesTextSpec(options.name, node.name ?? "")
+  ) {
+    return false;
+  }
+  if (
+    options?.level !== undefined &&
+    axIntegerProperty(node, "level") !== options.level
+  ) {
+    return false;
+  }
+  if (
+    options?.checked !== undefined &&
+    axTristate(node, "checked") !== (options.checked ? "true" : "false")
+  ) {
+    return false;
+  }
+  if (
+    options?.selected !== undefined &&
+    axTristate(node, "selected") !== (options.selected ? "true" : "false")
+  ) {
+    return false;
+  }
+  if (
+    options?.pressed !== undefined &&
+    axTristate(node, "pressed") !== (options.pressed ? "true" : "false")
+  ) {
+    return false;
+  }
+  if (
+    options?.expanded !== undefined &&
+    axTristate(node, "expanded") !== (options.expanded ? "true" : "false")
+  ) {
+    return false;
+  }
+  if (
+    options?.disabled !== undefined &&
+    axFlag(node, "disabled") !== options.disabled
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function roleHandles(
+  tab: BrowserTab,
+  scope: NodeHandle | undefined,
+  step: { role: string; options?: RoleStepOptions },
+): NodeHandle[] {
+  const tree = tab.axTree({
+    ...(scope === undefined ? {} : { root: scope }),
+    includeIgnored: step.options?.includeHidden ?? false,
+    includeText: false,
+    includeFrames: false,
+    maxNodes: 0,
+  });
+  const handles: NodeHandle[] = [];
+  for (const node of tree.nodes) {
+    if (scope !== undefined && sameHandle(node.handle, scope)) continue;
+    if (roleNodeMatches(node, step.role, step.options)) {
+      handles.push(node.handle);
+    }
+  }
+  return handles;
+}
+
+function nodeAttribute(
+  tab: BrowserTab,
+  handle: NodeHandle,
+  name: string,
+): string | undefined {
+  const lower = name.toLowerCase();
+  for (const [key, value] of tab.nodeAttributes(handle)) {
+    if (key.toLowerCase() === lower) return value;
+  }
+  return undefined;
+}
+
+function attributeHandles(
+  tab: BrowserTab,
+  scope: NodeHandle | undefined,
+  name: string,
+  spec: TextMatchSpec,
+): NodeHandle[] {
+  const handles: NodeHandle[] = [];
+  for (const handle of tab.querySelectorAll("*", scope)) {
+    const value = nodeAttribute(tab, handle, name);
+    if (value !== undefined && matchesTextSpec(spec, value)) {
+      handles.push(handle);
+    }
+  }
+  return handles;
+}
+
+function textHandles(
+  tab: BrowserTab,
+  scope: NodeHandle | undefined,
+  spec: TextMatchSpec,
+): NodeHandle[] {
+  const tree = tab.axTree({
+    ...(scope === undefined ? {} : { root: scope }),
+    includeIgnored: false,
+    includeText: true,
+    includeFrames: false,
+    maxNodes: 0,
+  });
+  const handles: NodeHandle[] = [];
+  for (const node of tree.nodes) {
+    if (normalizeRole(node.role) !== "statictext") continue;
+    if (!matchesTextSpec(spec, node.name ?? "")) continue;
+    if (node.parent === undefined) continue;
+    handles.push(node.parent);
+  }
+  return handles;
+}
+
+const LABEL_ROLES: ReadonlySet<string> = new Set<string>([
+  "textbox",
+  "searchbox",
+  "combobox",
+  "listbox",
+  "checkbox",
+  "radio",
+  "spinbutton",
+  "slider",
+  "meter",
+  "progressbar",
+  "output",
+  "button",
+]);
+
+function labelHandles(
+  tab: BrowserTab,
+  scope: NodeHandle | undefined,
+  spec: TextMatchSpec,
+): NodeHandle[] {
+  const tree = tab.axTree({
+    ...(scope === undefined ? {} : { root: scope }),
+    includeIgnored: false,
+    includeText: false,
+    includeFrames: false,
+    maxNodes: 0,
+  });
+  const handles: NodeHandle[] = [];
+  for (const node of tree.nodes) {
+    if (scope !== undefined && sameHandle(node.handle, scope)) continue;
+    const role = normalizeRole(node.role);
+    if (!LABEL_ROLES.has(role)) continue;
+    if (
+      role === "button" &&
+      nodeAttribute(tab, node.handle, "aria-label") === undefined &&
+      nodeAttribute(tab, node.handle, "aria-labelledby") === undefined
+    ) {
+      continue;
+    }
+    if (matchesTextSpec(spec, node.name ?? "")) handles.push(node.handle);
+  }
+  return handles;
+}
+
+function subtreeText(tab: BrowserTab, handle: NodeHandle): string {
+  const tree = tab.axTree({
+    root: handle,
+    includeIgnored: true,
+    includeText: true,
+    includeFrames: false,
+    maxNodes: 0,
+  });
+  return axNodeText(
+    tree.nodes.filter(
+      (node) => node.role === "StaticText" && !sameHandle(node.handle, handle),
+    ),
+  );
+}
+
+function handleMatchesFilter(
+  tab: BrowserTab,
+  handle: NodeHandle,
+  options: FilterStepOptions,
+): boolean {
+  const text = subtreeText(tab, handle);
+  if (options.hasText !== undefined && !matchesTextSpec(options.hasText, text)) {
+    return false;
+  }
+  if (
+    options.hasNotText !== undefined &&
+    matchesTextSpec(options.hasNotText, text)
+  ) {
+    return false;
+  }
+  if (
+    options.has !== undefined &&
+    resolveHandleSteps(tab, options.has, [handle]).length === 0
+  ) {
+    return false;
+  }
+  if (
+    options.hasNot !== undefined &&
+    resolveHandleSteps(tab, options.hasNot, [handle]).length > 0
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function resolveHandleSteps(
+  tab: BrowserTab,
+  steps: readonly LocatorStep[],
+  initial: Array<NodeHandle | undefined>,
+): NodeHandle[] {
+  let current: Array<NodeHandle | undefined> = [...initial];
+  for (const step of steps) {
+    switch (step.kind) {
+      case "css":
+        current = dedupeHandles(
+          current.flatMap((scope) => tab.querySelectorAll(step.selector, scope)),
+        );
+        break;
+      case "role":
+        current = dedupeHandles(
+          current.flatMap((scope) => roleHandles(tab, scope, step)),
+        );
+        break;
+      case "testid":
+        current = dedupeHandles(
+          current.flatMap((scope) =>
+            attributeHandles(tab, scope, step.attribute, step.testId),
+          ),
+        );
+        break;
+      case "placeholder":
+        current = dedupeHandles(
+          current.flatMap((scope) =>
+            attributeHandles(tab, scope, "placeholder", step.text),
+          ),
+        );
+        break;
+      case "alt":
+        current = dedupeHandles(
+          current.flatMap((scope) =>
+            attributeHandles(tab, scope, "alt", step.text),
+          ),
+        );
+        break;
+      case "title":
+        current = dedupeHandles(
+          current.flatMap((scope) =>
+            attributeHandles(tab, scope, "title", step.text),
+          ),
+        );
+        break;
+      case "text":
+        current = dedupeHandles(
+          current.flatMap((scope) => textHandles(tab, scope, step.text)),
+        );
+        break;
+      case "label":
+        current = dedupeHandles(
+          current.flatMap((scope) => labelHandles(tab, scope, step.text)),
+        );
+        break;
+      case "nth": {
+        const index = step.index < 0 ? current.length + step.index : step.index;
+        const selected = current[index];
+        current = selected === undefined ? [] : [selected];
+        break;
+      }
+      case "filter":
+        current = current.filter(
+          (handle): handle is NodeHandle =>
+            handle !== undefined &&
+            handleMatchesFilter(tab, handle, step.options),
+        );
+        break;
+      default: {
+        const exhaustive: never = step;
+        return exhaustive;
+      }
+    }
+    if (current.length === 0) return [];
+  }
+  return dedupeHandles(
+    current.filter((handle): handle is NodeHandle => handle !== undefined),
+  );
+}
+
+interface RemoteConsoleArg {
+  type?: string;
+  value?: unknown;
+  className?: string;
+  description?: string;
+  unserializableValue?: string;
+}
+
+function consoleArgText(argument: RemoteConsoleArg): string {
+  switch (argument.type) {
+    case "string":
+      return typeof argument.value === "string" ? argument.value : "";
+    case "number":
+    case "boolean":
+    case "bigint":
+    case "undefined":
+    case "null":
+      return String(argument.value);
+    case "object":
+      return argument.className ?? "Object";
+    case "function":
+      return argument.description ?? "function";
+    default:
+      if (argument.unserializableValue !== undefined) {
+        return argument.unserializableValue;
+      }
+      return typeof argument.value === "string"
+        ? argument.value
+        : JSON.stringify(argument.value ?? "");
+  }
+}
+
+export class ConsoleMessageArg {
+  readonly #raw: RemoteConsoleArg;
+
+  constructor(raw: RemoteConsoleArg) {
+    this.#raw = raw;
+  }
+
+  jsonValue(): unknown {
+    return this.#raw.value;
+  }
+
+  toString(): string {
+    return consoleArgText(this.#raw);
+  }
+}
+
+export class ConsoleMessage {
+  readonly #type: string;
+  readonly #text: string;
+  readonly #args: ConsoleMessageArg[];
+  readonly #page: PlaywrightPage;
+
+  constructor(
+    type: string,
+    serialized: string,
+    page: PlaywrightPage,
+  ) {
+    this.#type = type;
+    this.#page = page;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(serialized);
+    } catch {
+      parsed = undefined;
+    }
+    if (!Array.isArray(parsed)) {
+      this.#args = [];
+      this.#text = serialized;
+      return;
+    }
+    this.#args = parsed.map(
+      (entry: unknown) =>
+        new ConsoleMessageArg(
+          typeof entry === "object" && entry !== null
+            ? (entry as RemoteConsoleArg)
+            : { value: entry },
+        ),
+    );
+    this.#text = this.#args.map((argument) => argument.toString()).join(" ");
+  }
+
+  type(): string {
+    return this.#type;
+  }
+
+  text(): string {
+    return this.#text;
+  }
+
+  args(): ConsoleMessageArg[] {
+    return [...this.#args];
+  }
+
+  page(): PlaywrightPage {
+    return this.#page;
+  }
+}
+
+export class PlaywrightDialog {
+  readonly #kind: "alert" | "confirm" | "prompt";
+  readonly #message: string;
+  readonly #defaultValue: string;
+  #outcome: PromptOutcome | undefined;
+
+  constructor(
+    kind: "alert" | "confirm" | "prompt",
+    message: string,
+    defaultValue: string,
+  ) {
+    this.#kind = kind;
+    this.#message = message;
+    this.#defaultValue = defaultValue;
+  }
+
+  type(): "alert" | "confirm" | "prompt" {
+    return this.#kind;
+  }
+
+  message(): string {
+    return this.#message;
+  }
+
+  defaultValue(): string {
+    return this.#defaultValue;
+  }
+
+  async accept(promptText?: string): Promise<void> {
+    const value =
+      this.#kind === "alert"
+        ? undefined
+        : this.#kind === "confirm"
+          ? ""
+          : (promptText ?? this.#defaultValue);
+    this.#outcome = { tag: "accepted", val: value };
+  }
+
+  async dismiss(): Promise<void> {
+    this.#outcome = { tag: "dismissed" };
+  }
+
+  outcome(): PromptOutcome | undefined {
+    return this.#outcome;
+  }
+}
+
+type Listener<Argument> = (argument: Argument) => void;
+
+class Emitter<Events extends object> {
+  readonly #listeners = new Map<keyof Events, Set<Listener<never>>>();
+
+  on<Name extends keyof Events>(
+    event: Name,
+    listener: Listener<Events[Name]>,
+  ): this {
+    let listeners = this.#listeners.get(event);
+    if (listeners === undefined) {
+      listeners = new Set();
+      this.#listeners.set(event, listeners);
+    }
+    listeners.add(listener as Listener<never>);
+    return this;
+  }
+
+  once<Name extends keyof Events>(
+    event: Name,
+    listener: Listener<Events[Name]>,
+  ): this {
+    const wrapper = (argument: Events[Name]): void => {
+      this.off(event, wrapper);
+      listener(argument);
+    };
+    return this.on(event, wrapper);
+  }
+
+  off<Name extends keyof Events>(
+    event: Name,
+    listener: Listener<Events[Name]>,
+  ): this {
+    this.#listeners.get(event)?.delete(listener as Listener<never>);
+    return this;
+  }
+
+  removeAllListeners(event?: keyof Events): this {
+    if (event === undefined) this.#listeners.clear();
+    else this.#listeners.delete(event);
+    return this;
+  }
+
+  listenerCount(event: keyof Events): number {
+    return this.#listeners.get(event)?.size ?? 0;
+  }
+
+  protected emit<Name extends keyof Events>(
+    event: Name,
+    argument: Events[Name],
+  ): void {
+    const listeners = this.#listeners.get(event);
+    if (listeners === undefined) return;
+    for (const listener of [...listeners]) {
+      (listener as Listener<Events[Name]>)(argument);
+    }
+  }
 }
 
 function urlMatches(
@@ -699,6 +1373,7 @@ export class PlaywrightBrowser {
   readonly #defaultNavigationTimeoutMs: number;
   readonly #testIdAttribute: string;
   readonly #defaultViewport: ViewportSize | null;
+  readonly #readFile: ((path: string) => Promise<string>) | undefined;
   readonly #contexts = new Set<PlaywrightContext>();
   #closed = false;
 
@@ -715,6 +1390,7 @@ export class PlaywrightBrowser {
         : options.defaultViewport === null
           ? null
           : { ...options.defaultViewport };
+    this.#readFile = options.readFile;
   }
 
   async newContext(
@@ -775,6 +1451,7 @@ export class PlaywrightBrowser {
       onClose: () => {
         this.#contexts.delete(context);
       },
+      ...(this.#readFile === undefined ? {} : { readFile: this.#readFile }),
     });
     this.#contexts.add(context);
     return context;
@@ -788,7 +1465,12 @@ export function createPlaywright(
   return new PlaywrightBrowser(engine, options);
 }
 
-export class PlaywrightContext {
+export interface ContextEventMap {
+  page: PlaywrightPage;
+  close: PlaywrightContext;
+}
+
+export class PlaywrightContext extends Emitter<ContextEventMap> {
   readonly raw: BrowserContext;
   readonly #defaultTimeoutMs: number;
   readonly #defaultNavigationTimeoutMs: number;
@@ -796,7 +1478,10 @@ export class PlaywrightContext {
   readonly #viewport: ViewportSize | null;
   readonly #closeWhenEmpty: boolean;
   readonly #onClose: () => void;
+  readonly #readFile: ((path: string) => Promise<string>) | undefined;
   readonly #pages = new Set<PlaywrightPage>();
+  readonly #windows = new Map<bigint, PlaywrightPage>();
+  #extraHeaders: FetchHeader[] = [];
   #closed = false;
 
   constructor(
@@ -808,8 +1493,10 @@ export class PlaywrightContext {
       viewport: ViewportSize | null;
       closeWhenEmpty: boolean;
       onClose: () => void;
+      readFile?: (path: string) => Promise<string>;
     },
   ) {
+    super();
     this.raw = raw;
     this.#defaultTimeoutMs = init.defaultTimeoutMs;
     this.#defaultNavigationTimeoutMs = init.defaultNavigationTimeoutMs;
@@ -817,34 +1504,80 @@ export class PlaywrightContext {
     this.#viewport = init.viewport === null ? null : { ...init.viewport };
     this.#closeWhenEmpty = init.closeWhenEmpty;
     this.#onClose = init.onClose;
+    this.#readFile = init.readFile;
   }
 
   async newPage(): Promise<PlaywrightPage> {
     this.#assertOpen();
     const rawTab = this.raw.openTab("about:blank", "");
-    if (this.#viewport !== null) {
-      rawTab.setViewport(this.#viewport.width, this.#viewport.height);
-    }
-    let page: PlaywrightPage;
-    page = new PlaywrightPage(rawTab, {
-      context: this,
-      defaultTimeoutMs: this.#defaultTimeoutMs,
-      defaultNavigationTimeoutMs: this.#defaultNavigationTimeoutMs,
-      testIdAttribute: this.#testIdAttribute,
-      viewport: this.#viewport === null ? null : { ...this.#viewport },
-      onClose: () => {
-        this.#pages.delete(page);
-        if (this.#closeWhenEmpty && this.#pages.size === 0) {
-          void this.close();
-        }
-      },
-    });
-    this.#pages.add(page);
-    return page;
+    return this.#createPage(rawTab, null);
   }
 
   pages(): PlaywrightPage[] {
+    this.materializeOpenedTabs();
+    this.drainClosedTabs();
     return [...this.#pages].filter((page) => !page.isClosed());
+  }
+
+  async setExtraHTTPHeaders(headers: Record<string, string>): Promise<void> {
+    this.#assertOpen();
+    this.#extraHeaders = toFetchHeaders(headers);
+    for (const page of this.#pages) {
+      page.raw.setExtraHeaders(this.#extraHeaders);
+    }
+  }
+
+  override on<Name extends keyof ContextEventMap>(
+    event: Name,
+    listener: Listener<ContextEventMap[Name]>,
+  ): this {
+    return super.on(event, listener);
+  }
+
+  override once<Name extends keyof ContextEventMap>(
+    event: Name,
+    listener: Listener<ContextEventMap[Name]>,
+  ): this {
+    return super.once(event, listener);
+  }
+
+  override off<Name extends keyof ContextEventMap>(
+    event: Name,
+    listener: Listener<ContextEventMap[Name]>,
+  ): this {
+    return super.off(event, listener);
+  }
+
+  waitForEvent<Name extends keyof ContextEventMap>(
+    event: Name,
+    options: { timeout?: number; predicate?: (argument: ContextEventMap[Name]) => boolean } = {},
+  ): Promise<ContextEventMap[Name]> {
+    const timeoutMs = options.timeout ?? this.#defaultTimeoutMs;
+    return new Promise<ContextEventMap[Name]>((resolve, reject) => {
+      let settled = false;
+      const cleanup = (): void => {
+        this.off(event, listener);
+        clearTimeout(timer);
+      };
+      const listener = (argument: ContextEventMap[Name]): void => {
+        if (settled) return;
+        if (options.predicate !== undefined && !options.predicate(argument)) return;
+        settled = true;
+        cleanup();
+        resolve(argument);
+      };
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(
+          new PlaywrightTimeoutError(
+            `context.waitForEvent(${String(event)}) timed out after ${timeoutMs}ms`,
+          ),
+        );
+      }, timeoutMs);
+      this.on(event, listener);
+    });
   }
 
   async cookies(urls?: string | readonly string[]): Promise<StorageCookie[]> {
@@ -888,11 +1621,17 @@ export class PlaywrightContext {
   }
 
   async addInitScript(
-    script: string | ((arg?: unknown) => unknown),
+    script: string | ((arg?: unknown) => unknown) | PlaywrightInitScript,
     arg?: unknown,
-  ): Promise<void> {
+  ): Promise<PlaywrightDisposable> {
     this.#assertOpen();
-    this.raw.addInitScript(serializeInitScript(script, arg));
+    const source = await initScriptSource(script, arg, this.#readFile);
+    const id = this.raw.addInitScript(source);
+    return {
+      dispose: async (): Promise<void> => {
+        if (!this.isClosed()) this.raw.removeInitScript(id);
+      },
+    };
   }
 
   isClosed(): boolean {
@@ -904,8 +1643,83 @@ export class PlaywrightContext {
     this.#closed = true;
     for (const page of [...this.#pages]) await page.close();
     this.#pages.clear();
+    this.#windows.clear();
     this.raw.dispose();
+    this.emit("close", this);
     this.#onClose();
+  }
+
+  materializeOpenedTabs(): void {
+    if (this.isClosed()) return;
+    let opened;
+    try {
+      opened = this.raw.takeOpenedTabs();
+    } catch {
+      return;
+    }
+    for (const entry of opened) {
+      const opener =
+        entry.opener === undefined
+          ? null
+          : (this.#windows.get(entry.opener) ?? null);
+      const page = this.#createPage(entry.tab, opener);
+      if (opener !== null) opener.emitPopup(page);
+    }
+  }
+
+  drainClosedTabs(): void {
+    if (this.isClosed()) return;
+    let closed: bigint[];
+    try {
+      closed = this.raw.takeClosedTabs();
+    } catch {
+      return;
+    }
+    for (const id of closed) {
+      const page = this.#windows.get(id);
+      if (page === undefined) continue;
+      page.markClosed();
+    }
+  }
+
+  registerPage(page: PlaywrightPage, windowId: bigint | null): void {
+    this.#pages.add(page);
+    if (windowId !== null) this.#windows.set(windowId, page);
+    this.emit("page", page);
+  }
+
+  forgetPage(page: PlaywrightPage): void {
+    this.#pages.delete(page);
+    for (const [windowId, candidate] of this.#windows) {
+      if (candidate === page) this.#windows.delete(windowId);
+    }
+    if (this.#closeWhenEmpty && this.#pages.size === 0) void this.close();
+  }
+
+  #createPage(rawTab: BrowserTab, opener: PlaywrightPage | null): PlaywrightPage {
+    if (this.#viewport !== null) {
+      rawTab.setViewport(this.#viewport.width, this.#viewport.height);
+    }
+    if (this.#extraHeaders.length > 0) {
+      rawTab.setExtraHeaders(this.#extraHeaders);
+    }
+    const page = new PlaywrightPage(rawTab, {
+      context: this,
+      defaultTimeoutMs: this.#defaultTimeoutMs,
+      defaultNavigationTimeoutMs: this.#defaultNavigationTimeoutMs,
+      testIdAttribute: this.#testIdAttribute,
+      viewport: this.#viewport === null ? null : { ...this.#viewport },
+      opener,
+      ...(this.#readFile === undefined ? {} : { readFile: this.#readFile }),
+    });
+    let windowId: bigint | null = null;
+    try {
+      windowId = rawTab.windowId();
+    } catch {
+      windowId = null;
+    }
+    this.registerPage(page, windowId);
+    return page;
   }
 
   #assertOpen(): void {
@@ -913,13 +1727,139 @@ export class PlaywrightContext {
   }
 }
 
-export class PlaywrightPage {
+export interface BindingSource {
+  context: PlaywrightContext;
+  page: PlaywrightPage;
+  frame: PlaywrightFrame;
+}
+
+export interface PageEventMap {
+  close: PlaywrightPage;
+  console: ConsoleMessage;
+  dialog: PlaywrightDialog;
+  domcontentloaded: PlaywrightPage;
+  frameattached: PlaywrightFrame;
+  framedetached: PlaywrightFrame;
+  load: PlaywrightPage;
+  pageerror: Error;
+  popup: PlaywrightPage;
+}
+
+export interface PlaywrightFrameOptions {
+  parent?: bigint;
+  url: string;
+}
+
+export class PlaywrightFrame {
+  readonly #page: PlaywrightPage;
+  readonly #id: bigint;
+  #parent: bigint | undefined;
+  #url: string;
+  #detached = false;
+
+  constructor(page: PlaywrightPage, id: bigint) {
+    this.#page = page;
+    this.#id = id;
+    this.#url = "about:blank";
+  }
+
+  update(options: PlaywrightFrameOptions): void {
+    this.#parent = options.parent;
+    this.#url = options.url;
+  }
+
+  id(): bigint {
+    return this.#id;
+  }
+
+  page(): PlaywrightPage {
+    return this.#page;
+  }
+
+  url(): string {
+    return this.#url;
+  }
+
+  name(): string {
+    return "";
+  }
+
+  isDetached(): boolean {
+    return this.#detached || this.#page.isClosed();
+  }
+
+  detach(): void {
+    this.#detached = true;
+  }
+
+  parentFrame(): PlaywrightFrame | null {
+    if (this.#parent === undefined) return null;
+    return this.#page.frameById(this.#parent);
+  }
+
+  childFrames(): PlaywrightFrame[] {
+    return this.#page
+      .frames()
+      .filter((frame) => frame.#parent === this.#id && frame !== this);
+  }
+
+  async evaluate<R, Arg = undefined>(
+    fn: string | ((arg: Arg) => R | Promise<R>),
+    arg?: Arg,
+  ): Promise<R> {
+    return this.#page.evaluateInFrame(this.#id, fn, arg, this.#page.defaultTimeoutMs());
+  }
+
+  async content(): Promise<string> {
+    return this.evaluate(() =>
+      document.documentElement ? document.documentElement.outerHTML : "",
+    );
+  }
+
+  async title(): Promise<string> {
+    return this.evaluate(() => document.title);
+  }
+
+  locator(selector: string): PlaywrightLocator {
+    return this.#page.frameLocator(this, selector);
+  }
+}
+
+export class PlaywrightTouchscreen {
+  readonly #raw: BrowserTab;
+
+  constructor(raw: BrowserTab) {
+    this.#raw = raw;
+  }
+
+  async tap(x: number, y: number): Promise<void> {
+    this.#raw.dispatchInput({
+      tag: "touch-start",
+      val: { x, y, button: 0 },
+    });
+    this.#raw.dispatchInput({
+      tag: "touch-end",
+      val: { x, y, button: 0 },
+    });
+    this.#raw.step();
+  }
+}
+
+export class PlaywrightPage extends Emitter<PageEventMap> {
   readonly raw: BrowserTab;
   readonly keyboard: PlaywrightKeyboard;
   readonly mouse: PlaywrightMouse;
+  readonly touchscreen: PlaywrightTouchscreen;
   readonly #context: PlaywrightContext;
   readonly #testIdAttribute: string;
-  readonly #onClose: () => void;
+  readonly #readFile: ((path: string) => Promise<string>) | undefined;
+  readonly #opener: PlaywrightPage | null;
+  readonly #bindings = new Map<
+    string,
+    (source: BindingSource, args: unknown[]) => unknown
+  >();
+  readonly #registeredBindings = new Set<string>();
+  readonly #frames = new Map<bigint, PlaywrightFrame>();
   #defaultTimeoutMs: number;
   #defaultNavigationTimeoutMs: number;
   #viewport: ViewportSize | null;
@@ -933,22 +1873,37 @@ export class PlaywrightPage {
       defaultNavigationTimeoutMs: number;
       testIdAttribute: string;
       viewport: ViewportSize | null;
-      onClose: () => void;
+      opener: PlaywrightPage | null;
+      readFile?: (path: string) => Promise<string>;
     },
   ) {
+    super();
     this.raw = raw;
     this.#context = init.context;
     this.#defaultTimeoutMs = init.defaultTimeoutMs;
     this.#defaultNavigationTimeoutMs = init.defaultNavigationTimeoutMs;
     this.#testIdAttribute = init.testIdAttribute;
     this.#viewport = init.viewport === null ? null : { ...init.viewport };
-    this.#onClose = init.onClose;
+    this.#readFile = init.readFile;
+    this.#opener = init.opener;
     this.keyboard = new PlaywrightKeyboard(raw);
     this.mouse = new PlaywrightMouse(raw);
+    this.touchscreen = new PlaywrightTouchscreen(raw);
+    raw.setEventListener((event) => this.#handleEvent(event));
+    raw.setPromptHandler((request) => this.#handlePrompt(request));
+    this.#syncFrames(false);
   }
 
   context(): PlaywrightContext {
     return this.#context;
+  }
+
+  opener(): PlaywrightPage | null {
+    return this.#opener;
+  }
+
+  emitPopup(page: PlaywrightPage): void {
+    this.emit("popup", page);
   }
 
   setDefaultTimeout(timeoutMs: number): void {
@@ -988,12 +1943,44 @@ export class PlaywrightPage {
     this.raw.setViewport(viewport.width, viewport.height);
   }
 
+  async setExtraHTTPHeaders(headers: Record<string, string>): Promise<void> {
+    return this.#context.setExtraHTTPHeaders(headers);
+  }
+
   async addInitScript(
-    script: string | ((arg?: unknown) => unknown),
+    script: string | ((arg?: unknown) => unknown) | PlaywrightInitScript,
     arg?: unknown,
+  ): Promise<PlaywrightDisposable> {
+    this.#assertOpen();
+    const source = await initScriptSource(script, arg, this.#readFile);
+    const id = this.raw.addInitScript(source);
+    return {
+      dispose: async (): Promise<void> => {
+        if (!this.isClosed()) this.raw.removeInitScript(id);
+      },
+    };
+  }
+
+  async exposeBinding(
+    name: string,
+    callback: (source: BindingSource, ...args: unknown[]) => unknown,
+    options: { handle?: boolean } = {},
   ): Promise<void> {
     this.#assertOpen();
-    this.raw.addInitScript(serializeInitScript(script, arg));
+    void options;
+    this.#bindings.set(bindingKey(name), (source, args) =>
+      callback(source, ...args),
+    );
+    this.#registerBinding(name);
+  }
+
+  async exposeFunction(
+    name: string,
+    callback: (...args: unknown[]) => unknown,
+  ): Promise<void> {
+    this.#assertOpen();
+    this.#bindings.set(bindingKey(name), (_source, args) => callback(...args));
+    this.#registerBinding(name);
   }
 
   async goto(
@@ -1171,7 +2158,7 @@ export class PlaywrightPage {
           `waitForFunction timed out after ${timeoutMs}ms`,
         );
       }
-      const value = await this.#evaluate(fn, arg, Math.max(1, remaining));
+      const value = await this.#evaluate(0n, fn, arg, Math.max(1, remaining));
       if (value) return value;
       this.raw.step();
       await this.raw.waitForWake(
@@ -1194,11 +2181,93 @@ export class PlaywrightPage {
     }
   }
 
+  async waitForEvent<Name extends keyof PageEventMap>(
+    event: Name,
+    options: {
+      timeout?: number;
+      predicate?: (argument: PageEventMap[Name]) => boolean;
+    } = {},
+  ): Promise<PageEventMap[Name]> {
+    this.#assertOpen();
+    const timeoutMs = options.timeout ?? this.#defaultTimeoutMs;
+    return new Promise<PageEventMap[Name]>((resolve, reject) => {
+      let settled = false;
+      const deadline = nowMs() + timeoutMs;
+      const listener = (argument: PageEventMap[Name]): void => {
+        if (settled) return;
+        if (options.predicate !== undefined && !options.predicate(argument)) {
+          return;
+        }
+        settled = true;
+        this.off(event, listener);
+        resolve(argument);
+      };
+      this.on(event, listener);
+      const tick = async (): Promise<void> => {
+        while (!settled) {
+          if (this.isClosed()) {
+            settled = true;
+            this.off(event, listener);
+            reject(new PlaywrightError(`page.waitForEvent(${String(event)}): page is closed`));
+            return;
+          }
+          const remaining = deadline - nowMs();
+          if (remaining <= 0) {
+            settled = true;
+            this.off(event, listener);
+            reject(
+              new PlaywrightTimeoutError(
+                `page.waitForEvent(${String(event)}) timed out after ${timeoutMs}ms`,
+              ),
+            );
+            return;
+          }
+          this.raw.step();
+          if (event === "frameattached" || event === "framedetached") {
+            this.#syncFrames(true);
+          }
+          await this.raw.waitForWake(Math.min(remaining, AUTO_WAIT_INTERVAL_MS));
+        }
+      };
+      void tick();
+    });
+  }
+
+  override on<Name extends keyof PageEventMap>(
+    event: Name,
+    listener: Listener<PageEventMap[Name]>,
+  ): this {
+    return super.on(event, listener);
+  }
+
+  override once<Name extends keyof PageEventMap>(
+    event: Name,
+    listener: Listener<PageEventMap[Name]>,
+  ): this {
+    return super.once(event, listener);
+  }
+
+  override off<Name extends keyof PageEventMap>(
+    event: Name,
+    listener: Listener<PageEventMap[Name]>,
+  ): this {
+    return super.off(event, listener);
+  }
+
   async evaluate<R, Arg = undefined>(
     fn: string | ((arg: Arg) => R | Promise<R>),
     arg?: Arg,
   ): Promise<R> {
-    return this.#evaluate(fn, arg, this.#defaultTimeoutMs);
+    return this.#evaluate(0n, fn, arg, this.#defaultTimeoutMs);
+  }
+
+  evaluateInFrame<R, Arg = undefined>(
+    frameId: bigint,
+    fn: string | ((arg: Arg) => R | Promise<R>),
+    arg: Arg | undefined,
+    timeoutMs: number,
+  ): Promise<R> {
+    return this.#evaluate(frameId, fn, arg, timeoutMs);
   }
 
   async screenshot(
@@ -1206,8 +2275,109 @@ export class PlaywrightPage {
   ): Promise<Uint8Array> {
     this.#assertOpen();
     const viewport = this.#viewport ?? DEFAULT_VIEWPORT;
-    const frame = await this.raw.render(viewport.width, viewport.height);
-    return encodePng(frame.width, frame.height, frame.rgba, options?.clip);
+    let width = viewport.width;
+    let height = viewport.height;
+    if (options?.fullPage === true) {
+      const size: ContentSize = this.raw.contentSize(0n);
+      width = Math.max(width, Math.ceil(size.width));
+      height = Math.max(height, Math.ceil(size.height));
+    }
+    const format: ScreenshotRequest["format"] =
+      options?.type === "jpeg"
+        ? options.quality === undefined
+          ? { tag: "jpeg" }
+          : { tag: "jpeg", quality: options.quality }
+        : { tag: "png" };
+    const request: ScreenshotRequest = {
+      frame: 0n,
+      width,
+      height,
+      format,
+      omitBackground: options?.omitBackground ?? false,
+    };
+    if (options?.clip !== undefined) request.clip = options.clip;
+    return this.raw.screenshot(request);
+  }
+
+  async ariaSnapshot(): Promise<string> {
+    this.#assertOpen();
+    const tree = this.raw.axTree({
+      includeIgnored: false,
+      includeText: true,
+      includeFrames: false,
+      maxNodes: 0,
+    });
+    return ariaSnapshot(tree);
+  }
+
+  async setInputFiles(
+    selector: string,
+    files: FilePayloads,
+    options: { timeout?: number; noWaitAfter?: boolean; signal?: AbortSignal } = {},
+  ): Promise<void> {
+    this.#assertOpen();
+    void options;
+    this.raw.setFileInput(selector, toUploadFiles(files), false);
+    this.raw.step();
+  }
+
+  frames(): PlaywrightFrame[] {
+    if (this.isClosed()) return [...this.#frames.values()];
+    this.#syncFrames(false);
+    return [...this.#frames.values()].sort((left, right) =>
+      left.id() < right.id() ? -1 : left.id() > right.id() ? 1 : 0,
+    );
+  }
+
+  mainFrame(): PlaywrightFrame {
+    this.#syncFrames(false);
+    const main = this.#frames.get(0n);
+    if (main !== undefined) return main;
+    const first = this.#frames.values().next().value;
+    if (first === undefined) {
+      throw new PlaywrightError("page has no frames");
+    }
+    return first;
+  }
+
+  frame(
+    nameOrUrl:
+      | string
+      | RegExp
+      | { name?: string | RegExp; url?: string | RegExp },
+  ): PlaywrightFrame | null {
+    this.#syncFrames(false);
+    if (typeof nameOrUrl === "object" && !(nameOrUrl instanceof RegExp)) {
+      const urlSpec =
+        nameOrUrl.url === undefined ? undefined : toTextMatchSpec(nameOrUrl.url, true);
+      const nameSpec =
+        nameOrUrl.name === undefined
+          ? undefined
+          : toTextMatchSpec(nameOrUrl.name, true);
+      for (const frame of this.#frames.values()) {
+        if (urlSpec !== undefined && !matchesTextSpec(urlSpec, frame.url())) {
+          continue;
+        }
+        if (nameSpec !== undefined && !matchesTextSpec(nameSpec, frame.name())) {
+          continue;
+        }
+        return frame;
+      }
+      return null;
+    }
+    const spec = toTextMatchSpec(nameOrUrl, true);
+    for (const frame of this.#frames.values()) {
+      if (matchesTextSpec(spec, frame.url())) return frame;
+      if (typeof nameOrUrl === "string" && frame.name() === nameOrUrl) {
+        return frame;
+      }
+    }
+    return null;
+  }
+
+  frameById(id: bigint): PlaywrightFrame | null {
+    this.#syncFrames(false);
+    return this.#frames.get(id) ?? null;
   }
 
   locator(
@@ -1220,6 +2390,15 @@ export class PlaywrightPage {
       this.#testIdAttribute,
     );
     return options === undefined ? base : base.filter(options);
+  }
+
+  frameLocator(frame: PlaywrightFrame, selector: string): PlaywrightLocator {
+    return new PlaywrightLocator(
+      this,
+      parseSelector(selector),
+      this.#testIdAttribute,
+      frame.id(),
+    );
   }
 
   getByRole(
@@ -1385,13 +2564,188 @@ export class PlaywrightPage {
   }
 
   async close(): Promise<void> {
+    this.markClosed();
+  }
+
+  markClosed(): void {
     if (this.#closed) return;
     this.#closed = true;
-    this.raw.dispose();
-    this.#onClose();
+    try {
+      this.raw.setEventListener(null);
+      this.raw.dispose();
+    } catch {
+    }
+    this.emit("close", this);
+    this.#context.forgetPage(this);
+  }
+
+  #registerBinding(name: string): void {
+    if (this.#registeredBindings.has(name)) return;
+    this.#registeredBindings.add(name);
+    const internal = bindingKey(name);
+    this.raw.addBinding(internal);
+    const script = `(function () {
+  const name = ${JSON.stringify(name)};
+  const internal = ${JSON.stringify(internal)};
+  window[name] = function () {
+    const args = Array.prototype.slice.call(arguments);
+    return new Promise(function (resolve, reject) {
+      const slots = globalThis.__tbBindings || (globalThis.__tbBindings = Object.create(null));
+      globalThis.__tbBindingSequence = (globalThis.__tbBindingSequence || 0) + 1;
+      const id = String(globalThis.__tbBindingSequence);
+      slots[id] = { resolve: resolve, reject: reject };
+      window[internal](JSON.stringify({ id: id, args: args }));
+    });
+  };
+})();`;
+    this.raw.addInitScript(script);
+    try {
+      this.raw.eval(script);
+    } catch {
+    }
+  }
+
+  async #dispatchBinding(
+    name: string,
+    payload: string,
+    frame: bigint,
+  ): Promise<void> {
+    const binding = this.#bindings.get(name);
+    if (binding === undefined) return;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(payload);
+    } catch {
+      return;
+    }
+    if (!isRecord(parsed)) return;
+    const id = parsed.id;
+    const args = Array.isArray(parsed.args) ? parsed.args : [];
+    if (typeof id !== "string") return;
+    const source: BindingSource = {
+      context: this.#context,
+      page: this,
+      frame: this.#frames.get(frame) ?? this.mainFrame(),
+    };
+    const idLiteral = JSON.stringify(id);
+    try {
+      const result = await binding(source, args);
+      const literal =
+        result === undefined ? "undefined" : (JSON.stringify(result) ?? "undefined");
+      this.#evalBinding(frame, `slots[${idLiteral}].resolve(${literal});`);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.#evalBinding(
+        frame,
+        `slots[${idLiteral}].reject(new Error(${JSON.stringify(message)}));`,
+      );
+    }
+  }
+
+  #evalBinding(frame: bigint, body: string): void {
+    if (this.isClosed()) return;
+    try {
+      this.raw.evalIn(
+        frame,
+        `(function () {
+  const slots = globalThis.__tbBindings;
+  if (!slots) return;
+  try { ${body} } catch (error) { void error; }
+})();`,
+      );
+    } catch {
+    }
+  }
+
+  #handlePrompt(request: {
+    kind: "alert" | "confirm" | "prompt";
+    message: string;
+    defaultValue?: string;
+  }): PromptOutcome {
+    const dialog = new PlaywrightDialog(
+      request.kind,
+      request.message,
+      request.defaultValue ?? "",
+    );
+    if (this.listenerCount("dialog") > 0) {
+      this.emit("dialog", dialog);
+    }
+    return dialog.outcome() ?? { tag: "dismissed" };
+  }
+
+  #handleEvent(event: FrameEvent): void {
+    const type = event.event;
+    switch (type.tag) {
+      case "console": {
+        const [level, text] = type.val;
+        this.emit("console", new ConsoleMessage(level, text, this));
+        break;
+      }
+      case "exception-thrown": {
+        const error = new Error(type.val.text);
+        error.name = "Error";
+        this.emit("pageerror", error);
+        break;
+      }
+      case "binding":
+        void this.#dispatchBinding(type.val[0], type.val[1], event.frame);
+        break;
+      case "dom-content-loaded":
+        this.#syncFrames(true);
+        this.emit("domcontentloaded", this);
+        break;
+      case "load":
+        this.#syncFrames(true);
+        this.emit("load", this);
+        break;
+      case "navigated":
+        this.#syncFrames(true);
+        break;
+      case "frame-added":
+      case "frame-removed":
+        this.#syncFrames(true);
+        break;
+      case "window-opened":
+        this.#context.materializeOpenedTabs();
+        break;
+      default:
+        break;
+    }
+  }
+
+  #syncFrames(emitEvents: boolean): void {
+    if (this.isClosed()) return;
+    let infos: FrameInfo[];
+    try {
+      infos = this.raw.frames();
+    } catch {
+      return;
+    }
+    const seen = new Set<bigint>();
+    for (const info of infos) {
+      seen.add(info.id);
+      let frame = this.#frames.get(info.id);
+      if (frame === undefined) {
+        frame = new PlaywrightFrame(this, info.id);
+        this.#frames.set(info.id, frame);
+        if (emitEvents) this.emit("frameattached", frame);
+      }
+      frame.update(
+        info.parent === undefined
+          ? { url: info.url }
+          : { parent: info.parent, url: info.url },
+      );
+    }
+    for (const [id, frame] of [...this.#frames]) {
+      if (seen.has(id)) continue;
+      this.#frames.delete(id);
+      frame.detach();
+      if (emitEvents) this.emit("framedetached", frame);
+    }
   }
 
   async #evaluate<R, Arg>(
+    frameId: bigint,
     fn: string | ((arg: Arg) => R | Promise<R>),
     arg: Arg | undefined,
     timeoutMs: number,
@@ -1406,7 +2760,9 @@ export class PlaywrightPage {
         : `(${fn.toString()})(arg)`;
     const script = buildEvaluateScript(call, argLiteral, id);
     const budgetMs = Math.max(1, Math.ceil(timeoutMs));
-    const first = parseEvaluateOutcome(this.raw.evalBounded(script, budgetMs));
+    const first = parseEvaluateOutcome(
+      this.raw.evalBoundedIn(frameId, script, budgetMs),
+    );
     if (first.state === "done") return first.value as R;
     if (first.state === "error") throw evaluatePageError(first);
     const pollScript = buildEvaluatePollScript(id);
@@ -1414,7 +2770,7 @@ export class PlaywrightPage {
     try {
       for (;;) {
         const check = parseEvaluateOutcome(
-          this.raw.evalBounded(pollScript, budgetMs),
+          this.raw.evalBoundedIn(frameId, pollScript, budgetMs),
         );
         if (check.state === "done") return check.value as R;
         if (check.state === "error") throw evaluatePageError(check);
@@ -1431,7 +2787,7 @@ export class PlaywrightPage {
       }
     } finally {
       if (!this.isClosed()) {
-        this.raw.evalBounded(pollScript, 1_000);
+        this.raw.evalBoundedIn(frameId, pollScript, 1_000);
       }
     }
   }
@@ -1456,11 +2812,7 @@ export class PlaywrightPage {
   }
 
   #locatorStep(step: LocatorStep): PlaywrightLocator {
-    return new PlaywrightLocator(
-      this,
-      [step],
-      this.#testIdAttribute,
-    );
+    return new PlaywrightLocator(this, [step], this.#testIdAttribute);
   }
 
   #assertOpen(): void {
@@ -1472,15 +2824,18 @@ export class PlaywrightLocator {
   readonly #page: PlaywrightPage;
   readonly #steps: readonly LocatorStep[];
   readonly #testIdAttribute: string;
+  readonly #frameId: bigint;
 
   constructor(
     page: PlaywrightPage,
     steps: readonly LocatorStep[],
     testIdAttribute: string,
+    frameId: bigint = 0n,
   ) {
     this.#page = page;
     this.#steps = steps;
     this.#testIdAttribute = testIdAttribute;
+    this.#frameId = frameId;
   }
 
   locator(
@@ -1589,23 +2944,82 @@ export class PlaywrightLocator {
   }
 
   async click(options: PlaywrightClickOptions = {}): Promise<void> {
-    const target = await this.#pointer(
-      options.force !== true,
-      options,
+    if (this.#usesHandles()) {
+      const handle = await this.#withAutoWait(options, () =>
+        this.#singleHandle(options.force !== true, true),
+      );
+      const target = this.#boxOf(handle);
+      await this.#pointerClick(
+        target.cx,
+        target.cy,
+        mouseButtonCode(options.button),
+        options.clickCount ?? 1,
+        modifierMask(options.modifiers),
+      );
+      return;
+    }
+    const target = await this.#pointer(options.force !== true, options);
+    await this.#pointerClick(
+      target.cx,
+      target.cy,
+      mouseButtonCode(options.button),
+      1,
+      modifierMask(options.modifiers),
     );
-    await this.#pointerClick(target, mouseButtonCode(options.button), 1);
   }
 
   async dblclick(options: PlaywrightClickOptions = {}): Promise<void> {
+    if (this.#usesHandles()) {
+      const handle = await this.#withAutoWait(options, () =>
+        this.#singleHandle(options.force !== true, true),
+      );
+      const target = this.#boxOf(handle);
+      await this.#pointerClick(
+        target.cx,
+        target.cy,
+        mouseButtonCode(options.button),
+        2,
+        modifierMask(options.modifiers),
+      );
+      return;
+    }
     const target = await this.#pointer(options.force !== true, options);
-    await this.#pointerClick(target, mouseButtonCode(options.button), 2);
+    await this.#pointerClick(
+      target.cx,
+      target.cy,
+      mouseButtonCode(options.button),
+      2,
+      modifierMask(options.modifiers),
+    );
   }
 
   async hover(options?: PlaywrightActionOptions): Promise<void> {
+    if (this.#usesHandles()) {
+      const handle = await this.#withAutoWait(options, () =>
+        this.#singleHandle(false, true),
+      );
+      const target = this.#boxOf(handle);
+      this.#page.raw.dispatchInput({
+        tag: "pointer-move",
+        val: {
+          x: target.cx,
+          y: target.cy,
+          button: 0,
+          modifiers: modifierMask(options?.modifiers),
+        },
+      });
+      await this.#pump();
+      return;
+    }
     const target = await this.#pointer(false, options);
     this.#page.raw.dispatchInput({
       tag: "pointer-move",
-      val: { x: target.cx, y: target.cy, button: 0 },
+      val: {
+        x: target.cx,
+        y: target.cy,
+        button: 0,
+        modifiers: modifierMask(options?.modifiers),
+      },
     });
     await this.#pump();
   }
@@ -1614,6 +3028,41 @@ export class PlaywrightLocator {
     value: string,
     options?: PlaywrightActionOptions,
   ): Promise<void> {
+    if (this.#usesHandles()) {
+      const handle = await this.#withAutoWait(options, () => {
+        const resolved = this.#singleHandle(true, true);
+        if (!this.#stateOf(resolved).editable) {
+          throw new RetryableLocatorError("not-editable", "element is not editable");
+        }
+        return resolved;
+      });
+      this.#page.raw.focusNode(handle);
+      const selectAll = `(function () {
+  const element = document.activeElement;
+  if (!element) return;
+  if (typeof element.select === "function") {
+    element.select();
+  } else if (element.isContentEditable) {
+    const range = document.createRange();
+    range.selectNodeContents(element);
+    const selection = getSelection();
+    if (selection) {
+      selection.removeAllRanges();
+      selection.addRange(range);
+    }
+  }
+})();`;
+      this.#page.raw.evalBoundedIn(handle.frame, selectAll, 1_000);
+      if (value === "") {
+        this.#page.raw.dispatchInput({ tag: "key-down", val: "\uE003" });
+        this.#page.raw.dispatchInput({ tag: "key-up", val: "\uE003" });
+      } else {
+        this.#page.raw.dispatchInput({ tag: "insert-text", val: value });
+      }
+      this.#dispatchChange(handle.frame);
+      await this.#pump();
+      return;
+    }
     await this.#waitOperation(
       {
         kind: "prepareFill",
@@ -1640,14 +3089,38 @@ export class PlaywrightLocator {
     key: string,
     options?: PlaywrightActionOptions,
   ): Promise<void> {
+    if (this.#usesHandles()) {
+      const handle = await this.#withAutoWait(options, () =>
+        this.#singleHandle(true, false),
+      );
+      this.#page.raw.focusNode(handle);
+      await this.#page.keyboard.press(key, {
+        ...(options?.modifiers === undefined
+          ? {}
+          : { modifiers: options.modifiers }),
+      });
+      return;
+    }
     await this.#waitOperation({ kind: "focus", strict: true }, options);
-    await this.#page.keyboard.press(key);
+    await this.#page.keyboard.press(key, {
+      ...(options?.modifiers === undefined
+        ? {}
+        : { modifiers: options.modifiers }),
+    });
   }
 
   async pressSequentially(
     text: string,
     options?: PlaywrightActionOptions,
   ): Promise<void> {
+    if (this.#usesHandles()) {
+      const handle = await this.#withAutoWait(options, () =>
+        this.#singleHandle(true, true),
+      );
+      this.#page.raw.focusNode(handle);
+      await this.#page.keyboard.type(text);
+      return;
+    }
     await this.#waitOperation(
       { kind: "prepareFill", strict: true, mode: "caret-end" },
       options,
@@ -1656,26 +3129,126 @@ export class PlaywrightLocator {
   }
 
   async check(options?: PlaywrightActionOptions): Promise<void> {
+    if (this.#usesHandles()) {
+      const handle = await this.#withAutoWait(options, () =>
+        this.#singleHandle(true, true),
+      );
+      if (this.#stateOf(handle).checked === true) return;
+      const target = this.#boxOf(handle);
+      await this.#pointerClick(
+        target.cx,
+        target.cy,
+        0,
+        1,
+        modifierMask(options?.modifiers),
+      );
+      return;
+    }
     const target = await this.#pointer(true, options);
     if (target.checked) return;
-    await this.#pointerClick(target, 0, 1);
+    await this.#pointerClick(
+      target.cx,
+      target.cy,
+      0,
+      1,
+      modifierMask(options?.modifiers),
+    );
   }
 
   async uncheck(options?: PlaywrightActionOptions): Promise<void> {
+    if (this.#usesHandles()) {
+      const handle = await this.#withAutoWait(options, () =>
+        this.#singleHandle(true, true),
+      );
+      if (this.#stateOf(handle).checked !== true) return;
+      const target = this.#boxOf(handle);
+      await this.#pointerClick(
+        target.cx,
+        target.cy,
+        0,
+        1,
+        modifierMask(options?.modifiers),
+      );
+      return;
+    }
     const target = await this.#pointer(true, options);
     if (!target.checked) return;
-    await this.#pointerClick(target, 0, 1);
+    await this.#pointerClick(
+      target.cx,
+      target.cy,
+      0,
+      1,
+      modifierMask(options?.modifiers),
+    );
   }
 
   async selectOption(
     values: SelectOptionInput,
     options?: PlaywrightActionOptions,
   ): Promise<string[]> {
+    const matchers = normalizeSelectOptions(values);
+    if (this.#usesHandles()) {
+      const handle = await this.#withAutoWait(options, () =>
+        this.#singleHandle(true, true),
+      );
+      this.#page.raw.focusNode(handle);
+      const script = `(function (matchers) {
+  const element = document.activeElement;
+  if (!element || element.localName !== "select") {
+    throw new Error("element is not a select");
+  }
+  const options = element.options;
+  const selected = [];
+  const seen = new Set();
+  for (let matcherIndex = 0; matcherIndex < matchers.length; matcherIndex += 1) {
+    const matcher = matchers[matcherIndex] || {};
+    let found = null;
+    for (let optionIndex = 0; optionIndex < options.length; optionIndex += 1) {
+      const option = options[optionIndex];
+      if (matcher.value !== undefined && option.value === matcher.value) {
+        found = option;
+        break;
+      }
+      if (matcher.value === undefined && matcher.label !== undefined && option.label === matcher.label) {
+        found = option;
+        break;
+      }
+      if (matcher.value === undefined && matcher.label === undefined && matcher.index !== undefined && optionIndex === matcher.index) {
+        found = option;
+        break;
+      }
+    }
+    if (found && !seen.has(found)) {
+      seen.add(found);
+      selected.push(found);
+    }
+  }
+  if (selected.length === 0 && matchers.length > 0) {
+    throw new Error("no matching option found");
+  }
+  if (!element.multiple) {
+    for (let index = 0; index < options.length; index += 1) {
+      options[index].selected = false;
+    }
+  }
+  const result = [];
+  for (let index = 0; index < selected.length; index += 1) {
+    selected[index].selected = true;
+    result.push(selected[index].value);
+  }
+  element.dispatchEvent(new Event("input", { bubbles: true }));
+  element.dispatchEvent(new Event("change", { bubbles: true }));
+  return JSON.stringify(result);
+})(${JSON.stringify(matchers)})`;
+      const result = this.#page.raw.evalBoundedIn(handle.frame, script, 2_000);
+      await this.#pump();
+      return stringArray(JSON.parse(result));
+    }
     const outcome = await this.#waitOperation(
       {
         kind: "selectOption",
         strict: true,
-        values: normalizeSelectOptions(values),
+        values: matchers,
       },
       options,
     );
@@ -1684,19 +3257,50 @@ export class PlaywrightLocator {
   }
 
   async focus(options?: PlaywrightActionOptions): Promise<void> {
+    if (this.#usesHandles()) {
+      const handle = await this.#withAutoWait(options, () =>
+        this.#singleHandle(false, false, false),
+      );
+      this.#page.raw.focusNode(handle);
+      return;
+    }
     await this.#waitOperation({ kind: "focus", strict: true }, options);
   }
 
   async scrollIntoViewIfNeeded(
     options?: PlaywrightActionOptions,
   ): Promise<void> {
+    if (this.#usesHandles()) {
+      const handle = await this.#withAutoWait(options, () =>
+        this.#singleHandle(false, false),
+      );
+      this.#page.raw.scrollIntoView(handle);
+      return;
+    }
     await this.#waitOperation(
       { kind: "scrollIntoView", strict: true },
       options,
     );
   }
 
+  async setInputFiles(
+    files: FilePayloads,
+    options: { timeout?: number; noWaitAfter?: boolean } = {},
+  ): Promise<void> {
+    const selector = this.#singleCssSelector();
+    if (selector === null) {
+      throw new PlaywrightError(
+        "locator.setInputFiles requires a single CSS selector",
+      );
+    }
+    await this.#page.setInputFiles(selector, files, options);
+  }
+
   async waitFor(options: PlaywrightWaitForOptions = {}): Promise<void> {
+    if (this.#usesHandles()) {
+      await this.#waitForHandleState(options);
+      return;
+    }
     const state = options.state ?? "visible";
     const timeoutMs = options.timeout ?? this.#page.defaultTimeoutMs();
     const deadline = nowMs() + timeoutMs;
@@ -1745,22 +3349,53 @@ export class PlaywrightLocator {
   }
 
   async textContent(): Promise<string | null> {
+    if (this.#usesHandles()) {
+      const handle = await this.#withAutoWait(undefined, () =>
+        this.#singleHandle(false, false, false),
+      );
+      return subtreeText(this.#page.raw, handle);
+    }
     return (await this.#inspect()).textContent;
   }
 
   async innerText(): Promise<string> {
+    if (this.#usesHandles()) {
+      const handle = await this.#withAutoWait(undefined, () =>
+        this.#singleHandle(false, false, false),
+      );
+      return subtreeText(this.#page.raw, handle);
+    }
     return (await this.#inspect()).innerText;
   }
 
   async innerHTML(): Promise<string> {
+    if (this.#usesHandles()) {
+      throw new PlaywrightError(
+        "locator.innerHTML is not supported for role locators",
+      );
+    }
     return (await this.#inspect()).innerHTML;
   }
 
   async inputValue(): Promise<string> {
+    if (this.#usesHandles()) {
+      const state = this.#stateOf(
+        await this.#withAutoWait(undefined, () =>
+          this.#singleHandle(false, false, false),
+        ),
+      );
+      return state.value ?? "";
+    }
     return (await this.#inspect()).value ?? "";
   }
 
   async getAttribute(name: string): Promise<string | null> {
+    if (this.#usesHandles()) {
+      const handle = await this.#withAutoWait(undefined, () =>
+        this.#singleHandle(false, false, false),
+      );
+      return nodeAttribute(this.#page.raw, handle, name) ?? null;
+    }
     const outcome = await this.#waitOperation(
       { kind: "getAttribute", name, strict: true },
       undefined,
@@ -1769,6 +3404,12 @@ export class PlaywrightLocator {
   }
 
   async boundingBox(): Promise<BoundingBox | null> {
+    if (this.#usesHandles()) {
+      const handle = await this.#withAutoWait(undefined, () =>
+        this.#singleHandle(false, false, false),
+      );
+      return this.#page.raw.nodeBox(handle);
+    }
     return (await this.#inspect()).box;
   }
 
@@ -1776,6 +3417,11 @@ export class PlaywrightLocator {
     fn: (element: unknown, arg: Arg) => R,
     arg?: Arg,
   ): Promise<R> {
+    if (this.#usesHandles()) {
+      throw new PlaywrightError(
+        "locator.evaluate is not supported for role locators",
+      );
+    }
     const outcome = await this.#waitOperation(
       {
         kind: "evaluate",
@@ -1792,6 +3438,11 @@ export class PlaywrightLocator {
     fn: (elements: unknown[], arg: Arg) => R,
     arg?: Arg,
   ): Promise<R> {
+    if (this.#usesHandles()) {
+      throw new PlaywrightError(
+        "locator.evaluateAll is not supported for role locators",
+      );
+    }
     const outcome = await this.#waitOperation(
       {
         kind: "evaluateAll",
@@ -1804,6 +3455,19 @@ export class PlaywrightLocator {
   }
 
   async isVisible(): Promise<boolean> {
+    if (this.#usesHandles()) {
+      const handles = this.#resolveHandles();
+      if (handles.length === 0) return false;
+      const handle = this.#strictHandle(handles);
+      const state = this.#stateOf(handle);
+      const box = this.#page.raw.nodeBox(handle);
+      return (
+        state.visible &&
+        box !== null &&
+        box.width > 0 &&
+        box.height > 0
+      );
+    }
     const outcome = this.#run({ kind: "inspect", strict: false });
     if (!outcome.ok) {
       if (outcome.kind === "missing") return false;
@@ -1813,15 +3477,15 @@ export class PlaywrightLocator {
   }
 
   async isHidden(): Promise<boolean> {
-    const outcome = this.#run({ kind: "inspect", strict: false });
-    if (!outcome.ok) {
-      if (outcome.kind === "missing") return true;
-      throw locatorError(this.#steps, outcome);
-    }
-    return !inspectValue(outcome.value).visible;
+    return !(await this.isVisible());
   }
 
   async isEnabled(): Promise<boolean> {
+    if (this.#usesHandles()) {
+      const handles = this.#resolveHandles();
+      if (handles.length === 0) return false;
+      return this.#stateOf(this.#strictHandle(handles)).enabled;
+    }
     const outcome = this.#run({ kind: "inspect", strict: false });
     if (!outcome.ok) {
       if (outcome.kind === "missing") return false;
@@ -1831,6 +3495,11 @@ export class PlaywrightLocator {
   }
 
   async isDisabled(): Promise<boolean> {
+    if (this.#usesHandles()) {
+      const handles = this.#resolveHandles();
+      if (handles.length === 0) return false;
+      return !this.#stateOf(this.#strictHandle(handles)).enabled;
+    }
     const outcome = this.#run({ kind: "inspect", strict: false });
     if (!outcome.ok) {
       if (outcome.kind === "missing") return false;
@@ -1840,6 +3509,11 @@ export class PlaywrightLocator {
   }
 
   async isChecked(): Promise<boolean> {
+    if (this.#usesHandles()) {
+      const handles = this.#resolveHandles();
+      if (handles.length === 0) return false;
+      return this.#stateOf(this.#strictHandle(handles)).checked === true;
+    }
     const outcome = this.#run({ kind: "inspect", strict: false });
     if (!outcome.ok) {
       if (outcome.kind === "missing") return false;
@@ -1849,6 +3523,9 @@ export class PlaywrightLocator {
   }
 
   async count(): Promise<number> {
+    if (this.#usesHandles()) {
+      return this.#resolveHandles().length;
+    }
     return numberValue(await this.#waitOperation({ kind: "count" }, undefined));
   }
 
@@ -1858,12 +3535,22 @@ export class PlaywrightLocator {
   }
 
   async allTextContents(): Promise<string[]> {
+    if (this.#usesHandles()) {
+      return this.#resolveHandles().map((handle) =>
+        subtreeText(this.#page.raw, handle),
+      );
+    }
     return stringArray(
       await this.#waitOperation({ kind: "allTextContents" }, undefined),
     );
   }
 
   async allInnerTexts(): Promise<string[]> {
+    if (this.#usesHandles()) {
+      return this.#resolveHandles().map((handle) =>
+        subtreeText(this.#page.raw, handle),
+      );
+    }
     return stringArray(
       await this.#waitOperation({ kind: "allInnerTexts" }, undefined),
     );
@@ -1872,6 +3559,21 @@ export class PlaywrightLocator {
   async screenshot(
     options?: PlaywrightScreenshotOptions,
   ): Promise<Uint8Array> {
+    if (this.#usesHandles()) {
+      const handle = await this.#withAutoWait(undefined, () =>
+        this.#singleHandle(false, true),
+      );
+      const box = this.#boxOf(handle);
+      return this.#page.screenshot({
+        ...(options ?? {}),
+        clip: {
+          x: box.x,
+          y: box.y,
+          width: box.width,
+          height: box.height,
+        },
+      });
+    }
     const target = await this.#pointer(false, undefined);
     return this.#page.screenshot({
       ...(options ?? {}),
@@ -1884,11 +3586,256 @@ export class PlaywrightLocator {
     });
   }
 
+  async ariaSnapshot(): Promise<string> {
+    const handle =
+      this.#usesHandles()
+        ? await this.#withAutoWait(undefined, () =>
+            this.#singleHandle(false, false, false),
+          )
+        : this.#singleCssHandle();
+    const tree = this.#page.raw.axTree({
+      root: handle,
+      includeIgnored: false,
+      includeText: true,
+      includeFrames: false,
+      maxNodes: 0,
+    });
+    return ariaSnapshot(tree);
+  }
+
+  #usesHandles(): boolean {
+    return this.#steps.some(
+      (step) => step.kind === "role" || step.kind === "label",
+    );
+  }
+
+  #singleCssSelector(): string | null {
+    const first = this.#steps[0];
+    if (this.#steps.length !== 1 || first === undefined) return null;
+    return first.kind === "css" ? first.selector : null;
+  }
+
+  #singleCssHandle(): NodeHandle {
+    const handles = resolveHandleSteps(
+      this.#page.raw,
+      this.#steps,
+      [undefined],
+    );
+    const handle = handles[0];
+    if (handle === undefined) {
+      throw new PlaywrightError(
+        `locator ${describeSteps(this.#steps)}: no matching element`,
+      );
+    }
+    return handle;
+  }
+
+  #resolveHandles(): NodeHandle[] {
+    try {
+      return resolveHandleSteps(this.#page.raw, this.#steps, [undefined]);
+    } catch (error) {
+      if (isRetryableDomError(error)) {
+        throw new RetryableLocatorError("stale", "document changed");
+      }
+      throw error;
+    }
+  }
+
+  #strictHandle(handles: NodeHandle[]): NodeHandle {
+    const handle = handles[0];
+    if (handle === undefined) {
+      throw new PlaywrightError(
+        `locator ${describeSteps(this.#steps)}: no matching element`,
+      );
+    }
+    if (handles.length > 1) {
+      throw new PlaywrightStrictModeError(
+        `locator ${describeSteps(this.#steps)}: strict mode violation: ${handles.length} elements match`,
+        handles.length,
+      );
+    }
+    return handle;
+  }
+
+  #stateOf(handle: NodeHandle): NodeState {
+    try {
+      return this.#page.raw.nodeState(handle);
+    } catch (error) {
+      if (isRetryableDomError(error)) {
+        throw new RetryableLocatorError("stale", "element handle is stale");
+      }
+      throw error;
+    }
+  }
+
+  #boxOf(handle: NodeHandle): {
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+    cx: number;
+    cy: number;
+  } {
+    let box;
+    try {
+      box = this.#page.raw.nodeBox(handle);
+    } catch (error) {
+      if (isRetryableDomError(error)) {
+        throw new RetryableLocatorError("stale", "element handle is stale");
+      }
+      throw error;
+    }
+    if (box === null || box.width <= 0 || box.height <= 0) {
+      throw new RetryableLocatorError("zero-box", "element has no box");
+    }
+    return {
+      x: box.x,
+      y: box.y,
+      width: box.width,
+      height: box.height,
+      cx: box.x + box.width / 2,
+      cy: box.y + box.height / 2,
+    };
+  }
+
+  #singleHandle(
+    requireEnabled: boolean,
+    scroll: boolean,
+    requireVisible = true,
+  ): NodeHandle {
+    const handles = this.#resolveHandles();
+    if (handles.length === 0) {
+      throw new RetryableLocatorError("missing", "no matching element");
+    }
+    const handle = this.#strictHandle(handles);
+    const state = this.#stateOf(handle);
+    if (requireEnabled && !state.enabled) {
+      throw new RetryableLocatorError("disabled", "element is disabled");
+    }
+    if (requireVisible) {
+      if (!state.visible) {
+        throw new RetryableLocatorError("hidden", "element is not visible");
+      }
+      this.#boxOf(handle);
+    }
+    if (scroll) this.#page.raw.scrollIntoView(handle);
+    return handle;
+  }
+
+  async #withAutoWait<T>(
+    options: PlaywrightActionOptions | undefined,
+    run: () => T,
+  ): Promise<T> {
+    const timeoutMs = options?.timeout ?? this.#page.defaultTimeoutMs();
+    const deadline = nowMs() + timeoutMs;
+    for (;;) {
+      if (options?.signal?.aborted === true) {
+        throw new PlaywrightError(
+          `locator ${describeSteps(this.#steps)}: aborted`,
+        );
+      }
+      try {
+        return run();
+      } catch (error) {
+        if (!(error instanceof RetryableLocatorError)) throw error;
+        const remaining = deadline - nowMs();
+        if (remaining <= 0) {
+          throw new PlaywrightTimeoutError(
+            `locator ${describeSteps(this.#steps)}: timeout ${timeoutMs}ms exceeded`,
+          );
+        }
+        this.#page.raw.step();
+        await this.#page.raw.waitForWake(
+          Math.min(remaining, AUTO_WAIT_INTERVAL_MS),
+          options?.signal,
+        );
+      }
+    }
+  }
+
+  async #waitForHandleState(
+    options: PlaywrightWaitForOptions,
+  ): Promise<void> {
+    const state = options.state ?? "visible";
+    const timeoutMs = options.timeout ?? this.#page.defaultTimeoutMs();
+    const deadline = nowMs() + timeoutMs;
+    for (;;) {
+      if (options.signal?.aborted === true) {
+        throw new PlaywrightError(
+          `locator ${describeSteps(this.#steps)}: aborted`,
+        );
+      }
+      const handles = this.#resolveHandles();
+      const present = handles.length > 0;
+      const visible =
+        present &&
+        handles.some((handle) => {
+          try {
+            const value = this.#stateOf(handle);
+            const box = this.#page.raw.nodeBox(handle);
+            return (
+              value.visible &&
+              box !== null &&
+              box.width > 0 &&
+              box.height > 0
+            );
+          } catch (error) {
+            if (isRetryableDomError(error)) return false;
+            throw error;
+          }
+        });
+      switch (state) {
+        case "attached":
+          if (present) return;
+          break;
+        case "detached":
+          if (!present) return;
+          break;
+        case "visible":
+          if (visible) return;
+          break;
+        case "hidden":
+          if (!visible) return;
+          break;
+        default: {
+          const exhaustive: never = state;
+          return exhaustive;
+        }
+      }
+      const remaining = deadline - nowMs();
+      if (remaining <= 0) {
+        throw new PlaywrightTimeoutError(
+          `locator ${describeSteps(this.#steps)}: timeout ${timeoutMs}ms exceeded waiting for state ${state}`,
+        );
+      }
+      this.#page.raw.step();
+      await this.#page.raw.waitForWake(
+        Math.min(remaining, AUTO_WAIT_INTERVAL_MS),
+        options.signal,
+      );
+    }
+  }
+
+  #dispatchChange(frame: bigint): void {
+    try {
+      this.#page.raw.evalBoundedIn(
+        frame,
+        `(function () {
+  const element = document.activeElement;
+  if (element) element.dispatchEvent(new Event("change", { bubbles: true }));
+})();`,
+        1_000,
+      );
+    } catch {
+    }
+  }
+
   #withStep(step: LocatorStep): PlaywrightLocator {
     return new PlaywrightLocator(
       this.#page,
       [...this.#steps, step],
       this.#testIdAttribute,
+      this.#frameId,
     );
   }
 
@@ -1897,6 +3844,7 @@ export class PlaywrightLocator {
       this.#page,
       [...this.#steps, ...steps],
       this.#testIdAttribute,
+      this.#frameId,
     );
   }
 
@@ -1917,27 +3865,29 @@ export class PlaywrightLocator {
   }
 
   async #pointerClick(
-    target: PointerTarget,
+    x: number,
+    y: number,
     button: number,
     clickCount: number,
+    modifiers: number,
   ): Promise<void> {
     this.#page.raw.dispatchInput({
       tag: "pointer-move",
-      val: { x: target.cx, y: target.cy, button },
+      val: { x, y, button, modifiers },
     });
     if (clickCount === 2) {
       this.#page.raw.dispatchInput({
         tag: "double-click",
-        val: { x: target.cx, y: target.cy, button },
+        val: { x, y, button, modifiers },
       });
     } else {
       this.#page.raw.dispatchInput({
         tag: "pointer-down",
-        val: { x: target.cx, y: target.cy, button },
+        val: { x, y, button, modifiers },
       });
       this.#page.raw.dispatchInput({
         tag: "pointer-up",
-        val: { x: target.cx, y: target.cy, button },
+        val: { x, y, button, modifiers },
       });
     }
     await this.#pump();
@@ -1962,7 +3912,8 @@ export class PlaywrightLocator {
 
   #run(operation: LocatorOperation): LocatorOutcome {
     const source = compileLocatorScript(this.#steps, operation);
-    const raw = this.#page.raw.evalBounded(
+    const raw = this.#page.raw.evalBoundedIn(
+      this.#frameId,
       source,
       Math.max(1, Math.ceil(this.#page.defaultTimeoutMs())),
     );
@@ -2030,23 +3981,36 @@ export class PlaywrightKeyboard {
     });
   }
 
-  async press(chord: string): Promise<void> {
+  async press(
+    chord: string,
+    options: PlaywrightKeyboardOptions = {},
+  ): Promise<void> {
     const parsed = parseKeyChord(chord);
-    for (const modifier of parsed.modifiers) {
+    const modifiers = new Set<string>(parsed.modifiers);
+    for (const modifier of options.modifiers ?? []) {
+      modifiers.add(mapKeyToWebDriver(modifier));
+    }
+    for (const modifier of modifiers) {
       this.#raw.dispatchInput({ tag: "key-down", val: modifier });
     }
     this.#raw.dispatchInput({ tag: "key-down", val: parsed.key });
     this.#raw.dispatchInput({ tag: "key-up", val: parsed.key });
-    for (const modifier of [...parsed.modifiers].reverse()) {
+    for (const modifier of [...modifiers].reverse()) {
       this.#raw.dispatchInput({ tag: "key-up", val: modifier });
     }
     this.#raw.step();
   }
 
-  async type(text: string): Promise<void> {
+  async type(
+    text: string,
+    options: PlaywrightKeyboardOptions = {},
+  ): Promise<void> {
     for (const character of Array.from(text)) {
       this.#raw.dispatchInput({ tag: "key-down", val: character });
       this.#raw.dispatchInput({ tag: "key-up", val: character });
+      if (options.delay !== undefined && options.delay > 0) {
+        await delay(options.delay);
+      }
     }
   }
 
@@ -2073,45 +4037,56 @@ export class PlaywrightMouse {
     });
   }
 
-  async down(options?: { button?: "left" | "middle" | "right" }): Promise<void> {
+  async down(options: PlaywrightMouseOptions = {}): Promise<void> {
     this.#raw.dispatchInput({
       tag: "pointer-down",
-      val: { x: this.#x, y: this.#y, button: mouseButtonCode(options?.button) },
+      val: {
+        x: this.#x,
+        y: this.#y,
+        button: mouseButtonCode(options.button),
+        modifiers: modifierMask(options.modifiers),
+      },
     });
   }
 
-  async up(options?: { button?: "left" | "middle" | "right" }): Promise<void> {
+  async up(options: PlaywrightMouseOptions = {}): Promise<void> {
     this.#raw.dispatchInput({
       tag: "pointer-up",
-      val: { x: this.#x, y: this.#y, button: mouseButtonCode(options?.button) },
+      val: {
+        x: this.#x,
+        y: this.#y,
+        button: mouseButtonCode(options.button),
+        modifiers: modifierMask(options.modifiers),
+      },
     });
   }
 
   async click(
     x: number,
     y: number,
-    options?: PlaywrightClickOptions,
+    options: PlaywrightClickOptions = {},
   ): Promise<void> {
     this.#x = x;
     this.#y = y;
-    const button = mouseButtonCode(options?.button);
+    const button = mouseButtonCode(options.button);
+    const modifiers = modifierMask(options.modifiers);
     this.#raw.dispatchInput({
       tag: "pointer-move",
-      val: { x, y, button },
+      val: { x, y, button, modifiers },
     });
-    if ((options?.clickCount ?? 1) === 2) {
+    if ((options.clickCount ?? 1) === 2) {
       this.#raw.dispatchInput({
         tag: "double-click",
-        val: { x, y, button },
+        val: { x, y, button, modifiers },
       });
     } else {
       this.#raw.dispatchInput({
         tag: "pointer-down",
-        val: { x, y, button },
+        val: { x, y, button, modifiers },
       });
       this.#raw.dispatchInput({
         tag: "pointer-up",
-        val: { x, y, button },
+        val: { x, y, button, modifiers },
       });
     }
     this.#raw.step();
@@ -2120,16 +4095,20 @@ export class PlaywrightMouse {
   async dblclick(
     x: number,
     y: number,
-    options?: { button?: "left" | "middle" | "right" },
+    options: PlaywrightMouseOptions = {},
   ): Promise<void> {
     this.#x = x;
     this.#y = y;
-    const button = mouseButtonCode(options?.button);
+    const button = mouseButtonCode(options.button);
+    const modifiers = modifierMask(options.modifiers);
     this.#raw.dispatchInput({
       tag: "pointer-move",
-      val: { x, y, button },
+      val: { x, y, button, modifiers },
     });
-    this.#raw.dispatchInput({ tag: "double-click", val: { x, y, button } });
+    this.#raw.dispatchInput({
+      tag: "double-click",
+      val: { x, y, button, modifiers },
+    });
     this.#raw.step();
   }
 

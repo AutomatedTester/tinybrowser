@@ -3619,10 +3619,12 @@ dependencies = [
 name = "tinybrowser-wasm"
 version = "0.0.14"
 dependencies = [
+ "base64",
  "bytes",
  "dial",
  "net",
  "renderer",
+ "serde_json",
  "url",
  "webstorage",
  "wit-bindgen",

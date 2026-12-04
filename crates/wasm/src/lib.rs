@@ -1,5 +1,8 @@
+mod ax;
 mod driver;
 mod host_transport;
+mod input;
+mod windows;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -33,13 +36,16 @@ mod bindings {
 }
 
 use crate::bindings::exports::tinybrowser::browser::engine::{
-    Cookie, Event, FrameEvent, Guest, GuestContext, GuestTab, HistoryEntry as WitHistoryEntry,
-    HistoryHandling as HostHistoryHandling, InputEvent, NavigationResponse, OriginStorage,
-    PointerEvent, RenderedFrame, StorageEntry, StorageState, Tab as ExportTab,
-    TabState as WitTabState, WheelEvent,
+    AxNode, AxTree, AxTreeOptions, ConsoleLevel as WitConsoleLevel, ContentSize, Cookie, DomError,
+    Event, Exception as WitException, Frame as WitFrame, FrameEvent, Guest, GuestContext, GuestTab,
+    HistoryEntry as WitHistoryEntry, HistoryHandling as HostHistoryHandling, InputEvent,
+    NavigationResponse, NavigationStart, NodeHandle, NodeState, OpenedTab, OriginStorage, Rect,
+    RenderedFrame, ScreenshotFormat as WitScreenshotFormat, ScreenshotRequest, StorageEntry,
+    StorageState, Tab as ExportTab, TabState as WitTabState, UploadFile,
 };
 use crate::bindings::tinybrowser::browser::types::{FetchError, FetchResponse, Header};
 use crate::host_transport::HostTransport;
+use crate::windows::{QueuedEvent, WindowInit, WindowRecord, WindowTable};
 
 fn shared_transport() -> &'static Arc<HostTransport> {
     static TRANSPORT: OnceLock<Arc<HostTransport>> = OnceLock::new();
@@ -59,9 +65,17 @@ struct ContextState {
     object_urls: webstorage::ObjectUrlStore<u64>,
     init_scripts: Mutex<Vec<(u64, String)>>,
     next_init_script_id: AtomicU64,
+    windows: WindowTable,
     #[cfg(test)]
     test_transport: Option<Arc<dyn Transport>>,
+    #[cfg(test)]
+    prompts: Mutex<Vec<PromptCall>>,
+    #[cfg(test)]
+    prompt_answers: Mutex<VecDeque<renderer::PromptOutcome>>,
 }
+
+#[cfg(test)]
+type PromptCall = (u64, renderer::PromptKind, String, Option<String>);
 
 impl ContextState {
     fn new(identity: net::ValidIdentity) -> Self {
@@ -84,8 +98,13 @@ impl ContextState {
             object_urls: webstorage::ObjectUrlStore::default(),
             init_scripts: Mutex::new(Vec::new()),
             next_init_script_id: AtomicU64::new(1),
+            windows: WindowTable::default(),
             #[cfg(test)]
             test_transport: None,
+            #[cfg(test)]
+            prompts: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            prompt_answers: Mutex::new(VecDeque::new()),
         }
     }
 
@@ -110,6 +129,51 @@ impl ContextState {
             ..AgentOptions::default()
         };
         Agent::with_transport(options, transport)
+    }
+
+    #[cfg(test)]
+    fn prompt(
+        &self,
+        frame: renderer::FrameId,
+        kind: renderer::PromptKind,
+        message: &str,
+        default_value: Option<&str>,
+    ) -> renderer::PromptOutcome {
+        lock(&self.prompts).push((
+            frame.get(),
+            kind,
+            message.to_owned(),
+            default_value.map(str::to_owned),
+        ));
+        lock(&self.prompt_answers)
+            .pop_front()
+            .unwrap_or(renderer::PromptOutcome::Dismissed)
+    }
+}
+
+#[cfg(not(test))]
+fn host_prompt(
+    frame: renderer::FrameId,
+    kind: renderer::PromptKind,
+    message: &str,
+    default_value: Option<&str>,
+) -> renderer::PromptOutcome {
+    use crate::bindings::tinybrowser::browser::types::{
+        PromptKind as WitPromptKind, PromptOutcome as WitPromptOutcome,
+    };
+    let kind = match kind {
+        renderer::PromptKind::Alert => WitPromptKind::Alert,
+        renderer::PromptKind::Confirm => WitPromptKind::Confirm,
+        renderer::PromptKind::Prompt => WitPromptKind::Prompt,
+    };
+    match crate::bindings::tinybrowser::browser::host::user_prompt(
+        frame.get(),
+        kind,
+        message,
+        default_value,
+    ) {
+        WitPromptOutcome::Accepted(text) => renderer::PromptOutcome::Accepted { text },
+        WitPromptOutcome::Dismissed => renderer::PromptOutcome::Dismissed,
     }
 }
 
@@ -251,7 +315,7 @@ impl GuestContext for Context {
     }
 
     fn open_tab(&self, url: String, html: String) -> Result<ExportTab, String> {
-        let tab = Tab::in_context(Arc::clone(&self.state), url, html)?;
+        let tab = Tab::in_context(Arc::clone(&self.state), &url, &html)?;
         Ok(ExportTab::new(tab))
     }
 
@@ -344,13 +408,63 @@ impl GuestContext for Context {
         let _change = self.state.storage.local().clear(&key);
     }
 
-    fn add_init_script(&self, script: String) {
+    fn add_init_script(&self, script: String) -> u64 {
         let id = self
             .state
             .next_init_script_id
             .fetch_add(1, Ordering::Relaxed);
         lock(&self.state.init_scripts).push((id, script));
+        id
     }
+
+    fn remove_init_script(&self, id: u64) {
+        lock(&self.state.init_scripts).retain(|(script_id, _)| *script_id != id);
+    }
+
+    fn clear_cache(&self) {
+        self.state.cache.clear();
+    }
+
+    fn set_cache_disabled(&self, disabled: bool) {
+        self.state.cache.set_disabled(disabled);
+    }
+
+    fn take_opened_tabs(&self) -> Vec<OpenedTab> {
+        materialize_opened_tabs(&self.state)
+            .into_iter()
+            .map(|(id, opener, tab)| OpenedTab {
+                id,
+                opener,
+                tab: ExportTab::new(tab),
+            })
+            .collect()
+    }
+
+    fn take_closed_tabs(&self) -> Vec<u64> {
+        self.state.windows.take_closed()
+    }
+}
+
+fn materialize_opened_tabs(state: &Arc<ContextState>) -> Vec<(u64, Option<u64>, Tab)> {
+    let mut tabs = Vec::new();
+    for (id, url) in state.windows.take_opened() {
+        let Some(record) = state.windows.record(id) else {
+            continue;
+        };
+        let opener = lock(&record).opener;
+        let Ok(tab) = Tab::with_window(Arc::clone(state), WindowInit { id, record }, BLANK_URL, "")
+        else {
+            continue;
+        };
+        if let Some(url) = url
+            && url.as_str() != BLANK_URL
+            && let Err(error) = tab.start_navigation(url)
+        {
+            tab.navigation_errors.borrow_mut().push(error);
+        }
+        tabs.push((id, opener, tab));
+    }
+    tabs
 }
 
 type PendingNavigation = Arc<Mutex<Option<Result<driver::NavigateResult, String>>>>;
@@ -423,6 +537,7 @@ struct Tab {
     owner: u64,
     context: Arc<ContextState>,
     services: Arc<WasmServices>,
+    window: Arc<Mutex<WindowRecord>>,
     renderer: RefCell<EmbeddedRenderer>,
     pending_navigation: PendingNavigation,
     active_navigation_dial: RefCell<Option<u64>>,
@@ -430,12 +545,13 @@ struct Tab {
     history: RefCell<TabHistory>,
     viewport: RefCell<Option<(u32, u32)>>,
     init_scripts: RefCell<Vec<(u64, String)>>,
+    bindings: RefCell<Vec<String>>,
     last_response: RefCell<Option<NavigationResponse>>,
 }
 
 impl GuestTab for Tab {
     fn new(url: String, html: String) -> Result<Self, String> {
-        Self::in_context(Arc::clone(default_context()), url, html)
+        Self::in_context(Arc::clone(default_context()), &url, &html)
     }
 
     fn mount(&self, url: String, html: String) -> Result<(), String> {
@@ -447,6 +563,7 @@ impl GuestTab for Tab {
     }
 
     fn goto(&self, url: String) -> Result<(), String> {
+        self.ensure_open()?;
         self.goto_url(&url)?;
         self.record_navigation(HistoryEntry::Remote(url));
         Ok(())
@@ -490,6 +607,7 @@ impl GuestTab for Tab {
     }
 
     fn url(&self) -> Result<String, String> {
+        self.ensure_open()?;
         self.with_renderer(|renderer| renderer.eval("location.href"))
     }
 
@@ -497,19 +615,35 @@ impl GuestTab for Tab {
         self.last_response.borrow().clone()
     }
 
-    fn add_init_script(&self, script: String) {
+    fn add_init_script(&self, script: String) -> u64 {
         let id = self
             .context
             .next_init_script_id
             .fetch_add(1, Ordering::Relaxed);
         self.init_scripts.borrow_mut().push((id, script));
+        id
+    }
+
+    fn remove_init_script(&self, id: u64) {
+        self.init_scripts
+            .borrow_mut()
+            .retain(|(script_id, _)| *script_id != id);
+    }
+
+    fn add_binding(&self, name: String) {
+        if !self.bindings.borrow().contains(&name) {
+            self.bindings.borrow_mut().push(name.clone());
+        }
+        self.renderer.borrow_mut().add_binding(&name);
     }
 
     fn eval(&self, source: String) -> Result<String, String> {
+        self.ensure_open()?;
         self.with_renderer(|renderer| renderer.eval(&source))
     }
 
     fn eval_bounded(&self, source: String, timeout_ms: u64) -> Result<String, String> {
+        self.ensure_open()?;
         let timeout = Duration::from_millis(timeout_ms.max(1));
         self.renderer
             .borrow_mut()
@@ -518,8 +652,183 @@ impl GuestTab for Tab {
             .map_err(|error| error.to_string())
     }
 
+    fn eval_in(&self, frame: u64, source: String) -> Result<String, String> {
+        self.ensure_open()?;
+        self.renderer
+            .borrow_mut()
+            .eval_in(renderer::FrameId::new(frame), &source)
+            .map_err(|error| error.to_string())
+    }
+
+    fn eval_bounded_in(
+        &self,
+        frame: u64,
+        source: String,
+        timeout_ms: u64,
+    ) -> Result<String, String> {
+        self.ensure_open()?;
+        let timeout = Duration::from_millis(timeout_ms.max(1));
+        self.renderer
+            .borrow_mut()
+            .execute_in(renderer::FrameId::new(frame), &source, Some(timeout))
+            .map(|value| format_remote_value(&value))
+            .map_err(|error| error.to_string())
+    }
+
+    fn frames(&self) -> Result<Vec<WitFrame>, String> {
+        self.ensure_open()?;
+        let renderer = self.renderer.borrow_mut();
+        let mut frames = Vec::new();
+        for (id, parent) in self.services.frames() {
+            let url = renderer
+                .document_state(renderer::FrameId::new(id))
+                .map_err(|error| error.to_string())?
+                .url;
+            frames.push(WitFrame { id, parent, url });
+        }
+        Ok(frames)
+    }
+
+    fn content_size(&self, frame: u64) -> Result<ContentSize, String> {
+        self.ensure_open()?;
+        ax::content_size(self, frame)
+    }
+
+    fn document_generation(&self, frame: u64) -> Result<u64, String> {
+        self.ensure_open()?;
+        self.renderer
+            .borrow()
+            .document_generation(renderer::FrameId::new(frame))
+            .map_err(|error| error.to_string())
+    }
+
+    fn ax_tree(&self, options: Option<AxTreeOptions>) -> Result<AxTree, String> {
+        ax::ax_tree(self, options)
+    }
+
+    fn ax_node(&self, node: NodeHandle) -> Result<AxNode, DomError> {
+        ax::ax_node(self, node)
+    }
+
+    fn node_box(&self, node: NodeHandle) -> Result<Option<Rect>, DomError> {
+        ax::node_box(self, node)
+    }
+
+    fn node_quads(&self, node: NodeHandle) -> Result<Vec<Rect>, DomError> {
+        ax::node_quads(self, node)
+    }
+
+    fn node_state(&self, node: NodeHandle) -> Result<NodeState, DomError> {
+        ax::node_state(self, node)
+    }
+
+    fn node_attributes(&self, node: NodeHandle) -> Result<Vec<(String, String)>, DomError> {
+        ax::node_attributes(self, node)
+    }
+
+    fn scroll_into_view(&self, node: NodeHandle) -> Result<(), DomError> {
+        ax::scroll_into_view(self, node)
+    }
+
+    fn focus_node(&self, node: NodeHandle) -> Result<Option<NodeHandle>, DomError> {
+        ax::focus_node(self, node)
+    }
+
+    fn hit_test(&self, x: f64, y: f64) -> Result<Option<NodeHandle>, String> {
+        ax::hit_test(self, x, y)
+    }
+
+    fn query_selector(
+        &self,
+        root: Option<NodeHandle>,
+        selector: String,
+    ) -> Result<Option<NodeHandle>, DomError> {
+        ax::query_selector(self, root, &selector)
+    }
+
+    fn query_selector_all(
+        &self,
+        root: Option<NodeHandle>,
+        selector: String,
+    ) -> Result<Vec<NodeHandle>, DomError> {
+        ax::query_selector_all(self, root, &selector)
+    }
+
+    fn set_file_input(
+        &self,
+        selector: String,
+        files: Vec<UploadFile>,
+        append: bool,
+    ) -> Result<(), String> {
+        self.ensure_open()?;
+        let script = input::upload_script(&selector, &files, append)?;
+        let value = self
+            .renderer
+            .borrow_mut()
+            .execute_browser(&script, None)
+            .map_err(|error| error.to_string())?;
+        match &value {
+            RemoteValue::String(status) if status == "ok" => Ok(()),
+            RemoteValue::String(status) => Err(format!("set-file-input: {status}")),
+            other => Err(format!("set-file-input: unexpected {other:?}")),
+        }
+    }
+
+    fn set_extra_headers(&self, headers: Vec<Header>) -> Result<(), String> {
+        let pairs: Vec<(String, String)> = headers
+            .into_iter()
+            .map(|header| (header.name, header.value))
+            .collect();
+        let parsed = net::RequestOverrides::parse_extra_headers(&pairs)
+            .map_err(|error| error.to_string())?;
+        lock(&self.services.overrides).extra_headers = parsed;
+        Ok(())
+    }
+
+    fn set_blocked_urls(&self, patterns: Vec<String>) {
+        self.services.set_blocked_urls(patterns);
+    }
+
+    fn stop_loading(&self) {
+        let _result = self
+            .renderer
+            .borrow_mut()
+            .stop_loading(renderer::FrameId::MAIN);
+    }
+
+    fn screenshot(&self, request: ScreenshotRequest) -> Result<Vec<u8>, String> {
+        self.ensure_open()?;
+        if request.width == 0 || request.height == 0 {
+            return Err("viewport dimensions must be positive".into());
+        }
+        let format = match request.format {
+            WitScreenshotFormat::Png => renderer::ScreenshotFormat::Png,
+            WitScreenshotFormat::Jpeg(quality) => renderer::ScreenshotFormat::Jpeg { quality },
+        };
+        let clip = request.clip.map(|clip| renderer::ScreenshotClip {
+            x: clip.x,
+            y: clip.y,
+            width: clip.width,
+            height: clip.height,
+        });
+        self.renderer
+            .borrow_mut()
+            .screenshot_in(
+                renderer::FrameId::new(request.frame),
+                &renderer::ScreenshotRequest {
+                    viewport_width: request.width,
+                    viewport_height: request.height,
+                    clip,
+                    format,
+                    omit_background: request.omit_background,
+                },
+            )
+            .map_err(|error| error.to_string())
+    }
+
     fn dispatch_input(&self, event: InputEvent) -> Result<(), String> {
-        let script = input_action_script(&event)?;
+        self.ensure_open()?;
+        let script = input::action_script(&event)?;
         self.renderer
             .borrow_mut()
             .execute_browser(&script, None)
@@ -528,6 +837,7 @@ impl GuestTab for Tab {
     }
 
     fn set_user_agent(&self, value: Option<String>) -> Result<(), String> {
+        self.ensure_open()?;
         let override_identity = match value {
             Some(spec) => {
                 Some(net::ValidIdentity::parse_spec(&spec).map_err(|error| error.to_string())?)
@@ -545,6 +855,7 @@ impl GuestTab for Tab {
     }
 
     fn set_viewport(&self, width: u32, height: u32) -> Result<(), String> {
+        self.ensure_open()?;
         if width == 0 || height == 0 {
             return Err("viewport dimensions must be positive".into());
         }
@@ -556,14 +867,13 @@ impl GuestTab for Tab {
     }
 
     fn render(&self, width: u32, height: u32) -> Result<RenderedFrame, String> {
+        self.ensure_open()?;
         if width == 0 || height == 0 {
             return Err("viewport dimensions must be positive".into());
         }
-        let mut renderer = self.renderer.borrow_mut();
-        renderer
-            .set_viewport(width, height)
-            .map_err(|error| error.to_string())?;
-        let image = renderer
+        let image = self
+            .renderer
+            .borrow_mut()
             .render(&renderer::ScreenshotRequest {
                 viewport_width: width,
                 viewport_height: height,
@@ -580,7 +890,18 @@ impl GuestTab for Tab {
     }
 
     fn step(&self) -> Option<u64> {
+        if self.is_closed() {
+            return None;
+        }
         drain_ready_dials();
+        let queued = self.drain_inbox();
+        for event in &queued {
+            if let QueuedEvent::Navigate(url) = event
+                && let Err(error) = self.start_navigation(url.clone())
+            {
+                self.navigation_errors.borrow_mut().push(error);
+            }
+        }
         if let Some(outcome) = lock(&self.pending_navigation).take() {
             *self.active_navigation_dial.borrow_mut() = None;
             match outcome {
@@ -611,6 +932,19 @@ impl GuestTab for Tab {
             }
         }
         let mut renderer = self.renderer.borrow_mut();
+        for event in queued {
+            match event {
+                QueuedEvent::Navigate(_) => {}
+                QueuedEvent::Message(message) => renderer.receive_remote_window_message(message),
+                QueuedEvent::Broadcast {
+                    origin,
+                    name,
+                    payload,
+                    source_channel,
+                } => renderer.receive_broadcast_message(&origin, &name, &payload, source_channel),
+                QueuedEvent::Storage(event) => renderer.receive_storage_event(event),
+            }
+        }
         let started = std::time::Instant::now();
         let mut ran = false;
         for _ in 0..32 {
@@ -624,16 +958,23 @@ impl GuestTab for Tab {
                 break;
             }
         }
+        drop(renderer);
+        if self.has_queued_events() {
+            return Some(0);
+        }
         if ran {
             return Some(0);
         }
-        renderer.time_until_deadline().map(|delay| {
+        self.renderer.borrow().time_until_deadline().map(|delay| {
             let milliseconds = delay.as_nanos().saturating_add(999_999) / 1_000_000;
             u64::try_from(milliseconds).unwrap_or(u64::MAX)
         })
     }
 
     fn events(&self) -> Result<Vec<FrameEvent>, String> {
+        if self.is_closed() {
+            return Ok(Vec::new());
+        }
         let mut out: Vec<FrameEvent> = self
             .renderer
             .borrow_mut()
@@ -641,7 +982,7 @@ impl GuestTab for Tab {
             .map(|events| {
                 events
                     .into_iter()
-                    .filter_map(|(frame, event)| {
+                    .map(|(frame, event)| {
                         if frame.get() == 0
                             && let RendererEvent::Browser(BrowserEvent::Navigated {
                                 ref url, ..
@@ -650,14 +991,15 @@ impl GuestTab for Tab {
                             self.services.set_committed_origin(StorageKey::parse(url));
                             self.record_navigation(HistoryEntry::Remote(url.clone()));
                         }
-                        to_event(event).map(|event| FrameEvent {
+                        FrameEvent {
                             frame: frame.get(),
-                            event,
-                        })
+                            event: to_event(event),
+                        }
                     })
                     .collect()
             })
             .map_err(|error| error.to_string())?;
+        out.extend(self.services.take_pending_events());
         for error in self.navigation_errors.borrow_mut().drain(..) {
             out.push(FrameEvent {
                 frame: 0,
@@ -668,10 +1010,12 @@ impl GuestTab for Tab {
     }
 
     fn title(&self) -> Result<String, String> {
+        self.ensure_open()?;
         self.with_renderer(|renderer| renderer.eval("document.title"))
     }
 
     fn text(&self) -> Result<String, String> {
+        self.ensure_open()?;
         self.with_renderer(|renderer| {
             renderer.eval("document.body === null ? '' : document.body.innerText")
         })
@@ -767,16 +1111,40 @@ impl GuestTab for Tab {
         *self.history.borrow_mut() = TabHistory { entries, index };
         Ok(())
     }
+
+    fn window_id(&self) -> Option<u64> {
+        Some(self.owner)
+    }
+
+    fn window_opener(&self) -> Option<u64> {
+        lock(&self.window).opener
+    }
+
+    fn is_closed(&self) -> bool {
+        self.services.is_closed()
+    }
 }
 
 impl Tab {
-    fn in_context(context: Arc<ContextState>, url: String, html: String) -> Result<Self, String> {
-        let parsed = url::Url::parse(&url).map_err(|_| format!("invalid url: {url}"))?;
+    fn in_context(context: Arc<ContextState>, url: &str, html: &str) -> Result<Self, String> {
+        let window = context.windows.register(next_owner());
+        Self::with_window(context, window, url, html)
+    }
+
+    fn with_window(
+        context: Arc<ContextState>,
+        window: WindowInit,
+        url: &str,
+        html: &str,
+    ) -> Result<Self, String> {
+        let parsed = url::Url::parse(url).map_err(|_| format!("invalid url: {url}"))?;
         let services = Arc::new(WasmServices::new(
             Arc::clone(&context),
             StorageKey::from_origin(&parsed.origin()),
+            window,
         ));
         let owner = services.owner;
+        let record = Arc::clone(&services.window);
         let shared_fonts = lock(fonts()).clone();
         let renderer = EmbeddedRenderer::with_fonts(
             Arc::clone(&services) as Arc<dyn renderer::BrowserServices>,
@@ -796,20 +1164,38 @@ impl Tab {
             owner,
             context,
             services,
+            window: record,
             renderer: RefCell::new(renderer),
             pending_navigation: Arc::new(Mutex::new(None)),
             active_navigation_dial: RefCell::new(None),
             navigation_errors: RefCell::new(Vec::new()),
-            history: RefCell::new(TabHistory::new(HistoryEntry::Local { url, html })),
+            history: RefCell::new(TabHistory::new(HistoryEntry::Local {
+                url: url.to_owned(),
+                html: html.to_owned(),
+            })),
             viewport: RefCell::new(None),
             init_scripts: RefCell::new(Vec::new()),
+            bindings: RefCell::new(Vec::new()),
             last_response: RefCell::new(None),
         };
         tab.mount_document(mount)?;
         Ok(tab)
     }
 
+    fn ensure_open(&self) -> Result<(), String> {
+        if self.is_closed() {
+            Err("tab is closed".to_owned())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn is_closed(&self) -> bool {
+        self.services.is_closed()
+    }
+
     fn mount_entry(&self, url: &str, html: &str) -> Result<(), String> {
+        self.ensure_open()?;
         let parsed = url::Url::parse(url).map_err(|_| format!("invalid url: {url}"))?;
         self.cancel_pending_navigation();
         self.services
@@ -831,6 +1217,19 @@ impl Tab {
         let mut scripts = lock(&self.context.init_scripts).clone();
         scripts.extend(self.init_scripts.borrow().iter().cloned());
         mount.head.init_scripts = scripts;
+        mount.head.bindings.clone_from(&self.bindings.borrow());
+        mount.tab = self.tab_state();
+    }
+
+    fn tab_state(&self) -> renderer::TabState {
+        let window = lock(&self.window);
+        renderer::TabState {
+            id: Some(renderer::WindowId::new(self.owner)),
+            name: window.name.clone(),
+            auxiliary_with_opener: window.opener.is_some(),
+            popup_sandbox: window.popup_sandbox,
+            secure_context: window.secure_context,
+        }
     }
 
     fn mount_document(&self, mut mount: Mount) -> Result<(), String> {
@@ -844,8 +1243,15 @@ impl Tab {
 
     fn goto_url(&self, url: &str) -> Result<(), String> {
         let parsed = url::Url::parse(url).map_err(|_| format!("invalid url: {url}"))?;
+        self.start_navigation(parsed)
+    }
+
+    fn start_navigation(&self, parsed: url::Url) -> Result<(), String> {
         if !matches!(parsed.scheme(), "http" | "https") {
             return Err(format!("unsupported url scheme: {}", parsed.scheme()));
+        }
+        if self.services.is_blocked(parsed.as_str()) {
+            return Err(format!("blocked url: {parsed}"));
         }
         self.cancel_pending_navigation();
         let id = NEXT_DIAL.fetch_add(1, Ordering::Relaxed);
@@ -884,11 +1290,28 @@ impl Tab {
         operation(&mut self.renderer.borrow_mut()).map_err(|error| error.to_string())
     }
 
+    fn drain_inbox(&self) -> Vec<QueuedEvent> {
+        lock(&self.window).drain()
+    }
+
+    fn has_queued_events(&self) -> bool {
+        lock(&self.window).has_queued_events()
+    }
+
     fn cancel_pending_navigation(&self) {
         if let Some(id) = self.active_navigation_dial.borrow_mut().take() {
             self.services.registry.cancel(id);
         }
         let _discarded = lock(&self.pending_navigation).take();
+    }
+}
+
+impl Drop for Tab {
+    fn drop(&mut self) {
+        self.context
+            .windows
+            .release(self.owner, &Arc::clone(&self.window));
+        self.context.storage.remove_session(self.owner);
     }
 }
 
@@ -914,135 +1337,74 @@ fn format_remote_value(value: &RemoteValue) -> String {
     }
 }
 
-fn finite(value: f64, name: &str) -> Result<f64, String> {
-    value
-        .is_finite()
-        .then_some(value)
-        .ok_or_else(|| format!("non-finite {name}"))
-}
-
-fn js_string_literal(value: &str) -> String {
-    let mut out = String::with_capacity(value.len() + 2);
-    out.push('"');
-    for ch in value.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 || c == '\u{2028}' || c == '\u{2029}' => {
-                use std::fmt::Write as _;
-                let _ = write!(out, "\\u{:04X}", c as u32);
-            }
-            c => out.push(c),
-        }
+fn console_level(level: renderer::ConsoleLevel) -> WitConsoleLevel {
+    match level {
+        renderer::ConsoleLevel::Log => WitConsoleLevel::Log,
+        renderer::ConsoleLevel::Debug => WitConsoleLevel::Debug,
+        renderer::ConsoleLevel::Info => WitConsoleLevel::Info,
+        renderer::ConsoleLevel::Warning => WitConsoleLevel::Warning,
+        renderer::ConsoleLevel::Error => WitConsoleLevel::Error,
+        renderer::ConsoleLevel::Assert => WitConsoleLevel::Assert,
+        renderer::ConsoleLevel::Trace => WitConsoleLevel::Trace,
+        renderer::ConsoleLevel::Dir => WitConsoleLevel::Dir,
+        renderer::ConsoleLevel::Table => WitConsoleLevel::Table,
+        renderer::ConsoleLevel::StartGroup => WitConsoleLevel::StartGroup,
+        renderer::ConsoleLevel::StartGroupCollapsed => WitConsoleLevel::StartGroupCollapsed,
+        renderer::ConsoleLevel::EndGroup => WitConsoleLevel::EndGroup,
     }
-    out.push('"');
-    out
 }
 
-// https://w3c.github.io/webdriver/#perform-actions
-fn input_action_script(event: &InputEvent) -> Result<String, String> {
-    let payload = match event {
-        InputEvent::PointerMove(PointerEvent { x, y, .. }) => {
-            let x = finite(*x, "x")?;
-            let y = finite(*y, "y")?;
-            format!(
-                r#"[{{"type":"pointer","id":"mouse","parameters":{{"pointerType":"mouse"}},"actions":[{{"type":"pointerMove","origin":"viewport","x":{x},"y":{y}}}]}}]"#
-            )
-        }
-        InputEvent::PointerDown(PointerEvent { x, y, button }) => {
-            let x = finite(*x, "x")?;
-            let y = finite(*y, "y")?;
-            format!(
-                r#"[{{"type":"pointer","id":"mouse","parameters":{{"pointerType":"mouse"}},"actions":[{{"type":"pointerMove","origin":"viewport","x":{x},"y":{y}}},{{"type":"pointerDown","button":{button}}}]}}]"#
-            )
-        }
-        InputEvent::PointerUp(PointerEvent { x, y, button }) => {
-            let x = finite(*x, "x")?;
-            let y = finite(*y, "y")?;
-            format!(
-                r#"[{{"type":"pointer","id":"mouse","parameters":{{"pointerType":"mouse"}},"actions":[{{"type":"pointerMove","origin":"viewport","x":{x},"y":{y}}},{{"type":"pointerUp","button":{button}}}]}}]"#
-            )
-        }
-        InputEvent::DoubleClick(PointerEvent { x, y, button }) => {
-            let x = finite(*x, "x")?;
-            let y = finite(*y, "y")?;
-            format!(
-                r#"[{{"type":"pointer","id":"mouse","parameters":{{"pointerType":"mouse"}},"actions":[{{"type":"pointerMove","origin":"viewport","x":{x},"y":{y}}},{{"type":"pointerDown","button":{button},"clickCount":1}},{{"type":"pointerUp","button":{button},"clickCount":1}},{{"type":"pointerDown","button":{button},"clickCount":2}},{{"type":"pointerUp","button":{button},"clickCount":2}}]}}]"#
-            )
-        }
-        InputEvent::Wheel(WheelEvent {
-            x,
-            y,
-            delta_x,
-            delta_y,
-        }) => {
-            let x = finite(*x, "x")?;
-            let y = finite(*y, "y")?;
-            let dx = finite(*delta_x, "delta-x")?;
-            let dy = finite(*delta_y, "delta-y")?;
-            format!(
-                r#"[{{"type":"wheel","id":"wheel","actions":[{{"type":"scroll","x":{x},"y":{y},"deltaX":{dx},"deltaY":{dy}}}]}}]"#
-            )
-        }
-        InputEvent::KeyDown(key) => {
-            let key = js_string_literal(key);
-            format!(
-                r#"[{{"type":"key","id":"keyboard","actions":[{{"type":"keyDown","value":{key}}}]}}]"#
-            )
-        }
-        InputEvent::KeyUp(key) => {
-            let key = js_string_literal(key);
-            format!(
-                r#"[{{"type":"key","id":"keyboard","actions":[{{"type":"keyUp","value":{key}}}]}}]"#
-            )
-        }
-        InputEvent::InsertText(text) => {
-            let text = js_string_literal(text);
-            format!(
-                r#"[{{"type":"key","id":"keyboard","actions":[{{"type":"insertText","value":{text}}}]}}]"#
-            )
-        }
-    };
-    Ok(format!(
-        "(function(){{return host.__tbWebDriverActions({payload});}})()"
-    ))
-}
-
-fn to_event(event: RendererEvent) -> Option<Event> {
+fn to_event(event: RendererEvent) -> Event {
     match event {
         RendererEvent::Browser(event) => match event {
-            BrowserEvent::Navigated { url, .. } => Some(Event::Navigated(url)),
+            BrowserEvent::Navigated { url, .. } => Event::Navigated(url),
+            BrowserEvent::NavigationStarted {
+                url,
+                replace,
+                entry: _,
+                pending,
+            } => Event::NavigationStarted(NavigationStart {
+                url,
+                replace,
+                pending,
+            }),
+            BrowserEvent::FrameAdded { url, .. } => Event::FrameAdded(url),
+            BrowserEvent::FrameRemoved => Event::FrameRemoved,
+            BrowserEvent::DocumentOpened => Event::DocumentOpened,
+            BrowserEvent::LoadStopped => Event::LoadStopped,
+            BrowserEvent::Binding { name, payload } => Event::Binding((name, payload)),
+            BrowserEvent::Console { level, args } => Event::Console((console_level(level), args)),
+            BrowserEvent::ExceptionThrown {
+                text,
+                filename,
+                line,
+                column,
+            } => Event::ExceptionThrown(WitException {
+                text,
+                filename,
+                line,
+                column,
+            }),
             BrowserEvent::HistoryUpdated {
                 url,
                 state,
                 handling,
-            } => Some(Event::HistoryUpdated((
+            } => Event::HistoryUpdated((
                 url,
                 state,
                 match handling {
                     HistoryHandling::Push => HostHistoryHandling::Push,
                     HistoryHandling::Replace => HostHistoryHandling::Replace,
                 },
-            ))),
-            BrowserEvent::HistoryTraversal { delta } => Some(Event::HistoryTraversal(delta)),
-            BrowserEvent::Load => Some(Event::Load),
-            BrowserEvent::DomContentLoaded => Some(Event::DomContentLoaded),
-            BrowserEvent::NavigationStarted { .. }
-            | BrowserEvent::FrameAdded { .. }
-            | BrowserEvent::FrameRemoved
-            | BrowserEvent::DocumentOpened
-            | BrowserEvent::LoadStopped
-            | BrowserEvent::Binding { .. }
-            | BrowserEvent::Console { .. }
-            | BrowserEvent::ExceptionThrown { .. } => None,
+            )),
+            BrowserEvent::HistoryTraversal { delta } => Event::HistoryTraversal(delta),
+            BrowserEvent::Load => Event::Load,
+            BrowserEvent::DomContentLoaded => Event::DomContentLoaded,
         },
-        RendererEvent::Timer(id) => Some(Event::Timer(id.get())),
-        RendererEvent::Fetch { status } => Some(Event::Fetch(status)),
-        RendererEvent::FetchFailed => Some(Event::FetchFailed),
-        RendererEvent::ScriptFailed => Some(Event::ScriptFailed),
+        RendererEvent::Timer(id) => Event::Timer(id.get()),
+        RendererEvent::Fetch { status } => Event::Fetch(status),
+        RendererEvent::FetchFailed => Event::FetchFailed,
+        RendererEvent::ScriptFailed => Event::ScriptFailed,
     }
 }
 
@@ -1169,6 +1531,15 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
 static NEXT_DIAL: AtomicU64 = AtomicU64::new(1);
 
+fn next_owner() -> u64 {
+    NEXT_OWNER.fetch_add(1, Ordering::Relaxed)
+}
+
+struct FrameEntry {
+    parent: Option<u64>,
+    sandbox: renderer::SandboxFlags,
+}
+
 struct WasmServices {
     owner: u64,
     context: Arc<ContextState>,
@@ -1177,11 +1548,20 @@ struct WasmServices {
     overrides: Mutex<net::RequestOverrides>,
     committed_origin: Mutex<Option<StorageKey>>,
     registry: Arc<DialRegistry>,
+    window: Arc<Mutex<WindowRecord>>,
+    frames: Mutex<HashMap<u64, FrameEntry>>,
+    pending_events: Mutex<Vec<FrameEvent>>,
+    blocked_urls: Mutex<Vec<String>>,
 }
 
 impl WasmServices {
-    fn new(context: Arc<ContextState>, initial_origin: Option<StorageKey>) -> Self {
-        let owner = NEXT_OWNER.fetch_add(1, Ordering::Relaxed);
+    fn new(
+        context: Arc<ContextState>,
+        initial_origin: Option<StorageKey>,
+        window: WindowInit,
+    ) -> Self {
+        let owner = window.id;
+        let popup_sandbox = lock(&window.record).popup_sandbox;
         context.storage.create_session(owner);
         let agent = context.agent_for_owner(owner);
         let dialer = Dialer::new(agent.clone(), Arc::clone(&context.cache));
@@ -1193,6 +1573,16 @@ impl WasmServices {
             overrides: Mutex::new(net::RequestOverrides::default()),
             committed_origin: Mutex::new(initial_origin),
             registry: Arc::new(DialRegistry::new()),
+            window: window.record,
+            frames: Mutex::new(HashMap::from([(
+                0,
+                FrameEntry {
+                    parent: None,
+                    sandbox: popup_sandbox,
+                },
+            )])),
+            pending_events: Mutex::new(Vec::new()),
+            blocked_urls: Mutex::new(Vec::new()),
         }
     }
 
@@ -1222,10 +1612,58 @@ impl WasmServices {
     fn overrides(&self) -> net::RequestOverrides {
         lock(&self.overrides).clone()
     }
+
+    fn is_closed(&self) -> bool {
+        lock(&self.window).closed
+    }
+
+    fn frames(&self) -> Vec<(u64, Option<u64>)> {
+        let mut frames: Vec<(u64, Option<u64>)> = lock(&self.frames)
+            .iter()
+            .map(|(id, entry)| (*id, entry.parent))
+            .collect();
+        frames.sort_unstable_by_key(|(id, _)| *id);
+        frames
+    }
+
+    fn child_frames(&self) -> Vec<u64> {
+        self.frames()
+            .into_iter()
+            .filter_map(|(id, _)| (id != 0).then_some(id))
+            .collect()
+    }
+
+    fn frame_sandbox(&self, frame: renderer::FrameId) -> renderer::SandboxFlags {
+        lock(&self.frames)
+            .get(&frame.get())
+            .map_or(renderer::SandboxFlags::empty(), |entry| entry.sandbox)
+    }
+
+    fn set_blocked_urls(&self, patterns: Vec<String>) {
+        *lock(&self.blocked_urls) = patterns;
+    }
+
+    fn is_blocked(&self, url: &str) -> bool {
+        lock(&self.blocked_urls)
+            .iter()
+            .any(|pattern| net::wildcard_matches(pattern, url))
+    }
+
+    fn push_event(&self, event: FrameEvent) {
+        lock(&self.pending_events).push(event);
+    }
+
+    fn take_pending_events(&self) -> Vec<FrameEvent> {
+        std::mem::take(&mut *lock(&self.pending_events))
+    }
 }
 
 impl NetworkHost for WasmServices {
     fn start_dial(&self, request: DialRequest, completion: DialCompletion) -> DialCancellation {
+        if self.is_blocked(request.url.as_str()) {
+            completion(Err(DialFailure::Cancelled));
+            return Box::new(|| {});
+        }
         let Some(initiator) = request.initiator.to_url().map(|url| url.origin()) else {
             completion(Err(DialFailure::Connect));
             return Box::new(|| {});
@@ -1293,13 +1731,16 @@ impl StorageHost for WasmServices {
             .set_script_cookie_partition(write, url, partition_key);
     }
 
+    // https://html.spec.whatwg.org/multipage/webstorage.html#the-sessionstorage-attribute
     fn remote_session_get(
         &self,
-        _window: renderer::WindowId,
-        _origin: &StorageKey,
-        _key: &str,
+        window: renderer::WindowId,
+        origin: &StorageKey,
+        key: &str,
     ) -> Option<String> {
-        None
+        self.context
+            .storage
+            .get(StorageKind::Session, window.get(), origin, key)
     }
 
     fn storage_get(&self, kind: StorageKind, origin: &StorageKey, key: &str) -> Option<String> {
@@ -1318,42 +1759,63 @@ impl StorageHost for WasmServices {
         &self,
         kind: StorageKind,
         origin: &StorageKey,
-        _url: &str,
+        url: &str,
         key: &str,
         value: &str,
-        _source: renderer::FrameId,
+        source: renderer::FrameId,
     ) -> Result<Option<StorageChange>, renderer::StorageError> {
         let Some(authorized) = self.authorize_storage(origin) else {
             return Ok(None);
         };
-        self.context
+        let change = self
+            .context
             .storage
-            .set(kind, self.owner, &authorized, key, value)
+            .set(kind, self.owner, &authorized, key, value)?;
+        if let Some(change) = &change {
+            self.context.windows.storage_changed(
+                self.owner,
+                source,
+                &authorized,
+                kind,
+                url,
+                change,
+            );
+        }
+        Ok(change)
     }
 
     fn storage_remove(
         &self,
         kind: StorageKind,
         origin: &StorageKey,
-        _url: &str,
+        url: &str,
         key: &str,
-        _source: renderer::FrameId,
+        source: renderer::FrameId,
     ) -> Option<StorageChange> {
         let authorized = self.authorize_storage(origin)?;
-        self.context
+        let change = self
+            .context
             .storage
-            .remove(kind, self.owner, &authorized, key)
+            .remove(kind, self.owner, &authorized, key)?;
+        self.context
+            .windows
+            .storage_changed(self.owner, source, &authorized, kind, url, &change);
+        Some(change)
     }
 
     fn storage_clear(
         &self,
         kind: StorageKind,
         origin: &StorageKey,
-        _url: &str,
-        _source: renderer::FrameId,
+        url: &str,
+        source: renderer::FrameId,
     ) -> Option<StorageChange> {
         let authorized = self.authorize_storage(origin)?;
-        self.context.storage.clear(kind, self.owner, &authorized)
+        let change = self.context.storage.clear(kind, self.owner, &authorized)?;
+        self.context
+            .windows
+            .storage_changed(self.owner, source, &authorized, kind, url, &change);
+        Some(change)
     }
 
     fn create_object_url(
@@ -1403,39 +1865,115 @@ impl StorageHost for WasmServices {
 }
 
 impl BrowsingContextHost for WasmServices {
+    // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#simple-dialogs
+    fn user_prompt(
+        &self,
+        frame: renderer::FrameId,
+        kind: renderer::PromptKind,
+        message: &str,
+        default_value: Option<&str>,
+    ) -> renderer::PromptOutcome {
+        #[cfg(test)]
+        {
+            self.context.prompt(frame, kind, message, default_value)
+        }
+        #[cfg(not(test))]
+        {
+            host_prompt(frame, kind, message, default_value)
+        }
+    }
+
+    // https://html.spec.whatwg.org/multipage/nav-history-apis.html#window-open-steps
     fn window_open(
         &self,
-        _url: Option<&url::Url>,
-        _target: &renderer::TargetName,
-        _opener: renderer::OpenerPolicy,
-        _source: &renderer::NavigationSource,
+        url: Option<&url::Url>,
+        target: &renderer::TargetName,
+        opener: renderer::OpenerPolicy,
+        source: &renderer::NavigationSource,
     ) -> Option<renderer::OpenedWindow> {
-        None
+        let sandbox = self.frame_sandbox(source.frame);
+        let window = self.context.windows.window_open(
+            url,
+            target,
+            self.owner,
+            opener,
+            sandbox,
+            source.secure_context,
+        )?;
+        self.push_event(FrameEvent {
+            frame: 0,
+            event: Event::WindowOpened(window.id.get()),
+        });
+        Some(window)
     }
 
     fn navigate_named(
         &self,
-        _name: &renderer::ContextName,
-        _url: Option<&url::Url>,
+        name: &renderer::ContextName,
+        url: Option<&url::Url>,
         _opener: renderer::OpenerPolicy,
         _source: &renderer::NavigationSource,
     ) -> Option<renderer::WindowId> {
-        None
+        let id = self.context.windows.lookup_name(name)?;
+        if let Some(url) = url {
+            self.context.windows.navigate(id, url.clone());
+        }
+        Some(renderer::WindowId::new(id))
     }
 
-    fn set_window_name(&self, _change: renderer::NameChange) {}
+    fn set_window_name(&self, change: renderer::NameChange) {
+        let name = match change {
+            renderer::NameChange::Assigned(name) => name,
+            renderer::NameChange::Reset => None,
+        };
+        self.context.windows.set_window_name(self.owner, name);
+    }
 
-    fn window_close(&self, _window: renderer::WindowId) {}
+    fn frame_created(
+        &self,
+        frame: renderer::FrameId,
+        parent: renderer::FrameId,
+        _kind: renderer::FrameKind,
+        sandbox: renderer::SandboxFlags,
+    ) {
+        lock(&self.frames).insert(
+            frame.get(),
+            FrameEntry {
+                parent: Some(parent.get()),
+                sandbox,
+            },
+        );
+    }
+
+    fn frame_destroyed(&self, frame: renderer::FrameId) {
+        let _removed = lock(&self.frames).remove(&frame.get());
+        self.push_event(FrameEvent {
+            frame: frame.get(),
+            event: Event::FrameRemoved,
+        });
+    }
+
+    fn window_close(&self, window: renderer::WindowId) {
+        if self.context.windows.may_close(window.get(), self.owner) {
+            self.context.windows.close(window.get());
+        }
+    }
 
     fn window_opener(&self) -> Option<renderer::WindowId> {
-        None
+        lock(&self.window).opener.map(renderer::WindowId::new)
     }
 
-    fn window_post_message(&self, _window: renderer::WindowId, _message: renderer::PostedMessage) {}
+    fn window_post_message(&self, window: renderer::WindowId, message: renderer::PostedMessage) {
+        self.context.windows.window_post_message(window, message);
+    }
 }
 
 impl MessagingHost for WasmServices {
-    fn broadcast_post(&self, _origin: &StorageKey, _name: &str, _payload: &str, _channel: u64) {}
+    fn broadcast_post(&self, origin: &StorageKey, name: &str, payload: &str, channel: u64) {
+        self.context
+            .windows
+            .broadcast_post(self.owner, origin, name, payload, channel);
+    }
 }
 
 impl Drop for WasmServices {
@@ -1444,18 +1982,23 @@ impl Drop for WasmServices {
         for id in ids {
             self.registry.cancel(id);
         }
-        self.context.storage.remove_session(self.owner);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        Context, ContextState, Cookie, GuestContext, GuestTab, HistoryEntry, InputEvent,
-        NavigationResponse, OriginStorage, PointerEvent, StorageEntry, StorageKey, StorageState,
-        Tab, WitHistoryEntry, WitTabState,
+        AxTreeOptions, Context, ContextState, Cookie, DomError, Event, GuestContext, GuestTab,
+        Header, HistoryEntry, InputEvent, NavigationResponse, NodeHandle, OriginStorage,
+        ScreenshotRequest, StorageEntry, StorageKey, StorageState, Tab, UploadFile,
+        WitHistoryEntry, WitTabState, lock,
     };
-    use std::sync::Arc;
+    use crate::bindings::exports::tinybrowser::browser::engine::{
+        ConsoleLevel, KeyEvent, PointerEvent, ScreenshotClip, ScreenshotFormat, WheelEvent,
+    };
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::{Arc, Mutex};
 
     type CookieRow = (
         String,
@@ -1474,6 +2017,14 @@ mod tests {
         Context {
             state: Arc::new(ContextState::new(net::ValidIdentity::default())),
         }
+    }
+
+    fn tab(context: &Arc<ContextState>, url: &str) -> Tab {
+        tab_with_html(context, url, "<html><body>page</body></html>")
+    }
+
+    fn tab_with_html(context: &Arc<ContextState>, url: &str, html: &str) -> Tab {
+        Tab::in_context(Arc::clone(context), url, html).expect("a mounted tab")
     }
 
     fn store_cookie(context: &Context, url: &str, header: &str) {
@@ -1529,33 +2080,49 @@ mod tests {
             .collect()
     }
 
-    fn tab(context: &Arc<ContextState>, url: &str) -> Tab {
-        Tab::in_context(
-            Arc::clone(context),
-            url.to_owned(),
-            "<html><body>page</body></html>".to_owned(),
-        )
-        .expect("a mounted tab")
-    }
+    type RequestLog = Vec<(String, Vec<(String, String)>)>;
 
     struct MockTransport {
         status: u16,
         headers: Vec<(String, String)>,
         body: &'static [u8],
+        requests: Mutex<RequestLog>,
+    }
+
+    impl MockTransport {
+        fn new(status: u16, headers: Vec<(String, String)>, body: &'static [u8]) -> Self {
+            Self {
+                status,
+                headers,
+                body,
+                requests: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn requests(&self) -> std::sync::MutexGuard<'_, RequestLog> {
+            self.requests
+                .lock()
+                .expect("the request log is not poisoned")
+        }
     }
 
     impl net::Transport for MockTransport {
         fn exchange(
             &self,
-            _request: net::WireRequest,
+            request: net::WireRequest,
             _budget: net::HopBudget,
-        ) -> std::pin::Pin<
-            Box<
-                dyn std::future::Future<Output = Result<net::WireResponse, net::NetError>>
-                    + Send
-                    + '_,
-            >,
-        > {
+        ) -> Pin<Box<dyn Future<Output = Result<net::WireResponse, net::NetError>> + Send + '_>>
+        {
+            self.requests().push((
+                request.url.to_string(),
+                request
+                    .headers
+                    .iter()
+                    .map(|(name, value)| {
+                        (name.to_owned(), String::from_utf8_lossy(value).into_owned())
+                    })
+                    .collect(),
+            ));
             let mut headers = net::HeaderMap::new();
             for (name, value) in &self.headers {
                 headers
@@ -1582,14 +2149,22 @@ mod tests {
     }
 
     fn drive_navigation(tab: &Tab) {
-        for _ in 0..16 {
+        for _ in 0..64 {
             super::drain_ready_dials();
-            if super::lock(&tab.pending_navigation).is_some() {
+            if lock(&tab.pending_navigation).is_some() {
                 tab.step();
                 return;
             }
         }
         panic!("the navigation dial did not settle");
+    }
+
+    fn settle(tab: &Tab) {
+        for _ in 0..64 {
+            if tab.step().is_none() {
+                return;
+            }
+        }
     }
 
     #[test]
@@ -1618,6 +2193,26 @@ mod tests {
     }
 
     #[test]
+    fn render_does_not_change_the_viewport() {
+        let context = Arc::new(ContextState::new(net::ValidIdentity::default()));
+        let tab = tab(&context, "https://one.test/page");
+        tab.set_viewport(640, 480).expect("viewport");
+        let frame = tab.render(120, 90).expect("render");
+        assert_eq!(frame.width, 120);
+        assert_eq!(frame.height, 90);
+        assert_eq!(
+            tab.eval("window.innerWidth".to_owned()).expect("width"),
+            "640",
+            "render overwrites the live viewport width"
+        );
+        assert_eq!(
+            tab.eval("window.innerHeight".to_owned()).expect("height"),
+            "480",
+            "render overwrites the live viewport height"
+        );
+    }
+
+    #[test]
     fn init_scripts_run_in_registration_order_before_inline_scripts() {
         let context = context();
         context.add_init_script("window.__log = ['context']".to_owned());
@@ -1637,15 +2232,40 @@ mod tests {
     }
 
     #[test]
+    fn removed_init_script_does_not_run_on_the_next_mount() {
+        let context = Arc::new(ContextState::new(net::ValidIdentity::default()));
+        let tab = tab(&context, "https://one.test/page");
+        let id = tab.add_init_script("window.__ran = true".to_owned());
+        tab.mount(
+            "https://two.test/next".to_owned(),
+            "<html><body>next</body></html>".to_owned(),
+        )
+        .expect("mount");
+        assert_eq!(tab.eval("window.__ran".to_owned()).expect("ran"), "true");
+
+        tab.remove_init_script(id);
+        tab.mount(
+            "https://three.test/next".to_owned(),
+            "<html><body>next</body></html>".to_owned(),
+        )
+        .expect("mount");
+        assert_eq!(
+            tab.eval("typeof window.__ran".to_owned()).expect("ran"),
+            "undefined",
+            "a removed init script still runs"
+        );
+    }
+
+    #[test]
     fn last_response_reports_the_http_navigation_and_resets_on_local_mount() {
-        let transport = Arc::new(MockTransport {
-            status: 203,
-            headers: vec![
+        let transport = Arc::new(MockTransport::new(
+            203,
+            vec![
                 ("content-type".to_owned(), "text/html".to_owned()),
                 ("x-test".to_owned(), "one".to_owned()),
             ],
-            body: b"<html><body>network</body></html>",
-        });
+            b"<html><body>network</body></html>",
+        ));
         let context = context_with_transport(transport);
         let tab = tab(&context, "https://start.test/");
 
@@ -1698,6 +2318,7 @@ mod tests {
             x: 4.0,
             y: 4.0,
             button: 0,
+            modifiers: 0,
         }))
         .expect("dispatch");
 
@@ -1705,6 +2326,165 @@ mod tests {
             tab.eval("window.__trusted".to_owned()).expect("trusted"),
             "true",
             "a double click does not dispatch a trusted dblclick event"
+        );
+    }
+
+    #[test]
+    fn pointer_modifiers_reach_the_event() {
+        let context = Arc::new(ContextState::new(net::ValidIdentity::default()));
+        let tab = tab(&context, "https://one.test/page");
+        tab.eval(
+            "window.__mods = null; document.addEventListener('mousedown', event => { window.__mods = [event.altKey, event.ctrlKey, event.metaKey, event.shiftKey].join(','); }, true);".to_owned(),
+        )
+        .expect("listener");
+        tab.dispatch_input(InputEvent::PointerDown(PointerEvent {
+            x: 2.0,
+            y: 2.0,
+            button: 0,
+            modifiers: 1 | 2 | 8,
+        }))
+        .expect("dispatch");
+
+        assert_eq!(
+            tab.eval("window.__mods".to_owned()).expect("modifiers"),
+            "true,true,false,true",
+            "pointer modifiers are not delivered as KeyboardEvent modifier flags"
+        );
+    }
+
+    #[test]
+    fn insert_text_targets_the_focused_element() {
+        let context = Arc::new(ContextState::new(net::ValidIdentity::default()));
+        let tab = tab_with_html(
+            &context,
+            "https://one.test/page",
+            "<html><body><input id=field></body></html>",
+        );
+        tab.eval("document.getElementById('field').focus()".to_owned())
+            .expect("focus");
+        tab.dispatch_input(InputEvent::InsertText("hello".to_owned()))
+            .expect("insert");
+        assert_eq!(
+            tab.eval("document.getElementById('field').value".to_owned())
+                .expect("value"),
+            "hello",
+            "insertText does not reach the focused editable element"
+        );
+    }
+
+    #[test]
+    fn wheel_event_reaches_the_page() {
+        let context = Arc::new(ContextState::new(net::ValidIdentity::default()));
+        let tab = tab(&context, "https://one.test/page");
+        tab.eval(
+            "window.__wheel = null; document.addEventListener('wheel', event => { window.__wheel = [event.deltaX, event.deltaY].join(','); }, true);".to_owned(),
+        )
+        .expect("listener");
+        tab.dispatch_input(InputEvent::Wheel(WheelEvent {
+            x: 3.0,
+            y: 4.0,
+            delta_x: 5.0,
+            delta_y: 6.0,
+            modifiers: 0,
+        }))
+        .expect("dispatch");
+        assert_eq!(
+            tab.eval("window.__wheel".to_owned()).expect("wheel"),
+            "5,6",
+            "a wheel event does not carry its scroll deltas"
+        );
+    }
+
+    #[test]
+    fn key_down_reports_the_named_key_and_modifiers() {
+        let context = Arc::new(ContextState::new(net::ValidIdentity::default()));
+        let tab = tab(&context, "https://one.test/page");
+        tab.eval(
+            "window.__key = null; document.addEventListener('keydown', event => { window.__key = [event.key, event.shiftKey].join(','); }, true);".to_owned(),
+        )
+        .expect("listener");
+        tab.dispatch_input(InputEvent::KeyDown(KeyEvent {
+            key: "A".to_owned(),
+            modifiers: 8,
+        }))
+        .expect("dispatch");
+        assert_eq!(
+            tab.eval("window.__key".to_owned()).expect("key"),
+            "A,true",
+            "a key event loses its key value or modifier flags"
+        );
+    }
+
+    #[test]
+    fn touch_pointer_down_is_trusted_and_typed() {
+        let context = Arc::new(ContextState::new(net::ValidIdentity::default()));
+        let tab = tab(&context, "https://one.test/page");
+        tab.eval(
+            "window.__touch = null; document.addEventListener('pointerdown', event => { window.__touch = [event.pointerType, event.isTrusted].join(','); }, true);".to_owned(),
+        )
+        .expect("listener");
+        tab.dispatch_input(InputEvent::TouchStart(PointerEvent {
+            x: 5.0,
+            y: 5.0,
+            button: 0,
+            modifiers: 0,
+        }))
+        .expect("dispatch");
+        assert_eq!(
+            tab.eval("window.__touch".to_owned()).expect("touch"),
+            "touch,true",
+            "a touch start does not dispatch a trusted touch pointer event"
+        );
+    }
+
+    #[test]
+    fn set_file_input_uploads_named_files_and_respects_append() {
+        let context = Arc::new(ContextState::new(net::ValidIdentity::default()));
+        let tab = tab_with_html(
+            &context,
+            "https://one.test/page",
+            "<html><body><input id=file type=file></body></html>",
+        );
+        tab.set_viewport(800, 600).expect("viewport");
+        let first = UploadFile {
+            name: "one.txt".to_owned(),
+            data: b"one".to_vec(),
+            mime_type: "text/plain".to_owned(),
+            last_modified: 1,
+        };
+        let second = UploadFile {
+            name: "two.txt".to_owned(),
+            data: b"two".to_vec(),
+            mime_type: "text/plain".to_owned(),
+            last_modified: 2,
+        };
+        tab.set_file_input("#file".to_owned(), vec![first.clone()], false)
+            .expect("upload");
+        assert_eq!(
+            tab.eval("document.getElementById('file').files.length".to_owned())
+                .expect("length"),
+            "1"
+        );
+        assert_eq!(
+            tab.eval("document.getElementById('file').files[0].name".to_owned())
+                .expect("name"),
+            "one.txt"
+        );
+        tab.set_file_input("#file".to_owned(), vec![second], true)
+            .expect("append");
+        assert_eq!(
+            tab.eval("document.getElementById('file').files.length".to_owned())
+                .expect("length"),
+            "2",
+            "append replaces the previous selection instead of adding to it"
+        );
+        tab.set_file_input("#file".to_owned(), vec![first], false)
+            .expect("replace");
+        assert_eq!(
+            tab.eval("document.getElementById('file').files[0].name".to_owned())
+                .expect("name"),
+            "one.txt",
+            "a non-append upload keeps the previous selection"
         );
     }
 
@@ -2168,5 +2948,654 @@ mod tests {
             tab.active_navigation_dial.borrow().is_none(),
             "reload of about:blank starts a network navigation"
         );
+    }
+
+    fn ax_tab(context: &Arc<ContextState>) -> Tab {
+        let tab = tab_with_html(
+            context,
+            "https://ax.test/page",
+            "<!doctype html><html><body>\
+             <button id=b>Click</button>\
+             <input id=i value=hello>\
+             <div style='height:1200px'>tall</div>\
+             <iframe srcdoc=\"<button id=child>Child</button>\"></iframe>\
+             </body></html>",
+        );
+        tab.set_viewport(800, 600).expect("viewport");
+        settle(&tab);
+        tab
+    }
+
+    fn find_ax(tab: &Tab, role: &str, name: &str) -> NodeHandle {
+        let tree = tab.ax_tree(None).expect("ax tree");
+        tree.nodes
+            .iter()
+            .find(|node| node.role == role && node.name.as_deref() == Some(name))
+            .unwrap_or_else(|| panic!("no {role} named {name} in the AX tree"))
+            .handle
+    }
+
+    #[test]
+    fn ax_tree_and_node_apis_describe_a_document() {
+        let context = Arc::new(ContextState::new(net::ValidIdentity::default()));
+        let tab = ax_tab(&context);
+        let tree = tab.ax_tree(None).expect("ax tree");
+        assert!(tree.root.is_some(), "the AX tree has no root");
+        assert!(!tree.nodes.is_empty());
+
+        let button = find_ax(&tab, "button", "Click");
+        let node = tab.ax_node(button).expect("ax node");
+        assert_eq!(node.role, "button");
+        assert_eq!(node.name.as_deref(), Some("Click"));
+
+        let state = tab.node_state(button).expect("node state");
+        assert_eq!(state.tag_name, "BUTTON");
+        assert!(state.visible);
+        assert!(state.focusable);
+        assert!(!state.focused);
+
+        let attributes = tab.node_attributes(button).expect("attributes");
+        assert!(
+            attributes.contains(&("id".to_owned(), "b".to_owned())),
+            "node attributes drop the id: {attributes:?}"
+        );
+
+        let rect = tab
+            .node_box(button)
+            .expect("box")
+            .expect("a laid-out button");
+        assert!(rect.width > 0.0 && rect.height > 0.0, "{rect:?}");
+        assert!(
+            !tab.node_quads(button).expect("quads").is_empty(),
+            "a visible button has no client rects"
+        );
+
+        tab.scroll_into_view(button).expect("scroll");
+        tab.focus_node(button).expect("focus");
+        let focused = tab.node_state(button).expect("focused state");
+        assert!(focused.focused, "focus-node did not focus the button");
+
+        let hit = tab.hit_test(1.0, 1.0).expect("hit test");
+        assert!(hit.is_some(), "hit-testing the document misses every node");
+
+        let found = tab
+            .query_selector(None, "#i".to_owned())
+            .expect("selector")
+            .expect("the input");
+        let found_state = tab.node_state(found).expect("input state");
+        assert_eq!(found_state.tag_name, "INPUT");
+        assert_eq!(found_state.value.as_deref(), Some("hello"));
+
+        let buttons = tab
+            .query_selector_all(None, "button".to_owned())
+            .expect("selector all");
+        assert_eq!(buttons.len(), 1);
+
+        let size = tab.content_size(0).expect("content size");
+        assert!(
+            size.height >= 1200.0,
+            "content height ignores the tall child: {size:?}"
+        );
+    }
+
+    #[test]
+    fn stale_and_missing_node_handles_are_reported() {
+        let context = Arc::new(ContextState::new(net::ValidIdentity::default()));
+        let tab = ax_tab(&context);
+        let button = find_ax(&tab, "button", "Click");
+        let generation = tab.document_generation(0).expect("generation");
+
+        tab.mount(
+            "https://ax.test/next".to_owned(),
+            "<html><body><button>Next</button></body></html>".to_owned(),
+        )
+        .expect("mount");
+        assert_ne!(
+            tab.document_generation(0).expect("generation"),
+            generation,
+            "a mount keeps the document generation"
+        );
+        assert!(matches!(tab.ax_node(button), Err(DomError::Stale)));
+        assert!(matches!(tab.node_box(button), Err(DomError::Stale)));
+
+        let missing = NodeHandle {
+            frame: 0,
+            node: u64::MAX,
+            document_generation: tab.document_generation(0).expect("generation"),
+        };
+        assert!(matches!(tab.ax_node(missing), Err(DomError::Missing)));
+        assert!(matches!(tab.node_box(missing), Err(DomError::Missing)));
+        assert!(matches!(tab.node_state(missing), Err(DomError::Missing)));
+        assert!(tab.document_generation(99).is_err());
+        assert!(tab.eval_in(99, "1".to_owned()).is_err());
+    }
+
+    #[test]
+    fn ax_tree_includes_child_frames() {
+        let context = Arc::new(ContextState::new(net::ValidIdentity::default()));
+        let tab = ax_tab(&context);
+        let frames = tab.frames().expect("frames");
+        let child = frames
+            .iter()
+            .find(|frame| frame.id != 0)
+            .expect("an iframe frame");
+
+        assert_eq!(
+            child.parent,
+            Some(0),
+            "the iframe parent is not the main frame"
+        );
+        assert_eq!(
+            tab.eval_in(child.id, "document.body.textContent".to_owned())
+                .expect("eval in"),
+            "Child"
+        );
+
+        let tree = tab
+            .ax_tree(Some(AxTreeOptions {
+                root: None,
+                include_ignored: true,
+                include_text: true,
+                max_nodes: 0,
+                include_frames: true,
+            }))
+            .expect("cross-frame ax tree");
+        let child_button = tree
+            .nodes
+            .iter()
+            .find(|node| node.role == "button" && node.name.as_deref() == Some("Child"));
+        assert!(
+            child_button.is_some(),
+            "include-frames drops the child frame's button"
+        );
+        assert!(child_button.expect("child button").handle.frame != 0);
+    }
+
+    #[test]
+    fn console_exception_and_binding_events_are_reported() {
+        let context = Arc::new(ContextState::new(net::ValidIdentity::default()));
+        let tab = tab(&context, "https://events.test/page");
+        tab.add_binding("probe".to_owned());
+        tab.eval("console.log('hello')".to_owned())
+            .expect("console");
+        tab.eval("probe('payload')".to_owned()).expect("binding");
+        tab.eval("setTimeout(function () { throw new Error('boom') }, 0)".to_owned())
+            .expect("timer");
+        settle(&tab);
+
+        let events = tab.events().expect("events");
+        assert!(
+            events.iter().any(|event| matches!(
+                &event.event,
+                Event::Console((ConsoleLevel::Log, args)) if args.contains("hello")
+            )),
+            "console.log did not produce a console event: {events:?}"
+        );
+        assert!(
+            events.iter().any(|event| matches!(
+                &event.event,
+                Event::Binding((name, payload)) if name == "probe" && payload.contains("payload")
+            )),
+            "a registered binding did not produce a binding event: {events:?}"
+        );
+        assert!(
+            events.iter().any(|event| matches!(
+                &event.event,
+                Event::ExceptionThrown(exception) if exception.text.contains("boom")
+            )),
+            "an uncaught exception did not produce an exception event: {events:?}"
+        );
+    }
+
+    #[test]
+    fn screenshot_encodes_png_jpeg_and_clip() {
+        let context = Arc::new(ContextState::new(net::ValidIdentity::default()));
+        let tab = tab_with_html(
+            &context,
+            "https://shot.test/page",
+            "<html><body style='margin:0;background:#ff0000'>\
+             <div style='width:400px;height:300px;background:#00ff00'></div></body></html>",
+        );
+        tab.set_viewport(320, 240).expect("viewport");
+
+        let png = tab
+            .screenshot(ScreenshotRequest {
+                frame: 0,
+                width: 100,
+                height: 80,
+                clip: None,
+                format: ScreenshotFormat::Png,
+                omit_background: false,
+            })
+            .expect("png");
+        assert!(png.starts_with(&[0x89, b'P', b'N', b'G']), "not a PNG");
+        assert_eq!(png_dimensions(&png), (100, 80));
+
+        let jpeg = tab
+            .screenshot(ScreenshotRequest {
+                frame: 0,
+                width: 64,
+                height: 48,
+                clip: None,
+                format: ScreenshotFormat::Jpeg(75),
+                omit_background: false,
+            })
+            .expect("jpeg");
+        assert!(jpeg.starts_with(&[0xFF, 0xD8]), "not a JPEG");
+
+        let clipped = tab
+            .screenshot(ScreenshotRequest {
+                frame: 0,
+                width: 100,
+                height: 80,
+                clip: Some(ScreenshotClip {
+                    x: 10.0,
+                    y: 5.0,
+                    width: 20.0,
+                    height: 15.0,
+                }),
+                format: ScreenshotFormat::Png,
+                omit_background: true,
+            })
+            .expect("clip");
+        assert_eq!(png_dimensions(&clipped), (20, 15));
+
+        assert!(
+            tab.screenshot(ScreenshotRequest {
+                frame: 0,
+                width: 0,
+                height: 10,
+                clip: None,
+                format: ScreenshotFormat::Png,
+                omit_background: false,
+            })
+            .is_err(),
+            "a zero-width screenshot is accepted"
+        );
+    }
+
+    fn png_dimensions(bytes: &[u8]) -> (u32, u32) {
+        assert!(bytes.len() >= 24, "a truncated PNG");
+        let width = u32::from_be_bytes(bytes[16..20].try_into().expect("four bytes"));
+        let height = u32::from_be_bytes(bytes[20..24].try_into().expect("four bytes"));
+        (width, height)
+    }
+
+    #[test]
+    fn stop_loading_reports_load_stopped() {
+        let context = Arc::new(ContextState::new(net::ValidIdentity::default()));
+        let tab = tab(&context, "https://stop.test/page");
+        tab.stop_loading();
+        let events = tab.events().expect("events");
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event.event, Event::LoadStopped)),
+            "stop-loading does not report load-stopped: {events:?}"
+        );
+    }
+
+    #[test]
+    fn extra_headers_reach_the_wire() {
+        let transport = Arc::new(MockTransport::new(
+            200,
+            vec![("content-type".to_owned(), "text/html".to_owned())],
+            b"<html><body>ok</body></html>",
+        ));
+        let context = context_with_transport(Arc::clone(&transport) as Arc<dyn net::Transport>);
+        let tab = tab(&context, "https://start.test/");
+
+        tab.set_extra_headers(vec![Header {
+            name: "x-probe".to_owned(),
+            value: "on".to_owned(),
+        }])
+        .expect("headers");
+        tab.goto("https://example.test/page".to_owned())
+            .expect("goto");
+        drive_navigation(&tab);
+        let requests = transport.requests();
+        let navigation = requests
+            .iter()
+            .find(|(url, _)| url == "https://example.test/page")
+            .expect("the navigation request");
+        assert!(
+            navigation
+                .1
+                .iter()
+                .any(|(name, value)| name.eq_ignore_ascii_case("x-probe") && value == "on"),
+            "set-extra-headers does not reach the wire: {navigation:?}"
+        );
+    }
+
+    #[test]
+    fn blocked_urls_stop_subresources_and_navigation() {
+        let transport = Arc::new(MockTransport::new(
+            200,
+            vec![("content-type".to_owned(), "text/html".to_owned())],
+            b"<html><body>ok</body></html>",
+        ));
+        let context = context_with_transport(Arc::clone(&transport) as Arc<dyn net::Transport>);
+        let tab = tab(&context, "https://start.test/");
+
+        tab.set_blocked_urls(vec!["https://blocked.test/*".to_owned()]);
+        tab.mount(
+            "https://start.test/images".to_owned(),
+            "<html><body><script src=\"https://blocked.test/app.js\"></script>ok</body></html>"
+                .to_owned(),
+        )
+        .expect("mount");
+        settle(&tab);
+        assert!(
+            !transport
+                .requests()
+                .iter()
+                .any(|(url, _)| url.contains("blocked.test")),
+            "a blocked subresource still reached the transport"
+        );
+
+        tab.set_blocked_urls(Vec::new());
+        tab.mount(
+            "https://start.test/unblocked".to_owned(),
+            "<html><body><script src=\"https://control.test/app.js\"></script>ok</body></html>"
+                .to_owned(),
+        )
+        .expect("mount");
+        settle(&tab);
+        assert!(
+            transport
+                .requests()
+                .iter()
+                .any(|(url, _)| url.contains("control.test")),
+            "an unblocked script never reached the transport, so script fetching was not exercised"
+        );
+
+        tab.set_blocked_urls(vec!["https://blocked.test/*".to_owned()]);
+        assert!(
+            tab.goto("https://blocked.test/page".to_owned()).is_err(),
+            "a blocked navigation is accepted"
+        );
+    }
+
+    #[test]
+    fn cache_controls_reach_the_context_cache() {
+        let context = context();
+        assert!(!context.state.cache.is_disabled());
+        context.set_cache_disabled(true);
+        assert!(
+            context.state.cache.is_disabled(),
+            "set-cache-disabled does not reach the context cache"
+        );
+        context.set_cache_disabled(false);
+        assert!(!context.state.cache.is_disabled());
+        context.clear_cache();
+    }
+
+    #[test]
+    fn user_prompt_uses_the_host_answer() {
+        let context = context();
+        lock(&context.state.prompt_answers).push_back(renderer::PromptOutcome::Accepted {
+            text: Some("typed".to_owned()),
+        });
+        let tab = tab(&context.state, "https://prompt.test/page");
+        tab.eval("window.__answer = prompt('Question', 'default')".to_owned())
+            .expect("prompt");
+        assert_eq!(
+            tab.eval("window.__answer".to_owned()).expect("answer"),
+            "typed",
+            "the host's accepted prompt answer does not reach the page"
+        );
+
+        let calls = lock(&context.state.prompts);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, 0);
+        assert_eq!(calls[0].1, renderer::PromptKind::Prompt);
+        assert_eq!(calls[0].2, "Question");
+        assert_eq!(calls[0].3.as_deref(), Some("default"));
+    }
+
+    #[test]
+    fn window_open_materializes_tabs_with_and_without_an_opener() {
+        let context = context();
+        let opener = tab(&context.state, "https://open.test/page");
+        opener
+            .eval("window.__child = window.open('about:blank', 'child'); 1".to_owned())
+            .expect("open");
+        let mut tabs = super::materialize_opened_tabs(&context.state);
+        assert_eq!(tabs.len(), 1);
+        let (id, opener_id, popup) = tabs.pop().expect("the opened tab");
+        assert_eq!(opener_id, Some(opener.owner));
+        assert_eq!(popup.window_id(), Some(id));
+        assert_eq!(popup.window_opener(), Some(opener.owner));
+        assert_eq!(
+            popup
+                .eval("window.opener === null".to_owned())
+                .expect("opener"),
+            "false",
+            "a popup opened with an opener reports a null window.opener"
+        );
+
+        opener
+            .eval("window.open('about:blank', 'detached', 'noopener'); 1".to_owned())
+            .expect("open noopener");
+        let mut tabs = super::materialize_opened_tabs(&context.state);
+        assert_eq!(tabs.len(), 1);
+        let (_, opener_id, detached) = tabs.pop().expect("the noopener tab");
+        assert_eq!(opener_id, None);
+        assert_eq!(detached.window_opener(), None);
+        assert_eq!(
+            detached
+                .eval("window.opener === null".to_owned())
+                .expect("opener"),
+            "true",
+            "a noopener popup exposes window.opener"
+        );
+    }
+
+    #[test]
+    fn script_popup_cap_includes_noopener_windows() {
+        let context = context();
+        let opener = tab(&context.state, "https://cap.test/page");
+        for index in 0..super::windows::MAX_SCRIPT_POPUPS {
+            opener
+                .eval(format!(
+                    "window.open('about:blank', 'p{index}', 'noopener'); 1"
+                ))
+                .expect("open");
+            assert_eq!(
+                context.state.windows.popup_count(),
+                index + 1,
+                "popup {index} did not count toward the script-popup cap"
+            );
+        }
+        opener
+            .eval("window.open('about:blank', 'overflow', 'noopener'); 1".to_owned())
+            .expect("overflow");
+        assert_eq!(
+            context.state.windows.popup_count(),
+            super::windows::MAX_SCRIPT_POPUPS,
+            "the popup cap ignores noopener windows"
+        );
+    }
+
+    #[test]
+    fn post_message_reaches_the_opened_tab() {
+        let context = context();
+        let opener = tab(&context.state, "https://message.test/page");
+        opener
+            .eval("window.__child = window.open('about:blank', 'message'); 1".to_owned())
+            .expect("open");
+        let popup = super::materialize_opened_tabs(&context.state)
+            .pop()
+            .expect("the opened tab")
+            .2;
+        popup
+            .eval(
+                "window.__message = null; addEventListener('message', function (event) { window.__message = event.data + '|' + event.origin; });".to_owned(),
+            )
+            .expect("listener");
+        opener
+            .eval("window.__child.postMessage('hello', '*')".to_owned())
+            .expect("post");
+        popup.step();
+        let message = popup.eval("window.__message".to_owned()).expect("message");
+        assert!(
+            message.starts_with("hello|"),
+            "postMessage did not reach the opened tab: {message}"
+        );
+    }
+
+    #[test]
+    fn broadcast_channel_and_storage_events_fan_out() {
+        let context = context();
+        let first = tab(&context.state, "https://fan.test/one");
+        let second = tab(&context.state, "https://fan.test/two");
+
+        first
+            .eval(
+                "window.__bc = new BroadcastChannel('channel'); window.__broadcast = null; window.__bc.onmessage = function (event) { window.__broadcast = event.data; };".to_owned(),
+            )
+            .expect("first channel");
+        second
+            .eval(
+                "window.__bc = new BroadcastChannel('channel'); window.__broadcast = null; window.__bc.onmessage = function (event) { window.__broadcast = event.data; };".to_owned(),
+            )
+            .expect("second channel");
+        first
+            .eval("window.__bc.postMessage('hello')".to_owned())
+            .expect("broadcast");
+        second.step();
+        first.step();
+        assert_eq!(
+            second
+                .eval("window.__broadcast".to_owned())
+                .expect("second broadcast"),
+            "hello",
+            "a broadcast does not reach the other tab"
+        );
+        assert_eq!(
+            first
+                .eval("window.__broadcast === null".to_owned())
+                .expect("first broadcast"),
+            "true",
+            "a broadcast is delivered back to its source channel"
+        );
+
+        first
+            .eval(
+                "window.__storage = null; addEventListener('storage', function (event) { window.__storage = event.key + '=' + event.newValue + '@' + event.url; });".to_owned(),
+            )
+            .expect("first storage listener");
+        second
+            .eval(
+                "window.__storage = null; addEventListener('storage', function (event) { window.__storage = event.key + '=' + event.newValue + '@' + event.url; });".to_owned(),
+            )
+            .expect("second storage listener");
+        first
+            .eval("localStorage.setItem('key', 'value')".to_owned())
+            .expect("set");
+        second.step();
+        first.step();
+        let storage = second
+            .eval("window.__storage".to_owned())
+            .expect("second storage");
+        assert!(
+            storage.starts_with("key=value@") && storage.contains("fan.test/one"),
+            "a localStorage change does not reach the other tab: {storage}"
+        );
+        assert_eq!(
+            first
+                .eval("window.__storage === null".to_owned())
+                .expect("first storage"),
+            "true",
+            "a storage event is delivered to the tab that made the change"
+        );
+    }
+
+    #[test]
+    fn window_close_reports_the_closed_tab_and_closed_tabs_short_circuit() {
+        let context = context();
+        let opener = tab(&context.state, "https://close.test/page");
+        opener
+            .eval("window.__child = window.open('about:blank', 'closer'); 1".to_owned())
+            .expect("open");
+        let popup = super::materialize_opened_tabs(&context.state)
+            .pop()
+            .expect("the opened tab")
+            .2;
+        let id = popup.window_id().expect("a popup window id");
+        popup
+            .eval("window.opener.close()".to_owned())
+            .expect("close opener");
+        assert!(
+            !opener.is_closed(),
+            "a popup closed the host tab that opened it"
+        );
+        popup.eval("window.close()".to_owned()).expect("close");
+        assert!(popup.is_closed(), "window.close does not close the tab");
+        assert_eq!(context.take_closed_tabs(), vec![id]);
+        assert!(popup.step().is_none(), "a closed tab still steps");
+        assert!(
+            popup.eval("1".to_owned()).is_err(),
+            "a closed tab still evaluates script"
+        );
+        assert!(popup.url().is_err(), "a closed tab still reports its URL");
+        assert!(
+            popup.events().expect("events").is_empty(),
+            "a closed tab still reports events"
+        );
+    }
+
+    #[test]
+    fn dropping_a_tab_releases_its_window_and_session_storage() {
+        let context = context();
+        let owner;
+        {
+            let tab = tab(&context.state, "https://drop.test/page");
+            owner = tab.owner;
+            let origin = StorageKey::parse("https://drop.test").expect("origin");
+            let _ = context
+                .state
+                .storage
+                .session()
+                .set(owner, &origin, "key", "value");
+            assert_eq!(
+                context.state.storage.session().export(owner).len(),
+                1,
+                "the session storage was not created"
+            );
+        }
+        assert!(
+            context.state.windows.record(owner).is_none(),
+            "dropping a tab leaves its window record behind"
+        );
+        assert!(
+            context.state.storage.session().export(owner).is_empty(),
+            "dropping a tab leaves its sessionStorage behind"
+        );
+    }
+
+    #[test]
+    fn set_user_agent_overrides_only_the_tab() {
+        let context = context();
+        let tab = tab(&context.state, "https://agent.test/page");
+        let original = tab.user_agent();
+        tab.set_user_agent(Some("chrome".to_owned()))
+            .expect("agent");
+        let changed = tab.user_agent();
+        assert_ne!(
+            changed, original,
+            "set-user-agent does not change the agent"
+        );
+        assert!(
+            changed.contains("Chrome"),
+            "the chrome identity is not in the tab agent: {changed}"
+        );
+        assert_eq!(
+            context.state.agent.identity().user_agent.as_str(),
+            original,
+            "a tab override changes the context's default agent"
+        );
+        tab.set_user_agent(None).expect("reset");
+        assert_eq!(tab.user_agent(), original);
     }
 }

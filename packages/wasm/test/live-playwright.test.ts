@@ -1,6 +1,8 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { readFile as readTextFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -33,6 +35,46 @@ interface LiveWindow extends Window {
   __dblTrusted: boolean;
 }
 
+
+const FEATURES_HTML = `<!doctype html>
+<html>
+<head><title>Features</title></head>
+<body>
+<label for="name">Name</label>
+<input id="name" type="text">
+<input id="agree" type="checkbox">
+<select id="choice">
+  <option value="a">Alpha</option>
+  <option value="b">Beta</option>
+</select>
+<button id="shift" type="button">Shift</button>
+<button id="boom" type="button">Boom</button>
+<button id="confirm" type="button">Confirm</button>
+<button id="open" type="button">Open</button>
+<iframe id="frame" src="/frame" style="width:200px;height:100px"></iframe>
+<input id="file" type="file">
+<div id="tall" style="height:1600px">tall</div>
+<script>
+  document.getElementById("shift").addEventListener("click", (event) => {
+    window.__shift = event.shiftKey;
+  });
+  document.getElementById("boom").addEventListener("click", () => {
+    setTimeout(() => { throw new Error("boom"); }, 0);
+  });
+  document.getElementById("confirm").addEventListener("click", () => {
+    document.title = confirm("sure") ? "yes" : "no";
+  });
+  document.getElementById("open").addEventListener("click", () => {
+    window.open("/popup", "_blank");
+  });
+  document.body.addEventListener("pointerdown", (event) => {
+    if (event.pointerType === "touch") window.__touch = true;
+  });
+  console.log("feature-console", 7);
+</script>
+</body>
+</html>`;
+
 interface LiveServer {
   server: Server;
   baseUrl: string;
@@ -44,6 +86,10 @@ const NEXT_PATH = "/next";
 const API_PATH = "/api";
 const CHECK_PATH = "/check";
 const MISSING_PATH = "/missing";
+const FEATURES_PATH = "/features";
+const FRAME_PATH = "/frame";
+const POPUP_PATH = "/popup";
+const HEADERS_PATH = "/headers";
 
 const FORM_HTML = `<!doctype html>
 <html>
@@ -155,6 +201,30 @@ async function startLiveServer(): Promise<LiveServer> {
       response.end(JSON.stringify({ ok: true, count: 7 }));
       return;
     }
+    if (url === FEATURES_PATH) {
+      response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      response.end(FEATURES_HTML);
+      return;
+    }
+    if (url === FRAME_PATH) {
+      response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      response.end(
+        '<!doctype html><html><head><title>Frame Title</title></head><body><p id="ft">frame text</p></body></html>',
+      );
+      return;
+    }
+    if (url === POPUP_PATH) {
+      response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      response.end('<!doctype html><html><body><p id="pt">popup</p></body></html>');
+      return;
+    }
+    if (url === HEADERS_PATH) {
+      response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      response.end(
+        `<!doctype html><html><body><p id="h">${request.headers["x-probe"] ?? "none"}</p></body></html>`,
+      );
+      return;
+    }
     if (url === CHECK_PATH) {
       response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
       response.end(
@@ -217,6 +287,7 @@ beforeAll(async () => {
   browser = createPlaywright(engine, {
     defaultTimeoutMs: 10_000,
     defaultNavigationTimeoutMs: 15_000,
+    readFile: async (path) => await readTextFile(path, "utf8"),
   });
 });
 
@@ -605,6 +676,284 @@ describe("live Wasm Playwright", () => {
           expect(cookies).toContain("session=abc");
         } finally {
           await restored.close();
+        }
+      });
+    },
+    30_000,
+  );
+
+  test(
+    "events report console, pageerror, load, domcontentloaded and dialog",
+    async () => {
+      await withPage(async (page) => {
+        const messages: string[] = [];
+        const errors: string[] = [];
+        let loads = 0;
+        let domContentLoaded = 0;
+        page.on("console", (message) => messages.push(message.text()));
+        page.on("pageerror", (error) => errors.push(error.message));
+        page.on("load", () => {
+          loads += 1;
+        });
+        page.on("domcontentloaded", () => {
+          domContentLoaded += 1;
+        });
+        await page.goto(`${live.baseUrl}${FEATURES_PATH}`);
+        await page.waitForTimeout(100);
+        expect(
+          messages.some((message) => message.includes("feature-console")),
+        ).toBe(true);
+        expect(loads).toBeGreaterThan(0);
+        expect(domContentLoaded).toBeGreaterThan(0);
+
+        await page.locator("#boom").click();
+        await page.waitForTimeout(100);
+        expect(errors.some((message) => message.includes("boom"))).toBe(true);
+
+        const dialogs: Array<[string, string]> = [];
+        page.on("dialog", (dialog) => {
+          dialogs.push([dialog.type(), dialog.message()]);
+          void dialog.accept();
+        });
+        await page.locator("#confirm").click();
+        await page.waitForTimeout(50);
+        expect(dialogs).toEqual([["confirm", "sure"]]);
+        expect(await page.title()).toBe("yes");
+      });
+    },
+    30_000,
+  );
+
+  test(
+    "popups are pages on the context with an opener and a close event",
+    async () => {
+      await withPage(async (page, context) => {
+        await page.goto(`${live.baseUrl}${FEATURES_PATH}`);
+        const popupPromise = page.waitForEvent("popup");
+        await page.locator("#open").click();
+        const popup = await popupPromise;
+        expect(popup.opener()).toBe(page);
+        expect(context.pages()).toContain(popup);
+        await page.waitForTimeout(200);
+        await popup.waitForLoadState("load");
+        expect(popup.url()).toBe(`${live.baseUrl}${POPUP_PATH}`);
+        const closed = new Promise<void>((resolve) => {
+          popup.on("close", () => resolve());
+        });
+        await popup.close();
+        await closed;
+        expect(context.pages()).not.toContain(popup);
+      });
+    },
+    30_000,
+  );
+
+  test(
+    "frames expose url, parent, children, title, evaluate and content",
+    async () => {
+      await withPage(async (page) => {
+        const attached = page.waitForEvent("frameattached");
+        await page.goto(`${live.baseUrl}${FEATURES_PATH}`);
+        expect(await attached).toBeDefined();
+        const main = page.mainFrame();
+        const child = page.frame({ url: `${live.baseUrl}${FRAME_PATH}` });
+        if (child === null) throw new Error("expected a child frame");
+        expect(page.frames().length).toBe(2);
+        expect(main.childFrames()).toContain(child);
+        expect(child.parentFrame()).toBe(main);
+        expect(await child.title()).toBe("Frame Title");
+        expect(
+          await child.evaluate(
+            () => document.getElementById("ft")?.textContent ?? "",
+          ),
+        ).toBe("frame text");
+        expect(await child.content()).toContain("frame text");
+      });
+    },
+    30_000,
+  );
+
+  test(
+    "exposeBinding and exposeFunction bridge page calls",
+    async () => {
+      await withPage(async (page) => {
+        await page.goto(`${live.baseUrl}${FEATURES_PATH}`);
+        await page.exposeFunction("add", (left, right) => {
+          return Number(left) + Number(right);
+        });
+        await page.exposeBinding("triple", (_source, value) => {
+          return Number(value) * 3;
+        });
+        expect(
+          await page.evaluate(
+            () => (window as unknown as { add: (a: number, b: number) => Promise<number> }).add(2, 3),
+          ),
+        ).toBe(5);
+        expect(
+          await page.evaluate(
+            () => (window as unknown as { triple: (value: number) => Promise<number> }).triple(4),
+          ),
+        ).toBe(12);
+      });
+    },
+    30_000,
+  );
+
+  test(
+    "extra HTTP headers reach the server from the context and the page",
+    async () => {
+      await withPage(async (page, context) => {
+        await context.setExtraHTTPHeaders({ "x-probe": "context" });
+        const second = await context.newPage();
+        try {
+          await second.goto(`${live.baseUrl}${HEADERS_PATH}`);
+          expect(await second.locator("#h").textContent()).toBe("context");
+        } finally {
+          await second.close();
+        }
+        await page.setExtraHTTPHeaders({ "x-probe": "page" });
+        await page.goto(`${live.baseUrl}${HEADERS_PATH}`);
+        expect(await page.locator("#h").textContent()).toBe("page");
+      });
+    },
+    30_000,
+  );
+
+  test(
+    "setInputFiles uploads and clears through page and locator",
+    async () => {
+      await withPage(async (page) => {
+        await page.goto(`${live.baseUrl}${FEATURES_PATH}`);
+        const payload = {
+          name: "probe.txt",
+          mimeType: "text/plain",
+          buffer: new TextEncoder().encode("probe"),
+        };
+        await page.setInputFiles("#file", payload);
+        expect(
+          await page.evaluate(
+            () =>
+              (document.getElementById("file") as HTMLInputElement | null)
+                ?.files?.length ?? 0,
+          ),
+        ).toBe(1);
+        await page.locator("#file").setInputFiles([]);
+        expect(
+          await page.evaluate(
+            () =>
+              (document.getElementById("file") as HTMLInputElement | null)
+                ?.files?.length ?? 0,
+          ),
+        ).toBe(0);
+      });
+    },
+    30_000,
+  );
+
+  test(
+    "modifiers and the touchscreen dispatch trusted input",
+    async () => {
+      await withPage(async (page) => {
+        await page.goto(`${live.baseUrl}${FEATURES_PATH}`);
+        await page
+          .getByRole("button", { name: "Shift" })
+          .click({ modifiers: ["Shift"] });
+        expect(
+          await page.evaluate(
+            () => (window as unknown as { __shift?: boolean }).__shift,
+          ),
+        ).toBe(true);
+        await page.touchscreen.tap(10, 10);
+        expect(
+          await page.evaluate(
+            () => (window as unknown as { __touch?: boolean }).__touch,
+          ),
+        ).toBe(true);
+      });
+    },
+    30_000,
+  );
+
+  test(
+    "ariaSnapshot describes the page and a locator",
+    async () => {
+      await withPage(async (page) => {
+        await page.goto(`${live.baseUrl}${FEATURES_PATH}`);
+        expect(await page.ariaSnapshot()).toContain('- button "Shift"');
+        expect(
+          await page.getByRole("button", { name: "Shift" }).ariaSnapshot(),
+        ).toBe('- button "Shift"');
+      });
+    },
+    30_000,
+  );
+
+  test(
+    "screenshots support jpeg, full page and clip",
+    async () => {
+      await withPage(async (page) => {
+        await page.setViewportSize({ width: 640, height: 480 });
+        await page.goto(`${live.baseUrl}${FEATURES_PATH}`);
+        const jpeg = await page.screenshot({ type: "jpeg", quality: 50 });
+        expect(Array.from(jpeg.slice(0, 2))).toEqual([0xff, 0xd8]);
+        const full = await page.screenshot({ fullPage: true });
+        expect((await readPng(full)).height).toBeGreaterThan(480);
+        const clip = await page.screenshot({
+          clip: { x: 0, y: 0, width: 40, height: 50 },
+        });
+        expect(await readPng(clip)).toEqual({ width: 40, height: 50 });
+      });
+    },
+    30_000,
+  );
+
+  test(
+    "role locators fill, check, select and screenshot through engine handles",
+    async () => {
+      await withPage(async (page) => {
+        await page.goto(`${live.baseUrl}${FEATURES_PATH}`);
+        await page.getByRole("textbox", { name: "Name" }).fill("Ada");
+        expect(await page.locator("#name").inputValue()).toBe("Ada");
+        await page.getByRole("checkbox").check();
+        expect(await page.locator("#agree").isChecked()).toBe(true);
+        expect(await page.getByRole("combobox").selectOption("b")).toEqual([
+          "b",
+        ]);
+        expect(await page.locator("#choice").inputValue()).toBe("b");
+        const shot = await page
+          .getByRole("button", { name: "Shift" })
+          .screenshot();
+        expect(shot).toBeInstanceOf(Uint8Array);
+      });
+    },
+    30_000,
+  );
+
+  test(
+    "addInitScript accepts content, a path and a disposable",
+    async () => {
+      await withPage(async (page) => {
+        await page.addInitScript({ content: "window.__content = 1" });
+        const disposable = await page.addInitScript(() => {
+          (window as unknown as { __disposed?: number }).__disposed = 1;
+        });
+        await disposable.dispose();
+        const path = join(tmpdir(), `tb-init-${Date.now()}.js`);
+        await writeFile(path, "window.__fromPath = 1");
+        try {
+          await page.addInitScript({ path });
+          await page.goto(`${live.baseUrl}${FEATURES_PATH}`);
+          const values = await page.evaluate(() => {
+            const target = window as unknown as {
+              __content?: number;
+              __disposed?: number;
+              __fromPath?: number;
+            };
+            return [target.__content, target.__fromPath, target.__disposed];
+          });
+          expect(values as unknown[]).toEqual([1, 1, null]);
+        } finally {
+          await rm(path);
         }
       });
     },

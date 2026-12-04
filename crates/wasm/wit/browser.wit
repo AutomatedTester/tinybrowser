@@ -6,7 +6,7 @@
 /// for one hop and reports what came back. It must not add policy of its own,
 /// because every rule it would re-apply was already applied to the request it
 /// receives.
-package tinybrowser:browser@0.6.0;
+package tinybrowser:browser@0.7.0;
 
 interface types {
     /// One header field, name and value verbatim.
@@ -97,11 +97,29 @@ interface types {
         /// The component cancelled the request, or the tab went away.
         cancelled,
     }
+
+    /// Which simple dialog a frame asked for
+    /// (<https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#simple-dialogs>).
+    enum prompt-kind {
+        alert,
+        confirm,
+        prompt,
+    }
+
+    /// What the user did with a simple dialog.
+    ///
+    /// `accepted` carries the typed text for `prompt`, an empty string for
+    /// `confirm`, and absent for `alert`, which has nothing to accept.
+    /// `dismissed` is also the answer when the host has no user to ask.
+    variant prompt-outcome {
+        accepted(option<string>),
+        dismissed,
+    }
 }
 
 /// Transport the component asks for network work.
 interface host {
-    use types.{fetch-request};
+    use types.{fetch-request, prompt-kind, prompt-outcome};
 
     /// Performs one HTTP exchange and returns whether it was accepted.
     ///
@@ -127,27 +145,271 @@ interface host {
     /// The component completes that request as `cancelled`, so the host must
     /// not call `complete-fetch` for the `id` afterwards.
     cancel-fetch: func(id: u64);
+
+    /// Asks the user one simple dialog raised by `frame`.
+    ///
+    /// Blocks that frame's script until it answers, exactly like the native
+    /// browser's dialog loop. A host with no user answers `dismissed`.
+    user-prompt: func(
+        frame: u64,
+        kind: prompt-kind,
+        message: string,
+        default-value: option<string>,
+    ) -> prompt-outcome;
 }
 
 /// Page engine the host drives.
 interface engine {
     use types.{fetch-error, fetch-response, header};
 
-    /// What happened in a page.
+    /// A JavaScript console level, in the CDP spelling.
+    enum console-level {
+        log,
+        debug,
+        info,
+        warning,
+        error,
+        assert,
+        trace,
+        dir,
+        table,
+        start-group,
+        start-group-collapsed,
+        end-group,
+    }
+
+    /// One uncaught exception reported by a frame.
+    record exception {
+        text: string,
+        filename: string,
+        line: u32,
+        column: u32,
+    }
+
+    /// A frame started a navigation, before the document commits.
+    record navigation-start {
+        url: string,
+        replace: bool,
+        /// Whether the navigation is still waiting for a response.
+        pending: bool,
+    }
+
+    /// One browsing context in the tab's frame tree.
+    record frame {
+        /// `0` is the tab's main frame.
+        id: u64,
+        parent: option<u64>,
+        url: string,
+    }
+
+    /// A document's laid-out content extent in CSS pixels.
+    record content-size {
+        width: f64,
+        height: f64,
+    }
+
+    /// An axis-aligned rectangle in viewport CSS pixels.
+    record rect {
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+    }
+
+    /// Pixel rectangle to crop a screenshot to.
+    record screenshot-clip {
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+    }
+
+    variant screenshot-format {
+        png,
+        /// JPEG with the given quality between 0 and 100.
+        jpeg(u8),
+    }
+
+    record screenshot-request {
+        /// Frame to capture; `0` is the main frame.
+        frame: u64,
+        width: u32,
+        height: u32,
+        clip: option<screenshot-clip>,
+        format: screenshot-format,
+        omit-background: bool,
+    }
+
+    /// A DOM node pinned to the document it was resolved in.
     ///
-    /// Navigation is the host's decision in this component: the host mounts
-    /// documents, so the navigation variants a browser process would report
-    /// are not produced here. A child frame reaching load arrives as `load`
-    /// with that child's frame.
+    /// `document-generation` changes when the frame installs a new document, so
+    /// a handle taken before a navigation is rejected as `stale` instead of
+    /// silently addressing a node in the new document.
+    record node-handle {
+        frame: u64,
+        node: u64,
+        document-generation: u64,
+    }
+
+    variant dom-error {
+        /// The document generation the handle was taken in is gone.
+        stale,
+        /// The node no longer exists in the current document.
+        missing,
+        /// The engine could not answer, with the reason.
+        failed(string),
+    }
+
+    variant ax-property-value {
+        flag(bool),
+        integer(s64),
+        number(f64),
+        text(string),
+        nodes(list<u64>),
+    }
+
+    record ax-property {
+        name: string,
+        value: ax-property-value,
+    }
+
+    record ax-node {
+        handle: node-handle,
+        ignored: bool,
+        role: string,
+        name: option<string>,
+        description: option<string>,
+        value: option<string>,
+        properties: list<ax-property>,
+        parent: option<node-handle>,
+        children: list<node-handle>,
+    }
+
+    record ax-tree {
+        root: option<node-handle>,
+        nodes: list<ax-node>,
+        /// Whether `max-nodes` cut the tree short.
+        truncated: bool,
+        /// The document's mutation counter when the tree was built.
+        mutation-epoch: u64,
+    }
+
+    record ax-tree-options {
+        /// Subtree root; absent for the frame's document.
+        root: option<node-handle>,
+        include-ignored: bool,
+        include-text: bool,
+        /// Node budget for the whole answer, child frames included. `0`
+        /// selects the engine's default budget.
+        max-nodes: u32,
+        /// Whether to append the accessibility trees of the frame's child
+        /// frames.
+        include-frames: bool,
+    }
+
+    /// The state of one DOM node, as a test or driver needs to see it.
+    record node-state {
+        node-type: u8,
+        tag-name: string,
+        namespace: string,
+        connected: bool,
+        in-shadow-tree: bool,
+        has-shadow-root: bool,
+        visible: bool,
+        enabled: bool,
+        editable: bool,
+        focusable: bool,
+        focused: bool,
+        value: option<string>,
+        checked: option<bool>,
+        indeterminate: option<bool>,
+        selected: option<bool>,
+        invalid: bool,
+    }
+
+    /// Pointer coordinates in viewport CSS pixels, button index (0 = primary),
+    /// and the modifier bit mask (1 = alt, 2 = ctrl, 4 = meta, 8 = shift).
+    record pointer-event {
+        x: f64,
+        y: f64,
+        button: u8,
+        modifiers: u8,
+    }
+
+    /// Wheel scroll deltas at viewport CSS pixel coordinates.
+    record wheel-event {
+        x: f64,
+        y: f64,
+        delta-x: f64,
+        delta-y: f64,
+        modifiers: u8,
+    }
+
+    /// One key, and the modifier bit mask (1 = alt, 2 = ctrl, 4 = meta,
+    /// 8 = shift).
+    record key-event {
+        key: string,
+        modifiers: u8,
+    }
+
+    /// One user input event dispatched through the engine's trusted input pipeline.
+    variant input-event {
+        pointer-move(pointer-event),
+        pointer-down(pointer-event),
+        pointer-up(pointer-event),
+        double-click(pointer-event),
+        touch-start(pointer-event),
+        touch-move(pointer-event),
+        touch-end(pointer-event),
+        touch-cancel(pointer-event),
+        wheel(wheel-event),
+        key-down(key-event),
+        key-up(key-event),
+        insert-text(string),
+    }
+
+    /// One file selected for an `<input type="file">`.
+    record upload-file {
+        name: string,
+        data: list<u8>,
+        mime-type: string,
+        /// Milliseconds since the Unix epoch.
+        last-modified: u64,
+    }
+
+    /// A tab a page opened with `window.open`, without its URL entry.
+    record opened-tab {
+        /// The new window's identity, also this tab's `window-id`.
+        id: u64,
+        /// The window that opened it, absent when the host opened it.
+        opener: option<u64>,
+        tab: tab,
+    }
+
+    /// A tab closed session history entry, as a network URL or local document.
+    variant history-entry {
+        remote(string),
+        local(tuple<string, string>),
+    }
+
+    /// What happened in a page.
     variant event {
         /// A frame committed a navigation to this URL.
         navigated(string),
+        /// A frame started a navigation, before it committed.
+        navigation-started(navigation-start),
         /// Same-document history state was pushed or replaced.
         history-updated(tuple<string, string, history-handling>),
         /// The page requested session history traversal.
         history-traversal(s32),
+        /// A child frame was added to the frame tree with this URL.
+        frame-added(string),
+        /// A child frame was removed from the frame tree.
+        frame-removed,
         /// A frame reached `readyState = "complete"` and dispatched `load`.
         load,
+        /// A frame called `document.open()`.
+        document-opened,
         /// A host timer whose delay elapsed.
         timer(u64),
         /// A `fetch` or classic-script job finished with this HTTP status.
@@ -159,6 +421,18 @@ interface engine {
         /// A frame finished parsing and dispatched `DOMContentLoaded`;
         /// subresources may still be loading.
         dom-content-loaded,
+        /// A frame stopped loading, as `window.stop()` does.
+        load-stopped,
+        /// A page called `console` API at this level with pre-serialized
+        /// argument objects.
+        console(tuple<console-level, string>),
+        /// A frame's script threw an uncaught exception.
+        exception-thrown(exception),
+        /// Page script called a `add-binding`-registered function: its name and
+        /// pre-serialized argument objects.
+        binding(tuple<string, string>),
+        /// A page opened a new tab; `take-opened-tabs` materializes it.
+        window-opened(u64),
         /// A `goto` navigation failed before a document could be mounted.
         navigation-failed(string),
     }
@@ -187,33 +461,6 @@ interface engine {
         url: string,
         status: u16,
         headers: list<header>,
-    }
-
-    /// Pointer coordinates in viewport CSS pixels and button index (0 = primary).
-    record pointer-event {
-        x: f64,
-        y: f64,
-        button: u8,
-    }
-
-    /// Wheel scroll deltas at viewport CSS pixel coordinates.
-    record wheel-event {
-        x: f64,
-        y: f64,
-        delta-x: f64,
-        delta-y: f64,
-    }
-
-    /// One user input event dispatched through the engine's trusted input pipeline.
-    variant input-event {
-        pointer-move(pointer-event),
-        pointer-down(pointer-event),
-        pointer-up(pointer-event),
-        double-click(pointer-event),
-        wheel(wheel-event),
-        key-down(string),
-        key-up(string),
-        insert-text(string),
     }
 
     /// One stored cookie from a context's cookie jar, including `HttpOnly` entries.
@@ -249,12 +496,6 @@ interface engine {
         cookies: list<cookie>,
         local-storage: list<origin-storage>,
         indexed-db: list<origin-storage>,
-    }
-
-    /// One session history entry: a network URL or a locally mounted document.
-    variant history-entry {
-        remote(string),
-        local(tuple<string, string>),
     }
 
     /// A tab's URL, session history, and per-origin `sessionStorage`.
@@ -296,8 +537,19 @@ interface engine {
         /// Clears all `localStorage` entries for the given origin URL.
         clear-local-storage: func(origin: string);
         /// Registers `script` to run before every document mounted by a tab of
-        /// this context, before the document's own scripts.
-        add-init-script: func(script: string);
+        /// this context, before the document's own scripts. Returns its id.
+        add-init-script: func(script: string) -> u64;
+        /// Removes the init script registered under `id`.
+        remove-init-script: func(id: u64);
+        /// Drops every cached HTTP response in this context.
+        clear-cache: func();
+        /// Turns this context's HTTP cache off (`true`) or back on (`false`).
+        set-cache-disabled: func(disabled: bool);
+        /// Materializes every tab a page opened with `window.open` and drains
+        /// the queue. Each tab is already navigated to its requested URL.
+        take-opened-tabs: func() -> list<opened-tab>;
+        /// Drains the ids of tabs closed by page script since the last call.
+        take-closed-tabs: func() -> list<u64>;
     }
 
     /// One page, driven by the host.
@@ -344,16 +596,81 @@ interface engine {
         last-response: func() -> option<navigation-response>;
         /// Registers `script` to run before every document this tab mounts,
         /// after the context's init scripts and before the document's own
-        /// scripts.
-        add-init-script: func(script: string);
+        /// scripts. Returns its id.
+        add-init-script: func(script: string) -> u64;
+        /// Removes the init script registered under `id`.
+        remove-init-script: func(id: u64);
+        /// Registers `name` as a function page script may call. The call
+        /// arrives as a `binding` event, and the function survives navigation.
+        add-binding: func(name: string);
         /// Evaluates `source` in the main frame and returns its string
         /// coercion. Throws surface as the error side.
         eval: func(source: string) -> result<string, string>;
         /// Evaluates `source` in the main frame with an execution deadline in
         /// milliseconds. Infinite loops are interrupted when the deadline expires.
         eval-bounded: func(source: string, timeout-ms: u64) -> result<string, string>;
-        /// Dispatches a trusted pointer, wheel, or keyboard event through the
-        /// engine's input pipeline.
+        /// Evaluates `source` in `frame`; `0` is the main frame.
+        eval-in: func(frame: u64, source: string) -> result<string, string>;
+        /// Evaluates `source` in `frame` with an execution deadline.
+        eval-bounded-in: func(
+            frame: u64,
+            source: string,
+            timeout-ms: u64,
+        ) -> result<string, string>;
+        /// Returns the tab's frame tree, ordered by frame id.
+        frames: func() -> result<list<frame>, string>;
+        /// Laid-out content extent of `frame`.
+        content-size: func(frame: u64) -> result<content-size, string>;
+        /// The document generation of `frame`; a `node-handle` from an earlier
+        /// generation is stale.
+        document-generation: func(frame: u64) -> result<u64, string>;
+        /// Builds the accessibility tree of the main frame, optionally with the
+        /// trees of its child frames appended.
+        ax-tree: func(options: option<ax-tree-options>) -> result<ax-tree, string>;
+        /// Returns one accessibility node.
+        ax-node: func(node: node-handle) -> result<ax-node, dom-error>;
+        /// Viewport-space bounding box of `node`.
+        node-box: func(node: node-handle) -> result<option<rect>, dom-error>;
+        /// Viewport-space client rects of `node`.
+        node-quads: func(node: node-handle) -> result<list<rect>, dom-error>;
+        /// DOM and form state of `node`.
+        node-state: func(node: node-handle) -> result<node-state, dom-error>;
+        /// Attribute name/value pairs of `node`, in source order.
+        node-attributes: func(node: node-handle) -> result<list<tuple<string, string>>, dom-error>;
+        /// Scrolls `node` into view.
+        scroll-into-view: func(node: node-handle) -> result<_, dom-error>;
+        /// Focuses `node`, returning the newly focused node when the document
+        /// changed it.
+        focus-node: func(node: node-handle) -> result<option<node-handle>, dom-error>;
+        /// Hit-tests viewport point (`x`, `y`).
+        hit-test: func(x: f64, y: f64) -> result<option<node-handle>, string>;
+        /// Runs `selector` under `root`, or under the document when absent.
+        query-selector: func(
+            root: option<node-handle>,
+            selector: string,
+        ) -> result<option<node-handle>, dom-error>;
+        /// Runs `selector` under `root`, or under the document when absent.
+        query-selector-all: func(
+            root: option<node-handle>,
+            selector: string,
+        ) -> result<list<node-handle>, dom-error>;
+        /// Selects `files` into the `<input type="file">` matching `selector`.
+        set-file-input: func(
+            selector: string,
+            files: list<upload-file>,
+            append: bool,
+        ) -> result<_, string>;
+        /// Extra headers added to every request this tab makes.
+        set-extra-headers: func(headers: list<header>) -> result<_, string>;
+        /// Blocks navigations and requests whose URL matches any wildcard
+        /// pattern.
+        set-blocked-urls: func(patterns: list<string>);
+        /// Stops loading the main frame, as `window.stop()` does.
+        stop-loading: func();
+        /// Captures `request` as encoded image bytes.
+        screenshot: func(request: screenshot-request) -> result<list<u8>, string>;
+        /// Dispatches a trusted pointer, touch, wheel, or keyboard event
+        /// through the engine's input pipeline.
         dispatch-input: func(event: input-event) -> result<_, string>;
         /// Overrides this tab's `User-Agent` / identity (`"tinybrowser"`,
         /// `"chrome"`, a custom User-Agent string, or `none` to reset).
@@ -394,6 +711,13 @@ interface engine {
         /// Fails without changing the tab when the URL, an origin, or the
         /// history index is invalid.
         import-tab-state: func(state: tab-state) -> result<_, string>;
+        /// This tab's window identity, absent only if the tab never registered
+        /// one.
+        window-id: func() -> option<u64>;
+        /// The window that opened this tab, absent for a host-opened tab.
+        window-opener: func() -> option<u64>;
+        /// Whether page script closed this tab.
+        is-closed: func() -> bool;
     }
 
     /// Registers a font file (TTF, OTF, WOFF, or WOFF2) into the shared font

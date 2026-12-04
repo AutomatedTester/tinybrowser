@@ -55,7 +55,7 @@ fn is_flex(base: &BaseDocument, node: BlitzId) -> bool {
 }
 
 // https://html.spec.whatwg.org/multipage/interaction.html#the-hidden-attribute
-fn not_rendered(base: &BaseDocument, node: BlitzId) -> bool {
+pub fn not_rendered(base: &BaseDocument, node: BlitzId) -> bool {
     let display_none = base
         .get_node(node)
         .and_then(|tree| tree.primary_styles())
@@ -99,7 +99,7 @@ fn table_box_of(base: &BaseDocument, node: BlitzId) -> Option<TableBox> {
     })
 }
 
-fn html_hidden(base: &BaseDocument, node: BlitzId) -> bool {
+pub fn html_hidden(base: &BaseDocument, node: BlitzId) -> bool {
     let Some(tree) = base.get_node(node) else {
         return false;
     };

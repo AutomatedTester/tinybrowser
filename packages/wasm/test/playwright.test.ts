@@ -3,19 +3,31 @@ import { readFile } from "node:fs/promises";
 
 import { createTinyBrowser } from "../src/index.js";
 import type {
+  AxNode,
+  AxProperty,
+  AxTree,
+  AxTreeOptions,
+  ContentSize,
   CoreModuleLoader,
+  DomRect,
   EngineExports,
   FetchHeader,
   FetchOutcome,
   FrameEvent,
-  InputEvent,
+  FrameInfo,
   Instantiate,
   NavigationResponse,
+  NodeHandle,
+  NodeState,
   RawContext,
   RawEngine,
+  RawInputEvent,
+  RawOpenedTab,
+  RawScreenshotRequest,
   RawTab,
   RenderedFrame,
   Transport,
+  UploadFile,
   WitCookie,
   WitHistoryEntry,
   WitStorageEntry,
@@ -35,7 +47,6 @@ import type {
   PlaywrightPage,
 } from "../src/playwright.js";
 
-const PNG_SIGNATURE = [137, 80, 78, 71, 13, 10, 26, 10];
 const VOID_TAGS: ReadonlySet<string> = new Set([
   "area",
   "base",
@@ -171,6 +182,109 @@ function isEditableElement(element: FakeElement): boolean {
 
 function isPrintableKey(value: string): boolean {
   return Array.from(value).length === 1 && !/[\uE000-\uF8FF]/.test(value);
+}
+
+function isVisible(element: FakeElement): boolean {
+  let node: FakeElement | null = element;
+  while (node !== null) {
+    if (node.style.display === "none" || node.style.visibility === "hidden") {
+      return false;
+    }
+    node = node.parentElement;
+  }
+  const rect = element.getBoundingClientRect();
+  return element.isConnected && rect.width > 0 && rect.height > 0;
+}
+
+function isEditable(element: FakeElement): boolean {
+  return isEditableElement(element);
+}
+
+function axRole(element: FakeElement): string {
+  const tag = element.localName;
+  if (tag === "button" || tag === "summary") return "button";
+  if (/^h[1-6]$/.test(tag)) return "heading";
+  if (tag === "img") return "image";
+  if (tag === "a" || tag === "area") {
+    return element.hasAttribute("href") ? "link" : "generic";
+  }
+  if (tag === "input") {
+    const type = (element.getAttribute("type") ?? "text").toLowerCase();
+    if (type === "checkbox") return "checkbox";
+    if (type === "radio") return "radio";
+    if (type === "button" || type === "submit" || type === "reset" || type === "image") {
+      return "button";
+    }
+    if (type === "search") return "searchbox";
+    return "textbox";
+  }
+  if (tag === "textarea") return "textbox";
+  if (tag === "select") {
+    return element.hasAttribute("multiple") ? "listbox" : "combobox";
+  }
+  if (tag === "option") return "option";
+  if (tag === "ul" || tag === "ol") return "list";
+  if (tag === "li") return "listitem";
+  if (tag === "nav") return "navigation";
+  if (tag === "main") return "main";
+  if (tag === "dialog") return "dialog";
+  if (tag === "hr") return "separator";
+  return "generic";
+}
+
+function axName(element: FakeElement): string {
+  const aria = element.getAttribute("aria-label");
+  if (aria !== null && aria.trim() !== "") return aria.trim();
+  const tag = element.localName;
+  if (tag === "img") return (element.getAttribute("alt") ?? "").trim();
+  if (tag === "input" || tag === "textarea" || tag === "select") {
+    const id = element.getAttribute("id");
+    if (id !== null) {
+      const label = element.ownerDocument.querySelector(`label[for="${id}"]`);
+      if (label !== null && label.textContent.trim() !== "") {
+        return label.textContent.trim();
+      }
+    }
+    if (tag === "input") {
+      const type = (element.getAttribute("type") ?? "text").toLowerCase();
+      if (type === "button" || type === "submit" || type === "reset") {
+        return (element.getAttribute("value") ?? "").trim();
+      }
+      return (element.getAttribute("placeholder") ?? "").trim();
+    }
+    return "";
+  }
+  if (
+    tag === "button" ||
+    tag === "a" ||
+    /^h[1-6]$/.test(tag) ||
+    tag === "option" ||
+    tag === "summary"
+  ) {
+    return element.textContent.trim();
+  }
+  return "";
+}
+
+function axProperties(element: FakeElement): AxProperty[] {
+  const properties: AxProperty[] = [];
+  const level = /^h([1-6])$/.exec(element.localName);
+  if (level !== null) {
+    properties.push({
+      name: "level",
+      value: { tag: "integer", val: BigInt(level[1] ?? "1") },
+    });
+  }
+  if (element.localName === "input") {
+    const type = (element.getAttribute("type") ?? "text").toLowerCase();
+    if (type === "checkbox" || type === "radio") {
+      properties.push({
+        name: "checked",
+        value: { tag: "text", val: element.checked ? "true" : "false" },
+      });
+    }
+  }
+  return properties;
 }
 
 class FakeElement {
@@ -684,7 +798,7 @@ class FakeTab implements RawTab {
     return result;
   }
 
-  dispatchInput(event: InputEvent): void {
+  dispatchInput(event: RawInputEvent): void {
     this.#state.inputEvents.push(event);
     switch (event.tag) {
       case "pointer-move":
@@ -716,7 +830,7 @@ class FakeTab implements RawTab {
       case "wheel":
         break;
       case "key-down":
-        this.#keyDown(event.val);
+        this.#keyDown(event.val.key);
         break;
       case "key-up": {
         const active = this.#document.activeElement;
@@ -830,8 +944,235 @@ class FakeTab implements RawTab {
     };
   }
 
-  addInitScript(script: string): void {
+  addInitScript(script: string): bigint {
     this.#state.tabInitScripts.push(script);
+    const id = this.#state.nextInitScriptId;
+    this.#state.nextInitScriptId += 1n;
+    return id;
+  }
+
+  removeInitScript(id: bigint): void {
+    void id;
+  }
+
+  addBinding(name: string): void {
+    void name;
+  }
+
+  evalIn(_frame: bigint, source: string): string {
+    return this.evalBounded(source, 1n);
+  }
+
+  evalBoundedIn(_frame: bigint, source: string, timeoutMs: bigint): string {
+    return this.evalBounded(source, timeoutMs);
+  }
+
+  frames(): FrameInfo[] {
+    return [{ id: 0n, url: this.#url }];
+  }
+
+  contentSize(_frame: bigint): ContentSize {
+    return { width: 0, height: 0 };
+  }
+
+  documentGeneration(_frame: bigint): bigint {
+    return 1n;
+  }
+
+  axTree(options: AxTreeOptions | undefined): AxTree {
+    const scope =
+      options?.root === undefined
+        ? null
+        : (this.#elementOf(options.root) ?? null);
+    const elements: FakeElement[] = [];
+    const visit = (element: FakeElement): void => {
+      elements.push(element);
+      for (const child of element.children) visit(child);
+    };
+    if (scope === null) {
+      visit(this.#document.documentElement);
+    } else {
+      visit(scope);
+    }
+    const nodes: AxNode[] = [];
+    let textIndex = 1_000_000n;
+    const build = (element: FakeElement, parent?: NodeHandle): NodeHandle => {
+      const handle = this.#handleOf(element);
+      const textChildren: string[] = [];
+      for (const child of element.content) {
+        if (typeof child === "string" && child.trim() !== "") {
+          textChildren.push(child);
+        }
+      }
+      const node: AxNode = {
+        handle,
+        ignored: !isVisible(element),
+        role: axRole(element),
+        properties: axProperties(element),
+        children: [],
+        ...(parent === undefined ? {} : { parent }),
+      };
+      const name = axName(element);
+      if (name !== "") node.name = name;
+      nodes.push(node);
+      for (const child of element.children) {
+        node.children.push(build(child, handle));
+      }
+      for (const text of textChildren) {
+        const textHandle: NodeHandle = {
+          frame: 0n,
+          node: textIndex,
+          documentGeneration: 1n,
+        };
+        textIndex += 1n;
+        nodes.push({
+          handle: textHandle,
+          ignored: false,
+          role: "StaticText",
+          name: text.trim(),
+          properties: [],
+          parent: handle,
+          children: [],
+        });
+      }
+      return handle;
+    };
+    const rootHandle = build(
+      scope ?? this.#document.documentElement,
+    );
+    return {
+      root: rootHandle,
+      nodes,
+      truncated: false,
+      mutationEpoch: 0n,
+    };
+  }
+
+  axNode(node: NodeHandle): AxNode {
+    const tree = this.axTree(undefined);
+    const found = tree.nodes.find(
+      (candidate) =>
+        candidate.handle.node === node.node &&
+        candidate.handle.documentGeneration === node.documentGeneration,
+    );
+    if (found === undefined) throw new Error("missing AX node");
+    return found;
+  }
+
+  nodeBox(node: NodeHandle): DomRect | undefined {
+    const element = this.#elementOf(node);
+    if (element === undefined) return undefined;
+    const rect = element.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return undefined;
+    return { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
+  }
+
+  nodeQuads(node: NodeHandle): DomRect[] {
+    const box = this.nodeBox(node);
+    return box === undefined ? [] : [box];
+  }
+
+  nodeState(node: NodeHandle): NodeState {
+    const element = this.#elementOf(node);
+    if (element === undefined) throw new Error("missing node");
+    const tag = element.localName;
+    return {
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      namespace: "http://www.w3.org/1999/xhtml",
+      connected: element.isConnected,
+      inShadowTree: false,
+      hasShadowRoot: false,
+      visible: isVisible(element),
+      enabled: !element.disabled,
+      editable: isEditable(element),
+      focusable:
+        tag === "button" ||
+        tag === "input" ||
+        tag === "select" ||
+        tag === "textarea" ||
+        tag === "a",
+      focused: this.#document.activeElement === element,
+      ...(tag === "input" || tag === "textarea" || tag === "select"
+        ? { value: element.value }
+        : {}),
+      ...(tag === "input" ? { checked: element.checked } : {}),
+      indeterminate: false,
+      ...(tag === "option" ? { selected: element.selected } : {}),
+      invalid: false,
+    };
+  }
+
+  nodeAttributes(node: NodeHandle): Array<[string, string]> {
+    const element = this.#elementOf(node);
+    if (element === undefined) return [];
+    return [...element.attributes];
+  }
+
+  scrollIntoView(_node: NodeHandle): void {}
+
+  focusNode(node: NodeHandle): NodeHandle | undefined {
+    const element = this.#elementOf(node);
+    if (element === undefined) return undefined;
+    element.focus();
+    return node;
+  }
+
+  hitTest(x: number, y: number): NodeHandle | undefined {
+    const element = this.#elementAt(x, y);
+    return element === null ? undefined : this.#handleOf(element);
+  }
+
+  querySelector(
+    root: NodeHandle | undefined,
+    selector: string,
+  ): NodeHandle | undefined {
+    return this.querySelectorAll(root, selector)[0];
+  }
+
+  querySelectorAll(
+    root: NodeHandle | undefined,
+    selector: string,
+  ): NodeHandle[] {
+    if (root === undefined) {
+      return this.#document
+        .querySelectorAll(selector)
+        .map((element) => this.#handleOf(element));
+    }
+    const scope = this.#elementOf(root);
+    if (scope === undefined) return [];
+    return scope
+      .querySelectorAll(selector)
+      .map((element) => this.#handleOf(element));
+  }
+
+  setFileInput(
+    _selector: string,
+    _files: UploadFile[],
+    _append: boolean,
+  ): void {}
+
+  setExtraHeaders(_headers: FetchHeader[]): void {}
+
+  setBlockedUrls(_patterns: string[]): void {}
+
+  stopLoading(): void {}
+
+  screenshot(request: RawScreenshotRequest): Uint8Array {
+    this.#state.screenshotRequests.push(request);
+    return this.#state.screenshotResult;
+  }
+
+  windowId(): bigint | undefined {
+    return 1n;
+  }
+
+  windowOpener(): bigint | undefined {
+    return undefined;
+  }
+
+  isClosed(): boolean {
+    return false;
   }
 
   [Symbol.dispose](): void {}
@@ -860,6 +1201,25 @@ class FakeTab implements RawTab {
     this.#recordResponse(this.#url);
     this.#events.push({ frame: 0n, event: { tag: "navigated", val: this.#url } });
     this.#loadPending = true;
+  }
+
+  #elements(): FakeElement[] {
+    const result: FakeElement[] = [];
+    const visit = (element: FakeElement): void => {
+      result.push(element);
+      for (const child of element.children) visit(child);
+    };
+    visit(this.#document.documentElement);
+    return result;
+  }
+
+  #handleOf(element: FakeElement): NodeHandle {
+    const index = this.#elements().indexOf(element);
+    return { frame: 0n, node: BigInt(index < 0 ? 0 : index), documentGeneration: 1n };
+  }
+
+  #elementOf(node: NodeHandle): FakeElement | undefined {
+    return this.#elements()[Number(node.node)];
   }
 
   #elementAt(x: number, y: number): FakeElement | null {
@@ -1012,8 +1372,27 @@ class FakeContext implements RawContext {
     }
   }
 
-  addInitScript(script: string): void {
+  addInitScript(script: string): bigint {
     this.#state.contextInitScripts.push(script);
+    const id = this.#state.nextInitScriptId;
+    this.#state.nextInitScriptId += 1n;
+    return id;
+  }
+
+  removeInitScript(id: bigint): void {
+    void id;
+  }
+
+  clearCache(): void {}
+
+  setCacheDisabled(_disabled: boolean): void {}
+
+  takeOpenedTabs(): RawOpenedTab[] {
+    return [];
+  }
+
+  takeClosedTabs(): BigUint64Array {
+    return new BigUint64Array();
   }
 
   [Symbol.dispose](): void {}
@@ -1023,7 +1402,7 @@ interface FakeState {
   config: FakeConfig;
   contexts: FakeContext[];
   tabs: FakeTab[];
-  inputEvents: InputEvent[];
+  inputEvents: RawInputEvent[];
   contextInitScripts: string[];
   tabInitScripts: string[];
   importedStorageStates: WitStorageState[];
@@ -1033,7 +1412,10 @@ interface FakeState {
   evalCalls: number;
   renderCalls: number;
   reloadCalls: number;
+  screenshotRequests: RawScreenshotRequest[];
+  screenshotResult: Uint8Array;
   nextOwner: bigint;
+  nextInitScriptId: bigint;
 }
 
 interface FakeBrowserOptions {
@@ -1093,7 +1475,10 @@ async function createFakeBrowser(
     evalCalls: 0,
     renderCalls: 0,
     reloadCalls: 0,
+    screenshotRequests: [],
+    screenshotResult: new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]),
     nextOwner: 1n,
+    nextInitScriptId: 1n,
   };
   const engine: RawEngine = {
     Context: class extends FakeContext {
@@ -1142,11 +1527,6 @@ function layout(tab: FakeTab, boxes: Record<string, FakeRect>): void {
     if (element === null) throw new Error(`missing element #${id}`);
     element.rect = rect;
   }
-}
-
-function pngSize(png: Uint8Array): { width: number; height: number } {
-  const view = new DataView(png.buffer, png.byteOffset, png.byteLength);
-  return { width: view.getUint32(16, false), height: view.getUint32(20, false) };
 }
 
 describe("playwright browser lifecycle", () => {
@@ -1562,21 +1942,50 @@ describe("playwright evaluate", () => {
 });
 
 describe("playwright screenshot", () => {
-  test("page.screenshot returns PNG bytes at the viewport size", async () => {
+  test("page.screenshot asks the engine for viewport pixels", async () => {
     const { playwright, state } = await createFakeBrowser();
     const page = await playwright.newPage();
     const png = await page.screenshot();
-    expect(Array.from(png.subarray(0, 8))).toEqual(PNG_SIGNATURE);
-    expect(pngSize(png)).toEqual({ width: 1280, height: 720 });
-    expect(state.renderCalls).toBe(1);
+    expect(png).toBe(state.screenshotResult);
+    expect(state.screenshotRequests[0]).toEqual({
+      frame: 0n,
+      width: 1280,
+      height: 720,
+      format: { tag: "png" },
+      omitBackground: false,
+    });
+    expect(state.renderCalls).toBe(0);
+  });
+
+  test("page.screenshot supports jpeg quality, clip and full page", async () => {
+    const { playwright, state } = await createFakeBrowser();
+    const page = await playwright.newPage();
+    await page.screenshot({
+      type: "jpeg",
+      quality: 40,
+      clip: { x: 1, y: 2, width: 3, height: 4 },
+      omitBackground: true,
+    });
+    expect(state.screenshotRequests[0]).toEqual({
+      frame: 0n,
+      width: 1280,
+      height: 720,
+      clip: { x: 1, y: 2, width: 3, height: 4 },
+      format: { tag: "jpeg", val: 40 },
+      omitBackground: true,
+    });
   });
 
   test("locator.screenshot clips to the element box", async () => {
-    const { page, tab } = await createPage('<button id="save">Save</button>');
+    const { page, tab, state } = await createPage('<button id="save">Save</button>');
     layout(tab, { save: { x: 10, y: 20, width: 30, height: 40 } });
-    const png = await page.locator("#save").screenshot();
-    expect(Array.from(png.subarray(0, 8))).toEqual(PNG_SIGNATURE);
-    expect(pngSize(png)).toEqual({ width: 30, height: 40 });
+    await page.locator("#save").screenshot();
+    expect(state.screenshotRequests[0]?.clip).toEqual({
+      x: 10,
+      y: 20,
+      width: 30,
+      height: 40,
+    });
   });
 });
 
@@ -1586,15 +1995,15 @@ describe("playwright keyboard", () => {
     const page = await playwright.newPage();
     await page.keyboard.press("Shift+Tab");
     expect(state.inputEvents).toEqual([
-      { tag: "key-down", val: "\uE008" },
-      { tag: "key-down", val: "\uE004" },
-      { tag: "key-up", val: "\uE004" },
-      { tag: "key-up", val: "\uE008" },
+      { tag: "key-down", val: { key: "\uE008", modifiers: 0 } },
+      { tag: "key-down", val: { key: "\uE004", modifiers: 0 } },
+      { tag: "key-up", val: { key: "\uE004", modifiers: 0 } },
+      { tag: "key-up", val: { key: "\uE008", modifiers: 0 } },
     ]);
     await page.keyboard.press("Enter");
     expect(state.inputEvents.slice(-2)).toEqual([
-      { tag: "key-down", val: "\uE006" },
-      { tag: "key-up", val: "\uE006" },
+      { tag: "key-down", val: { key: "\uE006", modifiers: 0 } },
+      { tag: "key-up", val: { key: "\uE006", modifiers: 0 } },
     ]);
   });
 
@@ -1603,10 +2012,10 @@ describe("playwright keyboard", () => {
     const page = await playwright.newPage();
     await page.keyboard.type("ab");
     expect(state.inputEvents.slice(-4)).toEqual([
-      { tag: "key-down", val: "a" },
-      { tag: "key-up", val: "a" },
-      { tag: "key-down", val: "b" },
-      { tag: "key-up", val: "b" },
+      { tag: "key-down", val: { key: "a", modifiers: 0 } },
+      { tag: "key-up", val: { key: "a", modifiers: 0 } },
+      { tag: "key-down", val: { key: "b", modifiers: 0 } },
+      { tag: "key-up", val: { key: "b", modifiers: 0 } },
     ]);
     await page.keyboard.insertText("hello");
     expect(state.inputEvents.at(-1)).toEqual({
@@ -1621,8 +2030,8 @@ describe("playwright keyboard", () => {
     await page.keyboard.down("Shift");
     await page.keyboard.up("Shift");
     expect(state.inputEvents).toEqual([
-      { tag: "key-down", val: "\uE008" },
-      { tag: "key-up", val: "\uE008" },
+      { tag: "key-down", val: { key: "\uE008", modifiers: 0 } },
+      { tag: "key-up", val: { key: "\uE008", modifiers: 0 } },
     ]);
   });
 
@@ -1634,7 +2043,7 @@ describe("playwright keyboard", () => {
     );
     expect(
       state.inputEvents.some(
-        (event) => event.tag === "key-down" && event.val === "\uE006",
+        (event) => event.tag === "key-down" && event.val.key === "\uE006",
       ),
     ).toBe(true);
   });
@@ -1652,9 +2061,9 @@ describe("playwright mouse", () => {
     const page = await playwright.newPage();
     await page.mouse.click(10, 20);
     expect(state.inputEvents).toEqual([
-      { tag: "pointer-move", val: { x: 10, y: 20, button: 0 } },
-      { tag: "pointer-down", val: { x: 10, y: 20, button: 0 } },
-      { tag: "pointer-up", val: { x: 10, y: 20, button: 0 } },
+      { tag: "pointer-move", val: { x: 10, y: 20, button: 0, modifiers: 0 } },
+      { tag: "pointer-down", val: { x: 10, y: 20, button: 0, modifiers: 0 } },
+      { tag: "pointer-up", val: { x: 10, y: 20, button: 0, modifiers: 0 } },
     ]);
   });
 
@@ -1664,14 +2073,14 @@ describe("playwright mouse", () => {
     await page.mouse.click(1, 2, { clickCount: 2, button: "right" });
     expect(state.inputEvents.at(-1)).toEqual({
       tag: "double-click",
-      val: { x: 1, y: 2, button: 2 },
+      val: { x: 1, y: 2, button: 2, modifiers: 0 },
     });
 
     state.inputEvents.length = 0;
     await page.mouse.dblclick(3, 4);
     expect(state.inputEvents).toEqual([
-      { tag: "pointer-move", val: { x: 3, y: 4, button: 0 } },
-      { tag: "double-click", val: { x: 3, y: 4, button: 0 } },
+      { tag: "pointer-move", val: { x: 3, y: 4, button: 0, modifiers: 0 } },
+      { tag: "double-click", val: { x: 3, y: 4, button: 0, modifiers: 0 } },
     ]);
   });
 
@@ -1682,7 +2091,7 @@ describe("playwright mouse", () => {
     await page.mouse.wheel(0, 120);
     expect(state.inputEvents.at(-1)).toEqual({
       tag: "wheel",
-      val: { x: 7, y: 8, deltaX: 0, deltaY: 120 },
+      val: { x: 7, y: 8, deltaX: 0, deltaY: 120, modifiers: 0 },
     });
   });
 });
@@ -1733,9 +2142,9 @@ describe("playwright locator", () => {
     await page.locator("#save").click();
     expect(clicks).toBe(1);
     expect(state.inputEvents).toEqual([
-      { tag: "pointer-move", val: { x: 30, y: 30, button: 0 } },
-      { tag: "pointer-down", val: { x: 30, y: 30, button: 0 } },
-      { tag: "pointer-up", val: { x: 30, y: 30, button: 0 } },
+      { tag: "pointer-move", val: { x: 30, y: 30, button: 0, modifiers: 0 } },
+      { tag: "pointer-down", val: { x: 30, y: 30, button: 0, modifiers: 0 } },
+      { tag: "pointer-up", val: { x: 30, y: 30, button: 0, modifiers: 0 } },
     ]);
   });
 
@@ -1758,7 +2167,7 @@ describe("playwright locator", () => {
     const { page, state } = await createPage('<button id="save">Save</button>');
     await page.locator("#save").hover();
     expect(state.inputEvents).toEqual([
-      { tag: "pointer-move", val: { x: 40, y: 10, button: 0 } },
+      { tag: "pointer-move", val: { x: 40, y: 10, button: 0, modifiers: 0 } },
     ]);
   });
 
@@ -1969,17 +2378,21 @@ describe("runtime agnosticism", () => {
   test("source modules do not import node builtins", async () => {
     const files = [
       "playwright.ts",
-      "png.ts",
+      "playwright-ax.ts",
       "playwright-keys.ts",
       "playwright-selectors.ts",
+      "driver.ts",
+      "index.ts",
+      "types.ts",
     ];
     for (const file of files) {
       const source = await readFile(
         new URL(`../src/${file}`, import.meta.url),
         "utf8",
       );
-      expect(source).not.toMatch(/\bnode:/);
-      expect(source).not.toMatch(/\bexternal:/);
+      expect(source).not.toMatch(/\bfrom\s+["']node:/);
+      expect(source).not.toMatch(/\bimport\(\s*["']node:/);
+      expect(source).not.toMatch(/\bfrom\s+["']external:/);
     }
   });
 

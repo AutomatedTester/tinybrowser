@@ -12,9 +12,11 @@ workspace = true
 crate-type = ["cdylib"]
 
 [dependencies]
+base64 = "0.23"
 bytes = "1"
 dial = { workspace = true }
 renderer = { workspace = true }
+serde_json = "1"
 webstorage = { workspace = true }
 net = { workspace = true }
 url = { version = "2", features = ["serde"] }

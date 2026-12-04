@@ -5,11 +5,11 @@
   },
   "locator-query.spec.ts::count() should not throw during navigation": {
     "expected": "FAIL",
-    "reason": "TypeError: page.frames is not a function"
+    "reason": "TypeError: page.frames(...)[1].setContent is not a function"
   },
   "locator-query.spec.ts::should allow some, but not all nested frameLocators": {
     "expected": "FAIL",
-    "reason": "TypeError: page.frameLocator is not a function"
+    "reason": "TypeError: Cannot read properties of undefined (reading 'trim')"
   },
   "locator-query.spec.ts::should enforce same frame for has/leftOf/rightOf/above/below/near": {
     "expected": "FAIL",
@@ -57,7 +57,7 @@
   },
   "locator-query.spec.ts::should keep the capture when removing a common frame prefix": {
     "expected": "FAIL",
-    "reason": "TypeError: page.frameLocator is not a function"
+    "reason": "TypeError: Cannot read properties of undefined (reading 'trim')"
   },
   "locator-query.spec.ts::should support has:locator": {
     "expected": "FAIL",
@@ -89,31 +89,11 @@
   },
   "page-add-init-script.spec.ts::init script should run only once in iframe": {
     "expected": "FAIL",
-    "reason": "TypeError: page.on is not a function"
-  },
-  "page-add-init-script.spec.ts::should remove init script after dispose": {
-    "expected": "FAIL",
-    "reason": "PlaywrightNavigationError: goto \"http://localhost:11220/tamperable.html\" failed: navigation-failed"
-  },
-  "page-add-init-script.spec.ts::should remove one of multiple init scripts after dispose": {
-    "expected": "FAIL",
-    "reason": "TypeError: Cannot read properties of undefined (reading 'dispose')"
-  },
-  "page-add-init-script.spec.ts::should throw without path and content": {
-    "expected": "FAIL",
-    "reason": "TypeError: Cannot read properties of undefined (reading 'message')"
+    "reason": "Error: expect(received).toEqual(expected) // deep equality"
   },
   "page-add-init-script.spec.ts::should work with CSP": {
     "expected": "FAIL",
-    "reason": "PlaywrightNavigationError: goto \"http://localhost:11216/empty.html\" failed: navigation-failed"
-  },
-  "page-add-init-script.spec.ts::should work with a path": {
-    "expected": "FAIL",
-    "reason": "PlaywrightNavigationError: goto \"http://localhost:11200/tamperable.html\" failed: navigation-failed"
-  },
-  "page-add-init-script.spec.ts::should work with content @smoke": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
+    "reason": "TypeError: page.addScriptTag is not a function"
   },
   "page-add-init-script.spec.ts::should work with trailing comments": {
     "expected": "FAIL",
@@ -121,55 +101,35 @@
   },
   "page-basic.spec.ts::frame.press should work": {
     "expected": "FAIL",
-    "reason": "TypeError: page.frame is not a function"
+    "reason": "TypeError: Cannot read properties of null (reading 'press')"
   },
   "page-basic.spec.ts::page.close should work with window.close": {
     "expected": "FAIL",
-    "reason": "TypeError: page.waitForEvent is not a function"
+    "reason": "Test timeout of 5000ms exceeded."
   },
   "page-basic.spec.ts::page.frame should respect name": {
     "expected": "FAIL",
-    "reason": "TypeError: page.frame is not a function"
+    "reason": "Error: expect(received).toBeTruthy()"
   },
   "page-basic.spec.ts::page.frame should respect url": {
     "expected": "FAIL",
-    "reason": "TypeError: page.frame is not a function"
-  },
-  "page-basic.spec.ts::page.press should work for Enter": {
-    "expected": "FAIL",
-    "reason": "TypeError: page.on is not a function"
+    "reason": "TypeError: Cannot read properties of null (reading 'url')"
   },
   "page-basic.spec.ts::page.title should not throw during navigation": {
     "expected": "FAIL",
-    "reason": "PlaywrightNavigationError: goto \"http://localhost:11624/title.html\" failed: navigation-failed"
-  },
-  "page-basic.spec.ts::page.url should include hashes": {
-    "expected": "FAIL",
-    "reason": "PlaywrightNavigationError: goto \"http://localhost:11620/empty.html#hash\" failed: navigation-failed"
+    "reason": "Error: toHaveTitle can be only used with Page object, was called with PlaywrightPage PlaywrightPage {"
   },
   "page-basic.spec.ts::should fire domcontentloaded when expected": {
     "expected": "FAIL",
-    "reason": "TypeError: page.waitForEvent is not a function"
+    "reason": "PlaywrightTimeoutError: page.waitForEvent(domcontentloaded) timed out after 2000ms"
   },
   "page-basic.spec.ts::should fire load when expected": {
     "expected": "FAIL",
-    "reason": "TypeError: page.waitForEvent is not a function"
+    "reason": "PlaywrightTimeoutError: page.waitForEvent(load) timed out after 2000ms"
   },
   "page-basic.spec.ts::should have sane user agent": {
     "expected": "FAIL",
     "reason": "Error: expect(received).toBe(expected) // Object.is equality"
-  },
-  "page-basic.spec.ts::should pass self as argument to domcontentloaded event": {
-    "expected": "FAIL",
-    "reason": "TypeError: page.on is not a function"
-  },
-  "page-basic.spec.ts::should pass self as argument to load event": {
-    "expected": "FAIL",
-    "reason": "TypeError: page.on is not a function"
-  },
-  "page-basic.spec.ts::should provide access to the opener page": {
-    "expected": "FAIL",
-    "reason": "TypeError: page.waitForEvent is not a function"
   },
   "page-check.spec.ts::should check the box inside a button": {
     "expected": "FAIL",
@@ -205,7 +165,7 @@
   },
   "page-click.spec.ts::ensure events are dispatched in the individual tasks": {
     "expected": "FAIL",
-    "reason": "TypeError: page.on is not a function"
+    "reason": "Error: expect(received).toEqual(expected) // deep equality"
   },
   "page-click.spec.ts::should abort via already-aborted signal": {
     "expected": "FAIL",
@@ -225,7 +185,7 @@
   },
   "page-click.spec.ts::should click a rotated button": {
     "expected": "FAIL",
-    "reason": "PlaywrightNavigationError: goto \"http://localhost:12472/input/rotatedButton.html\" failed: navigation-failed"
+    "reason": "ReferenceError: result is not initialized"
   },
   "page-click.spec.ts::should click a very large button with offset": {
     "expected": "FAIL",
@@ -245,35 +205,31 @@
   },
   "page-click.spec.ts::should click in a nested transformed iframe": {
     "expected": "FAIL",
-    "reason": "TypeError: page.frameLocator is not a function"
+    "reason": "TypeError: Cannot read properties of undefined (reading 'trim')"
   },
   "page-click.spec.ts::should click in a transformed iframe": {
     "expected": "FAIL",
-    "reason": "TypeError: page.frameLocator is not a function"
+    "reason": "TypeError: Cannot read properties of undefined (reading 'trim')"
   },
   "page-click.spec.ts::should click in a transformed iframe with force": {
     "expected": "FAIL",
-    "reason": "TypeError: page.frameLocator is not a function"
+    "reason": "TypeError: Cannot read properties of undefined (reading 'trim')"
   },
   "page-click.spec.ts::should click in an iframe with border": {
     "expected": "FAIL",
-    "reason": "TypeError: page.frameLocator is not a function"
+    "reason": "TypeError: Cannot read properties of undefined (reading 'trim')"
   },
   "page-click.spec.ts::should click in an iframe with border 2": {
     "expected": "FAIL",
-    "reason": "TypeError: page.frameLocator is not a function"
+    "reason": "TypeError: Cannot read properties of undefined (reading 'trim')"
   },
   "page-click.spec.ts::should click into shadow root with slotted div": {
     "expected": "FAIL",
-    "reason": "PlaywrightTimeoutError: locator role=button: timeout 2000ms exceeded during preparePointer"
-  },
-  "page-click.spec.ts::should click offscreen buttons": {
-    "expected": "FAIL",
-    "reason": "TypeError: page.on is not a function"
+    "reason": "PlaywrightTimeoutError: locator role=button: timeout 2000ms exceeded"
   },
   "page-click.spec.ts::should click on checkbox input and toggle": {
     "expected": "FAIL",
-    "reason": "PlaywrightNavigationError: goto \"http://localhost:12456/input/checkbox.html\" failed: navigation-failed"
+    "reason": "Error: expect(received).toEqual(expected) // deep equality"
   },
   "page-click.spec.ts::should click svg": {
     "expected": "FAIL",
@@ -343,14 +299,6 @@
     "expected": "FAIL",
     "reason": "TypeError: page.$ is not a function"
   },
-  "page-click.spec.ts::should fire contextmenu event on right click in correct order": {
-    "expected": "FAIL",
-    "reason": "TypeError: page.on is not a function"
-  },
-  "page-click.spec.ts::should issue clicks in parallel in page and popup": {
-    "expected": "FAIL",
-    "reason": "TypeError: page.waitForEvent is not a function"
-  },
   "page-click.spec.ts::should not hang when frame is detached": {
     "expected": "FAIL",
     "reason": "TypeError: page.evaluateHandle is not a function"
@@ -390,10 +338,6 @@
   "page-click.spec.ts::should retry when navigating during the click": {
     "expected": "FAIL",
     "reason": "TypeError: Cannot read properties of undefined (reading 'message')"
-  },
-  "page-click.spec.ts::should scroll and click the button": {
-    "expected": "FAIL",
-    "reason": "PlaywrightNavigationError: goto \"http://localhost:12460/input/scrollable.html\" failed: navigation-failed"
   },
   "page-click.spec.ts::should scroll and click the button with smooth scroll behavior": {
     "expected": "FAIL",
@@ -485,7 +429,7 @@
   },
   "page-evaluate.spec.ts::should await promise from popup": {
     "expected": "FAIL",
-    "reason": "TypeError: cannot read property 'Promise' of null"
+    "reason": "TypeError: not a function"
   },
   "page-evaluate.spec.ts::should be able to throw a tricky error": {
     "expected": "FAIL",
@@ -679,17 +623,13 @@
     "expected": "FAIL",
     "reason": "Error: evaluate result is not serializable"
   },
-  "page-evaluate.spec.ts::should work from-inside an exposed function": {
-    "expected": "FAIL",
-    "reason": "TypeError: page.exposeFunction is not a function"
-  },
   "page-evaluate.spec.ts::should work right after a cross-origin navigation": {
     "expected": "FAIL",
-    "reason": "TypeError: page.on is not a function"
+    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
   },
   "page-evaluate.spec.ts::should work right after framenavigated": {
     "expected": "FAIL",
-    "reason": "TypeError: page.on is not a function"
+    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
   },
   "page-evaluate.spec.ts::should work with busted Array.prototype.map/push": {
     "expected": "FAIL",
@@ -706,10 +646,6 @@
   "page-evaluate.spec.ts::should work with overridden Object.defineProperty": {
     "expected": "FAIL",
     "reason": "Error: script: not a function |     at <anonymous> (eval_script:2:78)"
-  },
-  "page-evaluate.spec.ts::should work with overridden URL/Date/RegExp": {
-    "expected": "FAIL",
-    "reason": "PlaywrightNavigationError: goto \"http://localhost:13032/empty.html\" failed: navigation-failed"
   },
   "page-fill.spec.ts::fill back to back": {
     "expected": "FAIL",
@@ -767,10 +703,6 @@
     "expected": "FAIL",
     "reason": "PlaywrightError: locator input: element is not editable"
   },
-  "page-fill.spec.ts::should fill contenteditable with new lines": {
-    "expected": "FAIL",
-    "reason": "PlaywrightNavigationError: goto \"http://localhost:13296/empty.html\" failed: navigation-failed"
-  },
   "page-fill.spec.ts::should fill date input after clicking": {
     "expected": "FAIL",
     "reason": "PlaywrightError: locator input: The text selection APIs do not apply to this control"
@@ -778,10 +710,6 @@
   "page-fill.spec.ts::should fill datetime-local input": {
     "expected": "FAIL",
     "reason": "PlaywrightError: locator input: The text selection APIs do not apply to this control"
-  },
-  "page-fill.spec.ts::should fill input": {
-    "expected": "FAIL",
-    "reason": "PlaywrightNavigationError: goto \"http://localhost:13200/input/textarea.html\" failed: navigation-failed"
   },
   "page-fill.spec.ts::should fill month input": {
     "expected": "FAIL",
@@ -809,7 +737,7 @@
   },
   "page-fill.spec.ts::should not throw when fill causes navigation": {
     "expected": "FAIL",
-    "reason": "PlaywrightNavigationError: goto \"http://localhost:13344/input/textarea.html\" failed: navigation-failed"
+    "reason": "TypeError: page.waitForNavigation is not a function"
   },
   "page-fill.spec.ts::should retry on disabled element": {
     "expected": "FAIL",
@@ -869,19 +797,19 @@
   },
   "page-goto.spec.ts::should capture cross-process iframe navigation request": {
     "expected": "FAIL",
-    "reason": "TypeError: page.on is not a function"
+    "reason": "TypeError: response.frame is not a function"
   },
   "page-goto.spec.ts::should capture iframe navigation request": {
     "expected": "FAIL",
-    "reason": "TypeError: page.on is not a function"
+    "reason": "TypeError: response.frame is not a function"
   },
   "page-goto.spec.ts::should disable timeout when its set to 0": {
     "expected": "FAIL",
-    "reason": "TypeError: page.once is not a function"
+    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
   },
   "page-goto.spec.ts::should fail when canceled by another navigation": {
     "expected": "FAIL",
-    "reason": "PlaywrightNavigationError: goto \"http://localhost:13760/empty.html\" failed: step-cap"
+    "reason": "PlaywrightNavigationError: goto \"http://localhost:13744/empty.html\" failed: step-cap"
   },
   "page-goto.spec.ts::should fail when exceeding browser context navigation timeout": {
     "expected": "FAIL",
@@ -909,7 +837,7 @@
   },
   "page-goto.spec.ts::should fail when navigating to bad SSL": {
     "expected": "FAIL",
-    "reason": "TypeError: page.on is not a function"
+    "reason": "Error: expect(received).toMatch(expected)"
   },
   "page-goto.spec.ts::should fail when navigating to bad SSL after redirects": {
     "expected": "FAIL",
@@ -921,11 +849,11 @@
   },
   "page-goto.spec.ts::should fail when replaced by another navigation": {
     "expected": "FAIL",
-    "reason": "PlaywrightNavigationError: goto \"http://localhost:13712/one-style.html\" failed: step-cap"
+    "reason": "PlaywrightNavigationError: goto \"http://localhost:13700/one-style.html\" failed: step-cap"
   },
   "page-goto.spec.ts::should fail when server returns 204": {
     "expected": "FAIL",
-    "reason": "Error: expect(received).toContain(expected) // indexOf"
+    "reason": "Error: expect(received).not.toBe(expected) // Object.is equality"
   },
   "page-goto.spec.ts::should navigate from file URL to about:blank": {
     "expected": "FAIL",
@@ -933,11 +861,11 @@
   },
   "page-goto.spec.ts::should navigate to URL with hash and fire requests without hash": {
     "expected": "FAIL",
-    "reason": "TypeError: page.on is not a function"
+    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
   },
   "page-goto.spec.ts::should navigate to dataURL and not fire dataURL requests": {
     "expected": "FAIL",
-    "reason": "TypeError: page.on is not a function"
+    "reason": "PlaywrightNavigationError: goto \"data:text/html,<div>yo</div>\" failed: navigation-failed"
   },
   "page-goto.spec.ts::should not leak listeners during 20 waitForNavigation": {
     "expected": "FAIL",
@@ -949,7 +877,7 @@
   },
   "page-goto.spec.ts::should not throw if networkidle0 is passed as an option": {
     "expected": "FAIL",
-    "reason": "PlaywrightNavigationError: goto \"http://localhost:13672/empty.html\" failed: undefined"
+    "reason": "PlaywrightNavigationError: goto \"http://localhost:13660/empty.html\" failed: undefined"
   },
   "page-goto.spec.ts::should override referrer-policy": {
     "expected": "FAIL",
@@ -961,11 +889,11 @@
   },
   "page-goto.spec.ts::should properly wait for load": {
     "expected": "FAIL",
-    "reason": "PlaywrightNavigationError: goto \"http://localhost:13768/load-event/load-event.html\" failed: navigation-failed"
+    "reason": "Error: expect(received).toEqual(expected) // deep equality"
   },
   "page-goto.spec.ts::should reject referer option when setExtraHTTPHeaders provides referer": {
     "expected": "FAIL",
-    "reason": "TypeError: page.setExtraHTTPHeaders is not a function"
+    "reason": "TypeError: Cannot read properties of undefined (reading 'message')"
   },
   "page-goto.spec.ts::should report raw buffer for main resource": {
     "expected": "FAIL",
@@ -975,21 +903,17 @@
     "expected": "FAIL",
     "reason": "Error: expect(received).toBeFalsy()"
   },
-  "page-goto.spec.ts::should return last response in redirect chain": {
-    "expected": "FAIL",
-    "reason": "PlaywrightNavigationError: goto \"http://localhost:13728/redirect/1.html\" failed: navigation-failed"
-  },
   "page-goto.spec.ts::should return url with basic auth info": {
     "expected": "FAIL",
-    "reason": "PlaywrightNavigationError: goto \"http://admin:admin@localhost:13788/empty.html\" failed: navigation-failed"
+    "reason": "PlaywrightNavigationError: goto \"http://admin:admin@localhost:13768/empty.html\" failed: navigation-failed"
   },
   "page-goto.spec.ts::should return when navigation is committed if commit is specified": {
     "expected": "FAIL",
-    "reason": "PlaywrightNavigationError: goto \"http://localhost:13780/empty.html\" failed: timeout"
+    "reason": "PlaywrightNavigationError: goto \"http://localhost:13760/empty.html\" failed: timeout"
   },
   "page-goto.spec.ts::should send referer": {
     "expected": "FAIL",
-    "reason": "PlaywrightNavigationError: goto \"http://localhost:13744/grid.html\" failed: navigation-failed"
+    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
   },
   "page-goto.spec.ts::should send referer of cross-origin URL": {
     "expected": "FAIL",
@@ -1009,31 +933,27 @@
   },
   "page-goto.spec.ts::should wait for load when iframe attaches and detaches": {
     "expected": "FAIL",
-    "reason": "TypeError: page.waitForEvent is not a function"
+    "reason": "PlaywrightNavigationError: goto \"http://localhost:13764/empty.html\" failed: step-cap"
   },
   "page-goto.spec.ts::should work cross-process": {
     "expected": "FAIL",
-    "reason": "TypeError: page.on is not a function"
+    "reason": "TypeError: response.frame is not a function"
   },
   "page-goto.spec.ts::should work when navigating to data url": {
     "expected": "FAIL",
     "reason": "PlaywrightNavigationError: goto \"data:text/html,hello\" failed: navigation-failed"
   },
-  "page-goto.spec.ts::should work when page calls history API in beforeunload": {
-    "expected": "FAIL",
-    "reason": "PlaywrightNavigationError: goto \"http://localhost:13656/empty.html\" failed: navigation-failed"
-  },
   "page-goto.spec.ts::should work with Cross-Origin-Opener-Policy": {
     "expected": "FAIL",
-    "reason": "TypeError: page.on is not a function"
+    "reason": "TypeError: response.finished is not a function"
   },
   "page-goto.spec.ts::should work with Cross-Origin-Opener-Policy after redirect": {
     "expected": "FAIL",
-    "reason": "TypeError: page.on is not a function"
+    "reason": "TypeError: response.finished is not a function"
   },
   "page-goto.spec.ts::should work with Cross-Origin-Opener-Policy and interception": {
     "expected": "FAIL",
-    "reason": "TypeError: page.on is not a function"
+    "reason": "TypeError: page.route is not a function"
   },
   "page-goto.spec.ts::should work with cross-process that fails before committing": {
     "expected": "FAIL",
@@ -1047,41 +967,29 @@
     "expected": "FAIL",
     "reason": "PlaywrightNavigationError: goto \"file:///home/erickc/projects/tinybrowser/.playwright/tests/assets/frames/two-frames.html\" failed: navigation-failed"
   },
-  "page-goto.spec.ts::should work with lazy loading iframes": {
-    "expected": "FAIL",
-    "reason": "TypeError: page.frames is not a function"
-  },
-  "page-goto.spec.ts::should work with redirects": {
-    "expected": "FAIL",
-    "reason": "PlaywrightNavigationError: goto \"http://localhost:13644/redirect/1.html\" failed: navigation-failed"
-  },
-  "page-goto.spec.ts::should work with subframes return 204": {
-    "expected": "FAIL",
-    "reason": "PlaywrightNavigationError: goto \"http://localhost:13648/frames/one-frame.html\" failed: navigation-failed"
-  },
   "page-history.spec.ts::goBack/goForward should work with bfcache-able pages": {
     "expected": "FAIL",
     "reason": "PlaywrightTimeoutError: evaluate timed out after 2000ms"
   },
   "page-history.spec.ts::page.goBack during renderer-initiated navigation": {
     "expected": "FAIL",
-    "reason": "TypeError: page.once is not a function"
+    "reason": "Test timeout of 5000ms exceeded."
   },
   "page-history.spec.ts::page.goBack should work for file urls": {
     "expected": "FAIL",
-    "reason": "TypeError: page.waitForEvent is not a function"
+    "reason": "PlaywrightNavigationError: goto \"file:///home/erickc/projects/tinybrowser/.playwright/tests/assets/consolelog.html\" failed: navigation-failed"
   },
   "page-history.spec.ts::page.goBack should work with HistoryAPI": {
     "expected": "FAIL",
-    "reason": "PlaywrightNavigationError: goto \"http://localhost:14000/empty.html\" failed: navigation-failed"
+    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
   },
   "page-history.spec.ts::page.goForward during renderer-initiated navigation": {
     "expected": "FAIL",
-    "reason": "TypeError: page.once is not a function"
+    "reason": "Test timeout of 5000ms exceeded."
   },
   "page-history.spec.ts::page.reload during renderer-initiated navigation": {
     "expected": "FAIL",
-    "reason": "TypeError: page.once is not a function"
+    "reason": "Test timeout of 5000ms exceeded."
   },
   "page-history.spec.ts::page.reload should not resolve with same-document navigation": {
     "expected": "FAIL",
@@ -1107,13 +1015,9 @@
     "expected": "FAIL",
     "reason": "TypeError: Cannot read properties of undefined (reading 'baseURL')"
   },
-  "page-history.spec.ts::regression test for issue 20791": {
-    "expected": "FAIL",
-    "reason": "TypeError: page.on is not a function"
-  },
   "page-history.spec.ts::should reload proper page": {
     "expected": "FAIL",
-    "reason": "TypeError: page.waitForEvent is not a function"
+    "reason": "Error: toHaveText can be only used with Locator object, was called with PlaywrightLocator PlaywrightLocator {}"
   },
   "page-select-option.spec.ts::input event.composed should be true and cross shadow dom boundary": {
     "expected": "FAIL",
@@ -1133,7 +1037,7 @@
   },
   "page-select-option.spec.ts::should not allow null items": {
     "expected": "FAIL",
-    "reason": "PlaywrightNavigationError: goto \"http://localhost:14452/input/select.html\" failed: navigation-failed"
+    "reason": "Error: expect(received).toContain(expected) // indexOf"
   },
   "page-select-option.spec.ts::should not select single option when some attributes do not match": {
     "expected": "FAIL",
@@ -1142,10 +1046,6 @@
   "page-select-option.spec.ts::should not throw when select causes navigation": {
     "expected": "FAIL",
     "reason": "TypeError: page.waitForNavigation is not a function"
-  },
-  "page-select-option.spec.ts::should return an array of matched values": {
-    "expected": "FAIL",
-    "reason": "PlaywrightNavigationError: goto \"http://localhost:14444/input/select.html\" failed: navigation-failed"
   },
   "page-select-option.spec.ts::should return an array of one element when multiple is not set": {
     "expected": "FAIL",
@@ -1167,25 +1067,13 @@
     "expected": "FAIL",
     "reason": "TypeError: page.$ is not a function"
   },
-  "page-select-option.spec.ts::should select single option by label with html whitespace": {
-    "expected": "FAIL",
-    "reason": "PlaywrightNavigationError: goto \"http://localhost:14408/input/select.html\" failed: navigation-failed"
-  },
-  "page-select-option.spec.ts::should select single option by multiple attributes": {
-    "expected": "FAIL",
-    "reason": "PlaywrightNavigationError: goto \"http://localhost:14416/input/select.html\" failed: navigation-failed"
-  },
-  "page-select-option.spec.ts::should select single option by value": {
-    "expected": "FAIL",
-    "reason": "PlaywrightNavigationError: goto \"http://localhost:14400/input/select.html\" failed: navigation-failed"
-  },
   "page-select-option.spec.ts::should throw if passed wrong types": {
     "expected": "FAIL",
     "reason": "Error: expect(received).toContain(expected) // indexOf"
   },
   "page-select-option.spec.ts::should throw when element is not a <select>": {
     "expected": "FAIL",
-    "reason": "PlaywrightNavigationError: goto \"http://localhost:14440/input/select.html\" failed: navigation-failed"
+    "reason": "Error: expect(received).toContain(expected) // indexOf"
   },
   "page-select-option.spec.ts::should unselect with null": {
     "expected": "FAIL",

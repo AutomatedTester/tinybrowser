@@ -13,7 +13,10 @@ use crate::dom::serialization::{
 use crate::dom::tree::{NodeId, qualified_name};
 use crate::dom_string::DomString;
 use crate::js::World;
-use crate::{DomBoxModel, DomNode, DomReply, DomRequest, DomStyleSheet, Parsed, TabError};
+use crate::{
+    AxTreeOptions, DomBoxModel, DomNode, DomNodeState, DomRect, DomReply, DomRequest,
+    DomStyleSheet, Parsed, TabError,
+};
 
 // https://html.spec.whatwg.org/multipage/parsing.html#serialising-html-fragments
 pub(crate) fn element_outer_html(world: &World, node: NodeId) -> Option<DomString> {
@@ -78,7 +81,12 @@ impl Document {
             DomRequest::GetComputedStyle { node } => Ok(self.dom_computed_style(*node)),
             DomRequest::GetStyleSheets => Ok(self.dom_style_sheets()),
             DomRequest::GetStorageKey => Ok(self.dom_storage_key()),
-            DomRequest::GetFullAxTree => self.dom_full_ax_tree(),
+            DomRequest::GetFullAxTree { options } => self.dom_full_ax_tree(options),
+            DomRequest::GetAxNode { node } => Ok(self.dom_ax_node(*node)),
+            DomRequest::GetViewportBox { node } => Ok(self.dom_viewport_box(*node)),
+            DomRequest::GetViewportQuads { node } => Ok(self.dom_viewport_quads(*node)),
+            DomRequest::GetNodeState { node } => Ok(self.dom_node_state(*node)),
+            DomRequest::FocusNode { node } => self.dom_focus_node(*node),
         }
     }
 
@@ -505,45 +513,332 @@ impl Document {
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Accessibility/#method-getFullAXTree
-    fn dom_full_ax_tree(&self) -> Result<DomReply, TabError> {
+    fn dom_full_ax_tree(&self, options: &AxTreeOptions) -> Result<DomReply, TabError> {
         let Some(root) = self.world.borrow().main_document_root() else {
             return Err(TabError::Dom {
                 message: "no document".to_owned(),
             });
         };
-        let mut nodes = Vec::new();
-        {
+        let tree_root = match options.root {
+            Some(remote) => self.node_by_remote(remote).ok_or_else(Self::missing_node)?,
+            None => root,
+        };
+        let focused = self.world.borrow().active_element(tree_root.document);
+        let base_url = self.world.borrow().document_base_url(tree_root);
+        let (built, mutation_epoch) = {
             let world = self.world.borrow();
-            if let Some(mut parsed) = world.document_mut(root) {
-                parsed
-                    .document
-                    .base
-                    .resolve_if_needed(world.runtime.animation_seconds());
-            }
-            world
-                .with_document(root, |parsed| collect_nodes(parsed, root, &mut nodes))
-                .ok_or_else(|| TabError::Dom {
+            let Some(mut parsed) = world.document_mut(tree_root) else {
+                return Err(TabError::Dom {
                     message: "no document".to_owned(),
-                })?;
-        }
-        let mut ids = HashMap::with_capacity(nodes.len());
-        {
+                });
+            };
+            parsed
+                .document
+                .base
+                .resolve_if_needed(world.runtime.animation_seconds());
+            let built = crate::dom::accessibility::build_ax_tree(
+                &mut parsed,
+                tree_root,
+                focused,
+                Some(&base_url),
+                options,
+            );
+            (built, parsed.document.tree_generation())
+        };
+        let remotes = {
             let mut world = self.world.borrow_mut();
-            for node in nodes {
-                ids.insert(node, world.remote_id(node));
+            built
+                .nodes
+                .iter()
+                .map(|(node, _)| world.remote_id(*node))
+                .collect::<Vec<_>>()
+        };
+        let nodes = built
+            .nodes
+            .into_iter()
+            .zip(remotes)
+            .map(|((_, mut node), remote)| {
+                node.backend_dom_node_id = Some(remote);
+                node
+            })
+            .collect();
+        Ok(DomReply::AxTree {
+            nodes,
+            truncated: built.truncated,
+            mutation_epoch,
+        })
+    }
+
+    fn dom_ax_node(&self, remote: u64) -> DomReply {
+        let Some(node) = self.node_by_remote(remote) else {
+            return DomReply::AxNode { node: None };
+        };
+        let focused = self.world.borrow().active_element(node.document);
+        let base_url = self.world.borrow().document_base_url(node);
+        let options = AxTreeOptions {
+            max_nodes: Some(1),
+            ..AxTreeOptions::default()
+        };
+        let world = self.world.borrow();
+        let Some(mut parsed) = world.document_mut(node) else {
+            return DomReply::AxNode { node: None };
+        };
+        parsed
+            .document
+            .base
+            .resolve_if_needed(world.runtime.animation_seconds());
+        let built = crate::dom::accessibility::build_ax_tree(
+            &mut parsed,
+            node,
+            focused,
+            Some(&base_url),
+            &options,
+        );
+        DomReply::AxNode {
+            node: built.nodes.into_iter().next().map(|(_, mut node)| {
+                node.backend_dom_node_id = Some(remote);
+                node
+            }),
+        }
+    }
+
+    // https://drafts.csswg.org/cssom-view/#dom-element-getboundingclientrect
+    fn dom_viewport_box(&self, remote: u64) -> DomReply {
+        let Some(node) = self.target_node(remote) else {
+            return DomReply::ViewportBox { rect: None };
+        };
+        let world = self.world.borrow();
+        let rects = crate::js::element_client_rects(&world, node);
+        DomReply::ViewportBox {
+            rect: crate::js::bounding_rect(&rects).map(|(x, y, width, height)| DomRect {
+                x,
+                y,
+                width,
+                height,
+            }),
+        }
+    }
+
+    // https://drafts.csswg.org/cssom-view/#dom-element-getclientrects
+    fn dom_viewport_quads(&self, remote: u64) -> DomReply {
+        let Some(node) = self.target_node(remote) else {
+            return DomReply::ViewportQuads { quads: Vec::new() };
+        };
+        let world = self.world.borrow();
+        let quads = crate::js::element_client_rects(&world, node)
+            .into_iter()
+            .map(|(x, y, width, height)| DomRect {
+                x,
+                y,
+                width,
+                height,
+            })
+            .collect();
+        DomReply::ViewportQuads { quads }
+    }
+
+    fn dom_node_state(&self, remote: u64) -> DomReply {
+        let Some(node) = self.node_by_remote(remote) else {
+            return DomReply::NodeState { state: None };
+        };
+        let world = self.world.borrow();
+        let Some(mut parsed) = world.document_mut(node) else {
+            return DomReply::NodeState { state: None };
+        };
+        parsed
+            .document
+            .base
+            .resolve_if_needed(world.runtime.animation_seconds());
+        let is_option = parsed
+            .document
+            .base
+            .get_node(node.node)
+            .and_then(|tree| tree.data.downcast_element())
+            .is_some_and(|element| html_element_named(element, "option"));
+        let effective_selected =
+            is_option.then(|| crate::dom::forms::option_effective_selected(&mut parsed, node.node));
+        let base = &parsed.document.base;
+        let Some(tree) = base.get_node(node.node) else {
+            return DomReply::NodeState { state: None };
+        };
+        let Some(node_type) = crate::dom::tree::node_type(Some(&tree.data))
+            .and_then(|node_type| u8::try_from(node_type).ok())
+        else {
+            return DomReply::NodeState { state: None };
+        };
+        let html = parsed.content_type == "text/html";
+        let tag_name = crate::dom::tree::node_name(base, node.node, html).unwrap_or_default();
+        let (namespace, has_shadow_root) = tree
+            .data
+            .downcast_element()
+            .map_or((String::new(), false), |element| {
+                (element.name.ns.to_string(), element.shadow_root.is_some())
+            });
+        let in_shadow_tree = matches!(
+            base.get_node(crate::dom::tree::shadow_including_root(base, node.node))
+                .map(|root| &root.data),
+            Some(NodeData::ShadowRoot { .. })
+        );
+        let rendered = is_node_rendered(base, node.node, tree);
+        let enabled = !crate::dom::accessibility::node_disabled(base, node.node);
+        let editable = is_editable_control(base, node.node, tree, enabled)
+            || crate::dom::accessibility::is_editing_host(base, node.node);
+        let focusable = crate::js::world::is_focusable_in(base, node.node);
+        let connected = crate::dom::tree::is_connected(base, node.node);
+        let (checked, indeterminate, selected) = match tree.data.downcast_element() {
+            Some(element) if html_element_named(element, "option") => {
+                (None, None, effective_selected)
+            }
+            Some(element) if html_element_named(element, "input") => {
+                let checkable = matches!(
+                    crate::dom::input::input_type(base, node.node),
+                    Some(
+                        crate::dom::input::InputType::Checkbox
+                            | crate::dom::input::InputType::Radio
+                    )
+                );
+                if checkable {
+                    (
+                        Some(element.checkedness()),
+                        Some(element.form_state.indeterminate()),
+                        None,
+                    )
+                } else {
+                    (None, None, None)
+                }
+            }
+            Some(_) | None => (None, None, None),
+        };
+        let invalid =
+            crate::dom::tree::attr(base, node.node, "aria-invalid").is_some_and(|value| {
+                !value.trim().eq_ignore_ascii_case("false") && !value.trim().is_empty()
+            });
+        let value = crate::dom::accessibility::live_value(&mut parsed, node.node);
+        let focused = parsed.document.active_element() == Some(node.node);
+        DomReply::NodeState {
+            state: Some(DomNodeState {
+                node_type,
+                tag_name,
+                namespace,
+                connected,
+                in_shadow_tree,
+                has_shadow_root,
+                visible: rendered,
+                enabled,
+                editable,
+                focusable,
+                focused,
+                value,
+                checked,
+                indeterminate,
+                selected,
+                invalid,
+            }),
+        }
+    }
+
+    fn dom_focus_node(&mut self, remote: u64) -> Result<DomReply, TabError> {
+        let Some(node) = self.node_by_remote(remote) else {
+            return Ok(DomReply::Focused { node_id: None });
+        };
+        if let Some(realm) = self.js.as_ref() {
+            realm.focus_node(node).map_err(|error| TabError::Dom {
+                message: error.to_string(),
+            })?;
+        } else {
+            let focusable = {
+                let world = self.world.borrow();
+                world.document(node).is_some_and(|parsed| {
+                    crate::js::world::is_focusable_in(&parsed.document.base, node.node)
+                })
+            };
+            if focusable {
+                self.world
+                    .borrow_mut()
+                    .set_active_element(node.document, Some(node));
             }
         }
-        let world = self.world.borrow();
-        let focused = world.active_element(root.document);
-        let ax_nodes = world
-            .with_document(root, |parsed| {
-                crate::dom::accessibility::build_ax_tree(&parsed.document.base, root, &ids, focused)
-            })
-            .ok_or_else(|| TabError::Dom {
-                message: "no document".to_owned(),
-            })?;
-        Ok(DomReply::AxTree { nodes: ax_nodes })
+        let active = self.world.borrow().active_element(node.document);
+        Ok(DomReply::Focused {
+            node_id: active.map(|active| self.remote_id(active)),
+        })
     }
+}
+
+fn not_rendered(base: &blitz_dom::BaseDocument, node: crate::dom::tree::BlitzId) -> bool {
+    let mut cursor = Some(node);
+    while let Some(current) = cursor {
+        if crate::dom::text::not_rendered(base, current) {
+            return true;
+        }
+        cursor = base.get_node(current).and_then(|tree| tree.parent);
+    }
+    false
+}
+
+fn is_node_rendered(
+    base: &blitz_dom::BaseDocument,
+    node: crate::dom::tree::BlitzId,
+    tree: &blitz_dom::Node,
+) -> bool {
+    !not_rendered(base, node)
+        && match &tree.data {
+            NodeData::Element(_) | NodeData::AnonymousBlock(_) => {
+                tree.has_boxes()
+                    && (tree.final_layout().size.width != 0.0
+                        || tree.final_layout().size.height != 0.0)
+            }
+            NodeData::Text(text) => tree.has_boxes() && !text.content.trim().is_empty(),
+            NodeData::Document(_) => true,
+            NodeData::Comment { .. }
+            | NodeData::ProcessingInstruction { .. }
+            | NodeData::CDataSection { .. }
+            | NodeData::Doctype { .. }
+            | NodeData::Fragment { .. }
+            | NodeData::ShadowRoot { .. } => false,
+        }
+}
+
+fn html_element_named(element: &blitz_dom::ElementData, name: &str) -> bool {
+    element.name.ns == crate::dom::tree::html_namespace() && element.name.local.as_str() == name
+}
+
+fn is_editable_control(
+    base: &blitz_dom::BaseDocument,
+    node: crate::dom::tree::BlitzId,
+    tree: &blitz_dom::Node,
+    enabled: bool,
+) -> bool {
+    if !enabled {
+        return false;
+    }
+    let readonly = crate::dom::tree::attr(base, node, "readonly").is_some()
+        || crate::dom::tree::attr(base, node, "aria-readonly")
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("true"));
+    if readonly {
+        return false;
+    }
+    tree.data.downcast_element().is_some_and(|element| {
+        html_element_named(element, "textarea")
+            || (html_element_named(element, "input")
+                && matches!(
+                    crate::dom::input::input_type(base, node),
+                    Some(
+                        crate::dom::input::InputType::Text
+                            | crate::dom::input::InputType::Search
+                            | crate::dom::input::InputType::Tel
+                            | crate::dom::input::InputType::Url
+                            | crate::dom::input::InputType::Email
+                            | crate::dom::input::InputType::Password
+                            | crate::dom::input::InputType::Date
+                            | crate::dom::input::InputType::Month
+                            | crate::dom::input::InputType::Week
+                            | crate::dom::input::InputType::Time
+                            | crate::dom::input::InputType::DatetimeLocal
+                            | crate::dom::input::InputType::Number
+                    )
+                ))
+    })
 }
 
 fn collect_nodes(parsed: &Parsed, root: NodeId, out: &mut Vec<NodeId>) {

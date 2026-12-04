@@ -5,9 +5,12 @@ import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { createTinyBrowser } from "../dist/index.js";
+import { createTinyBrowser, DomNodeError } from "../dist/index.js";
 import type {
   BrowserTab,
+  DomRect,
+  PromptHandler,
+  PromptRequest,
   StorageState,
   TabState,
   TinyBrowser,
@@ -25,11 +28,69 @@ const APP_PATH = "/app";
 const CHECK_PATH = "/check";
 const RESTORE_PATH = "/restore";
 const HANG_PATH = "/hang";
+const AX_PATH = "/ax";
+const BLOCKED_PATH = "/blocked";
+const BLOCKED_SCRIPT_PATH = "/blocked.js";
+const ECHO_PATH = "/echo";
+const MULTI_PATH = "/multi";
+
+const AX_HTML = `<!doctype html>
+<html>
+<head><title>AX Page</title></head>
+<body>
+<button id="btn">Click</button>
+<input id="email" value="hello">
+<input id="agree" type="checkbox">
+<select id="choice">
+  <option value="a">Alpha</option>
+  <option value="b">Beta</option>
+</select>
+<div id="shadow-host"></div>
+<div id="box" style="width:50px;height:20px;background:red"></div>
+<div style="height:1500px">tall</div>
+<iframe srcdoc="<button id='child'>Child</button>"></iframe>
+<script>
+  const host = document.getElementById("shadow-host");
+  const root = host.attachShadow({ mode: "open" });
+  const shadow = document.createElement("button");
+  shadow.textContent = "Shadow Action";
+  shadow.style.display = "block";
+  shadow.style.width = "140px";
+  shadow.style.height = "32px";
+  root.appendChild(shadow);
+</script>
+</body>
+</html>`;
+
+const MULTI_HTML = `<!doctype html>
+<html>
+<body>
+<p id="mark">multi</p>
+<script>
+  window.__msg = null;
+  window.__storage = null;
+  window.__bc = null;
+  addEventListener("message", (event) => {
+    window.__msg = event.data;
+  });
+  addEventListener("storage", (event) => {
+    window.__storage = event.key + "=" + event.newValue;
+  });
+  const channel = new BroadcastChannel("tb-live");
+  channel.onmessage = (event) => {
+    window.__bc = event.data;
+  };
+  window.__bcSend = () => channel.postMessage("broadcast-live");
+  window.__ready = true;
+</script>
+</body>
+</html>`;
 
 interface LiveServer {
   server: Server;
   baseUrl: string;
   checkCookies: string[];
+  requests: string[];
   hangStarted: () => boolean;
   close: () => Promise<void>;
 }
@@ -73,10 +134,42 @@ function appHtml(): string {
 
 async function startLiveServer(): Promise<LiveServer> {
   const checkCookies: string[] = [];
+  const requests: string[] = [];
   let hangStarted = false;
 
   const server = createServer((request: IncomingMessage, response: ServerResponse) => {
     const url = request.url ?? "/";
+    requests.push(url);
+    if (url === AX_PATH) {
+      response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      response.end(AX_HTML);
+      return;
+    }
+    if (url === MULTI_PATH) {
+      response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      response.end(MULTI_HTML);
+      return;
+    }
+    if (url === BLOCKED_PATH) {
+      response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      response.end(
+        `<!doctype html><html><body><p id="mark">blocked page</p><script src="${BLOCKED_SCRIPT_PATH}"></script></body></html>`,
+      );
+      return;
+    }
+    if (url === BLOCKED_SCRIPT_PATH) {
+      response.writeHead(200, { "content-type": "text/javascript" });
+      response.end("window.__blockedScript = true;");
+      return;
+    }
+    if (url === ECHO_PATH) {
+      const probe = request.headers["x-probe"] ?? "";
+      response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      response.end(
+        `<!doctype html><html><body><p id="mark">${String(probe)}</p></body></html>`,
+      );
+      return;
+    }
     if (url === LOGIN_PATH) {
       response.writeHead(302, {
         "set-cookie": [
@@ -131,6 +224,7 @@ async function startLiveServer(): Promise<LiveServer> {
     server,
     baseUrl: `http://127.0.0.1:${address.port}`,
     checkCookies,
+    requests,
     hangStarted: () => hangStarted,
     close: async () => {
       for (const response of [...hangingResponses]) response.destroy();
@@ -143,6 +237,7 @@ async function startLiveServer(): Promise<LiveServer> {
 
 interface LaunchOptions {
   loadFonts?: () => Promise<readonly Uint8Array[]>;
+  onUserPrompt?: PromptHandler;
 }
 
 function launchBrowser(options: LaunchOptions = {}): Promise<TinyBrowser> {
@@ -152,6 +247,9 @@ function launchBrowser(options: LaunchOptions = {}): Promise<TinyBrowser> {
     wasi: createNodeWasi(),
     transport: createNodeTransport(),
     ...(options.loadFonts === undefined ? {} : { loadFonts: options.loadFonts }),
+    ...(options.onUserPrompt === undefined
+      ? {}
+      : { onUserPrompt: options.onUserPrompt }),
   });
 }
 
@@ -177,6 +275,7 @@ async function stepUntil(
   for (let attempt = 0; attempt < attempts && !done(value); attempt += 1) {
     tab.step();
     value = tab.eval(expression);
+    if (!done(value)) await new Promise((resolve) => setTimeout(resolve, 1));
   }
   return value;
 }
@@ -189,6 +288,26 @@ async function waitFor(predicate: () => boolean, timeoutMs: number): Promise<voi
     }
     await new Promise((resolve) => setTimeout(resolve, 5));
   }
+}
+
+function settle(tab: BrowserTab, attempts = 200): void {
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    if (tab.step().settled) return;
+  }
+}
+
+async function collectEvents(
+  tab: BrowserTab,
+  attempts = 20,
+): Promise<ReturnType<BrowserTab["step"]>["events"]> {
+  const events: ReturnType<BrowserTab["step"]>["events"] = [];
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    const step = tab.step();
+    events.push(...step.events);
+    if (step.settled && step.delayMs === null) break;
+    await new Promise((resolve) => setTimeout(resolve, 2));
+  }
+  return events;
 }
 
 beforeAll(async () => {
@@ -492,6 +611,509 @@ describe("live Wasm integration", () => {
         expect(browser.bridge.inFlightFor(tab.owner())).toBe(0);
       } finally {
         tab.dispose();
+        context.dispose();
+      }
+    });
+  });
+});
+
+const PNG_SIGNATURE = [137, 80, 78, 71, 13, 10, 26, 10];
+
+function pngDimensions(bytes: Uint8Array): { width: number; height: number } {
+  const view = new DataView(
+    bytes.buffer,
+    bytes.byteOffset,
+    bytes.byteLength,
+  );
+  return { width: view.getUint32(16), height: view.getUint32(20) };
+}
+
+function findAx(
+  tree: { nodes: Array<{ role: string; name?: string; handle: unknown }> },
+  role: string,
+  name?: string,
+) {
+  const node = tree.nodes.find(
+    (candidate) =>
+      candidate.role === role &&
+      (name === undefined || candidate.name === name),
+  );
+  if (node === undefined) {
+    throw new Error(`no ${role}${name === undefined ? "" : ` named ${name}`}`);
+  }
+  return node.handle as {
+    frame: bigint;
+    node: bigint;
+    documentGeneration: bigint;
+  };
+}
+
+describe("live Wasm 0.7.0 surface", () => {
+  test("AX tree, DOM handles, frames, and stale handles", async () => {
+    await withBrowser(async (browser) => {
+      const context = browser.createContext();
+      const tab = context.openTab();
+      try {
+        const mounted = await tab.mount("http://ax.test/", AX_HTML, {
+          waitUntil: "load",
+        });
+        expect(mounted.ok).toBe(true);
+        tab.setViewport(800, 600);
+        settle(tab);
+
+        const tree = tab.axTree();
+        expect(tree.root).not.toBeUndefined();
+        expect(tree.nodes.length).toBeGreaterThan(0);
+        expect(tree.mutationEpoch).toBeGreaterThan(0n);
+
+        const textbox = findAx(tree, "textbox");
+        const checkbox = findAx(tree, "checkbox");
+        const combobox = findAx(tree, "combobox");
+        expect(checkbox).toBeDefined();
+        expect(combobox).toBeDefined();
+
+        const button = findAx(tree, "button", "Click");
+        const shadow = findAx(tree, "button", "Shadow Action");
+        expect(shadow.frame).toBe(0n);
+
+        expect(tab.axTree({ maxNodes: 3 }).truncated).toBe(true);
+        expect(tab.axTree({ includeText: false }).nodes.length).toBeLessThan(
+          tree.nodes.length,
+        );
+
+        const axNode = tab.axNode(button);
+        expect(axNode.role).toBe("button");
+        expect(axNode.handle).toEqual(button);
+
+        const state = tab.nodeState(textbox);
+        expect(state.tagName).toBe("INPUT");
+        expect(state.value).toBe("hello");
+        expect(state.visible).toBe(true);
+        expect(state.enabled).toBe(true);
+        expect(state.editable).toBe(true);
+        expect(state.focused).toBe(false);
+
+        const attributes = tab.nodeAttributes(textbox);
+        expect(attributes).toContainEqual(["id", "email"]);
+        expect(attributes.some(([name]) => name === "value")).toBe(true);
+
+        const box = tab.nodeBox(textbox);
+        expect(box).not.toBeNull();
+        expect(box?.width).toBeGreaterThan(0);
+        expect(box?.height).toBeGreaterThan(0);
+        const quads = tab.nodeQuads(textbox);
+        expect(quads.length).toBeGreaterThan(0);
+        const quad: DomRect | undefined = quads[0];
+        expect(quad?.width).toBeGreaterThan(0);
+
+        tab.scrollIntoView(button);
+        tab.focusNode(textbox);
+        expect(tab.nodeState(textbox).focused).toBe(true);
+
+        const hit = tab.hitTest(5, 5);
+        expect(hit).not.toBeNull();
+        expect(tab.querySelector("#email")).toEqual(textbox);
+        const inputs = tab.querySelectorAll("input");
+        expect(inputs.length).toBe(2);
+        expect(
+          tab.querySelectorAll("option", combobox).length,
+        ).toBeGreaterThan(0);
+
+        const frames = tab.frames();
+        expect(frames[0]).toEqual({ id: 0n, url: "http://ax.test/" });
+        const child = frames.find((frame) => frame.id !== 0n);
+        expect(child).toBeDefined();
+        expect(child?.parent).toBe(0n);
+        expect(
+          tab.evalIn(child?.id ?? 0n, "document.body.textContent"),
+        ).toBe("Child");
+
+        const size = tab.contentSize();
+        expect(size.height).toBeGreaterThanOrEqual(1200);
+        expect(size.width).toBeGreaterThan(0);
+        expect(tab.contentSize(child?.id ?? 0n).height).toBeGreaterThan(0);
+
+        const generation = tab.documentGeneration();
+        await tab.mount("http://ax.test/next", "<button>Next</button>", {
+          waitUntil: "load",
+        });
+        expect(tab.documentGeneration()).not.toBe(generation);
+
+        let stale: unknown;
+        try {
+          tab.nodeBox(textbox);
+        } catch (error) {
+          stale = error;
+        }
+        expect(stale).toBeInstanceOf(DomNodeError);
+        expect((stale as DomNodeError).code).toBe("stale");
+
+        let missing: unknown;
+        try {
+          tab.nodeState({
+            frame: 0n,
+            node: 18_446_744_073_709_551_615n,
+            documentGeneration: tab.documentGeneration(),
+          });
+        } catch (error) {
+          missing = error;
+        }
+        expect(missing).toBeInstanceOf(DomNodeError);
+        expect((missing as DomNodeError).code).toBe("missing");
+      } finally {
+        tab.dispose();
+        context.dispose();
+      }
+    });
+  });
+
+  test("events, bindings, init scripts, and stop-loading", async () => {
+    await withBrowser(async (browser) => {
+      const context = browser.createContext();
+      const tab = context.openTab("http://events.test/", "<p>events</p>");
+      try {
+        const contextScript = context.addInitScript(
+          "window.__contextInit = (window.__contextInit || 0) + 1;",
+        );
+        expect(typeof contextScript).toBe("bigint");
+        const tabScript = tab.addInitScript(
+          "window.__tabInit = (window.__tabInit || 0) + 1;",
+        );
+        expect(typeof tabScript).toBe("bigint");
+
+        const mounted = await tab.mount(
+          "http://init.test/",
+          "<p>init</p>",
+        );
+        expect(mounted.ok).toBe(true);
+        expect(tab.eval("window.__contextInit")).toBe("1");
+        expect(tab.eval("window.__tabInit")).toBe("1");
+
+        context.removeInitScript(contextScript);
+        tab.removeInitScript(tabScript);
+        await tab.mount("http://init.test/second", "<p>second</p>");
+        expect(tab.eval("typeof window.__contextInit")).toBe("undefined");
+        expect(tab.eval("typeof window.__tabInit")).toBe("undefined");
+
+        tab.addBinding("probe");
+        tab.eval("console.log('hello-live')");
+        tab.eval("probe('payload-live')");
+        tab.eval(
+          "setTimeout(function () { throw new Error('boom-live') }, 0)",
+        );
+        const events = await collectEvents(tab);
+
+        const consoleEvent = events.find((event) => event.event.tag === "console");
+        expect(consoleEvent).toBeDefined();
+        if (consoleEvent?.event.tag === "console") {
+          expect(consoleEvent.event.val[0]).toBe("log");
+          expect(consoleEvent.event.val[1]).toContain("hello-live");
+        }
+
+        const bindingEvent = events.find((event) => event.event.tag === "binding");
+        expect(bindingEvent).toBeDefined();
+        if (bindingEvent?.event.tag === "binding") {
+          expect(bindingEvent.event.val[0]).toBe("probe");
+          expect(bindingEvent.event.val[1]).toContain("payload-live");
+        }
+
+        const exceptionEvent = events.find(
+          (event) => event.event.tag === "exception-thrown",
+        );
+        expect(exceptionEvent).toBeDefined();
+        if (exceptionEvent?.event.tag === "exception-thrown") {
+          expect(exceptionEvent.event.val.text).toContain("boom-live");
+        }
+
+        tab.stopLoading();
+        const stepped = tab.step();
+        expect(
+          stepped.events.some((event) => event.event.tag === "load-stopped"),
+        ).toBe(true);
+      } finally {
+        tab.dispose();
+        context.dispose();
+      }
+    });
+  });
+
+  test("screenshot formats and render preserving the live viewport", async () => {
+    await withBrowser(async (browser) => {
+      const context = browser.createContext();
+      const tab = context.openTab(
+        "http://shot.test/",
+        "<!doctype html><html><body style='margin:0;background:#ff0000'>" +
+          "<div style='width:400px;height:300px;background:#00ff00'></div>" +
+          "</body></html>",
+      );
+      try {
+        tab.setViewport(320, 240);
+        settle(tab);
+
+        const png = tab.screenshot({ width: 100, height: 80 });
+        expect(Array.from(png.subarray(0, 8))).toEqual(PNG_SIGNATURE);
+        expect(pngDimensions(png)).toEqual({ width: 100, height: 80 });
+
+        const jpeg = tab.screenshot({
+          width: 64,
+          height: 48,
+          format: { tag: "jpeg", quality: 75 },
+        });
+        expect(Array.from(jpeg.subarray(0, 2))).toEqual([0xff, 0xd8]);
+
+        const clipped = tab.screenshot({
+          width: 100,
+          height: 80,
+          clip: { x: 10, y: 5, width: 20, height: 15 },
+          omitBackground: true,
+        });
+        expect(pngDimensions(clipped)).toEqual({ width: 20, height: 15 });
+
+        expect(tab.screenshot({ width: 100, height: 80 }).length).toBeGreaterThan(
+          24,
+        );
+
+        expect(tab.eval("String(window.innerWidth)")).toBe("320");
+        const rendered = await tab.render(80, 60);
+        expect(rendered.width).toBe(80);
+        expect(rendered.height).toBe(60);
+        expect(rendered.rgba.length).toBe(80 * 60 * 4);
+        expect(tab.eval("String(window.innerWidth)")).toBe("320");
+      } finally {
+        tab.dispose();
+        context.dispose();
+      }
+    });
+  });
+
+  test("extra headers, blocked URLs, and cache controls", async () => {
+    await withBrowser(async (browser) => {
+      const context = browser.createContext();
+      const tab = context.openTab();
+      try {
+        tab.setExtraHeaders([{ name: "x-probe", value: "on" }]);
+        const echoed = await tab.goto(`${live.baseUrl}${ECHO_PATH}`, {
+          waitUntil: "load",
+        });
+        expect(echoed.ok).toBe(true);
+        expect(
+          tab.eval("document.getElementById('mark').textContent"),
+        ).toBe("on");
+        tab.setExtraHeaders([]);
+
+        const before = live.requests.length;
+        tab.setBlockedUrls([`${live.baseUrl}${BLOCKED_SCRIPT_PATH}`]);
+        const blockedPage = await tab.goto(`${live.baseUrl}${BLOCKED_PATH}`, {
+          waitUntil: "load",
+        });
+        expect(blockedPage.ok).toBe(true);
+        settle(tab);
+        expect(tab.eval("typeof window.__blockedScript")).toBe("undefined");
+        expect(live.requests.slice(before)).not.toContain(
+          BLOCKED_SCRIPT_PATH,
+        );
+
+        tab.setBlockedUrls([`${live.baseUrl}${BLOCKED_PATH}`]);
+        const blockedNavigation = await tab.goto(
+          `${live.baseUrl}${BLOCKED_PATH}`,
+        );
+        expect(blockedNavigation.ok).toBe(false);
+        tab.setBlockedUrls([]);
+
+        context.clearCache();
+        context.setCacheDisabled(true);
+        const disabled = await tab.goto(`${live.baseUrl}${ECHO_PATH}`, {
+          waitUntil: "load",
+        });
+        expect(disabled.ok).toBe(true);
+        context.setCacheDisabled(false);
+      } finally {
+        tab.dispose();
+        context.dispose();
+      }
+    });
+  });
+
+  test("input modifiers, touch, file input, and user prompts", async () => {
+    const prompts: PromptRequest[] = [];
+    await withBrowser(
+      async (browser) => {
+        const context = browser.createContext();
+        const tab = context.openTab(
+          "http://input.test/",
+          `<!doctype html><html><body>
+           <input id="keys">
+           <input id="file" type="file">
+           <div id="box" style="width:200px;height:100px;background:#cccccc"></div>
+           <script>
+             window.__key = null;
+             window.__touch = null;
+             window.__files = null;
+             document.getElementById("keys").addEventListener("keydown", function (event) {
+               window.__key = event.key + ":" + event.shiftKey + ":" + event.isTrusted;
+             });
+             document.addEventListener("pointerdown", function (event) {
+               window.__touch = event.pointerType + ":" + event.isTrusted;
+             }, true);
+             document.getElementById("file").addEventListener("change", function (event) {
+               const files = event.target.files;
+               window.__files = files.length + ":" + files[0].name + ":" + files[0].type;
+             });
+           </script>
+           </body></html>`,
+        );
+        try {
+          const keys = tab.querySelector("#keys");
+          expect(keys).not.toBeNull();
+          if (keys !== null) tab.focusNode(keys);
+          tab.dispatchInput({
+            tag: "key-down",
+            val: { key: "A", modifiers: 8 },
+          });
+          tab.dispatchInput({
+            tag: "key-up",
+            val: { key: "A", modifiers: 8 },
+          });
+          tab.step();
+          expect(tab.eval("String(window.__key)")).toBe("A:true:true");
+
+          tab.dispatchInput({
+            tag: "touch-start",
+            val: { x: 40, y: 80, button: 0 },
+          });
+          tab.dispatchInput({
+            tag: "touch-end",
+            val: { x: 40, y: 80, button: 0 },
+          });
+          tab.step();
+          expect(tab.eval("String(window.__touch)")).toBe("touch:true");
+
+          tab.setFileInput("#file", [
+            {
+              name: "note.txt",
+              data: new TextEncoder().encode("hello"),
+              mimeType: "text/plain",
+              lastModified: 5n,
+            },
+          ]);
+          tab.step();
+          expect(tab.eval("String(window.__files)")).toBe(
+            "1:note.txt:text/plain",
+          );
+
+          expect(tab.eval("prompt('Question', 'seed')")).toBe("typed-live");
+          expect(tab.eval("confirm('Continue?')")).toBe("true");
+          expect(tab.eval("alert('Notice'); 'after'")).toBe("after");
+          expect(prompts.map((prompt) => prompt.kind)).toEqual([
+            "prompt",
+            "confirm",
+            "alert",
+          ]);
+          expect(prompts[0]).toMatchObject({
+            frame: 0n,
+            kind: "prompt",
+            message: "Question",
+            defaultValue: "seed",
+          });
+          expect(prompts[1]?.defaultValue).toBeUndefined();
+          expect(prompts[2]?.message).toBe("Notice");
+
+          tab.setPromptHandler(() => ({ tag: "dismissed" }));
+          expect(tab.eval("prompt('Again', 'x')")).toBe("");
+        } finally {
+          tab.dispose();
+          context.dispose();
+        }
+      },
+      {
+        onUserPrompt: (prompt) => {
+          prompts.push(prompt);
+          switch (prompt.kind) {
+            case "alert":
+              return { tag: "accepted", val: undefined };
+            case "confirm":
+              return { tag: "accepted", val: "" };
+            case "prompt":
+              return { tag: "accepted", val: "typed-live" };
+            default: {
+              const exhaustive: never = prompt.kind;
+              return exhaustive;
+            }
+          }
+        },
+      },
+    );
+  });
+
+  test("window.open, cross-tab messaging, storage events, and close", async () => {
+    await withBrowser(async (browser) => {
+      const context = browser.createContext();
+      const opener = context.openTab();
+      try {
+        const opened = await opener.goto(`${live.baseUrl}${MULTI_PATH}`, {
+          waitUntil: "load",
+        });
+        expect(opened.ok).toBe(true);
+
+        opener.eval("window.__child = window.open('/multi', 'child'); 1");
+        const tabs = context.takeOpenedTabs();
+        expect(tabs).toHaveLength(1);
+        const entry = tabs[0];
+        expect(entry).toBeDefined();
+        if (entry === undefined) throw new Error("missing opened tab");
+        expect(typeof entry.id).toBe("bigint");
+        const openerId = opener.windowId();
+        expect(typeof openerId).toBe("bigint");
+        expect(entry.opener).toBe(openerId ?? undefined);
+        expect(entry.tab.windowId()).toBe(entry.id);
+        expect(entry.tab.windowOpener()).toBe(openerId);
+        expect(context.takeOpenedTabs()).toEqual([]);
+
+        const popup = entry.tab;
+        const ready = await stepUntil(
+          popup,
+          "String(window.__ready)",
+          (value) => value === "true",
+        );
+        expect(ready).toBe("true");
+
+        opener.eval("window.__child.postMessage('hello-live', '*')");
+        popup.step();
+        expect(popup.eval("String(window.__msg)")).toBe("hello-live");
+
+        opener.eval("window.__bcSend()");
+        popup.step();
+        expect(popup.eval("String(window.__bc)")).toBe("broadcast-live");
+
+        opener.eval("localStorage.setItem('live-key', 'live-value')");
+        popup.step();
+        expect(popup.eval("String(window.__storage)")).toBe(
+          "live-key=live-value",
+        );
+
+        popup.eval("window.close()");
+        expect(popup.isClosed()).toBe(true);
+        expect(context.takeClosedTabs()).toContain(entry.id);
+        expect(context.takeClosedTabs()).toEqual([]);
+
+        opener.eval("window.open('/multi', 'detached', 'noopener')");
+        const detachedEntry = context.takeOpenedTabs()[0];
+        expect(detachedEntry).toBeDefined();
+        expect(detachedEntry?.opener).toBeUndefined();
+        if (detachedEntry !== undefined) {
+          expect(detachedEntry.tab.windowOpener()).toBeNull();
+          await stepUntil(
+            detachedEntry.tab,
+            "String(window.__ready)",
+            (value) => value === "true",
+          );
+          expect(
+            detachedEntry.tab.eval("String(window.opener === null)"),
+          ).toBe("true");
+          detachedEntry.tab.dispose();
+        }
+      } finally {
+        opener.dispose();
         context.dispose();
       }
     });

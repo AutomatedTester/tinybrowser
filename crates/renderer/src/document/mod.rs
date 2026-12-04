@@ -4339,14 +4339,26 @@ impl Document {
     }
 
     pub(in crate::document) fn record_event(&mut self, event: RendererEvent) {
-        if self.events.len() == MAX_PENDING_EVENTS {
-            self.events_overflowed = true;
+        if self.events.len() >= MAX_PENDING_EVENTS && !evict_oldest_console(&mut self.events) {
+            if !matches!(event, RendererEvent::Browser(BrowserEvent::Console { .. })) {
+                self.events_overflowed = true;
+            }
             return;
         }
         let seq = self.event_seq.get();
         self.event_seq.set(seq.wrapping_add(1));
         self.events.push((seq, event));
     }
+}
+
+fn evict_oldest_console(events: &mut Vec<(u64, RendererEvent)>) -> bool {
+    let Some(index) = events.iter().position(|(_, event)| {
+        matches!(event, RendererEvent::Browser(BrowserEvent::Console { .. }))
+    }) else {
+        return false;
+    };
+    events.remove(index);
+    true
 }
 
 fn html_needs_realm(parsed: &crate::Parsed) -> bool {
@@ -4380,5 +4392,51 @@ impl From<crate::js::JsError> for TabError {
             crate::js::JsError::Interrupted => Self::Script(ScriptFailure::Interrupted),
             crate::js::JsError::BadTimerId => Self::Script(ScriptFailure::BadTimerId),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BrowserEvent, MAX_PENDING_EVENTS};
+    use crate::engine::Engine;
+    use crate::protocol::{FrameId, Mount, ResponseHead, TabState};
+    use crate::test_services::NullServices;
+    use std::sync::Arc;
+
+    #[test]
+    fn a_console_flood_past_the_event_cap_keeps_the_load_event() {
+        let mut engine = Engine::new(
+            Arc::new(NullServices::default()),
+            Arc::new(crate::js::Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+        );
+        let body = format!(
+            "<!doctype html><title>flood</title>\
+             <script>for (let i = 0; i < {}; i++) {{ console.log(i); }}</script>",
+            MAX_PENDING_EVENTS + 1
+        );
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &Mount {
+                    head: ResponseHead::local(
+                        "https://example.test/flood".parse().expect("URL"),
+                        Some("text/html".into()),
+                        None,
+                    ),
+                    tab: TabState::default(),
+                    body: body.into_bytes(),
+                },
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        let events = engine
+            .take_browser_events()
+            .expect("a console flood must not trip events_overflowed");
+        assert!(
+            events.iter().any(|(_, event)| *event == BrowserEvent::Load),
+            "the load event must survive a console flood that fills the retained event queue: {events:?}"
+        );
     }
 }

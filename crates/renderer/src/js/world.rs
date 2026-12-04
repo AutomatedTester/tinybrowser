@@ -12,7 +12,9 @@ use url::Url;
 
 use crate::documents::DocumentStore;
 use crate::documents::JournalEntry;
-use crate::dom::tree::{NodeId, attr, is_child_navigable_container, is_connected, is_html_tag};
+use crate::dom::tree::{
+    BlitzId, NodeId, attr, is_child_navigable_container, is_connected, is_html_tag,
+};
 use crate::dom_string::DomString;
 
 use crate::js::FrameRuntime;
@@ -1495,6 +1497,9 @@ impl DocumentState {
         self.reported_handlers
             .retain(|(node, _), _| node.document != document);
         self.controls.retain(|node, _| node.document != document);
+        self.remote_ids.retain(|node, _| node.document != document);
+        self.remote_nodes
+            .retain(|_, node| node.document != document);
         self.dialog_return_values
             .retain(|node, _| node.document != document);
         self.dialog_previously_focused
@@ -4065,6 +4070,19 @@ impl AttributeRegistry {
     fn clear(&mut self) {
         self.entries.clear();
         self.attached.clear();
+    }
+}
+
+pub(crate) fn is_focusable_in(base: &blitz_dom::BaseDocument, node: BlitzId) -> bool {
+    crate::js::bindings::focus::is_focusable_in(base, node)
+}
+
+impl crate::js::JsRealm {
+    // https://html.spec.whatwg.org/multipage/interaction.html#focusing-steps
+    pub(crate) fn focus_node(&self, node: NodeId) -> Result<(), crate::js::JsError> {
+        self.context
+            .with(|ctx| crate::js::bindings::focus::focus_node(&ctx, node))
+            .map_err(crate::js::JsError::from)
     }
 }
 

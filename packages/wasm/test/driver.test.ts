@@ -3,17 +3,21 @@ import { describe, expect, test } from "bun:test";
 import {
   BrowserDisposedError,
   createTinyBrowser,
+  DomNodeError,
   storageStateToWit,
   tabStateToWit,
 } from "../src/index";
 import type {
   FetchOutcome,
+  NodeHandle,
+  PromptHandler,
   StorageState,
   TabState,
   Transport,
 } from "../src/index";
 import {
   createMockModule,
+  MockTab,
   unusedModuleLoader,
 } from "./mock-engine";
 import type { MockScenario } from "./mock-engine";
@@ -63,6 +67,7 @@ interface CreateBrowserOptions {
   transport?: Transport;
   fonts?: readonly Uint8Array[];
   loadFonts?: () => Promise<readonly Uint8Array[]>;
+  onUserPrompt?: PromptHandler;
 }
 
 async function createBrowser(
@@ -78,6 +83,9 @@ async function createBrowser(
     ...(options.loadFonts === undefined
       ? {}
       : { loadFonts: options.loadFonts }),
+    ...(options.onUserPrompt === undefined
+      ? {}
+      : { onUserPrompt: options.onUserPrompt }),
   });
   return { browser, module };
 }
@@ -597,7 +605,9 @@ describe("driver lifecycle", () => {
 
     tab.dispatchInput(event);
 
-    expect(module.state.inputEvents).toEqual([event]);
+    expect(module.state.inputEvents).toEqual([
+      { tag: "double-click", val: { x: 4, y: 5, button: 0, modifiers: 0 } },
+    ]);
     browser.dispose();
   });
 
@@ -761,6 +771,338 @@ describe("driver lifecycle", () => {
     expect(tab.exportTabState().history).toEqual([
       { tag: "remote", val: "about:blank" },
     ]);
+    browser.dispose();
+  });
+});
+
+describe("driver 0.7.0 surface", () => {
+  const handle: NodeHandle = {
+    frame: 0n,
+    node: 7n,
+    documentGeneration: 1n,
+  };
+
+  function nodeStateFixture() {
+    return {
+      nodeType: 1,
+      tagName: "INPUT",
+      namespace: "http://www.w3.org/1999/xhtml",
+      connected: true,
+      inShadowTree: false,
+      hasShadowRoot: false,
+      visible: true,
+      enabled: true,
+      editable: true,
+      focusable: true,
+      focused: false,
+      value: "hello",
+      invalid: false,
+    };
+  }
+
+  test("routes prompts through the global, context, and tab handlers", async () => {
+    const seen: string[] = [];
+    const browser = await createTinyBrowser({
+      instantiate: createMockModule({
+        prompt: { kind: "prompt", message: "Question", defaultValue: "seed" },
+      }).instantiate,
+      module: unusedModuleLoader,
+      transport: immediateTransport(),
+      onUserPrompt: () => {
+        seen.push("global");
+        return { tag: "accepted", val: "global-answer" };
+      },
+    });
+    const context = browser.createContext();
+    const tab = context.openTab();
+
+    expect(tab.eval("prompt()")).toBe(
+      JSON.stringify({ tag: "accepted", val: "global-answer" }),
+    );
+
+    context.setPromptHandler(() => {
+      seen.push("context");
+      return { tag: "accepted", val: "context-answer" };
+    });
+    expect(tab.eval("prompt()")).toBe(
+      JSON.stringify({ tag: "accepted", val: "context-answer" }),
+    );
+
+    tab.setPromptHandler(() => {
+      seen.push("tab");
+      return { tag: "dismissed" };
+    });
+    expect(tab.eval("prompt()")).toBe(
+      JSON.stringify({ tag: "dismissed" }),
+    );
+
+    tab.setPromptHandler(null);
+    expect(tab.eval("prompt()")).toBe(
+      JSON.stringify({ tag: "accepted", val: "context-answer" }),
+    );
+    expect(seen).toEqual(["global", "context", "tab", "context"]);
+
+    browser.dispose();
+  });
+
+  test("answers dismissed when no prompt handler is configured", async () => {
+    const { browser, module } = await createBrowser({
+      prompt: { kind: "alert", message: "Hi" },
+    });
+    const tab = browser.createContext().openTab();
+
+    expect(tab.eval("alert()")).toBe(JSON.stringify({ tag: "dismissed" }));
+    expect(module.state.promptCalls).toEqual([
+      {
+        frame: 0n,
+        kind: "alert",
+        message: "Hi",
+        defaultValue: undefined,
+      },
+    ]);
+    browser.dispose();
+  });
+
+  test("wires init scripts, bindings, cache, and tab draining", async () => {
+    const { browser, module } = await createBrowser();
+    const context = browser.createContext();
+    const tab = context.openTab("http://tinybrowser.invalid/", "");
+
+    const contextScript = context.addInitScript("window.context = 1;");
+    expect(contextScript).toBe(1n);
+    const tabScript = tab.addInitScript("window.tab = 1;");
+    expect(tabScript).toBe(2n);
+    expect(module.state.contextInitScripts).toEqual(["window.context = 1;"]);
+    expect(module.state.tabInitScripts).toEqual(["window.tab = 1;"]);
+
+    context.removeInitScript(contextScript);
+    tab.removeInitScript(tabScript);
+    expect(module.state.contextInitScripts).toEqual([]);
+    expect(module.state.tabInitScripts).toEqual([]);
+
+    context.clearCache();
+    context.setCacheDisabled(true);
+    expect(module.state.cacheCleared).toBe(1);
+    expect(module.state.cacheDisabled).toBe(true);
+
+    tab.addBinding("probe");
+    expect(module.state.bindingNames).toEqual(["probe"]);
+
+    module.state.closedTabs.push(41n, 42n);
+    expect(context.takeClosedTabs()).toEqual([41n, 42n]);
+    expect(context.takeClosedTabs()).toEqual([]);
+
+    const popup = new MockTab(module.state, "https://popup.test/", "");
+    const owner = popup.owner();
+    module.state.openedTabs.push({ id: 9n, opener: owner, tab: popup });
+    const opened = context.takeOpenedTabs();
+    expect(opened).toHaveLength(1);
+    expect(opened[0]?.id).toBe(9n);
+    expect(opened[0]?.opener).toBe(owner);
+    expect(opened[0]?.tab.raw).toBe(popup);
+    expect(opened[0]?.tab.url()).toBe("https://popup.test/");
+    expect(context.takeOpenedTabs()).toEqual([]);
+
+    browser.dispose();
+  });
+
+  test("forwards frame, DOM, input, and resource operations", async () => {
+    const { browser, module } = await createBrowser();
+    const tab = browser.createContext().openTab("https://dom.test/", "");
+    module.state.framesValue = [
+      { id: 0n, url: "https://dom.test/" },
+      { id: 3n, parent: 0n, url: "https://child.test/" },
+    ];
+    module.state.contentSizeValue = { width: 640, height: 480 };
+    module.state.generationValue = 12n;
+    module.state.nodeStateValue = nodeStateFixture();
+    module.state.nodeAttributesValue = [["id", "email"]];
+    module.state.nodeBoxValue = { x: 1, y: 2, width: 3, height: 4 };
+    module.state.nodeQuadsValue = [{ x: 1, y: 2, width: 3, height: 4 }];
+    module.state.hitTestValue = handle;
+    module.state.querySelectorValue = handle;
+    module.state.querySelectorAllValue = [handle];
+    module.state.focusNodeValue = handle;
+    module.state.axTreeValue = {
+      root: handle,
+      nodes: [],
+      truncated: true,
+      mutationEpoch: 4n,
+    };
+
+    expect(tab.frames()).toEqual([
+      { id: 0n, url: "https://dom.test/" },
+      { id: 3n, parent: 0n, url: "https://child.test/" },
+    ]);
+    expect(tab.contentSize()).toEqual({ width: 640, height: 480 });
+    expect(tab.documentGeneration(3)).toBe(12n);
+    expect(tab.evalIn(3, "document.title")).toBe("document.title");
+    expect(module.state.evalInCalls).toEqual([
+      { frame: 3n, source: "document.title" },
+    ]);
+    expect(tab.evalBoundedIn(3, "1 + 1", 25)).toBe("1 + 1");
+    expect(module.state.evalBoundedInCalls).toEqual([
+      { frame: 3n, source: "1 + 1", timeoutMs: 25n },
+    ]);
+
+    expect(tab.axTree()).toMatchObject({ root: handle, truncated: true });
+    expect(module.state.axTreeCalls).toEqual([undefined]);
+    tab.axTree({ maxNodes: 5, root: handle });
+    expect(module.state.axTreeCalls[1]).toEqual({
+      root: handle,
+      includeIgnored: true,
+      includeText: true,
+      maxNodes: 5,
+      includeFrames: false,
+    });
+
+    expect(tab.nodeBox(handle)).toEqual({
+      x: 1,
+      y: 2,
+      width: 3,
+      height: 4,
+    });
+    expect(tab.nodeQuads(handle)).toHaveLength(1);
+    expect(tab.nodeState(handle).value).toBe("hello");
+    expect(tab.nodeAttributes(handle)).toEqual([["id", "email"]]);
+    expect(tab.focusNode(handle)).toEqual(handle);
+    expect(tab.hitTest(4, 5)).toEqual(handle);
+    expect(tab.querySelector("#email")).toEqual(handle);
+    expect(tab.querySelectorAll("input")).toEqual([handle]);
+    expect(module.state.queryCalls).toEqual([
+      { root: undefined, selector: "#email" },
+      { root: undefined, selector: "input" },
+    ]);
+    tab.scrollIntoView(handle);
+    expect(module.state.scrollCalls).toEqual([handle]);
+
+    tab.setFileInput(
+      "#upload",
+      [
+        {
+          name: "a.txt",
+          data: new Uint8Array([1]),
+          mimeType: "text/plain",
+          lastModified: 5n,
+        },
+      ],
+      true,
+    );
+    expect(module.state.fileInputs).toHaveLength(1);
+    expect(module.state.fileInputs[0]?.append).toBe(true);
+
+    tab.setExtraHeaders([{ name: "x-probe", value: "on" }]);
+    tab.setBlockedUrls(["https://blocked.test/*"]);
+    tab.stopLoading();
+    expect(module.state.extraHeaders).toEqual([{ name: "x-probe", value: "on" }]);
+    expect(module.state.blockedUrls).toEqual(["https://blocked.test/*"]);
+    expect(module.state.stopLoadingCalls).toBe(1);
+
+    expect(tab.windowId()).toBe(tab.owner());
+    expect(tab.windowOpener()).toBeNull();
+    expect(tab.isClosed()).toBe(false);
+
+    browser.dispose();
+  });
+
+  test("translates DOM error payloads into DomNodeError", async () => {
+    const { browser, module } = await createBrowser();
+    const tab = browser.createContext().openTab();
+    module.state.domError = { tag: "stale" };
+
+    expect(() => tab.nodeBox(handle)).toThrow(DomNodeError);
+    try {
+      tab.querySelector("div");
+    } catch (error) {
+      expect(error).toBeInstanceOf(DomNodeError);
+      expect((error as DomNodeError).code).toBe("stale");
+    }
+
+    module.state.domError = { tag: "failed", val: "boom" };
+    expect(() => tab.nodeState(handle)).toThrow("boom");
+    module.state.domError = undefined;
+    expect(tab.nodeBox(handle)).toBeNull();
+
+    browser.dispose();
+  });
+
+  test("converts ergonomic input into the WIT event shape", async () => {
+    const { browser, module } = await createBrowser();
+    const tab = browser.createContext().openTab();
+
+    tab.dispatchInput({ tag: "key-down", val: "A" });
+    tab.dispatchInput({ tag: "key-up", val: { key: "A", modifiers: 8 } });
+    tab.dispatchInput({
+      tag: "pointer-move",
+      val: { x: 1, y: 2, button: 0 },
+    });
+    tab.dispatchInput({
+      tag: "touch-start",
+      val: { x: 3, y: 4, button: 0, modifiers: 2 },
+    });
+    tab.dispatchInput({
+      tag: "wheel",
+      val: { x: 5, y: 6, deltaX: 0, deltaY: 7, modifiers: 1 },
+    });
+
+    expect(module.state.inputEvents).toEqual([
+      { tag: "key-down", val: { key: "A", modifiers: 0 } },
+      { tag: "key-up", val: { key: "A", modifiers: 8 } },
+      {
+        tag: "pointer-move",
+        val: { x: 1, y: 2, button: 0, modifiers: 0 },
+      },
+      {
+        tag: "touch-start",
+        val: { x: 3, y: 4, button: 0, modifiers: 2 },
+      },
+      {
+        tag: "wheel",
+        val: { x: 5, y: 6, deltaX: 0, deltaY: 7, modifiers: 1 },
+      },
+    ]);
+
+    browser.dispose();
+  });
+
+  test("converts screenshot defaults and rejects bad quality", async () => {
+    const { browser, module } = await createBrowser();
+    const tab = browser.createContext().openTab();
+
+    const bytes = tab.screenshot({ width: 10, height: 20 });
+    expect(bytes).toBe(module.state.screenshotResult);
+    expect(module.state.screenshotRequests[0]).toEqual({
+      frame: 0n,
+      width: 10,
+      height: 20,
+      format: { tag: "png" },
+      omitBackground: false,
+    });
+
+    tab.screenshot({
+      frame: 2,
+      width: 30,
+      height: 40,
+      clip: { x: 1, y: 2, width: 3, height: 4 },
+      format: { tag: "jpeg", quality: 75 },
+      omitBackground: true,
+    });
+    expect(module.state.screenshotRequests[1]).toEqual({
+      frame: 2n,
+      width: 30,
+      height: 40,
+      clip: { x: 1, y: 2, width: 3, height: 4 },
+      format: { tag: "jpeg", val: 75 },
+      omitBackground: true,
+    });
+
+    expect(() =>
+      tab.screenshot({
+        width: 10,
+        height: 10,
+        format: { tag: "jpeg", quality: 101 },
+      }),
+    ).toThrow(RangeError);
     browser.dispose();
   });
 });

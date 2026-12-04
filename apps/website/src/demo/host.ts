@@ -143,6 +143,16 @@ export function startFetch(request: FetchRequest): boolean {
   return true
 }
 
+export type PromptKind = "alert" | "confirm" | "prompt"
+
+export type PromptOutcome = { tag: "accepted"; val: string | undefined } | { tag: "dismissed" }
+
+export function userPrompt(
+  ...[_frame, _kind, _message, _defaultValue]: [bigint, PromptKind, string, string | undefined]
+): PromptOutcome {
+  return { tag: "dismissed" }
+}
+
 export function cancelFetch(id: bigint): void {
   const key = Number(id)
   const exchange = exchanges.get(key)

@@ -240,6 +240,38 @@ function classifyFetchFailure(
   return classifyError(error);
 }
 
+function isReplayableRequest(request: FetchRequest): boolean {
+  if (request.body !== undefined) return false;
+  const method = request.method.toUpperCase();
+  return (
+    method === "GET" ||
+    method === "HEAD" ||
+    method === "OPTIONS" ||
+    method === "TRACE"
+  );
+}
+
+function isStaleConnectionError(error: unknown): boolean {
+  const text = errorText(error).toLowerCase();
+  return text.includes("und_err_socket") || text.includes("other side closed");
+}
+
+async function fetchWithStaleConnectionRetry(
+  fetchImpl: FetchLike,
+  url: string,
+  init: RequestInit,
+  request: FetchRequest,
+): Promise<Response> {
+  try {
+    return await fetchImpl(url, init);
+  } catch (error) {
+    if (!isReplayableRequest(request) || !isStaleConnectionError(error)) {
+      throw error;
+    }
+    return await fetchImpl(url, init);
+  }
+}
+
 function failure(error: FetchError): FetchOutcome {
   return { tag: "err", val: error };
 }
@@ -373,7 +405,12 @@ export function createFetchTransport(
             init.body = request.body.slice();
           }
 
-          const response = await options.fetch(url.href, init);
+          const response = await fetchWithStaleConnectionRetry(
+            options.fetch,
+            url.href,
+            init,
+            request,
+          );
           const body = await readBoundedBody(
             response,
             bodyLimit(request.maxBodyBytes, maxBodyBytes),

@@ -75,6 +75,75 @@ impl EmbeddedRenderer {
             .execute_remote_in(FrameId::MAIN, crate::ScriptSource::Browser(source), timeout)
     }
 
+    pub fn eval_in(&mut self, frame: FrameId, source: &str) -> Result<String, TabError> {
+        self.engine.eval_in(frame, source)
+    }
+
+    pub fn execute_in(
+        &mut self,
+        frame: FrameId,
+        source: &str,
+        timeout: Option<Duration>,
+    ) -> Result<RemoteValue, TabError> {
+        self.engine
+            .execute_remote_in(frame, crate::ScriptSource::Page(source), timeout)
+    }
+
+    pub fn execute_browser_in(
+        &mut self,
+        frame: FrameId,
+        source: &str,
+        timeout: Option<Duration>,
+    ) -> Result<RemoteValue, TabError> {
+        self.engine
+            .execute_remote_in(frame, crate::ScriptSource::Browser(source), timeout)
+    }
+
+    pub fn content_size(&mut self, frame: FrameId) -> Result<(f32, f32), TabError> {
+        self.engine.content_size(frame)
+    }
+
+    pub fn document_state(&self, frame: FrameId) -> Result<crate::DocumentLoadState, TabError> {
+        self.engine.document_state(frame)
+    }
+
+    pub fn document_generation(&self, frame: FrameId) -> Result<u64, TabError> {
+        self.engine.document_generation(frame)
+    }
+
+    #[must_use]
+    pub fn frame_ids(&self) -> Vec<FrameId> {
+        self.engine.frame_ids()
+    }
+
+    pub fn dom(
+        &mut self,
+        frame: FrameId,
+        request: &crate::DomRequest,
+    ) -> Result<crate::DomReply, TabError> {
+        self.engine.dom(frame, request)
+    }
+
+    pub fn screenshot_in(
+        &mut self,
+        frame: FrameId,
+        request: &crate::ScreenshotRequest,
+    ) -> Result<Vec<u8>, TabError> {
+        self.engine.screenshot_frame(frame, request)
+    }
+
+    pub fn render_in(
+        &mut self,
+        frame: FrameId,
+        request: &crate::ScreenshotRequest,
+    ) -> Result<crate::RgbaImage, TabError> {
+        self.engine.render_frame(frame, request)
+    }
+
+    pub fn stop_loading(&mut self, frame: FrameId) -> Result<(), TabError> {
+        self.engine.stop_loading(frame)
+    }
+
     pub fn screenshot(&mut self, request: &crate::ScreenshotRequest) -> Result<Vec<u8>, TabError> {
         self.engine.screenshot_frame(FrameId::MAIN, request)
     }
@@ -92,6 +161,29 @@ impl EmbeddedRenderer {
 
     pub fn set_identity(&mut self, identity: net::ValidIdentity) {
         self.engine.set_identity(identity);
+    }
+
+    pub fn add_binding(&mut self, name: &str) {
+        self.engine.add_binding(name, true);
+    }
+
+    pub fn receive_remote_window_message(&mut self, message: crate::protocol::PostedMessage) {
+        self.engine.receive_remote_window_message(message);
+    }
+
+    pub fn receive_broadcast_message(
+        &mut self,
+        origin: &crate::StorageKey,
+        name: &str,
+        payload: &str,
+        source_channel: Option<u64>,
+    ) {
+        self.engine
+            .receive_broadcast_message(origin, name, payload, source_channel);
+    }
+
+    pub fn receive_storage_event(&mut self, event: crate::PendingStorageEvent) {
+        self.engine.receive_storage_event(event);
     }
 
     #[must_use]

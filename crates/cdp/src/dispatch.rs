@@ -5,9 +5,10 @@ use std::time::{Duration, UNIX_EPOCH};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use browser::{
-    AxNode, AxPropertyValue, BrowserHandle, CookieFilter, CookieRecord, CookieSameSite,
-    DEFAULT_VIEWPORT, DirectCookie, DomNode, DomReply, DomRequest, FrameId, FrameInfo, RemoteValue,
-    ScreenshotFormat, ScreenshotRequest, TabError, TabEvent, TabHandle, TabId, UserContextId,
+    AxNode, AxPropertyValue, AxTreeOptions, BrowserHandle, CookieFilter, CookieRecord,
+    CookieSameSite, DEFAULT_VIEWPORT, DirectCookie, DomNode, DomReply, DomRequest, FrameId,
+    FrameInfo, RemoteValue, ScreenshotFormat, ScreenshotRequest, TabError, TabEvent, TabHandle,
+    TabId, UserContextId,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -2226,8 +2227,14 @@ pub(crate) async fn css_computed_style(
 
 // https://chromedevtools.github.io/devtools-protocol/tot/Accessibility/#method-getFullAXTree
 pub(crate) async fn accessibility_full_tree(tab: &TabHandle) -> Result<Value, DispatchError> {
-    let reply = dom_request(tab, DomRequest::GetFullAxTree).await?;
-    let DomReply::AxTree { nodes } = reply else {
+    let reply = dom_request(
+        tab,
+        DomRequest::GetFullAxTree {
+            options: AxTreeOptions::default(),
+        },
+    )
+    .await?;
+    let DomReply::AxTree { nodes, .. } = reply else {
         return Err(DispatchError::BadHelperReply("Accessibility.getFullAXTree"));
     };
     let nodes: Vec<Value> = nodes.iter().map(ax_node_json).collect();
@@ -2248,6 +2255,12 @@ fn ax_node_json(node: &AxNode) -> Value {
             json!({"type": "computedString", "value": name}),
         );
     }
+    if let Some(description) = &node.description {
+        entry.insert(
+            "description".to_owned(),
+            json!({"type": "computedString", "value": description}),
+        );
+    }
     if let Some(value) = &node.value {
         entry.insert(
             "value".to_owned(),
@@ -2262,7 +2275,15 @@ fn ax_node_json(node: &AxNode) -> Value {
                 let value = match &prop.value {
                     AxPropertyValue::Bool(flag) => json!({"type": "boolean", "value": flag}),
                     AxPropertyValue::Int(num) => json!({"type": "integer", "value": num}),
+                    AxPropertyValue::Float(num) => json!({"type": "number", "value": num}),
                     AxPropertyValue::String(text) => json!({"type": "string", "value": text}),
+                    AxPropertyValue::NodeIds(ids) => json!({
+                        "type": "nodeList",
+                        "relatedNodes": ids
+                            .iter()
+                            .map(|id| json!({"backendDOMNodeId": id}))
+                            .collect::<Vec<_>>(),
+                    }),
                 };
                 json!({"name": prop.name, "value": value})
             })

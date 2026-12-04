@@ -1039,6 +1039,18 @@ impl Engine {
         Ok(())
     }
 
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#stop-document-loading
+    pub fn stop_loading(&mut self, frame: FrameId) -> Result<(), TabError> {
+        self.frame_mut(frame)?.stop_loading();
+        self.reconcile_frames();
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn frame_ids(&self) -> Vec<FrameId> {
+        self.frames.keys().copied().collect()
+    }
+
     pub fn eval_in(&mut self, frame: FrameId, source: &str) -> Result<String, TabError> {
         let result = self.frame_mut(frame)?.eval(source);
         self.reconcile_frames();
@@ -1131,6 +1143,21 @@ impl Engine {
             ready_state: world.main_ready_state(),
             url: world.doc().document_url.as_str().to_owned(),
         })
+    }
+
+    pub fn document_generation(&self, frame: FrameId) -> Result<u64, TabError> {
+        let document = self
+            .frames
+            .get(&frame)
+            .ok_or(TabError::UnknownFrame { frame: frame.get() })?;
+        let world = document.world();
+        let world = world.borrow();
+        let generation = world
+            .main_document_id()
+            .ok_or(TabError::RendererUnavailable {
+                message: "no document loaded".into(),
+            })?;
+        Ok(u64::from(generation))
     }
 
     pub fn dom(

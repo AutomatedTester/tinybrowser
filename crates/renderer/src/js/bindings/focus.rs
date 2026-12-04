@@ -40,7 +40,7 @@ pub(crate) fn is_focusable(ctx: &Ctx<'_>, node: NodeId) -> Result<bool> {
     Ok(is_focusable_in(&parsed.document.base, node.node))
 }
 
-fn is_focusable_in(base: &blitz_dom::BaseDocument, node: BlitzId) -> bool {
+pub(crate) fn is_focusable_in(base: &blitz_dom::BaseDocument, node: BlitzId) -> bool {
     let Some(tree) = base.get_node(node) else {
         return false;
     };
