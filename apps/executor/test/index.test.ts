@@ -1,14 +1,24 @@
 import { describe, expect, test } from "bun:test";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import type { NavigationResult } from "@tinybrowser/wasm";
 
-import app from "../index.js";
 import {
   evalNavigationOptions,
   evalPage,
   pageOutput,
   type EvalTarget,
 } from "../navigation.js";
+
+const WASM_DIST_DIR = fileURLToPath(
+  new URL("../../../packages/wasm/dist/", import.meta.url),
+);
+const HAS_WASM_DIST =
+  existsSync(join(WASM_DIST_DIR, "index.js")) &&
+  existsSync(join(WASM_DIST_DIR, "wasm", "tinybrowser.js")) &&
+  existsSync(join(WASM_DIST_DIR, "wasm", "tinybrowser.core.wasm"));
 
 interface NativeOperation {
   readonly kind: "query" | "mutation";
@@ -29,6 +39,7 @@ interface NativeRouter {
 }
 
 async function appRouter(): Promise<NativeRouter> {
+  const { default: app } = await import("../index.js");
   const definition = await (
     app as unknown as {
       evaluate: (context: unknown) => Promise<{ tools: unknown }>;
@@ -110,7 +121,7 @@ function recordingTarget(): {
   };
 }
 
-describe("app router", () => {
+describe.if(HAS_WASM_DIST)("app router", () => {
   test("exposes every browse and sessions operation", async () => {
     const found = operations(await appRouter());
     expect([...found.keys()].sort()).toEqual(

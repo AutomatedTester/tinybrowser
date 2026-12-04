@@ -1,13 +1,11 @@
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
+import { existsSync } from "node:fs";
 import { createServer } from "node:http";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { createTinyBrowser } from "@tinybrowser/wasm";
 import type { BrowserTab, TinyBrowser } from "@tinybrowser/wasm";
-import { createNodeModuleLoader, createNodeTransport, createNodeWasi } from "@tinybrowser/wasm/node";
-import { instantiate } from "@tinybrowser/wasm/instantiate";
 
 import { parseActions, runActions } from "../act.js";
 import { collectScrollMetrics, formatSnapshot } from "../snapshot.js";
@@ -15,9 +13,14 @@ import type { StoredRefEntry, StoredSnapshot } from "../store.js";
 
 setDefaultTimeout(30_000);
 
-const WASM_DIRECTORY = fileURLToPath(
-  new URL("../../../packages/wasm/dist/wasm/", import.meta.url),
+const WASM_DIST_DIR = fileURLToPath(
+  new URL("../../../packages/wasm/dist/", import.meta.url),
 );
+const WASM_DIRECTORY = join(WASM_DIST_DIR, "wasm");
+const HAS_WASM_DIST =
+  existsSync(join(WASM_DIST_DIR, "index.js")) &&
+  existsSync(join(WASM_DIRECTORY, "tinybrowser.js")) &&
+  existsSync(join(WASM_DIRECTORY, "tinybrowser.core.wasm"));
 
 const APP_PATH = "/app";
 const OTHER_PATH = "/other";
@@ -205,23 +208,6 @@ async function openApp(): Promise<{ tab: BrowserTab; context: ReturnType<TinyBro
   return { tab, context };
 }
 
-beforeAll(async () => {
-  live = await startServer();
-  browser = await createTinyBrowser({
-    instantiate,
-    module: createNodeModuleLoader(
-      join(WASM_DIRECTORY, "tinybrowser.core.wasm"),
-    ),
-    wasi: createNodeWasi(),
-    transport: createNodeTransport(),
-  });
-});
-
-afterAll(async () => {
-  browser.dispose();
-  await live.close();
-});
-
 describe("act parsing", () => {
   test("rejects unknown actions and missing select matchers", () => {
     expect(() => parseActions([{ op: "bogus" }])).toThrow(
@@ -236,7 +222,29 @@ describe("act parsing", () => {
   });
 });
 
-describe("live act actions", () => {
+describe.if(HAS_WASM_DIST)("live act actions", () => {
+  beforeAll(async () => {
+    const [{ createTinyBrowser }, nodeModule, { instantiate }] =
+      await Promise.all([
+        import("@tinybrowser/wasm"),
+        import("@tinybrowser/wasm/node"),
+        import("@tinybrowser/wasm/instantiate"),
+      ]);
+    live = await startServer();
+    browser = await createTinyBrowser({
+      instantiate,
+      module: nodeModule.createNodeModuleLoader(
+        join(WASM_DIRECTORY, "tinybrowser.core.wasm"),
+      ),
+      wasi: nodeModule.createNodeWasi(),
+      transport: nodeModule.createNodeTransport(),
+    });
+  });
+
+  afterAll(async () => {
+    browser.dispose();
+    await live.close();
+  });
   test("clicks by ref, selector, and modifier-free pointer", async () => {
     const { tab, context } = await openApp();
     try {
