@@ -3842,6 +3842,143 @@ mod realm_tests {
         );
     }
 
+    fn press_enter(engine: &mut crate::engine::Engine) {
+        engine
+            .execute_remote_in(
+                FrameId::MAIN,
+                crate::ScriptSource::Browser(
+                    "(function(){return host.__tbWebDriverActions([{\"type\":\"key\",\"id\":\"keyboard\", \
+                     \"actions\":[{\"type\":\"keyDown\",\"value\":\"\\uE007\"}, \
+                     {\"type\":\"keyUp\",\"value\":\"\\uE007\"}]}]);})()",
+                ),
+                None,
+            )
+            .expect("enter");
+    }
+
+    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#implicit-submission
+    #[test]
+    fn enter_fires_a_click_at_the_default_button_with_several_text_fields() {
+        let services: Arc<dyn BrowserServices> = Arc::new(NullServices::default());
+        let mut engine = crate::engine::Engine::new(
+            services,
+            Arc::new(Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+        );
+        mount_html(
+            &mut engine,
+            "<form id=f action=/next><input name=a><input name=b><input name=c>\
+             <button id=go>go</button></form>\
+             <script>\
+             globalThis.__log = [];\
+             const form = document.getElementById('f');\
+             const go = document.getElementById('go');\
+             go.addEventListener('click', e => __log.push('click:' + e.isTrusted));\
+             form.addEventListener('submit', e => {\
+               __log.push('submit:' + (e.submitter === go) + ':' + e.bubbles + ':' + e.cancelable);\
+               e.preventDefault();\
+             });\
+             document.querySelector('input').focus();\
+             </script>",
+        );
+        press_enter(&mut engine);
+        assert_eq!(
+            engine
+                .eval_in(FrameId::MAIN, "__log.join(',')")
+                .expect("log"),
+            "click:true,submit:true:true:true"
+        );
+    }
+
+    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#implicit-submission
+    #[test]
+    fn enter_without_a_default_button_counts_implicitly_textual_inputs() {
+        let services: Arc<dyn BrowserServices> = Arc::new(NullServices::default());
+        let mut engine = crate::engine::Engine::new(
+            services,
+            Arc::new(Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+        );
+        mount_html(
+            &mut engine,
+            "<form id=f action=/next><input name=q><input id=second name=w></form>\
+             <script>\
+             globalThis.__log = [];\
+             const form = document.getElementById('f');\
+             form.addEventListener('submit', e => {\
+               __log.push('submit:' + e.submitter + ':' + e.bubbles + ':' + e.cancelable);\
+               e.preventDefault();\
+             });\
+             document.querySelector('input').focus();\
+             </script>",
+        );
+        press_enter(&mut engine);
+        assert_eq!(
+            engine
+                .eval_in(FrameId::MAIN, "__log.join(',')")
+                .expect("log"),
+            "",
+            "two inputs in the Text state block implicit submission"
+        );
+        engine
+            .eval_in(
+                FrameId::MAIN,
+                "document.getElementById('second').type = 'checkbox'",
+            )
+            .expect("unblock");
+        press_enter(&mut engine);
+        assert_eq!(
+            engine
+                .eval_in(FrameId::MAIN, "__log.join(',')")
+                .expect("log"),
+            "submit:null:true:true"
+        );
+    }
+
+    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#implicit-submission
+    #[test]
+    fn enter_default_button_click_is_cancelable_and_a_disabled_one_submits_nothing() {
+        let services: Arc<dyn BrowserServices> = Arc::new(NullServices::default());
+        let mut engine = crate::engine::Engine::new(
+            services,
+            Arc::new(Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+        );
+        mount_html(
+            &mut engine,
+            "<form id=f action=/next><input name=a><button id=go>go</button></form>\
+             <script>\
+             globalThis.__log = [];\
+             const form = document.getElementById('f');\
+             const go = document.getElementById('go');\
+             go.addEventListener('click', e => { __log.push('click'); e.preventDefault(); });\
+             form.addEventListener('submit', () => __log.push('submit'));\
+             document.querySelector('input').focus();\
+             </script>",
+        );
+        press_enter(&mut engine);
+        assert_eq!(
+            engine
+                .eval_in(FrameId::MAIN, "__log.join(',')")
+                .expect("log"),
+            "click",
+            "preventDefault on the click blocks the submission"
+        );
+        engine
+            .eval_in(FrameId::MAIN, "__log = []; go.disabled = true")
+            .expect("disable");
+        press_enter(&mut engine);
+        assert_eq!(
+            engine
+                .eval_in(FrameId::MAIN, "__log.join(',')")
+                .expect("log"),
+            ""
+        );
+    }
+
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-createIsolatedWorld
     #[test]
     fn isolated_realm_shares_live_document_and_bypasses_page_csp() {

@@ -249,6 +249,39 @@
     if (!editable || element.disabled || element.readOnly) return null;
     return element;
   };
+  // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#default-button
+  const isSubmitButton = element => element.tagName === 'BUTTON'
+    ? element.type === 'submit'
+    : element.tagName === 'INPUT' && (element.type === 'submit' || element.type === 'image');
+  const defaultButton = form => {
+    const controls = form.ownerDocument.querySelectorAll('button, input');
+    for (const element of controls) {
+      if (element.form === form && isSubmitButton(element)) return element;
+    }
+    return null;
+  };
+  // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#implicit-submission
+  const implicitSubmission = (doc = document) => {
+    const element = activeDocument(doc).activeElement;
+    if (!element || element.tagName !== 'INPUT' || element.disabled
+        || !EDITABLE_TYPES.has(element.type)) return;
+    const form = element.form;
+    if (form === null) return;
+    const button = defaultButton(form);
+    if (button !== null) {
+      if (button.matches(':disabled')) return;
+      fire(button, new MouseEvent('click', {
+        bubbles: true, cancelable: true, composed: true, view: globalThis,
+      }));
+      return;
+    }
+    let blocking = 0;
+    for (const control of form.elements) {
+      if (control.tagName === 'INPUT' && EDITABLE_TYPES.has(control.type)) blocking += 1;
+      if (blocking > 1) return;
+    }
+    host.__tbRequestSubmit(form);
+  };
   // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#do-not-apply
   const supportsSelection = element =>
     element.tagName === 'TEXTAREA' || element.selectionStart !== null;
@@ -537,6 +570,7 @@
         const element = textControl(doc);
         if (element && element.tagName === 'TEXTAREA') insertText('\n', doc);
         else if (!element && contentEditableHost(doc)) insertText('\n', doc);
+        else implicitSubmission(doc);
       } else {
         insertText(text, doc);
       }
