@@ -624,10 +624,11 @@ describe("live Wasm integration", () => {
         expect(result.ok).toBe(false);
         expect(result.reason).toBe("aborted");
         expect(elapsedMs).toBeLessThan(2_000);
-        expect(browser.bridge.inFlightFor(tab.owner())).toBe(1);
+        const owner = tab.owner();
+        expect(browser.bridge.inFlightFor(owner)).toBe(1);
 
         tab.dispose();
-        expect(browser.bridge.inFlightFor(tab.owner())).toBe(0);
+        expect(browser.bridge.inFlightFor(owner)).toBe(0);
       } finally {
         tab.dispose();
         context.dispose();
