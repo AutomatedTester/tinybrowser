@@ -1543,6 +1543,7 @@ impl JsRealm {
 
     fn capture_event_ctors(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) {
         for name in [
+            "AnimationEvent",
             "BeforeUnloadEvent",
             "CompositionEvent",
             "CustomEvent",
@@ -1561,6 +1562,7 @@ impl JsRealm {
             "TextEvent",
             "ToggleEvent",
             "TouchEvent",
+            "TransitionEvent",
             "UIEvent",
         ] {
             if let Ok(ctor) = ctx.globals().get::<_, Object>(name) {

@@ -334,4 +334,53 @@ mod tests {
         assert!(after.contains("animationstart"), "missing start: {after}");
         assert!(after.contains("animationend"), "missing end: {after}");
     }
+
+    // https://drafts.csswg.org/css-animations-1/#interface-animationevent
+    // https://drafts.csswg.org/css-transitions-1/#interface-transitionevent
+    #[test]
+    fn css_animation_events_use_their_interface_prototype() {
+        let services: Arc<dyn crate::BrowserServices> = Arc::new(NullServices::default());
+        let mut renderer = EmbeddedRenderer::new(services, net::ValidIdentity::default());
+        renderer
+            .mount_for_test(&Mount {
+                head: ResponseHead::local(
+                    "https://example.test/event-interfaces"
+                        .parse()
+                        .expect("URL"),
+                    Some("text/html".into()),
+                    None,
+                ),
+                tab: TabState::default(),
+                body: b"<!doctype html><style>\
+                    @keyframes fade { from { opacity: 1 } to { opacity: 0 } }\
+                    #a { animation: fade 60ms linear forwards }\
+                    #b { opacity: 1; transition: opacity 60ms linear }\
+                    </style><div id=a></div><div id=b></div><script>\
+                    window.__events = [];\
+                    const record = name => event => __events.push(name + ':' + (\
+                        event instanceof AnimationEvent ? 'AnimationEvent' :\
+                        event instanceof TransitionEvent ? 'TransitionEvent' :\
+                        event.constructor.name));\
+                    const a = document.getElementById('a');\
+                    const b = document.getElementById('b');\
+                    a.addEventListener('animationstart', record('animationstart'));\
+                    b.addEventListener('transitionrun', record('transitionrun'));\
+                    getComputedStyle(b).opacity;\
+                    b.style.opacity = '0';\
+                    </script>"
+                    .to_vec(),
+            })
+            .expect("mount");
+        std::thread::sleep(Duration::from_millis(150));
+        renderer.drain_for(Duration::from_millis(50));
+        let events = renderer.eval("__events.join(',')").expect("events");
+        assert!(
+            events.contains("animationstart:AnimationEvent"),
+            "animation event interface: {events}"
+        );
+        assert!(
+            events.contains("transitionrun:TransitionEvent"),
+            "transition event interface: {events}"
+        );
+    }
 }
