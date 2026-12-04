@@ -1558,6 +1558,16 @@ let __tbCssomRuleAt;
     if (value.endsWith('em')) return Number(value.slice(0, -2)) * 16;
     return Number(value);
   };
+  const __tbDppx = (raw) => {
+    const value = String(raw).trim().toLowerCase();
+    const number = Number.parseFloat(value);
+    if (!Number.isFinite(number)) return Number.NaN;
+    if (value === String(number)) return number;
+    if (value.endsWith('dppx') || value.endsWith('x')) return number;
+    if (value.endsWith('dpi')) return number / 96;
+    if (value.endsWith('dpcm')) return number / 2.54;
+    return Number.NaN;
+  };
   const __tbFeature = (raw) => {
     const inner = raw.trim().replace(/^\(/, '').replace(/\)$/, '').trim();
     if (!inner) return 'unknown';
@@ -1585,6 +1595,24 @@ let __tbCssomRuleAt;
       if (name === 'min-height') return height >= px;
       if (name === 'max-height') return height <= px;
       return height === px;
+    }
+    if (name === 'resolution' || name === 'min-resolution' || name === 'max-resolution') {
+      if (value === '') return true;
+      const asked = __tbDppx(value);
+      if (!Number.isFinite(asked) || asked < 0) return 'unknown';
+      const current = Number(globalThis.devicePixelRatio) || 1;
+      if (name === 'min-resolution') return current >= asked;
+      if (name === 'max-resolution') return current <= asked;
+      return Math.abs(current - asked) < 1e-9;
+    }
+    if (name.endsWith('device-pixel-ratio')) {
+      if (value === '') return true;
+      const asked = Number(value);
+      if (!Number.isFinite(asked) || asked < 0) return 'unknown';
+      const current = Number(globalThis.devicePixelRatio) || 1;
+      if (name.includes('min-')) return current >= asked;
+      if (name.includes('max-')) return current <= asked;
+      return Math.abs(current - asked) < 1e-9;
     }
     if (name === 'hover') {
       if (value === '' || value === 'hover') return true;

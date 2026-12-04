@@ -45,9 +45,10 @@ pub use profile::{Profile, ProfileError, ProfileName, default_data_home};
 pub use prompt::{ActivePromptInfo, PromptBehavior, PromptBehaviorMap, PromptBroker, PromptEvent};
 pub use renderer::{
     AxNode, AxProperty, AxPropertyValue, AxTreeOptions, ConsoleLevel, ContextName,
-    DEFAULT_VIEWPORT, DomBoxModel, DomNode, DomNodeState, DomRect, DomRemoteNode, DomReply,
-    DomRequest, DomStyleSheet, FrameId, PromptKind, PromptOutcome, RemoteValue, ResourceLimit,
-    ScreenshotClip, ScreenshotFormat, ScreenshotRequest, ScriptFailure, ScriptSource, TabError,
+    DEFAULT_VIEWPORT, DeviceScaleFactor, DomBoxModel, DomNode, DomNodeState, DomRect,
+    DomRemoteNode, DomReply, DomRequest, DomStyleSheet, FrameId, PromptKind, PromptOutcome,
+    RemoteValue, ResourceLimit, ScreenshotClip, ScreenshotFormat, ScreenshotRequest, ScriptFailure,
+    ScriptSource, TabError, Viewport,
 };
 
 pub use dial::SEC_CH_PREFERS_COLOR_SCHEME;

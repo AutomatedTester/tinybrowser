@@ -17,7 +17,7 @@ use crate::js::FrameRuntime;
 use crate::js::Stop;
 use crate::js::world::same_document_url;
 
-pub const DEFAULT_VIEWPORT: (u32, u32) = (800, 600);
+pub const DEFAULT_VIEWPORT: Viewport = Viewport::DEFAULT;
 
 const MAX_DRAIN_STEPS: usize = 10_000;
 
@@ -29,6 +29,7 @@ use crate::js::{
 use crate::messaging::{Delivery, SharedHandle};
 use crate::protocol::{
     BrowserEvent, BrowserServices, EntryId, FrameId, Mount, RendererEvent, ResponseHead, TabError,
+    Viewport,
 };
 use crate::storage::PendingStorageEvent;
 use crate::worker::{
@@ -683,8 +684,9 @@ impl Engine {
             if !parent_changed && document.frame_viewport_epoch() == parent_epoch {
                 continue;
             }
-            if document.viewport_size != size {
-                document.set_viewport(size.0, size.1);
+            let viewport = document.viewport.with_size(size.0, size.1);
+            if document.viewport != viewport {
+                document.set_viewport(viewport);
             }
             document.set_frame_viewport_epoch(parent_epoch);
         }
@@ -1068,22 +1070,17 @@ impl Engine {
         result
     }
 
-    pub fn set_viewport(
-        &mut self,
-        frame: FrameId,
-        width: u32,
-        height: u32,
-    ) -> Result<(), TabError> {
+    pub fn set_viewport(&mut self, frame: FrameId, viewport: Viewport) -> Result<(), TabError> {
         if frame == FrameId::MAIN {
             let frames: Vec<FrameId> = self.frames.keys().copied().collect();
             for id in frames {
                 if let Some(document) = self.frames.get_mut(&id) {
-                    document.set_viewport(width, height);
+                    document.set_viewport(viewport);
                 }
             }
             return Ok(());
         }
-        self.frame_mut(frame)?.set_viewport(width, height);
+        self.frame_mut(frame)?.set_viewport(viewport);
         Ok(())
     }
 
@@ -1186,11 +1183,15 @@ impl Engine {
         request: &crate::ScreenshotRequest,
     ) -> Result<crate::RgbaImage, TabError> {
         // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-captureScreenshot
-        let (width, height) = capture_sides(request.viewport_width, request.viewport_height)?;
+        let (css_width, css_height) =
+            capture_sides(request.viewport_width, request.viewport_height)?;
         let document = self
             .frames
             .get(&frame)
             .ok_or(TabError::UnknownFrame { frame: frame.get() })?;
+        let viewport = Viewport::new(css_width, css_height, document.viewport.device_scale_factor);
+        let previous = document.viewport;
+        let (width, height) = viewport.physical_size();
         let world = document.world();
         let (image, passes) = {
             let world = world.borrow();
@@ -1199,36 +1200,38 @@ impl Engine {
                     message: "no document to render".into(),
                 });
             };
-            let previous = parsed.document.base.viewport().clone();
-            let resized = previous.window_size != (width, height);
+            let resized = previous != viewport;
             if resized {
-                let mut viewport = previous.clone();
-                viewport.window_size = (width, height);
-                parsed.document.base.set_viewport(viewport);
+                parsed
+                    .document
+                    .base
+                    .set_viewport(crate::document::blitz_viewport(viewport));
             }
             sync_canvas_images(&world, &mut parsed);
             let mut passes = crate::render::resolve_until_settled(
                 &mut parsed.document.base,
                 world.runtime.animation_seconds(),
             );
-            let image = self
-                .scene
-                .paint(
-                    &mut parsed.document.base,
-                    width,
-                    height,
-                    request.omit_background,
-                )
-                .map_err(|error| TabError::Render {
-                    message: error.to_string(),
-                })?;
+            let painted = self.scene.paint(
+                &mut parsed.document.base,
+                width,
+                height,
+                viewport.device_scale_factor.get(),
+                request.omit_background,
+            );
             if resized {
-                parsed.document.base.set_viewport(previous);
+                parsed
+                    .document
+                    .base
+                    .set_viewport(crate::document::blitz_viewport(previous));
                 passes += crate::render::resolve_until_settled(
                     &mut parsed.document.base,
                     world.runtime.animation_seconds(),
                 );
             }
+            let image = painted.map_err(|error| TabError::Render {
+                message: error.to_string(),
+            })?;
             (image, passes)
         };
         if passes > 0
@@ -1236,7 +1239,7 @@ impl Engine {
         {
             document.bump_layout_epoch();
         }
-        crop(image, request)
+        crop(image, request, viewport.device_scale_factor.get())
     }
 
     pub fn take_events(&mut self) -> Result<Vec<(FrameId, RendererEvent)>, TabError> {
@@ -2825,13 +2828,26 @@ fn sync_canvas_images(world: &crate::js::World, parsed: &mut crate::Parsed) {
 fn crop(
     image: crate::RgbaImage,
     request: &crate::ScreenshotRequest,
+    scale: f64,
 ) -> Result<crate::RgbaImage, TabError> {
     match request.clip {
-        Some(clip) => image
-            .crop(clip.x, clip.y, clip.width, clip.height)
-            .map_err(|error| TabError::Render {
-                message: error.to_string(),
-            }),
+        Some(clip) => {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "a screenshot clip is capped to the image bounds, well below f32"
+            )]
+            let scaled = |value: f32| (f64::from(value) * scale) as f32;
+            image
+                .crop(
+                    scaled(clip.x),
+                    scaled(clip.y),
+                    scaled(clip.width),
+                    scaled(clip.height),
+                )
+                .map_err(|error| TabError::Render {
+                    message: error.to_string(),
+                })
+        }
         None => Ok(image),
     }
 }
@@ -4382,6 +4398,74 @@ mod messaging_tests {
             restored.data, mutated.data,
             "the probe viewport must be restored after every render"
         );
+    }
+
+    #[test]
+    fn device_scale_factor_restyles_and_scales_render() {
+        let mut engine = engine();
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &mount(
+                    "https://example.test/device-scale-factor",
+                    "<!doctype html><style>body{margin:0;background:rgb(10,120,20)}@media (resolution: 2dppx){body{background:rgb(20,30,220)}}#probe{position:absolute;left:10px;top:10px;width:20px;height:10px;background:rgb(240,240,240)}</style><body><div id=probe></div></body>",
+                ),
+            )
+            .expect("mount");
+        for _ in 0..5 {
+            let _ready = engine.drain_ready();
+        }
+        let request = crate::ScreenshotRequest {
+            viewport_width: 50,
+            viewport_height: 40,
+            clip: None,
+            format: crate::ScreenshotFormat::Png,
+            omit_background: false,
+        };
+        let first = engine
+            .render_frame(FrameId::MAIN, &request)
+            .expect("render at scale 1");
+        assert_eq!((first.width, first.height), (50, 40));
+        let pixel = &first.data[((30 * 50 + 40) * 4) as usize..][..4];
+        assert!(
+            pixel[1] > 80 && pixel[2] < 60,
+            "the 1x render must use the green rule, got {pixel:?}"
+        );
+
+        engine
+            .set_viewport(
+                FrameId::MAIN,
+                crate::Viewport::new(50, 40, crate::DeviceScaleFactor::new(2.0).expect("scale")),
+            )
+            .expect("set scale");
+        let scaled = engine
+            .render_frame(FrameId::MAIN, &request)
+            .expect("render at scale 2");
+        assert_eq!((scaled.width, scaled.height), (100, 80));
+        let pixel = &scaled.data[((50 * 100 + 70) * 4) as usize..][..4];
+        assert!(
+            pixel[2] > 180 && pixel[0] < 60,
+            "the 2x render must use the resolution rule, got {pixel:?}"
+        );
+        let probe = &scaled.data[((30 * 100 + 50) * 4) as usize..][..4];
+        assert!(
+            probe[0] > 200 && probe[1] > 200 && probe[2] > 200,
+            "the 2x render must paint the CSS box at device scale, got {probe:?}"
+        );
+
+        let clipped = crate::ScreenshotRequest {
+            clip: Some(crate::ScreenshotClip {
+                x: 10.0,
+                y: 5.0,
+                width: 20.0,
+                height: 15.0,
+            }),
+            ..request
+        };
+        let clipped = engine
+            .render_frame(FrameId::MAIN, &clipped)
+            .expect("clipped render");
+        assert_eq!((clipped.width, clipped.height), (40, 30));
     }
 
     #[test]

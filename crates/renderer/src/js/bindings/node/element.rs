@@ -1846,8 +1846,12 @@ impl JsNode {
             return Ok(0);
         }
         let edge = if viewport_client {
-            let (width, height) = world.win().viewport_size.get();
-            f64::from(if vertical { height } else { width })
+            let viewport = world.win().viewport.get();
+            f64::from(if vertical {
+                viewport.height
+            } else {
+                viewport.width
+            })
         } else if let Some(table) = table_offset_edge(base, id, vertical) {
             table
         } else {
@@ -1913,8 +1917,12 @@ impl JsNode {
             return Ok(0);
         };
         if super::scrolling::scroll_area_is_viewport(&parsed, id, vertical) {
-            let (width, height) = world.win().viewport_size.get();
-            let viewport = f64::from(if vertical { height } else { width });
+            let viewport = world.win().viewport.get();
+            let viewport = f64::from(if vertical {
+                viewport.height
+            } else {
+                viewport.width
+            });
             return Ok(cssom_round(super::zoom::unscaled(
                 node,
                 super::scrolling::viewport_scroll_area(&parsed, vertical, viewport),

@@ -1,6 +1,6 @@
 # @tinybrowser/wasm
 
-An explicit JavaScript driver for the `tinybrowser:browser@0.7.0` WebAssembly
+An explicit JavaScript driver for the `tinybrowser:browser@0.8.0` WebAssembly
 component. The driver fetches, compiles, and instantiates nothing until you ask
 for it, and it takes every input as a value you pass in.
 
@@ -259,6 +259,12 @@ document's own scripts.
 `setViewport(width, height)` keeps the size for later documents. The tab applies
 the stored viewport to every mount until the next call changes it.
 
+`setDeviceScaleFactor(value)` sets the tab's device pixels per CSS pixel. It
+must be a positive finite number and defaults to `1`. The factor drives
+`window.devicePixelRatio`, `resolution` media queries, and `srcset` density
+selection. `render()` and `screenshot()` output is scaled by it and rounded to
+device pixels; screenshot clips stay in CSS pixels.
+
 `dispatchInput` accepts `pointer-move`, `pointer-down`, `pointer-up`,
 `double-click`, `wheel`, `key-down`, `key-up`, and `insert-text`. A
 `double-click` sends a full click sequence with `clickCount` 1 and 2, so dblclick
@@ -289,9 +295,11 @@ await context.close();
 ```
 
 The facade covers browser, context, and page lifecycle, `storageState`, and
-navigation. `goto`, `reload`, `goBack`, and `goForward` return a `Response` with
-the real HTTP status and headers when the target came from the network.
-`setContent` mounts local HTML without a network response.
+navigation. `newContext()` and `newPage()` accept Playwright's
+`deviceScaleFactor` option alongside `viewport`. `goto`, `reload`, `goBack`, and
+`goForward` return a `Response` with the real HTTP status and headers when the
+target came from the network. `setContent` mounts local HTML without a network
+response.
 
 `addInitScript` runs on the context or the page. Locators are lazy, auto-waiting,
 and strict by default. They support `locator`, `getByRole`, `getByText`,

@@ -667,7 +667,7 @@ function findAx(
   };
 }
 
-describe("live Wasm 0.7.0 surface", () => {
+describe("live Wasm 0.8.0 surface", () => {
   test("AX tree, DOM handles, frames, and stale handles", async () => {
     await withBrowser(async (browser) => {
       const context = browser.createContext();
@@ -898,6 +898,53 @@ describe("live Wasm 0.7.0 surface", () => {
         expect(rendered.height).toBe(60);
         expect(rendered.rgba.length).toBe(80 * 60 * 4);
         expect(tab.eval("String(window.innerWidth)")).toBe("320");
+      } finally {
+        tab.dispose();
+        context.dispose();
+      }
+    });
+  });
+
+  test("device scale factor scales the live viewport captures", async () => {
+    await withBrowser(async (browser) => {
+      const context = browser.createContext();
+      const tab = context.openTab(
+        "http://dsf.test/",
+        "<!doctype html><html><body style='margin:0;background:#ff0000'>" +
+          "<style>@media (resolution: 2dppx){body{background:#0000ff}}</style>" +
+          "</body></html>",
+      );
+      try {
+        tab.setViewport(160, 120);
+        tab.setDeviceScaleFactor(2);
+        settle(tab);
+
+        expect(tab.deviceScaleFactor()).toBe(2);
+        expect(tab.eval("String(window.devicePixelRatio)")).toBe("2");
+        expect(
+          tab.eval("String(matchMedia('(resolution: 2dppx)').matches)"),
+        ).toBe("true");
+
+        const rendered = await tab.render(160, 120);
+        expect(rendered.width).toBe(320);
+        expect(rendered.height).toBe(240);
+        expect(rendered.rgba.length).toBe(320 * 240 * 4);
+
+        const png = tab.screenshot({ width: 160, height: 120 });
+        expect(pngDimensions(png)).toEqual({ width: 320, height: 240 });
+        const clipped = tab.screenshot({
+          width: 160,
+          height: 120,
+          clip: { x: 10, y: 5, width: 20, height: 15 },
+        });
+        expect(pngDimensions(clipped)).toEqual({ width: 40, height: 30 });
+
+        tab.setDeviceScaleFactor(1);
+        expect(tab.eval("String(window.devicePixelRatio)")).toBe("1");
+        expect(pngDimensions(tab.screenshot({ width: 160, height: 120 }))).toEqual(
+          { width: 160, height: 120 },
+        );
+        expect(() => tab.setDeviceScaleFactor(0)).toThrow();
       } finally {
         tab.dispose();
         context.dispose();

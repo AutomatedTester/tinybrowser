@@ -1069,6 +1069,110 @@ fn bidi_session_roundtrip() {
 }
 
 #[test]
+fn bidi_viewport_scale_roundtrip() {
+    let (addr, _fixture) = start(Vec::new());
+    let created = request(
+        &addr,
+        "POST",
+        "/session",
+        Some(r#"{"capabilities":{"alwaysMatch":{"webSocketUrl":true}}}"#),
+    );
+    let url = created["value"]["capabilities"]["webSocketUrl"]
+        .as_str()
+        .expect("webSocketUrl capability")
+        .to_owned();
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    runtime.block_on(async {
+        let (mut socket, _response) = tokio_tungstenite::connect_async(&url)
+            .await
+            .expect("bidi websocket");
+        let mut next_id = 1_u64;
+        let tree = bidi_call(&mut socket, &mut next_id, "browsingContext.getTree", json!({})).await;
+        let context = tree["result"]["contexts"][0]["context"]
+            .as_str()
+            .expect("context id")
+            .to_owned();
+
+        let viewport = bidi_call(
+            &mut socket,
+            &mut next_id,
+            "browsingContext.setViewport",
+            json!({
+                "context": context,
+                "viewport": {"width": 300, "height": 200},
+                "devicePixelRatio": 2,
+            }),
+        )
+        .await;
+        assert_eq!(viewport["result"], json!({}), "{viewport}");
+
+        let probe = bidi_call(
+            &mut socket,
+            &mut next_id,
+            "script.evaluate",
+            json!({
+                "expression": "JSON.stringify({width: innerWidth, height: innerHeight, ratio: devicePixelRatio})",
+                "target": {"context": context},
+                "awaitPromise": false,
+                "resultOwnership": "none",
+            }),
+        )
+        .await;
+        assert_eq!(
+            probe["result"]["result"]["value"],
+            json!(r#"{"width":300,"height":200,"ratio":2}"#),
+            "{probe}"
+        );
+
+        let shot = bidi_call(
+            &mut socket,
+            &mut next_id,
+            "browsingContext.captureScreenshot",
+            json!({"context": context}),
+        )
+        .await;
+        let encoded = shot["result"]["data"]
+            .as_str()
+            .expect("base64 screenshot");
+        assert_eq!(
+            png_dimensions(&base64_decode(encoded)),
+            (600, 400),
+            "BiDi screenshots scale with devicePixelRatio"
+        );
+
+        let reset = bidi_call(
+            &mut socket,
+            &mut next_id,
+            "browsingContext.setViewport",
+            json!({"context": context, "devicePixelRatio": null}),
+        )
+        .await;
+        assert_eq!(reset["result"], json!({}), "{reset}");
+        let probe = bidi_call(
+            &mut socket,
+            &mut next_id,
+            "script.evaluate",
+            json!({
+                "expression": "devicePixelRatio",
+                "target": {"context": context},
+                "awaitPromise": false,
+                "resultOwnership": "none",
+            }),
+        )
+        .await;
+        assert_eq!(
+            probe["result"]["result"]["value"],
+            json!(1),
+            "a null devicePixelRatio resets to the default"
+        );
+    });
+}
+
+#[test]
 fn take_screenshot_returns_png_bytes() {
     let (addr, _fixture) = start(Vec::new());
     let created = request(&addr, "POST", "/session", Some("{}"));
@@ -1090,6 +1194,14 @@ fn take_screenshot_returns_png_bytes() {
     let width = u32::from_be_bytes(png[16..20].try_into().expect("width"));
     let height = u32::from_be_bytes(png[20..24].try_into().expect("height"));
     assert_eq!((width, height), (800, 600), "unexpected viewport capture");
+}
+
+fn png_dimensions(png: &[u8]) -> (u32, u32) {
+    assert!(png.len() >= 24, "a truncated PNG");
+    (
+        u32::from_be_bytes(png[16..20].try_into().expect("four bytes")),
+        u32::from_be_bytes(png[20..24].try_into().expect("four bytes")),
+    )
 }
 
 fn base64_decode(input: &str) -> Vec<u8> {

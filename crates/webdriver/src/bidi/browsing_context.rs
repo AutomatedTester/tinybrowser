@@ -473,7 +473,10 @@ pub(crate) async fn activate(state: &Arc<BidiState>, params: &Value) -> BidiResu
 fn parse_viewport_param(map: &Map<String, Value>) -> Result<Option<(u32, u32)>, BidiError> {
     match map.get("viewport") {
         None => Ok(None),
-        Some(Value::Null) => Ok(Some(browser::DEFAULT_VIEWPORT)),
+        Some(Value::Null) => Ok(Some((
+            browser::DEFAULT_VIEWPORT.width,
+            browser::DEFAULT_VIEWPORT.height,
+        ))),
         Some(Value::Object(vp)) => {
             let Some(w) = vp.get("width").and_then(Value::as_u64) else {
                 return Err(BidiError::invalid_argument(
@@ -510,14 +513,20 @@ pub(crate) async fn set_viewport(state: &Arc<BidiState>, params: &Value) -> Bidi
             "cannot specify both context and userContexts",
         ));
     }
-    if let Some(dpr) = map.get("devicePixelRatio")
-        && !dpr.is_null()
-        && dpr.as_f64().is_none_or(|v| !v.is_finite() || v <= 0.0)
-    {
-        return Err(BidiError::invalid_argument(
-            "devicePixelRatio must be a positive number or null",
-        ));
-    }
+    let device_scale_factor = match map.get("devicePixelRatio") {
+        None => None,
+        Some(Value::Null) => Some(browser::DeviceScaleFactor::DEFAULT),
+        Some(value) => Some(
+            value
+                .as_f64()
+                .and_then(browser::DeviceScaleFactor::new)
+                .ok_or_else(|| {
+                    BidiError::invalid_argument(
+                        "devicePixelRatio must be a positive number or null",
+                    )
+                })?,
+        ),
+    };
     let viewport = parse_viewport_param(map)?;
     if let Some(ctx) = ctx {
         let (tab, frame) = resolve_context(state, ctx).await?;
@@ -526,11 +535,7 @@ pub(crate) async fn set_viewport(state: &Arc<BidiState>, params: &Value) -> Bidi
                 "setViewport requires a top-level context",
             ));
         }
-        if let Some((w, h)) = viewport {
-            tab.set_viewport(w, h)
-                .await
-                .map_err(|err| BidiError::unknown_error(err.to_string()))?;
-        }
+        apply_viewport(&tab, viewport, device_scale_factor).await?;
     } else if let Some(ucs) = user_contexts {
         let Some(arr) = ucs.as_array() else {
             return Err(BidiError::invalid_argument("userContexts must be an array"));
@@ -553,26 +558,45 @@ pub(crate) async fn set_viewport(state: &Arc<BidiState>, params: &Value) -> Bidi
             if !known.contains(&uc) {
                 return Err(BidiError::no_such_user_context(raw));
             }
-            if let Some((w, h)) = viewport
+            if (viewport.is_some() || device_scale_factor.is_some())
                 && let Ok(tabs) = state.browser.tabs_in(&uc)
             {
                 for id in tabs {
                     if let Ok(tab) = state.browser.tab(id) {
-                        let _ = tab.set_viewport(w, h).await;
+                        let _ = apply_viewport(&tab, viewport, device_scale_factor).await;
                     }
                 }
             }
         }
-    } else if let Some((w, h)) = viewport
+    } else if (viewport.is_some() || device_scale_factor.is_some())
         && let Ok(tabs) = state.browser.tabs()
     {
         for id in tabs {
             if let Ok(tab) = state.browser.tab(id) {
-                let _ = tab.set_viewport(w, h).await;
+                let _ = apply_viewport(&tab, viewport, device_scale_factor).await;
             }
         }
     }
     Ok(json!({}))
+}
+
+async fn apply_viewport(
+    tab: &TabHandle,
+    viewport: Option<(u32, u32)>,
+    device_scale_factor: Option<browser::DeviceScaleFactor>,
+) -> Result<(), BidiError> {
+    if viewport.is_none() && device_scale_factor.is_none() {
+        return Ok(());
+    }
+    let current = tab
+        .viewport()
+        .await
+        .map_err(|err| BidiError::unknown_error(err.to_string()))?;
+    let (width, height) = viewport.unwrap_or((current.width, current.height));
+    let device_scale_factor = device_scale_factor.unwrap_or(current.device_scale_factor);
+    tab.set_viewport(browser::Viewport::new(width, height, device_scale_factor))
+        .await
+        .map_err(|err| BidiError::unknown_error(err.to_string()))
 }
 
 fn parse_screenshot_format(map: &Map<String, Value>) -> Result<ScreenshotFormat, BidiError> {
@@ -758,10 +782,8 @@ pub(crate) async fn capture_screenshot(state: &Arc<BidiState>, params: &Value) -
             }
         }
     }
-    let (vw, vh) = tab
-        .viewport_size()
-        .await
-        .unwrap_or(browser::DEFAULT_VIEWPORT);
+    let viewport = tab.viewport().await.unwrap_or(browser::DEFAULT_VIEWPORT);
+    let (vw, vh) = (viewport.width, viewport.height);
     let (vw, vh) = if origin == "document" {
         if let Ok((cw, ch)) = tab.content_size().await {
             #[expect(

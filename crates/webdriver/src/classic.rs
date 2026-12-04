@@ -622,20 +622,25 @@ async fn get_page_source(sessions: &Mutex<Sessions>, session: &str) -> (u16, Val
     }
 }
 
+async fn set_css_viewport(tab: &browser::TabHandle, width: u32, height: u32) {
+    let current = tab.viewport().await.unwrap_or(browser::DEFAULT_VIEWPORT);
+    let _ = tab.set_viewport(current.with_size(width, height)).await;
+}
+
 // https://w3c.github.io/webdriver/#take-screenshot
 async fn take_screenshot(sessions: &Mutex<Sessions>, session: &str) -> (u16, Value) {
     let snapshot = match snapshot_checking_alert(sessions, session).await {
         Ok(snapshot) => snapshot,
         Err(reply) => return reply,
     };
-    let (width, height) = snapshot
+    let viewport = snapshot
         .tab
-        .viewport_size()
+        .viewport()
         .await
         .unwrap_or(browser::DEFAULT_VIEWPORT);
     let request = ScreenshotRequest {
-        viewport_width: width,
-        viewport_height: height,
+        viewport_width: viewport.width,
+        viewport_height: viewport.height,
         clip: None,
         format: ScreenshotFormat::Png,
         omit_background: false,
@@ -684,9 +689,9 @@ async fn take_element_screenshot(
     if w <= 0.0 || h <= 0.0 {
         return error(500, "unable to capture screen", "element has zero size");
     }
-    let (vw, vh) = snapshot
+    let viewport = snapshot
         .tab
-        .viewport_size()
+        .viewport()
         .await
         .unwrap_or(browser::DEFAULT_VIEWPORT);
     #[expect(
@@ -700,8 +705,8 @@ async fn take_element_screenshot(
         height: h as f32,
     };
     let request = ScreenshotRequest {
-        viewport_width: vw,
-        viewport_height: vh,
+        viewport_width: viewport.width,
+        viewport_height: viewport.height,
         clip: Some(clip),
         format: ScreenshotFormat::Png,
         omit_background: false,
@@ -2871,7 +2876,7 @@ async fn window_op(sessions: &Mutex<Sessions>, session: &str, op: &str) -> (u16,
         found.window_rect
     };
     if matches!(op, "maximize" | "fullscreen") {
-        let _ = snapshot.tab.set_viewport(1280, 720).await;
+        set_css_viewport(&snapshot.tab, 1280, 720).await;
     }
     ok(session_rect(rect))
 }
@@ -2933,7 +2938,7 @@ async fn set_window_rect(sessions: &Mutex<Sessions>, session: &str, body: &str) 
         reason = "width and height are validated non-negative within i32 range and clamped to >= 1"
     )]
     let h = (updated[3] as u32).max(1);
-    let _ = snapshot.tab.set_viewport(w, h).await;
+    set_css_viewport(&snapshot.tab, w, h).await;
     ok(session_rect(updated))
 }
 

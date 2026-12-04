@@ -407,6 +407,13 @@ function dimension(value: number, name: string): number {
   return value;
 }
 
+function deviceScaleFactor(value: number, name: string): number {
+  if (!Number.isFinite(value) || value <= 0) {
+    throw new RangeError(`${name} must be a positive finite number`);
+  }
+  return value;
+}
+
 export class TinyBrowser {
   readonly raw: RawEngine;
   readonly bridge: HostBridge;
@@ -1021,6 +1028,18 @@ export class BrowserTab {
       dimension(width, "setViewport width"),
       dimension(height, "setViewport height"),
     );
+  }
+
+  setDeviceScaleFactor(value: number): void {
+    this.#assertLive();
+    this.raw.setDeviceScaleFactor(
+      deviceScaleFactor(value, "setDeviceScaleFactor value"),
+    );
+  }
+
+  deviceScaleFactor(): number {
+    this.#assertLive();
+    return this.raw.deviceScaleFactor();
   }
 
   async render(width: number, height: number): Promise<RenderedFrame> {

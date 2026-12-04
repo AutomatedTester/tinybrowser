@@ -935,6 +935,10 @@ fn install_host_functions(ctx: &Ctx<'_>) -> Result<()> {
         crate::js::host_fn::function(ctx, 0, wrap_viewport_size)?,
     )?;
     bridge.set(
+        "__tb_device_pixel_ratio",
+        crate::js::host_fn::function(ctx, 0, wrap_device_pixel_ratio)?,
+    )?;
+    bridge.set(
         "__tb_construct",
         crate::js::host_fn::function(ctx, 1, wrap_construct_node)?,
     )?;
@@ -1121,12 +1125,22 @@ fn has_computed_style<'js>(ctx: Ctx<'js>, element: Value<'js>) -> bool {
 
 // https://drafts.csswg.org/cssom-view/#dom-window-innerwidth
 fn viewport_size(ctx: Ctx<'_>) -> Vec<f64> {
-    let (width, height) = world(&ctx)
+    let viewport = world(&ctx)
         .ok()
         .map_or(crate::engine::DEFAULT_VIEWPORT, |world| {
-            world.borrow().win().viewport_size.get()
+            world.borrow().win().viewport.get()
         });
-    vec![f64::from(width), f64::from(height)]
+    vec![f64::from(viewport.width), f64::from(viewport.height)]
+}
+
+// https://drafts.csswg.org/cssom-view/#dom-window-devicepixelratio
+fn device_pixel_ratio(ctx: Ctx<'_>) -> f64 {
+    world(&ctx)
+        .ok()
+        .map_or(crate::protocol::DeviceScaleFactor::DEFAULT, |world| {
+            world.borrow().win().viewport.get().device_scale_factor
+        })
+        .get()
 }
 
 // https://wicg.github.io/ua-client-hints/#http-ua-hints
@@ -4420,6 +4434,7 @@ mod realm_tests {
 crate::js::host_fn::host_fn!(wrap_deliver_mutations = deliver_mutations(ctx) -> try ());
 crate::js::host_fn::host_fn!(wrap_identity = identity(ctx) -> try Object<'js>);
 crate::js::host_fn::host_fn!(wrap_viewport_size = viewport_size(ctx) -> Vec<f64>);
+crate::js::host_fn::host_fn!(wrap_device_pixel_ratio = device_pixel_ratio(ctx) -> f64);
 crate::js::host_fn::host_fn!(wrap_resolved_style = resolved_style(ctx, element: Value<'js>, property: rquickjs::String<'js>, pseudo: i32) -> String);
 crate::js::host_fn::host_fn!(wrap_has_computed_style = has_computed_style(ctx, element: Value<'js>) -> bool);
 crate::js::host_fn::host_fn!(wrap_parse_pseudo_element = parse_pseudo_element(text: String) -> i32);

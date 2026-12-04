@@ -93,19 +93,17 @@ pub(crate) async fn get_client_windows(state: &Arc<BidiState>) -> BidiResult {
         .map_err(|err| BidiError::unknown_error(err.to_string()))?;
     let mut windows = Vec::with_capacity(ids.len());
     for (idx, id) in ids.into_iter().enumerate() {
-        let (width, height) = if let Ok(tab) = state.browser.tab(id) {
-            tab.viewport_size()
-                .await
-                .unwrap_or(browser::DEFAULT_VIEWPORT)
+        let viewport = if let Ok(tab) = state.browser.tab(id) {
+            tab.viewport().await.unwrap_or(browser::DEFAULT_VIEWPORT)
         } else {
             browser::DEFAULT_VIEWPORT
         };
         windows.push(json!({
             "active": idx == 0,
             "clientWindow": format_context_id(id, FrameId::MAIN),
-            "height": height,
+            "height": viewport.height,
             "state": "normal",
-            "width": width,
+            "width": viewport.width,
             "x": 0,
             "y": 0,
         }));
@@ -168,28 +166,28 @@ pub(crate) async fn set_client_window_state(state: &Arc<BidiState>, params: &Val
         .browser
         .tab(tab_id)
         .map_err(|_| BidiError::unknown_error(format!("unknown clientWindow: {window_id}")))?;
-    let (cur_w, cur_h) = tab
-        .viewport_size()
-        .await
-        .unwrap_or(browser::DEFAULT_VIEWPORT);
+    let current = tab.viewport().await.unwrap_or(browser::DEFAULT_VIEWPORT);
     let new_w = width
         .and_then(|v| u32::try_from(v).ok())
         .filter(|v| *v > 0)
-        .unwrap_or(cur_w);
+        .unwrap_or(current.width);
     let new_h = height
         .and_then(|v| u32::try_from(v).ok())
         .filter(|v| *v > 0)
-        .unwrap_or(cur_h);
+        .unwrap_or(current.height);
     if window_state == "normal" && (width.is_some() || height.is_some()) {
-        let _ = tab.set_viewport(new_w, new_h).await;
+        let _ = tab.set_viewport(current.with_size(new_w, new_h)).await;
     }
-    let (final_w, final_h) = tab.viewport_size().await.unwrap_or((new_w, new_h));
+    let viewport = tab
+        .viewport()
+        .await
+        .unwrap_or(current.with_size(new_w, new_h));
     Ok(json!({
         "active": true,
         "clientWindow": window_id,
-        "height": final_h,
+        "height": viewport.height,
         "state": window_state,
-        "width": final_w,
+        "width": viewport.width,
         "x": x,
         "y": y,
     }))

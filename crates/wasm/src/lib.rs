@@ -16,9 +16,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use dial::{BufferedOnly, Dialer, HttpCache, Unlimited};
 use net::{Agent, AgentOptions, CookieSameSite, Transport};
 use renderer::{
-    BrowserEvent, BrowsingContextHost, DialCancellation, DialCompletion, DialFailure, DialOutcome,
-    DialRequest, EmbeddedRenderer, HistoryHandling, MessagingHost, Mount, NetworkHost, RemoteValue,
-    RendererEvent, StorageChange, StorageHost, StorageKey, StorageKind,
+    BrowserEvent, BrowsingContextHost, DeviceScaleFactor, DialCancellation, DialCompletion,
+    DialFailure, DialOutcome, DialRequest, EmbeddedRenderer, HistoryHandling, MessagingHost, Mount,
+    NetworkHost, RemoteValue, RendererEvent, StorageChange, StorageHost, StorageKey, StorageKind,
+    Viewport,
 };
 use webstorage::StorageService;
 
@@ -543,7 +544,7 @@ struct Tab {
     active_navigation_dial: RefCell<Option<u64>>,
     navigation_errors: RefCell<Vec<String>>,
     history: RefCell<TabHistory>,
-    viewport: RefCell<Option<(u32, u32)>>,
+    viewport: RefCell<Option<Viewport>>,
     init_scripts: RefCell<Vec<(u64, String)>>,
     bindings: RefCell<Vec<String>>,
     last_response: RefCell<Option<NavigationResponse>>,
@@ -859,11 +860,37 @@ impl GuestTab for Tab {
         if width == 0 || height == 0 {
             return Err("viewport dimensions must be positive".into());
         }
-        *self.viewport.borrow_mut() = Some((width, height));
+        let viewport = self
+            .viewport
+            .borrow()
+            .unwrap_or(Viewport::DEFAULT)
+            .with_size(width, height);
+        *self.viewport.borrow_mut() = Some(viewport);
         self.renderer
             .borrow_mut()
-            .set_viewport(width, height)
+            .set_viewport(viewport)
             .map_err(|error| error.to_string())
+    }
+
+    fn set_device_scale_factor(&self, value: f64) -> Result<(), String> {
+        self.ensure_open()?;
+        let device_scale_factor = DeviceScaleFactor::new(value)
+            .ok_or_else(|| "device scale factor must be a positive finite number".to_owned())?;
+        let mut viewport = self.viewport.borrow().unwrap_or(Viewport::DEFAULT);
+        viewport.device_scale_factor = device_scale_factor;
+        *self.viewport.borrow_mut() = Some(viewport);
+        self.renderer
+            .borrow_mut()
+            .set_viewport(viewport)
+            .map_err(|error| error.to_string())
+    }
+
+    fn device_scale_factor(&self) -> f64 {
+        self.viewport
+            .borrow()
+            .unwrap_or(Viewport::DEFAULT)
+            .device_scale_factor
+            .get()
     }
 
     fn render(&self, width: u32, height: u32) -> Result<RenderedFrame, String> {
@@ -2199,6 +2226,106 @@ mod tests {
             "720",
             "a local mount forgets the tab viewport height"
         );
+    }
+
+    #[test]
+    fn device_scale_factor_scales_render_and_screenshot() {
+        let context = Arc::new(ContextState::new(net::ValidIdentity::default()));
+        let tab = tab_with_html(
+            &context,
+            "https://scale.test/page",
+            "<html><body style='margin:0;background:#ff0000'></body></html>",
+        );
+        tab.set_device_scale_factor(2.0)
+            .expect("device scale factor");
+        tab.set_viewport(120, 90).expect("viewport");
+
+        assert_eq!(
+            tab.eval("window.devicePixelRatio".to_owned())
+                .expect("devicePixelRatio"),
+            "2",
+            "devicePixelRatio does not follow the tab scale factor"
+        );
+        assert_eq!(
+            tab.eval("matchMedia('(resolution: 2dppx)').matches".to_owned())
+                .expect("resolution media query"),
+            "true",
+            "the resolution media feature does not follow the tab scale factor"
+        );
+
+        let frame = tab.render(120, 90).expect("render");
+        assert_eq!((frame.width, frame.height), (240, 180));
+
+        let png = tab
+            .screenshot(ScreenshotRequest {
+                frame: 0,
+                width: 120,
+                height: 90,
+                clip: None,
+                format: ScreenshotFormat::Png,
+                omit_background: false,
+            })
+            .expect("screenshot");
+        assert_eq!(png_dimensions(&png), (240, 180));
+
+        let clipped = tab
+            .screenshot(ScreenshotRequest {
+                frame: 0,
+                width: 120,
+                height: 90,
+                clip: Some(ScreenshotClip {
+                    x: 10.0,
+                    y: 5.0,
+                    width: 20.0,
+                    height: 15.0,
+                }),
+                format: ScreenshotFormat::Png,
+                omit_background: false,
+            })
+            .expect("clipped screenshot");
+        assert_eq!(
+            png_dimensions(&clipped),
+            (40, 30),
+            "screenshot clips are CSS pixels, not device pixels"
+        );
+    }
+
+    #[test]
+    fn fractional_device_scale_factor_keeps_the_css_viewport() {
+        let context = Arc::new(ContextState::new(net::ValidIdentity::default()));
+        let tab = tab(&context, "https://fractional.test/page");
+        tab.set_viewport(801, 601).expect("viewport");
+        tab.set_device_scale_factor(1.25)
+            .expect("device scale factor");
+
+        assert_eq!(
+            tab.eval("matchMedia('(width: 801px)').matches".to_owned())
+                .expect("width media query"),
+            "true",
+            "the layout viewport drifted from the CSS size"
+        );
+        assert_eq!(
+            tab.eval("document.documentElement.getBoundingClientRect().width".to_owned())
+                .expect("root width"),
+            "801",
+            "the root box drifted from the CSS viewport width"
+        );
+
+        let frame = tab.render(801, 601).expect("render");
+        assert_eq!((frame.width, frame.height), (1001, 751));
+    }
+
+    #[test]
+    fn rejects_invalid_device_scale_factors() {
+        let context = Arc::new(ContextState::new(net::ValidIdentity::default()));
+        let tab = tab(&context, "https://scale.test/page");
+        for value in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(
+                tab.set_device_scale_factor(value).is_err(),
+                "accepted an invalid device scale factor: {value}"
+            );
+        }
+        assert_eq!(tab.device_scale_factor(), 1.0);
     }
 
     #[test]

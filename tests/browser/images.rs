@@ -265,6 +265,72 @@ fallback.srcset = '/four.png 2x';
     );
 }
 
+// https://html.spec.whatwg.org/multipage/images.html#selecting-an-image-source
+// https://drafts.csswg.org/cssom-view/#dom-window-devicepixelratio
+#[test]
+fn srcset_follows_the_tab_device_scale_factor_and_reselects_on_change() {
+    let page = "<!doctype html><body></body>";
+    let server = TestServer::start(
+        vec![
+            ("/", ok("text/html", page.as_bytes())),
+            ("/one.png", ok("image/png", PIXEL)),
+            ("/two.png", ok("image/png", PIXEL)),
+        ],
+        None,
+    );
+    let origin = server.address();
+    let (_fixture, mut client, session) =
+        open_page("tinybrowser-image-srcset-dsf", &format!("http://{origin}/"));
+
+    client
+        .call(
+            "Emulation.setDeviceMetricsOverride",
+            &json!({
+                "width": 800,
+                "height": 600,
+                "deviceScaleFactor": 2,
+                "mobile": false,
+            }),
+            Some(&session),
+        )
+        .expect("set device metrics");
+    evaluate(
+        &mut client,
+        &session,
+        "window.__current = '';\
+         const image = document.createElement('img');\
+         image.addEventListener('load', () => window.__current = image.currentSrc);\
+         image.srcset = '/one.png 1x, /two.png 2x';\
+         document.body.append(image);",
+    );
+    poll_until("the 2x candidate to load", || {
+        (evaluate(&mut client, &session, "window.__current") != json!("")).then_some(())
+    });
+    assert_eq!(
+        evaluate(&mut client, &session, "window.__current"),
+        json!(format!("http://{origin}/two.png")),
+        "the 2x candidate wins at a device pixel ratio of 2"
+    );
+
+    client
+        .call(
+            "Emulation.setDeviceMetricsOverride",
+            &json!({
+                "width": 800,
+                "height": 600,
+                "deviceScaleFactor": 1,
+                "mobile": false,
+            }),
+            Some(&session),
+        )
+        .expect("set device metrics at 1x");
+    poll_until("the reselected 1x candidate to load", || {
+        (evaluate(&mut client, &session, "window.__current")
+            == json!(format!("http://{origin}/one.png")))
+        .then_some(())
+    });
+}
+
 // https://html.spec.whatwg.org/multipage/images.html#updating-the-image-data
 #[test]
 fn a_stale_source_failure_does_not_fail_the_next_request() {

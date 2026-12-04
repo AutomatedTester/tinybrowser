@@ -62,11 +62,12 @@ impl ScenePainter {
         base: &mut blitz_dom::BaseDocument,
         width: u32,
         height: u32,
+        scale: f64,
         omit_background: bool,
     ) -> Result<RgbaImage, RenderError> {
         check_dims(width, height)?;
         self.painter.resize(width, height);
-        blitz_paint::paint_scene(&mut self.painter, base, 1.0, width, height, 0, 0);
+        blitz_paint::paint_scene(&mut self.painter, base, scale, width, height, 0, 0);
         Ok(convert(
             self.painter.pixmap(),
             width,
@@ -417,7 +418,7 @@ pub(crate) fn render_html(html: &str, width: u32, height: u32) -> Result<RgbaIma
     let document = blitz_html::HtmlDocument::from_html(html, config);
     let mut base: blitz_dom::BaseDocument = document.into();
     base.resolve(0.0);
-    paint(&mut base, width, height, false)
+    paint(&mut base, width, height, 1.0, false)
 }
 
 #[cfg(test)]
@@ -431,9 +432,10 @@ pub(crate) fn paint(
     base: &mut blitz_dom::BaseDocument,
     width: u32,
     height: u32,
+    scale: f64,
     omit_background: bool,
 ) -> Result<RgbaImage, RenderError> {
-    ScenePainter::new().paint(base, width, height, omit_background)
+    ScenePainter::new().paint(base, width, height, scale, omit_background)
 }
 
 fn convert(
@@ -592,7 +594,7 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        let image = paint(&mut base, 200, 120, false).expect("blitz render");
+        let image = paint(&mut base, 200, 120, 1.0, false).expect("blitz render");
         let middle = &image.data[((60 * 200 + 100) * 4) as usize..][..4];
         assert!(
             middle[2] > 200 && middle[3] == 255,
@@ -616,10 +618,12 @@ mod tests {
         let document = blitz_html::HtmlDocument::from_html(html, config);
         let mut base: blitz_dom::BaseDocument = document.into();
         base.resolve(0.0);
-        let fresh = paint(&mut base, 120, 80, false).expect("fresh render");
+        let fresh = paint(&mut base, 120, 80, 1.0, false).expect("fresh render");
         let mut reused = super::ScenePainter::new();
-        let first = reused.paint(&mut base, 120, 80, false).expect("first");
-        let second = reused.paint(&mut base, 120, 80, false).expect("second");
+        let first = reused.paint(&mut base, 120, 80, 1.0, false).expect("first");
+        let second = reused
+            .paint(&mut base, 120, 80, 1.0, false)
+            .expect("second");
         assert_eq!(fresh.data, first.data);
         assert_eq!(first.data, second.data);
     }

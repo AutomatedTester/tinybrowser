@@ -639,11 +639,9 @@ fn handle_command(engine: &mut Engine, command: Command) -> Handled {
             engine.remove_init_script(id);
             Handled::Reply(Reply::Unit(Ok(())))
         }
-        Command::SetViewport {
-            frame,
-            width,
-            height,
-        } => Handled::Reply(Reply::Unit(engine.set_viewport(frame, width, height))),
+        Command::SetViewport { frame, viewport } => {
+            Handled::Reply(Reply::Unit(engine.set_viewport(frame, viewport)))
+        }
         Command::SetIdentity { identity } => {
             engine.set_identity(*identity);
             Handled::Reply(Reply::Unit(Ok(())))

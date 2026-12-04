@@ -1054,6 +1054,154 @@ fn capture_screenshot_tall_clip_with_display_none_descendant() {
     assert_ne!(data, "");
 }
 
+#[test]
+fn device_metrics_override_scales_the_screenshot() {
+    let (_fixture, mut client) = start();
+    let created = client
+        .call("Target.createTarget", &json!({"url": "about:blank"}), None)
+        .expect("create");
+    let target_id = created["targetId"].as_str().expect("target id").to_owned();
+    let attached = client
+        .call(
+            "Target.attachToTarget",
+            &json!({"targetId": target_id, "flatten": true}),
+            None,
+        )
+        .expect("attach");
+    let session = attached["sessionId"].as_str().expect("session").to_owned();
+
+    client
+        .call("Page.enable", &json!({}), Some(&session))
+        .expect("page enable");
+    client
+        .call(
+            "Emulation.setDeviceMetricsOverride",
+            &json!({
+                "width": 320,
+                "height": 240,
+                "deviceScaleFactor": 2,
+                "mobile": false,
+            }),
+            Some(&session),
+        )
+        .expect("set device metrics");
+
+    let probe = client
+        .call(
+            "Runtime.evaluate",
+            &json!({
+                "expression": "JSON.stringify({width: innerWidth, height: innerHeight, ratio: devicePixelRatio, resolution: matchMedia('(resolution: 2dppx)').matches})",
+                "returnByValue": true,
+            }),
+            Some(&session),
+        )
+        .expect("evaluate");
+    assert_eq!(
+        probe["result"]["value"],
+        json!(r#"{"width":320,"height":240,"ratio":2,"resolution":true}"#)
+    );
+
+    let shot = client
+        .call("Page.captureScreenshot", &json!({}), Some(&session))
+        .expect("screenshot");
+    let data = shot["data"].as_str().expect("base64 png");
+    assert_eq!(png_dimensions(&base64_decode(data)), (640, 480));
+
+    let clipped = client
+        .call(
+            "Page.captureScreenshot",
+            &json!({"clip": {"x": 10, "y": 5, "width": 20, "height": 15}}),
+            Some(&session),
+        )
+        .expect("clipped screenshot");
+    let data = clipped["data"].as_str().expect("base64 png");
+    assert_eq!(
+        png_dimensions(&base64_decode(data)),
+        (40, 30),
+        "CDP clip rectangles stay in CSS pixels"
+    );
+
+    assert_device_metrics_survive_navigation(&mut client, &session);
+
+    client
+        .call(
+            "Emulation.clearDeviceMetricsOverride",
+            &json!({}),
+            Some(&session),
+        )
+        .expect("clear device metrics");
+    let restored = client
+        .call(
+            "Runtime.evaluate",
+            &json!({
+                "expression": "JSON.stringify({width: innerWidth, height: innerHeight, ratio: devicePixelRatio})",
+                "returnByValue": true,
+            }),
+            Some(&session),
+        )
+        .expect("evaluate after clear");
+    assert_eq!(
+        restored["result"]["value"],
+        json!(r#"{"width":800,"height":600,"ratio":1}"#)
+    );
+}
+
+fn assert_device_metrics_survive_navigation(client: &mut cdp::Client, session: &str) {
+    navigate_and_wait_load(
+        client,
+        session,
+        "data:text/html,<title>scaled after navigation</title>",
+    );
+    let probe = client
+        .call(
+            "Runtime.evaluate",
+            &json!({
+                "expression": "JSON.stringify({width: innerWidth, ratio: devicePixelRatio})",
+                "returnByValue": true,
+            }),
+            Some(session),
+        )
+        .expect("evaluate after navigation");
+    assert_eq!(
+        probe["result"]["value"],
+        json!(r#"{"width":320,"ratio":2}"#),
+        "the device metrics override must survive a navigation"
+    );
+}
+
+fn png_dimensions(png: &[u8]) -> (u32, u32) {
+    assert!(png.len() >= 24, "a truncated PNG");
+    (
+        u32::from_be_bytes(png[16..20].try_into().expect("four bytes")),
+        u32::from_be_bytes(png[20..24].try_into().expect("four bytes")),
+    )
+}
+
+fn base64_decode(input: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u8;
+    for byte in input.bytes() {
+        let val = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' | b'\n' | b'\r' | b' ' => continue,
+            other => panic!("invalid base64 byte: {other}"),
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(u8::try_from(buf >> bits).expect("six bits fit in a byte"));
+            buf &= (1 << bits) - 1;
+        }
+    }
+    out
+}
+
 fn navigate_and_wait_load(client: &mut cdp::Client, session: &str, url: &str) {
     client
         .call("Page.navigate", &json!({"url": url}), Some(session))

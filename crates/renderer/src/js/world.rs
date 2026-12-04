@@ -1151,7 +1151,7 @@ pub(crate) struct WindowData {
     pub(crate) init_scripts: Rc<RefCell<Vec<(u64, String)>>>,
     // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-addBinding
     pub(crate) bindings: Rc<RefCell<Vec<String>>>,
-    pub(crate) viewport_size: Cell<(u32, u32)>,
+    pub(crate) viewport: Cell<crate::protocol::Viewport>,
     pub(crate) frame_host: Option<FrameHost>,
     // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-evaluate — replies live outside the realm: a document.open() step replaces it mid-evaluation.
     pub(crate) evaluation_replies: Rc<RefCell<HashMap<String, String>>>,
@@ -1608,7 +1608,7 @@ impl World {
             own_window: None,
             init_scripts,
             bindings,
-            viewport_size: Cell::new(crate::engine::DEFAULT_VIEWPORT),
+            viewport: Cell::new(crate::engine::DEFAULT_VIEWPORT),
             frame_host: None,
             evaluation_replies: Rc::new(RefCell::new(HashMap::new())),
             events: EventTargetState::default(),

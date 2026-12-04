@@ -431,6 +431,8 @@ export interface RawTab extends Partial<Disposable> {
   setUserAgent(value?: string): void;
   userAgent(): string;
   setViewport(width: number, height: number): void;
+  setDeviceScaleFactor(value: number): void;
+  deviceScaleFactor(): number;
   render(width: number, height: number): RenderedFrame;
   step(): bigint | undefined;
   events(): FrameEvent[];

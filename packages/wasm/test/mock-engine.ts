@@ -422,6 +422,12 @@ export class MockTab implements RawTab {
 
   setViewport(_width: number, _height: number): void {}
 
+  setDeviceScaleFactor(_value: number): void {}
+
+  deviceScaleFactor(): number {
+    return 1;
+  }
+
   render(width: number, height: number): RenderedFrame {
     this.state.renderCalls += 1;
     return {

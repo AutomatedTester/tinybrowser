@@ -6,6 +6,7 @@ it (#239).
 
 | Concept | Owner | Other layers take |
 | --- | --- | --- |
+| CSS viewport and device scale factor | `renderer::protocol::Viewport` (`crates/dom/src/protocol.rs`) | the type and `DeviceScaleFactor`; never a second DPR |
 | Browsing-context names | `renderer::protocol::ContextName` | `Option<ContextName>`; `""` is not a name |
 | Target names and keywords | `renderer::protocol::TargetName` | the type; never a `_self`/`_blank` spelling |
 | Serialized origins | `net::SerializedOrigin` | `Origin`/`Site` after parsing |

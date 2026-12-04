@@ -875,7 +875,7 @@ describe("driver lifecycle", () => {
   });
 });
 
-describe("driver 0.7.0 surface", () => {
+describe("driver 0.8.0 surface", () => {
   const handle: NodeHandle = {
     frame: 0n,
     node: 7n,

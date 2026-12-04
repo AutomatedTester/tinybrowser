@@ -155,8 +155,8 @@ impl EmbeddedRenderer {
         self.engine.render_frame(FrameId::MAIN, request)
     }
 
-    pub fn set_viewport(&mut self, width: u32, height: u32) -> Result<(), TabError> {
-        self.engine.set_viewport(FrameId::MAIN, width, height)
+    pub fn set_viewport(&mut self, viewport: crate::Viewport) -> Result<(), TabError> {
+        self.engine.set_viewport(FrameId::MAIN, viewport)
     }
 
     pub fn set_identity(&mut self, identity: net::ValidIdentity) {

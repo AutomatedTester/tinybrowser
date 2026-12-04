@@ -80,8 +80,7 @@ pub enum Command {
     },
     SetViewport {
         frame: FrameId,
-        width: u32,
-        height: u32,
+        viewport: renderer::Viewport,
     },
     // https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setUserAgentOverride
     SetIdentity {

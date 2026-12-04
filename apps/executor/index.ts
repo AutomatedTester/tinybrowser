@@ -176,6 +176,9 @@ const tabSummarySchema = object({
 const viewportSchema = object({
   width: number(),
   height: number(),
+  deviceScaleFactor: number({
+    description: "Device pixels per CSS pixel. Defaults to 1.",
+  }).optional(),
 });
 
 const headerSchema = object({
@@ -505,7 +508,11 @@ interface ProfileInput {
   readonly label?: string | undefined;
   readonly userAgent?: string | undefined;
   readonly viewport?:
-    | { readonly width: number; readonly height: number }
+    | {
+        readonly width: number;
+        readonly height: number;
+        readonly deviceScaleFactor?: number | undefined;
+      }
     | undefined;
   readonly extraHeaders?:
     | readonly { readonly name: string; readonly value: string }[]
@@ -526,6 +533,9 @@ function toProfile(input: ProfileInput | undefined): SessionProfile {
           viewport: {
             width: input.viewport.width,
             height: input.viewport.height,
+            ...(input.viewport.deviceScaleFactor === undefined
+              ? {}
+              : { deviceScaleFactor: input.viewport.deviceScaleFactor }),
           },
         }),
     ...(input.extraHeaders === undefined

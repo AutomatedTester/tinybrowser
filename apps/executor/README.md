@@ -86,7 +86,7 @@ applies it before work starts:
 | Field | Effect |
 | --- | --- |
 | `userAgent` | Passed to `createContext({ userAgent })` |
-| `viewport` | Applied with `tab.setViewport`; defaults to 1280x800 |
+| `viewport` | `width`, `height`, and optional `deviceScaleFactor` (device pixels per CSS pixel, default 1); applied with `tab.setViewport` and `tab.setDeviceScaleFactor`; defaults to 1280x800 |
 | `extraHeaders` | Applied with `tab.setExtraHeaders` |
 | `blockedUrls` | Applied with `tab.setBlockedUrls` |
 | `initScripts` | Registered with `context.addInitScript` |

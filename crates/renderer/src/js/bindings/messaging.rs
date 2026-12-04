@@ -851,8 +851,8 @@ fn frame_viewport_size(ctx: Ctx<'_>, frame: f64) -> Vec<f64> {
     let Ok(Some(target)) = same_origin_frame(&ctx, frame) else {
         return vec![0.0, 0.0];
     };
-    let (width, height) = target.borrow().win().viewport_size.get();
-    vec![f64::from(width), f64::from(height)]
+    let viewport = target.borrow().win().viewport.get();
+    vec![f64::from(viewport.width), f64::from(viewport.height)]
 }
 
 // https://drafts.csswg.org/cssom-view/#dom-visualviewport-pageleft

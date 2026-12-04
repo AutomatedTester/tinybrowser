@@ -678,6 +678,7 @@ class FakeTab implements RawTab {
   #pointerX = 0;
   #pointerY = 0;
   viewport: { width: number; height: number } | null = null;
+  deviceScaleFactorValue = 1;
 
   constructor(state: FakeState, url: string, html: string) {
     this.#state = state;
@@ -859,6 +860,14 @@ class FakeTab implements RawTab {
     this.viewport = { width, height };
     this.#document.defaultView.innerWidth = width;
     this.#document.defaultView.innerHeight = height;
+  }
+
+  setDeviceScaleFactor(value: number): void {
+    this.deviceScaleFactorValue = value;
+  }
+
+  deviceScaleFactor(): number {
+    return this.deviceScaleFactorValue;
   }
 
   render(width: number, height: number): RenderedFrame {
@@ -1572,6 +1581,21 @@ describe("playwright browser lifecycle", () => {
     await page.setViewportSize({ width: 800, height: 600 });
     expect(page.viewportSize()).toEqual({ width: 800, height: 600 });
     expect(state.tabs[0]?.viewport).toEqual({ width: 800, height: 600 });
+  });
+
+  test("applies the context device scale factor to new pages", async () => {
+    const { playwright, state } = await createFakeBrowser();
+    const page = await playwright.newPage({ deviceScaleFactor: 2 });
+    expect(page.viewportSize()).toEqual({ width: 1280, height: 720 });
+    expect(state.tabs[0]?.deviceScaleFactorValue).toBe(2);
+
+    await page.setViewportSize({ width: 800, height: 600 });
+    expect(state.tabs[0]?.deviceScaleFactorValue).toBe(2);
+
+    await expect(
+      playwright.newPage({ deviceScaleFactor: 0 }),
+    ).rejects.toThrow(/deviceScaleFactor/);
+
   });
 
   test("honors null and custom default viewports", async () => {

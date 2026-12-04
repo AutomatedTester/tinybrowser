@@ -438,13 +438,83 @@ pub struct PolicyContainer {
     pub cross_origin_isolated: bool,
 }
 
+// https://drafts.csswg.org/cssom-view/#dom-window-devicepixelratio
+#[derive(Clone, Copy, Debug, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct DeviceScaleFactor(f64);
+
+impl DeviceScaleFactor {
+    pub const DEFAULT: Self = Self(1.0);
+
+    #[must_use]
+    pub fn new(value: f64) -> Option<Self> {
+        (value.is_finite() && value > 0.0).then_some(Self(value))
+    }
+
+    #[must_use]
+    pub fn get(self) -> f64 {
+        self.0
+    }
+}
+
+impl Default for DeviceScaleFactor {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Viewport {
+    pub width: u32,
+    pub height: u32,
+    pub device_scale_factor: DeviceScaleFactor,
+}
+
+impl Viewport {
+    pub const DEFAULT: Self = Self {
+        width: 800,
+        height: 600,
+        device_scale_factor: DeviceScaleFactor::DEFAULT,
+    };
+
+    #[must_use]
+    pub const fn new(width: u32, height: u32, device_scale_factor: DeviceScaleFactor) -> Self {
+        Self {
+            width,
+            height,
+            device_scale_factor,
+        }
+    }
+
+    #[must_use]
+    pub const fn with_size(self, width: u32, height: u32) -> Self {
+        Self {
+            width,
+            height,
+            ..self
+        }
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:ui/gfx/geometry/size_conversions.h
+    #[must_use]
+    pub fn physical_size(self) -> (u32, u32) {
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "the product saturates to the u32 device-pixel cap"
+        )]
+        let scaled = |side: u32| (f64::from(side) * self.device_scale_factor.get()).round() as u32;
+        (scaled(self.width), scaled(self.height))
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ResponseHead {
     pub url: Url,
     // https://fetch.spec.whatwg.org/#concept-header-list-get-decode-split
     pub content_type: Option<String>,
     pub history: HistorySnapshot,
-    pub viewport: Option<(u32, u32)>,
+    pub viewport: Option<Viewport>,
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-addScriptToEvaluateOnNewDocument
     pub init_scripts: Vec<(u64, String)>,
     // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-addBinding
@@ -1753,5 +1823,63 @@ mod history_snapshot_tests {
         };
         snapshot.apply("{}".to_owned(), HistoryHandling::Replace);
         assert_eq!((snapshot.length, snapshot.index), (4, 2));
+    }
+}
+
+#[cfg(test)]
+mod viewport_tests {
+    use super::{DeviceScaleFactor, Viewport};
+
+    #[test]
+    fn physical_size_rounds_each_side_like_chromium() {
+        let viewport = Viewport::new(
+            801,
+            601,
+            DeviceScaleFactor::new(1.25).expect("a positive factor"),
+        );
+        assert_eq!(
+            viewport.physical_size(),
+            (1001, 751),
+            "physical_size must round each side independently"
+        );
+
+        let half = Viewport::new(
+            3,
+            5,
+            DeviceScaleFactor::new(1.5).expect("a positive factor"),
+        );
+        assert_eq!(
+            half.physical_size(),
+            (5, 8),
+            "physical_size must round halves away from zero"
+        );
+    }
+
+    #[test]
+    fn device_scale_factor_rejects_values_outside_the_domain() {
+        for value in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(
+                DeviceScaleFactor::new(value).is_none(),
+                "accepted an invalid device scale factor: {value}"
+            );
+        }
+        assert_eq!(DeviceScaleFactor::DEFAULT.get(), 1.0);
+    }
+
+    #[test]
+    fn with_size_preserves_the_device_scale_factor() {
+        let scale = DeviceScaleFactor::new(2.0).expect("a positive factor");
+        let viewport = Viewport::new(1024, 768, scale)
+            .with_size(640, 480)
+            .with_size(320, 240);
+        assert_eq!(
+            (viewport.width, viewport.height),
+            (320, 240),
+            "with_size must replace both CSS sides"
+        );
+        assert_eq!(
+            viewport.device_scale_factor, scale,
+            "with_size must preserve the device scale factor"
+        );
     }
 }

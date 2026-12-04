@@ -6,9 +6,9 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use browser::{
     AxNode, AxPropertyValue, AxTreeOptions, BrowserHandle, CookieFilter, CookieRecord,
-    CookieSameSite, DEFAULT_VIEWPORT, DirectCookie, DomNode, DomReply, DomRequest, FrameId,
-    FrameInfo, RemoteValue, ScreenshotFormat, ScreenshotRequest, TabError, TabEvent, TabHandle,
-    TabId, UserContextId,
+    CookieSameSite, DEFAULT_VIEWPORT, DeviceScaleFactor, DirectCookie, DomNode, DomReply,
+    DomRequest, FrameId, FrameInfo, RemoteValue, ScreenshotFormat, ScreenshotRequest, TabError,
+    TabEvent, TabHandle, TabId, UserContextId, Viewport,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -964,16 +964,16 @@ async fn frame_tree(tab: &TabHandle, with_resources: bool) -> Result<Value, Disp
 }
 
 async fn layout_metrics(tab: &TabHandle) -> Result<Value, DispatchError> {
-    let (width, height) = tab
-        .viewport_size()
+    let viewport = tab
+        .viewport()
         .await
         .map_err(|error| DispatchError::Failed(error.to_string()))?;
     let (content_width, content_height) = tab
         .content_size()
         .await
         .map_err(|error| DispatchError::Failed(error.to_string()))?;
-    let width = f64::from(width);
-    let height = f64::from(height);
+    let width = f64::from(viewport.width);
+    let height = f64::from(viewport.height);
     let content_width = f64::from(content_width);
     let content_height = f64::from(content_height);
     Ok(json!({
@@ -1212,24 +1212,22 @@ async fn set_device_metrics(
             "mobile emulation is not supported".into(),
         ));
     }
-    if params
-        .device_scale_factor
-        .is_some_and(|scale| (scale - 1.0).abs() > f64::EPSILON)
-    {
-        return Err(DispatchError::Failed(
-            "device scale factors other than 1 are not supported".into(),
-        ));
-    }
+    let device_scale_factor = match params.device_scale_factor {
+        None | Some(0.0) => DeviceScaleFactor::DEFAULT,
+        Some(value) => DeviceScaleFactor::new(value).ok_or_else(|| {
+            DispatchError::Failed("deviceScaleFactor must be a positive number".into())
+        })?,
+    };
     if f64::from(width) > MAX_SCREENSHOT_DIM || f64::from(height) > MAX_SCREENSHOT_DIM {
         return Err(DispatchError::Failed(format!(
             "viewport exceeds the {MAX_SCREENSHOT_DIM} pixel cap"
         )));
     }
-    set_viewport(tab, width, height).await
+    set_viewport(tab, Viewport::new(width, height, device_scale_factor)).await
 }
 
 async fn clear_device_metrics(tab: &TabHandle) -> Result<Value, DispatchError> {
-    set_viewport(tab, DEFAULT_VIEWPORT.0, DEFAULT_VIEWPORT.1).await
+    set_viewport(tab, DEFAULT_VIEWPORT).await
 }
 
 // https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setUserAgentOverride
@@ -1346,8 +1344,8 @@ fn set_geolocation_override(params: RawParams<'_>) -> Result<Value, DispatchErro
     Ok(json!({}))
 }
 
-async fn set_viewport(tab: &TabHandle, width: u32, height: u32) -> Result<Value, DispatchError> {
-    tab.set_viewport(width, height)
+async fn set_viewport(tab: &TabHandle, viewport: Viewport) -> Result<Value, DispatchError> {
+    tab.set_viewport(viewport)
         .await
         .map_err(|error| DispatchError::Failed(error.to_string()))?;
     Ok(json!({}))
@@ -2325,12 +2323,18 @@ pub(crate) async fn capture_screenshot(
         }
     };
     let clip = params.clip;
-    let viewport_width = capture_side(clip.map_or(f64::from(DEFAULT_VIEWPORT.0), |clip| {
-        f64::from(clip.x + clip.width)
-    }));
-    let viewport_height = capture_side(clip.map_or(f64::from(DEFAULT_VIEWPORT.1), |clip| {
-        f64::from(clip.y + clip.height)
-    }));
+    let (viewport_width, viewport_height) = if let Some(clip) = clip {
+        (
+            capture_side(f64::from(clip.x + clip.width)),
+            capture_side(f64::from(clip.y + clip.height)),
+        )
+    } else {
+        let viewport = tab
+            .viewport()
+            .await
+            .map_err(|error| DispatchError::Failed(error.to_string()))?;
+        (viewport.width, viewport.height)
+    };
     let request = ScreenshotRequest {
         viewport_width,
         viewport_height,

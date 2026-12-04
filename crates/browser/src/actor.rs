@@ -178,8 +178,7 @@ enum Command {
     },
     SetViewport {
         frame: FrameId,
-        width: u32,
-        height: u32,
+        viewport: renderer::Viewport,
         reply: ReplySender<()>,
     },
     SetIdentity {
@@ -190,8 +189,8 @@ enum Command {
         headers: Vec<(String, String)>,
         reply: ReplySender<()>,
     },
-    ViewportSize {
-        reply: ReplySender<(u32, u32)>,
+    Viewport {
+        reply: ReplySender<renderer::Viewport>,
     },
     ContentSize {
         frame: FrameId,
@@ -417,8 +416,8 @@ impl TabHandle {
         .await
     }
 
-    pub async fn viewport_size(&self) -> Result<(u32, u32), TabError> {
-        self.ask(|reply| Command::ViewportSize { reply }).await
+    pub async fn viewport(&self) -> Result<renderer::Viewport, TabError> {
+        self.ask(|reply| Command::Viewport { reply }).await
     }
 
     // https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-auxiliary-browsing-context
@@ -460,11 +459,10 @@ impl TabHandle {
         .await
     }
 
-    pub async fn set_viewport(&self, width: u32, height: u32) -> Result<(), TabError> {
+    pub async fn set_viewport(&self, viewport: renderer::Viewport) -> Result<(), TabError> {
         self.ask(|reply| Command::SetViewport {
             frame: FrameId::MAIN,
-            width,
-            height,
+            viewport,
             reply,
         })
         .await
@@ -812,7 +810,7 @@ struct Tab {
     events_rx: Option<mpsc::Receiver<RendererWake>>,
     document_url: Url,
     // https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setDeviceMetricsOverride — override is tab state and outlives the CDP session, unlike Chromium
-    viewport: (u32, u32),
+    viewport: renderer::Viewport,
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-addScriptToEvaluateOnNewDocument
     init_scripts: Vec<(u64, String)>,
     // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-addBinding
@@ -2211,7 +2209,7 @@ impl Command {
             Command::AdoptRenderer { reply, .. } => reply.is_closed(),
             Command::Execute { reply, .. } => reply.is_closed(),
             Command::AddInitScript { reply, .. } => reply.is_closed(),
-            Command::ViewportSize { reply } => reply.is_closed(),
+            Command::Viewport { reply } => reply.is_closed(),
             Command::ContentSize { reply, .. } => reply.is_closed(),
             Command::Dom { reply, .. } => reply.is_closed(),
             Command::Screenshot { reply, .. } => reply.is_closed(),
@@ -2251,17 +2249,16 @@ impl Command {
             }
             Command::SetViewport {
                 frame,
-                width,
-                height,
+                viewport,
                 reply,
-            } => answer(reply, set_viewport(tab, frame, width, height).await),
+            } => answer(reply, set_viewport(tab, frame, viewport).await),
             Command::SetIdentity { identity, reply } => {
                 answer(reply, set_identity(tab, identity.map(|value| *value)).await);
             }
             Command::SetExtraHeaders { headers, reply } => {
                 answer(reply, set_extra_headers(tab, &headers));
             }
-            Command::ViewportSize { reply } => answer(reply, Ok(tab.viewport)),
+            Command::Viewport { reply } => answer(reply, Ok(tab.viewport)),
             Command::ContentSize { frame, reply } => answer(
                 reply,
                 tab.renderer_request(RendererCommand::ContentSize { frame })
@@ -2458,19 +2455,14 @@ async fn add_binding(tab: &mut Tab, name: String, run_immediately: bool) -> Resu
 async fn set_viewport(
     tab: &mut Tab,
     frame: FrameId,
-    width: u32,
-    height: u32,
+    viewport: renderer::Viewport,
 ) -> Result<(), TabError> {
     let result = tab
-        .renderer_request(RendererCommand::SetViewport {
-            frame,
-            width,
-            height,
-        })
+        .renderer_request(RendererCommand::SetViewport { frame, viewport })
         .await
         .and_then(reply_unit);
     if result.is_ok() {
-        tab.viewport = (width, height);
+        tab.viewport = viewport;
     }
     result
 }

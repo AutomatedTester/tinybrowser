@@ -34,7 +34,10 @@ const migrationOne = await Bun.file(
 const migrationTwo = await Bun.file(
   new URL("../migrations/0002_profiles_and_artifacts.sql", import.meta.url),
 ).text();
-const migrationSql = `${migrationOne}\n${migrationTwo}`;
+const migrationThree = await Bun.file(
+  new URL("../migrations/0003_device_scale_factor.sql", import.meta.url),
+).text();
+const migrationSql = `${migrationOne}\n${migrationTwo}\n${migrationThree}`;
 
 function toBinding(value: SqlValue): string | number | null | Uint8Array {
   return value instanceof ArrayBuffer ? new Uint8Array(value) : value;
@@ -188,7 +191,7 @@ function profileFixture(): SessionProfile {
   return {
     label: "Login flow",
     userAgent: "TinyProfile/1.0",
-    viewport: { width: 1024, height: 768 },
+    viewport: { width: 1024, height: 768, deviceScaleFactor: 2 },
     extraHeaders: [{ name: "X-Test", value: "yes" }],
     blockedUrls: ["https://ads.example/*"],
     initScripts: ["window.__init = true;"],
@@ -233,7 +236,7 @@ describe("store", () => {
     db.close();
   });
 
-  test("applies both migrations to real SQLite", () => {
+  test("applies all migrations to real SQLite", () => {
     const tables = db
       .prepare(
         "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'tb_%' ORDER BY name",
@@ -276,6 +279,7 @@ describe("store", () => {
       "label",
       "viewport_width",
       "viewport_height",
+      "device_scale_factor",
       "extra_headers_json",
       "blocked_urls_json",
       "init_scripts_json",
@@ -594,7 +598,7 @@ describe("store", () => {
     expect(merged.profile).toEqual({
       ...profileFixture(),
       label: "Renamed",
-      viewport: { width: 1280, height: 720 },
+      viewport: { width: 1280, height: 720, deviceScaleFactor: 2 },
     });
 
     saveSessionState(sql, {
@@ -636,6 +640,16 @@ describe("store", () => {
     ).toThrow(/viewport height/);
     expect(() =>
       configureSession(sql, "bad", {
+        viewport: { width: 800, height: 600, deviceScaleFactor: 0 },
+      }),
+    ).toThrow(/device scale factor/);
+    expect(() =>
+      configureSession(sql, "bad", {
+        viewport: { width: 800, height: 600, deviceScaleFactor: Number.NaN },
+      }),
+    ).toThrow(/device scale factor/);
+    expect(() =>
+      configureSession(sql, "bad", {
         extraHeaders: [{ name: "   ", value: "x" }],
       }),
     ).toThrow(/header name/);
@@ -657,7 +671,7 @@ describe("store", () => {
     });
     configureSession(sql, "source", {
       label: "Source",
-      viewport: { width: 900, height: 700 },
+      viewport: { width: 900, height: 700, deviceScaleFactor: 2 },
       extraHeaders: [{ name: "X-Clone", value: "1" }],
       blockedUrls: ["https://blocked.example/*"],
       initScripts: ["window.__clone = 1;"],
@@ -670,7 +684,7 @@ describe("store", () => {
     expect(cloned.profile).toEqual({
       label: "Source",
       userAgent: "TinyClone/1.0",
-      viewport: { width: 900, height: 700 },
+      viewport: { width: 900, height: 700, deviceScaleFactor: 2 },
       extraHeaders: [{ name: "X-Clone", value: "1" }],
       blockedUrls: ["https://blocked.example/*"],
       initScripts: ["window.__clone = 1;"],

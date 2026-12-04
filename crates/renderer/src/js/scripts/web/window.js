@@ -55,7 +55,7 @@
 
   // https://drafts.csswg.org/cssom-view/#dom-window-devicepixelratio
   Object.defineProperty(globalThis, 'devicePixelRatio', {
-    get() { return 1; },
+    get() { return host.__tb_device_pixel_ratio(); },
     enumerable: true, configurable: true,
   });
   // https://drafts.csswg.org/cssom-view/#dom-window-screenx

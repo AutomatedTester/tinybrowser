@@ -56,6 +56,15 @@ const DEFAULT_TIMEOUT_MS = 30_000;
 const DEFAULT_NAVIGATION_TIMEOUT_MS = 30_000;
 const DEFAULT_TEST_ID_ATTRIBUTE = "data-testid";
 const DEFAULT_VIEWPORT: ViewportSize = { width: 1280, height: 720 };
+const DEFAULT_DEVICE_SCALE_FACTOR = 1;
+
+function validateDeviceScaleFactor(value: number): number {
+  if (!Number.isFinite(value) || value <= 0) {
+    throw new PlaywrightError("deviceScaleFactor must be a positive number");
+  }
+  return value;
+}
+
 const AUTO_WAIT_INTERVAL_MS = 25;
 const SETTLE_INTERVAL_MS = 10;
 const EVALUATE_POLL_INTERVAL_MS = 10;
@@ -175,6 +184,7 @@ export interface PlaywrightContextOptions {
   userAgent?: string;
   storageState?: StorageState;
   viewport?: ViewportSize | null;
+  deviceScaleFactor?: number;
 }
 
 export interface PlaywrightGotoOptions {
@@ -1441,12 +1451,17 @@ export class PlaywrightBrowser {
         : options.viewport === null
           ? null
           : { ...options.viewport };
+    const deviceScaleFactor =
+      options.deviceScaleFactor === undefined
+        ? DEFAULT_DEVICE_SCALE_FACTOR
+        : validateDeviceScaleFactor(options.deviceScaleFactor);
     let context: PlaywrightContext;
     context = new PlaywrightContext(this.raw.createContext(createOptions), {
       defaultTimeoutMs: this.#defaultTimeoutMs,
       defaultNavigationTimeoutMs: this.#defaultNavigationTimeoutMs,
       testIdAttribute: this.#testIdAttribute,
       viewport,
+      deviceScaleFactor,
       closeWhenEmpty,
       onClose: () => {
         this.#contexts.delete(context);
@@ -1476,6 +1491,7 @@ export class PlaywrightContext extends Emitter<ContextEventMap> {
   readonly #defaultNavigationTimeoutMs: number;
   readonly #testIdAttribute: string;
   readonly #viewport: ViewportSize | null;
+  readonly #deviceScaleFactor: number;
   readonly #closeWhenEmpty: boolean;
   readonly #onClose: () => void;
   readonly #readFile: ((path: string) => Promise<string>) | undefined;
@@ -1491,6 +1507,7 @@ export class PlaywrightContext extends Emitter<ContextEventMap> {
       defaultNavigationTimeoutMs: number;
       testIdAttribute: string;
       viewport: ViewportSize | null;
+      deviceScaleFactor: number;
       closeWhenEmpty: boolean;
       onClose: () => void;
       readFile?: (path: string) => Promise<string>;
@@ -1502,6 +1519,7 @@ export class PlaywrightContext extends Emitter<ContextEventMap> {
     this.#defaultNavigationTimeoutMs = init.defaultNavigationTimeoutMs;
     this.#testIdAttribute = init.testIdAttribute;
     this.#viewport = init.viewport === null ? null : { ...init.viewport };
+    this.#deviceScaleFactor = init.deviceScaleFactor;
     this.#closeWhenEmpty = init.closeWhenEmpty;
     this.#onClose = init.onClose;
     this.#readFile = init.readFile;
@@ -1697,6 +1715,7 @@ export class PlaywrightContext extends Emitter<ContextEventMap> {
   }
 
   #createPage(rawTab: BrowserTab, opener: PlaywrightPage | null): PlaywrightPage {
+    rawTab.setDeviceScaleFactor(this.#deviceScaleFactor);
     if (this.#viewport !== null) {
       rawTab.setViewport(this.#viewport.width, this.#viewport.height);
     }

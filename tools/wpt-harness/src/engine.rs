@@ -439,10 +439,10 @@ fn settle_reftest(
 }
 
 fn screenshot_request() -> renderer::ScreenshotRequest {
-    let (width, height) = renderer::DEFAULT_VIEWPORT;
+    let viewport = renderer::DEFAULT_VIEWPORT;
     renderer::ScreenshotRequest {
-        viewport_width: width,
-        viewport_height: height,
+        viewport_width: viewport.width,
+        viewport_height: viewport.height,
         clip: None,
         format: renderer::ScreenshotFormat::Png,
         omit_background: false,

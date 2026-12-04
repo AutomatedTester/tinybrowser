@@ -44,10 +44,16 @@ export interface SessionProfileHeader {
   readonly value: string;
 }
 
+export interface SessionViewport {
+  readonly width: number;
+  readonly height: number;
+  readonly deviceScaleFactor?: number;
+}
+
 export interface SessionProfile {
   readonly label?: string;
   readonly userAgent?: string;
-  readonly viewport?: { readonly width: number; readonly height: number };
+  readonly viewport?: SessionViewport;
   readonly extraHeaders?: ReadonlyArray<SessionProfileHeader>;
   readonly blockedUrls?: readonly string[];
   readonly initScripts?: readonly string[];
@@ -132,6 +138,7 @@ interface SessionRow extends SqlRow {
   readonly label: string | null;
   readonly viewport_width: number | null;
   readonly viewport_height: number | null;
+  readonly device_scale_factor: number | null;
   readonly extra_headers_json: string | null;
   readonly blocked_urls_json: string | null;
   readonly init_scripts_json: string | null;
@@ -317,6 +324,9 @@ function sessionProfile(row: SessionRow): SessionProfile {
           viewport: {
             width: Number(row.viewport_width),
             height: Number(row.viewport_height),
+            ...(row.device_scale_factor === null
+              ? {}
+              : { deviceScaleFactor: Number(row.device_scale_factor) }),
           },
         }
       : {}),
@@ -361,7 +371,7 @@ function readSession(
 ): StoredSession | undefined {
   const rows = sql
     .exec<SessionRow>(
-      "SELECT id, user_agent, label, viewport_width, viewport_height, extra_headers_json, blocked_urls_json, init_scripts_json, dialog_policy, created_at, updated_at FROM tb_sessions WHERE id = ?",
+      "SELECT id, user_agent, label, viewport_width, viewport_height, device_scale_factor, extra_headers_json, blocked_urls_json, init_scripts_json, dialog_policy, created_at, updated_at FROM tb_sessions WHERE id = ?",
       sessionId,
     )
     .toArray();
@@ -842,10 +852,10 @@ export interface CloneSessionOptions {
   readonly overwrite?: boolean;
 }
 
-function validateViewport(viewport: {
-  readonly width: number;
-  readonly height: number;
-}): { readonly width: number; readonly height: number } {
+function validateViewport(
+  viewport: SessionViewport,
+  previousDeviceScaleFactor: number | undefined,
+): SessionViewport {
   if (
     !Number.isInteger(viewport.width) ||
     viewport.width < 1 ||
@@ -864,7 +874,21 @@ function validateViewport(viewport: {
       `viewport height must be an integer between 1 and ${MAX_VIEWPORT_DIMENSION}, got ${viewport.height}`,
     );
   }
-  return { width: viewport.width, height: viewport.height };
+  const deviceScaleFactor =
+    viewport.deviceScaleFactor ?? previousDeviceScaleFactor;
+  if (
+    deviceScaleFactor !== undefined &&
+    (!Number.isFinite(deviceScaleFactor) || deviceScaleFactor <= 0)
+  ) {
+    throw new Error(
+      `viewport device scale factor must be a positive number, got ${deviceScaleFactor}`,
+    );
+  }
+  return {
+    width: viewport.width,
+    height: viewport.height,
+    ...(deviceScaleFactor === undefined ? {} : { deviceScaleFactor }),
+  };
 }
 
 function validateHeaders(
@@ -885,7 +909,7 @@ function mergeProfile(
   const profile: {
     label?: string;
     userAgent?: string;
-    viewport?: { readonly width: number; readonly height: number };
+    viewport?: SessionViewport;
     extraHeaders?: ReadonlyArray<SessionProfileHeader>;
     blockedUrls?: readonly string[];
     initScripts?: readonly string[];
@@ -899,7 +923,10 @@ function mergeProfile(
   const viewport =
     input.viewport === undefined
       ? existing?.viewport
-      : validateViewport(input.viewport);
+      : validateViewport(
+          input.viewport,
+          existing?.viewport?.deviceScaleFactor,
+        );
   if (viewport !== undefined) profile.viewport = viewport;
   const extraHeaders =
     input.extraHeaders === undefined
@@ -925,6 +952,7 @@ interface ProfileColumns {
   readonly label: string | null;
   readonly viewportWidth: number | null;
   readonly viewportHeight: number | null;
+  readonly deviceScaleFactor: number | null;
   readonly extraHeadersJson: string | null;
   readonly blockedUrlsJson: string | null;
   readonly initScriptsJson: string | null;
@@ -937,6 +965,7 @@ function profileColumns(profile: SessionProfile): ProfileColumns {
     label: profile.label ?? null,
     viewportWidth: profile.viewport?.width ?? null,
     viewportHeight: profile.viewport?.height ?? null,
+    deviceScaleFactor: profile.viewport?.deviceScaleFactor ?? null,
     extraHeadersJson:
       profile.extraHeaders === undefined
         ? null
@@ -962,7 +991,7 @@ export function listSessions(
     : 50;
   return sql
     .exec<SessionSummaryRow>(
-      "SELECT s.id, s.user_agent, s.label, s.viewport_width, s.viewport_height, s.extra_headers_json, s.blocked_urls_json, s.init_scripts_json, s.dialog_policy, s.created_at, s.updated_at, (SELECT COUNT(*) FROM tb_tabs t WHERE t.session_id = s.id) AS tab_count, (SELECT COUNT(*) FROM tb_cookies c WHERE c.session_id = s.id) AS cookie_count FROM tb_sessions s ORDER BY s.updated_at DESC, s.id ASC LIMIT ?",
+      "SELECT s.id, s.user_agent, s.label, s.viewport_width, s.viewport_height, s.device_scale_factor, s.extra_headers_json, s.blocked_urls_json, s.init_scripts_json, s.dialog_policy, s.created_at, s.updated_at, (SELECT COUNT(*) FROM tb_tabs t WHERE t.session_id = s.id) AS tab_count, (SELECT COUNT(*) FROM tb_cookies c WHERE c.session_id = s.id) AS cookie_count FROM tb_sessions s ORDER BY s.updated_at DESC, s.id ASC LIMIT ?",
       size,
     )
     .toArray()
@@ -994,12 +1023,13 @@ export function configureSession(
     const columns = profileColumns(merged);
     if (existing === undefined) {
       tx.exec(
-        "INSERT INTO tb_sessions (id, user_agent, label, viewport_width, viewport_height, extra_headers_json, blocked_urls_json, init_scripts_json, dialog_policy, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO tb_sessions (id, user_agent, label, viewport_width, viewport_height, device_scale_factor, extra_headers_json, blocked_urls_json, init_scripts_json, dialog_policy, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         sessionId,
         columns.userAgent,
         columns.label,
         columns.viewportWidth,
         columns.viewportHeight,
+        columns.deviceScaleFactor,
         columns.extraHeadersJson,
         columns.blockedUrlsJson,
         columns.initScriptsJson,
@@ -1009,11 +1039,12 @@ export function configureSession(
       );
     } else {
       tx.exec(
-        "UPDATE tb_sessions SET user_agent = ?, label = ?, viewport_width = ?, viewport_height = ?, extra_headers_json = ?, blocked_urls_json = ?, init_scripts_json = ?, dialog_policy = ?, updated_at = ? WHERE id = ?",
+        "UPDATE tb_sessions SET user_agent = ?, label = ?, viewport_width = ?, viewport_height = ?, device_scale_factor = ?, extra_headers_json = ?, blocked_urls_json = ?, init_scripts_json = ?, dialog_policy = ?, updated_at = ? WHERE id = ?",
         columns.userAgent,
         columns.label,
         columns.viewportWidth,
         columns.viewportHeight,
+        columns.deviceScaleFactor,
         columns.extraHeadersJson,
         columns.blockedUrlsJson,
         columns.initScriptsJson,
@@ -1055,7 +1086,7 @@ export function cloneSession(
 
     const now = Date.now();
     tx.exec(
-      "INSERT INTO tb_sessions (id, user_agent, label, viewport_width, viewport_height, extra_headers_json, blocked_urls_json, init_scripts_json, dialog_policy, created_at, updated_at) SELECT ?, user_agent, label, viewport_width, viewport_height, extra_headers_json, blocked_urls_json, init_scripts_json, dialog_policy, ?, ? FROM tb_sessions WHERE id = ?",
+      "INSERT INTO tb_sessions (id, user_agent, label, viewport_width, viewport_height, device_scale_factor, extra_headers_json, blocked_urls_json, init_scripts_json, dialog_policy, created_at, updated_at) SELECT ?, user_agent, label, viewport_width, viewport_height, device_scale_factor, extra_headers_json, blocked_urls_json, init_scripts_json, dialog_policy, ?, ? FROM tb_sessions WHERE id = ?",
       targetSessionId,
       now,
       now,

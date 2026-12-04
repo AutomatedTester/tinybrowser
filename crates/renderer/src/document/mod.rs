@@ -20,7 +20,7 @@ use crate::messaging::{DocumentId, SharedHandle};
 use crate::protocol::TargetOrigin;
 use crate::protocol::{
     BrowserEvent, BrowserServices, DialOutcome, DialRequest, FrameId, Mount, RendererEvent,
-    ResponseHead, ScriptFailure, TabError, TimerId,
+    ResponseHead, ScriptFailure, TabError, TimerId, Viewport,
 };
 
 use self::dials::DialLedger;
@@ -55,6 +55,27 @@ pub(crate) enum CreatedFrame {
 
 const MAX_PENDING_JS_FETCHES: usize = 256;
 const MAX_PENDING_EVENTS: usize = 2048;
+
+pub(crate) fn blitz_viewport(viewport: Viewport) -> blitz_traits::shell::Viewport {
+    let (physical_width, physical_height) = viewport.physical_size();
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the device scale factor fits in f32 at the precision the style engine uses"
+    )]
+    let scale = viewport.device_scale_factor.get() as f32;
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "the CSS viewport sides are capped at 4096, exactly representable"
+    )]
+    let (width, height) = (viewport.width as f32, viewport.height as f32);
+    blitz_traits::shell::Viewport::new(
+        physical_width,
+        physical_height,
+        scale,
+        blitz_traits::shell::ColorScheme::Light,
+    )
+    .with_layout_size(width, height)
+}
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub(crate) struct DialId(u64);
@@ -284,7 +305,7 @@ fn materialize_iframe_document(
             doc.referrer_url.clone(),
             Rc::clone(&win.init_scripts),
             Rc::clone(&win.bindings),
-            win.viewport_size.get(),
+            win.viewport.get(),
         )
     };
     // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-creation-sandboxing-flags
@@ -295,7 +316,7 @@ fn materialize_iframe_document(
         world_rc.borrow().doc().origin.clone()
     };
     let mut document = Document::with_shared(frame, &runtime, &init_scripts, &bindings);
-    document.set_viewport_size(viewport);
+    document.set_viewport_without_relayout(viewport);
     {
         let world_handle = document.world();
         let mut world = world_handle.borrow_mut();
@@ -350,11 +371,11 @@ fn materialize_auxiliary_document(
             doc.sandbox.auxiliary_flags(),
             Rc::clone(&win.init_scripts),
             Rc::clone(&win.bindings),
-            win.viewport_size.get(),
+            win.viewport.get(),
         )
     };
     let mut document = Document::with_shared(frame, &runtime, &init_scripts, &bindings);
-    document.set_viewport_size(viewport);
+    document.set_viewport_without_relayout(viewport);
     // https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-auxiliary-browsing-context
     {
         let world_handle = document.world();
@@ -502,7 +523,7 @@ pub(crate) struct Document {
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#resetBCName
     name_resolved: bool,
     // https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setDeviceMetricsOverride
-    pub(crate) viewport_size: (u32, u32),
+    pub(crate) viewport: Viewport,
     // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-iframe-element
     // https://drafts.csswg.org/cssom-view/#dom-window-innerwidth
     layout_epoch: u64,
@@ -747,7 +768,7 @@ impl Document {
             frame,
             committed: false,
             name_resolved: false,
-            viewport_size: crate::engine::DEFAULT_VIEWPORT,
+            viewport: crate::engine::DEFAULT_VIEWPORT,
             layout_epoch: 0,
             parent_layout_epoch: u64::MAX,
             shared: runtime.shared.clone(),
@@ -899,7 +920,7 @@ impl Document {
                 doc.origin.clone(),
                 Rc::clone(&win.init_scripts),
                 Rc::clone(&win.bindings),
-                win.viewport_size.get(),
+                win.viewport.get(),
             )
         };
         let mut loaded = Vec::with_capacity(pending.len());
@@ -915,7 +936,7 @@ impl Document {
             };
             let mut document = Document::with_shared(frame, &runtime, &init_scripts, &bindings);
             // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-iframe-element:html-element-insertion-steps
-            document.set_viewport_size(viewport);
+            document.set_viewport_without_relayout(viewport);
             {
                 let world_handle = document.world();
                 let mut world = world_handle.borrow_mut();
@@ -1929,10 +1950,10 @@ impl Document {
                 doc.origin.clone(),
                 Rc::clone(&doc.domain),
                 doc.policy.clone(),
-                world.win().viewport_size.get(),
+                world.win().viewport.get(),
             )
         };
-        self.set_viewport_size(viewport);
+        self.set_viewport_without_relayout(viewport);
         self.world.borrow().doc_mut().policy = opener_policy;
         self.install_tab_state(tab);
         let origin = if tab.popup_sandbox.origin_is_opaque() {
@@ -2004,8 +2025,8 @@ impl Document {
         // https://w3c.github.io/webappsec-csp/#create-violation-for-global
         self.csp.http_status = head.source.status();
         self.set_reporting_endpoints(head.source.reporting_endpoints());
-        if let Some((width, height)) = head.viewport {
-            self.viewport_size = (width, height);
+        if let Some(viewport) = head.viewport {
+            self.viewport = viewport;
         }
         let policy = head.source.policy();
         // https://w3c.github.io/webappsec-csp/#sandbox
@@ -2601,8 +2622,7 @@ impl Document {
     }
 
     fn apply_viewport(&self) {
-        let (width, height) = self.viewport_size;
-        self.world.borrow().win().viewport_size.set((width, height));
+        self.world.borrow().win().viewport.set(self.viewport);
         let world = self.world.borrow();
         let Some(mut parsed) = world.main_document_mut() else {
             return;
@@ -2610,17 +2630,31 @@ impl Document {
         parsed
             .document
             .base
-            .set_viewport(blitz_traits::shell::Viewport::new(
-                width,
-                height,
-                1.0,
-                blitz_traits::shell::ColorScheme::Light,
-            ));
+            .set_viewport(blitz_viewport(self.viewport));
     }
 
-    pub(crate) fn set_viewport(&mut self, width: u32, height: u32) {
-        self.viewport_size = (width, height);
+    fn restart_images(&mut self) {
+        let images: Vec<_> = self.connected_images.iter().copied().collect();
+        let world = self.world.borrow();
+        let Some(mut parsed) = world.main_document_mut() else {
+            return;
+        };
+        for image in images {
+            if crate::dom::tree::is_connected(&parsed.document.base, image.node)
+                && crate::dom::tree::is_html_element(&parsed.document.base, image.node, "img")
+            {
+                parsed.document.base.restart_image(image.node);
+            }
+        }
+    }
+
+    pub(crate) fn set_viewport(&mut self, viewport: Viewport) {
+        let scale_changed = self.viewport.device_scale_factor != viewport.device_scale_factor;
+        self.viewport = viewport;
         self.apply_viewport();
+        if scale_changed {
+            self.restart_images();
+        }
         self.settle_layout();
         // https://drafts.csswg.org/cssom-view/#evaluate-media-queries-and-report-changes
         // https://drafts.csswg.org/cssom-view/#run-the-resize-steps
@@ -2628,19 +2662,18 @@ impl Document {
         self.fire_js(super::js::JsRealm::report_visual_viewport_changes);
     }
 
-    pub(crate) fn set_viewport_size(&mut self, size: (u32, u32)) {
-        self.viewport_size = size;
-        self.world.borrow().win().viewport_size.set(size);
+    pub(crate) fn set_viewport_without_relayout(&mut self, viewport: Viewport) {
+        self.viewport = viewport;
+        self.world.borrow().win().viewport.set(viewport);
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-getLayoutMetrics
     pub(crate) fn content_size(&mut self) -> (f32, f32) {
-        let (viewport_width, viewport_height) = self.viewport_size;
         #[expect(
             clippy::cast_precision_loss,
             reason = "viewport sides are at most 4096, exactly representable"
         )]
-        let mut content = (viewport_width as f32, viewport_height as f32);
+        let mut content = (self.viewport.width as f32, self.viewport.height as f32);
         self.settle_layout();
         let world = self.world.borrow();
         let Some(mut parsed) = world.main_document_mut() else {

@@ -6,7 +6,7 @@
 /// for one hop and reports what came back. It must not add policy of its own,
 /// because every rule it would re-apply was already applied to the request it
 /// receives.
-package tinybrowser:browser@0.7.0;
+package tinybrowser:browser@0.8.0;
 
 interface types {
     /// One header field, name and value verbatim.
@@ -216,7 +216,7 @@ interface engine {
         height: f64,
     }
 
-    /// Pixel rectangle to crop a screenshot to.
+    /// Rectangle in CSS pixels to crop a screenshot to.
     record screenshot-clip {
         x: f32,
         y: f32,
@@ -233,7 +233,11 @@ interface engine {
     record screenshot-request {
         /// Frame to capture; `0` is the main frame.
         frame: u64,
+        /// Capture box width in CSS pixels. The output is scaled by the
+        /// tab's device scale factor.
         width: u32,
+        /// Capture box height in CSS pixels. The output is scaled by the
+        /// tab's device scale factor.
         height: u32,
         clip: option<screenshot-clip>,
         format: screenshot-format,
@@ -677,9 +681,17 @@ interface engine {
         set-user-agent: func(value: option<string>) -> result<_, string>;
         /// Returns this tab's active `User-Agent` header value.
         user-agent: func() -> string;
-        /// Sets the main frame's live layout viewport in CSS pixels.
+        /// Sets the main frame's live layout viewport in CSS pixels. The
+        /// device scale factor is unchanged.
         set-viewport: func(width: u32, height: u32) -> result<_, string>;
-        /// Renders the main frame into RGBA pixels at `width` x `height`.
+        /// Sets the tab's device scale factor, the number of device pixels per
+        /// CSS pixel. It must be a positive finite number. The layout viewport
+        /// is unchanged; `render` and `screenshot` output is scaled by it.
+        set-device-scale-factor: func(value: f64) -> result<_, string>;
+        /// Returns the tab's device scale factor. The default is `1`.
+        device-scale-factor: func() -> f64;
+        /// Renders the main frame at `width` x `height` CSS pixels into RGBA
+        /// pixels scaled by the tab's device scale factor.
         render: func(width: u32, height: u32) -> result<rendered-frame, string>;
         /// Advances the page one turn: runs ready tasks until the script
         /// budget, then returns milliseconds until the next timer.

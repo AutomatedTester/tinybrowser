@@ -44,7 +44,11 @@ import {
 } from "./store.js";
 
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
-const DEFAULT_VIEWPORT = { width: 1280, height: 800 } as const;
+const DEFAULT_VIEWPORT = {
+  width: 1280,
+  height: 800,
+  deviceScaleFactor: 1,
+} as const;
 const SNAPSHOT_MAX_NODES = 2000;
 
 class OwnerFetchTransport implements Transport {
@@ -137,6 +141,7 @@ export function applyProfile(
   }
   context.setPromptHandler(promptHandler(profile.dialogPolicy));
   const viewport = profile.viewport ?? DEFAULT_VIEWPORT;
+  tab.setDeviceScaleFactor(viewport.deviceScaleFactor ?? 1);
   tab.setViewport(viewport.width, viewport.height);
   if (profile.extraHeaders !== undefined && profile.extraHeaders.length > 0) {
     tab.setExtraHeaders(
