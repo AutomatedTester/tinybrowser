@@ -49,7 +49,8 @@ pub fn build_ax_tree(
         nodes: Vec::new(),
         truncated: false,
     };
-    builder.visit(root.node, None, Hidden::default());
+    let mut roots = Vec::new();
+    builder.visit(root.node, None, Hidden::default(), &mut roots);
     BuiltAxTree {
         nodes: builder.nodes,
         truncated: builder.truncated,
@@ -125,16 +126,24 @@ impl AxBuilder<'_> {
     }
 
     // https://www.w3.org/TR/core-aam-1.2/#tree_exclusion
-    fn visit(&mut self, node: BlitzId, parent_ax: Option<&str>, hidden: Hidden) -> Option<String> {
+    fn visit(
+        &mut self,
+        node: BlitzId,
+        parent_ax: Option<&str>,
+        hidden: Hidden,
+        out: &mut Vec<String>,
+    ) {
         if is_pruned(self.base(), node) {
-            return None;
+            return;
         }
-        let kind = self.kind(node)?;
+        let Some(kind) = self.kind(node) else {
+            return;
+        };
         match kind {
             Kind::Document => {
                 let name = document_title(self.base(), node);
                 if !self.reserve() {
-                    return None;
+                    return;
                 }
                 let ax_id = (self.nodes.len() + 1).to_string();
                 self.nodes.push((
@@ -153,21 +162,22 @@ impl AxBuilder<'_> {
                     },
                 ));
                 let index = self.nodes.len() - 1;
-                let children = self.visit_children(node, Some(&ax_id), hidden);
+                let mut children = Vec::new();
+                self.visit_children(node, Some(&ax_id), hidden, &mut children);
                 self.nodes[index].1.child_ids = children;
-                Some(ax_id)
+                out.push(ax_id);
             }
             Kind::Text(content) => {
                 let collapsed = collapse_ws(&content);
                 if collapsed.is_empty() || !self.include_text {
-                    return None;
+                    return;
                 }
                 let ignored = hidden.suppressed || hidden.visibility;
                 if ignored && !self.include_ignored {
-                    return None;
+                    return;
                 }
                 if !self.reserve() {
-                    return None;
+                    return;
                 }
                 let ax_id = (self.nodes.len() + 1).to_string();
                 self.nodes.push((
@@ -185,10 +195,10 @@ impl AxBuilder<'_> {
                         backend_dom_node_id: None,
                     },
                 ));
-                Some(ax_id)
+                out.push(ax_id);
             }
             Kind::Container { html, local } => {
-                self.visit_container(node, parent_ax, hidden, html, &local)
+                self.visit_container(node, parent_ax, hidden, html, &local, out);
             }
         }
     }
@@ -200,7 +210,8 @@ impl AxBuilder<'_> {
         hidden: Hidden,
         html: bool,
         local: &str,
-    ) -> Option<String> {
+        out: &mut Vec<String>,
+    ) {
         let base = self.base();
         let display_none = is_display_none(base, node);
         let aria_hidden = is_aria_hidden(base, node);
@@ -228,11 +239,11 @@ impl AxBuilder<'_> {
             visibility: !visible,
         };
         if ignored && !self.include_ignored {
-            self.visit_children(node, parent_ax, child_hidden);
-            return None;
+            self.visit_children(node, parent_ax, child_hidden, out);
+            return;
         }
         if !self.reserve() {
-            return None;
+            return;
         }
         let ax_id = (self.nodes.len() + 1).to_string();
         self.nodes.push((
@@ -251,9 +262,10 @@ impl AxBuilder<'_> {
             },
         ));
         let index = self.nodes.len() - 1;
-        let children = self.visit_children(node, Some(&ax_id), child_hidden);
+        let mut children = Vec::new();
+        self.visit_children(node, Some(&ax_id), child_hidden, &mut children);
         self.nodes[index].1.child_ids = children;
-        Some(ax_id)
+        out.push(ax_id);
     }
 
     fn visit_children(
@@ -261,15 +273,12 @@ impl AxBuilder<'_> {
         node: BlitzId,
         parent_ax: Option<&str>,
         hidden: Hidden,
-    ) -> Vec<String> {
+        out: &mut Vec<String>,
+    ) {
         let children = flat_children(self.base(), node);
-        let mut child_ids = Vec::new();
         for child in children {
-            if let Some(child_ax) = self.visit(child, parent_ax, hidden) {
-                child_ids.push(child_ax);
-            }
+            self.visit(child, parent_ax, hidden, out);
         }
-        child_ids
     }
 
     // https://www.w3.org/TR/accname-1.2/#mapping_additional_nd_te
@@ -1886,7 +1895,9 @@ mod tests {
 
     #[test]
     fn ignored_nodes_are_skipped_and_their_children_are_reparented() {
-        let mut parsed = document("<div role='none'><button>Go</button></div>");
+        let mut parsed = document(
+            "<main><div role='none'><button>First</button><span role='presentation'><a href='/x'>Second</a></span></div></main>",
+        );
         let built = tree(
             &mut parsed,
             &AxTreeOptions {
@@ -1896,9 +1907,24 @@ mod tests {
         );
         let nodes: Vec<AxNode> = built.nodes.into_iter().map(|(_, node)| node).collect();
         assert!(nodes.iter().all(|node| !node.ignored));
-        let button = find_role(&nodes, "button");
-        assert_eq!(button.len(), 1);
-        assert!(button[0].parent_id.is_some());
+        let main = find_role(&nodes, "main")[0];
+        let button = find_role(&nodes, "button")[0];
+        let link = find_role(&nodes, "link")[0];
+        assert_eq!(button.parent_id.as_deref(), Some(main.node_id.as_str()));
+        assert_eq!(link.parent_id.as_deref(), Some(main.node_id.as_str()));
+        assert_eq!(
+            main.child_ids,
+            vec![button.node_id.clone(), link.node_id.clone()]
+        );
+        for node in &nodes {
+            let expected_children: Vec<&str> = nodes
+                .iter()
+                .filter(|child| child.parent_id.as_deref() == Some(node.node_id.as_str()))
+                .map(|child| child.node_id.as_str())
+                .collect();
+            let actual_children: Vec<&str> = node.child_ids.iter().map(String::as_str).collect();
+            assert_eq!(actual_children, expected_children);
+        }
     }
 
     #[test]
