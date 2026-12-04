@@ -905,7 +905,7 @@ jobs:
             "@tinybrowser/cli-android-arm64"
           )
           all_live=false
-          for attempt in $(seq 1 36); do
+          for attempt in $(seq 1 60); do
             pending=()
             for package in "${platform_packages[@]}"; do
               if ! npm view "$package@$VERSION" version >/dev/null 2>&1; then
@@ -917,8 +917,8 @@ jobs:
               all_live=true
               break
             fi
-            echo "waiting on ${pending[*]} (attempt $attempt/36)..."
-            sleep 5
+            echo "waiting on ${pending[*]} (attempt $attempt/60)..."
+            sleep 10
           done
           if [[ "$all_live" != true ]]; then
             echo "::error::platform packages did not appear on npm in time: ${pending[*]}"
@@ -934,7 +934,7 @@ jobs:
     needs: [verify, publish-npm]
     if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     permissions:
       contents: read
     env:
@@ -955,13 +955,13 @@ jobs:
         if: env.EXECUTOR_ACCESS_TOKEN != ''
         run: |
           set -euo pipefail
-          for attempt in $(seq 1 36); do
+          for attempt in $(seq 1 60); do
             if npm view "@tinybrowser/wasm@$VERSION" version >/dev/null 2>&1; then
               echo "@tinybrowser/wasm@$VERSION is live on npm"
               exit 0
             fi
-            echo "waiting for @tinybrowser/wasm@$VERSION on npm (attempt $attempt/36)..."
-            sleep 5
+            echo "waiting for @tinybrowser/wasm@$VERSION on npm (attempt $attempt/60)..."
+            sleep 10
           done
           echo "::error::@tinybrowser/wasm@$VERSION did not appear on npm in time"
           exit 1
