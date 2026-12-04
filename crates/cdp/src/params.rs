@@ -211,7 +211,21 @@ pub(crate) struct DomSetFileInputFiles {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SetTimezoneOverride {
-    pub(crate) timezone_id: String,
+    #[serde(deserialize_with = "time_zone_override")]
+    pub(crate) timezone_id: Option<browser::TimeZone>,
+}
+
+// https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setTimezoneOverride
+fn time_zone_override<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<browser::TimeZone>, D::Error> {
+    let identifier = String::deserialize(deserializer)?;
+    if identifier.is_empty() {
+        return Ok(None);
+    }
+    browser::TimeZone::parse(&identifier)
+        .map(Some)
+        .map_err(serde::de::Error::custom)
 }
 
 #[derive(Debug, Deserialize)]

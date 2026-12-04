@@ -1315,15 +1315,7 @@ async fn set_timezone_override(
     tab: &TabHandle,
 ) -> Result<Value, DispatchError> {
     let params: crate::params::SetTimezoneOverride = params.parse()?;
-    if params.timezone_id.is_empty() {
-        tab.set_time_zone(browser::TimeZoneId::host())
-            .await
-            .map_err(|error| DispatchError::Failed(error.to_string()))?;
-        return Ok(json!({}));
-    }
-    let time_zone = browser::TimeZoneId::parse(&params.timezone_id)
-        .map_err(|error| DispatchError::InvalidParams(error.to_string()))?;
-    tab.set_time_zone(time_zone)
+    tab.set_time_zone(params.timezone_id)
         .await
         .map_err(|error| DispatchError::Failed(error.to_string()))?;
     Ok(json!({}))

@@ -88,7 +88,7 @@ pub enum Command {
     },
     // https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setTimezoneOverride
     SetTimeZone {
-        time_zone: renderer::TimeZoneId,
+        time_zone: Option<renderer::TimeZone>,
     },
     ContentSize {
         frame: FrameId,

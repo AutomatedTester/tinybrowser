@@ -23,6 +23,10 @@ blitz-html = "=0.3.0-beta.5"
 blitz-traits = "=0.3.0-beta.5"
 encoding_rs = "0.8"
 html5ever = { workspace = true }
+# ECMA-262 local time is the host zone. WASI libc ships no tzdb, and minimal
+# native hosts may lack /usr/share/zoneinfo, so the engine carries the IANA
+# database itself.
+jiff = { version = "0.2", default-features = false, features = ["std", "tz-system", "tzdb-bundle-always"] }
 markup5ever = { workspace = true }
 net = { workspace = true }
 parley = { version = "0.13", default-features = false, features = ["libm"] }
@@ -34,3 +38,6 @@ style_traits = { package = "stylo_traits", version = "0.24.0" }
 url = { version = "2", features = ["serde"] }
 webstorage = { workspace = true }
 xml5ever = { workspace = true }
+
+[dev-dependencies]
+serde_json = "1"

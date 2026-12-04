@@ -1219,6 +1219,77 @@ fn navigate_and_wait_load(client: &mut cdp::Client, session: &str, url: &str) {
     panic!("timed out waiting for Page.loadEventFired on {url}");
 }
 
+// https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setTimezoneOverride
+#[test]
+fn time_zone_override_survives_a_cross_site_renderer_swap() {
+    let server = TestServer::start(
+        vec![("/", ok("text/html", b"<!doctype html><title>zone</title>"))],
+        None,
+    );
+    let port = server.address().port();
+    let (_fixture, mut client) = start();
+
+    let created = client
+        .call("Target.createTarget", &json!({"url": "about:blank"}), None)
+        .expect("create");
+    let target_id = created["targetId"].as_str().expect("target id").to_owned();
+    let attached = client
+        .call(
+            "Target.attachToTarget",
+            &json!({"targetId": target_id, "flatten": true}),
+            None,
+        )
+        .expect("attach");
+    let session = attached["sessionId"].as_str().expect("session").to_owned();
+    client
+        .call("Page.enable", &json!({}), Some(&session))
+        .expect("page enable");
+
+    navigate_and_wait_load(&mut client, &session, &format!("http://127.0.0.1:{port}/"));
+    client
+        .call(
+            "Emulation.setTimezoneOverride",
+            &json!({"timezoneId": "Asia/Kathmandu"}),
+            Some(&session),
+        )
+        .expect("set time zone");
+    let probe = |client: &mut cdp::Client| {
+        client
+            .call(
+                "Runtime.evaluate",
+                &json!({
+                    "expression": "new Date(Date.UTC(2024, 0, 1)).getTimezoneOffset() + ' ' + Intl.DateTimeFormat().resolvedOptions().timeZone",
+                    "returnByValue": true,
+                }),
+                Some(&session),
+            )
+            .expect("evaluate")["result"]["value"]
+            .clone()
+    };
+    assert_eq!(probe(&mut client), json!("-345 Asia/Kathmandu"));
+
+    navigate_and_wait_load(&mut client, &session, &format!("http://localhost:{port}/"));
+    assert_eq!(
+        probe(&mut client),
+        json!("-345 Asia/Kathmandu"),
+        "the time zone override must reach the cross-site renderer"
+    );
+
+    client
+        .call(
+            "Emulation.setTimezoneOverride",
+            &json!({"timezoneId": ""}),
+            Some(&session),
+        )
+        .expect("clear time zone");
+    navigate_and_wait_load(&mut client, &session, &format!("http://127.0.0.1:{port}/"));
+    assert_ne!(
+        probe(&mut client),
+        json!("-345 Asia/Kathmandu"),
+        "a cleared override must not come back with a new renderer"
+    );
+}
+
 #[test]
 fn renderer_crash_emits_target_crashed_and_recovers_on_navigate() {
     let server = TestServer::start(

@@ -12,6 +12,7 @@ pub mod html_parse;
 pub mod names;
 pub mod protocol;
 pub mod sniff;
+pub mod time_zone;
 pub mod xml;
 pub mod xpath;
 

@@ -32,7 +32,8 @@ pub use runtime::Stop;
 pub(crate) use runtime::{FrameRuntime, SharedRuntime};
 pub(crate) use world::{FrameNavigation, NavigationTarget, RealmRegistry};
 
-use crate::time_zone::{self, TimeZone, TimeZoneCell};
+use crate::protocol::TimeZone;
+use crate::time_zone::{self, TimeZoneCell};
 
 use enumerated::Enumerated;
 use std::cell::{Cell, OnceCell, RefCell};

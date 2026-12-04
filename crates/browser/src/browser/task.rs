@@ -38,6 +38,8 @@ struct TabRecord {
     names: TabNames,
     frames: crate::frames::FrameTree,
     script_created: bool,
+    // https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setTimezoneOverride
+    time_zone: Option<renderer::TimeZone>,
 }
 
 impl TabRecord {
@@ -279,6 +281,17 @@ impl TabRegistry {
 
     fn set_user_context(&self, tab: TabId, user_context: UserContextId) {
         self.lock().entry(tab).or_default().user_context = user_context;
+    }
+
+    // https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setTimezoneOverride
+    pub(crate) fn time_zone(&self, tab: TabId) -> Option<renderer::TimeZone> {
+        self.lock()
+            .get(&tab)
+            .and_then(|record| record.time_zone.clone())
+    }
+
+    pub(crate) fn set_time_zone(&self, tab: TabId, time_zone: Option<renderer::TimeZone>) {
+        self.lock().entry(tab).or_default().time_zone = time_zone;
     }
 
     pub(super) fn ids_in(&self, user_context: &UserContextId) -> Vec<TabId> {
@@ -576,6 +589,7 @@ impl BrowserTask {
         self.tabs.set_user_context(id, user_context.clone());
         self.tabs.insert_name(id, tab.name.as_ref());
         self.tabs.set_sandbox(id, tab.popup_sandbox);
+        self.tabs.set_time_zone(id, tab.time_zone.clone());
         if let (Some(opener), Some(frame)) = (tab.opener, tab.opener_frame) {
             self.tabs.set_opener(id, opener, frame);
         }
@@ -659,6 +673,7 @@ impl BrowserTask {
             document_origin: initiator.origin.clone(),
             // https://html.spec.whatwg.org/multipage/webappapis.html#secure-contexts
             creator_secure_context: Some(initiator.secure_context),
+            time_zone: source.and_then(|tab| self.tabs.time_zone(tab)),
         })?;
         let id = handle.id();
         self.tabs.mark_script_created(id);

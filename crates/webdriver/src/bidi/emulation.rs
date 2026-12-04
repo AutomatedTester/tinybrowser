@@ -124,9 +124,11 @@ pub(crate) async fn set_scripting_enabled(state: &Arc<BidiState>, params: &Value
 pub(crate) async fn set_timezone_override(state: &Arc<BidiState>, params: &Value) -> BidiResult {
     let map = require_object(params, "params")?;
     let time_zone = match map.get("timezone") {
-        Some(Value::Null) => browser::TimeZoneId::host(),
-        Some(Value::String(name)) if !name.is_empty() => browser::TimeZoneId::parse(name)
-            .map_err(|error| BidiError::invalid_argument(error.to_string()))?,
+        Some(Value::Null) => None,
+        Some(Value::String(identifier)) if !identifier.is_empty() => Some(
+            browser::TimeZone::parse(identifier)
+                .map_err(|error| BidiError::invalid_argument(error.to_string()))?,
+        ),
         _ => {
             return Err(BidiError::invalid_argument(
                 "timezone must be a non-empty string or null",

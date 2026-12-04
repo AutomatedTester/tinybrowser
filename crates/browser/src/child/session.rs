@@ -648,7 +648,7 @@ fn handle_command(engine: &mut Engine, command: Command) -> Handled {
             Handled::Reply(Reply::Unit(Ok(())))
         }
         Command::SetTimeZone { time_zone } => {
-            engine.set_time_zone(renderer::TimeZone::parse(time_zone));
+            engine.set_time_zone(time_zone);
             Handled::Reply(Reply::Unit(Ok(())))
         }
         Command::ContentSize { frame } => {

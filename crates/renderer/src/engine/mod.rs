@@ -32,7 +32,6 @@ use crate::protocol::{
     Viewport,
 };
 use crate::storage::PendingStorageEvent;
-use crate::time_zone::TimeZone;
 use crate::worker::{
     CreatedWorker, SharedWorkerKey, SharedWorkerOptions, WorkerCommand, WorkerDirectory,
     WorkerError, WorkerHandle, WorkerId, WorkerRequest,
@@ -992,6 +991,7 @@ impl Engine {
                 .borrow_mut()
                 .clone_from(&mount.head.init_scripts);
             self.bindings.borrow_mut().clone_from(&mount.head.bindings);
+            self.set_time_zone(mount.tab.time_zone.clone());
         }
         let mut mounted = None;
         if frame == FrameId::MAIN && self.joint_history.is_some() {
@@ -1019,6 +1019,7 @@ impl Engine {
             self.init_scripts
                 .borrow_mut()
                 .clone_from(&head.init_scripts);
+            self.set_time_zone(tab.time_zone.clone());
         }
         self.remove_descendants(frame);
         let document = self.frame_mut(frame)?;
@@ -1097,8 +1098,11 @@ impl Engine {
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setTimezoneOverride
-    pub fn set_time_zone(&mut self, zone: TimeZone) {
-        self.runtime.js_runtime.set_time_zone(zone);
+    // https://tc39.es/ecma262/#sec-systemtimezoneidentifier
+    pub fn set_time_zone(&mut self, zone: Option<crate::protocol::TimeZone>) {
+        self.runtime
+            .js_runtime
+            .set_time_zone(zone.unwrap_or_else(crate::protocol::TimeZone::host));
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-addScriptToEvaluateOnNewDocument
@@ -2964,20 +2968,22 @@ mod navigator_tests {
 #[cfg(test)]
 mod time_zone_tests {
     use super::{Engine, FrameId, Mount, ResponseHead};
+    use crate::TimeZone;
     use crate::test_services::NullServices;
-    use crate::{TimeZone, TimeZoneId};
     use std::sync::Arc;
     use url::Url;
 
-    fn engine(zone: &str) -> Engine {
+    fn zone(identifier: &str) -> TimeZone {
+        TimeZone::parse(identifier).expect("time zone")
+    }
+
+    fn engine(identifier: &str) -> Engine {
         let mut engine = Engine::new(
             Arc::new(NullServices::default()),
             Arc::new(crate::js::Stop::new()),
             Arc::new(tokio::sync::Notify::new()),
             net::ValidIdentity::default(),
         );
-        let id = TimeZoneId::parse(zone).expect("iana zone");
-        engine.set_time_zone(TimeZone::parse(id));
         engine
             .mount_frame(
                 FrameId::MAIN,
@@ -2987,7 +2993,10 @@ mod time_zone_tests {
                         Some("text/html".to_owned()),
                         None,
                     ),
-                    tab: crate::protocol::TabState::default(),
+                    tab: crate::protocol::TabState {
+                        time_zone: Some(zone(identifier)),
+                        ..crate::protocol::TabState::default()
+                    },
                     body: b"<!doctype html><title>zone</title>".to_vec(),
                 },
             )
@@ -3029,6 +3038,48 @@ mod time_zone_tests {
                  .format(new Date(Date.UTC(2026, 11, 4, 17, 14)))"
             ),
             "12/5/2026"
+        );
+    }
+
+    #[test]
+    fn date_time_format_keeps_the_zone_resolved_at_construction() {
+        let mut engine = engine("Asia/Jakarta");
+        evaluate(
+            &mut engine,
+            "globalThis.f = Intl.DateTimeFormat('en-US', \
+             {year: 'numeric', month: '2-digit', day: '2-digit'}); ''",
+        );
+        engine.set_time_zone(Some(zone("America/New_York")));
+        assert_eq!(
+            evaluate(
+                &mut engine,
+                "f.format(new Date(Date.UTC(2026, 11, 4, 17, 14)))"
+            ),
+            "12/5/2026",
+            "format read the live default zone instead of [[TimeZone]]"
+        );
+        assert_eq!(
+            evaluate(&mut engine, "f.resolvedOptions().timeZone"),
+            "Asia/Jakarta"
+        );
+        assert_eq!(
+            evaluate(&mut engine, "new Date(0).getTimezoneOffset()"),
+            "300"
+        );
+    }
+
+    #[test]
+    fn offset_time_zone_identifiers_format_with_their_offset() {
+        let mut engine = engine("Asia/Jakarta");
+        assert_eq!(
+            evaluate(
+                &mut engine,
+                "const f = Intl.DateTimeFormat('en-US', {timeZone: '-0300', \
+                 year: 'numeric', month: '2-digit', day: '2-digit'}); \
+                 f.resolvedOptions().timeZone + ' ' + \
+                 f.format(new Date(Date.UTC(2024, 0, 1, 2, 30)))"
+            ),
+            "-03:00 12/31/2023"
         );
     }
 
@@ -4657,6 +4708,7 @@ mod local_popup_tests {
             auxiliary_with_opener: true,
             popup_sandbox: crate::protocol::SandboxFlags::empty(),
             secure_context: Some(false),
+            time_zone: None,
         };
         let services = Arc::new(NullServices::opening_local_window(2, tab, false));
         let mut engine = Engine::in_group(

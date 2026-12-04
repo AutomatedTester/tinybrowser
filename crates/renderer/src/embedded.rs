@@ -174,10 +174,6 @@ impl EmbeddedRenderer {
         self.engine.set_identity(identity);
     }
 
-    pub fn set_time_zone(&mut self, zone: crate::TimeZone) {
-        self.engine.set_time_zone(zone);
-    }
-
     pub fn add_binding(&mut self, name: &str) {
         self.engine.add_binding(name, true);
     }

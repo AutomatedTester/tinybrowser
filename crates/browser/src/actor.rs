@@ -186,7 +186,7 @@ enum Command {
         reply: ReplySender<()>,
     },
     SetTimeZone {
-        time_zone: renderer::TimeZoneId,
+        time_zone: Option<renderer::TimeZone>,
         reply: ReplySender<()>,
     },
     SetExtraHeaders {
@@ -482,7 +482,10 @@ impl TabHandle {
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setTimezoneOverride
-    pub async fn set_time_zone(&self, time_zone: renderer::TimeZoneId) -> Result<(), TabError> {
+    pub async fn set_time_zone(
+        &self,
+        time_zone: Option<renderer::TimeZone>,
+    ) -> Result<(), TabError> {
         self.ask(|reply| Command::SetTimeZone { time_zone, reply })
             .await
     }
@@ -778,6 +781,8 @@ pub(crate) struct NewTab {
     pub(crate) document_origin: url::Origin,
     // https://html.spec.whatwg.org/multipage/webappapis.html#secure-contexts
     pub(crate) creator_secure_context: Option<bool>,
+    // https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setTimezoneOverride
+    pub(crate) time_zone: Option<renderer::TimeZone>,
 }
 
 impl NewTab {
@@ -790,6 +795,7 @@ impl NewTab {
             popup_sandbox: renderer::SandboxFlags::empty(),
             document_origin: url::Origin::new_opaque(),
             creator_secure_context: None,
+            time_zone: None,
         }
     }
 }
@@ -859,6 +865,7 @@ impl Tab {
             auxiliary_with_opener: tabs.opener(id).is_some(),
             popup_sandbox: tab.popup_sandbox,
             secure_context: tab.creator_secure_context,
+            time_zone: tab.time_zone,
         });
         Self {
             id,
@@ -1318,6 +1325,7 @@ impl Tab {
             auxiliary_with_opener: self.auxiliary_with_opener(),
             popup_sandbox: self.popup_sandbox,
             secure_context: None,
+            time_zone: self.tabs.time_zone(self.id),
         }
     }
 
@@ -2494,10 +2502,20 @@ async fn set_identity(tab: &mut Tab, identity: Option<net::ValidIdentity>) -> Re
     Ok(())
 }
 
-async fn set_time_zone(tab: &mut Tab, time_zone: renderer::TimeZoneId) -> Result<(), TabError> {
-    tab.renderer_request(RendererCommand::SetTimeZone { time_zone })
-        .await
-        .and_then(reply_unit)
+async fn set_time_zone(
+    tab: &mut Tab,
+    time_zone: Option<renderer::TimeZone>,
+) -> Result<(), TabError> {
+    tab.tabs.set_time_zone(tab.id, time_zone.clone());
+    if let Some(mount) = tab.pending_mount.as_mut() {
+        mount.tab.time_zone.clone_from(&time_zone);
+    }
+    if tab.renderer.is_some() {
+        tab.renderer_request(RendererCommand::SetTimeZone { time_zone })
+            .await
+            .and_then(reply_unit)?;
+    }
+    Ok(())
 }
 
 async fn screenshot_frame(

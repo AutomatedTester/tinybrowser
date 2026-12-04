@@ -1,7 +1,6 @@
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 
 use fixed_decimal::{
     Decimal, FloatPrecision, Sign, SignDisplay, SignedRoundingMode, UnsignedRoundingMode,
@@ -37,7 +36,8 @@ use icu_provider_blob::BlobDataProvider;
 use rquickjs::{Array, Ctx, Exception, Result, prelude::Func};
 use writeable::Writeable;
 
-use crate::time_zone::{self, TimeZone, TimeZoneId};
+use crate::protocol::TimeZone;
+use crate::time_zone;
 
 type IntlProvider = LocaleFallbackProvider<BlobDataProvider>;
 
@@ -168,60 +168,32 @@ pub(super) fn install(ctx: &Ctx<'_>) -> Result<()> {
             format_date_time_args(&ctx, &date_provider, &args)
         }),
     )?;
-    let default_zone = Arc::clone(&zone);
     globals.set(
         "__tbIntlDefaultTimeZone",
-        Func::from(move || {
-            time_zone::read_time_zone(&default_zone)
-                .id()
-                .as_str()
-                .to_owned()
-        }),
+        Func::from(move || time_zone::read_time_zone(&zone).as_str().to_owned()),
     )?;
     globals.set(
         "__tbIntlCanonicalTimeZone",
-        Func::from(|tag: String| {
-            TimeZoneId::parse(&tag)
+        Func::from(|identifier: String| {
+            TimeZone::parse(&identifier)
                 .ok()
-                .map(|id| id.as_str().to_owned())
+                .map(|zone| zone.as_str().to_owned())
         }),
     )?;
-    let zone_offsets = Arc::clone(&zone);
     globals.set(
         "__tbIntlZoneOffsetSeconds",
-        Func::from(move |ctx: Ctx<'_>, time_zone: String, epoch_ms: i64| {
-            zone_offset_seconds(&ctx, &zone_offsets, &time_zone, epoch_ms)
+        Func::from(|ctx: Ctx<'_>, identifier: String, epoch_ms: i64| {
+            zone_offset_seconds(&ctx, &identifier, epoch_ms)
         }),
     )?;
     super::bridge::evaluate_shim(ctx, &INTL_SHIM)
 }
 
-thread_local! {
-    static ZONE_CACHE: RefCell<HashMap<String, TimeZone>> = RefCell::new(HashMap::new());
-}
-
-// https://tc39.es/ecma262/#sec-local-time-zone-adjustment
-fn zone_offset_seconds(
-    ctx: &Ctx<'_>,
-    current: &time_zone::TimeZoneCell,
-    name: &str,
-    epoch_ms: i64,
-) -> Result<i32> {
-    let zone = time_zone::read_time_zone(current);
-    if zone.id().as_str() == name {
-        return Ok(zone.offset_seconds(epoch_ms));
-    }
-    drop(zone);
-    ZONE_CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        if !cache.contains_key(name) {
-            let id = TimeZoneId::parse(name)
-                .map_err(|_| Exception::throw_range(ctx, "invalid time zone"))?;
-            cache.insert(name.to_owned(), TimeZone::parse(id));
-        }
-        let zone = cache.get(name).expect("zone inserted above");
-        Ok(zone.offset_seconds(epoch_ms))
-    })
+// https://tc39.es/ecma262/#sec-getnamedtimezoneoffsetnanoseconds
+fn zone_offset_seconds(ctx: &Ctx<'_>, identifier: &str, epoch_ms: i64) -> Result<i32> {
+    let zone = TimeZone::parse(identifier)
+        .map_err(|_| Exception::throw_range(ctx, "invalid time zone"))?;
+    Ok(zone.offset_seconds(epoch_ms))
 }
 
 fn resolve_locale(tag: &str) -> String {

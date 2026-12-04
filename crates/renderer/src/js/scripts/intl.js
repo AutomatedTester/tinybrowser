@@ -532,11 +532,7 @@
   // https://402.ecma-international.org/#sec-tolocaltime
   function zonedDate(date, slots) {
     const epochMs = call(dateValueOf, date);
-    if (!slots.defaultTimeZone && slots.timeZone === 'UTC') {
-      return new dateConstructor(epochMs);
-    }
-    const name = slots.defaultTimeZone ? nativeDefaultTimeZone() : slots.timeZone;
-    return new dateConstructor(epochMs + nativeZoneOffsetSeconds(name, epochMs) * 1000);
+    return new dateConstructor(epochMs + nativeZoneOffsetSeconds(slots.timeZone, epochMs) * 1000);
   }
 
   function formatCustomDateTime(date, slots) {
@@ -728,7 +724,6 @@
     const hour12 = locale === 'en-US' || locale === 'ko-KR';
     dateTimeSlotsSet(instance, {
       locale, dateStyle, timeStyle, timeZone, components,
-      defaultTimeZone: timeZoneOption === undefined,
       dateCode: dateCode < 0 ? 0 : dateCode, timeCode, customFormat, usesHour, hour12, boundFormat: null,
     });
   }

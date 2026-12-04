@@ -3,6 +3,8 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+pub use crate::time_zone::{InvalidTimeZone, TimeZone};
+
 pub use net::fetch::{
     BodyDelivery, CookiePolicy, CorsMode, CorsRequest, DialFailure, DialKind, DialOutcome,
     DialRequest, FrameId, MAX_RESPONSE_BODY_BYTES, ReferrerRequest, RequestCache, RequestPolicy,
@@ -388,6 +390,8 @@ pub struct TabState {
     pub popup_sandbox: SandboxFlags,
     // https://html.spec.whatwg.org/multipage/webappapis.html#secure-contexts
     pub secure_context: Option<bool>,
+    // https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setTimezoneOverride
+    pub time_zone: Option<TimeZone>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
