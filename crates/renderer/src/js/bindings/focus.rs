@@ -897,10 +897,6 @@ pub(crate) fn install_webdriver_bridge(ctx: &Ctx<'_>) -> Result<()> {
         crate::js::host_fn::function(globals.ctx(), 1, wrap_webdriver_element)?,
     )?;
     globals.set(
-        "__tbActivate",
-        crate::js::host_fn::function(globals.ctx(), 1, wrap_activate_element)?,
-    )?;
-    globals.set(
         "__tbSetNativeValue",
         crate::js::host_fn::function(globals.ctx(), 2, wrap_set_native_value)?,
     )?;
@@ -1091,24 +1087,6 @@ fn consume_user_activation(ctx: Ctx<'_>) -> Result<bool> {
     Ok(super::world(&ctx)?.borrow_mut().consume_user_activation())
 }
 
-// https://html.spec.whatwg.org/multipage/interaction.html#activation-behavior
-fn activate_element<'js>(ctx: Ctx<'js>, element: Value<'js>) -> Result<()> {
-    let Some(node) = host_node_id(&ctx, &element) else {
-        return Ok(());
-    };
-    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-fe-disabled
-    {
-        let world = world_for_node(&ctx, node)?;
-        let world = world.borrow();
-        if let Some(parsed) = world.document(node)
-            && is_actually_disabled(&parsed.document.base, node.node)
-        {
-            return Ok(());
-        }
-    }
-    run_activation(&ctx, node, node)
-}
-
 // https://html.spec.whatwg.org/multipage/interaction.html#input-events
 fn set_native_value<'a>(ctx: Ctx<'a>, element: Value<'a>, value: LegacyNullString) -> Result<()> {
     let Some(node) = host_node_id(&ctx, &element) else {
@@ -1167,7 +1145,6 @@ fn set_native_value<'a>(ctx: Ctx<'a>, element: Value<'a>, value: LegacyNullStrin
     Ok(())
 }
 
-crate::js::host_fn::host_fn!(wrap_activate_element = activate_element(ctx, element: Value<'js>) -> try ());
 crate::js::host_fn::host_fn!(wrap_set_native_value = set_native_value(ctx, element: Value<'js>, value: LegacyNullString) -> try ());
 crate::js::host_fn::host_fn!(wrap_user_activation_active = user_activation_active(ctx, ) -> try bool);
 crate::js::host_fn::host_fn!(wrap_user_activation_sticky = user_activation_sticky(ctx, ) -> try bool);

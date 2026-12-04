@@ -252,9 +252,6 @@ enum InspectionCommand {
     Opener {
         reply: ReplySender<Option<TabId>>,
     },
-    WindowName {
-        reply: ReplySender<Option<renderer::ContextName>>,
-    },
     History {
         reply: ReplySender<HistorySnapshot>,
     },
@@ -602,11 +599,6 @@ impl TabHandle {
 
     pub async fn opener(&self) -> Result<Option<TabId>, TabError> {
         self.ask(|reply| Command::Inspect(InspectionCommand::Opener { reply }))
-            .await
-    }
-
-    pub async fn window_name(&self) -> Result<Option<renderer::ContextName>, TabError> {
-        self.ask(|reply| Command::Inspect(InspectionCommand::WindowName { reply }))
             .await
     }
 
@@ -2341,7 +2333,6 @@ impl InspectionCommand {
             }
             Self::Frames { reply } => reply.is_closed(),
             Self::Opener { reply } => reply.is_closed(),
-            Self::WindowName { reply } => reply.is_closed(),
             Self::History { reply } => reply.is_closed(),
             Self::LastNavigationFailed { reply } => reply.is_closed(),
         }
@@ -2377,9 +2368,6 @@ impl InspectionCommand {
             }
             Self::Opener { reply } => {
                 let _result = reply.send(Ok(tab.tabs.opener(tab.id)));
-            }
-            Self::WindowName { reply } => {
-                let _result = reply.send(Ok(tab.tabs.name(tab.id)));
             }
             Self::History { reply } => {
                 let _result = reply.send(Ok(tab.history.snapshot()));

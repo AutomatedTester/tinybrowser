@@ -2,7 +2,6 @@ host.__tb_getOwnPropertyNames = __tbGetOwnPropertyNames;
 host.__tb_getOwnPropertySymbols = __tbGetOwnPropertySymbols;
 host.__tb_getOwnPropertyDescriptor = __tbGetOwnPropertyDescriptor;
 host.__tb_getPrototypeOf = __tbGetPrototypeOf;
-host.__tb_isArray = __tbIsArray;
 host.__tb_symbolToString = __tbSymbolToString;
 host.__tb_set = __tbSetConstructor;
 host.__tb_set_has = __tbSetHas;

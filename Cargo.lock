@@ -4173,7 +4173,6 @@ dependencies = [
  "getrandom",
  "http",
  "logging",
- "serde",
  "serde_json",
  "server",
  "tokio",

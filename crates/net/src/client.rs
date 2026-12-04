@@ -369,11 +369,6 @@ impl Agent {
         self.jar().clear();
     }
 
-    #[must_use]
-    pub fn export_cookies(&self) -> Vec<crate::CookieRecord> {
-        self.jar().snapshot()
-    }
-
     pub fn import_cookies(&self, records: Vec<crate::CookieRecord>) {
         self.jar().restore(records, self.clock.now());
     }

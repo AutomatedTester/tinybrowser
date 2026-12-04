@@ -64,7 +64,7 @@ where
             WebSocketStream::from_raw_socket(TokioIo::new(io), Role::Server, Some(config)).await;
         handler(socket).await;
     });
-    switching_protocols(&accept)
+    switching_protocols(accept)
 }
 
 fn upgrade_key(request: &Request) -> Result<String, HandshakeRejection> {
@@ -75,13 +75,7 @@ fn upgrade_key(request: &Request) -> Result<String, HandshakeRejection> {
         return Err(HandshakeRejection::Method);
     }
     let headers = request.headers();
-    let has_upgrade = headers.get_all(header::UPGRADE).iter().any(|value| {
-        value.to_str().is_ok_and(|value| {
-            value
-                .split(',')
-                .any(|token| token.trim().eq_ignore_ascii_case("websocket"))
-        })
-    });
+    let has_upgrade = is_upgrade_request(request);
     let has_connection = headers.get_all(header::CONNECTION).iter().any(|value| {
         value.to_str().is_ok_and(|value| {
             value
@@ -148,7 +142,7 @@ fn rejection_response(rejection: HandshakeRejection) -> Response {
     }
 }
 
-fn switching_protocols(accept: &str) -> Response {
+fn switching_protocols(accept: HeaderValue) -> Response {
     let mut response = Response::new(Full::new(Bytes::new()));
     *response.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
     response
@@ -157,22 +151,16 @@ fn switching_protocols(accept: &str) -> Response {
     response
         .headers_mut()
         .insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
-    match HeaderValue::from_str(accept) {
-        Ok(value) => {
-            response
-                .headers_mut()
-                .insert(header::SEC_WEBSOCKET_ACCEPT, value);
-        }
-        Err(_) => {
-            *response.status_mut() = StatusCode::BAD_REQUEST;
-        }
-    }
+    response
+        .headers_mut()
+        .insert(header::SEC_WEBSOCKET_ACCEPT, accept);
     response
 }
 
-fn accept_key(key: &str) -> String {
+fn accept_key(key: &str) -> HeaderValue {
     let mut hasher = Sha1::new();
     hasher.update(key.as_bytes());
     hasher.update(WS_GUID.as_bytes());
-    BASE64_STANDARD.encode(hasher.finalize())
+    let encoded = BASE64_STANDARD.encode(hasher.finalize());
+    HeaderValue::from_str(&encoded).expect("base64 output is visible ASCII")
 }

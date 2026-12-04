@@ -627,12 +627,6 @@ impl NetworkBroker {
     }
 
     #[must_use]
-    pub fn response_body(&self, request_id: NetworkRequestId) -> Option<Vec<u8>> {
-        self.response_body_with_tab(request_id)
-            .map(|(_, bytes)| bytes)
-    }
-
-    #[must_use]
     pub fn response_body_with_tab(
         &self,
         request_id: NetworkRequestId,

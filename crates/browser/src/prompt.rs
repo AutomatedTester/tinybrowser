@@ -352,42 +352,28 @@ impl PromptBroker {
             });
             return rx.await.unwrap_or(PromptOutcome::Dismissed);
         }
-        match behavior {
-            PromptBehavior::Accept | PromptBehavior::AcceptAndNotify => {
-                if behavior.notifies() {
-                    let _ = self.events.send(PromptEvent::Opened {
-                        info: info.clone(),
-                        handler: behavior,
-                    });
-                }
-                let _ = self.events.send(PromptEvent::Closed {
-                    tab,
-                    frame,
-                    kind,
-                    accepted: true,
-                    user_text: default_value.clone(),
-                });
-                PromptOutcome::Accepted {
-                    text: default_value,
-                }
-            }
-            PromptBehavior::Dismiss | PromptBehavior::DismissAndNotify => {
-                if behavior.notifies() {
-                    let _ = self.events.send(PromptEvent::Opened {
-                        info: info.clone(),
-                        handler: behavior,
-                    });
-                }
-                let _ = self.events.send(PromptEvent::Closed {
-                    tab,
-                    frame,
-                    kind,
-                    accepted: false,
-                    user_text: None,
-                });
-                PromptOutcome::Dismissed
-            }
-            PromptBehavior::Ignore => unreachable!(),
+        if behavior.notifies() {
+            let _ = self.events.send(PromptEvent::Opened {
+                info,
+                handler: behavior,
+            });
+        }
+        let accepted = matches!(
+            behavior,
+            PromptBehavior::Accept | PromptBehavior::AcceptAndNotify
+        );
+        let user_text = if accepted { default_value } else { None };
+        let _ = self.events.send(PromptEvent::Closed {
+            tab,
+            frame,
+            kind,
+            accepted,
+            user_text: user_text.clone(),
+        });
+        if accepted {
+            PromptOutcome::Accepted { text: user_text }
+        } else {
+            PromptOutcome::Dismissed
         }
     }
 }
