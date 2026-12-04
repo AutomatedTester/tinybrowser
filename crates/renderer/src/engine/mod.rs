@@ -1319,6 +1319,13 @@ impl Engine {
         self.drain_ready_until(std::time::Instant::now() + crate::TURN_SCRIPT_BUDGET)
     }
 
+    // https://drafts.csswg.org/css-animations-1/#events
+    pub(crate) fn sample_animations(&mut self) {
+        for document in self.frames.values_mut() {
+            document.sample_animations();
+        }
+    }
+
     #[must_use]
     pub fn drain_ready_until(&mut self, deadline: std::time::Instant) -> bool {
         self.drain_ready_slice(deadline, deadline)

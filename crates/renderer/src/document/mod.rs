@@ -3655,6 +3655,11 @@ impl Document {
         }
     }
 
+    // https://drafts.csswg.org/css-animations-1/#events
+    pub(crate) fn sample_animations(&mut self) {
+        let _passes = self.settle_layout();
+    }
+
     fn settle_layout(&mut self) -> Option<u32> {
         let passes = {
             let world = self.world.borrow();
