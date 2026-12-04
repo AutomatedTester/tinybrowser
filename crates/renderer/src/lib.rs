@@ -24,15 +24,54 @@ pub use embedded::EmbeddedRenderer;
 pub use engine::{DEFAULT_VIEWPORT, Engine, EngineGroup, decode_data_url, decode_data_url_bounded};
 pub use render::RgbaImage;
 
+static BUILTIN_FALLBACK_FONT: &[u8] = include_bytes!("../assets/fallback-sans.woff2");
+
+const FALLBACK_GENERICS: [parley::fontique::GenericFamily; 4] = [
+    parley::fontique::GenericFamily::SansSerif,
+    parley::fontique::GenericFamily::Serif,
+    parley::fontique::GenericFamily::Monospace,
+    parley::fontique::GenericFamily::SystemUi,
+];
+
+fn install_builtin_fallback(
+    font_ctx: &mut parley::FontContext,
+) -> Option<parley::fontique::FamilyId> {
+    let decoded = crate::js::fonts::decode_font(BUILTIN_FALLBACK_FONT.to_vec());
+    if decoded.is_empty() {
+        return None;
+    }
+    let registered = font_ctx
+        .collection
+        .register_fonts(parley::fontique::Blob::new(Arc::new(decoded)), None);
+    let id = registered.first().map(|(id, _)| *id)?;
+    for generic in FALLBACK_GENERICS {
+        font_ctx
+            .collection
+            .set_generic_families(generic, std::iter::once(id));
+    }
+    Some(id)
+}
+
 #[derive(Clone)]
-pub struct Fonts(parley::FontContext);
+pub struct Fonts {
+    ctx: parley::FontContext,
+    builtin_fallback: Option<parley::fontique::FamilyId>,
+}
 
 #[cfg(not(target_os = "linux"))]
 impl Default for Fonts {
     fn default() -> Self {
         let mut font_ctx = parley::FontContext::default();
         font_ctx.collection.make_shared();
-        Self(font_ctx)
+        let builtin_fallback = if font_ctx.collection.family_ids().next().is_none() {
+            install_builtin_fallback(&mut font_ctx)
+        } else {
+            None
+        };
+        Self {
+            ctx: font_ctx,
+            builtin_fallback,
+        }
     }
 }
 
@@ -599,45 +638,81 @@ fn load_linux_system_fonts() -> (Fonts, Vec<std::path::PathBuf>) {
     font_ctx.collection.make_shared();
     font_ctx.collection.load_fonts_from_paths(&unique_dirs);
     let first_family = font_ctx.collection.family_ids().next();
-    apply_linux_generic_families(&mut font_ctx, &aliases, first_family);
-    apply_linux_script_fallbacks(&mut font_ctx, &aliases);
-    (Fonts(font_ctx), unique_dirs)
+    let builtin_fallback = if first_family.is_none() {
+        install_builtin_fallback(&mut font_ctx)
+    } else {
+        apply_linux_generic_families(&mut font_ctx, &aliases, first_family);
+        apply_linux_script_fallbacks(&mut font_ctx, &aliases);
+        None
+    };
+    (
+        Fonts {
+            ctx: font_ctx,
+            builtin_fallback,
+        },
+        unique_dirs,
+    )
 }
 
 impl Fonts {
+    pub(crate) fn font_context(&self) -> parley::FontContext {
+        self.ctx.clone()
+    }
+
+    pub(crate) fn into_font_context(self) -> parley::FontContext {
+        self.ctx
+    }
+
     #[must_use]
     pub fn has_families(&mut self) -> bool {
-        self.0.collection.family_ids().next().is_some()
+        self.ctx
+            .collection
+            .family_ids()
+            .any(|id| Some(id) != self.builtin_fallback)
     }
+
     pub fn register_font(&mut self, data: Arc<dyn AsRef<[u8]> + Send + Sync>) -> usize {
-        self.0
+        self.ctx
             .collection
             .register_fonts(parley::fontique::Blob::new(data), None)
             .len()
     }
 
     pub fn register_fallback_font(&mut self, data: Vec<u8>) -> usize {
-        use parley::fontique::{Blob, GenericFamily};
+        use parley::fontique::Blob;
 
         let decoded = crate::js::fonts::decode_font(data);
         if decoded.is_empty() {
             return 0;
         }
         let registered = self
-            .0
+            .ctx
             .collection
             .register_fonts(Blob::new(Arc::new(decoded)), None);
         let families: Vec<_> = registered.iter().map(|(id, _)| *id).collect();
         if !families.is_empty() {
-            for generic in [
-                GenericFamily::SansSerif,
-                GenericFamily::Serif,
-                GenericFamily::Monospace,
-                GenericFamily::SystemUi,
-            ] {
-                self.0
-                    .collection
-                    .append_generic_families(generic, families.iter().copied());
+            for generic in FALLBACK_GENERICS {
+                if let Some(builtin) = self.builtin_fallback {
+                    let mut ordered: Vec<_> = self
+                        .ctx
+                        .collection
+                        .generic_families(generic)
+                        .filter(|&id| id != builtin)
+                        .collect();
+                    for &id in &families {
+                        if !ordered.contains(&id) {
+                            ordered.push(id);
+                        }
+                    }
+                    ordered.push(builtin);
+                    self.ctx
+                        .collection
+                        .set_generic_families(generic, ordered.into_iter());
+                } else {
+                    self.ctx
+                        .collection
+                        .append_generic_families(generic, families.iter().copied());
+                }
             }
         }
         families.len()
@@ -664,11 +739,26 @@ pub use storage::PendingStorageEvent;
 
 #[cfg(test)]
 mod shared_font_tests {
-    use super::Fonts;
+    use super::{FALLBACK_GENERICS, Fonts, install_builtin_fallback};
     use std::sync::Arc;
 
     static REGISTERED: &[u8] = include_bytes!("../testdata/tiny.ttf");
     static FALLBACK: &[u8] = include_bytes!("../testdata/tiny-fallback.ttf");
+
+    fn empty_fonts_with_builtin_fallback() -> Fonts {
+        let mut font_ctx = parley::FontContext {
+            collection: parley::fontique::Collection::new(parley::fontique::CollectionOptions {
+                shared: true,
+                system_fonts: false,
+            }),
+            source_cache: parley::fontique::SourceCache::default(),
+        };
+        let builtin_fallback = install_builtin_fallback(&mut font_ctx);
+        Fonts {
+            ctx: font_ctx,
+            builtin_fallback,
+        }
+    }
 
     #[test]
     fn a_clone_sees_fonts_registered_after_default() {
@@ -676,7 +766,7 @@ mod shared_font_tests {
         let mut clone = fonts.clone();
         assert!(
             clone
-                .0
+                .ctx
                 .collection
                 .family_by_name("Tinybrowser Test")
                 .is_none(),
@@ -686,7 +776,7 @@ mod shared_font_tests {
         assert_eq!(fonts.register_font(data), 1);
         assert!(
             clone
-                .0
+                .ctx
                 .collection
                 .family_by_name("Tinybrowser Test")
                 .is_some()
@@ -700,7 +790,7 @@ mod shared_font_tests {
         let mut clone = fonts.clone();
         assert!(
             clone
-                .0
+                .ctx
                 .collection
                 .family_by_name("Tinybrowser Fallback")
                 .is_none(),
@@ -709,11 +799,41 @@ mod shared_font_tests {
         assert_eq!(fonts.register_fallback_font(FALLBACK.to_vec()), 1);
         assert!(
             clone
-                .0
+                .ctx
                 .collection
                 .family_by_name("Tinybrowser Fallback")
                 .is_some()
         );
+    }
+
+    #[test]
+    fn builtin_fallback_yields_priority_to_user_registered_fonts() {
+        let mut fonts = empty_fonts_with_builtin_fallback();
+        let mut clone = fonts.clone();
+        let builtin_id = fonts
+            .builtin_fallback
+            .expect("embedded fallback font decodes");
+        assert!(!fonts.has_families());
+        assert_eq!(
+            fonts.ctx.collection.family_name(builtin_id),
+            Some("TinyBrowser Sans")
+        );
+        for generic in FALLBACK_GENERICS {
+            let list: Vec<_> = clone.ctx.collection.generic_families(generic).collect();
+            assert_eq!(list, vec![builtin_id]);
+        }
+
+        assert_eq!(fonts.register_fallback_font(FALLBACK.to_vec()), 1);
+        assert!(clone.has_families());
+        let user_id = clone
+            .ctx
+            .collection
+            .family_id("Tinybrowser Fallback")
+            .expect("user fallback family registered");
+        for generic in FALLBACK_GENERICS {
+            let list: Vec<_> = clone.ctx.collection.generic_families(generic).collect();
+            assert_eq!(list, vec![user_id, builtin_id]);
+        }
     }
 }
 
@@ -723,12 +843,12 @@ mod tests {
     fn linux_system_fonts_configure_script_fallbacks() {
         let mut fonts = super::Fonts::default();
         let installed: Vec<(parley::fontique::FamilyId, String)> = fonts
-            .0
+            .ctx
             .collection
             .family_ids()
             .collect::<Vec<_>>()
             .into_iter()
-            .filter_map(|id| Some((id, fonts.0.collection.family_name(id)?.to_owned())))
+            .filter_map(|id| Some((id, fonts.ctx.collection.family_name(id)?.to_owned())))
             .collect();
         if installed.is_empty() {
             return;
@@ -739,7 +859,7 @@ mod tests {
         });
         if has_cjk {
             let has_hani = fonts
-                .0
+                .ctx
                 .collection
                 .fallback_families(parley::fontique::FallbackKey::new(
                     parley::fontique::Script::from_bytes(*b"Hani"),
@@ -757,7 +877,7 @@ mod tests {
         });
         if has_common_source {
             let has_common = fonts
-                .0
+                .ctx
                 .collection
                 .fallback_families(parley::fontique::FallbackKey::new(
                     parley::fontique::Script::from_bytes(*b"Zyyy"),

@@ -1947,7 +1947,7 @@ pub(in crate::js::bindings) fn fragment_base_url(
         .unwrap_or_else(|| {
             (
                 crate::render::INVALID_BASE_URL.to_owned(),
-                crate::Fonts::default().0,
+                crate::Fonts::default().into_font_context(),
             )
         })
 }

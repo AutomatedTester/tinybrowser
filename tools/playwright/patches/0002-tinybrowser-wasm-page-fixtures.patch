@@ -76,8 +76,7 @@ new file mode 100644
 index 0000000..b9c1d7a
 --- /dev/null
 +++ b/tests/tinybrowser/tinybrowserWasmTest.ts
-@@ -0,0 +1,100 @@
-+import * as fs from 'fs';
+@@ -0,0 +1,98 @@
 +import * as path from 'path';
 +import { pathToFileURL } from 'url';
 +import type { Page } from 'playwright-core';
@@ -141,13 +140,11 @@ index 0000000..b9c1d7a
 +  tinybrowserWasmBrowser: [async ({}, use) => {
 +    const driver = await loadWasmDriver();
 +    const dist = wasmDistDirectory();
-+    const fontPath = path.resolve(dist, '..', '..', '..', 'crates', 'renderer', 'testdata', 'tiny.ttf');
 +    const engine = await driver.createTinyBrowser({
 +      instantiate: driver.instantiate,
 +      module: driver.createNodeModuleLoader(path.join(dist, 'wasm', 'tinybrowser.core.wasm')),
 +      wasi: driver.createNodeWasi(),
 +      transport: driver.createNodeTransport(),
-+      fonts: fs.existsSync(fontPath) ? [fs.readFileSync(fontPath)] : [],
 +    });
 +    const browser = driver.createPlaywright(engine, {
 +      defaultTimeoutMs: 2000,

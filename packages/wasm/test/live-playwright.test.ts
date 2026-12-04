@@ -1,5 +1,4 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import { join } from "node:path";
@@ -24,9 +23,6 @@ import type {
 import { instantiate } from "../dist/wasm/tinybrowser.js";
 
 const WASM_DIRECTORY = fileURLToPath(new URL("../dist/wasm/", import.meta.url));
-const FONT_PATH = fileURLToPath(
-  new URL("../../../crates/renderer/testdata/tiny.ttf", import.meta.url),
-);
 const PNG_SIGNATURE = [137, 80, 78, 71, 13, 10, 26, 10];
 
 interface LiveWindow extends Window {
@@ -217,7 +213,6 @@ beforeAll(async () => {
     module: createNodeModuleLoader(join(WASM_DIRECTORY, "tinybrowser.core.wasm")),
     wasi: createNodeWasi(),
     transport: createNodeTransport(),
-    fonts: [readFileSync(FONT_PATH)],
   });
   browser = createPlaywright(engine, {
     defaultTimeoutMs: 10_000,

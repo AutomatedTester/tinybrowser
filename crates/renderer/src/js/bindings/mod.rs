@@ -2249,7 +2249,7 @@ mod realm_tests {
             identity.clone(),
             Arc::new(tokio::sync::Notify::new()),
             Arc::new(Stop::new()),
-            crate::Fonts::default().0,
+            crate::Fonts::default().into_font_context(),
         ));
         let worker_dir = Arc::new(crate::worker::WorkerDirectory::new(Arc::clone(&common)));
         let runtime = crate::js::FrameRuntime {
@@ -2264,7 +2264,7 @@ mod realm_tests {
             turn_deadline: Rc::new(std::cell::Cell::new(None)),
             event_seq: Rc::new(std::cell::Cell::new(0)),
             worker_dir,
-            font_ctx: crate::Fonts::default().0,
+            font_ctx: crate::Fonts::default().into_font_context(),
         };
         let mut world = World::new(
             Url::parse(url).expect("test url"),
@@ -2276,7 +2276,7 @@ mod realm_tests {
         let id = world.replace_document(crate::parse_html(
             html,
             blitz_dom::DocumentConfig {
-                font_ctx: Some(crate::Fonts::default().0),
+                font_ctx: Some(crate::Fonts::default().into_font_context()),
                 ..blitz_dom::DocumentConfig::default()
             },
         ));

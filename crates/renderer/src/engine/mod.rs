@@ -163,7 +163,7 @@ impl Engine {
             identity.clone(),
             wake,
             stop,
-            group.fonts.0.clone(),
+            group.fonts.font_context(),
         ));
         let worker_dir = Arc::new(WorkerDirectory::new(Arc::clone(&common)));
         let engine_id = group.registry.borrow_mut().allocate_engine();
@@ -179,7 +179,7 @@ impl Engine {
             turn_deadline: Rc::new(std::cell::Cell::new(None)),
             event_seq: Rc::new(std::cell::Cell::new(0)),
             worker_dir,
-            font_ctx: group.fonts.0.clone(),
+            font_ctx: group.fonts.font_context(),
         };
         let main = Document::with_shared(FrameId::MAIN, &runtime, &init_scripts, &bindings);
         let mut frames = BTreeMap::new();

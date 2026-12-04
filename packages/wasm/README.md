@@ -299,9 +299,10 @@ and `mouse` send trusted input, including `dblclick` and Playwright key chords.
 `screenshot()` returns a PNG in a `Uint8Array`.
 
 The facade drives the main frame only. It does not provide `@playwright/test`,
-traces, or `page.route()`. To intercept hops, use `createFetchTransport`. To get
-non-zero layout boxes on inline elements and form controls for locator clicks,
-pass at least one font in `createTinyBrowser({ fonts })`. If you run the native
+traces, or `page.route()`. To intercept hops, use `createFetchTransport`. The
+engine embeds a 5.2 KiB Basic Latin sans-serif fallback font so layout, locator
+clicks, and ASCII screenshots work without passing `fonts`; any font registered
+through `fonts` or `loadFonts` takes priority ahead of it. If you run the native
 binary, connect the official `playwright-core` over CDP instead.
 
 Each facade object exposes `.raw` for the driver below it: `browser.raw` is the
