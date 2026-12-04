@@ -32,6 +32,8 @@ pub use runtime::Stop;
 pub(crate) use runtime::{FrameRuntime, SharedRuntime};
 pub(crate) use world::{FrameNavigation, NavigationTarget, RealmRegistry};
 
+use crate::time_zone::{self, TimeZone, TimeZoneCell};
+
 use enumerated::Enumerated;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::fmt;
@@ -346,17 +348,26 @@ impl DialOptions {
 }
 
 // https://bellard.org/quickjs/quickjs.html
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct SharedJsRuntime {
     slot: Rc<OnceCell<Result<Runtime, Box<str>>>>,
     // https://html.spec.whatwg.org/multipage/webappapis.html#the-javascript-agent
     limits: Rc<Cell<Option<(usize, usize)>>>,
+    // https://tc39.es/ecma262/#sec-systemtimezoneidentifier
+    time_zone: TimeZoneCell,
+}
+
+impl Default for SharedJsRuntime {
+    fn default() -> Self {
+        Self::new(time_zone::time_zone_cell(TimeZone::host()))
+    }
 }
 
 #[derive(Clone)]
 pub(crate) struct JsRuntimeHandle {
     slot: Weak<OnceCell<Result<Runtime, Box<str>>>>,
     limits: Weak<Cell<Option<(usize, usize)>>>,
+    time_zone: TimeZoneCell,
 }
 
 impl JsRuntimeHandle {
@@ -364,7 +375,16 @@ impl JsRuntimeHandle {
         Some(SharedJsRuntime {
             slot: self.slot.upgrade()?,
             limits: self.limits.upgrade()?,
+            time_zone: Arc::clone(&self.time_zone),
         })
+    }
+
+    pub(crate) fn time_zone(&self) -> TimeZoneCell {
+        Arc::clone(&self.time_zone)
+    }
+
+    pub(crate) fn set_time_zone(&self, zone: TimeZone) {
+        time_zone::write_time_zone(&self.time_zone, zone);
     }
 
     fn set_limits(&self, worker: bool) {
@@ -384,6 +404,7 @@ impl JsRuntimeHandle {
                 .limits
                 .upgrade()
                 .ok_or_else(|| JsError::Engine("renderer JS runtime has been released".into()))?,
+            time_zone: Arc::clone(&self.time_zone),
         }
         .get()
         .cloned()
@@ -391,10 +412,23 @@ impl JsRuntimeHandle {
 }
 
 impl SharedJsRuntime {
+    pub(crate) fn new(time_zone: TimeZoneCell) -> Self {
+        Self {
+            slot: Rc::new(OnceCell::new()),
+            limits: Rc::new(Cell::new(None)),
+            time_zone,
+        }
+    }
+
+    pub(crate) fn time_zone(&self) -> TimeZoneCell {
+        Arc::clone(&self.time_zone)
+    }
+
     pub(crate) fn handle(&self) -> JsRuntimeHandle {
         JsRuntimeHandle {
             slot: Rc::downgrade(&self.slot),
             limits: Rc::downgrade(&self.limits),
+            time_zone: Arc::clone(&self.time_zone),
         }
     }
 
@@ -424,6 +458,11 @@ impl SharedJsRuntime {
     pub(crate) fn get(&self) -> Result<&Runtime, JsError> {
         let slot = self.slot.get_or_init(|| {
             let runtime = Runtime::new().map_err(|err| err.to_string().into_boxed_str())?;
+            // https://tc39.es/ecma262/#sec-local-time-zone-adjustment
+            let zone = Arc::clone(&self.time_zone);
+            runtime.set_time_zone_offset_handler(Some(Box::new(move |epoch_ms| {
+                time_zone::read_time_zone(&zone).offset_seconds(epoch_ms)
+            })));
             // https://tc39.es/ecma262/#sec-abstract-operations-for-sharedarraybuffer-objects
             runtime.install_shared_array_buffer_hooks();
             runtime.set_loader(modules::WebModuleResolver, modules::WebModuleLoader);

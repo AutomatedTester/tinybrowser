@@ -185,6 +185,10 @@ enum Command {
         identity: Option<Box<net::ValidIdentity>>,
         reply: ReplySender<()>,
     },
+    SetTimeZone {
+        time_zone: renderer::TimeZoneId,
+        reply: ReplySender<()>,
+    },
     SetExtraHeaders {
         headers: Vec<(String, String)>,
         reply: ReplySender<()>,
@@ -475,6 +479,12 @@ impl TabHandle {
             reply,
         })
         .await
+    }
+
+    // https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setTimezoneOverride
+    pub async fn set_time_zone(&self, time_zone: renderer::TimeZoneId) -> Result<(), TabError> {
+        self.ask(|reply| Command::SetTimeZone { time_zone, reply })
+            .await
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-setExtraHTTPHeaders
@@ -2204,6 +2214,7 @@ impl Command {
             | Command::RemoveInitScript { reply, .. }
             | Command::SetViewport { reply, .. }
             | Command::SetIdentity { reply, .. }
+            | Command::SetTimeZone { reply, .. }
             | Command::SetExtraHeaders { reply, .. }
             | Command::AddBinding { reply, .. } => reply.is_closed(),
             Command::AdoptRenderer { reply, .. } => reply.is_closed(),
@@ -2254,6 +2265,9 @@ impl Command {
             } => answer(reply, set_viewport(tab, frame, viewport).await),
             Command::SetIdentity { identity, reply } => {
                 answer(reply, set_identity(tab, identity.map(|value| *value)).await);
+            }
+            Command::SetTimeZone { time_zone, reply } => {
+                answer(reply, set_time_zone(tab, time_zone).await);
             }
             Command::SetExtraHeaders { headers, reply } => {
                 answer(reply, set_extra_headers(tab, &headers));
@@ -2478,6 +2492,12 @@ async fn set_identity(tab: &mut Tab, identity: Option<net::ValidIdentity>) -> Re
         .and_then(reply_unit)?;
     }
     Ok(())
+}
+
+async fn set_time_zone(tab: &mut Tab, time_zone: renderer::TimeZoneId) -> Result<(), TabError> {
+    tab.renderer_request(RendererCommand::SetTimeZone { time_zone })
+        .await
+        .and_then(reply_unit)
 }
 
 async fn screenshot_frame(

@@ -16,6 +16,7 @@ mod storage;
 pub(crate) mod task_queue;
 #[cfg(test)]
 mod test_services;
+mod time_zone;
 mod timers;
 mod window_features;
 mod worker;
@@ -23,6 +24,7 @@ mod worker;
 pub use embedded::EmbeddedRenderer;
 pub use engine::{DEFAULT_VIEWPORT, Engine, EngineGroup, decode_data_url, decode_data_url_bounded};
 pub use render::RgbaImage;
+pub use time_zone::{InvalidTimeZone, TimeZone, TimeZoneId};
 
 static BUILTIN_FALLBACK_FONT: &[u8] = include_bytes!("../assets/fallback-sans.woff2");
 

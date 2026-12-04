@@ -781,7 +781,7 @@ function findAx(
   };
 }
 
-describe("live Wasm 0.8.0 surface", () => {
+describe("live Wasm 0.9.0 surface", () => {
   test("AX tree, DOM handles, frames, and stale handles", async () => {
     await withBrowser(async (browser) => {
       const context = browser.createContext();
@@ -1316,6 +1316,51 @@ describe("live Wasm 0.8.0 surface", () => {
         }
       } finally {
         opener.dispose();
+        context.dispose();
+      }
+    });
+  });
+});
+
+describe("live Wasm time zone", () => {
+  test("Date and Intl use the host zone by default", async () => {
+    await withBrowser(async (browser) => {
+      const context = browser.createContext();
+      const tab = context.openTab();
+      try {
+        await tab.mount("http://zone.test/", "<!doctype html><title>zone</title>", {
+          waitUntil: "load",
+        });
+        expect(tab.eval("new Date(0).getTimezoneOffset()")).toBe(
+          String(new Date(0).getTimezoneOffset()),
+        );
+      } finally {
+        tab.dispose();
+        context.dispose();
+      }
+    });
+  });
+
+  test("an explicit context time zone backs Date and Intl", async () => {
+    await withBrowser(async (browser) => {
+      const context = browser.createContext({ timeZone: "Asia/Jakarta" });
+      const tab = context.openTab();
+      try {
+        await tab.mount("http://zone.test/", "<!doctype html><title>zone</title>", {
+          waitUntil: "load",
+        });
+        expect(tab.eval("new Date(0).getTimezoneOffset()")).toBe("-420");
+        expect(tab.eval("new Date(0).toString()")).toBe(
+          "Thu Jan 01 1970 07:00:00 GMT+0700",
+        );
+        expect(tab.eval("new Date(2026, 11, 5).toISOString()")).toBe(
+          "2026-12-04T17:00:00.000Z",
+        );
+        expect(tab.eval("Intl.DateTimeFormat().resolvedOptions().timeZone")).toBe(
+          "Asia/Jakarta",
+        );
+      } finally {
+        tab.dispose();
         context.dispose();
       }
     });

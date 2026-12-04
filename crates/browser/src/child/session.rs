@@ -252,6 +252,7 @@ fn handle_request(
             | Command::RemoveInitScript { .. }
             | Command::SetViewport { .. }
             | Command::SetIdentity { .. }
+            | Command::SetTimeZone { .. }
             | Command::ContentSize { .. }
             | Command::WaitForJs { .. }
             | Command::CancelWait { .. }
@@ -644,6 +645,10 @@ fn handle_command(engine: &mut Engine, command: Command) -> Handled {
         }
         Command::SetIdentity { identity } => {
             engine.set_identity(*identity);
+            Handled::Reply(Reply::Unit(Ok(())))
+        }
+        Command::SetTimeZone { time_zone } => {
+            engine.set_time_zone(renderer::TimeZone::parse(time_zone));
             Handled::Reply(Reply::Unit(Ok(())))
         }
         Command::ContentSize { frame } => {

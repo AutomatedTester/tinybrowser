@@ -86,6 +86,10 @@ pub enum Command {
     SetIdentity {
         identity: Box<net::ValidIdentity>,
     },
+    // https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setTimezoneOverride
+    SetTimeZone {
+        time_zone: renderer::TimeZoneId,
+    },
     ContentSize {
         frame: FrameId,
     },

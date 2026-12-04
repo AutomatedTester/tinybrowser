@@ -48,7 +48,7 @@ pub use renderer::{
     DEFAULT_VIEWPORT, DeviceScaleFactor, DomBoxModel, DomNode, DomNodeState, DomRect,
     DomRemoteNode, DomReply, DomRequest, DomStyleSheet, FrameId, PromptKind, PromptOutcome,
     RemoteValue, ResourceLimit, ScreenshotClip, ScreenshotFormat, ScreenshotRequest, ScriptFailure,
-    ScriptSource, TabError, Viewport,
+    ScriptSource, TabError, TimeZone, TimeZoneId, Viewport,
 };
 
 pub use dial::SEC_CH_PREFERS_COLOR_SCHEME;

@@ -847,7 +847,7 @@ pub(crate) async fn run_script(
         ScriptMethod::SetDeviceMetricsOverride => set_device_metrics(params, tab).await,
         ScriptMethod::ClearDeviceMetricsOverride => clear_device_metrics(tab).await,
         ScriptMethod::SetUserAgentOverride => set_user_agent_override(params, tab).await,
-        ScriptMethod::SetTimezoneOverride => set_timezone_override(params),
+        ScriptMethod::SetTimezoneOverride => set_timezone_override(params, tab).await,
         ScriptMethod::SetLocaleOverride => set_locale_override(params),
         ScriptMethod::SetGeolocationOverride => set_geolocation_override(params),
         ScriptMethod::ClearGeolocationOverride => Ok(json!({})),
@@ -1310,9 +1310,22 @@ async fn set_user_agent_override(
 }
 
 // https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setTimezoneOverride
-fn set_timezone_override(params: RawParams<'_>) -> Result<Value, DispatchError> {
+async fn set_timezone_override(
+    params: RawParams<'_>,
+    tab: &TabHandle,
+) -> Result<Value, DispatchError> {
     let params: crate::params::SetTimezoneOverride = params.parse()?;
-    let _ = params.timezone_id;
+    if params.timezone_id.is_empty() {
+        tab.set_time_zone(browser::TimeZoneId::host())
+            .await
+            .map_err(|error| DispatchError::Failed(error.to_string()))?;
+        return Ok(json!({}));
+    }
+    let time_zone = browser::TimeZoneId::parse(&params.timezone_id)
+        .map_err(|error| DispatchError::InvalidParams(error.to_string()))?;
+    tab.set_time_zone(time_zone)
+        .await
+        .map_err(|error| DispatchError::Failed(error.to_string()))?;
     Ok(json!({}))
 }
 

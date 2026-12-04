@@ -6,7 +6,7 @@
 /// for one hop and reports what came back. It must not add policy of its own,
 /// because every rule it would re-apply was already applied to the request it
 /// receives.
-package tinybrowser:browser@0.8.0;
+package tinybrowser:browser@0.9.0;
 
 interface types {
     /// One header field, name and value verbatim.
@@ -511,13 +511,18 @@ interface engine {
     }
 
     /// One isolated browser context owning its own cookie jar, HTTP cache,
-    /// `localStorage`, and `IndexedDB`.
+    /// `localStorage`, `IndexedDB`, and time zone.
     resource context {
         /// Creates a fresh isolated browser context.
         ///
         /// `user-agent` accepts `"tinybrowser"` (default), `"chrome"`, or any
         /// custom User-Agent string (matching the CLI `--user-agent` flag).
-        constructor(user-agent: option<string>) -> result<context, string>;
+        ///
+        /// `time-zone` is an IANA time zone name such as `"Asia/Jakarta"` that
+        /// backs `Date` and `Intl.DateTimeFormat` in every tab of the context;
+        /// `none` uses the host zone. WASI libc has no time zone database, so a
+        /// host that wants the host's zone must pass its name.
+        constructor(user-agent: option<string>, time-zone: option<string>) -> result<context, string>;
         /// Returns this context's default `User-Agent` header value.
         user-agent: func() -> string;
         /// Opens a new tab bound to this context and mounts `html` at `url`.

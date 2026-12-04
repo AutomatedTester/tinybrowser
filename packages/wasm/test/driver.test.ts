@@ -17,6 +17,7 @@ import type {
 } from "../src/index";
 import {
   createMockModule,
+  MockContext,
   MockTab,
   unusedModuleLoader,
 } from "./mock-engine";
@@ -900,7 +901,25 @@ describe("driver lifecycle", () => {
   });
 });
 
-describe("driver 0.8.0 surface", () => {
+describe("driver time zone", () => {
+  test("defaults the context time zone to the host's", async () => {
+    const { browser } = await createBrowser();
+    const context = browser.createContext();
+    expect((context.raw as MockContext).timeZone).toBe(
+      Intl.DateTimeFormat().resolvedOptions().timeZone,
+    );
+    browser.dispose();
+  });
+
+  test("forwards an explicit context time zone", async () => {
+    const { browser } = await createBrowser();
+    const context = browser.createContext({ timeZone: "Asia/Jakarta" });
+    expect((context.raw as MockContext).timeZone).toBe("Asia/Jakarta");
+    browser.dispose();
+  });
+});
+
+describe("driver 0.9.0 surface", () => {
   const handle: NodeHandle = {
     frame: 0n,
     node: 7n,

@@ -67,6 +67,7 @@ struct ContextState {
     init_scripts: Mutex<Vec<(u64, String)>>,
     next_init_script_id: AtomicU64,
     windows: WindowTable,
+    time_zone: renderer::TimeZone,
     #[cfg(test)]
     test_transport: Option<Arc<dyn Transport>>,
     #[cfg(test)]
@@ -80,6 +81,10 @@ type PromptCall = (u64, renderer::PromptKind, String, Option<String>);
 
 impl ContextState {
     fn new(identity: net::ValidIdentity) -> Self {
+        Self::with_time_zone(identity, renderer::TimeZone::host())
+    }
+
+    fn with_time_zone(identity: net::ValidIdentity, time_zone: renderer::TimeZone) -> Self {
         let transport = Arc::clone(shared_transport());
         let jar = Arc::new(Mutex::new(net::CookieJar::default()));
         let options = AgentOptions {
@@ -100,6 +105,7 @@ impl ContextState {
             init_scripts: Mutex::new(Vec::new()),
             next_init_script_id: AtomicU64::new(1),
             windows: WindowTable::default(),
+            time_zone,
             #[cfg(test)]
             test_transport: None,
             #[cfg(test)]
@@ -299,15 +305,21 @@ struct Context {
 }
 
 impl GuestContext for Context {
-    fn new(user_agent: Option<String>) -> Result<Self, String> {
+    fn new(user_agent: Option<String>, time_zone: Option<String>) -> Result<Self, String> {
         let identity = match user_agent {
             Some(spec) => {
                 net::ValidIdentity::parse_spec(&spec).map_err(|error| error.to_string())?
             }
             None => net::ValidIdentity::default(),
         };
+        let time_zone = match time_zone {
+            Some(name) => renderer::TimeZoneId::parse(&name)
+                .map(renderer::TimeZone::parse)
+                .map_err(|error| error.to_string())?,
+            None => renderer::TimeZone::host(),
+        };
         Ok(Self {
-            state: Arc::new(ContextState::new(identity)),
+            state: Arc::new(ContextState::with_time_zone(identity, time_zone)),
         })
     }
 
@@ -1173,11 +1185,12 @@ impl Tab {
         let owner = services.owner;
         let record = Arc::clone(&services.window);
         let shared_fonts = lock(fonts()).clone();
-        let renderer = EmbeddedRenderer::with_fonts(
+        let mut renderer = EmbeddedRenderer::with_fonts(
             Arc::clone(&services) as Arc<dyn renderer::BrowserServices>,
             context.agent.identity().clone(),
             &shared_fonts,
         );
+        renderer.set_time_zone(context.time_zone.clone());
         let mount = Mount {
             head: renderer::ResponseHead::local(
                 parsed,
@@ -3733,5 +3746,29 @@ mod tests {
         );
         tab.set_user_agent(None).expect("reset");
         assert_eq!(tab.user_agent(), original);
+    }
+
+    #[test]
+    fn context_time_zone_backs_date_and_intl() {
+        let zone = renderer::TimeZone::parse(
+            renderer::TimeZoneId::parse("Asia/Jakarta").expect("iana zone"),
+        );
+        let context = Arc::new(ContextState::with_time_zone(
+            net::ValidIdentity::default(),
+            zone,
+        ));
+        let tab = tab(&context, "https://zone.test/page");
+        assert_eq!(
+            tab.eval("new Date(0).getTimezoneOffset()".to_owned())
+                .expect("offset"),
+            "-420",
+            "a tab ignores its context time zone"
+        );
+        assert_eq!(
+            tab.eval("Intl.DateTimeFormat().resolvedOptions().timeZone".to_owned())
+                .expect("zone name"),
+            "Asia/Jakarta",
+            "Intl reports a time zone other than the context's"
+        );
     }
 }

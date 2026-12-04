@@ -448,7 +448,7 @@ export interface RawTab extends Partial<Disposable> {
 }
 
 export interface RawContextConstructor {
-  new (userAgent?: string): RawContext;
+  new (userAgent?: string, timeZone?: string): RawContext;
 }
 
 export interface RawTabConstructor {

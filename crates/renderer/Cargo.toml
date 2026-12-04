@@ -37,6 +37,9 @@ getrandom = "0.4"
 # ECMA-402 formatting uses a locale-filtered ICU4X blob generated for the
 # supported locale set; compiled_data would retain every CLDR locale.
 fixed_decimal = { version = "0.7.2", features = ["ryu"] }
+# ECMA-262 local time is the host zone. WASI libc ships no tzdb, so the engine
+# carries the IANA database itself.
+jiff = { version = "0.2", default-features = false, features = ["std", "tz-system", "tzdb-bundle-always"] }
 icu_calendar = { version = "2.3.0", default-features = false }
 icu_datetime = { version = "2.3.0", default-features = false, features = ["serde"] }
 icu_decimal = { version = "2.3.0", default-features = false, features = ["alloc", "ryu", "serde"] }
@@ -137,3 +140,4 @@ webidl-bindgen = { path = "../webidl-bindgen" }
 
 [dev-dependencies]
 webidl-bindgen = { path = "../webidl-bindgen" }
+serde_json = "1"

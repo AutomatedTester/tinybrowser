@@ -182,6 +182,7 @@ export interface CreatePlaywrightOptions {
 
 export interface PlaywrightContextOptions {
   userAgent?: string;
+  timezoneId?: string;
   storageState?: StorageState;
   viewport?: ViewportSize | null;
   deviceScaleFactor?: number;
@@ -1439,6 +1440,9 @@ export class PlaywrightBrowser {
     const createOptions: CreateContextOptions = {};
     if (options.userAgent !== undefined) {
       createOptions.userAgent = options.userAgent;
+    }
+    if (options.timezoneId !== undefined) {
+      createOptions.timeZone = options.timezoneId;
     }
     if (options.storageState !== undefined) {
       createOptions.storageState = options.storageState;

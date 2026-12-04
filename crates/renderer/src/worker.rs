@@ -21,6 +21,7 @@ use crate::protocol::{
     DialCancellation, DialOutcome, DialRequest, FrameId, PolicyContainer, ReferrerRequest,
     RequestPolicy, SandboxFlags, TimerId,
 };
+use crate::time_zone::TimeZoneCell;
 use crate::timers::TimerQueue;
 
 const MAX_PENDING_FETCHES: usize = 256;
@@ -375,15 +376,22 @@ impl WorkerThreadState {
 
 pub(crate) struct WorkerDirectory {
     runtime: Arc<crate::js::SharedRuntime>,
+    // https://tc39.es/ecma262/#sec-local-time-zone-adjustment
+    time_zone: TimeZoneCell,
     workers: Mutex<BTreeMap<WorkerId, WorkerHandle>>,
 }
 
 impl WorkerDirectory {
-    pub(crate) fn new(runtime: Arc<crate::js::SharedRuntime>) -> Self {
+    pub(crate) fn new(runtime: Arc<crate::js::SharedRuntime>, time_zone: TimeZoneCell) -> Self {
         Self {
             runtime,
+            time_zone,
             workers: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    fn time_zone(&self) -> TimeZoneCell {
+        Arc::clone(&self.time_zone)
     }
 
     fn workers(&self) -> MutexGuard<'_, BTreeMap<WorkerId, WorkerHandle>> {
@@ -745,7 +753,7 @@ fn run_worker(
     state: &WorkerThreadState,
     startup_guard: BusyGuard,
 ) {
-    let js_runtime = SharedJsRuntime::default();
+    let js_runtime = SharedJsRuntime::new(directory.time_zone());
     let runtime = directory.thread_runtime(js_runtime.handle());
     let (loaded, deferred, startup_guard) = match prepare_worker_script(created) {
         InitialScript::Ready(loaded) => (loaded, Vec::new(), startup_guard),
@@ -1682,7 +1690,7 @@ mod tests {
         BusyGuard, CreatedWorker, NO_DEADLINE, SharedWorkerSameSiteCookies, WorkerDirectory,
         WorkerId, decode_deadline, encode_deadline,
     };
-    use crate::js::{SharedRuntime, Stop};
+    use crate::js::{SharedJsRuntime, SharedRuntime, Stop};
     use crate::protocol::{BrowserServices, FrameId, PolicyContainer, SandboxFlags};
     use crate::test_services::NullServices;
 
@@ -1730,7 +1738,11 @@ mod tests {
             Arc::new(Stop::new()),
             parley::FontContext::default(),
         ));
-        let dir = Arc::new(WorkerDirectory::new(Arc::clone(&common)));
+        let js_runtime = SharedJsRuntime::default();
+        let dir = Arc::new(WorkerDirectory::new(
+            Arc::clone(&common),
+            js_runtime.time_zone(),
+        ));
         let url = Url::parse("https://example.test/slow-worker.js").expect("valid url");
         let origin = url.origin();
         let id = dir.spawn_worker(CreatedWorker {

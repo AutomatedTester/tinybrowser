@@ -1,6 +1,6 @@
 # @tinybrowser/wasm
 
-An explicit JavaScript driver for the `tinybrowser:browser@0.8.0` WebAssembly
+An explicit JavaScript driver for the `tinybrowser:browser@0.9.0` WebAssembly
 component. The driver fetches, compiles, and instantiates nothing until you ask
 for it, and it takes every input as a value you pass in.
 

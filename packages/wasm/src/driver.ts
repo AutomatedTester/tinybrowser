@@ -67,6 +67,11 @@ const PUMP_SLICE_MS = 250;
 const MIN_LOAD_TICK_MS = 50;
 const NETWORK_IDLE_MS = 500;
 
+// https://tc39.es/ecma262/#sec-systemtimezoneidentifier
+function hostTimeZone(): string {
+  return Intl.DateTimeFormat().resolvedOptions().timeZone;
+}
+
 export interface TinyBrowserOptions {
   instantiate: Instantiate;
   module: CoreModuleLoader;
@@ -81,6 +86,7 @@ export interface TinyBrowserOptions {
 
 export interface CreateContextOptions {
   userAgent?: string;
+  timeZone?: string;
   storageState?: StorageState;
   onUserPrompt?: PromptHandler;
 }
@@ -455,7 +461,7 @@ export class TinyBrowser {
       options.storageState === undefined
         ? undefined
         : storageStateToWit(options.storageState);
-    const rawContext = new this.raw.Context(options.userAgent);
+    const rawContext = new this.raw.Context(options.userAgent, options.timeZone ?? hostTimeZone());
     let context: BrowserContext;
     context = new BrowserContext({
       raw: rawContext,

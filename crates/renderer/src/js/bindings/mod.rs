@@ -2265,7 +2265,10 @@ mod realm_tests {
             Arc::new(Stop::new()),
             crate::Fonts::default().into_font_context(),
         ));
-        let worker_dir = Arc::new(crate::worker::WorkerDirectory::new(Arc::clone(&common)));
+        let worker_dir = Arc::new(crate::worker::WorkerDirectory::new(
+            Arc::clone(&common),
+            js_runtime.time_zone(),
+        ));
         let runtime = crate::js::FrameRuntime {
             common,
             engine_id: 0,

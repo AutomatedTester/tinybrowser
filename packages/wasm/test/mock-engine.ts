@@ -627,13 +627,15 @@ export class MockTab implements RawTab {
 
 export class MockContext implements RawContext {
   readonly state: MockState;
+  readonly timeZone: string | undefined;
   readonly #userAgent: string;
   readonly #cookies: WitCookie[] = [];
   readonly #localStorage = new Map<string, WitStorageEntry[]>();
   readonly #indexedDb = new Map<string, WitStorageEntry[]>();
 
-  constructor(state: MockState, userAgent?: string) {
+  constructor(state: MockState, userAgent?: string, timeZone?: string) {
     this.state = state;
+    this.timeZone = timeZone;
     this.#userAgent = userAgent ?? "tinybrowser";
     state.contexts.push(this);
   }
@@ -803,8 +805,8 @@ export function createMockState(scenario: MockScenario = {}): MockState {
 export function createMockEngine(state: MockState): RawEngine {
   return {
     Context: class extends MockContext {
-      constructor(userAgent?: string) {
-        super(state, userAgent);
+      constructor(userAgent?: string, timeZone?: string) {
+        super(state, userAgent, timeZone);
       }
     },
     registerFont: (data: Uint8Array): number => {

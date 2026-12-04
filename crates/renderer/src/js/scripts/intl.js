@@ -4,11 +4,17 @@
   const nativeCurrencyDigits = host.__tbIntlCurrencyDigits;
   const nativeFormatNumber = host.__tbIntlFormatNumber;
   const nativeFormatDateTime = host.__tbIntlFormatDateTime;
+  const nativeDefaultTimeZone = host.__tbIntlDefaultTimeZone;
+  const nativeCanonicalTimeZone = host.__tbIntlCanonicalTimeZone;
+  const nativeZoneOffsetSeconds = host.__tbIntlZoneOffsetSeconds;
   delete host.__tbIntlCanonicalLocale;
   delete host.__tbIntlResolveLocale;
   delete host.__tbIntlCurrencyDigits;
   delete host.__tbIntlFormatNumber;
   delete host.__tbIntlFormatDateTime;
+  delete host.__tbIntlDefaultTimeZone;
+  delete host.__tbIntlCanonicalTimeZone;
+  delete host.__tbIntlZoneOffsetSeconds;
 
   const defaultLocale = host.__tbIdentity().languages[0];
 
@@ -523,6 +529,16 @@
     return -1;
   }
 
+  // https://402.ecma-international.org/#sec-tolocaltime
+  function zonedDate(date, slots) {
+    const epochMs = call(dateValueOf, date);
+    if (!slots.defaultTimeZone && slots.timeZone === 'UTC') {
+      return new dateConstructor(epochMs);
+    }
+    const name = slots.defaultTimeZone ? nativeDefaultTimeZone() : slots.timeZone;
+    return new dateConstructor(epochMs + nativeZoneOffsetSeconds(name, epochMs) * 1000);
+  }
+
   function formatCustomDateTime(date, slots) {
     const c = slots.components;
     const year = call(dateGetUTCFullYear, date);
@@ -612,9 +628,16 @@
       throw new RangeError('hour cycle overrides are not currently supported');
     }
     const timeZoneOption = options.timeZone;
-    const timeZone = timeZoneOption === undefined ? 'UTC' : stringConstructor(timeZoneOption);
-    if (stringToUpperCase(timeZone) !== 'UTC') {
-      throw new RangeError('only UTC is currently supported');
+    let timeZone;
+    if (timeZoneOption === undefined) {
+      timeZone = nativeDefaultTimeZone();
+    } else {
+      const requested = stringConstructor(timeZoneOption);
+      const canonical = nativeCanonicalTimeZone(requested);
+      if (canonical === undefined) {
+        throw new RangeError('invalid time zone: ' + requested);
+      }
+      timeZone = canonical;
     }
 
     const components = {
@@ -704,7 +727,8 @@
     const usesHour = timeCode !== 0 || components.hour !== undefined;
     const hour12 = locale === 'en-US' || locale === 'ko-KR';
     dateTimeSlotsSet(instance, {
-      locale, dateStyle, timeStyle, timeZone: 'UTC', components,
+      locale, dateStyle, timeStyle, timeZone, components,
+      defaultTimeZone: timeZoneOption === undefined,
       dateCode: dateCode < 0 ? 0 : dateCode, timeCode, customFormat, usesHour, hour12, boundFormat: null,
     });
   }
@@ -730,14 +754,15 @@
             value === undefined ? dateNow() : +value
           );
           if (!numberIsFinite(call(dateValueOf, date))) throw new RangeError('invalid time value');
+          const local = zonedDate(date, slots);
           if (slots.customFormat) {
-            return formatCustomDateTime(date, slots);
+            return formatCustomDateTime(local, slots);
           }
           return nativeFormatDateTime([
             slots.locale,
-            call(dateGetUTCFullYear, date), call(dateGetUTCMonth, date) + 1,
-            call(dateGetUTCDate, date), call(dateGetUTCHours, date),
-            call(dateGetUTCMinutes, date), call(dateGetUTCSeconds, date),
+            call(dateGetUTCFullYear, local), call(dateGetUTCMonth, local) + 1,
+            call(dateGetUTCDate, local), call(dateGetUTCHours, local),
+            call(dateGetUTCMinutes, local), call(dateGetUTCSeconds, local),
             slots.dateCode, slots.timeCode
           ]);
         };

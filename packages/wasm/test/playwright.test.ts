@@ -1303,13 +1303,15 @@ class FakeTab implements RawTab {
 
 class FakeContext implements RawContext {
   readonly #state: FakeState;
+  readonly timeZone: string | undefined;
   readonly #userAgent: string;
   readonly #cookies: WitCookie[] = [];
   readonly #localStorage = new Map<string, WitStorageEntry[]>();
   readonly #indexedDb = new Map<string, WitStorageEntry[]>();
 
-  constructor(state: FakeState, userAgent?: string) {
+  constructor(state: FakeState, userAgent?: string, timeZone?: string) {
     this.#state = state;
+    this.timeZone = timeZone;
     this.#userAgent = userAgent ?? "tinybrowser";
     state.contexts.push(this);
   }
@@ -1491,8 +1493,8 @@ async function createFakeBrowser(
   };
   const engine: RawEngine = {
     Context: class extends FakeContext {
-      constructor(userAgent?: string) {
-        super(state, userAgent);
+      constructor(userAgent?: string, timeZone?: string) {
+        super(state, userAgent, timeZone);
       }
     },
     registerFont: (_data: Uint8Array): number => 1,
@@ -1539,6 +1541,12 @@ function layout(tab: FakeTab, boxes: Record<string, FakeRect>): void {
 }
 
 describe("playwright browser lifecycle", () => {
+  test("forwards timezoneId to the context", async () => {
+    const { playwright, state } = await createFakeBrowser();
+    await playwright.newContext({ timezoneId: "Asia/Jakarta" });
+    expect((state.contexts[0] as FakeContext).timeZone).toBe("Asia/Jakarta");
+  });
+
   test("creates and tracks contexts and pages", async () => {
     const { playwright } = await createFakeBrowser();
     expect(playwright.raw).toBeDefined();
