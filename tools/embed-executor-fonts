@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+version=5.3.0
+package=noto-sans
+subsets=(latin latin-ext greek cyrillic vietnamese)
+weights=(400 700)
+
+workspace=$(git rev-parse --show-toplevel)
+cd "$workspace"
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+curl --fail --silent --show-error \
+    "https://registry.npmjs.org/@fontsource/$package/-/$package-$version.tgz" \
+    -o "$tmp/package.tgz"
+tar xzf "$tmp/package.tgz" -C "$tmp" package/files
+
+output=apps/executor/font-data.ts
+{
+    printf 'export const FONT_DATA: readonly string[] = [\n'
+    for subset in "${subsets[@]}"; do
+        for weight in "${weights[@]}"; do
+            file="$tmp/package/files/$package-$subset-$weight-normal.woff2"
+            printf '  "'
+            base64 -w0 "$file"
+            printf '",\n'
+        done
+    done
+    printf '];\n'
+} > "$output"
+
+printf 'wrote %s (%s bytes)\n' "$output" "$(wc -c < "$output")"

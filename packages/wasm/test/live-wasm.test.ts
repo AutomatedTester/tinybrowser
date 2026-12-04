@@ -983,18 +983,18 @@ describe("live Wasm 0.8.0 surface", () => {
         tab.setViewport(320, 240);
         settle(tab);
 
-        const png = tab.screenshot({ width: 100, height: 80 });
+        const png = await tab.screenshot({ width: 100, height: 80 });
         expect(Array.from(png.subarray(0, 8))).toEqual(PNG_SIGNATURE);
         expect(pngDimensions(png)).toEqual({ width: 100, height: 80 });
 
-        const jpeg = tab.screenshot({
+        const jpeg = await tab.screenshot({
           width: 64,
           height: 48,
           format: { tag: "jpeg", quality: 75 },
         });
         expect(Array.from(jpeg.subarray(0, 2))).toEqual([0xff, 0xd8]);
 
-        const clipped = tab.screenshot({
+        const clipped = await tab.screenshot({
           width: 100,
           height: 80,
           clip: { x: 10, y: 5, width: 20, height: 15 },
@@ -1002,7 +1002,7 @@ describe("live Wasm 0.8.0 surface", () => {
         });
         expect(pngDimensions(clipped)).toEqual({ width: 20, height: 15 });
 
-        expect(tab.screenshot({ width: 100, height: 80 }).length).toBeGreaterThan(
+        expect((await tab.screenshot({ width: 100, height: 80 })).length).toBeGreaterThan(
           24,
         );
 
@@ -1044,9 +1044,9 @@ describe("live Wasm 0.8.0 surface", () => {
         expect(rendered.height).toBe(240);
         expect(rendered.rgba.length).toBe(320 * 240 * 4);
 
-        const png = tab.screenshot({ width: 160, height: 120 });
+        const png = await tab.screenshot({ width: 160, height: 120 });
         expect(pngDimensions(png)).toEqual({ width: 320, height: 240 });
-        const clipped = tab.screenshot({
+        const clipped = await tab.screenshot({
           width: 160,
           height: 120,
           clip: { x: 10, y: 5, width: 20, height: 15 },
@@ -1055,7 +1055,7 @@ describe("live Wasm 0.8.0 surface", () => {
 
         tab.setDeviceScaleFactor(1);
         expect(tab.eval("String(window.devicePixelRatio)")).toBe("1");
-        expect(pngDimensions(tab.screenshot({ width: 160, height: 120 }))).toEqual(
+        expect(pngDimensions(await tab.screenshot({ width: 160, height: 120 }))).toEqual(
           { width: 160, height: 120 },
         );
         expect(() => tab.setDeviceScaleFactor(0)).toThrow();

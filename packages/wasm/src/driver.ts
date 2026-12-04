@@ -997,9 +997,12 @@ export class BrowserTab {
     this.#run(() => this.raw.stopLoading());
   }
 
-  screenshot(request: ScreenshotRequest): Uint8Array {
+  async screenshot(request: ScreenshotRequest): Promise<Uint8Array> {
     this.#assertLive();
-    return this.raw.screenshot(rawScreenshotRequest(request));
+    const raw = rawScreenshotRequest(request);
+    await this.#ensureFonts();
+    this.#assertLive();
+    return this.raw.screenshot(raw);
   }
 
   dispatchInput(event: InputEvent): void {

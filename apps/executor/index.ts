@@ -1024,7 +1024,7 @@ const screenshot = mutation(
     ) {
       throw new Error("quality must be an integer from 0 to 100");
     }
-    const shoot = (
+    const shoot = async (
       tab: Parameters<typeof extractStructured>[0],
       profile: SessionProfile | undefined,
     ) => {
@@ -1037,7 +1037,7 @@ const screenshot = mutation(
         outputWidth = input.width ?? Math.max(content.width, width);
         height = input.height ?? Math.max(content.height, viewport.height);
       }
-      const bytes = tab.screenshot({
+      const bytes = await tab.screenshot({
         width: outputWidth,
         height,
         ...(input.clip === undefined ? {} : { clip: input.clip }),

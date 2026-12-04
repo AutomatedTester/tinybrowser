@@ -2315,7 +2315,7 @@ export class PlaywrightPage extends Emitter<PageEventMap> {
       omitBackground: options?.omitBackground ?? false,
     };
     if (options?.clip !== undefined) request.clip = options.clip;
-    return this.raw.screenshot(request);
+    return await this.raw.screenshot(request);
   }
 
   async ariaSnapshot(): Promise<string> {

@@ -609,6 +609,31 @@ describe("driver lifecycle", () => {
     browser.dispose();
   });
 
+  test("loads lazy fonts before the first screenshot", async () => {
+    let loads = 0;
+    const { browser, module } = await createBrowser(
+      {},
+      {
+        loadFonts: async () => {
+          loads += 1;
+          return [new Uint8Array([2])];
+        },
+      },
+    );
+    const tab = browser
+      .createContext()
+      .openTab("http://tinybrowser.invalid/", "");
+
+    expect(module.state.fonts).toHaveLength(0);
+
+    await tab.screenshot({ width: 2, height: 2 });
+
+    expect(loads).toBe(1);
+    expect(module.state.fonts).toHaveLength(1);
+    expect(module.state.screenshotRequests).toHaveLength(1);
+    browser.dispose();
+  });
+
   test("dispose stops the engine and rejects later use", async () => {
     let aborted = false;
     const { browser, module } = await createBrowser(
@@ -1169,7 +1194,7 @@ describe("driver 0.8.0 surface", () => {
     const { browser, module } = await createBrowser();
     const tab = browser.createContext().openTab();
 
-    const bytes = tab.screenshot({ width: 10, height: 20 });
+    const bytes = await tab.screenshot({ width: 10, height: 20 });
     expect(bytes).toBe(module.state.screenshotResult);
     expect(module.state.screenshotRequests[0]).toEqual({
       frame: 0n,
@@ -1179,7 +1204,7 @@ describe("driver 0.8.0 surface", () => {
       omitBackground: false,
     });
 
-    tab.screenshot({
+    await tab.screenshot({
       frame: 2,
       width: 30,
       height: 40,
@@ -1196,13 +1221,14 @@ describe("driver 0.8.0 surface", () => {
       omitBackground: true,
     });
 
-    expect(() =>
+    await expect(
       tab.screenshot({
         width: 10,
         height: 10,
         format: { tag: "jpeg", quality: 101 },
       }),
-    ).toThrow(RangeError);
+    ).rejects.toThrow(RangeError);
+    expect(module.state.screenshotRequests).toHaveLength(2);
     browser.dispose();
   });
 });

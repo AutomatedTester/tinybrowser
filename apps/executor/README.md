@@ -209,6 +209,19 @@ creates one shared `TinyBrowser` per isolate and caches the promise. Reusing one
 instance keeps a single Wasm linear memory even when Executor runs calls
 concurrently.
 
+`executorFonts` supplies ten Noto Sans WOFF2 subsets: Latin, Latin Extended,
+Greek, Cyrillic, and Vietnamese at weights 400 and 700. Latin Extended carries
+the IPA Extensions block, so IPA transcription renders too. The app embeds the
+font bytes as base64 text in `font-data.ts` because Executor accepts binary app
+files only under `ui/public/`, and its bundler resolves `.wasm` imports but not
+`.woff2` imports. Run `tools/embed-executor-fonts` to regenerate the data after
+changing the pinned package version in the script.
+
+The shared `TinyBrowser` receives the fonts as `fonts` when it is created, so
+every call lays out text with the same metrics. `browse.snapshot` boxes and
+`browse.act` coordinates match what `browse.screenshot` paints, whichever call
+an isolate serves first. Decoding runs once per isolate.
+
 Each call still has its own `ctx.fetch` and `ctx.signal`. A per-owner transport
 router maps each tab's `owner()` to a `createWorkersTransport` bound to that
 call's `ctx.fetch`. It removes the map entry when the tab and context are
@@ -240,6 +253,7 @@ approaches Durable Object SQLite's 2 MB per-value limit.
 | Accessibility snapshot formatting and ref resolution | [apps/executor/snapshot.ts](https://github.com/tinybrowser-dev/tinybrowser/blob/main/apps/executor/snapshot.ts) |
 | Markdown and structured extraction | [apps/executor/content.ts](https://github.com/tinybrowser-dev/tinybrowser/blob/main/apps/executor/content.ts) |
 | Screenshot image content output | [apps/executor/screenshot.ts](https://github.com/tinybrowser-dev/tinybrowser/blob/main/apps/executor/screenshot.ts) |
+| Bundled fonts | [apps/executor/fonts.ts](https://github.com/tinybrowser-dev/tinybrowser/blob/main/apps/executor/fonts.ts) and [font-data.ts](https://github.com/tinybrowser-dev/tinybrowser/blob/main/apps/executor/font-data.ts) |
 | SQLite persistence and transactions | [apps/executor/store.ts](https://github.com/tinybrowser-dev/tinybrowser/blob/main/apps/executor/store.ts) and [migrations](https://github.com/tinybrowser-dev/tinybrowser/blob/main/apps/executor/migrations) |
 | Navigation option mapping and eval gating | [apps/executor/navigation.ts](https://github.com/tinybrowser-dev/tinybrowser/blob/main/apps/executor/navigation.ts) |
 | Packaged agent skill | [apps/executor/skills/browser/SKILL.md](https://github.com/tinybrowser-dev/tinybrowser/blob/main/apps/executor/skills/browser/SKILL.md) |

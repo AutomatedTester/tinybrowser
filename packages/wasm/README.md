@@ -316,8 +316,13 @@ The facade drives the main frame only. It does not provide `@playwright/test`,
 traces, or `page.route()`. To intercept hops, use `createFetchTransport`. The
 engine embeds a 5.2 KiB Basic Latin sans-serif fallback font so layout, locator
 clicks, and ASCII screenshots work without passing `fonts`; any font registered
-through `fonts` or `loadFonts` takes priority ahead of it. If you run the native
-binary, connect the official `playwright-core` over CDP instead.
+through `fonts` or `loadFonts` takes priority ahead of it. Pass WOFF2 subsets
+the host can decode. `loadFonts` runs once, before the first `render()` or
+`screenshot()`; text laid out before that uses the fallback metrics, so pass
+`fonts` when layout must match the first paint. A host whose bundler cannot
+import font files can embed the bytes as base64 text and decode them, as
+`apps/executor/fonts.ts` does. If you run the native binary,
+connect the official `playwright-core` over CDP instead.
 
 Each facade object exposes `.raw` for the driver below it: `browser.raw` is the
 `TinyBrowser`, `context.raw` is the `BrowserContext`, and `page.raw` is the

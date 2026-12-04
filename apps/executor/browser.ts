@@ -22,6 +22,7 @@ import {
   instantiateWorkers,
 } from "@tinybrowser/wasm/workers";
 
+import { executorFonts } from "./fonts.js";
 import type { PageSnapshot } from "./navigation.js";
 import {
   collectScrollMetrics,
@@ -107,6 +108,7 @@ async function createBrowser(): Promise<TinyBrowser> {
       }),
       wasi: createWorkersWasi(),
       transport: ownerTransport,
+      fonts: executorFonts(),
     });
   } catch (error) {
     browserPromise = undefined;
