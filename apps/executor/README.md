@@ -19,7 +19,7 @@ Use it in two modes:
 | `browse.read` | mutation | Return a page as Markdown. Persists state when `sessionId` is set |
 | `browse.snapshot` | mutation | Return an accessibility tree with stable refs and a `snapshotId` |
 | `browse.extract` | mutation | Return JSON-LD, meta, Open Graph, Twitter, headings, links, forms, and tables |
-| `browse.screenshot` | mutation | Return a base64 PNG or JPEG |
+| `browse.screenshot` | mutation | Return a PNG or JPEG as an MCP image content block |
 | `browse.navigate` | mutation | Open a URL, wait for a lifecycle state, and persist the tab |
 | `browse.act` | mutation | Run click, fill, select, check, press, hover, scroll, upload, and waitFor actions |
 | `browse.back` | mutation | Move back through persisted history |
@@ -239,6 +239,7 @@ approaches Durable Object SQLite's 2 MB per-value limit.
 | Batch action runner and stale-ref contract | [apps/executor/act.ts](https://github.com/tinybrowser-dev/tinybrowser/blob/main/apps/executor/act.ts) |
 | Accessibility snapshot formatting and ref resolution | [apps/executor/snapshot.ts](https://github.com/tinybrowser-dev/tinybrowser/blob/main/apps/executor/snapshot.ts) |
 | Markdown and structured extraction | [apps/executor/content.ts](https://github.com/tinybrowser-dev/tinybrowser/blob/main/apps/executor/content.ts) |
+| Screenshot image content output | [apps/executor/screenshot.ts](https://github.com/tinybrowser-dev/tinybrowser/blob/main/apps/executor/screenshot.ts) |
 | SQLite persistence and transactions | [apps/executor/store.ts](https://github.com/tinybrowser-dev/tinybrowser/blob/main/apps/executor/store.ts) and [migrations](https://github.com/tinybrowser-dev/tinybrowser/blob/main/apps/executor/migrations) |
 | Navigation option mapping and eval gating | [apps/executor/navigation.ts](https://github.com/tinybrowser-dev/tinybrowser/blob/main/apps/executor/navigation.ts) |
 | Packaged agent skill | [apps/executor/skills/browser/SKILL.md](https://github.com/tinybrowser-dev/tinybrowser/blob/main/apps/executor/skills/browser/SKILL.md) |

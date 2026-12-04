@@ -26,7 +26,7 @@ Reuse one `sessionId` per logical login or workflow. Use one `tabId` per tab. Th
 
 - `browse.read` returns Markdown. Set `onlyMainContent` to drop navigation and footers, and `maxChars` to cap the response. A truncated result includes a `handle` for `browse.more`.
 - `browse.extract` returns JSON-LD, meta tags, Open Graph, Twitter cards, headings, links, forms, and tables. Use it before writing a selector.
-- `browse.screenshot` returns base64 PNG or JPEG. Set `fullPage` for the whole document, or `clip` for a region.
+- `browse.screenshot` returns the image as an MCP image content block, with `url`, `mimeType`, `width`, and `height` metadata. Set `fullPage` for the whole document, or `clip` for a region. `executor call` writes the image to a file and prints its path.
 - `browse.eval` runs JavaScript in the page. Prefer `browse.extract` or `browse.read` first.
 
 ## Act on a page

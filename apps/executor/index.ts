@@ -38,6 +38,7 @@ import {
   navigationOptions,
   pageOutput,
 } from "./navigation.js";
+import { screenshotOutput, screenshotResult } from "./screenshot.js";
 import type { ScrollMetrics, SnapshotResult } from "./snapshot.js";
 import {
   cloneSession,
@@ -400,14 +401,6 @@ const clipSchema = object({
   y: number(),
   width: number(),
   height: number(),
-});
-
-const screenshotOutput = object({
-  url: string(),
-  mimeType: string(),
-  width: number(),
-  height: number(),
-  base64: string(),
 });
 
 const actionOutput = object({
@@ -980,21 +973,10 @@ const extract = mutation(
   },
 );
 
-function bytesToBase64(bytes: Uint8Array): string {
-  const parts: string[] = [];
-  const chunkSize = 0x8000;
-  for (let offset = 0; offset < bytes.length; offset += chunkSize) {
-    parts.push(
-      String.fromCharCode(...bytes.subarray(offset, offset + chunkSize)),
-    );
-  }
-  return btoa(parts.join(""));
-}
-
 const screenshot = mutation(
   {
     description:
-      "Take a PNG or JPEG screenshot. Give url without sessionId for a stateless screenshot, or give sessionId for a persisted tab.",
+      "Take a PNG or JPEG screenshot. Returns an MCP image content block with url, mimeType, width, and height metadata. Give url without sessionId for a stateless screenshot, or give sessionId for a persisted tab.",
     annotations: { openWorldHint: true },
     input: object({
       url: urlSchema.optional(),
@@ -1060,13 +1042,13 @@ const screenshot = mutation(
             : { tag: "png" },
         omitBackground: input.omitBackground === true,
       });
-      return {
+      return screenshotResult({
         url: tab.url(),
         mimeType: type === "jpeg" ? "image/jpeg" : "image/png",
         width: outputWidth,
         height,
-        base64: bytesToBase64(bytes),
-      };
+        bytes,
+      });
     };
     if (input.sessionId === undefined) {
       if (input.url === undefined) {
