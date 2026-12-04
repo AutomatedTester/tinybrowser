@@ -2,41 +2,47 @@
 
 A headless browser for AI agents in one small Rust binary.
 
-- Homepage: <https://tinybrowser.ericc.ch>
-- Live Wasm demo: <https://tinybrowser.ericc.ch/>
-- WPT conformance: <https://tinybrowser.ericc.ch/wpt>
+It speaks the Chrome DevTools Protocol and W3C WebDriver (Classic and BiDi), so
+Playwright and Selenium can drive it. It also compiles to WebAssembly, which is
+how the [live demo](https://tinybrowser.ericc.ch/) runs inside your browser.
+
+tinybrowser is experimental:
+
+- Not every Web API is implemented yet. The [WPT page](https://tinybrowser.ericc.ch/wpt)
+  shows current coverage.
+- JavaScript runs on QuickJS-ng with no JIT, so JS-heavy pages are slower than
+  on V8.
+- There is no out-of-process iframe isolation yet, and OS sandboxing is not
+  battle-tested.
+- Rendering is headless, one-shot screenshots only.
+
+Full documentation: <https://tinybrowser.ericc.ch/#documentation>
 
 ## Install
 
-To install on macOS or Linux, run:
+macOS and Linux:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/tinybrowser-dev/tinybrowser/main/install.sh | sh
 ```
 
-To install on Windows, run this in PowerShell:
+Windows (PowerShell):
 
 ```powershell
 irm https://raw.githubusercontent.com/tinybrowser-dev/tinybrowser/main/install.ps1 | iex
 ```
 
-To use the npm CLI launcher, run:
+npm:
 
 ```sh
 npx tinybrowser --help
+npx tinybrowser daemon start
+
+# or install globally
 npm install -g tinybrowser
 ```
 
-npm installs the matching native binary for your operating system and CPU as
-an optional dependency, so `tinybrowser` runs without a runtime download. When
-npm skips optional dependencies or you set `TINYBROWSER_VERSION`, the launcher
-downloads the GitHub Release archive and checks its SHA-256 against the
-release `sha256sums.txt`. Platforms, packages, cache paths, and
-`TINYBROWSER_*` overrides are in
-[packages/cli/README.md](packages/cli/README.md).
-
-To use the engine from JavaScript or TypeScript, install the WebAssembly
-package:
+WebAssembly SDK:
 
 ```sh
 npm install @tinybrowser/wasm
@@ -44,109 +50,99 @@ npm install @tinybrowser/wasm
 bun add @tinybrowser/wasm
 ```
 
-See [packages/wasm/README.md](packages/wasm/README.md).
-
-To install without a package manager, download an archive from
+Archives for every platform are on
 [GitHub Releases](https://github.com/tinybrowser-dev/tinybrowser/releases).
 
-## Usage
+## Daemon
 
-`tinybrowser` runs a profile-locked loopback daemon. The daemon serves the
-**Chrome DevTools Protocol (CDP)** and **W3C WebDriver** on the same port.
+Start the daemon. It prints its endpoint as JSON:
 
 ```sh
-# Start the daemon in the background and wait until it is ready.
-# It prints the endpoint as JSON on stdout:
 tinybrowser daemon start
-# -> {"profile":"default","pid":12345,"host":"127.0.0.1","port":41234,"url":"http://127.0.0.1:41234"}
+# {"profile":"default","pid":12345,"host":"127.0.0.1","port":41234,"url":"http://127.0.0.1:41234"}
 
-# Use a named profile or a fixed port:
-tinybrowser daemon start --profile agent
-tinybrowser daemon start --port 4444
-
-# Inspect or stop it:
 tinybrowser daemon status
 tinybrowser daemon stop
-
-# Run in the foreground (Docker, systemd, supervisors):
-tinybrowser daemon serve --port 4444
 ```
 
-To connect from Playwright over CDP, pass the printed URL to
+To connect Playwright over CDP, pass the printed URL to
 `chromium.connectOverCDP`:
 
 ```js
-import { chromium } from "playwright-core";
+import { chromium } from "playwright-core"
 
-const browser = await chromium.connectOverCDP("http://127.0.0.1:41234");
-const page = browser.contexts()[0].pages()[0];
-await page.goto("https://example.com");
-console.log(await page.title());
-await page.screenshot({ path: "example.png" });
+const browser = await chromium.connectOverCDP("http://127.0.0.1:41234")
+const page = browser.contexts()[0].pages()[0]
+await page.goto("https://example.com")
+console.log(await page.title())
 ```
 
-To use a W3C WebDriver Classic client, point it at
-`http://127.0.0.1:<port>` and call `GET /status`, then `POST /session`. To
-attach a BiDi client, use the WebSocket endpoint `WS /session` for a standalone
-session, or `WS /session/<id>` to attach to an existing Classic session.
+For WebDriver Classic, send `POST /session` to the same port. For BiDi, connect
+to `ws://127.0.0.1:<port>/session`.
 
-For Node, Workers, or the browser, the same engine compiles to WebAssembly and
-ships as [`@tinybrowser/wasm`](packages/wasm/README.md). The
-[live demo](https://tinybrowser.ericc.ch/) runs it in your browser. The
-official Executor app in [apps/executor](apps/executor) runs the Wasm engine
-inside Executor's `workerd` isolate. It keeps cookies, storage, and tab
-history in SQLite.
+## WebAssembly
 
-Run `tinybrowser --help` for the full command reference.
+`@tinybrowser/wasm` ships as a WASI Preview 2 component. You pass the
+component, the module loader, the WASI shims, and the transport. The Node entry
+needs Node 22 or later; Bun, browsers, and Workers use their own loaders.
+
+```js
+import { createTinyBrowser } from "@tinybrowser/wasm"
+import { instantiate } from "@tinybrowser/wasm/instantiate"
+import {
+  createNodeModuleLoader,
+  createNodeTransport,
+  createNodeWasi,
+} from "@tinybrowser/wasm/node"
+
+const browser = await createTinyBrowser({
+  instantiate,
+  module: createNodeModuleLoader(import.meta.resolve("@tinybrowser/wasm/core.wasm")),
+  wasi: createNodeWasi(),
+  transport: createNodeTransport(),
+})
+
+const tab = browser.createContext().openTab()
+const result = await tab.goto("https://example.com/", { waitUntil: "networkidle" })
+
+console.log(result.ok, result.reason, tab.title())
+browser.dispose()
+```
+
+The `waitUntil` modes and the full API are in
+[packages/wasm/README.md](packages/wasm/README.md) and on the
+[website](https://tinybrowser.ericc.ch/#documentation).
+
+## Source reference
+
+| Need                                                                   | File                                                                                    |
+| ---------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
+| Exact WIT interface: types, resources, host imports                    | [`crates/wasm/wit/browser.wit`](crates/wasm/wit/browser.wit)                            |
+| Wasm driver internals: `waitUntil`, pump budgets, wakeups, public types | [`packages/wasm/src/driver.ts`](packages/wasm/src/driver.ts), [`types.ts`](packages/wasm/src/types.ts) |
+| Browser loader, Workers loader, hop proxy, storage state schemas       | [`packages/wasm/README.md`](packages/wasm/README.md)                                    |
+| Every CLI subcommand, flag, environment variable, and path             | [`src/cli.rs`](src/cli.rs) or `tinybrowser --help`                                      |
+| npm CLI platform packages, target mapping, SHA-256 fallback, cache     | [`packages/cli/README.md`](packages/cli/README.md)                                      |
+| Hosted Executor MCP app: Cloudflare Workers, SQLite persistence        | [`apps/executor/README.md`](apps/executor/README.md)                                    |
+| Web Platform Tests coverage and failing tests                          | <https://tinybrowser.ericc.ch/wpt>                                                      |
 
 ## Building from source
-
-To build from source, run:
-
-```sh
-git clone --recurse-submodules https://github.com/tinybrowser-dev/tinybrowser
-cd tinybrowser
-nix develop          # or use rustup; rust-toolchain.toml selects the nightly
-cargo build --release
-tools/binary-path --release
-```
-
-The release profile needs the pinned nightly toolchain (`build-std`,
-`force-unwind-tables=no`), so stable `cargo` will not produce the same binary.
-
-To build the WebAssembly component instead, follow
-[packages/wasm/README.md](packages/wasm/README.md).
-
-`--recurse-submodules` also checks out `third_party/wpt`, which is large and
-needed only for the conformance harness. If you are not running WPT, initialize
-only the engine submodules:
 
 ```sh
 git clone https://github.com/tinybrowser-dev/tinybrowser
 cd tinybrowser
 git submodule update --init third_party/blitz third_party/rquickjs third_party/html5ever
 git -C third_party/rquickjs submodule update --init sys/quickjs
+nix develop          # or rustup; rust-toolchain.toml selects the pinned nightly
+cargo build --release
 ```
 
-Before you change engine code, read [CONTRIBUTING.md](CONTRIBUTING.md),
-[docs/owners.md](docs/owners.md), [docs/priorities.md](docs/priorities.md), and
+The release profile needs the pinned nightly (`build-std`,
+`force-unwind-tables=no`). The WPT harness also needs `third_party/wpt`; see
+[tools/wpt/README.md](tools/wpt/README.md). Before you change engine code, read
+[CONTRIBUTING.md](CONTRIBUTING.md), [docs/owners.md](docs/owners.md), and
 [docs/adr/](docs/adr/).
-
-## Source pointers
-
-| Trigger                             | Read or run                                        |
-| ----------------------------------- | -------------------------------------------------- |
-| Wasm component interface            | `crates/wasm/wit/browser.wit`                      |
-| Wasm JavaScript driver              | `packages/wasm/src/driver.ts`                      |
-| Wasm install, transports, and state | [packages/wasm/README.md](packages/wasm/README.md) |
-| Native CLI commands                 | `src/cli.rs`, or run `tinybrowser --help`          |
-| npm CLI, platform packages, cache   | [packages/cli/README.md](packages/cli/README.md)   |
-| Executor app and MCP tools          | `apps/executor/index.ts`                           |
-| Module ownership                    | [docs/owners.md](docs/owners.md)                   |
-| Priorities and gaps                 | [docs/priorities.md](docs/priorities.md)           |
-| Architecture decisions              | [docs/adr/](docs/adr/)                             |
 
 ## License and credits
 
-MIT licensed ([LICENSE](LICENSE)). Third-party notices live in [NOTICE](NOTICE).
-Project acknowledgements live in [CREDITS.md](CREDITS.md).
+MIT licensed ([LICENSE](LICENSE)). Third-party notices are in [NOTICE](NOTICE),
+and acknowledgements are in [CREDITS.md](CREDITS.md).
