@@ -110,6 +110,7 @@ export type InputEvent =
   | { tag: "pointer-move"; val: PointerEventPayload }
   | { tag: "pointer-down"; val: PointerEventPayload }
   | { tag: "pointer-up"; val: PointerEventPayload }
+  | { tag: "double-click"; val: PointerEventPayload }
   | { tag: "wheel"; val: WheelEventPayload }
   | { tag: "key-down"; val: string }
   | { tag: "key-up"; val: string }
@@ -131,6 +132,7 @@ export interface RawContext extends Partial<Disposable> {
   clearLocalStorage(origin: string): void;
   exportStorageState(): WitStorageState;
   importStorageState(state: WitStorageState): void;
+  addInitScript?(script: string): void;
 }
 
 export interface RawTab extends Partial<Disposable> {
@@ -158,6 +160,8 @@ export interface RawTab extends Partial<Disposable> {
   clearSessionStorage(origin: string): void;
   exportTabState(): WitTabState;
   importTabState(state: WitTabState): void;
+  lastResponse?(): NavigationResponse | undefined;
+  addInitScript?(script: string): void;
 }
 
 export interface RawContextConstructor {
@@ -262,6 +266,12 @@ export type NavigationReason =
   | "step-cap"
   | "navigation-failed";
 
+export interface NavigationResponse {
+  url: string;
+  status: number;
+  headers: FetchHeader[];
+}
+
 export interface NavigationResult {
   ok: boolean;
   reason: NavigationReason;
@@ -270,6 +280,8 @@ export interface NavigationResult {
   idleSteps: number;
   elapsedMs: number;
   error?: string;
+  status?: number;
+  headers?: FetchHeader[];
 }
 
 export interface StepResult {

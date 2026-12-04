@@ -6,7 +6,7 @@
 /// for one hop and reports what came back. It must not add policy of its own,
 /// because every rule it would re-apply was already applied to the request it
 /// receives.
-package tinybrowser:browser@0.5.0;
+package tinybrowser:browser@0.6.0;
 
 interface types {
     /// One header field, name and value verbatim.
@@ -131,7 +131,7 @@ interface host {
 
 /// Page engine the host drives.
 interface engine {
-    use types.{fetch-error, fetch-response};
+    use types.{fetch-error, fetch-response, header};
 
     /// What happened in a page.
     ///
@@ -182,6 +182,13 @@ interface engine {
         event: event,
     }
 
+    /// HTTP metadata from the most recent network navigation of a tab.
+    record navigation-response {
+        url: string,
+        status: u16,
+        headers: list<header>,
+    }
+
     /// Pointer coordinates in viewport CSS pixels and button index (0 = primary).
     record pointer-event {
         x: f64,
@@ -202,6 +209,7 @@ interface engine {
         pointer-move(pointer-event),
         pointer-down(pointer-event),
         pointer-up(pointer-event),
+        double-click(pointer-event),
         wheel(wheel-event),
         key-down(string),
         key-up(string),
@@ -287,6 +295,9 @@ interface engine {
         local-storage: func(origin: string) -> list<storage-entry>;
         /// Clears all `localStorage` entries for the given origin URL.
         clear-local-storage: func(origin: string);
+        /// Registers `script` to run before every document mounted by a tab of
+        /// this context, before the document's own scripts.
+        add-init-script: func(script: string);
     }
 
     /// One page, driven by the host.
@@ -328,6 +339,13 @@ interface engine {
         owner: func() -> u64;
         /// Current document URL (`location.href`).
         url: func() -> result<string, string>;
+        /// HTTP metadata from the most recent network navigation, or absent
+        /// when the current document was mounted locally.
+        last-response: func() -> option<navigation-response>;
+        /// Registers `script` to run before every document this tab mounts,
+        /// after the context's init scripts and before the document's own
+        /// scripts.
+        add-init-script: func(script: string);
         /// Evaluates `source` in the main frame and returns its string
         /// coercion. Throws surface as the error side.
         eval: func(source: string) -> result<string, string>;

@@ -1,11 +1,13 @@
 import type {
   CoreModuleLoader,
   EngineExports,
+  FetchHeader,
   FetchOutcome,
   FetchRequest,
   FrameEvent,
   InputEvent,
   Instantiate,
+  NavigationResponse,
   RawContext,
   RawEngine,
   RawTab,
@@ -25,6 +27,7 @@ export interface MockScenario {
   stepDelay?: bigint;
   htmlText?: string;
   staleEvents?: boolean;
+  response?: { status: number; headers: FetchHeader[] };
 }
 
 export interface MockState {
@@ -45,6 +48,9 @@ export interface MockState {
   reloadCalls: number;
   importedStorageStates: WitStorageState[];
   importedTabStates: WitTabState[];
+  contextInitScripts: string[];
+  tabInitScripts: string[];
+  inputEvents: InputEvent[];
   completeFetchResult: boolean;
   gotoSawPendingEvents: boolean;
 }
@@ -64,6 +70,7 @@ export class MockTab implements RawTab {
   #fetchCompleted = false;
   #loadEmitted = false;
   #navigationErrorPending: string | undefined;
+  #lastResponse: NavigationResponse | undefined;
 
   constructor(state: MockState, url: string, html: string) {
     this.state = state;
@@ -81,6 +88,7 @@ export class MockTab implements RawTab {
   mount(url: string, html: string): void {
     this.#url = url;
     this.#text = html.length === 0 ? (this.state.scenario.htmlText ?? "") : html;
+    this.#lastResponse = undefined;
     this.#events.push({ frame: 0n, event: { tag: "navigated", val: url } });
     this.#loadEmitted = false;
     this.#history = [{ tag: "remote", val: url }];
@@ -91,6 +99,7 @@ export class MockTab implements RawTab {
     if (this.#events.length > 0) this.state.gotoSawPendingEvents = true;
     this.#url = url;
     this.#text = this.state.scenario.htmlText ?? "mock document";
+    this.#recordResponse(url);
     this.#events.push({ frame: 0n, event: { tag: "navigated", val: url } });
     this.#loadEmitted = false;
     this.#history = this.#history.slice(0, this.#historyIndex + 1);
@@ -132,6 +141,7 @@ export class MockTab implements RawTab {
           ? (this.state.scenario.htmlText ?? "")
           : entry.val[1];
     }
+    this.#recordResponse(this.#url);
     this.#events.push({ frame: 0n, event: { tag: "navigated", val: this.#url } });
     this.#loadEmitted = false;
     if (this.state.scenario.network === true) this.#startFetch();
@@ -170,7 +180,9 @@ export class MockTab implements RawTab {
     return source;
   }
 
-  dispatchInput(_event: InputEvent): void {}
+  dispatchInput(event: InputEvent): void {
+    this.state.inputEvents.push(event);
+  }
 
   setUserAgent(value?: string): void {
     this.#userAgent = value ?? "tinybrowser";
@@ -264,6 +276,19 @@ export class MockTab implements RawTab {
     }
   }
 
+  lastResponse(): NavigationResponse | undefined {
+    if (this.#lastResponse === undefined) return undefined;
+    return {
+      url: this.#lastResponse.url,
+      status: this.#lastResponse.status,
+      headers: this.#lastResponse.headers.map((header) => ({ ...header })),
+    };
+  }
+
+  addInitScript(script: string): void {
+    this.state.tabInitScripts.push(script);
+  }
+
   receiveFetch(id: bigint): boolean {
     if (this.#pendingFetchId !== id) return false;
     this.#fetchCompleted = true;
@@ -306,8 +331,21 @@ export class MockTab implements RawTab {
     const entry = this.#history[this.#historyIndex];
     if (entry === undefined) return;
     this.#url = entry.tag === "remote" ? entry.val : entry.val[1];
+    this.#recordResponse(this.#url);
     this.#events.push({ frame: 0n, event: { tag: "navigated", val: this.#url } });
     this.#loadEmitted = false;
+  }
+
+  #recordResponse(url: string): void {
+    const response = this.state.scenario.response;
+    this.#lastResponse =
+      response === undefined
+        ? undefined
+        : {
+            url,
+            status: response.status,
+            headers: response.headers.map((header) => ({ ...header })),
+          };
   }
 }
 
@@ -383,6 +421,10 @@ export class MockContext implements RawContext {
     }
   }
 
+  addInitScript(script: string): void {
+    this.state.contextInitScripts.push(script);
+  }
+
   [Symbol.dispose](): void {}
 }
 
@@ -405,6 +447,9 @@ export function createMockState(scenario: MockScenario = {}): MockState {
     reloadCalls: 0,
     importedStorageStates: [],
     importedTabStates: [],
+    contextInitScripts: [],
+    tabInitScripts: [],
+    inputEvents: [],
     completeFetchResult: false,
     gotoSawPendingEvents: false,
   };

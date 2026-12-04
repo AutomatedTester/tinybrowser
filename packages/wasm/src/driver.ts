@@ -14,6 +14,7 @@ import type {
   InputEvent,
   Instantiate,
   NavigationReason,
+  NavigationResponse,
   NavigationResult,
   RawContext,
   RawEngine,
@@ -241,6 +242,10 @@ export class TinyBrowser {
     return families;
   }
 
+  isDisposed(): boolean {
+    return this.#disposed;
+  }
+
   dispose(): void {
     if (this.#disposed) return;
     this.#disposed = true;
@@ -349,6 +354,20 @@ export class BrowserContext {
   importStorageState(state: StorageState): void {
     this.#assertLive();
     this.raw.importStorageState(storageStateToWit(state));
+  }
+
+  addInitScript(script: string): void {
+    this.#assertLive();
+    if (this.raw.addInitScript === undefined) {
+      throw new Error(
+        "this tinybrowser component does not expose addInitScript",
+      );
+    }
+    this.raw.addInitScript(script);
+  }
+
+  isDisposed(): boolean {
+    return this.#disposed;
   }
 
   dispose(): void {
@@ -584,6 +603,32 @@ export class BrowserTab {
     this.raw.importTabState(tabStateToWit(state));
   }
 
+  lastResponse(): NavigationResponse | null {
+    this.#assertLive();
+    const response = this.raw.lastResponse?.();
+    if (response === undefined) return null;
+    return {
+      url: response.url,
+      status: response.status,
+      headers: response.headers.map((header) => ({ ...header })),
+    };
+  }
+
+  addInitScript(script: string): void {
+    this.#assertLive();
+    if (this.raw.addInitScript === undefined) {
+      throw new Error(
+        "this tinybrowser component does not expose addInitScript",
+      );
+    }
+    this.raw.addInitScript(script);
+  }
+
+  waitForWake(delayMs: number, signal?: AbortSignal): Promise<void> {
+    this.#assertLive();
+    return this.#wakeups.wait(this.#owner, delayMs, signal);
+  }
+
   reload(options: NavigationOptions = {}): Promise<NavigationResult> {
     this.#assertLive();
     const startedAt = nowMs();
@@ -612,6 +657,10 @@ export class BrowserTab {
     this.#bridge.cancelOwner(this.#owner);
     this.raw[Symbol.dispose]?.();
     this.#onDispose();
+  }
+
+  isDisposed(): boolean {
+    return this.#disposed;
   }
 
   [Symbol.dispose](): void {
@@ -675,15 +724,24 @@ export class BrowserTab {
       ok: boolean,
       reason: NavigationReason,
       error?: string,
-    ): NavigationResult => ({
-      ok,
-      reason,
-      url: safeTabUrl(tab),
-      steps,
-      idleSteps,
-      elapsedMs: Math.round(nowMs() - startedAt),
-      ...(error === undefined ? {} : { error }),
-    });
+    ): NavigationResult => {
+      const response = ok ? tab.lastResponse?.() : undefined;
+      return {
+        ok,
+        reason,
+        url: safeTabUrl(tab),
+        steps,
+        idleSteps,
+        elapsedMs: Math.round(nowMs() - startedAt),
+        ...(error === undefined ? {} : { error }),
+        ...(response === undefined
+          ? {}
+          : {
+              status: response.status,
+              headers: response.headers.map((header) => ({ ...header })),
+            }),
+      };
+    };
 
     const remainingBudgetMs = (): number =>
       Math.max(0, timeoutMs - (nowMs() - startedAt));

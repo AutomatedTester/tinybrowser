@@ -513,6 +513,9 @@ jobs:
       - name: Check @tinybrowser/wasm
         working-directory: packages/wasm
         run: bun run check
+      - name: Node live Playwright tests
+        working-directory: packages/wasm
+        run: bun run test:node
       - name: Verify the build output
         working-directory: packages/wasm
         run: |
@@ -521,6 +524,7 @@ jobs:
             dist/index.js dist/index.d.ts \
             dist/node.js dist/node.d.ts \
             dist/workers.js dist/workers.d.ts \
+            dist/playwright.js dist/playwright.d.ts \
             dist/wasm/tinybrowser.js \
             dist/wasm/tinybrowser.core.wasm \
             dist/wasm/tinybrowser.core2.wasm \
@@ -655,6 +659,8 @@ jobs:
           tar -tzf "$tarball" > pack-contents.txt
           for file in \
             package/dist/index.js \
+            package/dist/playwright.js \
+            package/dist/playwright.d.ts \
             package/dist/wasm/tinybrowser.js \
             package/dist/wasm/tinybrowser.core.wasm \
             package/dist/wasm/tinybrowser.core2.wasm \

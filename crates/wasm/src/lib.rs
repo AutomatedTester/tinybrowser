@@ -34,10 +34,11 @@ mod bindings {
 
 use crate::bindings::exports::tinybrowser::browser::engine::{
     Cookie, Event, FrameEvent, Guest, GuestContext, GuestTab, HistoryEntry as WitHistoryEntry,
-    HistoryHandling as HostHistoryHandling, InputEvent, OriginStorage, PointerEvent, RenderedFrame,
-    StorageEntry, StorageState, Tab as ExportTab, TabState as WitTabState, WheelEvent,
+    HistoryHandling as HostHistoryHandling, InputEvent, NavigationResponse, OriginStorage,
+    PointerEvent, RenderedFrame, StorageEntry, StorageState, Tab as ExportTab,
+    TabState as WitTabState, WheelEvent,
 };
-use crate::bindings::tinybrowser::browser::types::{FetchError, FetchResponse};
+use crate::bindings::tinybrowser::browser::types::{FetchError, FetchResponse, Header};
 use crate::host_transport::HostTransport;
 
 fn shared_transport() -> &'static Arc<HostTransport> {
@@ -56,6 +57,10 @@ struct ContextState {
     cache: Arc<HttpCache>,
     storage: StorageService<u64>,
     object_urls: webstorage::ObjectUrlStore<u64>,
+    init_scripts: Mutex<Vec<(u64, String)>>,
+    next_init_script_id: AtomicU64,
+    #[cfg(test)]
+    test_transport: Option<Arc<dyn Transport>>,
 }
 
 impl ContextState {
@@ -77,11 +82,24 @@ impl ContextState {
             cache,
             storage: StorageService::default(),
             object_urls: webstorage::ObjectUrlStore::default(),
+            init_scripts: Mutex::new(Vec::new()),
+            next_init_script_id: AtomicU64::new(1),
+            #[cfg(test)]
+            test_transport: None,
         }
     }
 
     fn agent_for_owner(&self, owner: u64) -> Agent {
-        let transport = Arc::new(host_transport::OwnerTransport::new(
+        #[cfg(test)]
+        let transport: Arc<dyn Transport> = match &self.test_transport {
+            Some(transport) => Arc::clone(transport),
+            None => Arc::new(host_transport::OwnerTransport::new(
+                Arc::clone(shared_transport()),
+                owner,
+            )),
+        };
+        #[cfg(not(test))]
+        let transport: Arc<dyn Transport> = Arc::new(host_transport::OwnerTransport::new(
             Arc::clone(shared_transport()),
             owner,
         ));
@@ -91,7 +109,7 @@ impl ContextState {
             cookie_jar: Some(Arc::clone(&self.jar)),
             ..AgentOptions::default()
         };
-        Agent::with_transport(options, transport as Arc<dyn Transport>)
+        Agent::with_transport(options, transport)
     }
 }
 
@@ -325,9 +343,17 @@ impl GuestContext for Context {
         };
         let _change = self.state.storage.local().clear(&key);
     }
+
+    fn add_init_script(&self, script: String) {
+        let id = self
+            .state
+            .next_init_script_id
+            .fetch_add(1, Ordering::Relaxed);
+        lock(&self.state.init_scripts).push((id, script));
+    }
 }
 
-type PendingNavigation = Arc<Mutex<Option<Result<Mount, String>>>>;
+type PendingNavigation = Arc<Mutex<Option<Result<driver::NavigateResult, String>>>>;
 
 const BLANK_URL: &str = "about:blank";
 
@@ -402,6 +428,9 @@ struct Tab {
     active_navigation_dial: RefCell<Option<u64>>,
     navigation_errors: RefCell<Vec<String>>,
     history: RefCell<TabHistory>,
+    viewport: RefCell<Option<(u32, u32)>>,
+    init_scripts: RefCell<Vec<(u64, String)>>,
+    last_response: RefCell<Option<NavigationResponse>>,
 }
 
 impl GuestTab for Tab {
@@ -464,6 +493,18 @@ impl GuestTab for Tab {
         self.with_renderer(|renderer| renderer.eval("location.href"))
     }
 
+    fn last_response(&self) -> Option<NavigationResponse> {
+        self.last_response.borrow().clone()
+    }
+
+    fn add_init_script(&self, script: String) {
+        let id = self
+            .context
+            .next_init_script_id
+            .fetch_add(1, Ordering::Relaxed);
+        self.init_scripts.borrow_mut().push((id, script));
+    }
+
     fn eval(&self, source: String) -> Result<String, String> {
         self.with_renderer(|renderer| renderer.eval(&source))
     }
@@ -507,6 +548,7 @@ impl GuestTab for Tab {
         if width == 0 || height == 0 {
             return Err("viewport dimensions must be positive".into());
         }
+        *self.viewport.borrow_mut() = Some((width, height));
         self.renderer
             .borrow_mut()
             .set_viewport(width, height)
@@ -542,9 +584,23 @@ impl GuestTab for Tab {
         if let Some(outcome) = lock(&self.pending_navigation).take() {
             *self.active_navigation_dial.borrow_mut() = None;
             match outcome {
-                Ok(mount) => {
+                Ok(driver::NavigateResult {
+                    mut mount,
+                    status,
+                    url,
+                    headers,
+                }) => {
                     self.services
                         .set_committed_origin(StorageKey::from_origin(&mount.head.url.origin()));
+                    *self.last_response.borrow_mut() = Some(NavigationResponse {
+                        url,
+                        status,
+                        headers: headers
+                            .into_iter()
+                            .map(|(name, value)| Header { name, value })
+                            .collect(),
+                    });
+                    self.apply_mount_metadata(&mut mount);
                     if let Err(error) = self.renderer.borrow_mut().mount(&mount) {
                         self.navigation_errors.borrow_mut().push(error.to_string());
                     }
@@ -722,7 +778,7 @@ impl Tab {
         ));
         let owner = services.owner;
         let shared_fonts = lock(fonts()).clone();
-        let mut renderer = EmbeddedRenderer::with_fonts(
+        let renderer = EmbeddedRenderer::with_fonts(
             Arc::clone(&services) as Arc<dyn renderer::BrowserServices>,
             context.agent.identity().clone(),
             &shared_fonts,
@@ -736,8 +792,7 @@ impl Tab {
             tab: renderer::TabState::default(),
             body: html.as_bytes().to_vec(),
         };
-        renderer.mount(&mount).map_err(|error| error.to_string())?;
-        Ok(Self {
+        let tab = Self {
             owner,
             context,
             services,
@@ -746,7 +801,12 @@ impl Tab {
             active_navigation_dial: RefCell::new(None),
             navigation_errors: RefCell::new(Vec::new()),
             history: RefCell::new(TabHistory::new(HistoryEntry::Local { url, html })),
-        })
+            viewport: RefCell::new(None),
+            init_scripts: RefCell::new(Vec::new()),
+            last_response: RefCell::new(None),
+        };
+        tab.mount_document(mount)?;
+        Ok(tab)
     }
 
     fn mount_entry(&self, url: &str, html: &str) -> Result<(), String> {
@@ -763,6 +823,19 @@ impl Tab {
             tab: renderer::TabState::default(),
             body: html.as_bytes().to_vec(),
         };
+        self.mount_document(mount)
+    }
+
+    fn apply_mount_metadata(&self, mount: &mut Mount) {
+        mount.head.viewport = *self.viewport.borrow();
+        let mut scripts = lock(&self.context.init_scripts).clone();
+        scripts.extend(self.init_scripts.borrow().iter().cloned());
+        mount.head.init_scripts = scripts;
+    }
+
+    fn mount_document(&self, mut mount: Mount) -> Result<(), String> {
+        *self.last_response.borrow_mut() = None;
+        self.apply_mount_metadata(&mut mount);
         self.renderer
             .borrow_mut()
             .mount(&mount)
@@ -893,6 +966,13 @@ fn input_action_script(event: &InputEvent) -> Result<String, String> {
                 r#"[{{"type":"pointer","id":"mouse","parameters":{{"pointerType":"mouse"}},"actions":[{{"type":"pointerMove","origin":"viewport","x":{x},"y":{y}}},{{"type":"pointerUp","button":{button}}}]}}]"#
             )
         }
+        InputEvent::DoubleClick(PointerEvent { x, y, button }) => {
+            let x = finite(*x, "x")?;
+            let y = finite(*y, "y")?;
+            format!(
+                r#"[{{"type":"pointer","id":"mouse","parameters":{{"pointerType":"mouse"}},"actions":[{{"type":"pointerMove","origin":"viewport","x":{x},"y":{y}}},{{"type":"pointerDown","button":{button},"clickCount":1}},{{"type":"pointerUp","button":{button},"clickCount":1}},{{"type":"pointerDown","button":{button},"clickCount":2}},{{"type":"pointerUp","button":{button},"clickCount":2}}]}}]"#
+            )
+        }
         InputEvent::Wheel(WheelEvent {
             x,
             y,
@@ -980,7 +1060,7 @@ enum DialTask {
         completion: Option<DialCompletion>,
     },
     Navigation {
-        future: Pin<Box<dyn Future<Output = Result<Mount, String>> + Send>>,
+        future: Pin<Box<dyn Future<Output = Result<driver::NavigateResult, String>> + Send>>,
         slot: PendingNavigation,
     },
 }
@@ -1371,8 +1451,9 @@ impl Drop for WasmServices {
 #[cfg(test)]
 mod tests {
     use super::{
-        Context, ContextState, Cookie, GuestContext, GuestTab, HistoryEntry, OriginStorage,
-        StorageEntry, StorageKey, StorageState, Tab, WitHistoryEntry, WitTabState,
+        Context, ContextState, Cookie, GuestContext, GuestTab, HistoryEntry, InputEvent,
+        NavigationResponse, OriginStorage, PointerEvent, StorageEntry, StorageKey, StorageState,
+        Tab, WitHistoryEntry, WitTabState,
     };
     use std::sync::Arc;
 
@@ -1455,6 +1536,176 @@ mod tests {
             "<html><body>page</body></html>".to_owned(),
         )
         .expect("a mounted tab")
+    }
+
+    struct MockTransport {
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: &'static [u8],
+    }
+
+    impl net::Transport for MockTransport {
+        fn exchange(
+            &self,
+            _request: net::WireRequest,
+            _budget: net::HopBudget,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<net::WireResponse, net::NetError>>
+                    + Send
+                    + '_,
+            >,
+        > {
+            let mut headers = net::HeaderMap::new();
+            for (name, value) in &self.headers {
+                headers
+                    .insert(name, value.as_bytes().to_vec())
+                    .expect("a valid response header");
+            }
+            let status = self.status;
+            let body = bytes::Bytes::from_static(self.body);
+            Box::pin(async move {
+                Ok(net::WireResponse {
+                    status,
+                    headers,
+                    body: net::buffered_body(body),
+                    http2: false,
+                })
+            })
+        }
+    }
+
+    fn context_with_transport(transport: Arc<dyn net::Transport>) -> Arc<ContextState> {
+        let mut state = ContextState::new(net::ValidIdentity::default());
+        state.test_transport = Some(transport);
+        Arc::new(state)
+    }
+
+    fn drive_navigation(tab: &Tab) {
+        for _ in 0..16 {
+            super::drain_ready_dials();
+            if super::lock(&tab.pending_navigation).is_some() {
+                tab.step();
+                return;
+            }
+        }
+        panic!("the navigation dial did not settle");
+    }
+
+    #[test]
+    fn viewport_persists_across_a_local_mount() {
+        let context = Arc::new(ContextState::new(net::ValidIdentity::default()));
+        let tab = tab(&context, "https://one.test/page");
+        tab.set_viewport(1280, 720).expect("viewport");
+        tab.mount(
+            "https://two.test/next".to_owned(),
+            "<html><body>next</body></html>".to_owned(),
+        )
+        .expect("mount");
+
+        assert_eq!(
+            tab.eval("window.innerWidth".to_owned())
+                .expect("innerWidth"),
+            "1280",
+            "a local mount forgets the tab viewport width"
+        );
+        assert_eq!(
+            tab.eval("window.innerHeight".to_owned())
+                .expect("innerHeight"),
+            "720",
+            "a local mount forgets the tab viewport height"
+        );
+    }
+
+    #[test]
+    fn init_scripts_run_in_registration_order_before_inline_scripts() {
+        let context = context();
+        context.add_init_script("window.__log = ['context']".to_owned());
+        let tab = tab(&context.state, "https://one.test/page");
+        tab.add_init_script("window.__log.push('tab')".to_owned());
+        tab.mount(
+            "https://two.test/next".to_owned(),
+            "<html><body><script>window.__log.push('inline')</script></body></html>".to_owned(),
+        )
+        .expect("mount");
+
+        assert_eq!(
+            tab.eval("window.__log.join(',')".to_owned()).expect("log"),
+            "context,tab,inline",
+            "init scripts run out of order or after the document's inline script"
+        );
+    }
+
+    #[test]
+    fn last_response_reports_the_http_navigation_and_resets_on_local_mount() {
+        let transport = Arc::new(MockTransport {
+            status: 203,
+            headers: vec![
+                ("content-type".to_owned(), "text/html".to_owned()),
+                ("x-test".to_owned(), "one".to_owned()),
+            ],
+            body: b"<html><body>network</body></html>",
+        });
+        let context = context_with_transport(transport);
+        let tab = tab(&context, "https://start.test/");
+
+        tab.goto("https://example.test/page".to_owned())
+            .expect("goto");
+        drive_navigation(&tab);
+
+        let response: NavigationResponse = tab.last_response().expect("a network response");
+        assert_eq!(response.status, 203);
+        assert_eq!(response.url, "https://example.test/page");
+        let headers: Vec<(String, String)> = response
+            .headers
+            .into_iter()
+            .map(|header| (header.name, header.value))
+            .collect();
+        assert!(
+            headers.contains(&("x-test".to_owned(), "one".to_owned())),
+            "the navigation response drops a header: {headers:?}"
+        );
+        assert!(
+            headers.contains(&("content-type".to_owned(), "text/html".to_owned())),
+            "the navigation response drops content-type: {headers:?}"
+        );
+        assert_eq!(
+            tab.text().expect("text"),
+            "network",
+            "goto did not mount the fetched body"
+        );
+
+        tab.mount(
+            "https://local.test/".to_owned(),
+            "<html><body>local</body></html>".to_owned(),
+        )
+        .expect("mount");
+        assert!(
+            tab.last_response().is_none(),
+            "a local mount keeps the previous network response"
+        );
+    }
+
+    #[test]
+    fn double_click_dispatches_a_trusted_dblclick_event() {
+        let context = Arc::new(ContextState::new(net::ValidIdentity::default()));
+        let tab = tab(&context, "https://one.test/page");
+        tab.eval(
+            "window.__trusted = null; document.addEventListener('dblclick', event => { window.__trusted = event.isTrusted; }, true);".to_owned(),
+        )
+        .expect("listener");
+        tab.dispatch_input(InputEvent::DoubleClick(PointerEvent {
+            x: 4.0,
+            y: 4.0,
+            button: 0,
+        }))
+        .expect("dispatch");
+
+        assert_eq!(
+            tab.eval("window.__trusted".to_owned()).expect("trusted"),
+            "true",
+            "a double click does not dispatch a trusted dblclick event"
+        );
     }
 
     #[test]

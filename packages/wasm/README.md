@@ -1,6 +1,6 @@
 # @tinybrowser/wasm
 
-An explicit JavaScript driver for the `tinybrowser:browser@0.5.0` WebAssembly
+An explicit JavaScript driver for the `tinybrowser:browser@0.6.0` WebAssembly
 component. The driver fetches, compiles, and instantiates nothing until you ask
 for it, and it takes every input as a value you pass in.
 
@@ -224,8 +224,14 @@ interface NavigationResult {
   idleSteps: number;
   elapsedMs: number;
   error?: string;
+  status?: number;
+  headers?: FetchHeader[];
 }
 ```
+
+A network navigation fills `status` and `headers` from the response it mounted.
+`tab.lastResponse()` returns the same metadata as `{ url, status, headers }`, or
+`null` when the current document was mounted locally.
 
 `ok` is true only when the driver reached the requested `waitUntil` condition.
 It is false for `timeout`, `aborted`, `step-cap`, and `navigation-failed`. A
@@ -239,8 +245,68 @@ The restored tab then shows the saved page, and history does not grow by one
 entry.
 
 Lower-level controls are available when the high-level pump does not fit:
-`tab.step()`, `tab.raw`, `tab.dispatchInput()`, `tab.setViewport()`,
-`tab.eval()`, and `tab.evalBounded(source, timeoutMs)`.
+`tab.step()`, `tab.raw`, `tab.dispatchInput()`, `tab.lastResponse()`,
+`tab.addInitScript()`, `tab.setViewport()`, `tab.eval()`, and
+`tab.evalBounded(source, timeoutMs)`.
+
+`addInitScript(script)` runs `script` before every document the context or tab
+mounts. A tab runs the context scripts first, then its own scripts, then the
+document's own scripts.
+
+`setViewport(width, height)` keeps the size for later documents. The tab applies
+the stored viewport to every mount until the next call changes it.
+
+`dispatchInput` accepts `pointer-move`, `pointer-down`, `pointer-up`,
+`double-click`, `wheel`, `key-down`, `key-up`, and `insert-text`. A
+`double-click` sends a full click sequence with `clickCount` 1 and 2, so dblclick
+handlers fire.
+
+## Playwright-shaped API
+
+`@tinybrowser/wasm/playwright` wraps an explicit `TinyBrowser` with
+`createPlaywright(browser)`. The subpath imports no `node:*` modules, so the same
+code runs in browsers, Cloudflare Workers, Deno, Bun, and Node.
+
+```ts
+import { createPlaywright } from "@tinybrowser/wasm/playwright";
+
+const playwright = createPlaywright(browser);
+const context = await playwright.newContext({ storageState });
+const page = await context.newPage();
+
+const response = await page.goto("https://example.com/");
+console.log(response.status());
+
+await page.getByLabel("Email").fill("agent@example.com");
+await page.getByRole("button", { name: "Sign in" }).click();
+
+const png: Uint8Array = await page.screenshot();
+const state = await context.storageState();
+await context.close();
+```
+
+The facade covers browser, context, and page lifecycle, `storageState`, and
+navigation. `goto`, `reload`, `goBack`, and `goForward` return a `Response` with
+the real HTTP status and headers when the target came from the network.
+`setContent` mounts local HTML without a network response.
+
+`addInitScript` runs on the context or the page. Locators are lazy, auto-waiting,
+and strict by default. They support `locator`, `getByRole`, `getByText`,
+`getByLabel`, `getByPlaceholder`, `getByTestId`, `getByAltText`, and `getByTitle`,
+plus `css=`, `text=`, `role=`, `nth=`, and `>>` selectors, chaining, and
+filtering. `evaluate` accepts a synchronous or asynchronous callback. `keyboard`
+and `mouse` send trusted input, including `dblclick` and Playwright key chords.
+`screenshot()` returns a PNG in a `Uint8Array`.
+
+The facade drives the main frame only. It does not provide `@playwright/test`,
+traces, or `page.route()`. To intercept hops, use `createFetchTransport`. To get
+non-zero layout boxes on inline elements and form controls for locator clicks,
+pass at least one font in `createTinyBrowser({ fonts })`. If you run the native
+binary, connect the official `playwright-core` over CDP instead.
+
+Each facade object exposes `.raw` for the driver below it: `browser.raw` is the
+`TinyBrowser`, `context.raw` is the `BrowserContext`, and `page.raw` is the
+`BrowserTab`.
 
 ## Fetch transports
 
@@ -271,6 +337,7 @@ component's error variants. The frame code lives in
 | Entry | Contents |
 | --- | --- |
 | `@tinybrowser/wasm` | driver, state conversion, transports, WASI shim |
+| `@tinybrowser/wasm/playwright` | Playwright-shaped browser, context, page, and locator facade over `TinyBrowser` |
 | `@tinybrowser/wasm/workers` | Workers module source helpers |
 | `@tinybrowser/wasm/node` | Node module loading and `fetch` transport |
 | `@tinybrowser/wasm/browser` | browser module loading and hop proxy |
@@ -280,8 +347,9 @@ component's error variants. The frame code lives in
 | `@tinybrowser/wasm/core2.wasm`, `core3.wasm` | small companion core modules |
 | `@tinybrowser/wasm/component.wasm` | original component |
 
-The API is intentionally verbose. A convenience helper that would hide a
-fetch, a global, or a choice about the environment does not belong here.
+The core API is intentionally verbose. A convenience helper that would hide a
+fetch, a global, or a choice about the environment does not belong there. The
+Playwright subpath is opt-in, and it wraps the browser you built.
 
 ## Source pointers
 
@@ -289,6 +357,8 @@ fetch, a global, or a choice about the environment does not belong here.
 | --- | --- |
 | Full WIT contract (resources, types, host imports) | [crates/wasm/wit/browser.wit](https://github.com/tinybrowser-dev/tinybrowser/blob/main/crates/wasm/wit/browser.wit) |
 | Navigation pump, `waitUntil` modes, and wakeups | [packages/wasm/src/driver.ts](https://github.com/tinybrowser-dev/tinybrowser/blob/main/packages/wasm/src/driver.ts) |
+| Playwright-shaped API | [packages/wasm/src/playwright.ts](https://github.com/tinybrowser-dev/tinybrowser/blob/main/packages/wasm/src/playwright.ts) |
+| Locator parsing, strict mode, and auto-waiting | [packages/wasm/src/playwright-selectors.ts](https://github.com/tinybrowser-dev/tinybrowser/blob/main/packages/wasm/src/playwright-selectors.ts) |
 | Public TypeScript types and raw WIT bindings | [packages/wasm/src/types.ts](https://github.com/tinybrowser-dev/tinybrowser/blob/main/packages/wasm/src/types.ts) |
 | Fetch, proxy, and host-bridge transports | [packages/wasm/src/transport.ts](https://github.com/tinybrowser-dev/tinybrowser/blob/main/packages/wasm/src/transport.ts) |
 | Minimal WASI shims | [packages/wasm/src/wasi.ts](https://github.com/tinybrowser-dev/tinybrowser/blob/main/packages/wasm/src/wasi.ts) |

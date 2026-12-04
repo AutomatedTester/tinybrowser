@@ -112,6 +112,40 @@ describe("driver navigation", () => {
     browser.dispose();
   });
 
+  test("reports the last navigation response and clears it on mount", async () => {
+    const headers = [
+      { name: "content-type", value: "text/html" },
+      { name: "x-trace", value: "abc" },
+    ];
+    const { browser } = await createBrowser({
+      response: { status: 201, headers },
+    });
+    const tab = browser
+      .createContext()
+      .openTab("http://tinybrowser.invalid/", "");
+
+    expect(tab.lastResponse()).toBeNull();
+
+    const result = await tab.goto("https://example.com/");
+
+    expect(result.ok).toBe(true);
+    expect(result.status).toBe(201);
+    expect(result.headers).toEqual(headers);
+    expect(tab.lastResponse()).toEqual({
+      url: "https://example.com/",
+      status: 201,
+      headers,
+    });
+
+    const mounted = await tab.mount("https://example.com/local", "<p>local</p>");
+
+    expect(mounted.ok).toBe(true);
+    expect(mounted.status).toBeUndefined();
+    expect(mounted.headers).toBeUndefined();
+    expect(tab.lastResponse()).toBeNull();
+    browser.dispose();
+  });
+
   test("can stop at DOMContentLoaded", async () => {
     const { browser } = await createBrowser();
     const tab = browser
@@ -486,6 +520,85 @@ describe("driver lifecycle", () => {
     expect(module.state.stopCalls).toBe(1);
     expect(() => browser.createContext()).toThrow(BrowserDisposedError);
     expect(() => tab.url()).toThrow(BrowserDisposedError);
+  });
+
+  test("tracks disposal on the browser, context, and tab", async () => {
+    const { browser } = await createBrowser();
+    const firstContext = browser.createContext();
+    const firstTab = firstContext.openTab();
+    const secondContext = browser.createContext();
+    const secondTab = secondContext.openTab();
+
+    expect(browser.isDisposed()).toBe(false);
+    expect(firstContext.isDisposed()).toBe(false);
+    expect(firstTab.isDisposed()).toBe(false);
+    expect(secondContext.isDisposed()).toBe(false);
+    expect(secondTab.isDisposed()).toBe(false);
+
+    firstTab.dispose();
+
+    expect(firstTab.isDisposed()).toBe(true);
+    expect(firstContext.isDisposed()).toBe(false);
+
+    firstContext.dispose();
+
+    expect(firstContext.isDisposed()).toBe(true);
+
+    browser.dispose();
+
+    expect(browser.isDisposed()).toBe(true);
+    expect(secondContext.isDisposed()).toBe(true);
+    expect(secondTab.isDisposed()).toBe(true);
+  });
+
+  test("forwards init scripts to the raw context and tab", async () => {
+    const { browser, module } = await createBrowser();
+    const context = browser.createContext();
+    const tab = context.openTab();
+
+    context.addInitScript("window.context = 1;");
+    tab.addInitScript("window.tab = 1;");
+
+    expect(module.state.contextInitScripts).toEqual(["window.context = 1;"]);
+    expect(module.state.tabInitScripts).toEqual(["window.tab = 1;"]);
+
+    browser.dispose();
+
+    expect(() => context.addInitScript("late")).toThrow(BrowserDisposedError);
+    expect(() => tab.addInitScript("late")).toThrow(BrowserDisposedError);
+  });
+
+  test("waitForWake resolves early when the tab's fetch settles", async () => {
+    const { browser } = await createBrowser(
+      { network: true },
+      { transport: delayedTransport(30) },
+    );
+    const tab = browser
+      .createContext()
+      .openTab("http://tinybrowser.invalid/", "");
+    tab.raw.goto("https://example.com/");
+
+    const startedAt = performance.now();
+    await tab.waitForWake(5_000);
+    const elapsedMs = performance.now() - startedAt;
+
+    expect(elapsedMs).toBeLessThan(1_000);
+    expect(browser.bridge.inFlightFor(tab.owner())).toBe(0);
+    browser.dispose();
+  });
+
+  test("dispatches double-click input events", async () => {
+    const { browser, module } = await createBrowser();
+    const tab = browser.createContext().openTab();
+    const event = {
+      tag: "double-click" as const,
+      val: { x: 4, y: 5, button: 0 },
+    };
+
+    tab.dispatchInput(event);
+
+    expect(module.state.inputEvents).toEqual([event]);
+    browser.dispose();
   });
 
   test("wires storage state in and out of a context", async () => {

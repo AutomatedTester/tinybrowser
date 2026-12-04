@@ -14,6 +14,7 @@ export type {
   InputEvent,
   Instantiate,
   NavigationReason,
+  NavigationResponse,
   NavigationResult,
   PointerEventPayload,
   RawContext,

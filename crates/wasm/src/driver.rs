@@ -8,11 +8,18 @@ use net::{Agent, InitiatorKind, Method, Request};
 use renderer::{Mount, TabState};
 use url::Url;
 
+pub(crate) struct NavigateResult {
+    pub(crate) mount: Mount,
+    pub(crate) status: u16,
+    pub(crate) url: String,
+    pub(crate) headers: Vec<(String, String)>,
+}
+
 pub(crate) async fn navigate(
     agent: Agent,
     url: Url,
     overrides: net::RequestOverrides,
-) -> Result<Mount, String> {
+) -> Result<NavigateResult, String> {
     let deadline = Instant::now() + dial::PAGE_FETCH_TIMEOUT;
     let mut request = Request::new(Method::GET, url.clone());
     dial::apply_navigation_headers(&mut request, &url);
@@ -31,8 +38,12 @@ pub(crate) async fn navigate(
         .map_err(|error| format!("{:?}", dial::dial_failure(&error)))?;
     let (head_status, head_url, head_content_type, head_headers) =
         DialHead::internal(&response).into_http_parts();
-    let head =
-        renderer::ResponseHead::http(head_status, head_url, head_content_type, &head_headers);
+    let head = renderer::ResponseHead::http(
+        head_status,
+        head_url.clone(),
+        head_content_type,
+        &head_headers,
+    );
     let mut reader = BodyReader::new(response, None, true).await;
     let body = loop {
         match reader.next().await {
@@ -42,9 +53,14 @@ pub(crate) async fn navigate(
             BodyEvent::Failed(failure) => return Err(format!("{failure:?}")),
         }
     };
-    Ok(Mount {
-        head,
-        tab: TabState::default(),
-        body,
+    Ok(NavigateResult {
+        mount: Mount {
+            head,
+            tab: TabState::default(),
+            body,
+        },
+        status: head_status,
+        url: head_url.to_string(),
+        headers: head_headers,
     })
 }
