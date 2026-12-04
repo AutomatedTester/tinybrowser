@@ -235,9 +235,12 @@ A network navigation fills `status` and `headers` from the response it mounted.
 
 `ok` is true only when the driver reached the requested `waitUntil` condition.
 It is false for `timeout`, `aborted`, `step-cap`, and `navigation-failed`. A
-timeout or an `AbortSignal` cancels every in-flight fetch owned by that tab
-before it resolves. `waitForIdle` pumps the event loop without issuing a new
-navigation.
+timeout or an `AbortSignal` stops waiting without touching the page's
+in-flight `fetch()` calls
+(<https://fetch.spec.whatwg.org/#fetch-method>). A new navigation replaces the
+previous navigation and aborts the old document's requests, and
+`tab.stopLoading()` or disposing the tab stops its requests explicitly.
+`waitForIdle` pumps the event loop without issuing a new navigation.
 
 `reload` refetches or remounts the current history entry without changing
 history. `restoreTabState` imports a `TabState` and then calls `reload` on it.

@@ -587,7 +587,7 @@ describe("live Wasm integration", () => {
     });
   });
 
-  test("an AbortSignal cancels an in-flight exchange", async () => {
+  test("an AbortSignal stops the pump without cancelling the navigation exchange", async () => {
     await withBrowser(async (browser) => {
       const context = browser.createContext();
       const tab = context.openTab("http://tinybrowser.invalid/", "");
@@ -608,6 +608,9 @@ describe("live Wasm integration", () => {
         expect(result.ok).toBe(false);
         expect(result.reason).toBe("aborted");
         expect(elapsedMs).toBeLessThan(2_000);
+        expect(browser.bridge.inFlightFor(tab.owner())).toBe(1);
+
+        tab.dispose();
         expect(browser.bridge.inFlightFor(tab.owner())).toBe(0);
       } finally {
         tab.dispose();

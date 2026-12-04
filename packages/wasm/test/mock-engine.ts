@@ -141,6 +141,7 @@ export class MockTab implements RawTab {
   #history: WitHistoryEntry[];
   #historyIndex = 0;
   #pendingFetchId: bigint | undefined;
+  #pendingFetchIsPage = false;
   #fetchCompleted = false;
   #loadEmitted = false;
   #navigationErrorPending: string | undefined;
@@ -450,7 +451,10 @@ export class MockTab implements RawTab {
     }
 
     if (this.#pendingFetchId !== undefined) {
+      const pageFetch = this.#pendingFetchIsPage;
       this.#pendingFetchId = undefined;
+      this.#pendingFetchIsPage = false;
+      if (pageFetch) return this.state.scenario.stepDelay;
       this.#emitLifecycle();
       return 0n;
     }
@@ -543,6 +547,10 @@ export class MockTab implements RawTab {
     return true;
   }
 
+  startPageFetch(): void {
+    this.#startFetch(true);
+  }
+
   [Symbol.dispose](): void {}
 
   #throwDom(): void {
@@ -563,10 +571,12 @@ export class MockTab implements RawTab {
     this.#events.push({ frame: 0n, event: { tag: "load" } });
   }
 
-  #startFetch(): void {
+  #startFetch(page = false): void {
     const id = this.state.nextFetchId;
     this.state.nextFetchId += 1n;
     this.#pendingFetchId = id;
+    this.#pendingFetchIsPage = page;
+    this.#fetchCompleted = false;
     const request: FetchRequest = {
       id,
       owner: this.ownerValue,
@@ -582,6 +592,7 @@ export class MockTab implements RawTab {
         : this.state.startFetch(request);
     if (!started) {
       this.#pendingFetchId = undefined;
+      this.#pendingFetchIsPage = false;
       this.#fetchCompleted = true;
     }
   }

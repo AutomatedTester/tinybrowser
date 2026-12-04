@@ -63,6 +63,27 @@ function delayedTransport(delayMs: number): Transport {
   };
 }
 
+function abortableDelayedTransport(
+  delayMs: number,
+  onAbort: () => void,
+): Transport {
+  return {
+    exchange: (_request, signal) =>
+      new Promise((resolve) => {
+        const timer = setTimeout(() => resolve(okOutcome()), delayMs);
+        signal.addEventListener(
+          "abort",
+          () => {
+            clearTimeout(timer);
+            onAbort();
+            resolve({ tag: "err", val: "cancelled" });
+          },
+          { once: true },
+        );
+      }),
+  };
+}
+
 interface CreateBrowserOptions {
   transport?: Transport;
   fonts?: readonly Uint8Array[];
@@ -215,9 +236,9 @@ describe("driver navigation", () => {
     browser.dispose();
   });
 
-  test("times out and cancels in-flight fetches", async () => {
+  test("a timeout stops the pump without cancelling its navigation fetch", async () => {
     let aborted = false;
-    const { browser } = await createBrowser(
+    const { browser, module } = await createBrowser(
       { network: true, neverLoad: true, stepDelay: 5n },
       { transport: hangingTransport(() => { aborted = true; }) },
     );
@@ -230,14 +251,18 @@ describe("driver navigation", () => {
 
     expect(result.ok).toBe(false);
     expect(result.reason).toBe("timeout");
+    expect(aborted).toBe(false);
+    expect(browser.bridge.inFlightFor(owner)).toBe(1);
+    expect(module.state.cancelFetchCalls).toEqual([]);
+
+    browser.dispose();
     expect(aborted).toBe(true);
     expect(browser.bridge.inFlightFor(owner)).toBe(0);
-    browser.dispose();
   });
 
-  test("aborts and cancels in-flight fetches on AbortSignal", async () => {
+  test("an AbortSignal stops the pump without cancelling its navigation fetch", async () => {
     let aborted = false;
-    const { browser } = await createBrowser(
+    const { browser, module } = await createBrowser(
       { network: true, neverLoad: true, stepDelay: 5n },
       { transport: hangingTransport(() => { aborted = true; }) },
     );
@@ -255,8 +280,83 @@ describe("driver navigation", () => {
     const result = await pending;
 
     expect(result.reason).toBe("aborted");
+    expect(aborted).toBe(false);
+    expect(browser.bridge.inFlightFor(owner)).toBe(1);
+    expect(module.state.cancelFetchCalls).toEqual([]);
+
+    browser.dispose();
     expect(aborted).toBe(true);
     expect(browser.bridge.inFlightFor(owner)).toBe(0);
+  });
+
+  test("an aborted waitForIdle leaves a page fetch running for the next pump", async () => {
+    let aborts = 0;
+    const { browser, module } = await createBrowser(
+      {},
+      { transport: abortableDelayedTransport(30, () => { aborts += 1; }) },
+    );
+    const tab = browser
+      .createContext()
+      .openTab("https://example.com/", "<p>ready</p>");
+    const mockTab = module.state.tabs[0];
+    if (mockTab === undefined) throw new Error("mock tab missing");
+    await tab.waitForIdle({ timeoutMs: 2_000 });
+
+    mockTab.startPageFetch();
+    expect(browser.bridge.inFlightFor(tab.owner())).toBe(1);
+
+    const controller = new AbortController();
+    const first = tab.waitForIdle({
+      signal: controller.signal,
+      timeoutMs: 2_000,
+    });
+    controller.abort();
+    const firstResult = await first;
+
+    expect(firstResult.ok).toBe(false);
+    expect(firstResult.reason).toBe("aborted");
+    expect(aborts).toBe(0);
+    expect(browser.bridge.inFlightFor(tab.owner())).toBe(1);
+
+    const secondResult = await tab.waitForIdle({ timeoutMs: 2_000 });
+
+    expect(secondResult.ok).toBe(true);
+    expect(aborts).toBe(0);
+    expect(module.state.completions).toHaveLength(1);
+    expect(module.state.cancelFetchCalls).toEqual([]);
+    browser.dispose();
+  });
+
+  test("a lazily observed abort cannot cancel the next pump's page fetch", async () => {
+    let aborts = 0;
+    const { browser, module } = await createBrowser(
+      {},
+      { transport: abortableDelayedTransport(30, () => { aborts += 1; }) },
+    );
+    const tab = browser
+      .createContext()
+      .openTab("https://example.com/", "<p>ready</p>");
+    const mockTab = module.state.tabs[0];
+    if (mockTab === undefined) throw new Error("mock tab missing");
+    await tab.waitForIdle({ timeoutMs: 2_000 });
+
+    const controller = new AbortController();
+    const first = tab.waitForIdle({
+      signal: controller.signal,
+      timeoutMs: 2_000,
+    });
+    controller.abort();
+    mockTab.startPageFetch();
+    const second = tab.waitForIdle({ timeoutMs: 2_000 });
+
+    const [firstResult, secondResult] = await Promise.all([first, second]);
+
+    expect(firstResult.ok).toBe(false);
+    expect(firstResult.reason).toBe("aborted");
+    expect(secondResult.ok).toBe(true);
+    expect(aborts).toBe(0);
+    expect(module.state.completions).toHaveLength(1);
+    expect(module.state.cancelFetchCalls).toEqual([]);
     browser.dispose();
   });
 

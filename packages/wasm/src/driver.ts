@@ -1245,13 +1245,11 @@ export class BrowserTab {
 
     for (;;) {
       if (signal?.aborted === true) {
-        this.#bridge.cancelOwner(owner);
         return finish(false, "aborted");
       }
 
       const loopStartedAt = nowMs();
       if (loopStartedAt - startedAt >= timeoutMs) {
-        this.#bridge.cancelOwner(owner);
         return finish(false, "timeout");
       }
       if (steps >= maxSteps) {
