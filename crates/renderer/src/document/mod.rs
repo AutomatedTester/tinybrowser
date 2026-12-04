@@ -2077,12 +2077,23 @@ impl Document {
         self.csp.set_reporting_endpoints(endpoints);
     }
 
+    fn set_character_set(&mut self, encoding: &'static str) {
+        self.response.character_set = encoding;
+        let world = self.world.borrow();
+        if let Some(mut parsed) = world.main_document_mut() {
+            parsed.character_set = encoding;
+        }
+    }
+
     pub(crate) fn write_body(&mut self, bytes: &[u8]) {
         self.response.push_sniff_bytes(bytes);
         let Some(decoder) = self.decoder.as_mut() else {
             return;
         };
         let text = decoder.push(bytes);
+        if let Some(encoding) = decoder.encoding_name() {
+            self.set_character_set(encoding);
+        }
         self.write_text(&text);
     }
 
@@ -2139,7 +2150,7 @@ impl Document {
     pub(crate) fn end_body(&mut self) {
         if let Some(decoder) = self.decoder.take() {
             let (text, encoding) = decoder.finish();
-            self.response.character_set = encoding;
+            self.set_character_set(encoding);
             self.write_text(&text);
         }
         self.parser_eof = true;
@@ -4438,5 +4449,56 @@ mod tests {
             events.iter().any(|(_, event)| *event == BrowserEvent::Load),
             "the load event must survive a console flood that fills the retained event queue: {events:?}"
         );
+    }
+
+    #[test]
+    fn streaming_inline_script_sees_decoded_character_set() {
+        let mut engine = Engine::new(
+            Arc::new(NullServices::default()),
+            Arc::new(crate::js::Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+        );
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &Mount {
+                    head: ResponseHead::local(
+                        "https://example.test/sjis".parse().expect("URL"),
+                        Some("text/html; charset=Shift_JIS".into()),
+                        None,
+                    ),
+                    tab: TabState::default(),
+                    body: b"<!doctype html><script>window.__cs = document.characterSet;</script>"
+                        .to_vec(),
+                },
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        let header_charset = engine
+            .eval_in(FrameId::MAIN, "window.__cs")
+            .expect("eval header charset");
+        assert_eq!(header_charset, "Shift_JIS");
+
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &Mount {
+                    head: ResponseHead::local(
+                        "https://example.test/eucjp".parse().expect("URL"),
+                        Some("text/html".into()),
+                        None,
+                    ),
+                    tab: TabState::default(),
+                    body: b"<!doctype html><meta charset=\"EUC-JP\"><script>window.__cs = document.characterSet;</script>"
+                        .to_vec(),
+                },
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        let meta_charset = engine
+            .eval_in(FrameId::MAIN, "window.__cs")
+            .expect("eval meta charset");
+        assert_eq!(meta_charset, "EUC-JP");
     }
 }

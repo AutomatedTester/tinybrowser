@@ -38,6 +38,10 @@ impl ResponseDecoder {
         output
     }
 
+    pub(crate) fn encoding_name(&self) -> Option<&'static str> {
+        self.encoding.map(character_set_name)
+    }
+
     pub(crate) fn finish(mut self) -> (String, &'static str) {
         if let Some(decoder) = &mut self.decoder {
             let name = character_set_name(self.encoding.unwrap_or(encoding_rs::UTF_8));
