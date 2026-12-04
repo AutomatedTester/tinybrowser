@@ -7,10 +7,10 @@ import type { DomRect } from "@tinybrowser/wasm"
  * the overlay follows light and dark mode.
  */
 function themeInk(canvas: HTMLCanvasElement): { ink: string; paper: string } {
-  const style = getComputedStyle(canvas)
-  const ink = style.getPropertyValue("--fg-0").trim()
-  const paper = style.getPropertyValue("--bg-0").trim()
-  return { ink: ink === "" ? "#111111" : ink, paper: paper === "" ? "#fcfcfc" : paper }
+  return {
+    ink: getComputedStyle(canvas).color,
+    paper: getComputedStyle(canvas.ownerDocument.body).backgroundColor,
+  }
 }
 
 export function drawHighlightBox(
