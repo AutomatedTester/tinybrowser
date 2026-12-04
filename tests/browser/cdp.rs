@@ -1219,6 +1219,116 @@ fn navigate_and_wait_load(client: &mut cdp::Client, session: &str, url: &str) {
     panic!("timed out waiting for Page.loadEventFired on {url}");
 }
 
+// https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-executionContextCreated
+#[test]
+fn cross_site_navigation_announces_the_new_context_before_frame_navigated() {
+    let server = TestServer::start(
+        vec![(
+            "/",
+            ok("text/html", b"<!doctype html><title>cross-site</title>"),
+        )],
+        None,
+    );
+    let port = server.address().port();
+    let (_fixture, mut client) = start();
+
+    let created = client
+        .call("Target.createTarget", &json!({"url": "about:blank"}), None)
+        .expect("create");
+    let target_id = created["targetId"].as_str().expect("target id").to_owned();
+    let attached = client
+        .call(
+            "Target.attachToTarget",
+            &json!({"targetId": target_id, "flatten": true}),
+            None,
+        )
+        .expect("attach");
+    let session = attached["sessionId"].as_str().expect("session").to_owned();
+    client
+        .call("Page.enable", &json!({}), Some(&session))
+        .expect("page enable");
+    client
+        .call("Runtime.enable", &json!({}), Some(&session))
+        .expect("runtime enable");
+
+    navigate_and_wait_load(&mut client, &session, &format!("http://127.0.0.1:{port}/"));
+
+    let target_url = format!("http://localhost:{port}/");
+    let target_origin = format!("http://localhost:{port}");
+    client
+        .call("Page.navigate", &json!({"url": target_url}), Some(&session))
+        .expect("navigate");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut new_context = None;
+    let mut navigated = false;
+    let mut context_before_navigated = false;
+    let mut cleared_after_navigated = false;
+    let mut destroyed_after_navigated = false;
+    while Instant::now() < deadline {
+        let Some(event) = client
+            .read_event(Duration::from_millis(200))
+            .expect("read event")
+        else {
+            continue;
+        };
+        match event["method"].as_str() {
+            Some("Page.frameNavigated") => {
+                if !navigated && event["params"]["frame"]["url"] == json!(target_url) {
+                    navigated = true;
+                    context_before_navigated = new_context.is_some();
+                }
+            }
+            Some("Runtime.executionContextCreated") => {
+                let context = &event["params"]["context"];
+                if context["auxData"]["frameId"] == json!(target_id)
+                    && context["auxData"]["isDefault"] == json!(true)
+                    && context["origin"] == json!(target_origin)
+                {
+                    new_context = context["id"].as_u64();
+                }
+            }
+            Some("Runtime.executionContextsCleared") if navigated => {
+                cleared_after_navigated = true;
+            }
+            Some("Runtime.executionContextDestroyed")
+                if navigated && event["params"]["executionContextId"].as_u64() == new_context =>
+            {
+                destroyed_after_navigated = true;
+            }
+            Some("Page.loadEventFired") if navigated => break,
+            _ => {}
+        }
+    }
+
+    let context_id = new_context.expect("the new main-world context was never announced");
+    assert!(navigated, "no Page.frameNavigated for {target_url}");
+    assert!(
+        context_before_navigated,
+        "Page.frameNavigated reached the client before the new main-world context, so a framenavigated handler evaluates in the context the navigation is about to destroy"
+    );
+    assert!(
+        !cleared_after_navigated,
+        "Runtime.executionContextsCleared arrived after Page.frameNavigated and destroyed the new document's context"
+    );
+    assert!(
+        !destroyed_after_navigated,
+        "Runtime.executionContextDestroyed arrived after Page.frameNavigated for the new context"
+    );
+    let evaluated = client
+        .call(
+            "Runtime.evaluate",
+            &json!({
+                "expression": "6 * 7",
+                "contextId": context_id,
+                "returnByValue": true,
+            }),
+            Some(&session),
+        )
+        .expect("evaluate in the announced context");
+    assert_eq!(evaluated["result"]["value"], json!(42));
+}
+
 // https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setTimezoneOverride
 #[test]
 fn time_zone_override_survives_a_cross_site_renderer_swap() {

@@ -846,6 +846,8 @@ impl Conn {
         };
         self.current_loaders.insert(tab_id, loader_id.clone());
         let url = tab.document_url().await.unwrap_or_default();
+        // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-executionContextCreated
+        self.push_execution_contexts(messages, tab_id, &url, session);
         let mut navigated = json!({
             "method": "Page.frameNavigated",
             "params": {"frame": {
@@ -858,7 +860,6 @@ impl Conn {
         });
         attach_session(&mut navigated, session);
         messages.push(navigated);
-        self.push_execution_contexts(messages, tab_id, &url, session);
         let _ = tab.execute_browser_script(RUNTIME_CLEAR_HANDLES).await;
     }
 
