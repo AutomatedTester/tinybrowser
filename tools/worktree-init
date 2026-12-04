@@ -36,7 +36,7 @@ fi
 # and a full root filesystem takes the agent host down with it. Refuse to start
 # on a filesystem that is already below the AGENTS.md floor.
 MIN_FREE_GIB=10
-FREE_GIB=$(( $(df -Pk "$ROOT" | awk 'NR == 2 { print $4 }') / 1024 / 1024 ))
+FREE_GIB="$(df --output=avail -BG "$ROOT" | tail -n1 | tr -dc '0-9')"
 if (( FREE_GIB < MIN_FREE_GIB )); then
   echo "worktree-init: only ${FREE_GIB} GiB free on the filesystem holding $ROOT" >&2
   echo "worktree-init: need ${MIN_FREE_GIB} GiB; free space or put the worktree on a larger disk" >&2
