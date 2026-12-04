@@ -2,12 +2,83 @@ import { describe, expect, test } from "bun:test";
 
 import type { NavigationResult } from "@tinybrowser/wasm";
 
+import app from "../index.js";
 import {
   evalNavigationOptions,
   evalPage,
   pageOutput,
   type EvalTarget,
 } from "../navigation.js";
+
+interface NativeOperation {
+  readonly kind: "query" | "mutation";
+  readonly description?: string;
+  readonly annotations?: Record<string, boolean>;
+  readonly input: { readonly fields?: Readonly<Record<string, unknown>> };
+  readonly output?: unknown;
+}
+
+interface NativeRouter {
+  readonly kind: "router";
+  readonly meta?: {
+    readonly title?: string;
+    readonly description?: string;
+    readonly instructions?: string;
+  };
+  readonly children: Readonly<Record<string, NativeRouter | NativeOperation>>;
+}
+
+async function appRouter(): Promise<NativeRouter> {
+  const definition = await (
+    app as unknown as {
+      evaluate: (context: unknown) => Promise<{ tools: unknown }>;
+    }
+  ).evaluate({ accounts: {} });
+  const symbol = Object.getOwnPropertySymbols(
+    definition.tools as object,
+  ).find((candidate) => String(candidate).includes("Router"));
+  if (symbol === undefined) {
+    throw new Error("app router declaration is missing its native symbol");
+  }
+  const router = (definition.tools as Record<symbol, NativeRouter>)[symbol];
+  if (router === undefined) {
+    throw new Error("app router declaration has no native router");
+  }
+  return router;
+}
+
+function operations(
+  root: NativeRouter,
+): Map<string, NativeOperation> {
+  const found = new Map<string, NativeOperation>();
+  const walk = (
+    node: NativeRouter | NativeOperation,
+    path: string,
+  ): void => {
+    if (node.kind === "router") {
+      for (const [key, child] of Object.entries(node.children)) {
+        walk(child, path.length === 0 ? key : `${path}.${key}`);
+      }
+      return;
+    }
+    found.set(path, node);
+  };
+  walk(root, "");
+  return found;
+}
+
+function routers(root: NativeRouter): Map<string, NativeRouter> {
+  const found = new Map<string, NativeRouter>();
+  const walk = (node: NativeRouter | NativeOperation, path: string): void => {
+    if (node.kind !== "router") return;
+    if (path.length > 0) found.set(path, node);
+    for (const [key, child] of Object.entries(node.children)) {
+      walk(child, path.length === 0 ? key : `${path}.${key}`);
+    }
+  };
+  walk(root, "");
+  return found;
+}
 
 function navigationResult(
   overrides: Partial<NavigationResult> = {},
@@ -38,6 +109,108 @@ function recordingTarget(): {
     },
   };
 }
+
+describe("app router", () => {
+  test("exposes every browse and sessions operation", async () => {
+    const found = operations(await appRouter());
+    expect([...found.keys()].sort()).toEqual(
+      [
+        "browse.act",
+        "browse.back",
+        "browse.eval",
+        "browse.extract",
+        "browse.forward",
+        "browse.logs",
+        "browse.more",
+        "browse.navigate",
+        "browse.read",
+        "browse.screenshot",
+        "browse.snapshot",
+        "sessions.clone",
+        "sessions.configure",
+        "sessions.delete",
+        "sessions.exportState",
+        "sessions.get",
+        "sessions.importState",
+        "sessions.list",
+      ].sort(),
+    );
+  });
+
+  test("publishes router instructions for agents", async () => {
+    const root = await appRouter();
+    const groups = routers(root);
+    expect(root.meta?.instructions).toContain("browse.snapshot");
+    expect(groups.get("browse")?.meta?.instructions).toContain(
+      "stale_snapshot",
+    );
+    expect(groups.get("sessions")?.meta?.instructions).toContain(
+      "storageState",
+    );
+  });
+
+  test("declares input and output schemas with the expected fields", async () => {
+    const found = operations(await appRouter());
+    const navigate = found.get("browse.navigate");
+    expect(navigate?.kind).toBe("mutation");
+    expect(Object.keys(navigate?.input.fields ?? {})).toEqual(
+      expect.arrayContaining([
+        "sessionId",
+        "tabId",
+        "url",
+        "waitUntil",
+        "includeSnapshot",
+        "maxChars",
+      ]),
+    );
+    expect(navigate?.output).toBeDefined();
+
+    const act = found.get("browse.act");
+    expect(act?.kind).toBe("mutation");
+    expect(Object.keys(act?.input.fields ?? {})).toEqual(
+      expect.arrayContaining(["sessionId", "snapshotId", "actions", "maxChars"]),
+    );
+
+    const read = found.get("browse.read");
+    expect(Object.keys(read?.input.fields ?? {})).toEqual(
+      expect.arrayContaining(["url", "sessionId", "onlyMainContent", "maxChars"]),
+    );
+
+    const configure = found.get("sessions.configure");
+    expect(Object.keys(configure?.input.fields ?? {})).toEqual(
+      expect.arrayContaining([
+        "sessionId",
+        "label",
+        "userAgent",
+        "viewport",
+        "extraHeaders",
+        "blockedUrls",
+        "initScripts",
+        "dialogPolicy",
+      ]),
+    );
+
+    for (const [name, operation] of found) {
+      expect(operation.input, `${name} input`).toBeDefined();
+      expect(operation.output, `${name} output`).toBeDefined();
+      expect(operation.description, `${name} description`).toBeTruthy();
+    }
+  });
+
+  test("marks read-only and destructive operations accurately", async () => {
+    const found = operations(await appRouter());
+    expect(found.get("sessions.get")?.kind).toBe("query");
+    expect(found.get("sessions.exportState")?.kind).toBe("query");
+    expect(found.get("sessions.list")?.kind).toBe("query");
+    expect(found.get("browse.more")?.annotations?.readOnlyHint).toBe(true);
+    expect(found.get("sessions.delete")?.annotations?.destructiveHint).toBe(
+      true,
+    );
+    expect(found.get("sessions.clone")?.annotations?.destructiveHint).toBe(
+      true,
+    );
+  });
+});
 
 describe("browse eval", () => {
   test("maps waitUntil and navigationTimeoutMs without the eval budget", () => {
