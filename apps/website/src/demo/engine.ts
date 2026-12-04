@@ -7,6 +7,7 @@ import type {
   TinyBrowser,
 } from "@tinybrowser/wasm"
 import { drawPaintDiffOverlay } from "./overlays"
+import { canvasScale, setCanvasScale } from "./scale"
 
 export interface HopRecord {
   id: number
@@ -43,7 +44,7 @@ export interface SessionState {
   lastSource: { kind: "url"; url: string } | { kind: "html"; url: string; html: string }
   navigated: boolean
   contentReady: boolean
-  viewport: { width: number; height: number } | null
+  viewport: { width: number; height: number; scale: number } | null
   pump: SessionPump | null
 }
 
@@ -183,6 +184,8 @@ export function paintCanvas(options: {
     targetCanvas.height = frame.height
     targetOverlay.width = frame.width
     targetOverlay.height = frame.height
+    setCanvasScale(targetCanvas, frame.width / width)
+    setCanvasScale(targetOverlay, frame.width / width)
 
     // jco returns a fresh unshared ArrayBuffer; view it instead of copying 1 MiB
     // every frame. A SharedArrayBuffer still needs the copy ImageData expects.
@@ -228,9 +231,10 @@ export function canvasPoint(
 ): { x: number; y: number } | null {
   const rect = canvas.getBoundingClientRect()
   if (rect.width === 0 || rect.height === 0) return null
+  const scale = canvasScale(canvas)
   return {
-    x: ((event.clientX - rect.left) / rect.width) * canvas.width,
-    y: ((event.clientY - rect.top) / rect.height) * canvas.height,
+    x: (((event.clientX - rect.left) / rect.width) * canvas.width) / scale,
+    y: (((event.clientY - rect.top) / rect.height) * canvas.height) / scale,
   }
 }
 

@@ -5,6 +5,8 @@
  * - Paint Diff: RGBA framebuffer diff highlighting changed pixels
  */
 
+import { canvasScale } from "./scale"
+
 export interface InspectHit {
   tag: string
   id: string
@@ -71,7 +73,11 @@ export function drawInspectOverlay(
   if (!hit) return
 
   const { x, y, w, h } = hit.rect
+  const scale = canvasScale(canvas)
+  const width = canvas.width / scale
+  const height = canvas.height / scale
   ctx.save()
+  ctx.setTransform(scale, 0, 0, scale, 0, 0)
   ctx.fillStyle = pinned ? "rgba(255, 90, 31, 0.22)" : "rgba(37, 99, 235, 0.18)"
   ctx.strokeStyle = pinned ? "#ff5a1f" : "#2563eb"
   ctx.lineWidth = 1.5
@@ -84,10 +90,10 @@ export function drawInspectOverlay(
   ctx.font = "600 11px ui-monospace, SFMono-Regular, Menlo, monospace"
   const metrics = ctx.measureText(label)
   const padX = 6
-  const boxW = Math.min(canvas.width - 8, metrics.width + padX * 2)
+  const boxW = Math.min(width - 8, metrics.width + padX * 2)
   const boxH = 18
-  const tipX = Math.max(4, Math.min(x, canvas.width - boxW - 4))
-  const tipY = y >= boxH + 6 ? y - boxH - 4 : Math.min(canvas.height - boxH - 4, y + h + 4)
+  const tipX = Math.max(4, Math.min(x, width - boxW - 4))
+  const tipY = y >= boxH + 6 ? y - boxH - 4 : Math.min(height - boxH - 4, y + h + 4)
 
   ctx.fillStyle = "#111111"
   ctx.fillRect(tipX, tipY, boxW, boxH)
@@ -103,7 +109,10 @@ export function drawAgentRefsOverlay(
 ): void {
   const ctx = canvas.getContext("2d")
   if (!ctx) return
+  const scale = canvasScale(canvas)
+  const width = canvas.width / scale
   ctx.save()
+  ctx.setTransform(scale, 0, 0, scale, 0, 0)
   ctx.font = "600 10px ui-monospace, SFMono-Regular, Menlo, monospace"
   ctx.textBaseline = "middle"
 
@@ -116,7 +125,7 @@ export function drawAgentRefsOverlay(
 
     const badgeW = Math.max(16, ctx.measureText(item.label).width + 8)
     const badgeH = 13
-    const bx = Math.max(0, Math.min(x, canvas.width - badgeW))
+    const bx = Math.max(0, Math.min(x, width - badgeW))
     const by = Math.max(0, y - badgeH)
     const overlaps = placed.some(
       (other) =>

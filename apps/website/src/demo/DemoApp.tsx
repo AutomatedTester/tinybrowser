@@ -321,9 +321,12 @@ export function DemoApp() {
   }
 
   function applyViewport(session: SessionState, width: number, height: number): void {
-    if (session.viewport?.width === width && session.viewport.height === height) return
-    session.tab.setViewport(width, height)
-    session.viewport = { width, height }
+    const scale = window.devicePixelRatio
+    const current = session.viewport
+    if (current?.width !== width || current.height !== height)
+      session.tab.setViewport(width, height)
+    if (current?.scale !== scale) session.tab.setDeviceScaleFactor(scale)
+    session.viewport = { width, height, scale }
   }
 
   function renderStage(refreshPanels = true, deferSession: SessionState | null = null): boolean {

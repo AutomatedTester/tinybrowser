@@ -11,6 +11,8 @@ interface Capture {
   url: string
   width: number
   height: number
+  pixelWidth: number
+  pixelHeight: number
   bytes: number
   format: FormatKind
   quality: number
@@ -71,6 +73,9 @@ export function ScreenshotLab(props: { ctx: DemoContext }) {
         format,
         omitBackground: omitBackground(),
       })
+      const scale = tab.deviceScaleFactor()
+      const pixelWidth = Math.round(width * scale)
+      const pixelHeight = Math.round(height * scale)
       const blob = new Blob([new Uint8Array(bytes)], { type: formatMime(kind) })
       const nextUrl = URL.createObjectURL(blob)
       if (objectUrl !== null) URL.revokeObjectURL(objectUrl)
@@ -79,11 +84,13 @@ export function ScreenshotLab(props: { ctx: DemoContext }) {
         url: nextUrl,
         width,
         height,
+        pixelWidth,
+        pixelHeight,
         bytes: blob.size,
         format: kind,
         quality: quality(),
         omitBackground: omitBackground(),
-        filename: `tinybrowser-${width}x${height}.${kind}`,
+        filename: `tinybrowser-${pixelWidth}x${pixelHeight}.${kind}`,
       })
     } catch (failure: unknown) {
       setError(failure instanceof Error ? failure.message : String(failure))
@@ -196,7 +203,7 @@ export function ScreenshotLab(props: { ctx: DemoContext }) {
                 <div>
                   <dt>Dimensions</dt>
                   <dd>
-                    {shot.width} × {shot.height}
+                    {shot.pixelWidth} × {shot.pixelHeight}
                   </dd>
                 </div>
                 <div>

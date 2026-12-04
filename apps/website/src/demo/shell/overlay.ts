@@ -1,9 +1,11 @@
 import type { DomRect } from "@tinybrowser/wasm"
 
+import { canvasScale } from "../scale"
+
 /**
- * Overlay boxes are drawn in canvas pixels. The canvases are sized to the
- * engine viewport (one backing pixel per CSS pixel of the page), so a rect from
- * `RawTab.nodeBox` maps straight onto them. Ink comes from the theme tokens so
+ * Overlay boxes are drawn in CSS pixels of the page. The canvases hold device
+ * pixels, so drawing scales the context by the canvas's device scale and a rect
+ * from `RawTab.nodeBox` maps straight onto it. Ink comes from the theme tokens so
  * the overlay follows light and dark mode.
  */
 function themeInk(canvas: HTMLCanvasElement): { ink: string; paper: string } {
@@ -25,8 +27,12 @@ export function drawHighlightBox(
   const y = Math.min(rect.y, rect.y + rect.height)
   const w = Math.abs(rect.width)
   const h = Math.abs(rect.height)
+  const scale = canvasScale(canvas)
+  const width = canvas.width / scale
+  const height = canvas.height / scale
 
   ctx.save()
+  ctx.setTransform(scale, 0, 0, scale, 0, 0)
   ctx.globalAlpha = 0.08
   ctx.fillStyle = ink
   ctx.fillRect(x, y, w, h)
@@ -40,9 +46,9 @@ export function drawHighlightBox(
     ctx.font = "600 11px ui-monospace, SFMono-Regular, Menlo, monospace"
     const padX = 6
     const boxH = 18
-    const boxW = Math.min(canvas.width - 8, ctx.measureText(label).width + padX * 2)
-    const tipX = Math.max(4, Math.min(x, canvas.width - boxW - 4))
-    const tipY = y >= boxH + 6 ? y - boxH - 4 : Math.min(canvas.height - boxH - 4, y + h + 4)
+    const boxW = Math.min(width - 8, ctx.measureText(label).width + padX * 2)
+    const tipX = Math.max(4, Math.min(x, width - boxW - 4))
+    const tipY = y >= boxH + 6 ? y - boxH - 4 : Math.min(height - boxH - 4, y + h + 4)
     ctx.fillStyle = ink
     ctx.fillRect(tipX, tipY, boxW, boxH)
     ctx.fillStyle = paper
