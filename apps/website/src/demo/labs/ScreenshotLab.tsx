@@ -1,0 +1,231 @@
+import { Show, createMemo, createSignal, onSettled } from "solid-js"
+import type { DemoContext } from "../panels/context"
+import { formatBytes } from "../shell/console"
+import "./labs.css"
+
+type FormatKind = "png" | "jpeg"
+type CaptureMode = "viewport" | "full"
+type ShotFormat = { tag: "png" } | { tag: "jpeg"; val: number }
+
+interface Capture {
+  url: string
+  width: number
+  height: number
+  bytes: number
+  format: FormatKind
+  quality: number
+  omitBackground: boolean
+  filename: string
+}
+
+const FULL_PAGE_MAX_HEIGHT = 4000
+
+const ariaBool = (value: boolean): "true" | "false" => (value ? "true" : "false")
+
+function formatMime(kind: FormatKind): string {
+  return kind === "png" ? "image/png" : "image/jpeg"
+}
+
+export function ScreenshotLab(props: { ctx: DemoContext }) {
+  const [formatKind, setFormatKind] = createSignal<FormatKind>("png")
+  const [quality, setQuality] = createSignal(82)
+  const [mode, setMode] = createSignal<CaptureMode>("viewport")
+  const [omitBackground, setOmitBackground] = createSignal(false)
+  const [busy, setBusy] = createSignal(false)
+  const [capture, setCapture] = createSignal<Capture | null>(null)
+  const [error, setError] = createSignal("")
+
+  let objectUrl: string | null = null
+
+  const viewport = createMemo(() => props.ctx.viewport())
+
+  onSettled(() => () => {
+    if (objectUrl !== null) URL.revokeObjectURL(objectUrl)
+  })
+
+  function captureScreenshot(): void {
+    if (busy()) return
+    const tab = props.ctx.tab()
+    if (tab === null) {
+      setError("tinybrowser is still booting.")
+      return
+    }
+    setBusy(true)
+    setError("")
+    try {
+      const size = viewport()
+      const width = Math.max(1, Math.round(size.width))
+      let height = Math.max(1, Math.round(size.height))
+      if (mode() === "full") {
+        const content = tab.contentSize(0n)
+        height = Math.min(FULL_PAGE_MAX_HEIGHT, Math.max(height, Math.ceil(Number(content.height))))
+      }
+      const kind = formatKind()
+      const format: ShotFormat = kind === "png" ? { tag: "png" } : { tag: "jpeg", val: quality() }
+      // The renderer resizes its viewport to the requested capture size for the
+      // paint and restores it afterwards, so full page needs no shell resize.
+      const bytes = tab.screenshot({
+        frame: 0n,
+        width,
+        height,
+        format,
+        omitBackground: omitBackground(),
+      })
+      const blob = new Blob([new Uint8Array(bytes)], { type: formatMime(kind) })
+      const nextUrl = URL.createObjectURL(blob)
+      if (objectUrl !== null) URL.revokeObjectURL(objectUrl)
+      objectUrl = nextUrl
+      setCapture({
+        url: nextUrl,
+        width,
+        height,
+        bytes: blob.size,
+        format: kind,
+        quality: quality(),
+        omitBackground: omitBackground(),
+        filename: `tinybrowser-${width}x${height}.${kind}`,
+      })
+    } catch (failure: unknown) {
+      setError(failure instanceof Error ? failure.message : String(failure))
+    } finally {
+      setBusy(false)
+      props.ctx.repaint()
+    }
+  }
+
+  return (
+    <section class="lab-shot-root" aria-label="Wasm screenshot encoder">
+      <div class="lab-shot-controls">
+        <div class="lab-shot-control">
+          <span class="lab-shot-label">Format</span>
+          <div class="lab-shot-segmented" role="group" aria-label="Screenshot format">
+            <button
+              type="button"
+              aria-pressed={ariaBool(formatKind() === "png")}
+              onClick={() => setFormatKind("png")}
+            >
+              PNG
+            </button>
+            <button
+              type="button"
+              aria-pressed={ariaBool(formatKind() === "jpeg")}
+              onClick={() => setFormatKind("jpeg")}
+            >
+              JPEG
+            </button>
+          </div>
+        </div>
+
+        <Show when={formatKind() === "jpeg"}>
+          <label class="lab-shot-control">
+            <span class="lab-shot-label">
+              Quality <span class="lab-shot-mono">{quality()}</span>
+            </span>
+            <input
+              type="range"
+              min={1}
+              max={100}
+              step={1}
+              value={quality()}
+              onInput={(event) => setQuality(Number.parseInt(event.currentTarget.value, 10))}
+            />
+          </label>
+        </Show>
+
+        <div class="lab-shot-control">
+          <span class="lab-shot-label">Area</span>
+          <div class="lab-shot-segmented" role="group" aria-label="Capture area">
+            <button
+              type="button"
+              aria-pressed={ariaBool(mode() === "viewport")}
+              onClick={() => setMode("viewport")}
+            >
+              Viewport
+            </button>
+            <button
+              type="button"
+              aria-pressed={ariaBool(mode() === "full")}
+              onClick={() => setMode("full")}
+            >
+              Full page
+            </button>
+          </div>
+        </div>
+
+        <label class="lab-shot-check">
+          <input
+            type="checkbox"
+            checked={omitBackground()}
+            onChange={(event) => setOmitBackground(event.currentTarget.checked)}
+          />
+          Omit background
+        </label>
+
+        <button
+          type="button"
+          class="lab-shot-capture"
+          disabled={!props.ctx.ready() || busy()}
+          onClick={captureScreenshot}
+        >
+          {busy() ? "Encoding…" : "Capture"}
+        </button>
+      </div>
+
+      <Show when={error()}>
+        <p class="lab-shot-error">{error()}</p>
+      </Show>
+
+      <Show when={capture()} keyed>
+        {(shot) => (
+          <figure class="lab-shot-result">
+            <div
+              class={{
+                "lab-shot-preview": true,
+                "lab-shot-preview-transparent": shot.omitBackground,
+              }}
+            >
+              <img
+                src={shot.url}
+                width={shot.width}
+                height={shot.height}
+                alt={`Encoded ${shot.format.toUpperCase()} screenshot of ${props.ctx.sessionLabel()}`}
+              />
+            </div>
+            <figcaption class="lab-shot-meta">
+              <dl class="lab-shot-stats">
+                <div>
+                  <dt>Dimensions</dt>
+                  <dd>
+                    {shot.width} × {shot.height}
+                  </dd>
+                </div>
+                <div>
+                  <dt>Bytes</dt>
+                  <dd>{formatBytes(shot.bytes)}</dd>
+                </div>
+                <div>
+                  <dt>Format</dt>
+                  <dd>
+                    {shot.format.toUpperCase()}
+                    <Show when={shot.format === "jpeg"}> · q{shot.quality}</Show>
+                  </dd>
+                </div>
+              </dl>
+              <div class="lab-shot-actions">
+                <a class="lab-shot-download" href={shot.url} download={shot.filename}>
+                  Download
+                </a>
+                <button
+                  type="button"
+                  onClick={() => window.open(shot.url, "_blank", "noopener,noreferrer")}
+                >
+                  Open
+                </button>
+              </div>
+            </figcaption>
+          </figure>
+        )}
+      </Show>
+    </section>
+  )
+}

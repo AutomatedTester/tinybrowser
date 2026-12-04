@@ -3,13 +3,8 @@
 A headless browser for AI agents in one small Rust binary.
 
 - Homepage: <https://tinybrowser.ericc.ch>
-- Live Wasm demo: <https://tinybrowser.ericc.ch/demo>
+- Live Wasm demo: <https://tinybrowser.ericc.ch/>
 - WPT conformance: <https://tinybrowser.ericc.ch/wpt>
-
-It is still experimental. Some Web APIs are missing. JavaScript runs on
-QuickJS-ng with no JIT. There is no out-of-process iframe isolation yet, and
-rendering is headless one-shot PNG only. The
-[WPT page](https://tinybrowser.ericc.ch/wpt) is the honest scoreboard.
 
 ## Install
 
@@ -32,9 +27,12 @@ npx tinybrowser --help
 npm install -g tinybrowser
 ```
 
-The launcher downloads the release binary for your platform on first run. It
-checks the binary's SHA-256, caches it, and then runs it. Platforms, cache
-paths, and `TINYBROWSER_*` overrides are in
+npm installs the matching native binary for your operating system and CPU as
+an optional dependency, so `tinybrowser` runs without a runtime download. When
+npm skips optional dependencies or you set `TINYBROWSER_VERSION`, the launcher
+downloads the GitHub Release archive and checks its SHA-256 against the
+release `sha256sums.txt`. Platforms, packages, cache paths, and
+`TINYBROWSER_*` overrides are in
 [packages/cli/README.md](packages/cli/README.md).
 
 To use the engine from JavaScript or TypeScript, install the WebAssembly
@@ -94,7 +92,7 @@ session, or `WS /session/<id>` to attach to an existing Classic session.
 
 For Node, Workers, or the browser, the same engine compiles to WebAssembly and
 ships as [`@tinybrowser/wasm`](packages/wasm/README.md). The
-[live demo](https://tinybrowser.ericc.ch/demo) runs it in your browser. The
+[live demo](https://tinybrowser.ericc.ch/) runs it in your browser. The
 official Executor app in [apps/executor](apps/executor) runs the Wasm engine
 inside Executor's `workerd` isolate. It keeps cookies, storage, and tab
 history in SQLite.
@@ -116,6 +114,9 @@ tools/binary-path --release
 The release profile needs the pinned nightly toolchain (`build-std`,
 `force-unwind-tables=no`), so stable `cargo` will not produce the same binary.
 
+To build the WebAssembly component instead, follow
+[packages/wasm/README.md](packages/wasm/README.md).
+
 `--recurse-submodules` also checks out `third_party/wpt`, which is large and
 needed only for the conformance harness. If you are not running WPT, initialize
 only the engine submodules:
@@ -133,17 +134,17 @@ Before you change engine code, read [CONTRIBUTING.md](CONTRIBUTING.md),
 
 ## Source pointers
 
-| Trigger | Read or run |
-| --- | --- |
-| Wasm component interface | `crates/wasm/wit/browser.wit` |
-| Wasm JavaScript driver | `packages/wasm/src/driver.ts` |
+| Trigger                             | Read or run                                        |
+| ----------------------------------- | -------------------------------------------------- |
+| Wasm component interface            | `crates/wasm/wit/browser.wit`                      |
+| Wasm JavaScript driver              | `packages/wasm/src/driver.ts`                      |
 | Wasm install, transports, and state | [packages/wasm/README.md](packages/wasm/README.md) |
-| Native CLI commands | `src/cli.rs`, or run `tinybrowser --help` |
-| npm launcher, platforms, and cache | [packages/cli/README.md](packages/cli/README.md) |
-| Executor app and MCP tools | `apps/executor/index.ts` |
-| Module ownership | [docs/owners.md](docs/owners.md) |
-| Priorities and gaps | [docs/priorities.md](docs/priorities.md) |
-| Architecture decisions | [docs/adr/](docs/adr/) |
+| Native CLI commands                 | `src/cli.rs`, or run `tinybrowser --help`          |
+| npm CLI, platform packages, cache   | [packages/cli/README.md](packages/cli/README.md)   |
+| Executor app and MCP tools          | `apps/executor/index.ts`                           |
+| Module ownership                    | [docs/owners.md](docs/owners.md)                   |
+| Priorities and gaps                 | [docs/priorities.md](docs/priorities.md)           |
+| Architecture decisions              | [docs/adr/](docs/adr/)                             |
 
 ## License and credits
 

@@ -1,5 +1,7 @@
 ---
 import AgentReviews from "@/components/AgentReviews.astro"
+import { DemoApp } from "@/demo/DemoApp"
+import { CORE_WASM_URL } from "@/demo/wasm-assets"
 import Base from "@/layouts/Base.astro"
 import { formatPercent, subtestPercent, testPercent } from "@/lib/record"
 import { binarySizeMb } from "@/lib/release"
@@ -19,7 +21,7 @@ const winCmd =
 const npmCmd = `npx tinybrowser --help
 npx tinybrowser daemon start
 
-# or install the launcher once
+# or install globally
 npm install -g tinybrowser`
 const wasmInstallCmd = `npm install @tinybrowser/wasm
 # or
@@ -55,16 +57,6 @@ const result = await tab.goto("https://example.com/", { waitUntil: "networkidle"
 
 console.log(result.ok, result.reason, tab.title())
 browser.dispose()`
-const buildCmd = `git clone https://github.com/tinybrowser-dev/tinybrowser
-cd tinybrowser
-git submodule update --init --depth 1 \\
-  third_party/blitz third_party/rquickjs third_party/html5ever
-git -C third_party/rquickjs submodule update --init --depth 1 sys/quickjs
-
-nix develop   # optional; otherwise use the pinned nightly
-
-cargo build --release --bin tinybrowser`
-
 const repoBlob = "https://github.com/tinybrowser-dev/tinybrowser/blob/main"
 const wasmDocs = `${repoBlob}/packages/wasm/README.md`
 const docsUrl = "https://tinybrowser.ericc.ch/#documentation"
@@ -141,11 +133,18 @@ const agentPrompt = `Install tinybrowser and set it up for browser automation:
   title="tinybrowser"
   description={`A headless web browser for AI agents and automated tools in a single ~${sizeMb} MB Rust binary.`}
 >
-  <section class="home">
-    <h1>tinybrowser</h1>
-    <p class="links">
-      <a href="/demo">Try tinybrowser in your browser</a>
-    </p>
+  <Fragment slot="head">
+    <link rel="preload" as="fetch" type="application/wasm" href={CORE_WASM_URL} crossorigin />
+  </Fragment>
+  <section class="demo-section" id="demo">
+    <header class="demo-hero">
+      <h1 class="demo-hero-title">tinybrowser</h1>
+      <p class="demo-hero-line">
+        This is tinybrowser running directly in your browser! <br /> Every pixel is painted by
+        tinybrowser.wasm instead of using an iframe.
+      </p>
+    </header>
+    <DemoApp client:load />
   </section>
 
   <section class="hook-section">
@@ -167,7 +166,7 @@ const agentPrompt = `Install tinybrowser and set it up for browser automation:
     <p class="hook">
       It speaks Chrome DevTools Protocol and W3C WebDriver (Classic + BiDi), so Playwright and
       Selenium *should* work. It also compiles to WebAssembly, which is how the
-      <a href="/demo">live demo</a> runs right inside your browser.
+      <a href="#demo">demo above</a> runs right inside your browser.
     </p>
     <p class="hook-note">
       WEE WOO: still very experimental. Not all Web APIs are implemented yet (check the
@@ -226,7 +225,6 @@ const agentPrompt = `Install tinybrowser and set it up for browser automation:
       <a href="https://github.com/tinybrowser-dev/tinybrowser/releases" rel="noreferrer">
         GitHub Releases
       </a>
-      <a href="#building-from-source">Build from source</a>
     </p>
   </section>
 
@@ -234,22 +232,7 @@ const agentPrompt = `Install tinybrowser and set it up for browser automation:
 
   <section class="section docs" id="documentation">
     <h2>Documentation</h2>
-    <p>
-      Everything here drives the same engine. The Source pointers table at the end maps each topic
-      to the file that defines it.
-    </p>
-
-    <h3>Daemon and protocols</h3>
-    <p>
-      Run one daemon per profile on loopback. It serves Chrome DevTools Protocol and W3C WebDriver
-      from the same port, so Playwright and Selenium clients connect the same way they connect to
-      any other browser.
-    </p>
-    <p>
-      <code>daemon start</code> waits until the port is bound and a renderer is ready, then prints
-      the profile, pid, host, port, and url as JSON on stdout. The daemon stays up across commands
-      and tabs.
-    </p>
+    <h3>Daemon</h3>
     <div class="install-head">
       <span class="install-label">Start the daemon</span>
       <button type="button" class="copy-btn" data-copy={startCmd} data-label="Copy">Copy</button>
@@ -265,16 +248,13 @@ const agentPrompt = `Install tinybrowser and set it up for browser automation:
     <pre class="code-block"><code>{cdpCmd}</code></pre>
     <p class="muted">
       For WebDriver Classic, send <code>POST /session</code> to the same port. For BiDi, connect to
-      <code>ws://127.0.0.1:&lt;port&gt;/session</code>. For Docker or a supervisor,
-      <code>tinybrowser daemon serve</code> stays in the foreground.
+      <code>ws://127.0.0.1:&lt;port&gt;/session</code>.
     </p>
 
-    <h3>WebAssembly cheatsheet</h3>
+    <h3>WebAssembly</h3>
     <p>
-      <code>@tinybrowser/wasm</code> ships the same engine as a WASI Preview 2 component, plus a
-      driver that asks you for everything. You pass the component, the module loader, the WASI
-      shims, and the transport. Nothing is fetched, compiled, or instantiated until
-      <code>createTinyBrowser</code> runs, so bundlers have nothing to guess at.
+      <code>@tinybrowser/wasm</code> ships as a WASI Preview 2 component. You pass the component,
+      the module loader, the WASI shims, and the transport.
     </p>
     <p>
       The Node entry needs Node 22 or later. Bun, browsers, and Workers use their own loaders. Keep
@@ -288,25 +268,6 @@ const agentPrompt = `Install tinybrowser and set it up for browser automation:
       </button>
     </div>
     <pre class="code-block"><code>{wasmQuickstart}</code></pre>
-    <p>
-      That is a real engine in your process. <code>createContext</code> returns a cookie and storage
-      jar, <code>openTab</code> returns a tab, and <code>dispose()</code> shuts the whole thing
-      down. The official Executor app in
-      <a href={`${repoBlob}/apps/executor/README.md`} rel="noreferrer">apps/executor</a>
-      runs the same engine inside Executor's <code>workerd</code> isolate and keeps sessions in
-      SQLite.
-    </p>
-    <p>
-      A <code>NavigationResult</code> reports <code>ok: true</code> only when the requested
-      <code>waitUntil</code> condition is reached. <code>reason</code> then names that condition. A
-      timeout, an abort, a step cap, or a failed navigation returns <code>ok: false</code> with
-      <code>reason</code> set to <code>timeout</code>, <code>aborted</code>, <code>step-cap</code>,
-      or <code>navigation-failed</code>, plus an <code>error</code> message when one exists. Every
-      result also carries <code>url</code>, <code>steps</code>, <code>idleSteps</code>, and
-      <code>elapsedMs</code>. Every navigation takes <code>timeoutMs</code> (25 s),
-      <code>maxSteps</code> (10,000), <code>maxIdleSteps</code> (400), and an optional
-      <code>signal</code>.
-    </p>
     <h4><code>waitUntil</code> modes</h4>
     <div class="table-scroll">
       <table>
@@ -346,31 +307,9 @@ const agentPrompt = `Install tinybrowser and set it up for browser automation:
         </tbody>
       </table>
     </div>
-    <p>
-      Screenshots are one-shot: <code>render(width, height)</code> returns
-      <code>{"{ width, height, rgba }"}</code> and no PNG encoder. There is no live viewport. During
-      a navigation or <code>waitForIdle</code> the driver pumps the engine for you. When that does
-      not fit, <code>step()</code> hands you one frame at a time.
-    </p>
 
-    <h3 id="building-from-source">Build from source</h3>
-    <p>
-      Releases cover Linux x86_64, macOS arm64, Windows x86_64, and Android/Termux arm64. Any other
-      target builds from a checkout. <code>rust-toolchain.toml</code> pins the nightly, and
-      <code>nix develop</code> gives you the same toolchain without installing it yourself.
-    </p>
-    <div class="install-head">
-      <span class="install-label">From a clone</span>
-      <button type="button" class="copy-btn" data-copy={buildCmd} data-label="Copy">Copy</button>
-    </div>
-    <pre class="code-block"><code>{buildCmd}</code></pre>
-    <p class="muted">
-      The binary lands in <code>target/release/tinybrowser</code>. The WASM component is a separate
-      target: <code>cargo build -p tinybrowser-wasm --target wasm32-wasip2 --release</code>.
-    </p>
+    <h3>Source reference</h3>
 
-    <h3>Source pointers</h3>
-    <p>Each row names the question and the file that answers it.</p>
     <div class="table-scroll">
       <table>
         <thead>
@@ -418,7 +357,9 @@ const agentPrompt = `Install tinybrowser and set it up for browser automation:
             </td>
           </tr>
           <tr>
-            <td>npm launcher target mapping, SHA-256 verification, cache paths</td>
+            <td>
+              npm CLI optional platform packages, target mapping, SHA-256 fallback, cache paths
+            </td>
             <td>
               <a href={`${repoBlob}/packages/cli/README.md`} rel="noreferrer">
                 <code>packages/cli/README.md</code>

@@ -1,120 +1,48 @@
-import type { ChaosConfig, HopRecord, HopStart } from "./host"
+import type {
+  BrowserContext,
+  BrowserTab,
+  FetchHeader,
+  FetchOutcome,
+  HopSettledInfo,
+  TinyBrowser,
+} from "@tinybrowser/wasm"
 import { drawPaintDiffOverlay } from "./overlays"
 
-export interface RenderedFrame {
-  width: number
-  height: number
-  rgba: Uint8Array
+export interface HopRecord {
+  id: number
+  owner: number
+  method: string
+  url: string
+  requestHeaders: Array<FetchHeader>
+  outcome: FetchOutcome
+  durationMs: number
 }
 
-export interface FrameEvent {
-  frame: bigint
-  event: { tag: string; val?: unknown }
-}
-
-export interface PointerEventPayload {
-  x: number
-  y: number
-  button: number
-}
-
-export interface WheelEventPayload {
-  x: number
-  y: number
-  deltaX: number
-  deltaY: number
-}
-
-export type InputEvent =
-  | { tag: "pointer-move"; val: PointerEventPayload }
-  | { tag: "pointer-down"; val: PointerEventPayload }
-  | { tag: "pointer-up"; val: PointerEventPayload }
-  | { tag: "wheel"; val: WheelEventPayload }
-  | { tag: "key-down"; val: string }
-  | { tag: "key-up"; val: string }
-  | { tag: "insert-text"; val: string }
-
-export interface WasmCookie {
-  name: string
-  value: string
-  domain: string
-  path: string
-  hostOnly: boolean
-  secure: boolean
-  httpOnly: boolean
-  sameSite: string
-}
-
-export interface WasmStorageEntry {
-  key: string
-  value: string
-}
-
-export interface WasmTab {
-  mount(url: string, html: string): void
-  goto(url: string): void
-  back(): boolean
-  forward(): boolean
-  canGoBack(): boolean
-  canGoForward(): boolean
-  owner(): bigint
-  url(): string
-  eval(source: string): string
-  evalBounded(source: string, timeoutMs: bigint): string
-  dispatchInput(event: InputEvent): void
-  setUserAgent(value?: string): void
-  userAgent(): string
-  setViewport(width: number, height: number): void
-  render(width: number, height: number): RenderedFrame
-  step(): bigint | undefined
-  events(): Array<FrameEvent>
-  title(): string
-  text(): string
-  sessionStorage(origin: string): Array<WasmStorageEntry>
-  clearSessionStorage(origin: string): void
-}
-
-export interface WasmContext {
-  userAgent(): string
-  openTab(url: string, html: string): WasmTab
-  cookies(): Array<WasmCookie>
-  setCookie(url: string, header: string): boolean
-  clearCookies(): void
-  localStorage(origin: string): Array<WasmStorageEntry>
-  clearLocalStorage(origin: string): void
-}
-
-export interface WasmEngine {
-  Context: new (userAgent?: string) => WasmContext
-  Tab: new (url: string, html: string) => WasmTab
-  registerFont(data: Uint8Array): number
-  completeFetch(id: bigint, outcome: unknown): boolean
-}
-
-export interface HostModule {
-  configure(hooks: {
-    completeFetch?: (id: bigint, outcome: unknown) => boolean
-    onStart?: (request: HopStart) => void
-    onSettled?: (record: HopRecord) => void
-    onWake?: (owner: number) => void
-  }): void
-  setChaos(next: Partial<ChaosConfig>): ChaosConfig
-  getChaos(): ChaosConfig
-  inFlightFor(owner: bigint | number): number
+export function hopRecord(info: HopSettledInfo): HopRecord {
+  return {
+    id: Number(info.request.id),
+    owner: Number(info.request.owner),
+    method: info.request.method,
+    url: info.request.url,
+    requestHeaders: info.request.headers,
+    outcome: info.outcome,
+    durationMs: Math.round(info.durationMs),
+  }
 }
 
 export type StageMode = "single" | "dual" | "split"
 export type SessionSlot = "a" | "b"
-export type InspectorTab = "console" | "network" | "storage" | "agent" | "source" | "lab"
 export type UserAgentPreset = "tinybrowser" | "chrome"
 
 export interface SessionState {
   slot: SessionSlot
   label: string
-  context: WasmContext
-  tab: WasmTab
+  context: BrowserContext
+  tab: BrowserTab
   lastRgba: Uint8Array | null
   lastSource: { kind: "url"; url: string } | { kind: "html"; url: string; html: string }
+  navigated: boolean
+  contentReady: boolean
 }
 
 export interface HopEntry {
@@ -125,7 +53,10 @@ export interface HopEntry {
   record?: HopRecord
 }
 
-export const VIEWPORT_HEIGHT = 400
+export const DEFAULT_VIEWPORT_WIDTH = 760
+export const DEFAULT_VIEWPORT_HEIGHT = 400
+export const MIN_VIEWPORT_WIDTH = 240
+export const MAX_VIEWPORT_WIDTH = 1100
 export const DUAL_MOBILE_WIDTH = 375
 
 export const WEBDRIVER_KEYS: Record<string, string> = {
@@ -182,7 +113,6 @@ export function formatHopSummary(entry: HopEntry): string {
       ? `${rec.outcome.val.status} (${rec.outcome.val.body.byteLength} B)`
       : `ERR ${rec.outcome.val}`
   const tags: Array<string> = []
-  if (rec.chaosNote) tags.push(`chaos:${rec.chaosNote}`)
   if (rec.requestHeaders.some((h) => h.name.toLowerCase() === "cookie")) tags.push("Cookie")
   if (
     rec.outcome.tag === "ok" &&
@@ -222,7 +152,7 @@ export function paintCanvas(options: {
   paintDiffEnabled: boolean
   onClearDiff: () => void
   deferBlankFrame?: boolean
-}): { meta: string; diffTimer?: ReturnType<typeof setTimeout>; skipped: boolean } {
+}): { diffTimer?: ReturnType<typeof setTimeout>; skipped: boolean; error?: string } {
   const {
     session,
     targetCanvas,
@@ -235,12 +165,11 @@ export function paintCanvas(options: {
     deferBlankFrame,
   } = options
   const ctx = targetCanvas.getContext("2d")
-  if (!ctx) return { meta: "", skipped: false }
-  const started = performance.now()
+  if (!ctx) return { skipped: false }
   try {
-    const frame = session.tab.render(width, height)
+    const frame = session.tab.raw.render(width, height)
     if (deferBlankFrame === true && isBlankFrame(frame.rgba)) {
-      return { meta: "", skipped: true }
+      return { skipped: true }
     }
     targetCanvas.width = frame.width
     targetCanvas.height = frame.height
@@ -256,14 +185,11 @@ export function paintCanvas(options: {
         : new Uint8ClampedArray(rgba)
     ctx.putImageData(new ImageData(pixels, frame.width, frame.height), 0, 0)
 
-    const elapsed = Math.round(performance.now() - started)
-    let diffNote = ""
     let diffTimer: ReturnType<typeof setTimeout> | undefined
 
     if (paintDiffEnabled && session.lastRgba !== null && isPrimary) {
       const summary = drawPaintDiffOverlay(targetOverlay, session.lastRgba, frame.rgba)
       if (summary && summary.changedPixels > 0) {
-        diffNote = ` · Δ ${summary.changedPixels.toLocaleString()}px (${summary.percent.toFixed(1)}%)`
         diffTimer = setTimeout(onClearDiff, 650)
       }
     }
@@ -272,13 +198,9 @@ export function paintCanvas(options: {
       session.lastRgba = paintDiffEnabled ? new Uint8Array(frame.rgba) : null
     }
 
-    return {
-      meta: `${frame.width}×${frame.height} RGBA · ${elapsed}ms${diffNote}`,
-      diffTimer,
-      skipped: false,
-    }
+    return { diffTimer, skipped: false }
   } catch (error: unknown) {
-    return { meta: `render failed: ${formatError(error)}`, skipped: false }
+    return { skipped: false, error: `render failed: ${formatError(error)}` }
   }
 }
 
@@ -304,14 +226,14 @@ export function canvasPoint(
   }
 }
 
-export async function registerSiteFonts(wasmEngine: WasmEngine): Promise<number> {
+export async function registerSiteFonts(browser: TinyBrowser): Promise<number> {
   const fontUrl = document.querySelector<HTMLLinkElement>('link[rel="preload"][as="font"]')?.href
   if (!fontUrl) return 0
   try {
     const response = await fetch(fontUrl)
     if (!response.ok) return 0
     const bytes = new Uint8Array(await response.arrayBuffer())
-    return wasmEngine.registerFont(bytes)
+    return browser.registerFont(bytes)
   } catch {
     return 0
   }
@@ -322,14 +244,6 @@ export function safeRead(fn: () => string): string {
     return fn()
   } catch (error: unknown) {
     return `<error: ${formatError(error)}>`
-  }
-}
-
-export function safeEvents(tab: WasmTab): Array<FrameEvent> {
-  try {
-    return tab.events()
-  } catch {
-    return []
   }
 }
 

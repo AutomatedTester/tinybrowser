@@ -1,7 +1,7 @@
 /**
  * Canvas overlay helpers for the tinybrowser Engine Lab:
  * - Inspect: hover hit-test via QuickJS `elementFromPoint` + `getComputedStyle`
- * - Agent Marks (Set-of-Mark): interactive element extraction + numbered rects
+ * - Agent refs: accessibility ref labels drawn over interactive elements
  * - Paint Diff: RGBA framebuffer diff highlighting changed pixels
  */
 
@@ -17,13 +17,9 @@ export interface InspectHit {
   display: string
 }
 
-export interface AgentMark {
-  index: number
-  tag: string
-  role: string
-  label: string
-  href: string
+export interface RefLabel {
   rect: { x: number; y: number; w: number; h: number }
+  label: string
 }
 
 export interface PaintDiffSummary {
@@ -65,41 +61,6 @@ export function inspectElementAt(
   }
 }
 
-export function collectAgentMarks(
-  evalJs: (source: string) => string,
-  viewport: { width: number; height: number },
-): Array<AgentMark> {
-  const script = `(() => {
-    const nodes = document.querySelectorAll('a[href], button, input, select, textarea, [role="button"]');
-    const out = [];
-    for (let i = 0; i < nodes.length && out.length < 40; i += 1) {
-      const el = nodes[i];
-      const r = el.getBoundingClientRect();
-      if (r.width < 4 || r.height < 4) continue;
-      if (r.bottom <= 0 || r.top >= ${viewport.height} || r.right <= 0 || r.left >= ${viewport.width}) continue;
-      const tag = el.tagName.toLowerCase();
-      const rawLabel = el.getAttribute("aria-label") || el.value || el.placeholder || el.textContent || "";
-      const label = String(rawLabel).replace(/\\s+/g, " ").trim().slice(0, 48);
-      out.push({
-        index: out.length + 1,
-        tag,
-        role: el.getAttribute("role") || (tag === "a" ? "link" : tag),
-        label: label || ("<" + tag + ">"),
-        href: tag === "a" ? (el.href || "") : "",
-        rect: { x: r.left, y: r.top, w: r.width, h: r.height }
-      });
-    }
-    return JSON.stringify(out);
-  })()`
-  try {
-    const raw = evalJs(script)
-    if (!raw) return []
-    return JSON.parse(raw) as Array<AgentMark>
-  } catch {
-    return []
-  }
-}
-
 export function drawInspectOverlay(
   canvas: HTMLCanvasElement,
   hit: InspectHit | null,
@@ -136,34 +97,40 @@ export function drawInspectOverlay(
   ctx.restore()
 }
 
-export function drawAgentMarksOverlay(
+export function drawAgentRefsOverlay(
   canvas: HTMLCanvasElement,
-  marks: Array<AgentMark>,
-  activeIndex: number | null,
+  items: ReadonlyArray<RefLabel>,
 ): void {
   const ctx = canvas.getContext("2d")
   if (!ctx) return
   ctx.save()
-  ctx.font = "700 10px ui-monospace, SFMono-Regular, Menlo, monospace"
+  ctx.font = "600 10px ui-monospace, SFMono-Regular, Menlo, monospace"
   ctx.textBaseline = "middle"
 
-  for (const mark of marks) {
-    const isActive = mark.index === activeIndex
-    const { x, y, w, h } = mark.rect
-    ctx.strokeStyle = isActive ? "#ff5a1f" : "#111111"
-    ctx.lineWidth = isActive ? 2 : 1
+  const placed: Array<{ x: number; y: number; w: number; h: number }> = []
+  for (const item of items) {
+    const { x, y, w, h } = item.rect
+    ctx.strokeStyle = "rgba(17, 17, 17, 0.35)"
+    ctx.lineWidth = 1
     ctx.strokeRect(x + 0.5, y + 0.5, Math.max(0, w - 1), Math.max(0, h - 1))
 
-    const badge = String(mark.index)
-    const badgeW = Math.max(16, ctx.measureText(badge).width + 8)
-    const badgeH = 14
+    const badgeW = Math.max(16, ctx.measureText(item.label).width + 8)
+    const badgeH = 13
     const bx = Math.max(0, Math.min(x, canvas.width - badgeW))
-    const by = Math.max(0, y - badgeH + 2)
-
-    ctx.fillStyle = isActive ? "#ff5a1f" : "#111111"
+    const by = Math.max(0, y - badgeH)
+    const overlaps = placed.some(
+      (other) =>
+        bx < other.x + other.w + 2 &&
+        other.x < bx + badgeW + 2 &&
+        by < other.y + other.h &&
+        other.y < by + badgeH,
+    )
+    if (overlaps) continue
+    placed.push({ x: bx, y: by, w: badgeW, h: badgeH })
+    ctx.fillStyle = "#111111"
     ctx.fillRect(bx, by, badgeW, badgeH)
     ctx.fillStyle = "#fcfcfc"
-    ctx.fillText(badge, bx + 4, by + badgeH / 2)
+    ctx.fillText(item.label, bx + 4, by + badgeH / 2 + 0.5)
   }
   ctx.restore()
 }

@@ -1,13 +1,14 @@
 :root {
   --font-sans: "Plus Jakarta Sans Variable", ui-sans-serif, system-ui, sans-serif;
   --font-mono: "JetBrains Mono Variable", ui-monospace, "SFMono-Regular", Menlo, monospace;
-  --text-sm: 0.875rem; /* captions, table cells, code */
-  --text-base: clamp(0.95rem, 0.9326rem + 0.087vw, 1rem);
-  --text-lg: clamp(1.30625rem, 1.2823rem + 0.1196vw, 1.375rem);
-  --text-xl: clamp(1.425rem, 1.3989rem + 0.1304vw, 1.5rem);
-  --text-2xl: clamp(1.6625rem, 1.6321rem + 0.1522vw, 1.75rem);
+  /* The only type sizes. Weights are 400 and 600. */
+  --text-xs: 0.75rem;
+  --text-sm: 0.875rem;
+  --text-base: 1rem;
+  --text-lg: 1.5rem;
+  --text-display: clamp(2rem, 1.5rem + 2.5vw, 3rem);
   --measure: 50ch;
-  --wrap: 60ch;
+  --wrap: 88rem;
 
   /* A 4px grid for boxes. Text rhythm stays in em. */
   --space-1: 0.25rem;
@@ -18,6 +19,8 @@
   --space-6: 1.5rem;
   --space-12: 3rem;
   --gutter: var(--space-5);
+  --header-h: 3.5rem;
+  --main-pad-top: clamp(2rem, 1rem + 4vw, 3.5rem);
 }
 
 *,
@@ -52,22 +55,23 @@ h4,
 h5,
 h6 {
   font-weight: 600;
-  letter-spacing: -0.011em;
   text-wrap: balance;
   margin: 0;
 }
 
 h1 {
-  font-size: var(--text-2xl);
+  font-size: var(--text-display);
+  line-height: 1.05;
+  letter-spacing: -0.03em;
   margin-bottom: var(--space-3);
 }
 
 h2 {
-  font-size: var(--text-xl);
+  font-size: var(--text-lg);
 }
 
 h3 {
-  font-size: var(--text-lg);
+  font-size: var(--text-base);
 }
 
 h4,
@@ -139,7 +143,7 @@ button {
 main {
   display: block;
   flex: 1;
-  padding-block: clamp(2rem, 1rem + 4vw, 3.5rem) clamp(3rem, 2rem + 4vw, 5rem);
+  padding-block: var(--main-pad-top) clamp(3rem, 2rem + 4vw, 5rem);
 }
 
 main:focus {
@@ -161,4 +165,8 @@ main:focus {
   background: var(--bg-0);
   color: var(--fg-0);
   border: 1px solid var(--fg-0);
+}
+
+main p {
+  max-width: 72ch;
 }

@@ -2,6 +2,7 @@
 import "@fontsource-variable/plus-jakarta-sans/wght.css"
 import "@fontsource-variable/jetbrains-mono/wght.css"
 import sans from "@fontsource-variable/plus-jakarta-sans/files/plus-jakarta-sans-latin-wght-normal.woff2"
+import { Moon, Sun } from "lucide-static"
 import "@/styles/main.css"
 import { binarySizeMb } from "@/lib/release"
 
@@ -73,41 +74,11 @@ const pathname = Astro.url.pathname
           </svg>
           <span>tinybrowser</span>
         </a>
-        <a href="/demo" aria-current={pathname.startsWith("/demo") ? "page" : undefined}>Demo</a>
         <a href="/wpt" aria-current={pathname.startsWith("/wpt") ? "page" : undefined}>WPT</a>
         <a href="https://github.com/tinybrowser-dev/tinybrowser" rel="noreferrer">GitHub</a>
         <button id="theme-toggle" type="button" aria-label="Toggle theme">
-          <svg
-            class="theme-icon"
-            data-icon="sun"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="0.9"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-            aria-hidden="true"
-            hidden
-          >
-            <circle cx="12" cy="12" r="4.5"></circle>
-            <path
-              d="M12 2.5v2M12 19.5v2M2.5 12h2M19.5 12h2M5.3 5.3l1.4 1.4M17.3 17.3l1.4 1.4M18.7 5.3l-1.4 1.4M6.7 17.3l-1.4 1.4"
-            ></path>
-          </svg>
-          <svg
-            class="theme-icon"
-            data-icon="moon"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="0.9"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-            aria-hidden="true"
-            hidden
-          >
-            <path d="M20.35 14.35A8.5 8.5 0 0 1 9.65 3.65a8.5 8.5 0 1 0 10.7 10.7Z"></path>
-          </svg>
+          <span class="icon" data-icon="sun" aria-hidden="true" hidden set:html={Sun} />
+          <span class="icon" data-icon="moon" aria-hidden="true" hidden set:html={Moon} />
         </button>
       </nav>
     </header>

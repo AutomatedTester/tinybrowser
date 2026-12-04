@@ -1,0 +1,220 @@
+/* Lab panes shared by NotAnIframe and ScreenshotLab. Site tokens only, light and dark. */
+
+.lab-shot-root {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-width: 0;
+  color: var(--fg-0);
+  font-size: var(--text-sm);
+}
+
+/* NotAnIframe */
+
+.lab-x-pane {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  border: 1px solid var(--fg-2);
+  background: var(--bg-1);
+}
+
+.lab-x-pane iframe {
+  display: block;
+  flex: 1 1 auto;
+  width: 100%;
+  height: var(--canvas-h);
+  min-height: 8rem;
+  border: 0;
+  background: #fff;
+}
+
+/* ScreenshotLab */
+
+.lab-shot-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: var(--space-3);
+  padding: var(--space-3);
+  border: 1px solid var(--fg-2);
+  background: var(--bg-1);
+}
+
+.lab-shot-control {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.lab-shot-label {
+  color: var(--fg-1);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+}
+
+.lab-shot-mono {
+  color: var(--fg-0);
+  font-family: var(--font-mono);
+}
+
+.lab-shot-segmented {
+  display: inline-flex;
+  gap: var(--space-3);
+}
+
+.lab-shot-segmented button {
+  color: var(--fg-1);
+  text-decoration-color: transparent;
+}
+
+.lab-shot-segmented button:hover {
+  color: var(--fg-0);
+}
+
+.lab-shot-segmented button[aria-pressed="true"] {
+  color: var(--fg-0);
+  font-weight: 600;
+  text-decoration-color: currentcolor;
+}
+
+.lab-shot-control input[type="range"] {
+  width: 9rem;
+  accent-color: var(--fg-0);
+}
+
+.lab-shot-check {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  color: var(--fg-1);
+  font-size: var(--text-sm);
+}
+
+.lab-shot-check input {
+  accent-color: var(--fg-0);
+}
+
+.lab-shot-capture {
+  font-weight: 600;
+}
+
+.lab-shot-capture:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+
+.lab-shot-error {
+  margin: 0;
+  padding-left: var(--space-2);
+  border-left: 2px solid var(--fg-0);
+  font-family: var(--font-mono);
+  overflow-wrap: anywhere;
+}
+
+.lab-shot-result {
+  display: grid;
+  grid-template-columns: minmax(0, 14rem) minmax(0, 1fr);
+  align-items: start;
+  gap: var(--space-4);
+  margin: 0;
+  padding: var(--space-3);
+  border: 1px solid var(--fg-2);
+  background: var(--bg-0);
+}
+
+.lab-shot-preview {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--space-2);
+  background: var(--bg-1);
+}
+
+.lab-shot-preview-transparent {
+  background-color: var(--bg-1);
+  background-image:
+    linear-gradient(45deg, var(--bg-2) 25%, transparent 25%),
+    linear-gradient(-45deg, var(--bg-2) 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, var(--bg-2) 75%),
+    linear-gradient(-45deg, transparent 75%, var(--bg-2) 75%);
+  background-position:
+    0 0,
+    0 8px,
+    8px -8px,
+    -8px 0;
+  background-size: 16px 16px;
+}
+
+.lab-shot-preview img {
+  display: block;
+  width: auto;
+  max-width: 100%;
+  height: auto;
+  max-height: 6rem;
+  object-fit: contain;
+}
+
+.lab-shot-meta {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.lab-shot-stats {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-2) var(--space-4);
+  margin: 0;
+}
+
+.lab-shot-stats > div {
+  display: flex;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding-bottom: 2px;
+  border-bottom: 1px solid var(--fg-2);
+}
+
+.lab-shot-stats dt {
+  color: var(--fg-1);
+}
+
+.lab-shot-stats dd {
+  margin: 0;
+  font-family: var(--font-mono);
+  text-align: right;
+}
+
+.lab-shot-actions {
+  display: flex;
+  gap: var(--space-4);
+}
+
+.lab-shot-actions a,
+.lab-shot-actions button {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--fg-0);
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  line-height: 1.7;
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.18em;
+  text-decoration-color: color-mix(in oklab, currentcolor 40%, transparent);
+}
+
+.lab-shot-actions a:hover,
+.lab-shot-actions button:hover {
+  text-decoration-color: currentcolor;
+}
+
+@media (max-width: 720px) {
+  .lab-shot-result {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

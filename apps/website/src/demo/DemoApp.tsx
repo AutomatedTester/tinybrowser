@@ -1,89 +1,100 @@
-import { For, Show, createSignal, onCleanup } from "solid-js"
+import { For, Show, createSignal, flush, onSettled, untrack } from "solid-js"
+import type {
+  BrowserTab,
+  DomRect,
+  FetchLike,
+  HopInfo,
+  HopSettledInfo,
+  InputEvent,
+  NavigationResult,
+  TinyBrowser,
+  StorageCookie,
+  StorageEntry,
+} from "@tinybrowser/wasm"
+import { ArrowLeft, ArrowRight, RotateCw } from "lucide-static"
 import fetchPresetHtml from "./fixtures/fetch-cookies.html?raw"
 import interactiveAppHtml from "./fixtures/interactive.html?raw"
-import type { ChaosConfig, HopRecord, HopStart } from "./host"
 import {
-  type AgentMark,
   type InspectHit,
-  collectAgentMarks,
-  drawAgentMarksOverlay,
+  type RefLabel,
+  drawAgentRefsOverlay,
   drawInspectOverlay,
   inspectElementAt,
 } from "./overlays"
 import {
-  DARK_CSS_SCRIPT,
+  DEFAULT_VIEWPORT_HEIGHT,
+  DEFAULT_VIEWPORT_WIDTH,
   DUAL_MOBILE_WIDTH,
-  HIGHLIGHT_SCRIPT,
-  LINKS_SCRIPT,
-  VIEWPORT_HEIGHT,
+  MAX_VIEWPORT_WIDTH,
+  MIN_VIEWPORT_WIDTH,
   WEBDRIVER_KEYS,
   canvasPoint,
   clearOverlayCanvas,
   formatError,
-  formatHopDetail,
-  formatHopSummary,
+  hopRecord,
   paintCanvas,
   registerSiteFonts,
-  safeEvents,
   safeRead,
   type HopEntry,
-  type HostModule,
-  type InputEvent,
-  type InspectorTab,
   type SessionSlot,
   type SessionState,
   type StageMode,
   type UserAgentPreset,
-  type WasmCookie,
-  type WasmEngine,
-  type WasmStorageEntry,
-  type WasmTab,
 } from "./engine"
-
-const DEFAULT_CHAOS: ChaosConfig = {
-  offline: false,
-  latencyMs: 0,
-  blockCss: false,
-  blockJs: false,
-  blockImages: false,
-  stripCors: false,
-  force500: false,
-}
+import type { DemoContext } from "./panels/context"
+import { DEFAULT_LAB, QUICK_SITES, type LabId } from "./labs"
+import { AgentPanel } from "./panels/AgentPanel"
+import { ElementsPanel } from "./panels/ElementsPanel"
+import { NotAnIframe, NOT_AN_IFRAME_URL } from "./labs/NotAnIframe"
+import { ScreenshotLab } from "./labs/ScreenshotLab"
+import { ConsolePanel } from "./shell/ConsolePanel"
+import { LabSwitch } from "./shell/LabSwitch"
+import { NetworkPanel } from "./shell/NetworkPanel"
+import { SettingsPanel } from "./shell/SettingsPanel"
+import { StoragePanel } from "./shell/StoragePanel"
+import { formatConsoleArgs, type ConsoleEntry } from "./shell/console"
+import { drawHighlightBox } from "./shell/overlay"
+import { wasmModuleUrl } from "./wasm-assets"
 
 const PROGRESSIVE_PAINT_INTERVAL_MS = 200
-const POST_MOUNT_SETTLE_MS = 350
-const MAX_IDLE_PUMP_STEPS = 400
-const MAX_PUMP_WALL_CLOCK_MS = 25_000
-const MAX_BLANK_FRAME_HOLD_MS = 2_000
-const PUMP_SLICE_MS = 250
-const MIN_LOAD_TICK_MS = 50
+const MAX_CONSOLE_ENTRIES = 400
+const VIEWPORT_RESIZE_DEBOUNCE_MS = 120
+const LIVE_PAGE_URL = "https://news.ycombinator.com/"
 
-interface WasmManifest {
-  entry: string
-  host: string
-  coreWasm: string
+type DemoTab = "elements" | "console" | "network" | "storage" | "accessibility" | "settings"
+
+const DEVTOOLS_TABS: ReadonlyArray<{ id: DemoTab; label: string }> = [
+  { id: "elements", label: "Elements" },
+  { id: "console", label: "Console" },
+  { id: "network", label: "Network" },
+  { id: "storage", label: "Storage" },
+  { id: "accessibility", label: "Accessibility" },
+  { id: "settings", label: "Settings" },
+]
+
+interface PickCommit {
+  x: number
+  y: number
+  seq: number
 }
 
-const DEFAULT_WASM_MANIFEST: WasmManifest = {
-  entry: "tinybrowser.js",
-  host: "host.js",
-  coreWasm: "tinybrowser.core.wasm",
-}
-
-function readWasmManifest(): WasmManifest {
-  const root = document.getElementById("demo-root")
-  const entry = root?.dataset.wasmEntry
-  const host = root?.dataset.wasmHost
-  const coreWasm = root?.dataset.wasmCore
-  if (entry !== undefined && host !== undefined && coreWasm !== undefined) {
-    return { entry, host, coreWasm }
+// Pages the labs mount themselves (inline fixtures and the /api/demo origin)
+// are not a useful stage for the browse lab, so it starts from a real site
+// instead.
+function isLabFixtureUrl(value: string): boolean {
+  try {
+    const parsed = new URL(value, window.location.origin)
+    return (
+      parsed.hostname === "demo.tinybrowser.invalid" ||
+      parsed.hostname === "tinybrowser.invalid" ||
+      parsed.pathname.startsWith("/api/demo/")
+    )
+  } catch {
+    return false
   }
-  return DEFAULT_WASM_MANIFEST
 }
 
-const ariaBool = (value: boolean): "true" | "false" => (value ? "true" : "false")
-
-function documentHasContent(tab: WasmTab): boolean {
+function documentHasContent(tab: BrowserTab): boolean {
   try {
     return tab.text().trim().length > 0
   } catch {
@@ -91,72 +102,100 @@ function documentHasContent(tab: WasmTab): boolean {
   }
 }
 
+function inputModifiers(event: KeyboardEvent): number {
+  return (event.altKey ? 1 : 0) + (event.shiftKey ? 8 : 0)
+}
+
+const ariaBool = (value: boolean): "true" | "false" => (value ? "true" : "false")
+
 export function DemoApp() {
   const [ready, setReady] = createSignal(false)
-  const [status, setStatus] = createSignal("initializing…")
-  const [hint, setHint] = createSignal(
-    "tinybrowser.wasm paints this canvas in your tab. Click, scroll, or type inside.",
-  )
   const [url, setUrl] = createSignal("")
   const [canGoBack, setCanGoBack] = createSignal(false)
   const [canGoForward, setCanGoForward] = createSignal(false)
 
-  const [devtoolsOpen, setDevtoolsOpen] = createSignal(false)
-  const [activeTab, setActiveTab] = createSignal<InspectorTab>("console")
+  const [lab, setLab] = createSignal<LabId>(DEFAULT_LAB)
+  const [activeTabSignal, setActiveTab] = createSignal<DemoTab>("elements")
   const [stageMode, setStageMode] = createSignal<StageMode>("single")
-  const [activeSlot, setActiveSlotSignal] = createSignal<SessionSlot>("a")
-  const [viewportWidth, setViewportWidth] = createSignal(640)
+  const [activeSlotSignal, setActiveSlotSignal] = createSignal<SessionSlot>("a")
+  const [viewportWidth, setViewportWidth] = createSignal(DEFAULT_VIEWPORT_WIDTH)
+  const [viewportHeight, setViewportHeight] = createSignal(DEFAULT_VIEWPORT_HEIGHT)
 
   const [loopPaused, setLoopPaused] = createSignal(false)
   const [uaPreset, setUaPreset] = createSignal<UserAgentPreset>("tinybrowser")
   const [inspectEnabled, setInspectEnabled] = createSignal(false)
-  const [marksEnabled, setMarksEnabled] = createSignal(false)
   const [paintDiffEnabled, setPaintDiffEnabled] = createSignal(false)
 
-  const [primaryTitle, setPrimaryTitle] = createSignal("Session A")
-  const [primaryMeta, setPrimaryMeta] = createSignal("640×400 RGBA")
-  const [secondaryTitle, setSecondaryTitle] = createSignal("Mobile 375×400")
-  const [secondaryMeta, setSecondaryMeta] = createSignal("375×400 RGBA")
+  const primaryTitle = () => (stageMode() === "dual" ? "Desktop" : "Profile A")
+  const secondaryTitle = () => (stageMode() === "dual" ? "Mobile" : "Profile B")
 
   const [evalSource, setEvalSource] = createSignal(
     "document.title + ' · ' + document.querySelectorAll('*').length + ' nodes'",
   )
-  const [consoleOutput, setConsoleOutput] = createSignal("waiting for engine…")
-  const [agentText, setAgentText] = createSignal("")
+  const [consoleEntries, setConsoleEntries] = createSignal<ReadonlyArray<ConsoleEntry>>([])
   const [sourceHtml, setSourceHtml] = createSignal(interactiveAppHtml)
 
-  const [hops, setHops] = createSignal<Array<HopEntry>>([])
-  const [chaos, setChaos] = createSignal<ChaosConfig>({ ...DEFAULT_CHAOS })
+  const [hops, setHops] = createSignal<ReadonlyArray<HopEntry>>([])
+  const [requestCount, setRequestCount] = createSignal(0)
 
-  const [storageLabel, setStorageLabel] = createSignal("Session A jar")
-  const [cookies, setCookies] = createSignal<Array<WasmCookie>>([])
-  const [localEntries, setLocalEntries] = createSignal<Array<WasmStorageEntry>>([])
-  const [sessionEntries, setSessionEntries] = createSignal<Array<WasmStorageEntry>>([])
-  const [marks, setMarks] = createSignal<Array<AgentMark>>([])
+  const [cookies, setCookies] = createSignal<ReadonlyArray<StorageCookie>>([])
+  const [localEntries, setLocalEntries] = createSignal<ReadonlyArray<StorageEntry>>([])
+  const [sessionEntries, setSessionEntries] = createSignal<ReadonlyArray<StorageEntry>>([])
+
+  const [revision, setRevision] = createSignal(0)
+
+  const [picking, setPicking] = createSignal(false)
+  const [pickHover, setPickHover] = createSignal<{ x: number; y: number } | null>(null)
+  const [pickCommit, setPickCommit] = createSignal<PickCommit | null>(null)
 
   let canvasEl: HTMLCanvasElement | undefined
   let overlayEl: HTMLCanvasElement | undefined
   let canvasBEl: HTMLCanvasElement | undefined
   let overlayBEl: HTMLCanvasElement | undefined
+  let stackEl: HTMLElement | undefined
 
-  let engine: WasmEngine | null = null
-  let host: HostModule | null = null
+  let browser: TinyBrowser | null = null
   let sessionA: SessionState | null = null
   let sessionB: SessionState | null = null
   let pinnedInspect: InspectHit | null = null
-  let hoverMarkIndex: number | null = null
-  let pumpGeneration = 0
+  let pinHighlight: { rect: DomRect; label?: string } | null = null
+  let pickPreviewHit: InspectHit | null = null
+  let pickSeq = 0
+  let consoleSeq = 0
+  let swallowPointerUp = false
+  let overlayRefs: Array<RefLabel> | null = null
+  let pumpController: AbortController | null = null
+  let lastRenderError: string | null = null
   let diffTimer: ReturnType<typeof setTimeout> | null = null
   let hopsFrame: number | null = null
   let viewportFrame: number | null = null
-  const wakeByOwner = new Map<number, () => void>()
+  let viewportResizeTimer: ReturnType<typeof setTimeout> | null = null
+  let stackResizeObserver: ResizeObserver | null = null
   const hopMap = new Map<number, HopEntry>()
 
   function getActiveSession(): SessionState | null {
-    return activeSlot() === "b" && sessionB !== null ? sessionB : sessionA
+    return activeSlotSignal() === "b" && sessionB !== null ? sessionB : sessionA
   }
 
-  function syncHistoryButtons(tab: WasmTab): void {
+  function bumpRevision(): void {
+    setRevision((value) => value + 1)
+  }
+
+  function appendConsole(entry: Omit<ConsoleEntry, "id" | "at">): void {
+    consoleSeq += 1
+    const next: Array<ConsoleEntry> = [
+      ...consoleEntries(),
+      { ...entry, id: consoleSeq, at: performance.now() },
+    ]
+    if (next.length > MAX_CONSOLE_ENTRIES) next.splice(0, next.length - MAX_CONSOLE_ENTRIES)
+    setConsoleEntries(next)
+  }
+
+  function note(text: string, level = "info"): void {
+    appendConsole({ kind: "system", level, text })
+  }
+
+  function syncHistoryButtons(tab: BrowserTab): void {
     setCanGoBack(tab.canGoBack())
     setCanGoForward(tab.canGoForward())
   }
@@ -164,6 +203,7 @@ export function DemoApp() {
   function clearHops(): void {
     hopMap.clear()
     setHops([])
+    setRequestCount(0)
   }
 
   function refreshHops(): void {
@@ -171,19 +211,27 @@ export function DemoApp() {
   }
 
   function scheduleHopsUpdate(): void {
-    if (!devtoolsOpen() || hopsFrame !== null) return
+    if (hopsFrame !== null) return
     hopsFrame = requestAnimationFrame(() => {
       hopsFrame = null
       refreshHops()
     })
   }
 
-  function recordHopStart(req: HopStart): void {
-    hopMap.set(req.id, { id: req.id, owner: req.owner, method: req.method, url: req.url })
+  function recordHopStart(info: HopInfo): void {
+    const id = Number(info.request.id)
+    hopMap.set(id, {
+      id,
+      owner: Number(info.request.owner),
+      method: info.request.method,
+      url: info.request.url,
+    })
+    setRequestCount(hopMap.size)
     scheduleHopsUpdate()
   }
 
-  function recordHopSettled(record: HopRecord): void {
+  function recordHopSettled(info: HopSettledInfo): void {
+    const record = hopRecord(info)
     hopMap.set(record.id, {
       id: record.id,
       owner: record.owner,
@@ -191,46 +239,91 @@ export function DemoApp() {
       url: record.url,
       record,
     })
+    setRequestCount(hopMap.size)
     scheduleHopsUpdate()
   }
 
-  function redrawPrimaryOverlay(hoverHit: InspectHit | null): void {
+  function activeOverlay(): HTMLCanvasElement | undefined {
+    if (stageMode() === "split" && activeSlotSignal() === "b") return overlayBEl
+    return overlayEl
+  }
+
+  function redrawOverlays(hoverHit: InspectHit | null): void {
     if (!overlayEl) return
     clearOverlayCanvas(overlayEl)
-    const currentMarks = marks()
-    if (marksEnabled() && currentMarks.length > 0) {
-      drawAgentMarksOverlay(overlayEl, currentMarks, hoverMarkIndex)
+    if (overlayBEl) clearOverlayCanvas(overlayBEl)
+    if (overlayRefs !== null && overlayRefs.length > 0) {
+      const overlay = activeOverlay() ?? overlayEl
+      drawAgentRefsOverlay(overlay, overlayRefs)
     }
     if (inspectEnabled()) {
       const hit = hoverHit ?? pinnedInspect
       if (hit) drawInspectOverlay(overlayEl, hit, hoverHit === null && pinnedInspect !== null)
     }
+    if (pinHighlight !== null) {
+      drawHighlightBox(overlayEl, { rect: pinHighlight.rect, label: pinHighlight.label })
+    }
+    const overlay = activeOverlay()
+    if (overlay !== undefined && overlay !== overlayEl && pickPreviewHit !== null) {
+      drawHighlightBox(overlay, {
+        rect: pickPreviewRect(pickPreviewHit),
+        label: inspectLabel(pickPreviewHit),
+        dashed: true,
+      })
+    } else if (pickPreviewHit !== null) {
+      drawHighlightBox(overlayEl, {
+        rect: pickPreviewRect(pickPreviewHit),
+        label: inspectLabel(pickPreviewHit),
+        dashed: true,
+      })
+    }
   }
 
-  function refreshAgentMarks(): void {
-    const active = getActiveSession()
-    if (!active) return
-    const collected = collectAgentMarks((src) => active.tab.eval(src), {
-      width: viewportWidth(),
-      height: VIEWPORT_HEIGHT,
-    })
-    setMarks(collected)
-    redrawPrimaryOverlay(null)
+  function pickPreviewRect(hit: InspectHit): DomRect {
+    return { x: hit.rect.x, y: hit.rect.y, width: hit.rect.w, height: hit.rect.h }
+  }
+
+  function inspectLabel(hit: InspectHit): string {
+    return `${hit.tag} · ${Math.round(hit.rect.w)}×${Math.round(hit.rect.h)}`
   }
 
   function refreshStorageView(): void {
     const active = getActiveSession()
     if (!active) return
-    setStorageLabel(`${active.label} jar`)
     const currentUrl = safeRead(() => active.tab.url())
     setCookies(active.context.cookies())
     setLocalEntries(active.context.localStorage(currentUrl))
     setSessionEntries(active.tab.sessionStorage(currentUrl))
   }
 
+  function setHighlight(rect: DomRect | null, label?: string): void {
+    pinHighlight = rect === null ? null : { rect, label }
+    redrawOverlays(null)
+  }
+
+  function setPickingState(on: boolean): void {
+    setPicking(on)
+    if (!on) {
+      setPickHover(null)
+      pickPreviewHit = null
+    }
+    redrawOverlays(null)
+  }
+
+  function reportRenderError(result: { error?: string }): void {
+    if (result.error === undefined) {
+      lastRenderError = null
+      return
+    }
+    if (result.error === lastRenderError) return
+    lastRenderError = result.error
+    note(result.error, "error")
+  }
+
   function renderStage(refreshPanels = true, deferSession: SessionState | null = null): boolean {
     if (!sessionA || !canvasEl || !overlayEl) return true
     const width = viewportWidth()
+    const height = viewportHeight()
     const mode = stageMode()
     let deferredCommitted = true
 
@@ -239,277 +332,195 @@ export function DemoApp() {
       targetCanvas: canvasEl,
       targetOverlay: overlayEl,
       width,
-      height: VIEWPORT_HEIGHT,
+      height,
       isPrimary: true,
       paintDiffEnabled: paintDiffEnabled(),
-      onClearDiff: () => redrawPrimaryOverlay(null),
+      onClearDiff: () => redrawOverlays(null),
       deferBlankFrame: deferSession === sessionA,
     })
+    reportRenderError(primaryResult)
     if (deferSession === sessionA) deferredCommitted = !primaryResult.skipped
     if (!primaryResult.skipped) {
       if (diffTimer !== null) {
         clearTimeout(diffTimer)
         diffTimer = null
       }
-      setPrimaryMeta(primaryResult.meta)
       if (primaryResult.diffTimer) diffTimer = primaryResult.diffTimer
     }
 
     if (mode === "dual" && canvasBEl && overlayBEl) {
-      setPrimaryTitle(`Desktop ${width}×${VIEWPORT_HEIGHT}`)
-      setSecondaryTitle(`Mobile ${DUAL_MOBILE_WIDTH}×${VIEWPORT_HEIGHT}`)
-      const sec = paintCanvas({
-        session: sessionA,
-        targetCanvas: canvasBEl,
-        targetOverlay: overlayBEl,
-        width: DUAL_MOBILE_WIDTH,
-        height: VIEWPORT_HEIGHT,
-        isPrimary: false,
-        paintDiffEnabled: false,
-        onClearDiff: () => {},
-        deferBlankFrame: deferSession === sessionA,
-      })
-      if (!sec.skipped) setSecondaryMeta(sec.meta)
-      sessionA.tab.setViewport(width, VIEWPORT_HEIGHT)
+      reportRenderError(
+        paintCanvas({
+          session: sessionA,
+          targetCanvas: canvasBEl,
+          targetOverlay: overlayBEl,
+          width: DUAL_MOBILE_WIDTH,
+          height,
+          isPrimary: false,
+          paintDiffEnabled: false,
+          onClearDiff: () => {},
+          deferBlankFrame: deferSession === sessionA,
+        }),
+      )
+      sessionA.tab.setViewport(width, height)
     } else if (mode === "split" && sessionB && canvasBEl && overlayBEl) {
-      setPrimaryTitle("Session A (isolated jar)")
-      setSecondaryTitle("Session B (isolated jar)")
       const sec = paintCanvas({
         session: sessionB,
         targetCanvas: canvasBEl,
         targetOverlay: overlayBEl,
         width,
-        height: VIEWPORT_HEIGHT,
+        height,
         isPrimary: false,
         paintDiffEnabled: false,
         onClearDiff: () => {},
         deferBlankFrame: deferSession === sessionB,
       })
+      reportRenderError(sec)
       if (deferSession === sessionB) deferredCommitted = !sec.skipped
-      if (!sec.skipped) setSecondaryMeta(sec.meta)
-    } else {
-      setPrimaryTitle("Session A")
     }
 
+    bumpRevision()
+
     if (!refreshPanels) {
-      redrawPrimaryOverlay(null)
+      redrawOverlays(null)
       return deferredCommitted
     }
 
-    if (marksEnabled() || activeTab() === "agent") {
-      refreshAgentMarks()
-    } else {
-      redrawPrimaryOverlay(null)
-    }
+    redrawOverlays(null)
     refreshStorageView()
     return deferredCommitted
   }
 
-  function updateInspector(extra?: string): void {
-    const active = getActiveSession()
-    if (!active) return
-    const tabUrl = safeRead(() => active.tab.url())
-    const title = safeRead(() => active.tab.title())
-    const text = safeRead(() => active.tab.text())
-      .replace(/\s+/g, " ")
-      .trim()
-    const lines = [`[${active.label}] url:   ${tabUrl}`, `[${active.label}] title: ${title}`]
-    if (extra !== undefined) lines.push(extra)
-    lines.push("", text.slice(0, 1200) || "(empty body)")
-    setConsoleOutput(lines.join("\n"))
-    setAgentText(text.slice(0, 1600) || "(empty body)")
-  }
-
   function setActiveSlot(slot: SessionSlot): void {
     setActiveSlotSignal(slot)
-    const active = getActiveSession()
+    flush()
+    pinHighlight = null
+    redrawOverlays(null)
+    const active = slot === "b" && sessionB !== null ? sessionB : sessionA
     if (!active) return
     const currentUrl = safeRead(() => active.tab.url())
-    if (currentUrl.startsWith("http://") || currentUrl.startsWith("https://")) {
-      setUrl(currentUrl)
-    }
+    setUrl(currentUrl)
     syncHistoryButtons(active.tab)
     refreshStorageView()
-    if (marksEnabled() || activeTab() === "agent") {
-      refreshAgentMarks()
-    }
   }
 
-  async function waitForTurn(owner: number, ms: number): Promise<void> {
-    await new Promise<void>((resolve) => {
-      let settled = false
-      let timer: ReturnType<typeof setTimeout> | null = null
-      const finish = (): void => {
-        if (settled) return
-        settled = true
-        if (timer !== null) clearTimeout(timer)
-        if (wakeByOwner.get(owner) === finish) wakeByOwner.delete(owner)
-        resolve()
+  function openSession(
+    owner: TinyBrowser,
+    seed: Pick<SessionState, "slot" | "label" | "lastSource">,
+  ): SessionState {
+    const context = owner.createContext()
+    const session: SessionState = {
+      ...seed,
+      context,
+      tab: context.openTab("http://tinybrowser.invalid/", ""),
+      lastRgba: null,
+      navigated: false,
+      contentReady: false,
+    }
+    watchSession(session)
+    return session
+  }
+
+  function watchSession(session: SessionState): void {
+    session.tab.setEventListener((entry) => {
+      if (entry.frame !== 0n) return
+      const event = entry.event
+      switch (event.tag) {
+        case "navigated":
+          overlayRefs = null
+          session.navigated = true
+          session.contentReady = false
+          break
+        case "dom-content-loaded":
+        case "load":
+          session.contentReady = true
+          break
+        case "console":
+          appendConsole({
+            kind: "page",
+            level: event.val[0],
+            text: formatConsoleArgs(event.val[1]),
+          })
+          break
+        case "exception-thrown":
+          appendConsole({ kind: "page", level: "error", text: event.val.text })
+          break
+        default:
+          break
       }
-      const previous = wakeByOwner.get(owner)
-      wakeByOwner.set(owner, finish)
-      timer = setTimeout(finish, ms)
-      previous?.()
     })
   }
 
-  async function pumpSession(
+  function contentReady(session: SessionState): boolean {
+    if (session.contentReady) return true
+    if (!session.navigated || browser === null) return false
+    if (browser.bridge.inFlightFor(session.tab.owner()) > 0) return false
+    session.contentReady = documentHasContent(session.tab)
+    return session.contentReady
+  }
+
+  async function runPump(
     session: SessionState,
-    generation: number,
-    freshNavigation = false,
+    pump: {
+      freshNavigation: boolean
+      run: (signal: AbortSignal) => Promise<NavigationResult>
+    },
   ): Promise<boolean> {
-    if (!host) return false
-    if (loopPaused()) {
-      setStatus("paused · click Step 1 tick")
-      renderStage()
-      return true
+    const { freshNavigation } = pump
+    pumpController?.abort()
+    const controller = new AbortController()
+    pumpController = controller
+    if (loopPaused()) controller.abort()
+    if (freshNavigation) {
+      session.navigated = false
+      session.contentReady = false
     }
-
-    const started = performance.now()
-    const owner = Number(session.tab.owner())
-    let steps = 0
-    let idleSteps = 0
-    let lastInFlight = 0
-    // An interaction pump runs against the already-mounted document, so its
-    // content is valid at once. A fresh navigation must not trust the document
-    // the tab still holds from the previous page.
-    let contentCommitted = !freshNavigation
-    let contentAt: number | null = freshNavigation ? null : started
-    let navigatedSeen = false
-    let loadFired = false
-    let lastPaintAt = 0
-    let painted = false
-
-    const settle = (label: string): boolean => {
-      const elapsed = Math.round(performance.now() - started)
-      const currentUrl = safeRead(() => session.tab.url())
-      if (
-        session === getActiveSession() &&
-        (currentUrl.startsWith("http://") || currentUrl.startsWith("https://"))
-      ) {
-        setUrl(currentUrl)
-      }
-      syncHistoryButtons(session.tab)
-      updateInspector(`${label} · steps: ${steps} (idle ${idleSteps}) · ${elapsed}ms`)
-      renderStage()
-      setStatus(`idle · ${elapsed}ms`)
-      return true
+    const ticker = setInterval(() => {
+      if (controller.signal.aborted || !contentReady(session)) return
+      renderStage(false, session)
+    }, PROGRESSIVE_PAINT_INTERVAL_MS)
+    let result: NavigationResult
+    try {
+      result = await pump.run(controller.signal)
+    } finally {
+      clearInterval(ticker)
     }
-
-    for (;;) {
-      if (generation !== pumpGeneration || loopPaused()) return false
-      const now = performance.now()
-      if (now - started >= MAX_PUMP_WALL_CLOCK_MS) return settle("wall clock")
-
-      const delay = session.tab.step()
-      steps += 1
-      const steppedAt = performance.now()
-
-      const events = safeEvents(session.tab)
-      const navErr = events.find((item) => item.event.tag === "navigation-failed")
-      if (navErr) {
-        updateInspector(`navigation-failed: ${String(navErr.event.val ?? "unknown")}`)
-        setStatus("navigation failed")
-        syncHistoryButtons(session.tab)
+    if (pumpController === controller) pumpController = null
+    if (session === getActiveSession()) setUrl(result.url)
+    syncHistoryButtons(session.tab)
+    switch (result.reason) {
+      case "aborted":
+        if (loopPaused()) {
+          renderStage()
+        }
+        return false
+      case "navigation-failed":
+        note(`navigation-failed: ${result.error ?? "unknown"}`, "error")
         renderStage()
         return false
-      }
-
-      let lifecycleEvent = false
-      for (const entry of events) {
-        if (entry.frame !== 0n) continue
-        const tag = entry.event.tag
-        if (tag === "navigated") {
-          // A new document replaced the painted one, so keep the previous page
-          // visible until the replacement's content is actually mounted.
-          if (contentCommitted) {
-            contentCommitted = false
-            contentAt = null
-            loadFired = false
-            painted = false
-            lastPaintAt = 0
-          }
-          navigatedSeen = true
-        } else if (tag === "dom-content-loaded") {
-          lifecycleEvent = true
-        } else if (tag === "load") {
-          loadFired = true
-          lifecycleEvent = true
-        }
-      }
-
-      const inFlight = host.inFlightFor(owner)
-
-      if (
-        !contentCommitted &&
-        (lifecycleEvent || (navigatedSeen && inFlight === 0 && documentHasContent(session.tab)))
-      ) {
-        contentCommitted = true
-        if (contentAt === null) contentAt = steppedAt
-      }
-
-      // Only timer-only iterations while nothing is on the wire count toward the
-      // step cap. A slow network can run timers for minutes without freezing.
-      if (inFlight > 0) {
-        idleSteps = 0
-      } else {
-        if (inFlight < lastInFlight) idleSteps = 0
-        idleSteps += 1
-      }
-      lastInFlight = inFlight
-
-      const sinceContent = contentAt === null ? steppedAt - started : steppedAt - contentAt
-      // The first frame after mount is often still blank; hold the previous
-      // page until the document actually has pixels, then show that frame.
-      const holdingBlank = contentCommitted && !painted && sinceContent < MAX_BLANK_FRAME_HOLD_MS
-      const quiet =
-        contentCommitted &&
-        inFlight === 0 &&
-        !holdingBlank &&
-        (loadFired || sinceContent >= POST_MOUNT_SETTLE_MS)
-      if (quiet) return settle(loadFired ? "load" : "quiet")
-
-      // Never paint a document that has not mounted yet: the previous page stays
-      // visible. Once mounted, paint at once and then on a steady cadence while
-      // subresources keep arriving.
-      if (
-        contentCommitted &&
-        (!painted || steppedAt - lastPaintAt >= PROGRESSIVE_PAINT_INTERVAL_MS)
-      ) {
-        if (renderStage(false, holdingBlank ? session : null)) painted = true
-        lastPaintAt = performance.now()
-      }
-
-      if (idleSteps > MAX_IDLE_PUMP_STEPS) {
-        updateInspector(`stopped after ${idleSteps} idle steps (timer loop)`)
-        if (contentCommitted) renderStage()
-        setStatus("step cap reached")
+      case "step-cap":
+        note(`stopped after ${result.idleSteps} idle steps (timer loop)`)
+        renderStage()
         return true
-      }
-
-      if (delay === undefined || delay === null) {
-        if (inFlight === 0) {
-          await waitForTurn(owner, Math.max(0, POST_MOUNT_SETTLE_MS - sinceContent))
-        } else {
-          // Wake at once when a fetch settles, but never sleep past the wall
-          // clock budget so a hanging server still ends the pump.
-          const remaining = MAX_PUMP_WALL_CLOCK_MS - (performance.now() - started)
-          await waitForTurn(owner, Math.min(PUMP_SLICE_MS, Math.max(0, remaining)))
-        }
-        continue
-      }
-
-      const ms = Number(delay)
-      if (ms > 0) {
-        // Throttle recurring 16 ms timers while a fetch is in flight; a settled
-        // fetch still wakes the pump immediately via waitForTurn.
-        const wait =
-          inFlight > 0
-            ? Math.max(Math.min(ms, PUMP_SLICE_MS), MIN_LOAD_TICK_MS)
-            : Math.min(ms, PUMP_SLICE_MS)
-        await waitForTurn(owner, wait)
+      case "timeout":
+      case "load":
+      case "domcontentloaded":
+      case "networkidle":
+      case "quiet":
+        renderStage()
+        return true
+      default: {
+        const unhandled: never = result.reason
+        throw new Error(`unhandled navigation reason: ${String(unhandled)}`)
       }
     }
+  }
+
+  function settleSession(session: SessionState): void {
+    void runPump(session, {
+      freshNavigation: false,
+      run: (signal) => session.tab.waitForIdle({ signal, waitUntil: "quiet" }),
+    })
   }
 
   async function navigateSession(session: SessionState, targetUrl: string): Promise<boolean> {
@@ -518,19 +529,14 @@ export function DemoApp() {
       setUrl(normalized)
     }
     pinnedInspect = null
+    pinHighlight = null
+    overlayRefs = null
     session.lastRgba = null
     session.lastSource = { kind: "url", url: normalized }
-    pumpGeneration += 1
-    const gen = pumpGeneration
-    setStatus(`loading ${normalized}…`)
-    try {
-      session.tab.goto(normalized)
-    } catch (error: unknown) {
-      updateInspector(`goto failed: ${formatError(error)}`)
-      setStatus("error")
-      return false
-    }
-    return pumpSession(session, gen, true)
+    return runPump(session, {
+      freshNavigation: true,
+      run: (signal) => session.tab.goto(normalized, { signal, waitUntil: "quiet" }),
+    })
   }
 
   async function mountSession(
@@ -539,19 +545,25 @@ export function DemoApp() {
     html: string,
   ): Promise<boolean> {
     pinnedInspect = null
+    pinHighlight = null
+    overlayRefs = null
     session.lastRgba = null
     session.lastSource = { kind: "html", url: targetUrl, html }
-    pumpGeneration += 1
-    const gen = pumpGeneration
-    setStatus("mounting…")
-    try {
-      session.tab.mount(targetUrl, html)
-    } catch (error: unknown) {
-      updateInspector(`mount failed: ${formatError(error)}`)
-      setStatus("error")
-      return false
-    }
-    return pumpSession(session, gen, true)
+    return runPump(session, {
+      freshNavigation: true,
+      run: (signal) => session.tab.mount(targetUrl, html, { signal, waitUntil: "quiet" }),
+    })
+  }
+
+  function traverseSession(session: SessionState, direction: "back" | "forward"): void {
+    overlayRefs = null
+    void runPump(session, {
+      freshNavigation: true,
+      run: (signal) =>
+        direction === "back"
+          ? session.tab.back({ signal, waitUntil: "quiet" })
+          : session.tab.forward({ signal, waitUntil: "quiet" }),
+    })
   }
 
   async function openUrlInActive(targetUrl: string): Promise<boolean> {
@@ -569,41 +581,60 @@ export function DemoApp() {
     return mountSession(active, targetUrl, html)
   }
 
-  function dispatchInputTo(session: SessionState, event: InputEvent, statusHint?: string): void {
+  function reloadActive(): void {
+    const active = getActiveSession()
+    if (!active) return
+    if (active.lastSource.kind === "url") {
+      void openUrlInActive(active.lastSource.url)
+    } else {
+      void openFixtureInActive(active.lastSource.url, active.lastSource.html)
+    }
+  }
+
+  async function reloadBothSessions(): Promise<void> {
+    if (!sessionA) return
+    clearHops()
+    if (sessionA.lastSource.kind === "url") {
+      await navigateSession(sessionA, sessionA.lastSource.url)
+    } else {
+      await mountSession(sessionA, sessionA.lastSource.url, sessionA.lastSource.html)
+    }
+    if (sessionB) {
+      if (sessionB.lastSource.kind === "url") {
+        await navigateSession(sessionB, sessionB.lastSource.url)
+      } else {
+        await mountSession(sessionB, sessionB.lastSource.url, sessionB.lastSource.html)
+      }
+    }
+  }
+
+  function dispatchInputTo(session: SessionState, event: InputEvent): void {
     try {
       session.tab.dispatchInput(event)
     } catch (error: unknown) {
-      setHint(`input error: ${formatError(error)}`)
+      note(`input error: ${formatError(error)}`, "error")
       return
     }
-    if (statusHint !== undefined) setHint(statusHint)
     if (loopPaused()) {
       renderStage()
       return
     }
-    pumpGeneration += 1
-    void pumpSession(session, pumpGeneration)
+    settleSession(session)
   }
 
-  function dispatchClickAt(
-    session: SessionState,
-    point: { x: number; y: number },
-    label: string,
-  ): void {
+  function dispatchClickAt(session: SessionState, point: { x: number; y: number }): void {
     try {
       session.tab.dispatchInput({ tag: "pointer-down", val: { x: point.x, y: point.y, button: 0 } })
       session.tab.dispatchInput({ tag: "pointer-up", val: { x: point.x, y: point.y, button: 0 } })
     } catch (error: unknown) {
-      setHint(`click error: ${formatError(error)}`)
+      note(`click error: ${formatError(error)}`, "error")
       return
     }
-    setHint(label)
     if (loopPaused()) {
       renderStage()
       return
     }
-    pumpGeneration += 1
-    void pumpSession(session, pumpGeneration)
+    settleSession(session)
   }
 
   function runEval(sourceOverride?: string, label?: string): void {
@@ -617,10 +648,14 @@ export function DemoApp() {
       const value = active.tab.eval(source)
       const elapsed = (performance.now() - started).toFixed(1)
       const prefix = label ? `${label} (${elapsed}ms)` : `eval (${elapsed}ms)`
-      updateInspector(`${prefix}: ${value}`)
+      appendConsole({ kind: "eval", level: "eval", text: `${prefix} → ${value}` })
       renderStage()
     } catch (error: unknown) {
-      updateInspector(`eval threw: ${formatError(error)}`)
+      appendConsole({
+        kind: "eval",
+        level: "error",
+        text: `eval threw: ${formatError(error)}`,
+      })
     }
   }
 
@@ -630,83 +665,66 @@ export function DemoApp() {
     const started = performance.now()
     setEvalSource("while (true) {}")
     try {
-      const value = active.tab.evalBounded("while (true) {}", 200n)
-      updateInspector(`evalBounded returned: ${value}`)
+      const value = active.tab.evalBounded("while (true) {}", 200)
+      appendConsole({ kind: "eval", level: "eval", text: `evalBounded returned: ${value}` })
     } catch (error: unknown) {
       const elapsed = Math.round(performance.now() - started)
-      updateInspector(
-        `QuickJS-ng interrupted while(true){} after ${elapsed}ms (host browser tab stayed responsive): ${formatError(error)}`,
-      )
-      setHint(`Interrupted infinite loop in ${elapsed}ms — host tab never froze.`)
+      appendConsole({
+        kind: "eval",
+        level: "error",
+        text: `QuickJS-ng interrupted while(true){} after ${elapsed}ms (host tab stayed responsive): ${formatError(error)}`,
+      })
     }
   }
 
   function runMultiTabBenchmark(): void {
-    if (!engine) return
+    if (!browser) return
     const count = 8
-    setStatus(`spawning ${count} isolated tabs…`)
     const started = performance.now()
     const results: Array<string> = []
     for (let index = 0; index < count; index += 1) {
       const t0 = performance.now()
-      const ctx = new engine.Context()
+      const context = browser.createContext()
       const html = `<!doctype html><title>Tab ${index + 1}</title><body><p id="n">${index + 1}</p></body><script>document.getElementById("n").textContent = "tab-" + (${index + 1} * 10);</script>`
-      const tab = ctx.openTab(`https://tab-${index + 1}.example/`, html)
+      const tab = context.openTab(`https://tab-${index + 1}.example/`, html)
       tab.step()
       const value = tab.eval('document.getElementById("n").textContent')
       results.push(
         `tab[${index}] ${tab.title()} -> ${value} (${(performance.now() - t0).toFixed(1)}ms)`,
       )
+      context.dispose()
     }
     const totalMs = (performance.now() - started).toFixed(1)
-    setConsoleOutput(
-      [
-        `Spawned ${count} independent QuickJS-ng + Blitz contexts in ${totalMs}ms`,
-        "",
-        ...results,
-      ].join("\n"),
-    )
-    setStatus(`${count} contexts spawned · ${totalMs}ms`)
+    note(`spawned ${count} independent QuickJS-ng + Blitz contexts in ${totalMs}ms`)
+    for (const line of results) note(line)
   }
 
-  function changeStageMode(next: StageMode): void {
-    setStageMode(next)
-    if (next === "split" && engine && sessionA && sessionB === null) {
-      const ctxB = new engine.Context()
-      const tabB = ctxB.openTab("http://tinybrowser.invalid/", "")
-      sessionB = {
-        slot: "b",
-        label: "Session B",
-        context: ctxB,
-        tab: tabB,
-        lastRgba: null,
-        lastSource: sessionA.lastSource,
-      }
-      if (sessionA.lastSource.kind === "url") {
-        void navigateSession(sessionB, sessionA.lastSource.url)
-      } else {
-        void mountSession(sessionB, sessionA.lastSource.url, sessionA.lastSource.html)
-      }
-    }
-    if (next !== "split") setActiveSlot("a")
-    queueMicrotask(() => renderStage())
+  function ensureSessionB(): void {
+    if (!browser || sessionB !== null || sessionA === null) return
+    sessionB = openSession(browser, {
+      slot: "b",
+      label: "Profile B",
+      lastSource: sessionA.lastSource,
+    })
   }
 
-  function selectInspectorTab(tab: InspectorTab): void {
+  function selectTab(tab: DemoTab): void {
     setActiveTab(tab)
     if (tab === "network") refreshHops()
     if (tab === "storage") refreshStorageView()
-    if (tab === "agent") refreshAgentMarks()
   }
 
-  function toggleDevtools(): void {
-    const next = !devtoolsOpen()
-    setDevtoolsOpen(next)
-    if (next) refreshHops()
+  function viewportHeightFor(width: number): number {
+    if (stackEl === undefined) return viewportHeight()
+    const boxWidth = stackEl.clientWidth
+    const boxHeight = stackEl.clientHeight
+    if (boxWidth <= 0 || boxHeight <= 0) return viewportHeight()
+    return Math.max(1, Math.round((boxHeight * width) / boxWidth))
   }
 
   function scheduleViewportRender(width: number): void {
     setViewportWidth(width)
+    setViewportHeight(viewportHeightFor(width))
     if (viewportFrame !== null) return
     viewportFrame = requestAnimationFrame(() => {
       viewportFrame = null
@@ -714,32 +732,74 @@ export function DemoApp() {
     })
   }
 
+  // The layout sizes the canvas box, and the engine renders at that box's own
+  // pixel size so a page is never stretched or squashed by CSS scaling.
+  function fitViewportToStack(): void {
+    if (stackEl === undefined) return
+    const available = stackEl.clientWidth
+    if (available <= 0) return
+    const width = Math.min(MAX_VIEWPORT_WIDTH, Math.max(MIN_VIEWPORT_WIDTH, available))
+    if (width === viewportWidth() && viewportHeightFor(width) === viewportHeight()) return
+    scheduleViewportRender(width)
+  }
+
+  function scheduleStackFit(): void {
+    if (viewportResizeTimer !== null) clearTimeout(viewportResizeTimer)
+    viewportResizeTimer = setTimeout(() => {
+      viewportResizeTimer = null
+      fitViewportToStack()
+    }, VIEWPORT_RESIZE_DEBOUNCE_MS)
+  }
+
+  function scrollViewport(deltaY: number): void {
+    const active = getActiveSession()
+    if (!active) return
+    dispatchInputTo(active, {
+      tag: "wheel",
+      val: { x: viewportWidth() / 2, y: viewportHeight() / 2, deltaX: 0, deltaY },
+    })
+  }
+
   function stepOnce(): void {
     const active = getActiveSession()
     if (!active) return
     const started = performance.now()
-    const nextDelay = active.tab.step()
-    const events = safeEvents(active.tab)
+    const stepped = active.tab.step()
+    const nextDelay = stepped.delayMs
+    const events = stepped.events
     const elapsed = (performance.now() - started).toFixed(1)
-    const eventTags = events.length > 0 ? events.map((e) => e.event.tag).join(", ") : "(no events)"
-    const nextText = nextDelay === undefined ? "idle" : `next timer in ${String(nextDelay)}ms`
-    updateInspector(`stepped 1 tick (${elapsed}ms) · ${nextText} · events: ${eventTags}`)
+    const eventTags =
+      events.length > 0 ? events.map((event) => event.event.tag).join(", ") : "(no events)"
+    const nextText = nextDelay === null ? "idle" : `next timer in ${String(nextDelay)}ms`
+    note(`stepped 1 tick (${elapsed}ms) · ${nextText} · events: ${eventTags}`)
     syncHistoryButtons(active.tab)
     renderStage()
-    setStatus(`stepped · ${nextText}`)
   }
 
   function toggleLoopPaused(): void {
     const next = !loopPaused()
     setLoopPaused(next)
-    setStatus(next ? "paused · event loop frozen" : "resumed")
-    if (!next) {
-      const active = getActiveSession()
-      if (active) {
-        pumpGeneration += 1
-        void pumpSession(active, pumpGeneration)
-      }
+    flush()
+    if (next) {
+      pumpController?.abort()
+      return
     }
+    const active = getActiveSession()
+    if (active) settleSession(active)
+  }
+
+  function toggleInspect(): void {
+    const next = !inspectEnabled()
+    setInspectEnabled(next)
+    if (!next) pinnedInspect = null
+    flush()
+    redrawOverlays(null)
+  }
+
+  function togglePaintDiff(): void {
+    const next = !paintDiffEnabled()
+    setPaintDiffEnabled(next)
+    if (!next && sessionA !== null) sessionA.lastRgba = null
   }
 
   function applyUserAgent(preset: UserAgentPreset): void {
@@ -747,7 +807,6 @@ export function DemoApp() {
     if (!active) return
     active.tab.setUserAgent(preset)
     setUaPreset(preset)
-    setHint(`User-Agent set to ${active.tab.userAgent()}`)
     if (active.lastSource.kind === "url") {
       void openUrlInActive(active.lastSource.url)
     } else {
@@ -755,950 +814,664 @@ export function DemoApp() {
     }
   }
 
-  function toggleChaos(
-    key: "offline" | "blockCss" | "blockJs" | "blockImages" | "stripCors" | "force500",
-  ): void {
-    if (!host) return
-    const next = host.setChaos({ [key]: !host.getChaos()[key] })
-    setChaos({ ...next })
+  function injectCookie(): void {
+    const active = getActiveSession()
+    if (!active) return
+    const currentUrl = safeRead(() => active.tab.url())
+    const targetUrl =
+      currentUrl.startsWith("http://") || currentUrl.startsWith("https://")
+        ? currentUrl
+        : `${window.location.origin}/`
+    const token = Math.random().toString(36).slice(2, 8)
+    active.context.setCookie(targetUrl, `lab_secret=${token}; Path=/; HttpOnly`)
+    refreshStorageView()
   }
 
-  function cycleLatency(): void {
-    if (!host) return
-    const steps = [0, 400, 1500]
-    const current = host.getChaos().latencyMs
-    const nextMs = steps[(steps.indexOf(current) + 1) % steps.length] ?? 0
-    const next = host.setChaos({ latencyMs: nextMs })
-    setChaos({ ...next })
+  function clearStorage(): void {
+    const active = getActiveSession()
+    if (!active) return
+    const currentUrl = safeRead(() => active.tab.url())
+    active.context.clearCookies()
+    active.context.clearLocalStorage(currentUrl)
+    active.tab.raw.clearSessionStorage(currentUrl)
+    refreshStorageView()
+  }
+
+  function readLiveDom(): void {
+    const active = getActiveSession()
+    if (!active) return
+    setSourceHtml(safeRead(() => active.tab.eval("document.documentElement.outerHTML")))
+  }
+
+  function mountEditorHtml(): void {
+    void openFixtureInActive(`${window.location.origin}/api/demo/hello.txt`, sourceHtml())
+  }
+
+  function isPickTarget(slot: SessionSlot): boolean {
+    return stageMode() === "split" ? activeSlotSignal() === slot : slot === "a"
+  }
+
+  function pickTargetSession(slot: SessionSlot): SessionState | null {
+    return slot === "b" && stageMode() === "split" ? sessionB : sessionA
+  }
+
+  function pickHitAt(session: SessionState, point: { x: number; y: number }): InspectHit | null {
+    return inspectElementAt((source) => session.tab.eval(source), point.x, point.y)
   }
 
   function canvasHandlers(slot: SessionSlot) {
     return {
       onPointerMove: (event: PointerEvent & { currentTarget: HTMLCanvasElement }) => {
+        if (picking() && isPickTarget(slot)) {
+          const session = pickTargetSession(slot)
+          const point = canvasPoint(event.currentTarget, event)
+          if (!session || !point) return
+          setPickHover(point)
+          pickPreviewHit = pickHitAt(session, point)
+          redrawOverlays(null)
+          return
+        }
         if (!inspectEnabled() || slot !== "a" || !sessionA) return
         const point = canvasPoint(event.currentTarget, event)
         if (!point) return
         const hit = inspectElementAt((src) => sessionA?.tab.eval(src) ?? "", point.x, point.y)
-        redrawPrimaryOverlay(hit)
+        redrawOverlays(hit)
       },
       onPointerLeave: () => {
-        if (inspectEnabled() && slot === "a") redrawPrimaryOverlay(null)
+        if (picking() && isPickTarget(slot)) {
+          setPickHover(null)
+          pickPreviewHit = null
+          redrawOverlays(null)
+        }
+        if (inspectEnabled() && slot === "a") redrawOverlays(null)
       },
       onPointerDown: (event: PointerEvent & { currentTarget: HTMLCanvasElement }) => {
-        const targetSession = slot === "b" && stageMode() === "split" ? sessionB : sessionA
+        const targetSession = pickTargetSession(slot)
         if (!targetSession) return
-        if (stageMode() === "split") setActiveSlot(slot)
         const point = canvasPoint(event.currentTarget, event)
         if (!point) return
+
+        if (picking() && isPickTarget(slot)) {
+          event.preventDefault()
+          pickSeq += 1
+          setPickCommit({ x: point.x, y: point.y, seq: pickSeq })
+          setPicking(false)
+          setPickHover(null)
+          pickPreviewHit = null
+          swallowPointerUp = true
+          redrawOverlays(null)
+          return
+        }
+
+        if (stageMode() === "split") setActiveSlot(slot)
         event.currentTarget.focus()
 
         if (inspectEnabled() && slot === "a") {
           pinnedInspect = inspectElementAt((src) => targetSession.tab.eval(src), point.x, point.y)
-          redrawPrimaryOverlay(null)
+          redrawOverlays(null)
           if (pinnedInspect) {
-            updateInspector(
-              `inspected <${pinnedInspect.tag}> ${Math.round(pinnedInspect.rect.w)}×${Math.round(pinnedInspect.rect.h)} · font: ${pinnedInspect.font} · color: ${pinnedInspect.color} · display: ${pinnedInspect.display}`,
-            )
-            setHint(
-              `Pinned <${pinnedInspect.tag}> (${pinnedInspect.font}). Toggle Element inspector off to click normally.`,
-            )
           }
           return
         }
 
-        dispatchInputTo(
-          targetSession,
-          { tag: "pointer-down", val: { x: point.x, y: point.y, button: event.button } },
-          `[${targetSession.label}] pointerDown(${Math.round(point.x)}, ${Math.round(point.y)})`,
-        )
+        dispatchInputTo(targetSession, {
+          tag: "pointer-down",
+          val: { x: point.x, y: point.y, button: event.button },
+        })
       },
       onPointerUp: (event: PointerEvent & { currentTarget: HTMLCanvasElement }) => {
+        if (swallowPointerUp) {
+          swallowPointerUp = false
+          return
+        }
+        if (picking() && isPickTarget(slot)) return
         if (inspectEnabled() && slot === "a") return
-        const targetSession = slot === "b" && stageMode() === "split" ? sessionB : sessionA
+        const targetSession = pickTargetSession(slot)
         if (!targetSession) return
         const point = canvasPoint(event.currentTarget, event)
         if (!point) return
-        dispatchInputTo(
-          targetSession,
-          { tag: "pointer-up", val: { x: point.x, y: point.y, button: event.button } },
-          `[${targetSession.label}] pointerUp(${Math.round(point.x)}, ${Math.round(point.y)})`,
-        )
+        dispatchInputTo(targetSession, {
+          tag: "pointer-up",
+          val: { x: point.x, y: point.y, button: event.button },
+        })
       },
       onKeyDown: (event: KeyboardEvent) => {
-        const targetSession = slot === "b" && stageMode() === "split" ? sessionB : sessionA
+        const targetSession = pickTargetSession(slot)
         if (!targetSession || event.metaKey || event.ctrlKey) return
         const mapped = WEBDRIVER_KEYS[event.key] ?? (event.key.length === 1 ? event.key : null)
         if (mapped === null) return
         event.preventDefault()
-        dispatchInputTo(targetSession, { tag: "key-down", val: mapped }, `keyDown(${event.key})`)
+        dispatchInputTo(targetSession, {
+          tag: "key-down",
+          val: {
+            key: mapped,
+            modifiers: inputModifiers(event),
+          },
+        })
       },
       onKeyUp: (event: KeyboardEvent) => {
-        const targetSession = slot === "b" && stageMode() === "split" ? sessionB : sessionA
+        const targetSession = pickTargetSession(slot)
         if (!targetSession || event.metaKey || event.ctrlKey) return
         const mapped = WEBDRIVER_KEYS[event.key] ?? (event.key.length === 1 ? event.key : null)
         if (mapped === null) return
         event.preventDefault()
-        dispatchInputTo(targetSession, { tag: "key-up", val: mapped })
+        dispatchInputTo(targetSession, {
+          tag: "key-up",
+          val: {
+            key: mapped,
+            modifiers: inputModifiers(event),
+          },
+        })
       },
       onWheel: (event: WheelEvent & { currentTarget: HTMLCanvasElement }) => {
-        const targetSession = slot === "b" && stageMode() === "split" ? sessionB : sessionA
+        const targetSession = pickTargetSession(slot)
         if (!targetSession) return
         const point = canvasPoint(event.currentTarget, event)
         if (!point) return
         event.preventDefault()
-        dispatchInputTo(
-          targetSession,
-          { tag: "wheel", val: { x: point.x, y: point.y, deltaX: 0, deltaY: event.deltaY } },
-          `wheel(${Math.round(point.x)}, ${Math.round(point.y)}, dy=${Math.round(event.deltaY)})`,
-        )
+        dispatchInputTo(targetSession, {
+          tag: "wheel",
+          val: { x: point.x, y: point.y, deltaX: 0, deltaY: event.deltaY },
+        })
       },
     }
   }
 
-  async function boot(): Promise<void> {
-    setStatus("loading tinybrowser.wasm…")
-    const manifest = readWasmManifest()
-    const wasmUrl = new URL(`/wasm/${manifest.entry}`, window.location.origin).href
-    const hostUrl = new URL(`/wasm/${manifest.host}`, window.location.origin).href
-    try {
-      const [wasmMod, hostMod] = (await Promise.all([
-        import(/* @vite-ignore */ wasmUrl),
-        import(/* @vite-ignore */ hostUrl),
-      ])) as [{ engine: WasmEngine }, HostModule]
+  async function ensureLivePage(): Promise<void> {
+    const active = getActiveSession()
+    if (active === null) return
+    const current = safeRead(() => active.tab.url())
+    if (!isLabFixtureUrl(current)) return
+    await openUrlInActive(LIVE_PAGE_URL)
+  }
 
-      engine = wasmMod.engine
-      host = hostMod
-      host.configure({
-        completeFetch: (id, outcome) => wasmMod.engine.completeFetch(id, outcome),
-        onStart: recordHopStart,
-        onSettled: recordHopSettled,
-        onWake: (owner) => {
-          const resume = wakeByOwner.get(owner)
-          if (resume !== undefined) resume()
-        },
+  async function selectLab(id: LabId): Promise<void> {
+    setLab(id)
+    if (!ready()) return
+    pinHighlight = null
+    overlayRefs = null
+    redrawOverlays(null)
+    flush()
+    switch (id) {
+      case "browse":
+        setStageMode("single")
+        setActiveSlot("a")
+        await ensureLivePage()
+        break
+      case "iframe":
+        setStageMode("single")
+        setActiveSlot("a")
+        flush()
+        fitViewportToStack()
+        await openUrlInActive(NOT_AN_IFRAME_URL)
+        break
+      case "ax-tree":
+        setStageMode("single")
+        setActiveSlot("a")
+        break
+      case "html":
+        setStageMode("single")
+        setActiveSlot("a")
+        await openFixtureInActive("https://demo.tinybrowser.invalid/", interactiveAppHtml)
+        break
+      case "profiles": {
+        setStageMode("split")
+        ensureSessionB()
+        const target = `${window.location.origin}/api/demo/hello.txt`
+        const a = sessionA
+        if (a) await mountSession(a, target, fetchPresetHtml)
+        const b = sessionB
+        if (b) await mountSession(b, target, fetchPresetHtml)
+        break
+      }
+      case "viewports":
+        setStageMode("dual")
+        setActiveSlot("a")
+        break
+      case "screenshot":
+        setStageMode("single")
+        setActiveSlot("a")
+        break
+      default: {
+        const unhandled: never = id
+        throw new Error(`unhandled lab: ${String(unhandled)}`)
+      }
+    }
+    flush()
+    fitViewportToStack()
+    renderStage()
+  }
+
+  async function boot(): Promise<void> {
+    try {
+      const [{ createTinyBrowser }, { instantiate }, wasmBrowser] = await Promise.all([
+        import("@tinybrowser/wasm"),
+        import("@tinybrowser/wasm/instantiate"),
+        import("@tinybrowser/wasm/browser"),
+      ])
+      const fetchFromPage: FetchLike = (input, init) => fetch(input, init)
+      const started = await createTinyBrowser({
+        instantiate,
+        module: (name) =>
+          wasmBrowser.loadBrowserWasmModule({ url: wasmModuleUrl(name), fetch: fetchFromPage }),
+        wasi: wasmBrowser.createBrowserWasi(),
+        transport: wasmBrowser.createProxyTransport({
+          endpoint: "/api/hop",
+          fetch: fetchFromPage,
+          onHopStart: recordHopStart,
+          onHopSettled: recordHopSettled,
+        }),
+      })
+      browser = started
+
+      await registerSiteFonts(started)
+      sessionA = openSession(started, {
+        slot: "a",
+        label: "Profile A",
+        lastSource: { kind: "url", url: LIVE_PAGE_URL },
       })
 
-      const families = await registerSiteFonts(engine)
-      const ctxA = new engine.Context()
-      const tabA = ctxA.openTab("http://tinybrowser.invalid/", "")
-      sessionA = {
-        slot: "a",
-        label: "Session A",
-        context: ctxA,
-        tab: tabA,
-        lastRgba: null,
-        lastSource: { kind: "url", url: "https://news.ycombinator.com/" },
-      }
-
-      setStatus(`ready · ${families} font ${families === 1 ? "family" : "families"} loaded`)
       setReady(true)
 
       const loadedLive = await openUrlInActive("https://news.ycombinator.com/")
       if (!loadedLive) {
         await openFixtureInActive("https://demo.tinybrowser.invalid/", interactiveAppHtml)
-        setHint("Could not reach /api/hop. Loaded lab://canvas instead.")
+        note("Could not reach /api/hop. Loaded the playground fixture instead.", "error")
       }
+      if (lab() !== DEFAULT_LAB) void selectLab(lab())
     } catch (error: unknown) {
-      setStatus("wasm bundle not built")
-      setConsoleOutput(
-        [
-          "Could not load the Wasm entry from /wasm/.",
-          "",
-          "Build the component locally with:",
-          "  cargo build -p tinybrowser-wasm --target wasm32-wasip2 --release",
-          "  cd apps/website && bun run build:wasm",
-          "",
-          `Detail: ${formatError(error)}`,
-        ].join("\n"),
-      )
+      setConsoleEntries([
+        {
+          id: 1,
+          kind: "system",
+          level: "error",
+          at: performance.now(),
+          text: ["Could not start @tinybrowser/wasm.", "", `Detail: ${formatError(error)}`].join(
+            "\n",
+          ),
+        },
+      ])
     }
   }
 
-  onCleanup(() => {
-    if (diffTimer !== null) clearTimeout(diffTimer)
-    if (hopsFrame !== null) cancelAnimationFrame(hopsFrame)
-    if (viewportFrame !== null) cancelAnimationFrame(viewportFrame)
-  })
-  queueMicrotask(() => {
+  onSettled(() => {
     void boot()
+    return () => {
+      if (diffTimer !== null) clearTimeout(diffTimer)
+      if (hopsFrame !== null) cancelAnimationFrame(hopsFrame)
+      if (viewportFrame !== null) cancelAnimationFrame(viewportFrame)
+      if (viewportResizeTimer !== null) clearTimeout(viewportResizeTimer)
+      stackResizeObserver?.disconnect()
+    }
   })
 
   const primaryHandlers = canvasHandlers("a")
   const secondaryHandlers = canvasHandlers("b")
 
-  return (
-    <>
-      <div class="page-head">
-        <h1 class="page-title">Demo</h1>
-        <p class="run-meta">{status()}</p>
+  const ctx: DemoContext = {
+    ready: () => ready(),
+    tab: () => getActiveSession()?.tab.raw ?? null,
+    sessionLabel: () => getActiveSession()?.label ?? "Profile A",
+    revision: () => revision(),
+    viewport: () => ({ width: viewportWidth(), height: viewportHeight() }),
+    highlight: (rect, label) => untrack(() => setHighlight(rect, label)),
+    overlayRefs: (items) =>
+      untrack(() => {
+        overlayRefs =
+          items === null
+            ? null
+            : items.map((item) => ({
+                rect: { x: item.rect.x, y: item.rect.y, w: item.rect.width, h: item.rect.height },
+                label: item.label,
+              }))
+        redrawOverlays(null)
+      }),
+    repaint: () => untrack(() => void renderStage()),
+    navigate: (targetUrl) => untrack(() => openUrlInActive(targetUrl)),
+    mountHtml: (targetUrl, html) => untrack(() => openFixtureInActive(targetUrl, html)),
+    clickAt: (x, y) =>
+      untrack(() => {
+        const active = getActiveSession()
+        if (active) dispatchClickAt(active, { x, y })
+      }),
+    picking: () => picking(),
+    setPicking: (on) => setPickingState(on),
+    pickHover: () => pickHover(),
+    pickCommit: () => pickCommit(),
+  }
+
+  function tabCount(id: DemoTab): string | null {
+    if (id === "console") return String(consoleEntries().length)
+    if (id === "network") return String(requestCount())
+    if (id === "storage") {
+      return String(cookies().length + localEntries().length + sessionEntries().length)
+    }
+    return null
+  }
+
+  const addressBar = () => (
+    <div class="engine-chrome">
+      <div class="demo-nav-btns" role="group" aria-label="Session history">
+        <button
+          type="button"
+          disabled={!canGoBack()}
+          title="Back"
+          aria-label="Back"
+          onClick={() => {
+            const active = getActiveSession()
+            if (active) traverseSession(active, "back")
+          }}
+        >
+          <span class="icon" aria-hidden="true" innerHTML={ArrowLeft} />
+        </button>
+        <button
+          type="button"
+          disabled={!canGoForward()}
+          title="Forward"
+          aria-label="Forward"
+          onClick={() => {
+            const active = getActiveSession()
+            if (active) traverseSession(active, "forward")
+          }}
+        >
+          <span class="icon" aria-hidden="true" innerHTML={ArrowRight} />
+        </button>
+        <button
+          type="button"
+          disabled={!ready()}
+          title="Reload"
+          aria-label="Reload"
+          onClick={reloadActive}
+        >
+          <span class="icon" aria-hidden="true" innerHTML={RotateCw} />
+        </button>
       </div>
-
-      <section class="demo-window" aria-label="Browser viewport">
-        <div class="demo-omnibox">
-          <div class="demo-nav-btns" role="group" aria-label="Session history">
-            <button
-              type="button"
-              disabled={!canGoBack()}
-              title="Back"
-              aria-label="Back"
-              onClick={() => {
-                const active = getActiveSession()
-                if (active && active.tab.back()) {
-                  pumpGeneration += 1
-                  void pumpSession(active, pumpGeneration)
-                }
-              }}
-            >
-              <svg
-                class="demo-icon"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="1.1"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                aria-hidden="true"
-              >
-                <path d="M19 12H5m6-6-6 6 6 6" />
-              </svg>
-            </button>
-            <button
-              type="button"
-              disabled={!canGoForward()}
-              title="Forward"
-              aria-label="Forward"
-              onClick={() => {
-                const active = getActiveSession()
-                if (active && active.tab.forward()) {
-                  pumpGeneration += 1
-                  void pumpSession(active, pumpGeneration)
-                }
-              }}
-            >
-              <svg
-                class="demo-icon"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="1.1"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                aria-hidden="true"
-              >
-                <path d="M5 12h14m-6-6 6 6-6 6" />
-              </svg>
-            </button>
-            <button
-              type="button"
-              disabled={!ready()}
-              title="Reload"
-              aria-label="Reload"
-              onClick={() => {
-                const active = getActiveSession()
-                if (!active) return
-                if (active.lastSource.kind === "url") {
-                  void openUrlInActive(active.lastSource.url)
-                } else {
-                  void openFixtureInActive(active.lastSource.url, active.lastSource.html)
-                }
-              }}
-            >
-              <svg
-                class="demo-icon"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="1.1"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                aria-hidden="true"
-              >
-                <path d="M20 12a8 8 0 1 1-2.34-5.66L20 8.5M20 4v4.5h-4.5" />
-              </svg>
-            </button>
-          </div>
-          <input
-            type="url"
-            placeholder="https://news.ycombinator.com/"
-            spellcheck={false}
-            aria-label="URL"
-            value={url()}
-            onInput={(e) => setUrl(e.currentTarget.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter") {
-                const target = url().trim()
-                if (target) void openUrlInActive(target)
-              }
-            }}
-          />
-          <button
-            class="demo-action"
-            type="button"
-            disabled={!ready()}
-            onClick={() => {
-              const target = url().trim()
-              if (target) void openUrlInActive(target)
-            }}
-          >
-            Go
-          </button>
-          <button
-            class="demo-action"
-            type="button"
-            aria-expanded={ariaBool(devtoolsOpen())}
-            aria-pressed={ariaBool(devtoolsOpen())}
-            aria-controls="demo-devtools"
-            onClick={() => toggleDevtools()}
-          >
-            DevTools
-          </button>
-        </div>
-
-        <div class="demo-bookmarks" role="group" aria-label="Quick URLs">
-          <button
-            type="button"
-            disabled={!ready()}
-            onClick={() => void openUrlInActive("https://news.ycombinator.com/")}
-          >
-            HN
-          </button>
-          <button
-            type="button"
-            disabled={!ready()}
-            onClick={() => void openUrlInActive("https://text.npr.org/")}
-          >
-            NPR
-          </button>
-          <button
-            type="button"
-            disabled={!ready()}
-            onClick={() => void openUrlInActive("https://example.com/")}
-          >
-            example.com
-          </button>
-          <button
-            type="button"
-            disabled={!ready()}
-            onClick={() =>
-              void openFixtureInActive("https://demo.tinybrowser.invalid/", interactiveAppHtml)
-            }
-          >
-            lab://canvas
-          </button>
-          <button
-            type="button"
-            disabled={!ready()}
-            onClick={() =>
-              void openFixtureInActive(
-                `${window.location.origin}/api/demo/hello.txt`,
-                fetchPresetHtml,
-              )
-            }
-          >
-            lab://cookies
-          </button>
-        </div>
-
-        <div class="lab-stage" data-mode={stageMode()}>
-          <div class="lab-viewport" data-active={String(activeSlot() === "a")}>
-            <div class="lab-vp-head">
-              <span class="strong">{primaryTitle()}</span>
-              <span class="muted">{primaryMeta()}</span>
-            </div>
-            <div class="lab-canvas-stack">
-              <canvas
-                ref={(el) => {
-                  canvasEl = el
-                }}
-                width={640}
-                height={VIEWPORT_HEIGHT}
-                tabindex={0}
-                title="Click, scroll, or type inside the rendered page."
-                {...primaryHandlers}
-              />
-              <canvas
-                ref={(el) => {
-                  overlayEl = el
-                }}
-                class="lab-overlay-canvas"
-                width={640}
-                height={VIEWPORT_HEIGHT}
-                aria-hidden="true"
-              />
-            </div>
-          </div>
-
-          <div
-            class="lab-viewport"
-            hidden={stageMode() === "single"}
-            data-active={String(activeSlot() === "b")}
-          >
-            <div class="lab-vp-head">
-              <span class="strong">{secondaryTitle()}</span>
-              <span class="muted">{secondaryMeta()}</span>
-            </div>
-            <div class="lab-canvas-stack">
-              <canvas
-                ref={(el) => {
-                  canvasBEl = el
-                }}
-                width={DUAL_MOBILE_WIDTH}
-                height={VIEWPORT_HEIGHT}
-                tabindex={0}
-                title="Secondary viewport / Session B"
-                {...secondaryHandlers}
-              />
-              <canvas
-                ref={(el) => {
-                  overlayBEl = el
-                }}
-                class="lab-overlay-canvas"
-                width={DUAL_MOBILE_WIDTH}
-                height={VIEWPORT_HEIGHT}
-                aria-hidden="true"
-              />
-            </div>
-          </div>
-        </div>
-      </section>
-
-      <p class="demo-hint">{hint()}</p>
-
-      <aside
-        class="lab-inspector"
-        id="demo-devtools"
-        hidden={!devtoolsOpen()}
-        aria-label="Engine inspector"
+      <input
+        class="engine-url"
+        type="url"
+        placeholder="https://news.ycombinator.com/"
+        spellcheck={false}
+        aria-label="URL"
+        value={url()}
+        onInput={(event) => setUrl(event.currentTarget.value)}
+        onKeyDown={(event) => {
+          if (event.key === "Enter") {
+            const target = url().trim()
+            if (target) void openUrlInActive(target)
+          }
+        }}
+      />
+      <button
+        class="demo-action engine-go"
+        type="button"
+        disabled={!ready()}
+        onClick={() => {
+          const target = url().trim()
+          if (target) void openUrlInActive(target)
+        }}
       >
-        <div class="lab-tabs" role="tablist">
-          {(
-            [
-              ["console", "Console"],
-              ["network", "Network"],
-              ["storage", "Storage"],
-              ["agent", "Agent"],
-              ["source", "Source"],
-              ["lab", "Lab"],
-            ] as const
-          ).map(([id, label]) => (
-            <button
-              role="tab"
-              type="button"
-              aria-selected={ariaBool(activeTab() === id)}
-              onClick={() => selectInspectorTab(id)}
-            >
-              {label}
-              <Show when={id === "network"}>
-                {" "}
-                <span class="muted">{hops().length}</span>
+        Go
+      </button>
+    </div>
+  )
+
+  return (
+    <div class="demo">
+      <LabSwitch active={lab()} onSelect={(id) => void selectLab(id)} />
+
+      <div class="demo-workspace" data-lab={lab()}>
+        <div class="demo-stage-col">
+          <Show when={lab() === "iframe"}>{addressBar()}</Show>
+
+          <div class="lab-panes" data-panes={lab() === "iframe" ? "two" : "one"}>
+            <section class="engine-pane" aria-label="tinybrowser viewport">
+              <Show when={lab() !== "iframe"}>{addressBar()}</Show>
+              <Show when={lab() === "browse"}>
+                <div class="quick-sites" role="group" aria-label="Quick sites">
+                  <For each={QUICK_SITES}>
+                    {(site) => (
+                      <button
+                        type="button"
+                        disabled={!ready()}
+                        onClick={() => void openUrlInActive(site.url)}
+                      >
+                        {site.label}
+                      </button>
+                    )}
+                  </For>
+                </div>
               </Show>
-            </button>
-          ))}
-        </div>
 
-        <div class="lab-panel" role="tabpanel" hidden={activeTab() !== "console"}>
-          <div class="demo-row">
-            <input
-              type="text"
-              spellcheck={false}
-              aria-label="JavaScript expression"
-              value={evalSource()}
-              onInput={(e) => setEvalSource(e.currentTarget.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") runEval()
-              }}
-            />
-            <button class="demo-action" type="button" disabled={!ready()} onClick={() => runEval()}>
-              Run
-            </button>
-          </div>
-          <div class="lab-chips">
-            <button
-              type="button"
-              disabled={!ready()}
-              onClick={() => runEval(HIGHLIGHT_SCRIPT, "highlight")}
-            >
-              Highlight
-            </button>
-            <button
-              type="button"
-              disabled={!ready()}
-              onClick={() => runEval(DARK_CSS_SCRIPT, "dark-css")}
-            >
-              Dark CSS
-            </button>
-            <button
-              type="button"
-              disabled={!ready()}
-              onClick={() => runEval(LINKS_SCRIPT, "links")}
-            >
-              Links
-            </button>
-            <button type="button" disabled={!ready()} onClick={runBoundedInfiniteLoopTest}>
-              {"while(true){}"}
-            </button>
-            <button type="button" disabled={!ready()} onClick={runMultiTabBenchmark}>
-              Spawn 8 tabs
-            </button>
-          </div>
-          <pre class="demo-pre lab-pre-tall">{consoleOutput()}</pre>
-        </div>
-
-        <div class="lab-panel" role="tabpanel" hidden={activeTab() !== "network"}>
-          <p class="lab-note">
-            {hops().length} {hops().length === 1 ? "request" : "requests"} via /api/hop
-          </p>
-          <div class="lab-hops-list">
-            <For each={hops()} fallback={<p class="muted">No requests yet.</p>}>
-              {(entry) => (
-                <details class="lab-hop-item">
-                  <summary>{formatHopSummary(entry)}</summary>
-                  <Show when={entry.record}>
-                    {(rec) => <pre class="lab-hop-detail">{formatHopDetail(rec())}</pre>}
-                  </Show>
-                </details>
-              )}
-            </For>
-          </div>
-          <details class="lab-chaos-details">
-            <summary>Network chaos</summary>
-            <div class="lab-chaos" aria-label="Network chaos controls">
-              <button
-                type="button"
-                disabled={!ready()}
-                aria-pressed={ariaBool(chaos().offline)}
-                onClick={() => toggleChaos("offline")}
-              >
-                Offline
-              </button>
-              <button
-                type="button"
-                disabled={!ready()}
-                aria-pressed={ariaBool(chaos().latencyMs > 0)}
-                onClick={cycleLatency}
-              >
-                Latency: {chaos().latencyMs}ms
-              </button>
-              <button
-                type="button"
-                disabled={!ready()}
-                aria-pressed={ariaBool(chaos().blockCss)}
-                onClick={() => toggleChaos("blockCss")}
-              >
-                Block CSS
-              </button>
-              <button
-                type="button"
-                disabled={!ready()}
-                aria-pressed={ariaBool(chaos().blockJs)}
-                onClick={() => toggleChaos("blockJs")}
-              >
-                Block JS
-              </button>
-              <button
-                type="button"
-                disabled={!ready()}
-                aria-pressed={ariaBool(chaos().blockImages)}
-                onClick={() => toggleChaos("blockImages")}
-              >
-                Block Img
-              </button>
-              <button
-                type="button"
-                disabled={!ready()}
-                aria-pressed={ariaBool(chaos().stripCors)}
-                onClick={() => toggleChaos("stripCors")}
-              >
-                Strip CORS
-              </button>
-              <button
-                type="button"
-                disabled={!ready()}
-                aria-pressed={ariaBool(chaos().force500)}
-                onClick={() => toggleChaos("force500")}
-              >
-                Force 500
-              </button>
-            </div>
-          </details>
-        </div>
-
-        <div class="lab-panel" role="tabpanel" hidden={activeTab() !== "storage"}>
-          <div class="lab-storage-bar">
-            <span class="strong">{storageLabel()}</span>
-            <button
-              type="button"
-              disabled={!ready()}
-              onClick={() => {
-                const active = getActiveSession()
-                if (!active) return
-                const currentUrl = safeRead(() => active.tab.url())
-                const targetUrl =
-                  currentUrl.startsWith("http://") || currentUrl.startsWith("https://")
-                    ? currentUrl
-                    : `${window.location.origin}/`
-                const token = Math.random().toString(36).slice(2, 8)
-                active.context.setCookie(targetUrl, `lab_secret=${token}; Path=/; HttpOnly`)
-                refreshStorageView()
-                setHint(
-                  `Injected HttpOnly cookie lab_secret=${token} into ${active.label}'s Rust jar.`,
-                )
-              }}
-            >
-              + HttpOnly cookie
-            </button>
-            <button
-              type="button"
-              disabled={!ready()}
-              onClick={() => {
-                const active = getActiveSession()
-                if (!active) return
-                const currentUrl = safeRead(() => active.tab.url())
-                active.context.clearCookies()
-                active.context.clearLocalStorage(currentUrl)
-                active.tab.clearSessionStorage(currentUrl)
-                refreshStorageView()
-              }}
-            >
-              Clear all
-            </button>
-            <button type="button" disabled={!ready()} onClick={refreshStorageView}>
-              Refresh
-            </button>
-          </div>
-          <div class="lab-storage-body">
-            <div class="lab-storage-section">
-              <h3>Cookies ({cookies().length}) — Rust jar including HttpOnly</h3>
-              <For each={cookies()} fallback={<p class="muted">(empty cookie jar)</p>}>
-                {(cookie) => (
-                  <div class="lab-cookie-row">
-                    <span>
-                      {cookie.name}={cookie.value}
-                    </span>
-                    <Show when={cookie.httpOnly}>
-                      <span class="lab-pill">HttpOnly</span>
-                    </Show>
-                    <Show when={cookie.secure}>
-                      <span class="lab-pill">Secure</span>
-                    </Show>
-                    <span class="muted">
-                      {cookie.domain}
-                      {cookie.path} · SameSite={cookie.sameSite}
-                    </span>
+              <div class="lab-stage" data-mode={stageMode()}>
+                <div class="lab-viewport" data-active={String(activeSlotSignal() === "a")}>
+                  <div class="lab-vp-head">
+                    <span class="strong">{primaryTitle()}</span>
                   </div>
-                )}
-              </For>
-            </div>
-            <div class="lab-storage-section">
-              <h3>localStorage ({localEntries().length})</h3>
-              <For each={localEntries()} fallback={<p class="muted">(empty)</p>}>
-                {(entry) => (
-                  <div class="lab-cookie-row">
-                    {entry.key} = {entry.value}
+                  <div
+                    class="lab-canvas-stack"
+                    ref={(el) => {
+                      stackEl = el
+                      stackResizeObserver?.disconnect()
+                      stackResizeObserver =
+                        typeof ResizeObserver === "undefined"
+                          ? null
+                          : new ResizeObserver(() => scheduleStackFit())
+                      stackResizeObserver?.observe(el)
+                    }}
+                  >
+                    <canvas
+                      ref={(el) => {
+                        canvasEl = el
+                      }}
+                      width={viewportWidth()}
+                      height={viewportHeight()}
+                      tabindex={0}
+                      title="Click, scroll, or type inside the rendered page."
+                      data-picking={String(picking())}
+                      {...primaryHandlers}
+                    />
+                    <canvas
+                      ref={(el) => {
+                        overlayEl = el
+                      }}
+                      class="lab-overlay-canvas"
+                      width={viewportWidth()}
+                      height={viewportHeight()}
+                      aria-hidden="true"
+                    />
                   </div>
-                )}
-              </For>
-            </div>
-            <div class="lab-storage-section">
-              <h3>sessionStorage ({sessionEntries().length})</h3>
-              <For each={sessionEntries()} fallback={<p class="muted">(empty)</p>}>
-                {(entry) => (
-                  <div class="lab-cookie-row">
-                    {entry.key} = {entry.value}
+                </div>
+
+                <div class="lab-viewport" hidden={stageMode() === "single"}>
+                  <div class="lab-vp-head">
+                    <span class="strong">{secondaryTitle()}</span>
                   </div>
-                )}
-              </For>
-            </div>
+                  <div class="lab-canvas-stack">
+                    <canvas
+                      ref={(el) => {
+                        canvasBEl = el
+                      }}
+                      width={DUAL_MOBILE_WIDTH}
+                      height={viewportHeight()}
+                      tabindex={0}
+                      title="Secondary viewport"
+                      data-picking={String(picking())}
+                      {...secondaryHandlers}
+                    />
+                    <canvas
+                      ref={(el) => {
+                        overlayBEl = el
+                      }}
+                      class="lab-overlay-canvas"
+                      width={DUAL_MOBILE_WIDTH}
+                      height={viewportHeight()}
+                      aria-hidden="true"
+                    />
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <Show when={lab() === "iframe"}>
+              <NotAnIframe ctx={ctx} />
+            </Show>
           </div>
+
+          <Show when={lab() === "html"}>
+            <div class="lab-body">
+              <div class="lab-body-head">
+                <button class="demo-action" type="button" disabled={!ready()} onClick={readLiveDom}>
+                  Read live DOM
+                </button>
+                <button
+                  class="demo-action"
+                  type="button"
+                  disabled={!ready()}
+                  onClick={mountEditorHtml}
+                >
+                  Mount HTML
+                </button>
+              </div>
+              <textarea
+                class="lab-textarea"
+                rows={8}
+                spellcheck={false}
+                aria-label="HTML source"
+                value={sourceHtml()}
+                onInput={(event) => setSourceHtml(event.currentTarget.value)}
+              />
+            </div>
+          </Show>
+
+          <Show when={lab() === "profiles"}>
+            <div class="lab-body">
+              <div class="lab-body-head">
+                <button
+                  class="demo-action"
+                  type="button"
+                  disabled={!ready()}
+                  onClick={() => void reloadBothSessions()}
+                >
+                  Reload both
+                </button>
+                <button
+                  class="demo-action"
+                  type="button"
+                  disabled={!ready()}
+                  onClick={refreshStorageView}
+                >
+                  Refresh storage
+                </button>
+              </div>
+            </div>
+          </Show>
+
+          <Show when={lab() === "screenshot"}>
+            <ScreenshotLab ctx={ctx} />
+          </Show>
         </div>
 
-        <div class="lab-panel" role="tabpanel" hidden={activeTab() !== "agent"}>
-          <div class="lab-storage-bar">
-            <span class="strong">
-              {marks().length} interactive {marks().length === 1 ? "mark" : "marks"}
-            </span>
-            <button type="button" disabled={!ready()} onClick={refreshAgentMarks}>
-              Scan page
-            </button>
-          </div>
-          <div class="lab-marks-list">
-            <For
-              each={marks()}
-              fallback={<p class="muted">No visible interactive elements in viewport.</p>}
-            >
-              {(mark) => (
+        <aside class="demo-devtools" id="demo-devtools" aria-label="DevTools">
+          <div class="devtools-tabs" role="tablist" aria-label="DevTools tabs">
+            <For each={DEVTOOLS_TABS}>
+              {(tab) => (
                 <button
                   type="button"
-                  class="lab-mark-row"
-                  onMouseEnter={() => {
-                    hoverMarkIndex = mark.index
-                    redrawPrimaryOverlay(null)
-                  }}
-                  onMouseLeave={() => {
-                    hoverMarkIndex = null
-                    redrawPrimaryOverlay(null)
-                  }}
-                  onClick={() => {
-                    const active = getActiveSession()
-                    if (!active) return
-                    dispatchClickAt(
-                      active,
-                      { x: mark.rect.x + mark.rect.w / 2, y: mark.rect.y + mark.rect.h / 2 },
-                      `agent clicked [${mark.index}] ${mark.label}`,
-                    )
-                  }}
+                  role="tab"
+                  aria-selected={ariaBool(activeTabSignal() === tab.id)}
+                  onClick={() => selectTab(tab.id)}
                 >
-                  [{mark.index}] &lt;{mark.tag}&gt; {mark.label}
+                  {tab.label}
+                  <Show when={tabCount(tab.id)}>
+                    {(count) => <span class="devtools-count">{count()}</span>}
+                  </Show>
                 </button>
               )}
             </For>
           </div>
-          <pre class="demo-pre demo-pre-sm">{agentText()}</pre>
-        </div>
 
-        <div class="lab-panel" role="tabpanel" hidden={activeTab() !== "source"}>
-          <div class="lab-storage-bar">
-            <button
-              type="button"
-              disabled={!ready()}
-              onClick={() => {
-                const active = getActiveSession()
-                if (!active) return
-                setSourceHtml(safeRead(() => active.tab.eval("document.documentElement.outerHTML")))
-              }}
-            >
-              Read live DOM
-            </button>
-            <button
-              type="button"
-              disabled={!ready()}
-              onClick={() => {
-                void openFixtureInActive(
-                  `${window.location.origin}/api/demo/hello.txt`,
-                  sourceHtml(),
-                )
-              }}
-            >
-              Mount HTML
-            </button>
-          </div>
-          <textarea
-            class="lab-textarea"
-            rows={16}
-            spellcheck={false}
-            value={sourceHtml()}
-            onInput={(e) => setSourceHtml(e.currentTarget.value)}
-          />
-        </div>
-
-        <div class="lab-panel" role="tabpanel" hidden={activeTab() !== "lab"}>
-          <div class="lab-control-row">
-            <span class="lab-row-label">Layout</span>
-            <div class="lab-group" role="group" aria-label="Layout">
-              <button
-                type="button"
-                disabled={!ready()}
-                aria-pressed={ariaBool(stageMode() === "single")}
-                onClick={() => changeStageMode("single")}
-              >
-                One tab
-              </button>
-              <button
-                type="button"
-                disabled={!ready()}
-                aria-pressed={ariaBool(stageMode() === "dual")}
-                onClick={() => changeStageMode("dual")}
-              >
-                Desktop + mobile
-              </button>
-              <button
-                type="button"
-                disabled={!ready()}
-                aria-pressed={ariaBool(stageMode() === "split")}
-                onClick={() => changeStageMode("split")}
-              >
-                Two sessions
-              </button>
+          <div class="devtools-body">
+            <div class="devtools-panel" role="tabpanel" hidden={activeTabSignal() !== "elements"}>
+              <ElementsPanel ctx={ctx} active={() => activeTabSignal() === "elements"} />
             </div>
-          </div>
 
-          <div class="lab-control-row">
-            <span class="lab-row-label">Overlays</span>
-            <div class="lab-group" role="group" aria-label="Overlays">
-              <button
-                type="button"
-                disabled={!ready()}
-                aria-pressed={ariaBool(inspectEnabled())}
-                onClick={() => {
-                  const next = !inspectEnabled()
-                  setInspectEnabled(next)
-                  if (!next) pinnedInspect = null
-                  redrawPrimaryOverlay(null)
-                  setHint(
-                    next
-                      ? "Inspect mode on: hover the rendered frame to hit-test Blitz layout; click to pin."
-                      : "Inspect mode off: clicks dispatch to the page.",
-                  )
-                }}
-              >
-                Element inspector
-              </button>
-              <button
-                type="button"
-                disabled={!ready()}
-                aria-pressed={ariaBool(marksEnabled())}
-                onClick={() => {
-                  const next = !marksEnabled()
-                  setMarksEnabled(next)
-                  if (next) refreshAgentMarks()
-                  else redrawPrimaryOverlay(null)
-                }}
-              >
-                Agent marks
-              </button>
-              <button
-                type="button"
-                disabled={!ready()}
-                aria-pressed={ariaBool(paintDiffEnabled())}
-                onClick={() => {
-                  const next = !paintDiffEnabled()
-                  setPaintDiffEnabled(next)
-                  if (!next && sessionA !== null) sessionA.lastRgba = null
-                  setHint(
-                    next
-                      ? "Paint diff on: changed pixels flash on every re-render."
-                      : "Paint diff off.",
-                  )
-                }}
-              >
-                Paint diff
-              </button>
-            </div>
-          </div>
-
-          <div class="lab-control-row">
-            <label class="lab-row-label" for="vp-width">
-              Viewport
-            </label>
-            <div class="lab-group lab-vp-controls" role="group" aria-label="Viewport size">
-              <input
-                id="vp-width"
-                type="range"
-                min={320}
-                max={880}
-                step={20}
-                value={viewportWidth()}
-                disabled={!ready()}
-                aria-label="Viewport width"
-                onInput={(e) => {
-                  scheduleViewportRender(Number.parseInt(e.currentTarget.value, 10))
-                }}
+            <div
+              class="devtools-panel devtools-panel-pad"
+              role="tabpanel"
+              hidden={activeTabSignal() !== "console"}
+            >
+              <ConsolePanel
+                ready={ready()}
+                entries={consoleEntries()}
+                evalSource={evalSource()}
+                onEvalSource={setEvalSource}
+                onRun={runEval}
+                onBoundedLoop={runBoundedInfiniteLoopTest}
+                onBenchmark={runMultiTabBenchmark}
               />
-              <span class="demo-label">
-                {viewportWidth()}×{VIEWPORT_HEIGHT}
-              </span>
-              <button
-                type="button"
-                disabled={!ready()}
-                onClick={() => {
-                  const active = getActiveSession()
-                  if (!active) return
-                  dispatchInputTo(
-                    active,
-                    {
-                      tag: "wheel",
-                      val: {
-                        x: viewportWidth() / 2,
-                        y: VIEWPORT_HEIGHT / 2,
-                        deltaX: 0,
-                        deltaY: -240,
-                      },
-                    },
-                    "scroll up",
-                  )
-                }}
-              >
-                Scroll up
-              </button>
-              <button
-                type="button"
-                disabled={!ready()}
-                onClick={() => {
-                  const active = getActiveSession()
-                  if (!active) return
-                  dispatchInputTo(
-                    active,
-                    {
-                      tag: "wheel",
-                      val: {
-                        x: viewportWidth() / 2,
-                        y: VIEWPORT_HEIGHT / 2,
-                        deltaX: 0,
-                        deltaY: 240,
-                      },
-                    },
-                    "scroll down",
-                  )
-                }}
-              >
-                Scroll down
-              </button>
+            </div>
+
+            <div
+              class="devtools-panel devtools-panel-pad"
+              role="tabpanel"
+              hidden={activeTabSignal() !== "network"}
+            >
+              <NetworkPanel hops={hops()} />
+            </div>
+
+            <div
+              class="devtools-panel devtools-panel-pad"
+              role="tabpanel"
+              hidden={activeTabSignal() !== "storage"}
+            >
+              <StoragePanel
+                ready={ready()}
+                cookies={cookies()}
+                localEntries={localEntries()}
+                sessionEntries={sessionEntries()}
+                onInjectCookie={injectCookie}
+                onClear={clearStorage}
+                onRefresh={refreshStorageView}
+              />
+            </div>
+
+            <div
+              class="devtools-panel devtools-panel-pad"
+              role="tabpanel"
+              hidden={activeTabSignal() !== "accessibility"}
+            >
+              <AgentPanel
+                ctx={ctx}
+                active={() => activeTabSignal() === "accessibility"}
+                showRefs={() => lab() === "ax-tree"}
+              />
+            </div>
+
+            <div
+              class="devtools-panel devtools-panel-pad"
+              role="tabpanel"
+              hidden={activeTabSignal() !== "settings"}
+            >
+              <SettingsPanel
+                ready={ready()}
+                viewportWidth={viewportWidth()}
+                viewportHeight={viewportHeight()}
+                onViewportWidth={scheduleViewportRender}
+                onScroll={scrollViewport}
+                inspectEnabled={inspectEnabled()}
+                onInspect={toggleInspect}
+                paintDiffEnabled={paintDiffEnabled()}
+                onPaintDiff={togglePaintDiff}
+                loopPaused={loopPaused()}
+                onLoop={toggleLoopPaused}
+                onStep={stepOnce}
+                uaPreset={uaPreset()}
+                onUserAgent={applyUserAgent}
+              />
             </div>
           </div>
-
-          <div class="lab-control-row">
-            <span class="lab-row-label">Event loop</span>
-            <div class="lab-group" role="group" aria-label="Event loop">
-              <button
-                type="button"
-                disabled={!ready()}
-                aria-pressed={ariaBool(loopPaused())}
-                onClick={toggleLoopPaused}
-              >
-                {loopPaused() ? "Paused" : "Running"}
-              </button>
-              <button type="button" disabled={!ready()} onClick={stepOnce}>
-                Step 1 tick
-              </button>
-            </div>
-          </div>
-
-          <div class="lab-control-row">
-            <span class="lab-row-label">User agent</span>
-            <div class="lab-group" role="group" aria-label="User agent">
-              <button
-                type="button"
-                disabled={!ready()}
-                aria-pressed={ariaBool(uaPreset() === "tinybrowser")}
-                onClick={() => applyUserAgent("tinybrowser")}
-              >
-                tinybrowser
-              </button>
-              <button
-                type="button"
-                disabled={!ready()}
-                aria-pressed={ariaBool(uaPreset() === "chrome")}
-                onClick={() => applyUserAgent("chrome")}
-              >
-                Chrome
-              </button>
-            </div>
-          </div>
-        </div>
-      </aside>
-
-      <details class="demo-how">
-        <summary>How this works</summary>
-        <p>
-          This page runs tinybrowser compiled to WebAssembly right in your tab. It parses HTML, lays
-          out CSS, runs JS in QuickJS-ng, and paints RGBA pixels onto the canvas above.
-        </p>
-        <p>
-          It's not an iframe. Pages with <code>X-Frame-Options</code> or{" "}
-          <code>frame-ancestors</code> still load. Since browser tabs can't open raw TCP sockets,
-          HTTP requests go through <code>/api/hop</code>.
-        </p>
-      </details>
-    </>
+        </aside>
+      </div>
+    </div>
   )
 }

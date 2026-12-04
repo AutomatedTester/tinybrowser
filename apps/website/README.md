@@ -1,18 +1,16 @@
 # Website
 
-The public site has the home page (`/`), the embedded Wasm demo (`/demo`), the
-WPT dashboard (`/wpt`), and the Cloudflare Worker (`/api/hop`, `/api/demo/*`).
-It uses Astro and plain CSS, with no client framework. Every page renders at
-build time. The home page carries the install instructions and the Wasm
-quickstart. There is no separate docs route.
+The public site has the home page (`/`), the WPT dashboard (`/wpt`), and the
+Cloudflare Worker (`/api/hop`, `/api/demo/*`). The home page opens with the
+embedded Wasm demo (`src/demo/DemoApp.tsx`), a Solid island hydrated through
+`@astrojs/solid-js`. The demo runs the published `@tinybrowser/wasm` release
+pinned in `package.json` (an npm tarball URL, so Bun does not link the
+`packages/wasm` workspace), and `src/demo/wasm-assets.ts` hands Vite its core
+modules. The page then carries the install instructions and the Wasm
+quickstart. Every page renders at build time, and `/demo` redirects to `/`.
+There is no separate docs route.
 
-From the repository root, build the Wasm component:
-
-```sh
-cargo build -p tinybrowser-wasm --target wasm32-wasip2 --release
-```
-
-Then install at the repository root and build from `apps/website/`:
+Install at the repository root and build from `apps/website/`:
 
 ```sh
 bun install
@@ -24,8 +22,7 @@ WPT_RESULTS_DIR=../../wpt-results bun run build
 [`tinybrowser-dev/tinybrowser-wpt-results`](https://github.com/tinybrowser-dev/tinybrowser-wpt-results).
 When no local checkout exists, `sync:wpt-results` fetches the published JSON
 files from GitHub, or falls back to the dashboard's empty state when offline.
-Without a compiled `tinybrowser_wasm.wasm`, `build:wasm` skips transpiling and
-`/demo` shows build instructions.
+To show a new engine, bump the `@tinybrowser/wasm` pin after a release.
 
 ## Local dev
 
@@ -33,11 +30,10 @@ Without a compiled `tinybrowser_wasm.wasm`, `build:wasm` skips transpiling and
 bun run dev
 ```
 
-`bun run dev` syncs WPT data, builds the Wasm assets into `public/wasm/`, and
-starts `alchemy dev` (`Cloudflare.Website.Astro`) on `:4321`. Astro pages hot
+`bun run dev` syncs WPT data and starts `alchemy dev` (`Cloudflare.Website.Astro`) on `:4321`. Astro pages hot
 reload, and the `/api/*` routes (`/api/hop`, `/api/demo/*`) execute inside a
-local `workerd` runtime. `/demo` therefore gets live HTTP hops and cookies
-alongside page edits.
+local `workerd` runtime. The home page demo therefore gets live HTTP hops and
+cookies alongside page edits.
 
 ## Checks
 
@@ -49,20 +45,14 @@ bun run check
 `.github/workflows/website.yml` runs `bun run check` too, then Alchemy builds
 Astro with its Cloudflare adapter and deploys the Worker and static assets.
 
-| Script             | What it does                                                      |
-| ------------------ | ----------------------------------------------------------------- |
-| `contrast`         | validates the token pairs in `src/styles/themes.css`              |
-| `typecheck`        | `astro sync` + `tsc --noEmit`                                     |
-| `lint`             | oxlint                                                            |
-| `format`           | oxfmt in check mode. `format:fix` writes                          |
-| `sync:wpt-results` | copies or fetches WPT results into `public/wpt/data`              |
-| `build:wasm`       | optimizes, transpiles, and bundles Wasm assets into `public/wasm` |
-| `build`            | syncs WPT results and builds Wasm assets into `public/`           |
-
-`build:wasm` runs Binaryen `-O2` by default (about a minute). Set
-`WASM_OPT_LEVEL=none` while you iterate, or `WASM_OPT_LEVEL=-Oz` to trade speed
-for a smaller core. The emitted filenames are content-hashed and described by
-`public/wasm/manifest.json`, so the site caches `/wasm/*` as immutable.
+| Script             | What it does                                         |
+| ------------------ | ---------------------------------------------------- |
+| `contrast`         | validates the token pairs in `src/styles/themes.css` |
+| `typecheck`        | `astro sync` + `tsc --noEmit`                        |
+| `lint`             | oxlint                                               |
+| `format`           | oxfmt in check mode. `format:fix` writes             |
+| `sync:wpt-results` | copies or fetches WPT results into `public/wpt/data` |
+| `build`            | syncs WPT results into `public/`                     |
 
 `@/` is the only path alias. It points at `src/`. Everything else is a relative
 import.
@@ -99,9 +89,8 @@ with runner load.
 
 `.github/workflows/website.yml` deploys with
 `bunx alchemy deploy --stage prod --yes` on pushes that touch `apps/website/**`.
-It also deploys on the completion of a `CI` or `Release` run (which may have
-published new WPT data or a new `wasm32-wasip2` artifact), and on
-`workflow_dispatch`. The stack in `alchemy.run.ts` is a Cloudflare Worker with
+It also deploys on the completion of a `CI` run on `main` (which may have
+published new WPT data) and on `workflow_dispatch`. The stack in `alchemy.run.ts` is a Cloudflare Worker with
 static assets, served at `tinybrowser.ericc.ch`.
 
 The workflow needs `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` as repo

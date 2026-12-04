@@ -1,11 +1,12 @@
-# The public site: the home page, /demo, and the WPT dashboard at /wpt.
+# The public site: the home page with the Wasm demo and the WPT dashboard at
+# /wpt. The demo runs the @tinybrowser/wasm release pinned in
+# apps/website/package.json, so a new engine reaches the site by bumping that
+# pin, not by a Release run.
 #
 # Triggers:
 #
-#   push          the website changed; rebuild with the latest release wasm and
-#                 published WPT data.
-#   workflow_run  CI finished on main (may have published new WPT results) or
-#                 Release finished (published a new wasm32-wasip2 artifact).
+#   push          the website changed; rebuild with the published WPT data.
+#   workflow_run  CI finished on main and may have published new WPT results.
 #
 # Deploy goes through Alchemy (`Cloudflare.Website.Astro`), which runs the
 # Astro build and uploads the Worker + static assets to Cloudflare. The stack
@@ -21,7 +22,7 @@ on:
       - "packages/wasm/src/hop-wire.ts"
       - ".github/workflows/website.yml"
   workflow_run:
-    workflows: [CI, Release]
+    workflows: [CI]
     types: [completed]
   workflow_dispatch:
 
@@ -38,28 +39,14 @@ jobs:
     if: >-
       github.event_name != 'workflow_run' ||
       (github.event.workflow_run.conclusion == 'success' &&
-       (github.event.workflow_run.name == 'Release' || github.event.workflow_run.head_branch == 'main'))
+       github.event.workflow_run.head_branch == 'main')
     runs-on: ubuntu-latest
     env:
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
       CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
       WPT_RESULTS_DIR: ${{ github.workspace }}/wpt-results
-      TINYBROWSER_WASM_PATH: ${{ github.workspace }}/wasm-release/tinybrowser.wasm
     steps:
       - uses: actions/checkout@v7
-
-      - name: Download latest wasm release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          mkdir -p wasm-release
-          gh release download --repo "${{ github.repository }}" \
-            --pattern 'tinybrowser-*-wasm32-wasip2.tar.gz' \
-            --dir wasm-release
-          tar -xzf wasm-release/tinybrowser-*-wasm32-wasip2.tar.gz \
-            -C wasm-release --strip-components=1
-          ls -lh wasm-release/tinybrowser.wasm
 
       # The published history. A missing record is not an error: the site
       # renders its empty state and the first WPT run fills it in.

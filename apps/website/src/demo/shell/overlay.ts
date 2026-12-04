@@ -1,0 +1,53 @@
+import type { DomRect } from "@tinybrowser/wasm"
+
+/**
+ * Overlay boxes are drawn in canvas pixels. The canvases are sized to the
+ * engine viewport (one backing pixel per CSS pixel of the page), so a rect from
+ * `RawTab.nodeBox` maps straight onto them. Ink comes from the theme tokens so
+ * the overlay follows light and dark mode.
+ */
+function themeInk(canvas: HTMLCanvasElement): { ink: string; paper: string } {
+  const style = getComputedStyle(canvas)
+  const ink = style.getPropertyValue("--fg-0").trim()
+  const paper = style.getPropertyValue("--bg-0").trim()
+  return { ink: ink === "" ? "#111111" : ink, paper: paper === "" ? "#fcfcfc" : paper }
+}
+
+export function drawHighlightBox(
+  canvas: HTMLCanvasElement,
+  options: { rect: DomRect; label?: string; dashed?: boolean },
+): void {
+  const { rect, label, dashed = false } = options
+  const ctx = canvas.getContext("2d")
+  if (!ctx) return
+  const { ink, paper } = themeInk(canvas)
+  const x = Math.min(rect.x, rect.x + rect.width)
+  const y = Math.min(rect.y, rect.y + rect.height)
+  const w = Math.abs(rect.width)
+  const h = Math.abs(rect.height)
+
+  ctx.save()
+  ctx.globalAlpha = 0.08
+  ctx.fillStyle = ink
+  ctx.fillRect(x, y, w, h)
+  ctx.globalAlpha = 1
+  ctx.strokeStyle = ink
+  ctx.lineWidth = 1.5
+  if (dashed) ctx.setLineDash([4, 3])
+  ctx.strokeRect(x + 0.75, y + 0.75, Math.max(0, w - 1.5), Math.max(0, h - 1.5))
+
+  if (label !== undefined && label !== "") {
+    ctx.font = "600 11px ui-monospace, SFMono-Regular, Menlo, monospace"
+    const padX = 6
+    const boxH = 18
+    const boxW = Math.min(canvas.width - 8, ctx.measureText(label).width + padX * 2)
+    const tipX = Math.max(4, Math.min(x, canvas.width - boxW - 4))
+    const tipY = y >= boxH + 6 ? y - boxH - 4 : Math.min(canvas.height - boxH - 4, y + h + 4)
+    ctx.fillStyle = ink
+    ctx.fillRect(tipX, tipY, boxW, boxH)
+    ctx.fillStyle = paper
+    ctx.textBaseline = "middle"
+    ctx.fillText(label, tipX + padX, tipY + boxH / 2, boxW - padX * 2)
+  }
+  ctx.restore()
+}
