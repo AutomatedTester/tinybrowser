@@ -31,7 +31,7 @@ pub(crate) async fn new(state: &Arc<BidiState>, params: &Value) -> BidiResult {
         .await
         .map_err(BidiError::session_not_created)?;
     *state.session_id.lock().await = Some(id.clone());
-    state.attach_all_existing_tabs().await;
+    state.attach_all_existing_tabs();
     Ok(json!({
         "sessionId": id,
         "capabilities": capabilities,
@@ -76,7 +76,7 @@ pub(crate) async fn subscribe(state: &Arc<BidiState>, params: &Value) -> BidiRes
         contexts.as_deref(),
         user_contexts.as_deref(),
     );
-    state.attach_all_existing_tabs().await;
+    state.attach_all_existing_tabs();
     if subscribes_log {
         let mut buf = state.log_buffer.lock().await;
         let mut remaining = std::collections::VecDeque::new();

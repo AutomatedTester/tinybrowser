@@ -1,0 +1,265 @@
+// https://w3c.github.io/webdriver/#protocol
+// https://w3c.github.io/webdriver-bidi/#transport
+
+use std::io::{self, Read as _};
+use std::net::{SocketAddr, TcpListener};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::UNIX_EPOCH;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use browser::BrowserHandle;
+use futures_util::{SinkExt as _, StreamExt as _};
+use http::{HeaderValue, Method, StatusCode, header};
+use serde_json::json;
+use server::ws::{WebSocket, WsMessage};
+use server::{Request, Response, Shutdown};
+
+use crate::core::{Core, Endpoint, UploadFuture, Uploads};
+
+const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+const MAX_UPLOAD_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+struct NativeEndpoint {
+    bound: Option<SocketAddr>,
+}
+
+impl Endpoint for NativeEndpoint {
+    fn web_socket_url(&self, session_id: &str) -> Option<String> {
+        self.bound
+            .map(|addr| format!("ws://{addr}/session/{session_id}"))
+    }
+}
+
+struct NativeUploads;
+
+impl Uploads for NativeUploads {
+    fn read(&self, paths: Vec<String>) -> UploadFuture {
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                let mut files = Vec::with_capacity(paths.len());
+                for path in paths {
+                    let metadata = std::fs::metadata(&path)
+                        .map_err(|_| "file path does not exist".to_owned())?;
+                    if !metadata.is_file() {
+                        return Err("file path is not a file".to_owned());
+                    }
+                    let file = std::fs::File::open(&path)
+                        .map_err(|_| "file path cannot be read".to_owned())?;
+                    let mut bytes = Vec::new();
+                    file.take(MAX_UPLOAD_FILE_BYTES + 1)
+                        .read_to_end(&mut bytes)
+                        .map_err(|_| "file path cannot be read".to_owned())?;
+                    if bytes.len() as u64 > MAX_UPLOAD_FILE_BYTES {
+                        return Err("file exceeds maximum upload size".to_owned());
+                    }
+                    let name = Path::new(&path)
+                        .file_name()
+                        .map_or_else(|| path.clone(), |name| name.to_string_lossy().into_owned());
+                    let last_modified = metadata
+                        .modified()
+                        .ok()
+                        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                        .map_or(0, |duration| {
+                            u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+                        });
+                    files.push(json!({
+                        "name": name,
+                        "path": path,
+                        "data": BASE64_STANDARD.encode(&bytes),
+                        "type": "",
+                        "lastModified": last_modified,
+                    }));
+                }
+                Ok(files)
+            })
+            .await
+            .map_err(|err| format!("upload reader failed: {err}"))?
+        })
+    }
+}
+
+#[derive(Clone)]
+pub struct Router {
+    core: Arc<Core>,
+    shutdown: Shutdown,
+}
+
+impl Router {
+    #[must_use]
+    pub fn new(browser: BrowserHandle) -> Self {
+        Self::with_endpoint(browser, None, Shutdown::new())
+    }
+
+    #[must_use]
+    pub fn with_endpoint(
+        browser: BrowserHandle,
+        bound: impl Into<Option<SocketAddr>>,
+        shutdown: Shutdown,
+    ) -> Self {
+        let endpoint = Arc::new(NativeEndpoint {
+            bound: bound.into(),
+        });
+        Self {
+            core: Arc::new(Core::new(browser, endpoint, Arc::new(NativeUploads))),
+            shutdown,
+        }
+    }
+
+    pub async fn handle(&self, request: Request) -> Response {
+        serve_request(request, Arc::clone(&self.core), self.shutdown.clone()).await
+    }
+}
+
+pub async fn serve(listener: &TcpListener, browser: &BrowserHandle) -> io::Result<()> {
+    let bound = listener.local_addr().ok();
+    let shutdown = Shutdown::new();
+    let router = Router::with_endpoint(browser.clone(), bound, shutdown.clone());
+    server::serve(listener, shutdown, router, |request, router| async move {
+        router.handle(request).await
+    })
+    .await
+}
+
+async fn serve_request(request: Request, core: Arc<Core>, shutdown: Shutdown) -> Response {
+    if !server::is_loopback_host(&request) {
+        return with_no_cache(server::text(
+            StatusCode::FORBIDDEN,
+            "non-loopback Host header rejected",
+        ));
+    }
+    if server::has_origin(&request) {
+        return with_no_cache(server::text(
+            StatusCode::FORBIDDEN,
+            "Origin header rejected",
+        ));
+    }
+    if server::has_browser_fetch_metadata(&request) {
+        return with_no_cache(server::text(
+            StatusCode::FORBIDDEN,
+            "Sec-Fetch-* header rejected",
+        ));
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#transport
+    if server::ws::is_upgrade_request(&request) {
+        let path = request.uri().path().to_owned();
+        let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+        let initial_session = match segments.as_slice() {
+            ["session"] => None,
+            ["session", session_id] => Some((*session_id).to_owned()),
+            _ => {
+                return with_no_cache(server::text(
+                    StatusCode::NOT_FOUND,
+                    "unknown WebDriver BiDi endpoint",
+                ));
+            }
+        };
+        if let Some(ref sid) = initial_session
+            && !core.has_session(sid).await
+        {
+            return with_no_cache(server::json(
+                StatusCode::NOT_FOUND,
+                &json!({
+                    "value": {
+                        "error": "invalid session id",
+                        "message": sid,
+                        "stacktrace": "",
+                    }
+                }),
+            ));
+        }
+        let shutdown = shutdown.clone();
+        return server::ws::upgrade(request, move |socket| async move {
+            serve_websocket(socket, core, initial_session, shutdown).await;
+        });
+    }
+
+    if matches!(
+        *request.method(),
+        Method::POST | Method::PUT | Method::PATCH
+    ) && request.headers().contains_key(header::CONTENT_TYPE)
+        && !server::is_json_content_type(&request)
+    {
+        return with_no_cache(server::text(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Content-Type must be application/json",
+        ));
+    }
+    let method = request.method().as_str().to_owned();
+    let path = request.uri().path().to_owned();
+    let body = match server::read_body(request.into_body(), MAX_BODY_BYTES).await {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(server::BodyError::TooLarge) => {
+            return with_no_cache(server::text(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "request body too large",
+            ));
+        }
+        Err(server::BodyError::Read) => {
+            return with_no_cache(server::text(
+                StatusCode::BAD_REQUEST,
+                "invalid request body",
+            ));
+        }
+    };
+    let (status, value) = core.classic(&method, &path, &body).await;
+    if core.shutdown_requested() {
+        shutdown.request();
+    }
+    let status = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    with_no_cache(server::json(status, &value))
+}
+
+async fn serve_websocket(
+    socket: WebSocket,
+    core: Arc<Core>,
+    initial_session: Option<String>,
+    shutdown: Shutdown,
+) {
+    let mut connection = core.connection(initial_session).await;
+    let (mut sink, mut stream) = socket.split();
+    loop {
+        for message in connection.take_outbound() {
+            if sink.send(WsMessage::Text(message.into())).await.is_err() {
+                connection.close().await;
+                return;
+            }
+        }
+        let incoming = tokio::select! {
+            biased;
+            () = shutdown.wait() => break,
+            () = connection.wait() => break,
+            next = stream.next() => next,
+        };
+        let Some(Ok(message)) = incoming else {
+            break;
+        };
+        match message {
+            WsMessage::Text(text) => connection.handle(&text),
+            WsMessage::Close(_) => break,
+            WsMessage::Ping(_)
+            | WsMessage::Pong(_)
+            | WsMessage::Binary(_)
+            | WsMessage::Frame(_) => {}
+        }
+    }
+    if core.shutdown_requested() {
+        for message in connection.take_outbound() {
+            let _ = sink.send(WsMessage::Text(message.into())).await;
+        }
+    }
+    connection.close().await;
+    if core.shutdown_requested() {
+        shutdown.request();
+    }
+}
+
+// https://w3c.github.io/webdriver/#protocol
+fn with_no_cache(mut response: Response) -> Response {
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    response
+}

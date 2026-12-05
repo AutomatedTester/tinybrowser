@@ -11,20 +11,27 @@ pub(crate) mod session;
 pub(crate) mod storage;
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::Arc;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex as SyncMutex, PoisonError};
+use std::task::{Context, Poll};
 
 use browser::{
     AutomationSession, BrowserHandle, BrowserLifecycleEvent, FrameId, NetworkEvent,
-    NetworkRequestId, PromptEvent, TabEvent, TabId, UserContextId, now_millis,
+    NetworkRequestId, PromptEvent, TabEvent, TabHandle, TabId, UserContextId, now_millis,
 };
-use futures_util::{SinkExt as _, StreamExt as _};
 use serde_json::{Value, json};
-use server::ws::{WebSocket, WsMessage};
 use tokio::sync::{Mutex, broadcast, mpsc};
-use tokio::task::{JoinHandle, JoinSet};
 
 use crate::bidi::protocol::{BidiError, BidiResult, error_response, event_message, ok_response};
+use crate::core::Flow;
 use crate::session::{Sessions, format_context_id};
+
+type Task = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+fn lock<T>(mutex: &SyncMutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 pub(crate) const BIDI_CHANNEL_BINDING: &str = "__tbBidiChannelEmit";
 
@@ -295,11 +302,13 @@ pub(crate) struct BidiState {
     pub(crate) sessions: Arc<Mutex<Sessions>>,
     pub(crate) browser: BrowserHandle,
     pub(crate) automation: AutomationSession,
+    pub(crate) flow: Flow,
     pub(crate) session_id: Mutex<Option<String>>,
     pub(crate) subscriptions: Arc<Mutex<SubscriptionSet>>,
     pub(crate) out_tx: mpsc::UnboundedSender<Value>,
-    pub(crate) attached_tabs: Arc<Mutex<HashMap<TabId, JoinHandle<()>>>>,
-    pub(crate) attaching_tabs: Arc<Mutex<HashSet<TabId>>>,
+    pub(crate) attached_tabs: SyncMutex<HashMap<TabId, mpsc::UnboundedSender<()>>>,
+    pub(crate) attaching_tabs: SyncMutex<HashSet<TabId>>,
+    pub(crate) pending_tasks: SyncMutex<Vec<Task>>,
     pub(crate) active_navigations: Arc<Mutex<HashMap<(TabId, FrameId), String>>>,
     pub(crate) sandboxes: Arc<Mutex<SandboxMap>>,
     pub(crate) log_buffer: Arc<Mutex<VecDeque<BufferedLogEntry>>>,
@@ -358,50 +367,71 @@ impl BidiState {
         }
     }
 
-    pub(crate) async fn attach_tab(self: &Arc<Self>, tab_id: TabId) {
+    pub(crate) fn attach_tab(self: &Arc<Self>, tab_id: TabId) {
         {
-            let attached = self.attached_tabs.lock().await;
+            let attached = lock(&self.attached_tabs);
             if attached.contains_key(&tab_id) {
                 return;
             }
-            let mut attaching = self.attaching_tabs.lock().await;
+        }
+        {
+            let mut attaching = lock(&self.attaching_tabs);
             if !attaching.insert(tab_id) {
                 return;
             }
         }
         let Ok(tab) = self.browser.tab(tab_id) else {
-            self.attaching_tabs.lock().await.remove(&tab_id);
+            lock(&self.attaching_tabs).remove(&tab_id);
             return;
         };
-        let Ok(mut rx) = tab.subscribe() else {
-            self.attaching_tabs.lock().await.remove(&tab_id);
+        let Ok(rx) = tab.subscribe() else {
+            lock(&self.attaching_tabs).remove(&tab_id);
             return;
         };
+        let (cancel_tx, cancel_rx) = mpsc::unbounded_channel();
+        lock(&self.attached_tabs).insert(tab_id, cancel_tx);
+        lock(&self.attaching_tabs).remove(&tab_id);
         let state = Arc::clone(self);
-        let handle = tokio::spawn(async move {
-            while let Some(event) = rx.recv().await {
-                forward_tab_event(&state, tab_id, &tab, event).await;
-            }
-            state.attached_tabs.lock().await.remove(&tab_id);
-        });
-        self.attached_tabs.lock().await.insert(tab_id, handle);
-        self.attaching_tabs.lock().await.remove(&tab_id);
+        lock(&self.pending_tasks).push(Box::pin(async move {
+            forward_tab_events(&state, tab_id, tab, rx, cancel_rx).await;
+            lock(&state.attached_tabs).remove(&tab_id);
+        }));
     }
 
-    pub(crate) async fn attach_all_existing_tabs(self: &Arc<Self>) {
+    pub(crate) fn attach_all_existing_tabs(self: &Arc<Self>) {
         if let Ok(ids) = self.browser.tabs() {
             for id in ids {
-                self.attach_tab(id).await;
+                self.attach_tab(id);
             }
         }
     }
 }
 
-fn spawn_lifecycle_forwarder(
+async fn forward_tab_events(
+    state: &Arc<BidiState>,
+    tab_id: TabId,
+    tab: TabHandle,
+    mut rx: mpsc::Receiver<TabEvent>,
+    mut cancel: mpsc::UnboundedReceiver<()>,
+) {
+    loop {
+        let event = tokio::select! {
+            biased;
+            _ = cancel.recv() => break,
+            event = rx.recv() => match event {
+                Some(event) => event,
+                None => break,
+            },
+        };
+        forward_tab_event(state, tab_id, &tab, event).await;
+    }
+}
+
+fn lifecycle_task(
     state: Arc<BidiState>,
     mut rx: broadcast::Receiver<BrowserLifecycleEvent>,
-) -> JoinHandle<()> {
-    tokio::spawn(async move {
+) -> Task {
+    Box::pin(async move {
         loop {
             let event = match rx.recv().await {
                 Ok(event) => event,
@@ -410,7 +440,7 @@ fn spawn_lifecycle_forwarder(
                         target: "webdriver::bidi",
                         "lifecycle broadcast lagged by {skipped} events; resyncing tabs"
                     );
-                    state.attach_all_existing_tabs().await;
+                    state.attach_all_existing_tabs();
                     continue;
                 }
                 Err(broadcast::error::RecvError::Closed) => break,
@@ -421,7 +451,7 @@ fn spawn_lifecycle_forwarder(
                     user_context,
                     opener,
                 } => {
-                    state.attach_tab(tab).await;
+                    state.attach_tab(tab);
                     let info = json!({
                         "context": format_context_id(tab, FrameId::MAIN),
                         "url": "about:blank",
@@ -458,8 +488,8 @@ fn spawn_lifecycle_forwarder(
                             info,
                         )
                         .await;
-                    if let Some(handle) = state.attached_tabs.lock().await.remove(&tab) {
-                        handle.abort();
+                    if let Some(cancel) = lock(&state.attached_tabs).remove(&tab) {
+                        let _ = cancel.send(());
                     }
                 }
             }
@@ -467,11 +497,8 @@ fn spawn_lifecycle_forwarder(
     })
 }
 
-fn spawn_network_forwarder(
-    state: Arc<BidiState>,
-    mut rx: broadcast::Receiver<NetworkEvent>,
-) -> JoinHandle<()> {
-    tokio::spawn(async move {
+fn network_task(state: Arc<BidiState>, mut rx: broadcast::Receiver<NetworkEvent>) -> Task {
+    Box::pin(async move {
         loop {
             match rx.recv().await {
                 Ok(event) => forward_network_event(&state, event).await,
@@ -487,11 +514,8 @@ fn spawn_network_forwarder(
     })
 }
 
-fn spawn_prompt_forwarder(
-    state: Arc<BidiState>,
-    mut rx: broadcast::Receiver<PromptEvent>,
-) -> JoinHandle<()> {
-    tokio::spawn(async move {
+fn prompt_task(state: Arc<BidiState>, mut rx: broadcast::Receiver<PromptEvent>) -> Task {
+    Box::pin(async move {
         loop {
             match rx.recv().await {
                 Ok(event) => forward_prompt_event(&state, event).await,
@@ -507,92 +531,107 @@ fn spawn_prompt_forwarder(
     })
 }
 
-pub(crate) async fn serve_websocket(
-    socket: WebSocket,
-    sessions: Arc<Mutex<Sessions>>,
-    initial_session: Option<String>,
-) {
-    let is_standalone = initial_session.is_none();
-    let (browser, shutdown) = {
-        let guard = sessions.lock().await;
-        (guard.browser.clone(), guard.shutdown.clone())
-    };
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
-    let automation = browser.open_automation_session();
-    let lifecycle_rx = automation.subscribe_lifecycle();
-    let network_rx = automation.subscribe_network();
-    let prompt_rx = automation.subscribe_prompts();
-    let state = Arc::new(BidiState {
-        sessions,
-        browser,
-        automation,
-        session_id: Mutex::new(initial_session),
-        subscriptions: Arc::new(Mutex::new(SubscriptionSet::default())),
-        out_tx,
-        attached_tabs: Arc::new(Mutex::new(HashMap::new())),
-        attaching_tabs: Arc::new(Mutex::new(HashSet::new())),
-        active_navigations: Arc::new(Mutex::new(HashMap::new())),
-        sandboxes: Arc::new(Mutex::new(HashMap::new())),
-        log_buffer: Arc::new(Mutex::new(VecDeque::new())),
-        data_collectors: Arc::new(Mutex::new(HashMap::new())),
-    });
-    state.attach_all_existing_tabs().await;
+pub struct Connection {
+    state: Arc<BidiState>,
+    tasks: Vec<Task>,
+    out_rx: mpsc::UnboundedReceiver<Value>,
+    outbound: Vec<String>,
+    standalone: bool,
+}
 
-    let lifecycle_task = spawn_lifecycle_forwarder(Arc::clone(&state), lifecycle_rx);
-    let network_task = spawn_network_forwarder(Arc::clone(&state), network_rx);
-    let prompt_task = spawn_prompt_forwarder(Arc::clone(&state), prompt_rx);
+impl Connection {
+    pub(crate) async fn new(
+        sessions: Arc<Mutex<Sessions>>,
+        flow: Flow,
+        initial_session: Option<String>,
+    ) -> Self {
+        let browser = {
+            let guard = sessions.lock().await;
+            guard.browser.clone()
+        };
+        let (out_tx, out_rx) = mpsc::unbounded_channel::<Value>();
+        let automation = browser.open_automation_session();
+        let lifecycle_rx = automation.subscribe_lifecycle();
+        let network_rx = automation.subscribe_network();
+        let prompt_rx = automation.subscribe_prompts();
+        let standalone = initial_session.is_none();
+        let state = Arc::new(BidiState {
+            sessions,
+            browser,
+            automation,
+            flow,
+            session_id: Mutex::new(initial_session),
+            subscriptions: Arc::new(Mutex::new(SubscriptionSet::default())),
+            out_tx,
+            attached_tabs: SyncMutex::new(HashMap::new()),
+            attaching_tabs: SyncMutex::new(HashSet::new()),
+            pending_tasks: SyncMutex::new(Vec::new()),
+            active_navigations: Arc::new(Mutex::new(HashMap::new())),
+            sandboxes: Arc::new(Mutex::new(HashMap::new())),
+            log_buffer: Arc::new(Mutex::new(VecDeque::new())),
+            data_collectors: Arc::new(Mutex::new(HashMap::new())),
+        });
+        state.attach_all_existing_tabs();
+        let mut tasks = vec![
+            lifecycle_task(Arc::clone(&state), lifecycle_rx),
+            network_task(Arc::clone(&state), network_rx),
+            prompt_task(Arc::clone(&state), prompt_rx),
+        ];
+        tasks.append(&mut *lock(&state.pending_tasks));
+        Self {
+            state,
+            tasks,
+            out_rx,
+            outbound: Vec::new(),
+            standalone,
+        }
+    }
 
-    let (mut sink, mut stream) = socket.split();
-    let writer = tokio::spawn(async move {
-        while let Some(msg) = out_rx.recv().await {
-            if sink
-                .send(WsMessage::Text(msg.to_string().into()))
-                .await
-                .is_err()
-            {
-                break;
+    pub fn handle(&mut self, text: &str) {
+        let state = Arc::clone(&self.state);
+        let text = text.to_owned();
+        self.tasks.push(Box::pin(async move {
+            let reply = handle_message(&state, &text).await;
+            let _ = state.out_tx.send(reply);
+        }));
+    }
+
+    #[must_use]
+    pub fn take_outbound(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.outbound)
+    }
+
+    pub fn poll(&mut self, context: &mut Context<'_>) -> Poll<()> {
+        self.tasks.append(&mut *lock(&self.state.pending_tasks));
+        let mut index = 0;
+        while index < self.tasks.len() {
+            if self.tasks[index].as_mut().poll(context).is_ready() {
+                let _completed = self.tasks.swap_remove(index);
+            } else {
+                index += 1;
             }
         }
-    });
-
-    let mut command_tasks = JoinSet::new();
-    loop {
-        while command_tasks.try_join_next().is_some() {}
-        let incoming = tokio::select! {
-            () = shutdown.wait() => break,
-            next = stream.next() => next,
-        };
-        let Some(Ok(message)) = incoming else {
-            break;
-        };
-        let text = match message {
-            WsMessage::Text(text) => text.to_string(),
-            WsMessage::Close(_) => break,
-            WsMessage::Ping(_)
-            | WsMessage::Pong(_)
-            | WsMessage::Binary(_)
-            | WsMessage::Frame(_) => {
-                continue;
-            }
-        };
-        let state_clone = Arc::clone(&state);
-        command_tasks.spawn(async move {
-            let reply = handle_message(&state_clone, &text).await;
-            let _ = state_clone.out_tx.send(reply);
-        });
+        self.tasks.append(&mut *lock(&self.state.pending_tasks));
+        while let Poll::Ready(Some(value)) = self.out_rx.poll_recv(context) {
+            self.outbound.push(value.to_string());
+        }
+        if self.state.flow.shutdown_requested() {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
     }
 
-    command_tasks.abort_all();
-    lifecycle_task.abort();
-    network_task.abort();
-    prompt_task.abort();
-    writer.abort();
-    let attached = std::mem::take(&mut *state.attached_tabs.lock().await);
-    for (_, handle) in attached {
-        handle.abort();
+    pub async fn wait(&mut self) {
+        std::future::poll_fn(|context| self.poll(context)).await;
     }
-    if is_standalone {
-        let _ = session::end(&state).await;
+
+    pub async fn close(mut self) {
+        self.tasks.clear();
+        lock(&self.state.pending_tasks).clear();
+        if self.standalone {
+            let _ = session::end(&self.state).await;
+        }
     }
 }
 
@@ -644,7 +683,7 @@ async fn dispatch_command(state: &Arc<BidiState>, method: &str, params: &Value) 
         "session.unsubscribe" => session::unsubscribe(state, params).await,
 
         // https://w3c.github.io/webdriver-bidi/#module-browser
-        "browser.close" => browser_mod::close(state).await,
+        "browser.close" => Ok(browser_mod::close(state)),
         "browser.createUserContext" => browser_mod::create_user_context(state, params).await,
         "browser.getUserContexts" => browser_mod::get_user_contexts(state),
         "browser.removeUserContext" => browser_mod::remove_user_context(state, params).await,

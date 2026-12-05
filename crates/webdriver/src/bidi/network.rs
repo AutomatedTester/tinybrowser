@@ -9,7 +9,6 @@ use browser::{
     FrameId, InterceptDecision, InterceptId, InterceptPhase, InterceptResolveError, InterceptScope,
     NetworkRequestId, TabHandle, TabId, UrlPattern, UserContextId,
 };
-use http::header::{HeaderName, HeaderValue};
 use serde_json::{Value, json};
 
 use crate::bidi::browsing_context::resolve_context;
@@ -348,15 +347,41 @@ pub(crate) fn set_cache_behavior(state: &Arc<BidiState>, params: &Value) -> Bidi
 }
 
 // https://fetch.spec.whatwg.org/#header-name
+// https://www.rfc-editor.org/rfc/rfc9110#name-field-names
 fn is_valid_header_name(name: &str) -> bool {
-    HeaderName::from_bytes(name.as_bytes()).is_ok()
+    !name.is_empty()
+        && name.bytes().all(|byte| {
+            matches!(
+                byte,
+                b'!' | b'#'
+                    | b'$'
+                    | b'%'
+                    | b'&'
+                    | b'\''
+                    | b'*'
+                    | b'+'
+                    | b'-'
+                    | b'.'
+                    | b'^'
+                    | b'_'
+                    | b'`'
+                    | b'|'
+                    | b'~'
+                    | b'0'..=b'9'
+                    | b'a'..=b'z'
+                    | b'A'..=b'Z'
+            )
+        })
 }
 
 // https://fetch.spec.whatwg.org/#header-value
+// https://www.rfc-editor.org/rfc/rfc9110#name-field-values
 fn is_valid_header_value(value: &str) -> bool {
     !value.starts_with([' ', '\t'])
         && !value.ends_with([' ', '\t'])
-        && HeaderValue::from_str(value).is_ok()
+        && value
+            .bytes()
+            .all(|byte| byte == b'\t' || (byte >= 0x20 && byte != 0x7f))
 }
 
 async fn resolve_optional_scope(

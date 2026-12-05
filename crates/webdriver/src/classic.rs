@@ -484,9 +484,9 @@ async fn wait_for_navigation_strategy(
         PageLoadStrategy::None => ok(Value::Null),
         PageLoadStrategy::Eager => {
             if let Some(rx) = events.as_mut() {
-                let deadline = tokio::time::Instant::now() + budget;
+                let deadline = Instant::now() + budget;
                 loop {
-                    match tokio::time::timeout_at(deadline, rx.recv()).await {
+                    match rt::timeout_at(deadline, rx.recv()).await {
                         Ok(Some(TabEvent::DomContentLoaded | TabEvent::Load) | None) => break,
                         Ok(Some(TabEvent::NavigationFailed(_))) => {
                             return error(500, "unknown error", "navigation failed");
@@ -1498,7 +1498,7 @@ async fn find_matches_with_implicit(
         if !matches.is_empty() || Instant::now() >= deadline {
             return Ok(matches);
         }
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        rt::sleep(Duration::from_millis(25)).await;
     }
 }
 
@@ -2094,7 +2094,7 @@ async fn send_file_keys(
             "multiple files for a single-file input",
         );
     }
-    let files = match crate::session::read_upload_files(paths).await {
+    let files = match snapshot.uploads.read(paths).await {
         Ok(files) => files,
         Err(message) => return error(400, "invalid argument", &message),
     };

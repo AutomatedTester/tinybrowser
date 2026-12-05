@@ -85,7 +85,7 @@ pub(crate) async fn create(state: &Arc<BidiState>, params: &Value) -> BidiResult
         .await
         .map_err(|err| BidiError::unknown_error(err.to_string()))?;
     let _ = tab.load_html("<!doctype html><title></title>").await;
-    state.attach_tab(tab.id()).await;
+    state.attach_tab(tab.id());
     apply_session_preload_scripts(state, &tab).await;
     Ok(json!({
         "context": format_context_id(tab.id(), FrameId::MAIN),
@@ -326,9 +326,9 @@ async fn wait_readiness(
     match wait {
         "interactive" => {
             if let Some(rx) = events.as_mut() {
-                let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+                let deadline = std::time::Instant::now() + Duration::from_secs(30);
                 loop {
-                    match tokio::time::timeout_at(deadline, rx.recv()).await {
+                    match rt::timeout_at(deadline, rx.recv()).await {
                         Ok(Some(TabEvent::DomContentLoaded | TabEvent::Load))
                             if frame == FrameId::MAIN =>
                         {
@@ -362,9 +362,9 @@ async fn wait_readiness(
                     return Err(BidiError::unknown_error("navigation failed"));
                 }
             } else if let Some(rx) = events.as_mut() {
-                let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+                let deadline = std::time::Instant::now() + Duration::from_secs(30);
                 loop {
-                    match tokio::time::timeout_at(deadline, rx.recv()).await {
+                    match rt::timeout_at(deadline, rx.recv()).await {
                         Ok(Some(TabEvent::FrameLoad { frame: f, .. })) if f == frame => {
                             return Ok(());
                         }

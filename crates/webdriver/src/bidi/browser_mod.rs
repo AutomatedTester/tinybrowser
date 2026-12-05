@@ -13,10 +13,9 @@ use crate::session::{
 };
 
 // https://w3c.github.io/webdriver-bidi/#command-browser-close
-pub(crate) async fn close(state: &Arc<BidiState>) -> BidiResult {
-    let shutdown = state.sessions.lock().await.shutdown.clone();
-    shutdown.request();
-    Ok(json!({}))
+pub(crate) fn close(state: &Arc<BidiState>) -> Value {
+    state.flow.request_shutdown();
+    json!({})
 }
 
 // https://w3c.github.io/webdriver-bidi/#command-browser-createUserContext

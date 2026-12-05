@@ -322,7 +322,9 @@ pub(crate) async fn set_files(state: &Arc<BidiState>, params: &Value) -> BidiRes
         paths.push(raw.to_owned());
     }
     let (tab, frame) = resolve_context(state, ctx).await?;
-    let uploaded = crate::session::read_upload_files(paths)
+    let uploads = state.sessions.lock().await.uploads();
+    let uploaded = uploads
+        .read(paths)
         .await
         .map_err(|msg| BidiError::new("unable to set file input", msg))?;
     let uploaded_json =

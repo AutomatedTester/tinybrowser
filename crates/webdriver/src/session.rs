@@ -2,69 +2,23 @@
 // https://w3c.github.io/webdriver-bidi/#module-session
 
 use std::collections::HashMap;
-use std::io::Read as _;
-use std::net::SocketAddr;
-use std::path::Path;
-use std::time::{Duration, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::Duration;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use browser::{
     AutomationSession, BrowserHandle, FrameId, PromptBehavior, PromptBehaviorMap, TabHandle, TabId,
     UserContextId,
 };
 use serde_json::{Map, Value, json};
-use server::Shutdown;
+
+use crate::core::{Endpoint, Uploads};
 
 pub(crate) const DEFAULT_SCRIPT_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const DEFAULT_PAGE_LOAD_TIMEOUT: Duration = Duration::from_secs(300);
 pub(crate) const MAX_SAFE_INT: u64 = 9_007_199_254_740_991;
-pub(crate) const MAX_UPLOAD_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
 pub(crate) fn is_safe_i64(n: i64) -> bool {
     n.unsigned_abs() <= MAX_SAFE_INT
-}
-
-pub(crate) async fn read_upload_files(paths: Vec<String>) -> Result<Vec<Value>, String> {
-    tokio::task::spawn_blocking(move || {
-        let mut files = Vec::with_capacity(paths.len());
-        for path in paths {
-            let metadata =
-                std::fs::metadata(&path).map_err(|_| "file path does not exist".to_owned())?;
-            if !metadata.is_file() {
-                return Err("file path is not a file".to_owned());
-            }
-            let file =
-                std::fs::File::open(&path).map_err(|_| "file path cannot be read".to_owned())?;
-            let mut bytes = Vec::new();
-            file.take(MAX_UPLOAD_FILE_BYTES + 1)
-                .read_to_end(&mut bytes)
-                .map_err(|_| "file path cannot be read".to_owned())?;
-            if bytes.len() as u64 > MAX_UPLOAD_FILE_BYTES {
-                return Err("file exceeds maximum upload size".to_owned());
-            }
-            let name = Path::new(&path)
-                .file_name()
-                .map_or_else(|| path.clone(), |name| name.to_string_lossy().into_owned());
-            let last_modified = metadata
-                .modified()
-                .ok()
-                .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-                .map_or(0, |duration| {
-                    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
-                });
-            files.push(json!({
-                "name": name,
-                "path": path,
-                "data": BASE64_STANDARD.encode(&bytes),
-                "type": "",
-                "lastModified": last_modified,
-            }));
-        }
-        Ok(files)
-    })
-    .await
-    .map_err(|err| format!("upload reader failed: {err}"))?
 }
 
 // https://w3c.github.io/webdriver/#dfn-page-load-strategy
@@ -125,7 +79,7 @@ impl Default for MatchedCapabilities {
 }
 
 impl MatchedCapabilities {
-    pub(crate) fn to_json(&self, session_id: &str, bound: Option<SocketAddr>) -> Value {
+    pub(crate) fn to_json(&self, session_id: &str, endpoint: &dyn Endpoint) -> Value {
         let mut map = Map::new();
         map.insert("browserName".into(), json!("tinybrowser"));
         map.insert("browserVersion".into(), json!(env!("CARGO_PKG_VERSION")));
@@ -157,12 +111,9 @@ impl MatchedCapabilities {
             self.prompt_behavior_json.clone(),
         );
         if self.web_socket_url
-            && let Some(addr) = bound
+            && let Some(url) = endpoint.web_socket_url(session_id)
         {
-            map.insert(
-                "webSocketUrl".into(),
-                json!(format!("ws://{addr}/session/{session_id}")),
-            );
+            map.insert("webSocketUrl".into(), json!(url));
         }
         Value::Object(map)
     }
@@ -695,6 +646,7 @@ pub(crate) struct PreloadScriptEntry {
 pub(crate) struct WindowSnapshot {
     pub(crate) browser: BrowserHandle,
     pub(crate) tab: TabHandle,
+    pub(crate) uploads: Arc<dyn Uploads>,
     pub(crate) handle: String,
     pub(crate) frame: FrameId,
     pub(crate) implicit_timeout: Option<Duration>,
@@ -708,8 +660,8 @@ pub(crate) struct WindowSnapshot {
 
 pub(crate) struct Sessions {
     pub(crate) browser: BrowserHandle,
-    pub(crate) bound: Option<SocketAddr>,
-    pub(crate) shutdown: Shutdown,
+    pub(crate) endpoint: Arc<dyn Endpoint>,
+    pub(crate) uploads: Arc<dyn Uploads>,
     pub(crate) next_window: u64,
     pub(crate) next_slot: u64,
     pub(crate) creating: bool,
@@ -720,13 +672,13 @@ impl Sessions {
     #[must_use]
     pub(crate) fn new(
         browser: BrowserHandle,
-        bound: Option<SocketAddr>,
-        shutdown: Shutdown,
+        endpoint: Arc<dyn Endpoint>,
+        uploads: Arc<dyn Uploads>,
     ) -> Self {
         Self {
             browser,
-            bound,
-            shutdown,
+            endpoint,
+            uploads,
             next_window: 0,
             next_slot: 0,
             creating: false,
@@ -739,6 +691,10 @@ impl Sessions {
         self.next_slot
     }
 
+    pub(crate) fn uploads(&self) -> Arc<dyn Uploads> {
+        Arc::clone(&self.uploads)
+    }
+
     #[must_use]
     pub(crate) fn snapshot(&self, session: &str) -> Option<WindowSnapshot> {
         let found = self.open.get(session)?;
@@ -746,6 +702,7 @@ impl Sessions {
         Some(WindowSnapshot {
             browser: self.browser.clone(),
             tab: window.tab.clone(),
+            uploads: Arc::clone(&self.uploads),
             handle: found.current.clone(),
             frame: found.current_frame,
             implicit_timeout: found.implicit_timeout,
@@ -838,13 +795,13 @@ pub(crate) async fn create_session(
     sessions: &tokio::sync::Mutex<Sessions>,
     caps: MatchedCapabilities,
 ) -> Result<(String, Value), String> {
-    let (browser, bound) = {
+    let (browser, endpoint) = {
         let mut guard = sessions.lock().await;
         if !guard.open.is_empty() || guard.creating {
             return Err("already have a session".into());
         }
         guard.creating = true;
-        (guard.browser.clone(), guard.bound)
+        (guard.browser.clone(), Arc::clone(&guard.endpoint))
     };
     let owns_user_context = !caps.web_socket_url;
     let result = match browser.ensure_renderer_ready().await {
@@ -877,7 +834,7 @@ pub(crate) async fn create_session(
         }
         return Err("failed to create initial window".into());
     };
-    let caps_json = caps.to_json(&id, bound);
+    let caps_json = caps.to_json(&id, endpoint.as_ref());
     let automation = browser.open_automation_session();
     automation.set_default_prompt_behavior(Some(caps.prompt_behavior), !caps.web_socket_url);
     guard.open.insert(
