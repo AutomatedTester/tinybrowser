@@ -69,10 +69,7 @@ pub(crate) fn decode_font(data: Vec<u8>) -> Vec<u8> {
 }
 
 fn validate_font(data: TypedArray<'_, u8>) -> bool {
-    if data.as_raw().is_none() {
-        return false;
-    }
-    let data = decode_font(data.to_vec());
+    let data = decode_font(crate::js::bindings::buffer_source_copy(&data));
     if data.is_empty() {
         return false;
     }
@@ -129,10 +126,7 @@ fn register_font(
     style: Opt<String>,
     stretch: Opt<String>,
 ) -> Result<u32> {
-    if data.as_raw().is_none() {
-        return Ok(0);
-    }
-    let data = decode_font(data.to_vec());
+    let data = decode_font(crate::js::bindings::buffer_source_copy(&data));
     if data.is_empty() {
         return Ok(0);
     }

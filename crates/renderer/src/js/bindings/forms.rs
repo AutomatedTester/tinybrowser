@@ -659,7 +659,7 @@ pub(super) fn form_navigate<'js>(
         url,
     );
     navigation.method = method;
-    navigation.body = body.to_vec();
+    navigation.body = crate::js::bindings::buffer_source_copy(&body);
     navigation.content_type = content_type;
     world_rc.borrow_mut().queue_frame_navigation(navigation);
     Ok(())

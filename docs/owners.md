@@ -12,6 +12,7 @@ it (#239).
 | Serialized origins | `net::SerializedOrigin` | `Origin`/`Site` after parsing |
 | Origin to URL | `net::origin_url` (`crates/net/src/lib.rs`) | the `Url`, not a string |
 | URL parse with a document encoding | `js::url_parts::encoding_parse_url` | the encoding label, never a second percent-encode loop |
+| WebIDL buffer source byte copies | `js::bindings::buffer_source_copy` (`crates/renderer/src/js/bindings/webidl.rs`) | the copied `Vec<u8>`; never `TypedArray::to_vec`
 | Site for an origin | `net::site_for_origin`, `cookies::site_for_origin` | the site string |
 | Referrer policy | `net::referrer` | the enum |
 | Header grammar and request methods | `net::protocol`, `net::cors` | `http`/`net` types |

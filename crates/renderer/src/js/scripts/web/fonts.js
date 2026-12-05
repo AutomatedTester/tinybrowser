@@ -292,10 +292,19 @@ function __tbFontParseSource(source) {
     typeof ArrayBuffer === 'function'
     && (source instanceof ArrayBuffer || ArrayBuffer.isView(source))
   ) {
-    const view = source instanceof ArrayBuffer
-      ? new Uint8Array(source)
-      : new Uint8Array(source.buffer, source.byteOffset, source.byteLength);
-    return { bytes: view.slice(), sources: [] };
+    if (source instanceof ArrayBuffer) {
+      return {
+        bytes: source.byteLength === 0 ? new Uint8Array(0) : new Uint8Array(source),
+        sources: [],
+      };
+    }
+    let view = new Uint8Array(0);
+    if (__tbApply(__tbIDLTypedArrayTag, source, []) === 'Uint8Array') {
+      view = source;
+    } else if (source.byteLength !== 0) {
+      view = new Uint8Array(source.buffer, source.byteOffset, source.byteLength);
+    }
+    return { bytes: view, sources: [] };
   }
   const text = __tbStringCtor(source);
   const sources = [];

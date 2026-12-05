@@ -97,7 +97,7 @@ fn decode<'js>(
     fatal: bool,
     ignore_bom: bool,
 ) -> Result<String> {
-    let bytes = source.to_vec();
+    let bytes = super::bindings::buffer_source_copy(&source);
     let encoding = resolve_label(&ctx, &label)?;
     let mut decoder = if ignore_bom {
         encoding.new_decoder_without_bom_handling()
@@ -115,7 +115,7 @@ fn decode_xml_response<'js>(
     source: TypedArray<'js, u8>,
     content_type: String,
 ) -> Result<String> {
-    let bytes = source.to_vec();
+    let bytes = super::bindings::buffer_source_copy(&source);
     let header = (!content_type.trim().is_empty()).then_some(content_type.as_str());
     let (encoding, bom_len) =
         crate::sniff::sniff_encoding(&bytes, header, true).unwrap_or((encoding_rs::UTF_8, 0));
@@ -154,7 +154,7 @@ fn decoder_decode<'js>(
     fatal: bool,
     stream: bool,
 ) -> Result<String> {
-    let bytes = source.to_vec();
+    let bytes = super::bindings::buffer_source_copy(&source);
     let world_rc = super::bindings::world(&ctx)?;
     let world = world_rc.borrow();
     let mut doc = world.doc_mut();

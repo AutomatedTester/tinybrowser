@@ -2534,6 +2534,85 @@ mod realm_tests {
     }
 
     #[test]
+    fn detached_buffer_text_decoder_decode_matches_spec() {
+        let services: Arc<dyn BrowserServices> = Arc::new(NullServices::default());
+        let shared = SharedJsRuntime::default();
+        let stop = Arc::new(Stop::new());
+        let documents = Rc::new(RefCell::new(crate::documents::DocumentStore::default()));
+        let registry = Rc::new(RefCell::new(crate::js::RealmRegistry::default()));
+        let world = world_with_document(
+            &shared,
+            &services,
+            &documents,
+            &registry,
+            "https://a.test/",
+            "<!doctype html><p>detached</p>",
+        );
+        let realm = JsRealm::new(&shared.handle(), world, stop).expect("realm");
+        let outcome = realm
+            .eval(
+                r"
+                var buffer = new ArrayBuffer(8);
+                var view = new Uint8Array(buffer);
+                view.set([0x68, 0x69]);
+                structuredClone(buffer, { transfer: [buffer] });
+                var direct = new TextDecoder().decode(view);
+                var whole = new TextDecoder().decode(buffer);
+                var streamed = new TextDecoder().decode(view, { stream: true });
+                var normal = new TextDecoder().decode(new Uint8Array([0x68, 0x69]));
+                [direct.length, whole.length, streamed.length, normal].join('|');
+                ",
+            )
+            .expect("detached decode");
+        assert_eq!(outcome, "0|0|0|hi");
+    }
+
+    #[test]
+    fn detached_buffer_font_face_load_rejects() {
+        let services: Arc<dyn BrowserServices> = Arc::new(NullServices::default());
+        let shared = SharedJsRuntime::default();
+        let stop = Arc::new(Stop::new());
+        let documents = Rc::new(RefCell::new(crate::documents::DocumentStore::default()));
+        let registry = Rc::new(RefCell::new(crate::js::RealmRegistry::default()));
+        let world = world_with_document(
+            &shared,
+            &services,
+            &documents,
+            &registry,
+            "https://a.test/",
+            "<!doctype html><p>detached</p>",
+        );
+        let realm = JsRealm::new(&shared.handle(), world, stop).expect("realm");
+        realm
+            .eval(
+                r"
+                var buffer = new ArrayBuffer(8);
+                var view = new Uint8Array(buffer);
+                view.set([0x77, 0x4f, 0x46, 0x46]);
+                structuredClone(buffer, { transfer: [buffer] });
+                var initialStatus = null;
+                var loadOutcome = 'pending';
+                try {
+                  var face = new FontFace('detached', view);
+                  initialStatus = face.status;
+                  face.load().then(
+                    function () { loadOutcome = 'resolved'; },
+                    function (error) { loadOutcome = error.name; },
+                  );
+                } catch (error) {
+                  initialStatus = 'threw:' + error.name;
+                }
+                'ready';
+                ",
+            )
+            .expect("detached font construction");
+        let outcome = realm
+            .eval("[initialStatus, face.status, loadOutcome].join('|')")
+            .expect("detached font load");
+        assert_eq!(outcome, "unloaded|error|SyntaxError");
+    }
+
+    #[test]
     fn replacing_with_a_foreign_fragment_adopts_each_child() {
         let services: Arc<dyn BrowserServices> = Arc::new(NullServices::default());
         let shared = SharedJsRuntime::default();

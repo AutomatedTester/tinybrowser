@@ -85,12 +85,17 @@ globalThis.TextDecoder = class TextDecoder {
     let bytes = new __tbUint8Array(0);
     if (input !== undefined && input !== null) {
       if (__tbIsArrayBufferView(input)) {
-        const buffer = input.buffer;
-        const offset = input.byteOffset;
-        const length = input.byteLength;
-        bytes = new __tbUint8Array(buffer, offset, length);
-      } else if (input instanceof ArrayBuffer) bytes = new __tbUint8Array(input);
-      else throw new TypeError('The input argument must be an ArrayBuffer or ArrayBufferView');
+        if (__tbApply(__tbIDLTypedArrayTag, input, []) === 'Uint8Array') {
+          bytes = input;
+        } else if (input.byteLength !== 0) {
+          const buffer = input.buffer;
+          const offset = input.byteOffset;
+          const length = input.byteLength;
+          bytes = new __tbUint8Array(buffer, offset, length);
+        }
+      } else if (input instanceof ArrayBuffer) {
+        if (input.byteLength !== 0) bytes = new __tbUint8Array(input);
+      } else throw new TypeError('The input argument must be an ArrayBuffer or ArrayBufferView');
     }
     const stream = options !== undefined && options !== null && Boolean(options.stream);
     return host.__tbDecoderDecode(data.decoder, bytes, data.fatal, stream);

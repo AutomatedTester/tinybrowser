@@ -127,10 +127,33 @@ run_crate_boundaries() {
   return "$status"
 }
 
+run_buffer_source_guard() {
+  local status=0 file name reads
+  while IFS= read -r -d '' file; do
+    if [[ "$file" == "crates/renderer/src/js/bindings/webidl.rs" ]]; then
+      reads='as_slice|as_bytes'
+    else
+      reads='to_vec|as_slice|as_bytes|as_raw'
+    fi
+    while IFS= read -r name; do
+      [[ -z "$name" ]] && continue
+      if grep -nE "\\b${name}\\.(${reads})[[:space:]]*\\(" "$file"; then
+        status=1
+      fi
+    done < <(grep -oE '[A-Za-z_][A-Za-z0-9_]*[[:space:]]*:[[:space:]]*(rquickjs::)?TypedArray[[:space:]]*<' "$file" \
+      | sed -E 's/[[:space:]]*:.*//' | sort -u || true)
+  done < <(find crates/renderer/src -name '*.rs' -print0)
+  if [[ "$status" -ne 0 ]]; then
+    echo "buffer sources: copy typed-array bytes through js::bindings::buffer_source_copy" >&2
+  fi
+  return "$status"
+}
+
 case "${1:-clippy}" in
   clippy)
     tools/webidl/import --check
     run_crate_boundaries
+    run_buffer_source_guard
     run_comments
     run_rust
     run_js

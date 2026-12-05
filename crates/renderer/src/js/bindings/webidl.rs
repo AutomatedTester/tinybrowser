@@ -7,6 +7,14 @@ use crate::dom::tree::NodeId;
 
 use rquickjs::{Ctx, Exception, Function, Object, Result, Value};
 
+// https://webidl.spec.whatwg.org/#dfn-get-buffer-source-copy
+pub(crate) fn buffer_source_copy(source: &rquickjs::TypedArray<'_, u8>) -> Vec<u8> {
+    match source.as_raw() {
+        Some(_) => source.to_vec(),
+        None => Vec::new(),
+    }
+}
+
 pub(crate) fn option_truthy<'js>(ctx: &Ctx<'js>, options: &Object<'js>, key: &str) -> Result<bool> {
     let value: Value = options.get(key)?;
     if value.is_undefined() || value.is_null() {

@@ -2030,7 +2030,7 @@ impl JsRealm {
                             js_id: JsFetchId(js_id),
                             realm,
                             method,
-                            body: body.to_vec(),
+                            body: crate::js::bindings::buffer_source_copy(&body),
                             content_type,
                             headers,
                             options,
@@ -3167,7 +3167,7 @@ fn install_sync_fetch(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Result<(), J
                     SyncPageFetch {
                         url,
                         method,
-                        body: body.to_vec(),
+                        body: crate::js::bindings::buffer_source_copy(&body),
                         content_type,
                         headers,
                         referrer,
