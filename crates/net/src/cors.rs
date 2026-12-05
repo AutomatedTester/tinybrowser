@@ -436,59 +436,90 @@ fn list_header_names(headers: &HeaderMap, name: &str) -> Option<Vec<header::Head
 }
 
 // https://fetch.spec.whatwg.org/#cors-preflight-fetch
+#[derive(Clone, Debug)]
 #[must_use]
-pub fn preflight_ok(
-    status: u16,
-    headers: &HeaderMap,
-    origin: &str,
-    credentials_include: bool,
-    method: &Method,
-    unsafe_names: &[String],
-) -> bool {
-    if !(200..=299).contains(&status) {
-        return false;
-    }
-    if !cors_check(headers, origin, credentials_include) {
-        return false;
-    }
+pub struct PreflightGrant {
+    methods: Vec<http::Method>,
+    headers: Vec<header::HeaderName>,
+    max_age: u64,
+}
+
+impl PreflightGrant {
     // https://fetch.spec.whatwg.org/#cors-preflight-fetch
-    let Some(methods) = list_methods(headers, "access-control-allow-methods") else {
-        return false;
-    };
-    let wildcard_ok = !credentials_include;
-    let method_allowed = methods.iter().any(|value| value == method.as_http())
-        || is_cors_safelisted_method(method)
-        || (wildcard_ok && methods.iter().any(|value| value.as_str() == "*"));
-    if !method_allowed {
-        return false;
+    #[must_use]
+    pub fn parse(
+        status: u16,
+        headers: &HeaderMap,
+        origin: &str,
+        credentials_include: bool,
+    ) -> Option<Self> {
+        if !(200..=299).contains(&status) || !cors_check(headers, origin, credentials_include) {
+            return None;
+        }
+        let methods = list_methods(headers, "access-control-allow-methods")?;
+        let header_names = list_header_names(headers, "access-control-allow-headers")?;
+        Some(Self {
+            methods,
+            headers: header_names,
+            // https://fetch.spec.whatwg.org/#cors-preflight-fetch
+            max_age: parse_max_age(headers).min(PreflightCache::MAX_AGE_CAP_SECS),
+        })
     }
+
     // https://fetch.spec.whatwg.org/#cors-preflight-fetch
-    let Some(allowed) = list_header_names(headers, "access-control-allow-headers") else {
-        return false;
-    };
-    let listed = |name: &str| allowed.iter().any(|value| value == name);
-    if unsafe_names.iter().any(|name| name == "authorization") && !listed("authorization") {
-        return false;
+    #[must_use]
+    pub fn allows(
+        &self,
+        credentials_include: bool,
+        method: &Method,
+        unsafe_names: &[String],
+    ) -> bool {
+        let wildcard_ok = !credentials_include;
+        let method_allowed = self.methods.iter().any(|value| value == method.as_http())
+            || is_cors_safelisted_method(method)
+            || (wildcard_ok && self.methods.iter().any(|value| value.as_str() == "*"));
+        if !method_allowed {
+            return false;
+        }
+        let listed = |name: &str| self.headers.iter().any(|value| value.as_str() == name);
+        if unsafe_names.iter().any(|name| name == "authorization") && !listed("authorization") {
+            return false;
+        }
+        let wildcard = wildcard_ok && listed("*");
+        wildcard || unsafe_names.iter().all(|name| listed(name))
     }
-    let wildcard = wildcard_ok && listed("*");
-    wildcard || unsafe_names.iter().all(|name| listed(name))
 }
 
 // https://fetch.spec.whatwg.org/#concept-cache
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
-struct PreflightKey {
+pub struct PreflightKey {
+    partition: String,
     origin: String,
     url: String,
     credentials: bool,
 }
 
-#[derive(Clone, Debug, Default)]
-struct PreflightEntry {
-    methods: HashMap<String, Instant>,
-    headers: HashMap<String, Instant>,
+impl PreflightKey {
+    // https://fetch.spec.whatwg.org/#concept-cache
+    #[must_use]
+    pub fn new(partition: &str, origin: &str, url: &str, credentials: bool) -> Self {
+        Self {
+            partition: partition.to_owned(),
+            origin: origin.to_owned(),
+            url: url.to_owned(),
+            credentials,
+        }
+    }
 }
 
-// https://fetch.spec.whatwg.org/#concept-cache
+// https://fetch.spec.whatwg.org/#concept-cache-entry
+#[derive(Clone, Debug)]
+struct PreflightEntry {
+    grant: PreflightGrant,
+    expires: Instant,
+}
+
+// https://fetch.spec.whatwg.org/#cors-preflight-cache
 #[derive(Debug, Default)]
 pub struct PreflightCache {
     entries: HashMap<PreflightKey, PreflightEntry>,
@@ -500,94 +531,58 @@ impl PreflightCache {
     const MAX_AGE_CAP_SECS: u64 = 7200;
     const MAX_ENTRIES: usize = 512;
 
+    // https://fetch.spec.whatwg.org/#concept-cache
     #[must_use]
     pub fn allows(
         &mut self,
-        origin: &str,
-        url: &str,
-        credentials: bool,
+        key: &PreflightKey,
         method: &Method,
         unsafe_names: &[String],
         now: Instant,
     ) -> bool {
-        let key = PreflightKey {
-            origin: origin.to_owned(),
-            url: url.to_owned(),
-            credentials,
-        };
-        let Some(entry) = self.entries.get_mut(&key) else {
+        let Some(entry) = self.entries.get(key) else {
             return false;
         };
-        entry.methods.retain(|_, expiry| *expiry > now);
-        entry.headers.retain(|_, expiry| *expiry > now);
-        let wildcard_ok = !credentials;
-        let method_ok = is_cors_safelisted_method(method)
-            || entry.methods.contains_key(method.as_str())
-            || (wildcard_ok && entry.methods.contains_key("*"));
-        if !method_ok {
+        if entry.expires <= now {
+            self.entries.remove(key);
             return false;
         }
-        let header_ok = |name: &str| {
-            if name == "authorization" {
-                return entry.headers.contains_key("authorization");
-            }
-            entry.headers.contains_key(name) || (wildcard_ok && entry.headers.contains_key("*"))
-        };
-        unsafe_names.iter().all(|name| header_ok(name))
+        entry.grant.allows(key.credentials, method, unsafe_names)
     }
 
-    // https://fetch.spec.whatwg.org/#cors-preflight-fetch
-    pub fn store(
-        &mut self,
-        origin: &str,
-        url: &str,
-        credentials: bool,
-        response_headers: &HeaderMap,
-        now: Instant,
-    ) {
-        let max_age = parse_max_age(response_headers).min(Self::MAX_AGE_CAP_SECS);
-        let key = PreflightKey {
-            origin: origin.to_owned(),
-            url: url.to_owned(),
-            credentials,
-        };
-        if max_age == 0 {
+    // https://fetch.spec.whatwg.org/#concept-cache
+    pub fn store(&mut self, key: PreflightKey, grant: PreflightGrant, now: Instant) {
+        if grant.max_age == 0 {
             self.entries.remove(&key);
             return;
         }
-        let expiry = now + Duration::from_secs(max_age);
+        self.entries.retain(|_, entry| entry.expires > now);
         if self.entries.len() >= Self::MAX_ENTRIES && !self.entries.contains_key(&key) {
-            self.entries.retain(|_, entry| {
-                entry.methods.retain(|_, exp| *exp > now);
-                entry.headers.retain(|_, exp| *exp > now);
-                !entry.methods.is_empty() || !entry.headers.is_empty()
-            });
-            if self.entries.len() >= Self::MAX_ENTRIES
-                && let Some(evict) = self.entries.keys().next().cloned()
+            // https://fetch.spec.whatwg.org/#concept-cache-entry
+            if let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.expires)
+                .map(|(key, _)| key.clone())
             {
-                self.entries.remove(&evict);
+                self.entries.remove(&oldest);
             }
         }
-        let entry = self.entries.entry(key).or_default();
-        if let Some(methods) = list_methods(response_headers, "access-control-allow-methods") {
-            for method in methods {
-                entry.methods.insert(method.as_str().to_owned(), expiry);
-            }
-        }
-        if let Some(headers) = list_header_names(response_headers, "access-control-allow-headers") {
-            for header in headers {
-                entry.headers.insert(header.as_str().to_owned(), expiry);
-            }
-        }
+        self.entries.insert(
+            key,
+            PreflightEntry {
+                expires: now + Duration::from_secs(grant.max_age),
+                grant,
+            },
+        );
     }
 
     // https://fetch.spec.whatwg.org/#concept-cache-clear
-    pub fn clear(&mut self, origin: &str, url: &str) {
+    pub fn clear(&mut self, key: &PreflightKey) {
         for credentials in [false, true] {
             self.entries.remove(&PreflightKey {
-                origin: origin.to_owned(),
-                url: url.to_owned(),
                 credentials,
+                ..key.clone()
             });
         }
     }
@@ -680,6 +675,48 @@ impl ExposedHeaders {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn preflight_ok(
+        status: u16,
+        headers: &HeaderMap,
+        origin: &str,
+        credentials_include: bool,
+        method: &Method,
+        unsafe_names: &[String],
+    ) -> bool {
+        PreflightGrant::parse(status, headers, origin, credentials_include)
+            .is_some_and(|grant| grant.allows(credentials_include, method, unsafe_names))
+    }
+
+    fn allows(
+        cache: &mut PreflightCache,
+        origin: &str,
+        url: &str,
+        credentials: bool,
+        method: &Method,
+        unsafe_names: &[String],
+        now: Instant,
+    ) -> bool {
+        cache.allows(
+            &PreflightKey::new("", origin, url, credentials),
+            method,
+            unsafe_names,
+            now,
+        )
+    }
+
+    fn store(
+        cache: &mut PreflightCache,
+        origin: &str,
+        url: &str,
+        credentials: bool,
+        response: &HeaderMap,
+        now: Instant,
+    ) {
+        let grant = PreflightGrant::parse(200, response, origin, credentials)
+            .expect("a successful preflight");
+        cache.store(PreflightKey::new("", origin, url, credentials), grant, now);
+    }
 
     fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
         let mut map = HeaderMap::new();
@@ -997,14 +1034,16 @@ mod tests {
             ("Access-Control-Allow-Headers", "X-Custom, *"),
             ("Access-Control-Max-Age", "60"),
         ]);
-        cache.store(
+        store(
+            &mut cache,
             "https://a.test",
             "https://b.test/api",
             false,
             &response,
             now,
         );
-        assert!(cache.allows(
+        assert!(allows(
+            &mut cache,
             "https://a.test",
             "https://b.test/api",
             false,
@@ -1013,7 +1052,8 @@ mod tests {
             now + Duration::from_secs(30),
         ));
         assert!(
-            !cache.allows(
+            !allows(
+                &mut cache,
                 "https://a.test",
                 "https://b.test/api",
                 false,
@@ -1024,7 +1064,8 @@ mod tests {
             "wildcard never caches authorization"
         );
         assert!(
-            !cache.allows(
+            !allows(
+                &mut cache,
                 "https://a.test",
                 "https://b.test/api",
                 false,
@@ -1039,9 +1080,17 @@ mod tests {
             ("Access-Control-Allow-Methods", "PUT"),
             ("Access-Control-Max-Age", "0"),
         ]);
-        cache.store("https://a.test", "https://b.test/api", false, &zero, now);
+        store(
+            &mut cache,
+            "https://a.test",
+            "https://b.test/api",
+            false,
+            &zero,
+            now,
+        );
         assert!(
-            !cache.allows(
+            !allows(
+                &mut cache,
                 "https://a.test",
                 "https://b.test/api",
                 false,
@@ -1064,8 +1113,16 @@ mod tests {
             ("Access-Control-Allow-Headers", "X-Custom, *"),
             ("Access-Control-Max-Age", "60"),
         ]);
-        cache.store("https://a.test", "https://b.test/api", true, &response, now);
-        assert!(cache.allows(
+        store(
+            &mut cache,
+            "https://a.test",
+            "https://b.test/api",
+            true,
+            &response,
+            now,
+        );
+        assert!(allows(
+            &mut cache,
             "https://a.test",
             "https://b.test/api",
             true,
@@ -1074,7 +1131,8 @@ mod tests {
             now + Duration::from_secs(10),
         ));
         assert!(
-            !cache.allows(
+            !allows(
+                &mut cache,
                 "https://a.test",
                 "https://b.test/api",
                 true,
@@ -1085,7 +1143,8 @@ mod tests {
             "wildcard method is literal with credentials"
         );
         assert!(
-            !cache.allows(
+            !allows(
+                &mut cache,
                 "https://a.test",
                 "https://b.test/api",
                 true,
@@ -1106,14 +1165,16 @@ mod tests {
             ("Access-Control-Allow-Methods", "PUT"),
             ("Access-Control-Max-Age", "60"),
         ]);
-        cache.store(
+        store(
+            &mut cache,
             "https://a.test",
             "https://b.test/api",
             false,
             &response,
             now,
         );
-        assert!(cache.allows(
+        assert!(allows(
+            &mut cache,
             "https://a.test",
             "https://b.test/api",
             false,
@@ -1121,7 +1182,8 @@ mod tests {
             &[],
             now + Duration::from_secs(1),
         ));
-        assert!(!cache.allows(
+        assert!(!allows(
+            &mut cache,
             "https://a.test",
             "https://b.test/other",
             false,
@@ -1144,7 +1206,8 @@ mod tests {
                 raw.push(("Access-Control-Max-Age", value));
             }
             let response = headers(&raw);
-            cache.store(
+            store(
+                &mut cache,
                 "https://a.test",
                 "https://b.test/api",
                 false,
@@ -1152,7 +1215,8 @@ mod tests {
                 now,
             );
             assert!(
-                cache.allows(
+                allows(
+                    &mut cache,
                     "https://a.test",
                     "https://b.test/api",
                     false,
@@ -1163,7 +1227,8 @@ mod tests {
                 "max-age={header:?} should hit at +4s"
             );
             assert!(
-                !cache.allows(
+                !allows(
+                    &mut cache,
                     "https://a.test",
                     "https://b.test/api",
                     false,
@@ -1185,14 +1250,16 @@ mod tests {
             ("Access-Control-Allow-Methods", "PUT"),
             ("Access-Control-Max-Age", "86400"),
         ]);
-        cache.store(
+        store(
+            &mut cache,
             "https://a.test",
             "https://b.test/api",
             false,
             &response,
             now,
         );
-        assert!(cache.allows(
+        assert!(allows(
+            &mut cache,
             "https://a.test",
             "https://b.test/api",
             false,
@@ -1200,7 +1267,8 @@ mod tests {
             &[],
             now + Duration::from_secs(7199),
         ));
-        assert!(!cache.allows(
+        assert!(!allows(
+            &mut cache,
             "https://a.test",
             "https://b.test/api",
             false,
@@ -1220,7 +1288,8 @@ mod tests {
             ("Access-Control-Max-Age", "60"),
         ]);
         for idx in 0..(PreflightCache::MAX_ENTRIES + 10) {
-            cache.store(
+            store(
+                &mut cache,
                 "https://a.test",
                 &format!("https://b.test/api/{idx}"),
                 false,
@@ -1229,5 +1298,173 @@ mod tests {
             );
         }
         assert_eq!(cache.entries.len(), PreflightCache::MAX_ENTRIES);
+    }
+
+    // https://fetch.spec.whatwg.org/#concept-cache-entry
+    #[test]
+    fn the_cache_is_partitioned() {
+        let now = Instant::now();
+        let mut cache = PreflightCache::default();
+        let response = headers(&[
+            ("Access-Control-Allow-Origin", "*"),
+            ("Access-Control-Allow-Methods", "PUT"),
+            ("Access-Control-Max-Age", "60"),
+        ]);
+        let grant = PreflightGrant::parse(200, &response, "https://a.test", false)
+            .expect("a successful preflight");
+        cache.store(
+            PreflightKey::new(
+                "https://top.test",
+                "https://a.test",
+                "https://b.test/api",
+                false,
+            ),
+            grant,
+            now,
+        );
+        assert!(cache.allows(
+            &PreflightKey::new(
+                "https://top.test",
+                "https://a.test",
+                "https://b.test/api",
+                false
+            ),
+            &Method::PUT,
+            &[],
+            now,
+        ));
+        assert!(
+            !cache.allows(
+                &PreflightKey::new(
+                    "https://other.test",
+                    "https://a.test",
+                    "https://b.test/api",
+                    false
+                ),
+                &Method::PUT,
+                &[],
+                now,
+            ),
+            "another network partition never matches"
+        );
+    }
+
+    // https://fetch.spec.whatwg.org/#concept-cache-clear
+    #[test]
+    fn clear_removes_both_credentials_modes() {
+        let now = Instant::now();
+        let mut cache = PreflightCache::default();
+        let open = headers(&[
+            ("Access-Control-Allow-Origin", "*"),
+            ("Access-Control-Allow-Methods", "PUT"),
+            ("Access-Control-Max-Age", "60"),
+        ]);
+        let credentialed = headers(&[
+            ("Access-Control-Allow-Origin", "https://a.test"),
+            ("Access-Control-Allow-Credentials", "true"),
+            ("Access-Control-Allow-Methods", "PUT"),
+            ("Access-Control-Max-Age", "60"),
+        ]);
+        let url = "https://b.test/api";
+        cache.store(
+            PreflightKey::new("", "https://a.test", url, false),
+            PreflightGrant::parse(200, &open, "https://a.test", false).expect("preflight"),
+            now,
+        );
+        cache.store(
+            PreflightKey::new("", "https://a.test", url, true),
+            PreflightGrant::parse(200, &credentialed, "https://a.test", true).expect("preflight"),
+            now,
+        );
+        cache.store(
+            PreflightKey::new("", "https://a.test", "https://b.test/other", false),
+            PreflightGrant::parse(200, &open, "https://a.test", false).expect("preflight"),
+            now,
+        );
+        cache.clear(&PreflightKey::new("", "https://a.test", url, false));
+        assert!(!allows(
+            &mut cache,
+            "https://a.test",
+            url,
+            false,
+            &Method::PUT,
+            &[],
+            now,
+        ));
+        assert!(!allows(
+            &mut cache,
+            "https://a.test",
+            url,
+            true,
+            &Method::PUT,
+            &[],
+            now,
+        ));
+        assert!(
+            allows(
+                &mut cache,
+                "https://a.test",
+                "https://b.test/other",
+                false,
+                &Method::PUT,
+                &[],
+                now,
+            ),
+            "clear touches only the named URL"
+        );
+    }
+
+    // https://fetch.spec.whatwg.org/#concept-cache-entry
+    #[test]
+    fn eviction_drops_the_entry_that_expires_first() {
+        let now = Instant::now();
+        let mut cache = PreflightCache::default();
+        for idx in 0..PreflightCache::MAX_ENTRIES {
+            let max_age = format!("{}", 60 + idx);
+            let response = headers(&[
+                ("Access-Control-Allow-Origin", "*"),
+                ("Access-Control-Allow-Methods", "PUT"),
+                ("Access-Control-Max-Age", &max_age),
+            ]);
+            store(
+                &mut cache,
+                "https://a.test",
+                &format!("https://b.test/api/{idx}"),
+                false,
+                &response,
+                now,
+            );
+        }
+        let last = headers(&[
+            ("Access-Control-Allow-Origin", "*"),
+            ("Access-Control-Allow-Methods", "PUT"),
+            ("Access-Control-Max-Age", "60"),
+        ]);
+        store(
+            &mut cache,
+            "https://a.test",
+            "https://b.test/extra",
+            false,
+            &last,
+            now,
+        );
+        assert!(!allows(
+            &mut cache,
+            "https://a.test",
+            "https://b.test/api/0",
+            false,
+            &Method::PUT,
+            &[],
+            now,
+        ));
+        assert!(allows(
+            &mut cache,
+            "https://a.test",
+            "https://b.test/api/1",
+            false,
+            &Method::PUT,
+            &[],
+            now,
+        ));
     }
 }

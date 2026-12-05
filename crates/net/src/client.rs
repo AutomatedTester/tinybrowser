@@ -422,19 +422,18 @@ impl Agent {
         let origin = origin_header
             .to_str()
             .map_err(|_| NetError::RejectedRequest)?;
+        let key = crate::cors::PreflightKey::new(
+            dial.partition_key.unwrap_or_default(),
+            origin,
+            wire.as_str(),
+            settings.credentials.includes(),
+        );
         let now = self.clock.monotonic();
         let cached = self
             .preflight_cache
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .allows(
-                origin,
-                wire.as_str(),
-                settings.credentials.includes(),
-                method,
-                &unsafe_names,
-                now,
-            );
+            .allows(&key, method, &unsafe_names, now);
         if cached {
             return Ok(());
         }
@@ -452,7 +451,7 @@ impl Agent {
             header::USER_AGENT,
             dial.identity.user_agent.header().clone(),
         );
-        let preflight_response = self
+        let preflight_response = match self
             .transport
             .exchange(
                 WireRequest {
@@ -466,30 +465,38 @@ impl Agent {
                 },
                 budget,
             )
-            .await?;
+            .await
+        {
+            Ok(response) => response,
+            Err(error) => {
+                // https://fetch.spec.whatwg.org/#main-fetch
+                self.preflight_cache
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clear(&key);
+                return Err(error);
+            }
+        };
         let status = preflight_response.status;
         let preflight_headers = preflight_response.headers;
         drop(preflight_response.body);
-        if !crate::cors::preflight_ok(
+        let Some(grant) = crate::cors::PreflightGrant::parse(
             status,
             &preflight_headers,
             origin,
             settings.credentials.includes(),
-            method,
-            &unsafe_names,
-        ) {
+        ) else {
+            // https://fetch.spec.whatwg.org/#main-fetch
+            self.preflight_cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clear(&key);
             return Err(NetError::RejectedRequest);
-        }
+        };
         self.preflight_cache
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .store(
-                origin,
-                wire.as_str(),
-                settings.credentials.includes(),
-                &preflight_headers,
-                self.clock.monotonic(),
-            );
+            .store(key, grant, now);
         Ok(())
     }
 
@@ -620,7 +627,7 @@ impl Agent {
             stored_any |= response.cookies_stored();
             let hop_status = response.status();
             if self.max_redirects == 0 {
-                cors_gate(&response, &dial, &hop)?;
+                cors_gate(&self.preflight_cache, &response, &dial, &hop)?;
                 response.cookies_stored = stored_any;
                 return Ok(response);
             }
@@ -631,7 +638,8 @@ impl Agent {
                     .get_all("referrer-policy")
                     .filter_map(|value| std::str::from_utf8(value).ok()),
             );
-            let next = match classify_response(response, &url, &dial, &hop)? {
+            let next = match classify_response(&self.preflight_cache, response, &url, &dial, &hop)?
+            {
                 HopOutcome::Final(mut response) => {
                     response.cookies_stored = stored_any;
                     return Ok(*response);
@@ -1219,30 +1227,46 @@ impl<'a> FilteredResponse<'a> {
 }
 
 // https://fetch.spec.whatwg.org/#cors-check
-fn cors_gate(response: &Response, dial: &Dial<'_>, hop: &Hop) -> Result<(), NetError> {
+// https://fetch.spec.whatwg.org/#main-fetch
+fn cors_gate(
+    preflight_cache: &Mutex<crate::cors::PreflightCache>,
+    response: &Response,
+    dial: &Dial<'_>,
+    hop: &Hop,
+) -> Result<(), NetError> {
     if hop.response_type != crate::cors::ResponseType::Cors {
         return Ok(());
     }
     let origin = hop.serialized_origin(dial.cors);
-    if !crate::cors::cors_check(
+    if crate::cors::cors_check(
         response.internal_headers(),
         &origin,
         dial.credentials_include(),
     ) {
-        return Err(NetError::RejectedRequest);
+        return Ok(());
     }
-    Ok(())
+    preflight_cache
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clear(&crate::cors::PreflightKey::new(
+            dial.partition_key.unwrap_or_default(),
+            &origin,
+            response.final_url().as_str(),
+            dial.credentials_include(),
+        ));
+    Err(NetError::RejectedRequest)
 }
 
 // https://fetch.spec.whatwg.org/#http-fetch
 // https://fetch.spec.whatwg.org/#http-redirect-fetch
 fn classify_response(
+    preflight_cache: &Mutex<crate::cors::PreflightCache>,
     response: Response,
     current_url: &Url,
     dial: &Dial<'_>,
     hop: &Hop,
 ) -> Result<HopOutcome, NetError> {
-    cors_gate(&response, dial, hop)?;
+    cors_gate(preflight_cache, &response, dial, hop)?;
     let settings = dial.cors;
     // https://fetch.spec.whatwg.org/#http-redirect-fetch
     if settings.redirect == crate::cors::RedirectMode::Manual
@@ -2064,6 +2088,57 @@ mod transport_port_tests {
         assert_eq!(methods, vec!["OPTIONS", "PUT", "PUT"]);
     }
 
+    // https://fetch.spec.whatwg.org/#main-fetch
+    #[tokio::test]
+    async fn a_failed_cors_check_clears_the_preflight_cache() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let grant = vec![
+            ("access-control-allow-origin", "http://a.test"),
+            ("access-control-allow-methods", "PUT"),
+            ("access-control-allow-headers", "x-custom"),
+            ("access-control-max-age", "60"),
+        ];
+        let agent = Agent::with_transport(
+            AgentOptions::default(),
+            Arc::new(ScriptedTransport {
+                script: Mutex::new(std::collections::VecDeque::from([
+                    (204, grant.clone()),
+                    (200, vec![("access-control-allow-origin", "http://a.test")]),
+                    (200, vec![]),
+                    (204, grant),
+                    (200, vec![("access-control-allow-origin", "http://a.test")]),
+                ])),
+                seen: Arc::clone(&seen),
+            }),
+        );
+        let put_request = || {
+            let mut request = cross_origin_request();
+            request.method = Method::PUT;
+            request
+                .headers
+                .insert("x-custom", "1")
+                .expect("a test header");
+            request
+        };
+        agent
+            .send(put_request())
+            .await
+            .expect("preflight then request");
+        let error = agent.send(put_request()).await.expect_err("no ACAO");
+        assert!(matches!(error, NetError::RejectedRequest));
+        agent
+            .send(put_request())
+            .await
+            .expect("the cleared grant forces a new preflight");
+        let seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
+        let methods: Vec<&str> = seen.iter().map(|entry| entry.0.as_str()).collect();
+        assert_eq!(
+            methods,
+            vec!["OPTIONS", "PUT", "PUT", "OPTIONS", "PUT"],
+            "the failed CORS check cleared the grant"
+        );
+    }
+
     // https://fetch.spec.whatwg.org/#cors-preflight-cache
     #[tokio::test]
     async fn an_uncredentialed_preflight_grant_is_not_reused_with_credentials() {
@@ -2116,6 +2191,61 @@ mod transport_port_tests {
         let seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
         let methods: Vec<&str> = seen.iter().map(|entry| entry.0.as_str()).collect();
         assert_eq!(methods, vec!["OPTIONS", "PUT", "OPTIONS", "PUT"]);
+    }
+
+    // https://fetch.spec.whatwg.org/#main-fetch
+    #[tokio::test]
+    async fn a_failed_preflight_clears_both_credentials_grants() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let grant = vec![
+            ("access-control-allow-origin", "http://a.test"),
+            ("access-control-allow-methods", "PUT"),
+            ("access-control-allow-headers", "x-custom"),
+            ("access-control-max-age", "60"),
+        ];
+        let agent = Agent::with_transport(
+            AgentOptions::default(),
+            Arc::new(ScriptedTransport {
+                script: Mutex::new(std::collections::VecDeque::from([
+                    (204, grant.clone()),
+                    (200, vec![("access-control-allow-origin", "http://a.test")]),
+                    (204, vec![]),
+                    (204, grant),
+                    (200, vec![("access-control-allow-origin", "http://a.test")]),
+                ])),
+                seen: Arc::clone(&seen),
+            }),
+        );
+        let put_request = |credentials| {
+            let mut request = cross_origin_request();
+            request.method = Method::PUT;
+            request.cors.credentials = credentials;
+            request
+                .headers
+                .insert("x-custom", "1")
+                .expect("a test header");
+            request
+        };
+        agent
+            .send(put_request(CredentialsMode::SameOrigin))
+            .await
+            .expect("a cached grant");
+        let error = agent
+            .send(put_request(CredentialsMode::Include))
+            .await
+            .expect_err("the preflight has no ACAO");
+        assert!(matches!(error, NetError::RejectedRequest));
+        agent
+            .send(put_request(CredentialsMode::SameOrigin))
+            .await
+            .expect("the failed preflight cleared the other grant");
+        let seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
+        let methods: Vec<&str> = seen.iter().map(|entry| entry.0.as_str()).collect();
+        assert_eq!(
+            methods,
+            vec!["OPTIONS", "PUT", "OPTIONS", "OPTIONS", "PUT"],
+            "the failed preflight cleared the uncredentialed grant"
+        );
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-setExtraHTTPHeaders
