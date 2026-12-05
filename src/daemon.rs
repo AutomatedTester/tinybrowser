@@ -16,7 +16,9 @@ use serde_json::{Value, json};
 use server::{Method, Request, Response, Shutdown, StatusCode};
 
 const START_TIMEOUT: Duration = Duration::from_secs(15);
-const STOP_TIMEOUT: Duration = Duration::from_secs(5);
+const START_LOCK_TIMEOUT: Duration = Duration::from_secs(16);
+const STOP_GRACE: Duration = Duration::from_secs(2);
+const STOP_KILL_TIMEOUT: Duration = Duration::from_secs(2);
 const ENDPOINT_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const HANDSHAKE_ENV: &str = "TINYBROWSER_START_HANDSHAKE";
@@ -45,13 +47,25 @@ struct ControlStatus {
     message: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum DaemonStatusState {
+    Stopped,
+    Starting,
+    Running,
+    Crashed,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct DaemonStatusOutput {
     running: bool,
+    state: DaemonStatusState,
     #[serde(skip_serializing_if = "Option::is_none")]
     ready: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    crash_log: Option<PathBuf>,
     profile: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pid: Option<u32>,
@@ -61,6 +75,23 @@ struct DaemonStatusOutput {
     port: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     url: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+enum DaemonState {
+    Running(DaemonEndpoint),
+    Starting,
+    Crashed {
+        endpoint: DaemonEndpoint,
+        crash_log: Option<PathBuf>,
+    },
+    Stopped,
+}
+
+#[derive(Clone, Copy)]
+enum TerminateSignal {
+    Graceful,
+    Force,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -177,6 +208,7 @@ async fn serve_inner(
         announce_ready(handshake, &existing.to_ready(profile.name()));
         return Ok(());
     };
+    remove_endpoint(&runtime);
     logging::debug!(target: "daemon", "runtime dir {}", runtime.display());
     let listener = TcpListener::bind(("127.0.0.1", port.unwrap_or(0)))
         .map_err(|error| io::Error::new(error.kind(), format!("bind failed: {error}")))?;
@@ -244,14 +276,41 @@ pub fn start(
     let runtime = profile_runtime_dir(profile.name(), data_home);
     fs::create_dir_all(&runtime)?;
     restrict_dir(&runtime)?;
-    if let Some(lock) = acquire_lock(&runtime)? {
-        drop(lock);
-    } else {
-        let existing = wait_for_endpoint(&runtime, ENDPOINT_WAIT_TIMEOUT)?;
-        check_port_conflict(profile.name(), port, &existing)?;
-        let _ = probe_control_status(&existing)?;
-        emit_serialized(&existing.to_ready(profile.name()));
-        return Ok(());
+    let _start = acquire_start_lock(&runtime)?;
+    match daemon_state(&runtime, data_home, profile.name())? {
+        DaemonState::Running(existing) => {
+            check_port_conflict(profile.name(), port, &existing)?;
+            let _ = probe_control_status(&existing)?;
+            emit_serialized(&existing.to_ready(profile.name()));
+            return Ok(());
+        }
+        DaemonState::Starting => {
+            let existing = wait_for_endpoint(&runtime, START_TIMEOUT)?;
+            check_port_conflict(profile.name(), port, &existing)?;
+            let _ = probe_control_status(&existing)?;
+            emit_serialized(&existing.to_ready(profile.name()));
+            return Ok(());
+        }
+        DaemonState::Crashed {
+            endpoint,
+            crash_log,
+        } => {
+            remove_endpoint(&runtime);
+            match crash_log {
+                Some(path) => eprintln!(
+                    "warning: daemon for profile '{}' (pid {}) crashed; crash log: {}",
+                    profile.name().as_str(),
+                    endpoint.pid,
+                    path.display()
+                ),
+                None => eprintln!(
+                    "warning: daemon for profile '{}' (pid {}) crashed",
+                    profile.name().as_str(),
+                    endpoint.pid
+                ),
+            }
+        }
+        DaemonState::Stopped => {}
     }
     let mut command = Command::new(std::env::current_exe()?);
     command.args(serve_args).env(HANDSHAKE_ENV, "1");
@@ -359,35 +418,25 @@ fn decode_handshake_line(trimmed: &str, child: &mut std::process::Child) -> io::
 
 pub fn status(profile: &Profile, data_home: &Path) -> io::Result<bool> {
     let runtime = profile_runtime_dir(profile.name(), data_home);
-    if !runtime.exists() {
-        emit_serialized(&stopped_status(profile.name()));
-        return Ok(false);
-    }
-    if let Some(_lock) = acquire_lock(&runtime)? {
-        remove_endpoint(&runtime);
-        emit_serialized(&stopped_status(profile.name()));
-        return Ok(false);
-    }
-    let endpoint = wait_for_endpoint(&runtime, PROBE_TIMEOUT)?;
-    match probe_control_status(&endpoint) {
-        Ok(control) => {
-            emit_serialized(&DaemonStatusOutput {
-                running: true,
-                ready: Some(control.ready),
-                message: Some(control.message),
-                profile: profile.name().as_str().to_owned(),
-                pid: Some(endpoint.pid),
-                host: Some(endpoint.host.clone()),
-                port: Some(endpoint.port),
-                url: Some(endpoint.url()),
-            });
-            Ok(control.ready)
+    match daemon_state(&runtime, data_home, profile.name())? {
+        DaemonState::Stopped => {
+            emit_serialized(&stopped_status(profile.name()));
+            Ok(false)
         }
-        Err(error) => {
+        DaemonState::Crashed {
+            endpoint,
+            crash_log,
+        } => {
+            let message = match &crash_log {
+                Some(path) => format!("daemon crashed; see {}", path.display()),
+                None => "daemon crashed".to_owned(),
+            };
             emit_serialized(&DaemonStatusOutput {
-                running: true,
+                running: false,
+                state: DaemonStatusState::Crashed,
                 ready: Some(false),
-                message: Some(error.to_string()),
+                message: Some(message),
+                crash_log,
                 profile: profile.name().as_str().to_owned(),
                 pid: Some(endpoint.pid),
                 host: Some(endpoint.host.clone()),
@@ -396,14 +445,50 @@ pub fn status(profile: &Profile, data_home: &Path) -> io::Result<bool> {
             });
             Ok(false)
         }
+        DaemonState::Starting => {
+            emit_serialized(&DaemonStatusOutput {
+                running: true,
+                state: DaemonStatusState::Starting,
+                ready: Some(false),
+                message: Some("daemon is starting".to_owned()),
+                crash_log: None,
+                profile: profile.name().as_str().to_owned(),
+                pid: None,
+                host: None,
+                port: None,
+                url: None,
+            });
+            Ok(false)
+        }
+        DaemonState::Running(endpoint) => {
+            let (ready, message) = match probe_control_status(&endpoint) {
+                Ok(control) => (control.ready, control.message),
+                Err(error) => (false, error.to_string()),
+            };
+            emit_serialized(&DaemonStatusOutput {
+                running: true,
+                state: DaemonStatusState::Running,
+                ready: Some(ready),
+                message: Some(message),
+                crash_log: None,
+                profile: profile.name().as_str().to_owned(),
+                pid: Some(endpoint.pid),
+                host: Some(endpoint.host.clone()),
+                port: Some(endpoint.port),
+                url: Some(endpoint.url()),
+            });
+            Ok(ready)
+        }
     }
 }
 
 fn stopped_status(profile: &ProfileName) -> DaemonStatusOutput {
     DaemonStatusOutput {
         running: false,
+        state: DaemonStatusState::Stopped,
         ready: None,
         message: None,
+        crash_log: None,
         profile: profile.as_str().to_owned(),
         pid: None,
         host: None,
@@ -417,44 +502,183 @@ pub fn stop(profile: &Profile, data_home: &Path) -> io::Result<()> {
     if !runtime.exists() {
         emit_json(&json!({
             "stopped": false,
+            "state": "stopped",
             "profile": profile.name().as_str(),
         }));
         return Ok(());
     }
-    if let Some(_lock) = acquire_lock(&runtime)? {
-        remove_endpoint(&runtime);
-        emit_json(&json!({
-            "stopped": false,
-            "profile": profile.name().as_str(),
-        }));
-        return Ok(());
-    }
-    let endpoint = wait_for_endpoint(&runtime, PROBE_TIMEOUT)?;
-    let _ = request_control_stop(&endpoint);
-    let deadline = Instant::now() + STOP_TIMEOUT;
-    loop {
-        if let Some(_lock) = acquire_lock(&runtime)? {
+    match daemon_state(&runtime, data_home, profile.name())? {
+        DaemonState::Stopped => {
+            emit_json(&json!({
+                "stopped": false,
+                "state": "stopped",
+                "profile": profile.name().as_str(),
+            }));
+            Ok(())
+        }
+        DaemonState::Crashed {
+            endpoint,
+            crash_log,
+        } => {
             remove_endpoint(&runtime);
             emit_json(&json!({
-                "stopped": true,
+                "stopped": false,
+                "state": "crashed",
                 "profile": profile.name().as_str(),
                 "pid": endpoint.pid,
+                "crash_log": crash_log.as_ref().map(|path| path.display().to_string()),
             }));
-            return Ok(());
+            Ok(())
+        }
+        DaemonState::Starting => {
+            if let Some(endpoint) = wait_for_endpoint_while_locked(&runtime, START_TIMEOUT)? {
+                stop_live(&runtime, profile.name(), &endpoint)
+            } else {
+                remove_endpoint(&runtime);
+                emit_json(&json!({
+                    "stopped": false,
+                    "state": "stopped",
+                    "profile": profile.name().as_str(),
+                }));
+                Ok(())
+            }
+        }
+        DaemonState::Running(endpoint) => stop_live(&runtime, profile.name(), &endpoint),
+    }
+}
+
+fn stop_live(runtime: &Path, profile: &ProfileName, endpoint: &DaemonEndpoint) -> io::Result<()> {
+    let _ = request_control_stop(endpoint);
+    if wait_for_lock_release(runtime, STOP_GRACE)? {
+        finish_stop(runtime, profile, endpoint);
+        return Ok(());
+    }
+    terminate_process(endpoint.pid, TerminateSignal::Graceful)?;
+    if wait_for_lock_release(runtime, STOP_KILL_TIMEOUT)? {
+        finish_stop(runtime, profile, endpoint);
+        return Ok(());
+    }
+    terminate_process(endpoint.pid, TerminateSignal::Force)?;
+    if wait_for_lock_release(runtime, STOP_KILL_TIMEOUT)? {
+        finish_stop(runtime, profile, endpoint);
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        format!(
+            "daemon for profile '{}' (pid {}) survived SIGTERM and SIGKILL",
+            profile.as_str(),
+            endpoint.pid
+        ),
+    ))
+}
+
+fn finish_stop(runtime: &Path, profile: &ProfileName, endpoint: &DaemonEndpoint) {
+    remove_endpoint(runtime);
+    emit_json(&json!({
+        "stopped": true,
+        "state": "stopped",
+        "profile": profile.as_str(),
+        "pid": endpoint.pid,
+    }));
+}
+
+fn wait_for_lock_release(runtime: &Path, timeout: Duration) -> io::Result<bool> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(lock) = acquire_lock(runtime)? {
+            drop(lock);
+            return Ok(true);
+        }
+        if Instant::now() >= deadline {
+            return Ok(false);
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn wait_for_endpoint_while_locked(
+    runtime: &Path,
+    timeout: Duration,
+) -> io::Result<Option<DaemonEndpoint>> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(lock) = acquire_lock(runtime)? {
+            drop(lock);
+            return Ok(None);
+        }
+        match read_endpoint(runtime) {
+            Ok(endpoint) => return Ok(Some(endpoint)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
         }
         if Instant::now() >= deadline {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 format!(
-                    "daemon for profile '{}' (pid {}) did not stop within {}s",
-                    profile.name().as_str(),
-                    endpoint.pid,
-                    STOP_TIMEOUT.as_secs()
+                    "daemon is starting but published no endpoint within {}s",
+                    timeout.as_secs()
                 ),
             ));
         }
         thread::sleep(Duration::from_millis(20));
     }
+}
+
+#[cfg(unix)]
+#[expect(
+    unsafe_code,
+    reason = "std exposes no process signal API; libc::kill takes only a pid and a signal number"
+)]
+fn terminate_process(pid: u32, signal: TerminateSignal) -> io::Result<()> {
+    let pid = libc::pid_t::try_from(pid)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
+    let signal = match signal {
+        TerminateSignal::Graceful => libc::SIGTERM,
+        TerminateSignal::Force => libc::SIGKILL,
+    };
+    // SAFETY: the caller only terminates the pid published by the daemon whose profile lock it holds, and `kill` with a positive pid has no memory-safety contract.
+    let result = unsafe { libc::kill(pid, signal) };
+    if result == 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() == Some(libc::ESRCH) {
+        return Ok(());
+    }
+    Err(error)
+}
+
+#[cfg(windows)]
+#[expect(
+    unsafe_code,
+    reason = "std exposes no process termination API; every Win32 handle is opened, used, and closed in this function"
+)]
+fn terminate_process(pid: u32, _signal: TerminateSignal) -> io::Result<()> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
+
+    // SAFETY: `OpenProcess` on a pid published by the live daemon returns an owned handle or null.
+    let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+    if handle.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `handle` was opened with PROCESS_TERMINATE and is closed exactly once below.
+    let terminated = unsafe { TerminateProcess(handle, 1) };
+    // SAFETY: `handle` is owned by this function and not used after this call.
+    unsafe { CloseHandle(handle) };
+    if terminated == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn terminate_process(_pid: u32, _signal: TerminateSignal) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "process termination is not supported on this platform",
+    ))
 }
 
 #[cfg(unix)]
@@ -632,19 +856,27 @@ async fn serve_control_status(request: &Request, browser: &BrowserHandle) -> Res
     if request.method() != Method::GET && request.method() != Method::HEAD {
         return server::method_not_allowed("GET,HEAD");
     }
-    let status = match browser.renderer_health().await {
-        RendererState::Live | RendererState::Starting | RendererState::NoneLive => ControlStatus {
+    let status = control_status(browser.renderer_health().await);
+    match serde_json::to_value(&status) {
+        Ok(value) => server::json(StatusCode::OK, &value),
+        Err(_) => server::text(StatusCode::INTERNAL_SERVER_ERROR, "status encode failed"),
+    }
+}
+
+fn control_status(state: RendererState) -> ControlStatus {
+    match state {
+        RendererState::Live | RendererState::Starting => ControlStatus {
             ready: true,
             message: "ready".to_owned(),
+        },
+        RendererState::NoneLive => ControlStatus {
+            ready: false,
+            message: "no live renderer".to_owned(),
         },
         RendererState::Failed(error) => ControlStatus {
             ready: false,
             message: error.to_string(),
         },
-    };
-    match serde_json::to_value(&status) {
-        Ok(value) => server::json(StatusCode::OK, &value),
-        Err(_) => server::text(StatusCode::INTERNAL_SERVER_ERROR, "status encode failed"),
     }
 }
 
@@ -676,6 +908,45 @@ fn profile_runtime_dir(name: &ProfileName, data_home: &Path) -> PathBuf {
         .join(name.as_str())
 }
 
+pub(crate) fn profile_log_file(name: &ProfileName, data_home: &Path) -> PathBuf {
+    data_home
+        .join("tinybrowser")
+        .join("logs")
+        .join(format!("{}.log", name.as_str()))
+}
+
+fn daemon_state(
+    runtime: &Path,
+    data_home: &Path,
+    profile: &ProfileName,
+) -> io::Result<DaemonState> {
+    if !runtime.exists() {
+        return Ok(DaemonState::Stopped);
+    }
+    match acquire_lock(runtime)? {
+        Some(lock) => {
+            drop(lock);
+            match read_endpoint(runtime) {
+                Ok(endpoint) => {
+                    let log = profile_log_file(profile, data_home);
+                    let crash_log = log.exists().then_some(log);
+                    Ok(DaemonState::Crashed {
+                        endpoint,
+                        crash_log,
+                    })
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(DaemonState::Stopped),
+                Err(error) => Err(error),
+            }
+        }
+        None => match read_endpoint(runtime) {
+            Ok(endpoint) => Ok(DaemonState::Running(endpoint)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(DaemonState::Starting),
+            Err(error) => Err(error),
+        },
+    }
+}
+
 fn env_runtime_dir() -> Option<PathBuf> {
     std::env::var_os("XDG_RUNTIME_DIR")
         .filter(|value| !value.is_empty())
@@ -695,6 +966,36 @@ fn acquire_lock(runtime: &Path) -> io::Result<Option<File>> {
         Ok(()) => Ok(Some(file)),
         Err(TryLockError::WouldBlock) => Ok(None),
         Err(TryLockError::Error(error)) => Err(error),
+    }
+}
+
+fn acquire_start_lock(runtime: &Path) -> io::Result<File> {
+    let path = runtime.join("start.lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&path)?;
+    restrict_file(&path)?;
+    let deadline = Instant::now() + START_LOCK_TIMEOUT;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(TryLockError::WouldBlock) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "another daemon start held the profile startup lock for {}s",
+                        START_LOCK_TIMEOUT.as_secs()
+                    ),
+                ));
+            }
+            Err(TryLockError::Error(error)) => return Err(error),
+        }
     }
 }
 
@@ -771,4 +1072,125 @@ fn write_endpoint(runtime: &Path, endpoint: &DaemonEndpoint) -> io::Result<()> {
         return Err(error);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "tinybrowser-{prefix}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&dir).expect("temp dir");
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn endpoint() -> DaemonEndpoint {
+        DaemonEndpoint {
+            pid: 4242,
+            host: "127.0.0.1".to_owned(),
+            port: 4242,
+        }
+    }
+
+    #[test]
+    fn profile_lock_is_exclusive() {
+        let dir = TempDir::new("daemon-lock");
+        let runtime = dir.path().join("run");
+        std::fs::create_dir_all(&runtime).expect("runtime");
+        let first = acquire_lock(&runtime).expect("lock").expect("first lock");
+        assert!(
+            acquire_lock(&runtime).expect("second lock").is_none(),
+            "a second daemon must not take the held profile lock"
+        );
+        drop(first);
+        assert!(
+            acquire_lock(&runtime).expect("third lock").is_some(),
+            "the profile lock must be reusable after release"
+        );
+    }
+
+    #[test]
+    fn endpoint_without_a_held_lock_is_a_crash() {
+        let dir = TempDir::new("daemon-crashed");
+        let runtime = dir.path().join("run");
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&runtime).expect("runtime");
+        std::fs::create_dir_all(&data).expect("data");
+        write_endpoint(&runtime, &endpoint()).expect("endpoint");
+        let name = Profile::default_named().name().clone();
+        let log = profile_log_file(&name, &data);
+        std::fs::create_dir_all(log.parent().expect("log parent")).expect("log dir");
+        std::fs::write(&log, "crash\n").expect("log");
+        match daemon_state(&runtime, &data, &name).expect("state") {
+            DaemonState::Crashed {
+                endpoint: crashed,
+                crash_log,
+            } => {
+                assert_eq!(crashed.pid, endpoint().pid);
+                assert_eq!(crash_log.as_ref(), Some(&log));
+            }
+            other => panic!("expected crashed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn held_lock_with_an_endpoint_is_running() {
+        let dir = TempDir::new("daemon-running");
+        let runtime = dir.path().join("run");
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&runtime).expect("runtime");
+        std::fs::create_dir_all(&data).expect("data");
+        let lock = acquire_lock(&runtime).expect("lock").expect("held");
+        write_endpoint(&runtime, &endpoint()).expect("endpoint");
+        let name = Profile::default_named().name().clone();
+        match daemon_state(&runtime, &data, &name).expect("state") {
+            DaemonState::Running(running) => assert_eq!(running.pid, endpoint().pid),
+            other => panic!("expected running, got {other:?}"),
+        }
+        drop(lock);
+    }
+
+    #[test]
+    fn held_lock_without_an_endpoint_is_starting() {
+        let dir = TempDir::new("daemon-starting");
+        let runtime = dir.path().join("run");
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&runtime).expect("runtime");
+        std::fs::create_dir_all(&data).expect("data");
+        let lock = acquire_lock(&runtime).expect("lock").expect("held");
+        let name = Profile::default_named().name().clone();
+        match daemon_state(&runtime, &data, &name).expect("state") {
+            DaemonState::Starting => {}
+            other => panic!("expected starting, got {other:?}"),
+        }
+        drop(lock);
+    }
+
+    #[test]
+    fn no_live_renderer_is_not_ready() {
+        let status = control_status(RendererState::NoneLive);
+        assert!(!status.ready);
+        assert_eq!(status.message, "no live renderer");
+    }
 }

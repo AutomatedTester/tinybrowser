@@ -352,6 +352,7 @@ const DAEMON_SECTIONS: &[HelpSection] = &[
         lines: &[
             "Runtime endpoint: `$XDG_RUNTIME_DIR/tinybrowser/<profile>/daemon.json`",
             "Profile lock:     `$XDG_RUNTIME_DIR/tinybrowser/<profile>/lock`",
+            "Startup lock:     `$XDG_RUNTIME_DIR/tinybrowser/<profile>/start.lock`",
             "Profile storage:  `$XDG_DATA_HOME/tinybrowser/profiles/<profile>/`",
             "Default log file: `$XDG_DATA_HOME/tinybrowser/logs/<profile>.log`",
         ],
@@ -395,8 +396,8 @@ static DAEMON_START_SPEC: CommandSpec = CommandSpec {
 
 static DAEMON_STATUS_SPEC: CommandSpec = CommandSpec {
     name: "status",
-    summary: "Report daemon status and endpoint as JSON (exits 1 when stopped)",
-    about: "Report daemon status and endpoint as JSON (exits 1 when stopped).",
+    summary: "Report daemon status and endpoint as JSON (exits 1 when stopped or crashed)",
+    about: "Report daemon status and endpoint as JSON (exits 1 when stopped or crashed).",
     usage: "tinybrowser daemon status [OPTIONS]",
     subcommands: &[],
     options: DAEMON_CONTROL_OPTIONS,

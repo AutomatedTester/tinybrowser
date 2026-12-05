@@ -1,3 +1,6 @@
+#[cfg(target_os = "linux")]
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::fixture::{Fixture, pid_alive};
@@ -118,9 +121,7 @@ fn overlapping_daemons_share_one_endpoint() {
     assert!(pid_alive(winner_pid));
 }
 
-fn run_cli(fixture: &Fixture, args: &[&str]) -> std::process::Output {
-    use std::process::{Command, Stdio};
-
+fn spawn_cli(fixture: &Fixture, args: &[&str]) -> Child {
     Command::new(env!("CARGO_BIN_EXE_tinybrowser"))
         .args(args)
         .env("XDG_RUNTIME_DIR", fixture.runtime())
@@ -128,8 +129,63 @@ fn run_cli(fixture: &Fixture, args: &[&str]) -> std::process::Output {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()
+        .spawn()
+        .expect("spawn cli")
+}
+
+fn run_cli(fixture: &Fixture, args: &[&str]) -> std::process::Output {
+    spawn_cli(fixture, args)
+        .wait_with_output()
         .expect("run cli")
+}
+
+#[cfg(target_os = "linux")]
+fn daemon_json(fixture: &Fixture) -> PathBuf {
+    fixture.runtime().join("tinybrowser/default/daemon.json")
+}
+
+#[cfg(target_os = "linux")]
+fn wait_for_pid_exit(pid: u32, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while pid_alive(pid) {
+        assert!(
+            Instant::now() < deadline,
+            "process {pid} outlived its stop deadline"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn daemon_processes(runtime: &Path) -> Vec<u32> {
+    let marker = format!("XDG_RUNTIME_DIR={}", runtime.display());
+    let mut pids = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return pids;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().and_then(|name| name.parse::<u32>().ok()) else {
+            continue;
+        };
+        let Ok(environ) = std::fs::read(entry.path().join("environ")) else {
+            continue;
+        };
+        if !environ
+            .split(|byte| *byte == 0)
+            .any(|value| value == marker.as_bytes())
+        {
+            continue;
+        }
+        let Ok(cmdline) = std::fs::read(entry.path().join("cmdline")) else {
+            continue;
+        };
+        let args: Vec<&[u8]> = cmdline.split(|byte| *byte == 0).collect();
+        if args.contains(&b"daemon".as_slice()) && args.contains(&b"serve".as_slice()) {
+            pids.push(pid);
+        }
+    }
+    pids
 }
 
 #[test]
@@ -273,4 +329,139 @@ fn daemon_status_stays_ready_during_active_webdriver_session_and_start_reports_b
         "stop failed: {}",
         String::from_utf8_lossy(&stopped.stderr)
     );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn concurrent_starts_wait_for_the_profile_start_lock_and_spawn_one_daemon() {
+    use std::fs::OpenOptions;
+
+    let fixture = Fixture::new("tinybrowser-daemon-start-lock");
+    let profile_dir = fixture.runtime().join("tinybrowser/default");
+    std::fs::create_dir_all(&profile_dir).expect("profile runtime");
+    let start_lock = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(profile_dir.join("start.lock"))
+        .expect("start lock");
+    start_lock.try_lock().expect("test holds the start lock");
+
+    let mut first = spawn_cli(&fixture, &["daemon", "start"]);
+    let mut second = spawn_cli(&fixture, &["daemon", "start"]);
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        first.try_wait().expect("first start").is_none(),
+        "daemon start returned while another process held the startup lock"
+    );
+    assert!(
+        second.try_wait().expect("second start").is_none(),
+        "daemon start returned while another process held the startup lock"
+    );
+    assert!(
+        daemon_processes(fixture.runtime()).is_empty(),
+        "daemon start spawned a daemon before taking the startup lock"
+    );
+    assert!(!daemon_json(&fixture).exists());
+
+    drop(start_lock);
+    let first = first.wait_with_output().expect("first start output");
+    let second = second.wait_with_output().expect("second start output");
+    assert!(
+        first.status.success(),
+        "first start failed: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert!(
+        second.status.success(),
+        "second start failed: {}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    let first: serde_json::Value = serde_json::from_slice(&first.stdout).expect("first json");
+    let second: serde_json::Value = serde_json::from_slice(&second.stdout).expect("second json");
+    assert_eq!(first["pid"], second["pid"]);
+    assert_eq!(daemon_processes(fixture.runtime()).len(), 1);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn stop_escalates_to_sigkill_when_the_daemon_ignores_shutdown() {
+    let fixture = Fixture::new("tinybrowser-daemon-wedged");
+    let started = run_cli(&fixture, &["daemon", "start"]);
+    assert!(
+        started.status.success(),
+        "start failed: {}",
+        String::from_utf8_lossy(&started.stderr)
+    );
+    let started: serde_json::Value = serde_json::from_slice(&started.stdout).expect("start json");
+    let pid = u32::try_from(started["pid"].as_u64().expect("pid")).expect("pid u32");
+
+    let stopped = Command::new("kill")
+        .args(["-STOP", &pid.to_string()])
+        .status()
+        .expect("SIGSTOP daemon");
+    assert!(stopped.success(), "SIGSTOP {pid}");
+    std::thread::sleep(Duration::from_millis(100));
+
+    let stop = run_cli(&fixture, &["daemon", "stop"]);
+    assert!(
+        stop.status.success(),
+        "stop failed to escalate: {}",
+        String::from_utf8_lossy(&stop.stderr)
+    );
+    wait_for_pid_exit(pid, Duration::from_secs(5));
+    assert!(!daemon_json(&fixture).exists());
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn crashed_daemon_status_is_distinct_and_start_recovers() {
+    let fixture = Fixture::new("tinybrowser-daemon-crash");
+    let started = run_cli(&fixture, &["daemon", "start"]);
+    assert!(
+        started.status.success(),
+        "start failed: {}",
+        String::from_utf8_lossy(&started.stderr)
+    );
+    let started: serde_json::Value = serde_json::from_slice(&started.stdout).expect("start json");
+    let crashed_pid = u32::try_from(started["pid"].as_u64().expect("pid")).expect("pid u32");
+
+    let killed = Command::new("kill")
+        .args(["-9", &crashed_pid.to_string()])
+        .status()
+        .expect("SIGKILL daemon");
+    assert!(killed.success(), "SIGKILL {crashed_pid}");
+    wait_for_pid_exit(crashed_pid, Duration::from_secs(5));
+
+    let status = run_cli(&fixture, &["daemon", "status"]);
+    assert_eq!(status.status.code(), Some(1));
+    let status: serde_json::Value = serde_json::from_slice(&status.stdout).expect("status json");
+    assert_eq!(status["running"], serde_json::json!(false));
+    assert_eq!(status["state"], serde_json::json!("crashed"));
+    assert_eq!(status["pid"].as_u64(), Some(u64::from(crashed_pid)));
+    let crash_log = status["crash_log"].as_str().expect("crash log path");
+    assert!(Path::new(crash_log).exists(), "{crash_log} must exist");
+    assert!(
+        daemon_json(&fixture).exists(),
+        "status must keep crash evidence"
+    );
+
+    let recovered = run_cli(&fixture, &["daemon", "start"]);
+    assert!(
+        recovered.status.success(),
+        "start did not recover: {}",
+        String::from_utf8_lossy(&recovered.stderr)
+    );
+    let recovered: serde_json::Value =
+        serde_json::from_slice(&recovered.stdout).expect("recovered json");
+    let recovered_pid = u32::try_from(recovered["pid"].as_u64().expect("pid")).expect("pid u32");
+    assert_ne!(recovered_pid, crashed_pid);
+    assert!(pid_alive(recovered_pid));
+
+    let live = run_cli(&fixture, &["daemon", "status"]);
+    assert!(live.status.success());
+    let live: serde_json::Value = serde_json::from_slice(&live.stdout).expect("live json");
+    assert_eq!(live["state"], serde_json::json!("running"));
+    assert_eq!(live["pid"].as_u64(), Some(u64::from(recovered_pid)));
 }

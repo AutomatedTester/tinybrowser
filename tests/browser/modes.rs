@@ -137,7 +137,7 @@ fn help_documents_root_and_subcommands() {
         );
         assert!(
             daemon_out.contains(
-                "\n  status  Report daemon status and endpoint as JSON (exits 1 when stopped)"
+                "\n  status  Report daemon status and endpoint as JSON (exits 1 when stopped or crashed)"
             ),
             "{daemon_out}"
         );

@@ -826,9 +826,10 @@ pub(crate) async fn status(sessions: &tokio::sync::Mutex<Sessions>) -> (bool, St
         guard.browser.clone()
     };
     match browser.renderer_health().await {
-        browser::RendererState::Live
-        | browser::RendererState::Starting
-        | browser::RendererState::NoneLive => (true, "ready".to_owned()),
+        browser::RendererState::Live | browser::RendererState::Starting => {
+            (true, "ready".to_owned())
+        }
+        browser::RendererState::NoneLive => (false, "no live renderer".to_owned()),
         browser::RendererState::Failed(error) => (false, error.to_string()),
     }
 }

@@ -152,11 +152,7 @@ fn env_level() -> Option<Level> {
 
 fn profile_log_file(profile: &Profile) -> Option<PathBuf> {
     let home = default_data_home().ok()?;
-    Some(
-        home.join("tinybrowser")
-            .join("logs")
-            .join(format!("{}.log", profile.name().as_str())),
-    )
+    Some(daemon::profile_log_file(profile.name(), &home))
 }
 
 fn run_browser_process<F>(

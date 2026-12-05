@@ -3662,6 +3662,7 @@ dependencies = [
  "browser",
  "cdp",
  "futures-util",
+ "libc",
  "logging",
  "native-tls",
  "net",
@@ -3672,6 +3673,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "webdriver",
+ "windows-sys",
 ]
 
 [[package]]
