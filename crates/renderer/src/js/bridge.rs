@@ -65,8 +65,8 @@ pub(crate) fn install(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Result<()> {
     bridge.set("__tbCrossOriginIsolated", cross_origin_isolated)?;
     // https://w3c.github.io/hr-time/#dfn-current-high-resolution-time
     bridge.set(
-        "__tbTimeResolutionMicros",
-        world.borrow().time_resolution_micros(),
+        "__tbPerformanceNow",
+        crate::js::host_fn::function(ctx, 0, wrap_performance_now)?,
     )?;
     // https://cookiestore.spec.whatwg.org/#dom-cookiestore-get
     let opaque_origin = matches!(world.borrow().doc().origin, url::Origin::Opaque(_));
@@ -96,6 +96,13 @@ pub(crate) fn install(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Result<()> {
 }
 
 static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
+
+// https://w3c.github.io/hr-time/#dom-performance-now
+fn performance_now(ctx: Ctx<'_>) -> f64 {
+    world(&ctx).map_or(0.0, |world| world.borrow().hr_now())
+}
+
+crate::js::host_fn::host_fn!(wrap_performance_now = performance_now(ctx) -> f64);
 
 pub(crate) fn mint_handle() -> String {
     let id = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);

@@ -789,13 +789,6 @@ fn install_common(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Result<()> {
     world
         .borrow_mut()
         .set_window(Persistent::save(ctx, globals.clone()));
-    // https://dom.spec.whatwg.org/#dom-event-timestamp
-    let performance_now: f64 = globals
-        .get::<_, Object>("performance")
-        .and_then(|performance| performance.get::<_, Function>("now"))
-        .and_then(|now| now.call::<_, f64>(()))
-        .unwrap_or(0.0);
-    world.borrow().win_mut().event_clock = (std::time::Instant::now(), performance_now);
     Class::<JsEvent>::define(&globals)?;
     crate::js::bridge::evaluate_shim(ctx, &events::EVENT_CTOR_SHIM)?;
     let bridge = crate::js::bridge::object(ctx)?;
@@ -3054,6 +3047,38 @@ mod realm_tests {
             eval("'onreadystatechange' in document"),
             "true",
             "Document declares its own handlers"
+        );
+        drop(realm);
+        drop(shared);
+    }
+
+    // https://w3c.github.io/hr-time/#dfn-current-high-resolution-time
+    #[test]
+    fn event_timestamps_and_performance_now_share_one_clock() {
+        let services: Arc<dyn BrowserServices> = Arc::new(NullServices::default());
+        let shared = SharedJsRuntime::default();
+        let stop = Arc::new(Stop::new());
+        let documents = Rc::new(RefCell::new(crate::documents::DocumentStore::default()));
+        let registry = Rc::new(RefCell::new(crate::js::RealmRegistry::default()));
+        let world = world_with_document(
+            &shared,
+            &services,
+            &documents,
+            &registry,
+            "https://a.test/",
+            "<!doctype html><p></p>",
+        );
+        let realm = JsRealm::new(&shared.handle(), world, stop).expect("realm");
+        let eval = |source: &str| realm.eval(source).expect("eval");
+        assert_eq!(
+            eval("performance.now() < 60000"),
+            "true",
+            "performance.now is relative to the time origin, not the epoch"
+        );
+        assert_eq!(
+            eval("Math.abs(performance.now() - new Event('x').timeStamp) <= 200"),
+            "true",
+            "an event timestamp and performance.now read the same clock"
         );
         drop(realm);
         drop(shared);

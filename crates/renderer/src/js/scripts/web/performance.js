@@ -4,16 +4,8 @@
 // https://w3c.github.io/navigation-timing/
 // https://w3c.github.io/resource-timing/
 {
-  const __tbNativePerformance = globalThis.performance;
-  const __tbNativeNow = __tbNativePerformance && typeof __tbNativePerformance.now === 'function'
-    ? () => __tbNativePerformance.now()
-    : () => Date.now();
   // https://w3c.github.io/hr-time/#dfn-current-high-resolution-time
-  const __tbResolutionMicros = host.__tbTimeResolutionMicros;
-  const __tbClampTime = value => __tbResolutionMicros <= 1
-    ? value
-    : Math.floor(value * 1000 / __tbResolutionMicros) * __tbResolutionMicros / 1000;
-  const __tbNow = () => __tbClampTime(__tbNativeNow());
+  const __tbNow = () => host.__tbPerformanceNow();
   // https://w3c.github.io/hr-time/#dom-performance-timeorigin
   const __tbTimeOrigin = Date.now() - __tbNow();
 
