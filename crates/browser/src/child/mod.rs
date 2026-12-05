@@ -25,7 +25,10 @@ use crate::wire::{
 };
 
 pub fn serve(sandbox: RendererSandbox) -> io::Result<()> {
+    #[cfg(unix)]
     let (input, mut output) = endpoint()?;
+    #[cfg(not(unix))]
+    let (input, mut output) = endpoint();
     let font_dirs = renderer::preload_system_fonts();
     match sandbox {
         RendererSandbox::Enabled => {
@@ -125,12 +128,8 @@ fn endpoint() -> io::Result<(Box<dyn Read + Send>, Box<dyn Write + Send>)> {
 }
 
 #[cfg(not(unix))]
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "matches fallible unix endpoint signature"
-)]
-fn endpoint() -> io::Result<(Box<dyn Read + Send>, Box<dyn Write + Send>)> {
-    Ok((Box::new(std::io::stdin()), Box::new(std::io::stdout())))
+fn endpoint() -> (Box<dyn Read + Send>, Box<dyn Write + Send>) {
+    (Box::new(std::io::stdin()), Box::new(std::io::stdout()))
 }
 
 fn read_messages(
