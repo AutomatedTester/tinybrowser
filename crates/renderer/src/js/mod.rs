@@ -1429,8 +1429,8 @@ impl JsRealm {
     pub(crate) fn fire_toggle_task(
         &self,
         id: crate::dom::tree::NodeId,
-        old_state: &str,
-        new_state: &str,
+        old_state: crate::dom::ToggleState,
+        new_state: crate::dom::ToggleState,
     ) -> Result<(), JsError> {
         self.with_budget(None, MicrotaskCheckpoint::Perform, || {
             self.context.with(|ctx| {

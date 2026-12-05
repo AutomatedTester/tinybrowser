@@ -3076,13 +3076,18 @@ impl World {
 
     // https://html.spec.whatwg.org/multipage/interactive-elements.html#queue-a-details-toggle-event-task
     // https://html.spec.whatwg.org/multipage/interactive-elements.html#queue-a-dialog-toggle-event-task
-    pub(crate) fn queue_toggle_task(&mut self, id: NodeId, old_state: &str, new_state: &str) {
+    pub(crate) fn queue_toggle_task(
+        &mut self,
+        id: NodeId,
+        old_state: crate::dom::ToggleState,
+        new_state: crate::dom::ToggleState,
+    ) {
         self.task_sink.push(
             crate::task_queue::TaskSource::DomManipulation,
             crate::task_queue::RealmTask::ToggleEvent {
                 id,
-                old_state: old_state.to_owned(),
-                new_state: new_state.to_owned(),
+                old_state,
+                new_state,
             },
         );
     }

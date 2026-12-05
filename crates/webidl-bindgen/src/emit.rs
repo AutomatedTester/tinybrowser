@@ -1965,8 +1965,7 @@ fn enumeration(enumeration: &Enumeration) -> TokenStream {
         impl #name {
             // https://webidl.spec.whatwg.org/#es-enumeration
             #[allow(dead_code, reason = "generated from IDL; conversion is used on demand")]
-            fn from_value<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
-                let string: rquickjs::Coerced<rquickjs::String> = rquickjs::FromJs::from_js(ctx, value)?;
+            pub(crate) fn from_value<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {                let string: rquickjs::Coerced<rquickjs::String> = rquickjs::FromJs::from_js(ctx, value)?;
                 let string = match string.0.to_string() {
                     Ok(string) => string,
                     Err(rquickjs::Error::Utf8(_)) => return Err(rquickjs::Exception::throw_type(ctx, "invalid enumeration value")),

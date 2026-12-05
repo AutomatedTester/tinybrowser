@@ -309,7 +309,7 @@ impl Document {
     // https://html.spec.whatwg.org/multipage/interactive-elements.html#queue-a-dialog-toggle-event-task
     fn run_toggle_task(&mut self, node: NodeId) {
         if let Some((old_state, new_state)) = self.toggles.take(node) {
-            self.fire_js(|js| js.fire_toggle_task(node, &old_state, &new_state));
+            self.fire_js(|js| js.fire_toggle_task(node, old_state, new_state));
         }
         self.adopt_js_work();
     }

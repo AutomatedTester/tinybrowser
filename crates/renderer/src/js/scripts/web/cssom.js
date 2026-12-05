@@ -57,16 +57,6 @@
   __tbReplaceable('scrollY', () => __tbViewportScroll()[1]);
   __tbReplaceable('pageYOffset', () => __tbViewportScroll()[1]);
 
-  // https://drafts.csswg.org/cssom-view/#enumdef-scrollbehavior
-  const __tbScrollBehavior = value => {
-    if (value === undefined) return 'auto';
-    const behavior = __tbToDOMString(value);
-    if (behavior !== 'auto' && behavior !== 'instant' && behavior !== 'smooth') {
-      throw new TypeError(`'${behavior}' is not a valid value for enumeration ScrollBehavior.`);
-    }
-    return behavior;
-  };
-
   // https://webidl.spec.whatwg.org/#es-unrestricted-double
   // https://drafts.csswg.org/cssom-view/#normalize-non-finite-values
   const __tbUnrestrictedDouble = value => {
@@ -77,13 +67,15 @@
     return Number.isFinite(number) ? number : 0;
   };
 
-  // https://webidl.spec.whatwg.org/#es-dictionary
+  // https://drafts.csswg.org/cssom-view/#dictdef-scrolltooptions
   const __tbScrollOptions = value => {
     if (value === undefined || value === null) return { behavior: 'auto' };
     if (typeof value !== 'object' && typeof value !== 'function') {
       throw new TypeError('ScrollToOptions must be an object');
     }
-    const options = { behavior: __tbScrollBehavior(value.behavior) };
+    const options = {
+      behavior: value.behavior === undefined ? 'auto' : value.behavior,
+    };
     if (value.left !== undefined) options.left = __tbUnrestrictedDouble(value.left);
     if (value.top !== undefined) options.top = __tbUnrestrictedDouble(value.top);
     return options;

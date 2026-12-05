@@ -1908,8 +1908,16 @@ fn apply_open_attribute_change(
         if old_open != open {
             owner.borrow_mut().queue_toggle_task(
                 element,
-                if old_open { "open" } else { "closed" },
-                if open { "open" } else { "closed" },
+                if old_open {
+                    crate::dom::ToggleState::Open
+                } else {
+                    crate::dom::ToggleState::Closed
+                },
+                if open {
+                    crate::dom::ToggleState::Open
+                } else {
+                    crate::dom::ToggleState::Closed
+                },
             );
         }
     }

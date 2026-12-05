@@ -52,20 +52,21 @@ pub(super) fn show(ctx: &Ctx<'_>, id: NodeId) -> Result<()> {
     if has_open(ctx, id) {
         return Ok(());
     }
-    let proceed = events::fire_toggle_event(
+    let proceed = events::fire_before_toggle(
         ctx,
         EventTargetKey::Node(id),
-        "beforetoggle",
-        "closed",
-        "open",
-        None,
-        false,
-        true,
+        crate::dom::ToggleState::Closed,
+        crate::dom::ToggleState::Open,
     )?;
     if !proceed || has_open(ctx, id) {
         return Ok(());
     }
-    queue_toggle(ctx, id, "closed", "open")?;
+    queue_toggle(
+        ctx,
+        id,
+        crate::dom::ToggleState::Closed,
+        crate::dom::ToggleState::Open,
+    )?;
     capture_previously_focused(ctx, id)?;
     set_attribute_sync(ctx, id, "open", "")?;
     dialog_focusing_steps(ctx, id)
@@ -76,20 +77,21 @@ pub(super) fn close(ctx: &Ctx<'_>, id: NodeId, result: Option<DomString>) -> Res
     if !has_open(ctx, id) {
         return Ok(());
     }
-    events::fire_toggle_event(
+    events::fire_before_toggle(
         ctx,
         EventTargetKey::Node(id),
-        "beforetoggle",
-        "open",
-        "closed",
-        None,
-        false,
-        false,
+        crate::dom::ToggleState::Open,
+        crate::dom::ToggleState::Closed,
     )?;
     if !has_open(ctx, id) {
         return Ok(());
     }
-    queue_toggle(ctx, id, "open", "closed")?;
+    queue_toggle(
+        ctx,
+        id,
+        crate::dom::ToggleState::Open,
+        crate::dom::ToggleState::Closed,
+    )?;
     remove_attribute_sync(ctx, id, "", "open", false)?;
     if let Some(result) = result {
         set_return_value(ctx, id, result)?;
@@ -174,7 +176,12 @@ fn focus_is_inside(ctx: &Ctx<'_>, id: NodeId) -> Result<bool> {
     Ok(tree::ancestor_chain(&parsed.document.base, id.document, focused.node).contains(&id))
 }
 
-fn queue_toggle(ctx: &Ctx<'_>, id: NodeId, old_state: &str, new_state: &str) -> Result<()> {
+fn queue_toggle(
+    ctx: &Ctx<'_>,
+    id: NodeId,
+    old_state: crate::dom::ToggleState,
+    new_state: crate::dom::ToggleState,
+) -> Result<()> {
     world_for_node(ctx, id)?
         .borrow_mut()
         .queue_toggle_task(id, old_state, new_state);

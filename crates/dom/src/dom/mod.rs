@@ -14,6 +14,28 @@ pub mod serialization;
 pub mod text;
 pub mod tree;
 
+// https://html.spec.whatwg.org/multipage/interactive-elements.html#queue-a-details-toggle-event-task
+// https://html.spec.whatwg.org/multipage/interactive-elements.html#queue-a-dialog-toggle-event-task
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToggleState {
+    Open,
+    Closed,
+}
+
+impl ToggleState {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Closed => "closed",
+        }
+    }
+
+    #[must_use]
+    pub const fn is_open(self) -> bool {
+        matches!(self, Self::Open)
+    }
+}
 // https://dom.spec.whatwg.org/#dom-domerror
 #[derive(Clone, Copy, Debug)]
 pub enum TreeError {

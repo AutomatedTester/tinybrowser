@@ -275,12 +275,9 @@ pub(crate) fn element_scroll(
     );
 }
 
-fn scroll_behavior(value: &str) -> blitz_dom::ScrollBehavior {
-    match value {
-        "instant" => blitz_dom::ScrollBehavior::Instant,
-        "smooth" => blitz_dom::ScrollBehavior::Smooth,
-        _ => blitz_dom::ScrollBehavior::Auto,
-    }
+// https://webidl.spec.whatwg.org/#es-enumeration
+fn scroll_behavior<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> Result<blitz_dom::ScrollBehavior> {
+    Ok(super::element::element_generated::ScrollBehavior::from_value(ctx, value)?.into())
 }
 
 pub(crate) fn install(ctx: &Ctx<'_>) -> Result<()> {
@@ -325,26 +322,27 @@ fn viewport_scroll_offset(ctx: Ctx<'_>) -> Vec<f64> {
 }
 
 // https://drafts.csswg.org/cssom-view/#dom-window-scroll
-fn scroll_viewport(ctx: Ctx<'_>, x: f64, y: f64, behavior: String) {
+fn scroll_viewport<'js>(ctx: Ctx<'js>, x: f64, y: f64, behavior: Value<'js>) -> Result<()> {
+    let behavior = scroll_behavior(&ctx, behavior)?;
     let Ok(world) = world(&ctx) else {
-        return;
+        return Ok(());
     };
     let world = world.borrow();
     let Some(document) = world.main_document_id() else {
-        return;
+        return Ok(());
     };
     let Some(mut parsed) = world.document_mut_by_id(document) else {
-        return;
+        return Ok(());
     };
-    let behavior = scroll_behavior(&behavior);
     parsed
         .document
         .base
         .resolve_if_needed(world.runtime.animation_seconds());
     let Some(root) = root_element(&parsed) else {
-        return;
+        return Ok(());
     };
     parsed.document.base.scroll_to(root.node, x, y, behavior);
+    Ok(())
 }
 
 fn host_element_scroll_position<'js>(ctx: Ctx<'js>, element: Value<'js>, vertical: bool) -> f64 {
@@ -354,15 +352,22 @@ fn host_element_scroll_position<'js>(ctx: Ctx<'js>, element: Value<'js>, vertica
     element_scroll_position(&ctx, id, vertical)
 }
 
-fn host_scroll_element<'js>(ctx: Ctx<'js>, element: Value<'js>, x: f64, y: f64, behavior: String) {
+fn host_scroll_element<'js>(
+    ctx: Ctx<'js>,
+    element: Value<'js>,
+    x: f64,
+    y: f64,
+    behavior: Value<'js>,
+) -> Result<()> {
+    let behavior = scroll_behavior(&ctx, behavior)?;
     let Some(id) = host_node_id(&ctx, &element) else {
-        return;
+        return Ok(());
     };
-    let behavior = scroll_behavior(&behavior);
     element_scroll(&ctx, id, x, y, behavior);
+    Ok(())
 }
 
 crate::js::host_fn::host_fn!(wrap_viewport_scroll_offset = viewport_scroll_offset(ctx, ) -> Vec<f64>);
-crate::js::host_fn::host_fn!(wrap_scroll_viewport = scroll_viewport(ctx, x: f64, y: f64, behavior: String) -> ());
+crate::js::host_fn::host_fn!(wrap_scroll_viewport = scroll_viewport(ctx, x: f64, y: f64, behavior: Value<'js>) -> try ());
 crate::js::host_fn::host_fn!(wrap_host_element_scroll_position = host_element_scroll_position(ctx, element: Value<'js>, vertical: bool) -> f64);
-crate::js::host_fn::host_fn!(wrap_host_scroll_element = host_scroll_element(ctx, element: Value<'js>, x: f64, y: f64, behavior: String) -> ());
+crate::js::host_fn::host_fn!(wrap_host_scroll_element = host_scroll_element(ctx, element: Value<'js>, x: f64, y: f64, behavior: Value<'js>) -> try ());
