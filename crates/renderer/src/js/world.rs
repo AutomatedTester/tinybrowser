@@ -1311,7 +1311,12 @@ pub(crate) enum RealmRequest {
     ClearTimer(super::ClearTimeoutRequest),
     Fetch(Box<super::JsFetchRequest>),
     AbortFetch(super::AbortFetchRequest),
-    Script(NodeId),
+    Script {
+        element: NodeId,
+        run: ScriptRunMode,
+        // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element — the parser decided the script kind and source before later scripts could mutate the element.
+        prepared: Option<super::Script>,
+    },
     HistoryPush {
         url: String,
         state: String,
@@ -1447,8 +1452,30 @@ pub(crate) struct DocumentState {
     pub(crate) pending_blocking_script: Option<NodeId>,
     // https://html.spec.whatwg.org/multipage/scripting.html#list-of-scripts-that-will-execute-when-the-document-has-finished-parsing
     pub(crate) deferred_parser_scripts: Vec<NodeId>,
+    // https://html.spec.whatwg.org/multipage/scripting.html#list-of-scripts-that-will-execute-in-order-as-soon-as-possible
+    pub(crate) in_order_scripts: Vec<NodeId>,
+    // https://html.spec.whatwg.org/multipage/scripting.html#execute-the-script-element — a script's result while its execution is deferred.
+    pub(crate) classic_script_results: HashMap<NodeId, ClassicScriptResult>,
     // https://html.spec.whatwg.org/multipage/parsing.html#the-end — `document.close()` finished the tokenizer; the document still owes the end steps.
     pub(crate) parser_end_pending: HashSet<u32>,
+}
+
+// https://html.spec.whatwg.org/multipage/scripting.html#execute-the-script-element
+pub(crate) enum ClassicScriptResult {
+    Pending,
+    Ready { source: String, filename: String },
+    Failed,
+}
+
+// https://html.spec.whatwg.org/multipage/scripting.html#execute-the-script-element
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScriptRunMode {
+    // https://html.spec.whatwg.org/multipage/scripting.html#set-of-scripts-that-will-execute-as-soon-as-possible
+    WhenReady,
+    // https://html.spec.whatwg.org/multipage/scripting.html#list-of-scripts-that-will-execute-in-order-as-soon-as-possible
+    InOrder,
+    // https://html.spec.whatwg.org/multipage/scripting.html#list-of-scripts-that-will-execute-when-the-document-has-finished-parsing
+    WhenDocumentFinishedParsing,
 }
 
 // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#the-constraint-validation-api
@@ -1514,6 +1541,8 @@ impl DocumentState {
         self.active_parser_aborted = false;
         self.pending_blocking_script = None;
         self.deferred_parser_scripts.clear();
+        self.in_order_scripts.clear();
+        self.classic_script_results.clear();
         self.parser_end_pending.clear();
     }
 
@@ -1536,6 +1565,11 @@ impl DocumentState {
             .retain(|node, _| node.document != document);
         self.dialog_previously_focused
             .retain(|node, _| node.document != document);
+        self.ignore_destructive_writes.remove(&document);
+        self.classic_script_results
+            .retain(|node, _| node.document != document);
+        self.in_order_scripts
+            .retain(|node| node.document != document);
         self.form_past_names
             .borrow_mut()
             .retain(|node, _| node.document != document);
@@ -3054,10 +3088,26 @@ impl World {
         }
     }
 
-    pub(crate) fn queue_script(&mut self, element: NodeId) {
-        self.outbox
-            .borrow_mut()
-            .push_back(RealmRequest::Script(element));
+    pub(crate) fn queue_script(&mut self, element: NodeId, run: ScriptRunMode) {
+        self.outbox.borrow_mut().push_back(RealmRequest::Script {
+            element,
+            run,
+            prepared: None,
+        });
+    }
+
+    // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element
+    pub(crate) fn queue_prepared_script(
+        &mut self,
+        element: NodeId,
+        run: ScriptRunMode,
+        script: super::Script,
+    ) {
+        self.outbox.borrow_mut().push_back(RealmRequest::Script {
+            element,
+            run,
+            prepared: Some(script),
+        });
     }
 
     pub(crate) fn queue_declarative_refresh(&mut self, value: String) {

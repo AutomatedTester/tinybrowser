@@ -3184,6 +3184,58 @@ impl Drop for JsRealm {
     }
 }
 
+// https://html.spec.whatwg.org/multipage/scripting.html#attr-script-async
+// https://html.spec.whatwg.org/multipage/scripting.html#attr-script-defer
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ParserScriptMode {
+    // https://html.spec.whatwg.org/multipage/scripting.html#pending-parsing-blocking-script
+    Blocking,
+    // https://html.spec.whatwg.org/multipage/scripting.html#list-of-scripts-that-will-execute-when-the-document-has-finished-parsing
+    Deferred,
+    // https://html.spec.whatwg.org/multipage/scripting.html#set-of-scripts-that-will-execute-as-soon-as-possible
+    AsSoonAsPossible,
+}
+
+pub(crate) fn parser_script_mode(world: &World, id: crate::dom::tree::NodeId) -> ParserScriptMode {
+    let Some(parsed) = world.document(id) else {
+        return ParserScriptMode::Blocking;
+    };
+    let base = &parsed.document.base;
+    // https://html.spec.whatwg.org/multipage/scripting.html#attr-script-async — async wins over defer.
+    if crate::dom::tree::attr(base, id.node, "async").is_some() {
+        ParserScriptMode::AsSoonAsPossible
+    } else if crate::dom::tree::attr(base, id.node, "defer").is_some() {
+        ParserScriptMode::Deferred
+    } else {
+        ParserScriptMode::Blocking
+    }
+}
+
+// https://html.spec.whatwg.org/multipage/scripting.html#script-force-async
+pub(crate) fn dynamic_script_run_mode(
+    world: &World,
+    id: crate::dom::tree::NodeId,
+) -> crate::js::world::ScriptRunMode {
+    let has_async = world.document(id).is_some_and(|parsed| {
+        crate::dom::tree::attr(&parsed.document.base, id.node, "async").is_some()
+    });
+    if has_async || world.script_force_async(id) {
+        crate::js::world::ScriptRunMode::WhenReady
+    } else {
+        crate::js::world::ScriptRunMode::InOrder
+    }
+}
+
+// https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element
+pub(crate) fn parser_run_mode(mode: ParserScriptMode) -> crate::js::world::ScriptRunMode {
+    match mode {
+        ParserScriptMode::Deferred => crate::js::world::ScriptRunMode::WhenDocumentFinishedParsing,
+        ParserScriptMode::Blocking | ParserScriptMode::AsSoonAsPossible => {
+            crate::js::world::ScriptRunMode::WhenReady
+        }
+    }
+}
+
 pub(crate) fn script_at(world: &World, id: crate::dom::tree::NodeId) -> Option<Script> {
     let parsed = world.document(id)?;
     let base = &parsed.document.base;

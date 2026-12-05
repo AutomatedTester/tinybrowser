@@ -44,6 +44,8 @@ const MODULE_DYNAMIC_ROOT_PATH = "/dynamic-root.js";
 const MODULE_DYNAMIC_LEAF_PATH = "/dynamic-leaf.js";
 const ECHO_PATH = "/echo";
 const MULTI_PATH = "/multi";
+const DEFER_PATH = "/defer";
+const DEFER_SCRIPT_PATH = "/defer.js";
 
 const AX_HTML = `<!doctype html>
 <html>
@@ -171,6 +173,30 @@ async function startLiveServer(): Promise<LiveServer> {
     if (url === BLOCKED_SCRIPT_PATH) {
       response.writeHead(200, { "content-type": "text/javascript" });
       response.end("window.__blockedScript = true;");
+      return;
+    }
+    if (url === DEFER_PATH) {
+      response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      response.write(
+        '<!doctype html><script>window.__order = [];</script>' +
+          `<script defer src="${DEFER_SCRIPT_PATH}"></script>`,
+      );
+      setTimeout(() => {
+        response.write(
+          "<script>window.__order.push('inline'); window.__inline = 'yes';" +
+            "addEventListener('DOMContentLoaded', () => {" +
+            "window.__dcl = window.__order.join(',');" +
+            "});</script>",
+        );
+        response.end("<p id=\"mark\">defer page</p>");
+      }, 50);
+      return;
+    }
+    if (url === DEFER_SCRIPT_PATH) {
+      response.writeHead(200, { "content-type": "text/javascript" });
+      response.end(
+        "window.__order.push('defer'); window.__deferSaw = window.__inline;",
+      );
       return;
     }
     if (url === MODULE_PATH) {
@@ -1165,6 +1191,31 @@ describe("live Wasm 0.9.0 surface", () => {
         });
         expect(disabled.ok).toBe(true);
         context.setCacheDisabled(false);
+      } finally {
+        tab.dispose();
+        context.dispose();
+      }
+    });
+  });
+
+  // https://html.spec.whatwg.org/multipage/scripting.html#list-of-scripts-that-will-execute-when-the-document-has-finished-parsing
+  test("a deferred script runs after a later inline script in a chunked response", async () => {
+    await withBrowser(async (browser) => {
+      const context = browser.createContext();
+      const tab = context.openTab("http://defer.test/");
+      try {
+        const navigation = await tab.goto(`${live.baseUrl}${DEFER_PATH}`, {
+          waitUntil: "load",
+          timeoutMs: 5_000,
+        });
+        expect(navigation.ok).toBe(true);
+        expect(navigation.reason).toBe("load");
+        expect(tab.eval("window.__order.join(',')")).toBe("inline,defer");
+        expect(tab.eval("window.__deferSaw")).toBe("yes");
+        expect(tab.eval("window.__dcl")).toBe("inline,defer");
+        expect(tab.eval("document.getElementById('mark').textContent")).toBe(
+          "defer page",
+        );
       } finally {
         tab.dispose();
         context.dispose();
