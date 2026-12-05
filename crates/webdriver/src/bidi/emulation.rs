@@ -87,12 +87,31 @@ fn tabs_in(state: &Arc<BidiState>, user_context: &UserContextId) -> Vec<TabHandl
         .collect()
 }
 
-fn user_context_error(error: &browser::BrowserError, user_context: &UserContextId) -> BidiError {
+fn user_context_error(error: browser::BrowserError, user_context: &UserContextId) -> BidiError {
     match error {
         browser::BrowserError::UnknownUserContext => {
             BidiError::no_such_user_context(user_context.as_str())
         }
-        other => BidiError::unknown_error(other.to_string()),
+        browser::BrowserError::UnknownTab
+        | browser::BrowserError::InvalidOrigin
+        | browser::BrowserError::InvalidStorageState
+        | browser::BrowserError::PersistFailed
+        | browser::BrowserError::TabIdExhausted
+        | browser::BrowserError::TooManyTabs
+        | browser::BrowserError::InvalidTimeZone
+        | browser::BrowserError::Stopped => BidiError::unknown_error(error.to_string()),
+    }
+}
+
+async fn record_emulated_user_contexts(state: &Arc<BidiState>, user_contexts: &[UserContextId]) {
+    let Some(sid) = state.session_id.lock().await.clone() else {
+        return;
+    };
+    let mut guard = state.sessions.lock().await;
+    if let Some(session) = guard.open.get_mut(&sid) {
+        session
+            .emulated_user_contexts
+            .extend(user_contexts.iter().cloned());
     }
 }
 
@@ -130,6 +149,7 @@ pub(crate) async fn set_user_agent_override(state: &Arc<BidiState>, params: &Val
             }
         }
         Targets::UserContexts(user_contexts) => {
+            record_emulated_user_contexts(state, &user_contexts).await;
             let mut overrides = Vec::with_capacity(user_contexts.len());
             for user_context in user_contexts {
                 let identity = match &user_agent {
@@ -137,7 +157,7 @@ pub(crate) async fn set_user_agent_override(state: &Arc<BidiState>, params: &Val
                         let base = state
                             .browser
                             .user_context_identity(&user_context)
-                            .map_err(|error| user_context_error(&error, &user_context))?;
+                            .map_err(|error| user_context_error(error, &user_context))?;
                         Some(emulated_identity(&base, user_agent)?)
                     }
                     None => None,
@@ -148,7 +168,7 @@ pub(crate) async fn set_user_agent_override(state: &Arc<BidiState>, params: &Val
                 state
                     .browser
                     .set_user_context_identity_override(&user_context, identity)
-                    .map_err(|error| user_context_error(&error, &user_context))?;
+                    .map_err(|error| user_context_error(error, &user_context))?;
                 for tab in tabs_in(state, &user_context) {
                     let _ = tab.sync_identity().await;
                 }
@@ -189,23 +209,28 @@ pub(crate) async fn set_timezone_override(state: &Arc<BidiState>, params: &Value
     let tabs = match resolve_targets(state, map).await? {
         Targets::Contexts(tabs) => tabs,
         Targets::UserContexts(user_contexts) => {
+            record_emulated_user_contexts(state, &user_contexts).await;
             let mut tabs = Vec::new();
             for user_context in user_contexts {
                 state
                     .browser
                     .set_user_context_time_zone(&user_context, time_zone.clone())
-                    .map_err(|error| user_context_error(&error, &user_context))?;
+                    .map_err(|error| user_context_error(error, &user_context))?;
                 tabs.extend(tabs_in(state, &user_context));
             }
             tabs
         }
     };
+    let mut failure = None;
     for tab in tabs {
-        tab.set_time_zone(time_zone.clone())
-            .await
-            .map_err(|error| BidiError::unknown_error(error.to_string()))?;
+        if let Err(error) = tab.set_time_zone(time_zone.clone()).await {
+            failure.get_or_insert(error);
+        }
     }
-    Ok(json!({}))
+    match failure {
+        Some(error) => Err(BidiError::unknown_error(error.to_string())),
+        None => Ok(json!({})),
+    }
 }
 
 // https://w3c.github.io/webdriver-bidi/#command-emulation-setLocaleOverride
