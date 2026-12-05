@@ -42,6 +42,7 @@ impl CachedResponse {
     // https://www.rfc-editor.org/rfc/rfc9111#section-4
     fn stored_exchange(
         outcome: &DialOutcome,
+        control: CacheControl,
         stored_at: Instant,
         stored_wall: SystemTime,
         request_headers: Vec<(String, String)>,
@@ -49,7 +50,6 @@ impl CachedResponse {
     ) -> Self {
         let mut outcome = outcome.clone();
         outcome.cookies_stored = false;
-        let control = CacheControl::parse(&outcome.headers);
         Self {
             outcome,
             stored_at,
@@ -323,23 +323,25 @@ impl HttpCache {
         outcome: &DialOutcome,
     ) {
         let directives = RequestDirectives::parse(sent);
+        let control = CacheControl::parse(&outcome.headers);
         if !request.method.is_safe() {
             self.invalidate_unsafe(request, partition, outcome);
             // https://www.rfc-editor.org/rfc/rfc9110#section-8.7
             // https://www.rfc-editor.org/rfc/rfc9111#section-5.2.1.5
             if !self.is_disabled() && (200..400).contains(&outcome.status) && !directives.no_store {
-                self.store_content_location(request, sent, initiator, partition, outcome);
+                self.store_content_location(request, sent, initiator, partition, outcome, control);
             }
             return;
         }
         if self.is_disabled()
             || directives.no_store
-            || !storable(request, outcome, effective_mode(request))
+            || !storable(request, outcome, &control, effective_mode(request))
         {
             return;
         }
         let entry = CachedResponse::stored_exchange(
             outcome,
+            control,
             self.clock.monotonic(),
             self.clock.now(),
             sent.to_vec(),
@@ -377,8 +379,9 @@ impl HttpCache {
         initiator: &url::Origin,
         partition: u64,
         outcome: &DialOutcome,
+        control: CacheControl,
     ) {
-        let Some(target) = content_location_target(request, outcome) else {
+        let Some(target) = content_location_target(request, outcome, &control) else {
             return;
         };
         let mut get = request.clone();
@@ -389,6 +392,7 @@ impl HttpCache {
             .retain(|(name, _)| !is_conditional_name(name) && !name.eq_ignore_ascii_case("range"));
         let entry = CachedResponse::stored_exchange(
             outcome,
+            control,
             self.clock.monotonic(),
             self.clock.now(),
             headers,
@@ -423,11 +427,12 @@ impl HttpCache {
         if self.is_disabled() || RequestDirectives::parse(sent).no_store {
             return false;
         }
+        let control = CacheControl::parse(&head.headers);
         if !request.method.is_safe() {
             return (200..400).contains(&head.status)
-                && content_location_target(request, head).is_some();
+                && content_location_target(request, head, &control).is_some();
         }
-        storable(request, head, effective_mode(request))
+        storable(request, head, &control, effective_mode(request))
     }
 
     // https://www.rfc-editor.org/rfc/rfc9111#section-4.3.4
@@ -794,15 +799,19 @@ fn is_merge_protected(name: &str) -> bool {
 }
 
 // https://www.rfc-editor.org/rfc/rfc9111#section-3
-fn storable(request: &DialRequest, outcome: &DialOutcome, mode: RequestCache) -> bool {
+fn storable(
+    request: &DialRequest,
+    outcome: &DialOutcome,
+    control: &CacheControl,
+    mode: RequestCache,
+) -> bool {
     request.method == Method::GET
         && !has_page_conditional(request)
         && request.policy.exposes_response()
-        && storable_outcome(outcome, mode)
+        && storable_outcome(outcome, control, mode)
 }
 
-fn storable_outcome(outcome: &DialOutcome, mode: RequestCache) -> bool {
-    let control = CacheControl::parse(&outcome.headers);
+fn storable_outcome(outcome: &DialOutcome, control: &CacheControl, mode: RequestCache) -> bool {
     !matches!(mode, RequestCache::NoStore)
         // https://fetch.spec.whatwg.org/#concept-http-network-fetch
         && !matches!(outcome.body, ResponseBody::Undecodable)
@@ -812,7 +821,7 @@ fn storable_outcome(outcome: &DialOutcome, mode: RequestCache) -> bool {
         && !outcome.response_type.is_opaque()
         && !control.has("no-store")
         && !vary_star(outcome)
-        && (explicit_freshness(outcome, &control)
+        && (explicit_freshness(outcome, control)
             || control.has("public")
             || heuristically_cacheable(outcome.status))
 }
@@ -1217,11 +1226,15 @@ fn header_url(outcome: &DialOutcome, name: &str, base: &Url) -> Option<Url> {
 }
 
 // https://www.rfc-editor.org/rfc/rfc9110#section-8.7
-fn content_location_target(request: &DialRequest, outcome: &DialOutcome) -> Option<Url> {
+fn content_location_target(
+    request: &DialRequest,
+    outcome: &DialOutcome,
+    control: &CacheControl,
+) -> Option<Url> {
     let target = header_url(outcome, "content-location", &request.url)?;
     (target.origin() == request.url.origin()
         && request.policy.exposes_response()
-        && storable_outcome(outcome, effective_mode(request)))
+        && storable_outcome(outcome, control, effective_mode(request)))
     .then_some(target)
 }
 
@@ -2357,7 +2370,14 @@ mod tests {
                 httpdate::fmt_http_date(now - Duration::from_secs(1000)),
             ),
         ];
-        let entry = CachedResponse::stored_exchange(&stored, Instant::now(), now, Vec::new(), 0);
+        let entry = CachedResponse::stored_exchange(
+            &stored,
+            CacheControl::parse(&stored.headers),
+            Instant::now(),
+            now,
+            Vec::new(),
+            0,
+        );
         assert_eq!(heuristic_lifetime(&entry), Some(100));
     }
 
