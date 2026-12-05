@@ -1162,12 +1162,12 @@ pub(crate) struct WindowData {
     pub(crate) transient_activation: Option<Instant>,
     // https://html.spec.whatwg.org/multipage/interaction.html#dom-useractivation-hasbeenactive
     pub(crate) sticky_activation: bool,
-    // https://dom.spec.whatwg.org/#dom-event-timestamp
-    pub(crate) event_clock: (Instant, f64),
 }
 
 pub(crate) struct World {
     pub(crate) runtime: FrameRuntime,
+    // https://w3c.github.io/hr-time/#dfn-time-origin
+    hr_origin: Instant,
     pub(crate) kind: GlobalKind,
     realm: crate::task_queue::RealmId,
     pub(crate) doc: Rc<RefCell<DocumentData>>,
@@ -1647,10 +1647,10 @@ impl World {
             clicks_in_progress: HashSet::new(),
             transient_activation: None,
             sticky_activation: false,
-            event_clock: (Instant::now(), 0.0),
         }));
         Self {
             runtime: runtime.clone(),
+            hr_origin: runtime.clock.monotonic(),
             kind: GlobalKind::Document,
             realm,
             doc,
@@ -1693,6 +1693,7 @@ impl World {
         let realm = main.runtime.registry.borrow_mut().allocate_realm();
         Self {
             runtime: main.runtime.clone(),
+            hr_origin: main.hr_origin,
             kind: GlobalKind::Document,
             realm,
             doc: Rc::clone(&main.doc),
@@ -2197,6 +2198,18 @@ impl World {
         } else {
             100
         }
+    }
+
+    // https://w3c.github.io/hr-time/#dfn-current-high-resolution-time
+    pub(crate) fn hr_now(&self) -> f64 {
+        let millis = self
+            .runtime
+            .clock
+            .monotonic()
+            .saturating_duration_since(self.hr_origin)
+            .as_secs_f64()
+            * 1000.0;
+        clamp_time(millis, self.time_resolution_micros())
     }
 
     pub(crate) fn is_attached(&self) -> bool {
@@ -3847,10 +3860,7 @@ impl World {
 }
 
 // https://w3c.github.io/hr-time/#dfn-current-high-resolution-time
-pub(crate) fn clamp_time(millis: f64, resolution_micros: u32) -> f64 {
-    if resolution_micros <= 1 {
-        return millis;
-    }
+fn clamp_time(millis: f64, resolution_micros: u32) -> f64 {
     let step = f64::from(resolution_micros);
     ((millis * 1000.0) / step).floor() * step / 1000.0
 }

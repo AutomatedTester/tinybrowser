@@ -31,13 +31,8 @@ fn stamp_event(ctx: &Ctx<'_>, event: &JsEvent) {
     let Ok(world) = bindings::world(ctx) else {
         return;
     };
-    let (now, resolution) = {
-        let world = world.borrow();
-        let (sampled, origin) = world.win().event_clock;
-        let now = origin + sampled.elapsed().as_secs_f64() * 1000.0;
-        (now, world.time_resolution_micros())
-    };
-    event.state_mut().time_stamp = super::world::clamp_time(now, resolution);
+    let now = world.borrow().hr_now();
+    event.state_mut().time_stamp = now;
 }
 
 // https://dom.spec.whatwg.org/#concept-event-target

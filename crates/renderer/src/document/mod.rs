@@ -3298,9 +3298,7 @@ impl Document {
 
     // https://w3c.github.io/hr-time/#dom-performance-now
     fn performance_now(&self) -> f64 {
-        let world = self.world.borrow();
-        let (sampled, origin) = world.win().event_clock;
-        origin + sampled.elapsed().as_secs_f64() * 1000.0
+        self.world.borrow().hr_now()
     }
 
     // https://fetch.spec.whatwg.org/#concept-tao-check
