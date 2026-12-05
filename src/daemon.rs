@@ -9,10 +9,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use browser::{
-    private_fs,
     AgentOptions, Browser, BrowserError, BrowserHandle, BrowserOpenError, BrowserOptions,
     ProcessCarrier, Profile, ProfileName, ProfilePersistence, RendererSandbox, RendererState,
-    TabError,
+    TabError, private_fs,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1052,7 +1051,9 @@ fn env_runtime_dir() -> Option<PathBuf> {
 }
 
 fn acquire_lock(runtime: &Path) -> io::Result<Option<File>> {
-    let file = private_fs::file_options().create(true).open(runtime.join("lock"))?;
+    let file = private_fs::file_options()
+        .create(true)
+        .open(runtime.join("lock"))?;
     match file.try_lock() {
         Ok(()) => Ok(Some(file)),
         Err(TryLockError::WouldBlock) => Ok(None),

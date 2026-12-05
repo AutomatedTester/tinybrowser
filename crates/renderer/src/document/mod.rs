@@ -5226,7 +5226,6 @@ mod tests {
         assert_eq!(eval(&mut engine, "window.__ran ?? 'no'"), "no");
     }
 
-
     // https://html.spec.whatwg.org/multipage/scripting.html#list-of-scripts-that-will-execute-when-the-document-has-finished-parsing
     #[test]
     fn deferred_scripts_wait_for_the_end_and_run_in_document_order() {

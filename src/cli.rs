@@ -1076,7 +1076,10 @@ mod tests {
         assert_eq!(chrome.identity.vendor, "Google Inc.");
 
         let tinybrowser = network(&["daemon", "serve", "--identity", "tinybrowser"]);
-        assert_eq!(tinybrowser.identity, browser::AgentOptions::default().identity);
+        assert_eq!(
+            tinybrowser.identity,
+            browser::AgentOptions::default().identity
+        );
     }
 
     #[test]

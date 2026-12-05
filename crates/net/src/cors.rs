@@ -715,7 +715,11 @@ mod tests {
     ) {
         let grant = PreflightGrant::parse(200, response, origin, credentials)
             .expect("a successful preflight");
-        cache.store(PreflightKey::new(None, origin, url, credentials), grant, now);
+        cache.store(
+            PreflightKey::new(None, origin, url, credentials),
+            grant,
+            now,
+        );
     }
 
     fn headers(pairs: &[(&str, &str)]) -> HeaderMap {

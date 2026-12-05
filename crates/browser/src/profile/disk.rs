@@ -56,7 +56,9 @@ impl ProfileStore {
             .join("profiles")
             .join(profile.name().as_str());
         private_fs::create_dir(&root)?;
-        let lock = private_fs::file_options().create(true).open(root.join("lock"))?;
+        let lock = private_fs::file_options()
+            .create(true)
+            .open(root.join("lock"))?;
         lock.try_lock().map_err(io::Error::from)?;
         Ok(Self {
             root,
