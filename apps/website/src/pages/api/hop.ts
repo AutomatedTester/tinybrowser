@@ -72,8 +72,6 @@ async function handleHop({ request, url: requestUrl }: APIContext): Promise<Resp
     return frameHop({ error: "connect" }, new Uint8Array(0))
   }
 
-  // Serve same-origin `/api/demo/*` fixtures directly in-worker so the demo
-  // never triggers a Workers self-fetch loop.
   if (target.origin === requestUrl.origin && target.pathname.startsWith("/api/demo/")) {
     const cookie = findHeader(hop.headers, "cookie")
     const name = target.pathname.slice("/api/demo/".length)
@@ -96,7 +94,6 @@ async function handleHop({ request, url: requestUrl }: APIContext): Promise<Resp
     try {
       headers.append(name, value)
     } catch {
-      // Drop malformed headers rather than failing the whole hop.
     }
   }
 
@@ -182,9 +179,6 @@ async function serializeResponse(
   for (const [name, value] of upstream.headers.entries()) {
     const lower = name.toLowerCase()
     if (lower === "set-cookie") continue
-    // Workers `fetch` transparently decompresses gzip/br bodies, so forwarding
-    // the original `content-encoding` or `content-length` would make the
-    // component's BodyReader try to decompress plain text.
     if (stripEncoding && (lower === "content-encoding" || lower === "content-length")) continue
     headers.push([name, value])
   }
@@ -251,7 +245,6 @@ function isBlockedHost(target: URL): boolean {
     return true
   }
 
-  // IPv6 literal in URL.hostname is bracketed: `[::1]`.
   if (host.startsWith("[")) {
     const inner = host.slice(1, -1)
     if (

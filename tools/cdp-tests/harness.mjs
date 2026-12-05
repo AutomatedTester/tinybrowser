@@ -11,9 +11,6 @@ export class CommandError extends Error {}
 
 let activeRunner = null;
 
-// One worker runs one control script, so an unhandled rejection inside the
-// script is a test failure. content_shell routes these to its own completion
-// handler; killing the worker would lose the already-logged output.
 process.on("unhandledRejection", (reason) => {
   const error = reason instanceof Error ? reason : new Error(String(reason));
   if (activeRunner) activeRunner.reject(error);
@@ -443,7 +440,6 @@ class Page {
         expression: `(function() {
           document.write('${escaped}');
 
-          // Wait for all external scripts to load.
           const promise = new Promise(resolve => { window._loadHTMLResolve = resolve; })
             .then(() => { delete window._loadHTMLResolve; });
           if (document.querySelector('script[src]')) {

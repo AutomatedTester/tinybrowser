@@ -1,27 +1,3 @@
-# Unified CI pipeline:
-#
-#   Stage 1 (parallel):
-#     check       — formatting, clippy (-D warnings), embedded JS syntax,
-#                   realm-free layer check, parsed-type guards, rustdoc, Python
-#                   stack, workspace tests, wasm32-wasip2 check, the android
-#                   aarch64 cross-check, and the Playwright internal bridge spec.
-#     packages    — npm packaging gate: Cargo/CLI/Wasm/Executor version parity,
-#                   CLI tests including the `pack-cli.mjs` platform optional
-#                   package packing tests, the @tinybrowser/wasm typecheck +
-#                   unit tests, and the Executor app tests (the live wasm lane
-#                   runs at release time, against the built artifact).
-#     sandbox     — macOS & Windows clippy and sandbox tests.
-#     playwright  — upstream Playwright `tests/page/` specs against tinybrowser
-#                   over CDP, gated by `tools/playwright/pw-expectations.json`.
-#
-#   Stage 2 (after check + playwright pass, when relevant paths changed):
-#     wpt-*       — full WPT suite (14 in-process harness chunks + 6 WebDriver
-#                   chunks) + test262, merged and published to
-#                   `tinybrowser-dev/tinybrowser-wpt-results`. The in-process
-#                   lane keeps one file in flight per process, so a page that
-#                   aborts it costs one verdict; browser-policy directories
-#                   (SRI, ORB, CSP redirects, cookies, window.open) run in the
-#                   WebDriver lane (#241).
 name: CI
 
 on:
@@ -55,13 +31,8 @@ concurrency:
 
 env:
   CARGO_INCREMENTAL: "0"
-  # Line tables keep panic and crash backtraces usable (file:line) at a
-  # fraction of full debuginfo; the 14 GB runner disk stays comfortable.
   CARGO_PROFILE_WPT_DEBUG: "line-tables-only"
-  # Mirrors the flake devShell: link the runner's OpenSSL instead of building
-  # a vendored copy.
   OPENSSL_NO_VENDOR: "1"
-  # Dispatch inputs are empty on pushes, so every use goes through these.
   WPT_HARNESS_CHUNKS: ${{ inputs.harness-chunks || '14' }}
   WPT_WEBDRIVER_CHUNKS: ${{ inputs.webdriver-chunks || '6' }}
   WPT_TEST_TYPES: ${{ inputs.test-types || 'testharness crashtest reftest wdspec' }}
@@ -160,9 +131,6 @@ jobs:
       - name: CLI tests
         run: node --test packages/cli/test/cli.test.mjs
       - name: Wasm package check
-        # test/live-wasm.test.ts instantiates a real component from dist/, so it
-        # runs in the release `npm-packages` job where the wasm32-wasip2
-        # artifact exists. This lane keeps typecheck and unit tests fast.
         working-directory: packages/wasm
         run: bun run check:ci
       - name: Executor tests
@@ -202,9 +170,6 @@ jobs:
           RUSTC_WRAPPER: "sccache"
         run: cargo check -p tinybrowser-wasm --target wasm32-wasip2
       - name: Android aarch64 cross-check
-        # The libc bindings for android aarch64 omit syscalls the kernel still
-        # implements; the release build finds out at tag time unless a push
-        # compiles the renderer sandbox for the same target.
         env:
           OPENSSL_NO_VENDOR: "0"
           SCCACHE_GHA_ENABLED: "true"

@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+"""Fail on comments outside the allowed forms in source and workflow files.
+
+usage: tools/comment-check ROOT...
+
+Only `SAFETY:` invariants and spec/RFC URL citations (optionally followed by a
+one-line ` — ` disagreement or UA-defined-constant note) are allowed. `#!`
+shebangs are ignored. YAML block scalars are program text, not comments, so
+their contents are never inspected.
+"""
+
+import re
+import sys
+from pathlib import Path
+
+SLASH_SUFFIXES = {".rs", ".js", ".ts", ".mjs", ".wit"}
+HASH_SUFFIXES = {".py", ".sh", ".yml", ".yaml"}
+SKIP_DIRS = {
+    "generated",
+    "third_party",
+    "node_modules",
+    ".venv",
+    "dist",
+    "target",
+}
+
+SAFETY_SLASH = re.compile(r"^\s*// SAFETY: \S")
+URL_SLASH = re.compile(r"^\s*// ?<?https?://\S+>?( — .+)?$")
+URL_DOC = re.compile(r"^\s*/// ?<?https?://\S+>?( — .+)?$")
+SHEBANG = re.compile(r"^\s*#!")
+SAFETY_HASH = re.compile(r"^\s*# SAFETY: \S")
+URL_HASH = re.compile(r"^\s*# ?<?https?://\S+>?( — .+)?$")
+BLOCK_HEADER = re.compile(r"(?::|\s)[|>][+-]?\d*\s*$")
+
+
+def yaml_comments(text):
+    """Yields (line number, line) for real YAML comments, skipping block scalars."""
+    block = None
+    for number, line in enumerate(text.splitlines(), 1):
+        stripped = line.strip()
+        if block is not None:
+            if not stripped or (len(line) - len(line.lstrip())) > block:
+                continue
+            block = None
+        if stripped.startswith("#"):
+            yield number, line
+            continue
+        if BLOCK_HEADER.search(line):
+            block = len(line) - len(line.lstrip())
+
+
+def violations(path):
+    text = path.read_text(encoding="utf-8", errors="replace")
+    suffix = path.suffix
+    if suffix in SLASH_SUFFIXES:
+        for number, line in enumerate(text.splitlines(), 1):
+            stripped = line.strip()
+            if not stripped.startswith("//"):
+                continue
+            if SAFETY_SLASH.match(line) or URL_SLASH.match(line) or URL_DOC.match(line):
+                continue
+            yield number, line
+    elif suffix in HASH_SUFFIXES:
+        lines = (
+            yaml_comments(text)
+            if suffix in (".yml", ".yaml")
+            else enumerate(text.splitlines(), 1)
+        )
+        for number, line in lines:
+            if not line.strip().startswith("#"):
+                continue
+            if SHEBANG.match(line) or SAFETY_HASH.match(line) or URL_HASH.match(line):
+                continue
+            yield number, line
+
+
+def main(roots):
+    root = Path(__file__).resolve().parent.parent
+    failures = 0
+    for name in roots:
+        base = root / name
+        if not base.exists():
+            continue
+        for path in sorted(base.rglob("*")):
+            if not path.is_file():
+                continue
+            if any(part in SKIP_DIRS for part in path.parts):
+                continue
+            if path.suffix not in SLASH_SUFFIXES | HASH_SUFFIXES:
+                continue
+            for number, line in violations(path):
+                try:
+                    relative = path.relative_to(root)
+                except ValueError:
+                    relative = path
+                print(f"{relative}:{number}:{line}")
+                failures += 1
+    return failures
+
+
+if __name__ == "__main__":
+    count = main(sys.argv[1:] or ["src", "crates", "tools", "tests", "apps", "packages", ".github"])
+    sys.exit(1 if count else 0)

@@ -86,9 +86,6 @@ async function discoverTests() {
 }
 
 const ABSOLUTE_URL = /(?:https?|wss?):\/\/[^\s'"`\\<>]+/g;
-// Namespace and documentation links that appear in test sources without
-// causing a network request. Everything else is a Chromium test-server
-// destination we cannot serve offline.
 const DOCUMENTATION_HOSTS = new Set([
   "bugs.webkit.org",
   "chromium-review.googlesource.com",

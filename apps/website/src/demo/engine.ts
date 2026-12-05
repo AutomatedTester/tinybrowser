@@ -187,8 +187,6 @@ export function paintCanvas(options: {
     setCanvasScale(targetCanvas, frame.width / width)
     setCanvasScale(targetOverlay, frame.width / width)
 
-    // jco returns a fresh unshared ArrayBuffer; view it instead of copying 1 MiB
-    // every frame. A SharedArrayBuffer still needs the copy ImageData expects.
     const rgba = frame.rgba
     const pixels =
       rgba.buffer instanceof ArrayBuffer

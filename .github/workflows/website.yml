@@ -1,16 +1,3 @@
-# The public site: the home page with the Wasm demo and the WPT dashboard at
-# /wpt. The demo runs the @tinybrowser/wasm release pinned in
-# apps/website/package.json, so a new engine reaches the site by bumping that
-# pin, not by a Release run.
-#
-# Triggers:
-#
-#   push          the website changed; rebuild with the published WPT data.
-#   workflow_run  CI finished on main and may have published new WPT results.
-#
-# Deploy goes through Alchemy (`Cloudflare.Website.Astro`), which runs the
-# Astro build and uploads the Worker + static assets to Cloudflare. The stack
-# refuses any stage but prod.
 
 name: Website
 
@@ -29,7 +16,6 @@ on:
 permissions:
   contents: read
 
-# One deployment at a time; a queued run waits rather than racing the upload.
 concurrency:
   group: deploy-prod
   cancel-in-progress: false
@@ -48,8 +34,6 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # The published history. A missing record is not an error: the site
-      # renders its empty state and the first WPT run fills it in.
       - uses: actions/checkout@v7
         with:
           repository: tinybrowser-dev/tinybrowser-wpt-results
@@ -78,8 +62,6 @@ jobs:
         working-directory: apps/website
         run: bunx alchemy deploy --stage prod --yes
 
-      # Without the token there is nowhere to deploy yet, but the site still
-      # builds so the push is checked and the log says why nothing shipped.
       - name: Build without deploying
         if: env.CLOUDFLARE_API_TOKEN == ''
         working-directory: apps/website
