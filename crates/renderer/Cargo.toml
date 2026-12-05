@@ -52,7 +52,7 @@ writeable = "0.6"
 tokio = { version = "1.53", default-features = false, features = ["sync"] }
 url = { version = "2", features = ["serde"] }
 # QuickJS-ng via rquickjs; `std` uses shipped linux bindings (no bindgen).
-rquickjs = { version = "0.14.0", default-features = false, features = ["std", "loader", "macro"] }
+rquickjs = { version = "0.15.0", default-features = false, features = ["std", "loader", "macro"] }
 # Value-only seam for script results crossing to a carrier.
 serde = { version = "1", features = ["derive"] }
 # Already in Cargo.lock and the shipping binary; used to parse `<script type="importmap">`.

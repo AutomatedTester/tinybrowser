@@ -175,7 +175,7 @@ fn run_file(runtime: &Runtime, harness: &Harness, case: &TestCase) -> Verdict {
     if let Some(failure) = failure {
         return classify_failure(&case.meta, &failure);
     }
-    finish(runtime, &case.meta, &async_result)
+    finish(&context, &case.meta, &async_result)
 }
 
 fn run_module(runtime: &Runtime, harness: &Harness, case: &TestCase) -> Verdict {
@@ -199,7 +199,7 @@ fn run_module(runtime: &Runtime, harness: &Harness, case: &TestCase) -> Verdict 
                 }
             };
         let settled = promise.finish::<()>();
-        while ctx.execute_pending_job() {}
+        while ctx.drain_jobs().is_err() {}
         if let Err(error) = settled {
             failure = Some(failure_from_error(&ctx, error));
         }
@@ -207,7 +207,7 @@ fn run_module(runtime: &Runtime, harness: &Harness, case: &TestCase) -> Verdict 
     if let Some(failure) = failure {
         return classify_failure(&case.meta, &failure);
     }
-    finish(runtime, &case.meta, &async_result)
+    finish(&context, &case.meta, &async_result)
 }
 
 fn prepare(
@@ -254,14 +254,14 @@ fn prepare(
 }
 
 fn finish(
-    runtime: &Runtime,
+    context: &Context,
     meta: &Meta,
     async_result: &Rc<RefCell<Option<Result<(), String>>>>,
 ) -> Verdict {
     if !meta.is_async() {
         return completed(meta);
     }
-    if let Err(error) = drain_jobs(runtime) {
+    if let Err(error) = context.with(|ctx| ctx.drain_jobs()) {
         return Verdict::Fail(format!("pending job: {error}"));
     }
     match async_result.borrow_mut().take() {
@@ -393,16 +393,6 @@ fn value_failure(value: &Value<'_>) -> Failure {
         .flatten()
         .unwrap_or_else(|| format!("{value:?}"));
     Failure::Runtime { name, message }
-}
-
-fn drain_jobs(runtime: &Runtime) -> Result<(), String> {
-    loop {
-        match runtime.execute_pending_job() {
-            Ok(true) => {}
-            Ok(false) => return Ok(()),
-            Err(error) => return Err(error.to_string()),
-        }
-    }
 }
 
 #[cfg(test)]

@@ -1749,18 +1749,13 @@ impl JsRealm {
     }
 
     fn run_jobs(&self) -> Result<(), JsError> {
-        loop {
-            match self.runtime.execute_pending_job() {
-                Ok(true) => {}
-                Ok(false) => return Ok(()),
-                Err(err) => return Err(JsError::engine(err)),
-            }
-        }
+        self.context
+            .with(|ctx| ctx.drain_jobs().map_err(JsError::engine))
     }
 
     // https://html.spec.whatwg.org/multipage/webappapis.html#perform-a-microtask-checkpoint
     pub(super) fn perform_microtask_checkpoint(ctx: &Ctx<'_>) {
-        while ctx.execute_pending_job() {}
+        while ctx.drain_jobs().is_err() {}
         if let Ok(world) = bindings::world(ctx) {
             bindings::notify_rejected_promises(ctx, &world);
         }

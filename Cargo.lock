@@ -2898,7 +2898,7 @@ dependencies = [
 
 [[package]]
 name = "rquickjs"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "rquickjs-core",
  "rquickjs-macro",
@@ -2906,7 +2906,7 @@ dependencies = [
 
 [[package]]
 name = "rquickjs-core"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "hashbrown",
  "relative-path",
@@ -2915,7 +2915,7 @@ dependencies = [
 
 [[package]]
 name = "rquickjs-macro"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "convert_case",
  "indexmap",
@@ -2928,7 +2928,7 @@ dependencies = [
 
 [[package]]
 name = "rquickjs-sys"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "cc",
 ]
