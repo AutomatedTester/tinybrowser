@@ -284,6 +284,13 @@ pub(crate) struct Interface {
     pub(crate) strings: &'static [&'static str],
 }
 
+pub(crate) struct InterfaceDesc {
+    pub(crate) name: &'static str,
+    pub(crate) table: &'static Interface,
+    pub(crate) unscopables: &'static [&'static str],
+    pub(crate) dispatch: Option<Dispatch>,
+}
+
 #[cfg(test)]
 thread_local! {
     static REGISTERED_TABLES: std::cell::RefCell<Vec<&'static Interface>> =
@@ -446,19 +453,13 @@ pub(crate) fn prototype<'js>(
 
 // https://webidl.spec.whatwg.org/#es-constants
 #[inline(never)]
-pub(crate) fn install_interface(
-    ctx: &Ctx<'_>,
-    name: &str,
-    table: &'static Interface,
-    unscopables: &[&str],
-    dispatch: Option<Dispatch>,
-) -> Result<()> {
-    let constructor: Object = ctx.globals().get(name)?;
-    register_table(table);
+pub(crate) fn install_interface(ctx: &Ctx<'_>, desc: &'static InterfaceDesc) -> Result<()> {
+    let constructor: Object = ctx.globals().get(desc.name)?;
+    register_table(desc.table);
     let prototype: Object = constructor.get("prototype")?;
-    install_members(&prototype, table, dispatch)?;
-    install_constants(&constructor, table.constants)?;
-    install_unscopables(&prototype, unscopables)
+    install_members(&prototype, desc.table, desc.dispatch)?;
+    install_constants(&constructor, desc.table.constants)?;
+    install_unscopables(&prototype, desc.unscopables)
 }
 
 fn install_accessor<'js>(
