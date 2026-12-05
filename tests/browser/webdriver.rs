@@ -1068,6 +1068,165 @@ fn bidi_session_roundtrip() {
     });
 }
 
+// https://w3c.github.io/webdriver-bidi/#command-emulation-setTimezoneOverride
+// https://w3c.github.io/webdriver-bidi/#command-emulation-setUserAgentOverride
+#[test]
+fn bidi_user_context_emulation_reaches_tabs_created_later() {
+    const PROBE: &str = "new Date(Date.UTC(2024, 0, 1)).getTimezoneOffset() + ' ' + Intl.DateTimeFormat().resolvedOptions().timeZone + ' ' + navigator.userAgent";
+    let server = TestServer::start(
+        vec![
+            ("/", ok("text/html", b"<!doctype html><title>zone</title>")),
+            (
+                "/later",
+                ok("text/html", b"<!doctype html><title>later</title>"),
+            ),
+        ],
+        None,
+    );
+    let origin = format!("http://{}", server.address());
+    let (addr, _fixture) = start(Vec::new());
+    let created = request(
+        &addr,
+        "POST",
+        "/session",
+        Some(r#"{"capabilities":{"alwaysMatch":{"webSocketUrl":true}}}"#),
+    );
+    let url = created["value"]["capabilities"]["webSocketUrl"]
+        .as_str()
+        .expect("webSocketUrl capability")
+        .to_owned();
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    runtime.block_on(async {
+        let (mut socket, _response) = tokio_tungstenite::connect_async(&url)
+            .await
+            .expect("bidi websocket");
+        let mut next_id = 1_u64;
+        let mut call = async |method: &str, params: Value| {
+            let reply = bidi_call(&mut socket, &mut next_id, method, params).await;
+            assert!(reply.get("error").is_none(), "{method}: {reply}");
+            reply["result"].clone()
+        };
+
+        let user_context = call("browser.createUserContext", json!({})).await["userContext"]
+            .as_str()
+            .expect("user context")
+            .to_owned();
+        let other_context = call("browser.createUserContext", json!({})).await["userContext"]
+            .as_str()
+            .expect("user context")
+            .to_owned();
+        call(
+            "emulation.setTimezoneOverride",
+            json!({"timezone": "Asia/Kathmandu", "userContexts": [user_context]}),
+        )
+        .await;
+        call(
+            "emulation.setUserAgentOverride",
+            json!({"userAgent": "later-tab/1.0", "userContexts": [user_context]}),
+        )
+        .await;
+
+        let mut open = async |user_context: &str, path: &str| {
+            let context = call(
+                "browsingContext.create",
+                json!({"type": "tab", "userContext": user_context}),
+            )
+            .await["context"]
+                .as_str()
+                .expect("context")
+                .to_owned();
+            call(
+                "browsingContext.navigate",
+                json!({"context": context, "url": format!("{origin}{path}"), "wait": "complete"}),
+            )
+            .await;
+            context
+        };
+        let later = open(&user_context, "/later").await;
+        let outside = open(&other_context, "/").await;
+        let mut probe = async |context: &str| {
+            call(
+                "script.evaluate",
+                json!({
+                    "expression": PROBE,
+                    "target": {"context": context},
+                    "awaitPromise": false,
+                    "resultOwnership": "none",
+                }),
+            )
+            .await["result"]["value"]
+                .as_str()
+                .expect("probe value")
+                .to_owned()
+        };
+
+        assert_eq!(
+            probe(&later).await,
+            "-345 Asia/Kathmandu later-tab/1.0",
+            "a tab created after the command reads the user context overrides"
+        );
+        assert!(
+            server
+                .wait("/later")
+                .to_ascii_lowercase()
+                .contains("user-agent: later-tab/1.0"),
+            "the navigation request of a later tab carries the emulated User-Agent"
+        );
+        let host = probe(&outside).await;
+        assert!(
+            !host.contains("Asia/Kathmandu") && !host.contains("later-tab/1.0"),
+            "the overrides stay inside their user context: {host}"
+        );
+
+        call(
+            "emulation.setTimezoneOverride",
+            json!({"timezone": "Europe/Berlin", "contexts": [later]}),
+        )
+        .await;
+        assert_eq!(
+            probe(&later).await,
+            "-60 Europe/Berlin later-tab/1.0",
+            "a navigable override takes precedence over its user context"
+        );
+        call(
+            "emulation.setTimezoneOverride",
+            json!({"timezone": null, "contexts": [later]}),
+        )
+        .await;
+        assert_eq!(
+            probe(&later).await,
+            "-345 Asia/Kathmandu later-tab/1.0",
+            "removing the navigable override falls back to the user context"
+        );
+
+        call(
+            "emulation.setTimezoneOverride",
+            json!({"timezone": null, "userContexts": [user_context]}),
+        )
+        .await;
+        call(
+            "emulation.setUserAgentOverride",
+            json!({"userAgent": null, "userContexts": [user_context]}),
+        )
+        .await;
+        assert_eq!(
+            probe(&later).await,
+            host,
+            "an existing tab drops the overrides"
+        );
+        let cleared = open(&user_context, "/").await;
+        assert_eq!(
+            probe(&cleared).await,
+            host,
+            "a later tab starts without them"
+        );
+    });
+}
+
 #[test]
 fn bidi_viewport_scale_roundtrip() {
     let (addr, _fixture) = start(Vec::new());
