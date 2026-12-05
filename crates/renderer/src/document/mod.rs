@@ -3498,7 +3498,9 @@ impl Document {
                 {
                     let source = String::from_utf8_lossy(body);
                     let filename = outcome.final_url.to_string();
-                    self.eval_classic(&source, Some(element), 1, &filename);
+                    self.with_neutralized_document(|this| {
+                        this.eval_classic(&source, Some(element), 1, &filename);
+                    });
                     self.fire_js(|js| js.fire_node_load(element));
                 } else {
                     self.fire_js(|js| js.fire_node_error(element));
@@ -4070,6 +4072,23 @@ impl Document {
     }
 
     // https://html.spec.whatwg.org/multipage/scripting.html#execute-the-script-block
+    // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#ignore-destructive-writes-counter
+    pub(super) fn with_neutralized_document<R>(&mut self, body: impl FnOnce(&mut Self) -> R) -> R {
+        self.world
+            .borrow()
+            .doc_mut()
+            .state
+            .ignore_destructive_writes += 1;
+        let result = body(self);
+        self.world
+            .borrow()
+            .doc_mut()
+            .state
+            .ignore_destructive_writes -= 1;
+        result
+    }
+
+    // https://html.spec.whatwg.org/multipage/scripting.html#execute-the-script-block
     fn module_script_from_external_file(&self, element: crate::dom::tree::NodeId) -> bool {
         matches!(
             crate::js::script_at(&self.world.borrow(), element),
@@ -4211,7 +4230,7 @@ impl Document {
     // https://html.spec.whatwg.org/multipage/webappapis.html#run-a-module-script
     fn eval_deferred_module(&mut self, element: crate::dom::tree::NodeId, name: &Url) {
         let external = self.module_script_from_external_file(element);
-        match self.eval_module_script(element, name) {
+        match self.with_neutralized_document(|this| this.eval_module_script(element, name)) {
             // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-the-descendants-of-and-link-a-module-script
             Err(crate::js::ModuleEvalError::Link) => {
                 self.record_event(RendererEvent::ScriptFailed);
