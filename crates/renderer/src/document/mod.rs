@@ -4081,12 +4081,11 @@ impl Document {
         {
             let world = self.world.borrow();
             let mut doc = world.doc_mut();
-            let count = doc
-                .state
+            doc.state
                 .ignore_destructive_writes
                 .entry(element.document)
+                .and_modify(|count| *count = count.saturating_add(1))
                 .or_insert(std::num::NonZeroUsize::MIN);
-            *count = count.saturating_add(1);
         }
         let result = body(self);
         {
