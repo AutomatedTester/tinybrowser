@@ -1,0 +1,14 @@
+{
+  "name": "tinybrowser-e2e-example",
+  "private": true,
+  "scripts": {
+    "test": "node --require ./webcontainer-shim.js node_modules/@playwright/test/cli.js test"
+  },
+  "dependencies": {
+    "@playwright/test": "1.63.0",
+    "@tinybrowser/wasm": "0.0.17"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}
