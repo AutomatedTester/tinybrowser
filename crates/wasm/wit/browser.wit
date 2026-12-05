@@ -1,6 +1,12 @@
 package tinybrowser:browser@0.9.0;
 
 interface types {
+    variant identity-spec {
+        tinybrowser,
+        chrome,
+        custom(string),
+    }
+
     record header {
         name: string,
         value: string,
@@ -62,7 +68,7 @@ interface host {
 }
 
 interface engine {
-    use types.{fetch-error, fetch-response, header};
+    use types.{fetch-error, fetch-response, header, identity-spec};
 
     enum console-level {
         log,
@@ -336,7 +342,7 @@ interface engine {
     }
 
     resource context {
-        constructor(user-agent: option<string>, time-zone: option<string>) -> result<context, string>;
+        constructor(identity: option<identity-spec>, time-zone: option<string>) -> result<context, string>;
         user-agent: func() -> string;
         open-tab: func(url: string, html: string) -> result<tab, string>;
         cookies: func() -> list<cookie>;
@@ -407,7 +413,7 @@ interface engine {
         stop-loading: func();
         screenshot: func(request: screenshot-request) -> result<list<u8>, string>;
         dispatch-input: func(event: input-event) -> result<_, string>;
-        set-user-agent: func(value: option<string>) -> result<_, string>;
+        set-identity: func(value: option<identity-spec>) -> result<_, string>;
         user-agent: func() -> string;
         set-viewport: func(width: u32, height: u32) -> result<_, string>;
         set-device-scale-factor: func(value: f64) -> result<_, string>;

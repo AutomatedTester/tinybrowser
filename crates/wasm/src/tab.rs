@@ -15,6 +15,7 @@ use crate::bindings::exports::tinybrowser::browser::engine::{
     NodeHandle, NodeState, OriginStorage, Rect, RenderedFrame, ScreenshotFormat, ScreenshotRequest,
     StorageEntry, TabState as WitTabState, UploadFile,
 };
+use crate::bindings::tinybrowser::browser::types::IdentitySpec as WireIdentitySpec;
 use crate::input;
 use crate::runtime;
 
@@ -479,14 +480,9 @@ impl GuestTab for Tab {
             .map_err(|error| error.to_string())
     }
 
-    fn set_user_agent(&self, value: Option<String>) -> Result<(), String> {
+    fn set_identity(&self, value: Option<WireIdentitySpec>) -> Result<(), String> {
         self.ensure_open()?;
-        let identity = match value {
-            Some(spec) => {
-                Some(net::ValidIdentity::parse_spec(&spec).map_err(|error| error.to_string())?)
-            }
-            None => None,
-        };
+        let identity = value.map(crate::identity::valid).transpose()?;
         runtime::drive_sync(self.handle.set_identity(identity))?.map_err(|error| error.to_string())
     }
 

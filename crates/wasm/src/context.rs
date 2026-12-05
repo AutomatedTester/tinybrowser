@@ -12,6 +12,7 @@ use tokio::sync::broadcast::error::TryRecvError;
 use crate::bindings::exports::tinybrowser::browser::engine::{
     Cookie, GuestContext, OpenedTab, StorageEntry, StorageState, Tab as ExportTab,
 };
+use crate::bindings::tinybrowser::browser::types::IdentitySpec as WireIdentitySpec;
 use crate::runtime;
 use crate::tab::Tab;
 
@@ -58,13 +59,8 @@ impl Context {
 }
 
 impl GuestContext for Context {
-    fn new(user_agent: Option<String>, time_zone: Option<String>) -> Result<Self, String> {
-        let identity = match user_agent {
-            Some(spec) => {
-                Some(net::ValidIdentity::parse_spec(&spec).map_err(|error| error.to_string())?)
-            }
-            None => None,
-        };
+    fn new(identity: Option<WireIdentitySpec>, time_zone: Option<String>) -> Result<Self, String> {
+        let identity = identity.map(crate::identity::valid).transpose()?;
         let browser = runtime::handle()?;
         let options = UserContextOptions {
             identity,

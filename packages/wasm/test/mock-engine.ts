@@ -20,6 +20,7 @@ import type {
   PromptOutcome,
   RawContext,
   RawEngine,
+  RawIdentitySpec,
   RawInputEvent,
   RawOpenedTab,
   RawScreenshotRequest,
@@ -33,6 +34,18 @@ import type {
   WitStorageState,
   WitTabState,
 } from "../src/types";
+
+function identityUserAgent(identity: RawIdentitySpec | undefined): string {
+  if (identity === undefined) return "tinybrowser";
+  switch (identity.tag) {
+    case "tinybrowser":
+      return "tinybrowser";
+    case "chrome":
+      return "Chrome";
+    case "custom":
+      return identity.val;
+  }
+}
 
 export interface MockScenario {
   network?: boolean;
@@ -412,8 +425,8 @@ export class MockTab implements RawTab {
     return this.#closed;
   }
 
-  setUserAgent(value?: string): void {
-    this.#userAgent = value ?? "tinybrowser";
+  setIdentity(value?: RawIdentitySpec): void {
+    this.#userAgent = identityUserAgent(value);
   }
 
   userAgent(): string {
@@ -633,10 +646,10 @@ export class MockContext implements RawContext {
   readonly #localStorage = new Map<string, WitStorageEntry[]>();
   readonly #indexedDb = new Map<string, WitStorageEntry[]>();
 
-  constructor(state: MockState, userAgent?: string, timeZone?: string) {
+  constructor(state: MockState, identity?: RawIdentitySpec, timeZone?: string) {
     this.state = state;
     this.timeZone = timeZone;
-    this.#userAgent = userAgent ?? "tinybrowser";
+    this.#userAgent = identityUserAgent(identity);
     state.contexts.push(this);
   }
 
@@ -805,8 +818,8 @@ export function createMockState(scenario: MockScenario = {}): MockState {
 export function createMockEngine(state: MockState): RawEngine {
   return {
     Context: class extends MockContext {
-      constructor(userAgent?: string, timeZone?: string) {
-        super(state, userAgent, timeZone);
+      constructor(identity?: RawIdentitySpec, timeZone?: string) {
+        super(state, identity, timeZone);
       }
     },
     registerFont: (data: Uint8Array): number => {

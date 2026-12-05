@@ -1,6 +1,7 @@
 mod ax;
 mod context;
 mod host_transport;
+mod identity;
 mod input;
 mod protocol;
 mod runtime;

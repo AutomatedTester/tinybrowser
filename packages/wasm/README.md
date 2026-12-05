@@ -70,7 +70,9 @@ const browser = await createTinyBrowser({
   transport: createNodeTransport(),
 });
 
-const context = browser.createContext({ userAgent: "my-agent/1.0" });
+const context = browser.createContext({
+  identity: { userAgent: "my-agent/1.0" },
+});
 const tab = context.openTab();
 
 const result = await tab.goto("https://example.com/", {
@@ -82,6 +84,11 @@ console.log(result.reason, tab.title(), tab.url());
 
 browser.dispose();
 ```
+
+`identity` is `"tinybrowser"` (the default), `"chrome"`, or
+`{ userAgent: "..." }` for a literal `User-Agent` value. The two presets move
+the `User-Agent` header, the client hints, and the `navigator` values together;
+a custom string sets only the header.
 
 `createNodeTransport` uses global `fetch`. To inject another implementation,
 pass `{ fetch }`. Keep the directory containing `core.wasm` intact. The glue

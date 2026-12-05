@@ -1116,7 +1116,10 @@ mod tests {
         let browser = browser();
         let handle = browser.handle();
         let base = handle.identity().clone();
-        let custom = net::ValidIdentity::parse_spec("context-agent/1.0").expect("identity");
+        let custom = net::ValidIdentity::try_from(net::IdentitySpec::Custom(
+            net::UserAgent::parse("context-agent/1.0").expect("user agent"),
+        ))
+        .expect("identity");
         let user_context = handle
             .create_user_context_with(UserContextOptions {
                 identity: Some(custom.clone()),

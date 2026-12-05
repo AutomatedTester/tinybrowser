@@ -366,6 +366,13 @@ export interface RenderedFrame {
   rgba: Uint8Array;
 }
 
+export type RawIdentitySpec =
+  | { tag: "tinybrowser" }
+  | { tag: "chrome" }
+  | { tag: "custom"; val: string };
+
+export type Identity = "tinybrowser" | "chrome" | { userAgent: string };
+
 export interface RawOpenedTab {
   id: bigint;
   opener?: bigint;
@@ -428,7 +435,7 @@ export interface RawTab extends Partial<Disposable> {
   stopLoading(): void;
   screenshot(request: RawScreenshotRequest): Uint8Array;
   dispatchInput(event: RawInputEvent): void;
-  setUserAgent(value?: string): void;
+  setIdentity(value?: RawIdentitySpec): void;
   userAgent(): string;
   setViewport(width: number, height: number): void;
   setDeviceScaleFactor(value: number): void;
@@ -448,7 +455,7 @@ export interface RawTab extends Partial<Disposable> {
 }
 
 export interface RawContextConstructor {
-  new (userAgent?: string, timeZone?: string): RawContext;
+  new (identity?: RawIdentitySpec, timeZone?: string): RawContext;
 }
 
 export interface RawTabConstructor {

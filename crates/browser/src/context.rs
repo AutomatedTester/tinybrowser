@@ -561,8 +561,11 @@ mod tests {
         .expect("context")
     }
 
-    fn identity(spec: &str) -> net::ValidIdentity {
-        net::ValidIdentity::parse_spec(spec).expect("valid identity")
+    fn identity(value: &str) -> net::ValidIdentity {
+        net::ValidIdentity::try_from(net::IdentitySpec::Custom(
+            net::UserAgent::parse(value).expect("user agent"),
+        ))
+        .expect("valid identity")
     }
 
     fn emulation(

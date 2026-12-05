@@ -1439,7 +1439,7 @@ export class PlaywrightBrowser {
     if (this.isClosed()) throw new PlaywrightError("browser is closed");
     const createOptions: CreateContextOptions = {};
     if (options.userAgent !== undefined) {
-      createOptions.userAgent = options.userAgent;
+      createOptions.identity = { userAgent: options.userAgent };
     }
     if (options.timezoneId !== undefined) {
       createOptions.timeZone = options.timezoneId;
