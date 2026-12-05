@@ -1,4 +1,7 @@
-use std::io::{self, Read, Write};
+use std::io;
+
+#[cfg(not(target_family = "wasm"))]
+use std::io::{Read, Write};
 
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -54,16 +57,18 @@ pub struct Frame {
     pub request: u64,
 }
 
+#[cfg(not(target_family = "wasm"))]
 pub fn write_control<T: Serialize>(writer: &mut impl Write, message: &T) -> io::Result<()> {
     let payload = postcard::to_allocvec(message).map_err(io::Error::other)?;
     write_frame(writer, FrameKind::Control, 0, &payload)
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 pub fn write_body(writer: &mut impl Write, request: u64, payload: &[u8]) -> io::Result<()> {
     write_frame(writer, FrameKind::ResponseChunk, request, payload)
 }
 
+#[cfg(not(target_family = "wasm"))]
 pub fn write_frame(
     writer: &mut impl Write,
     kind: FrameKind,
@@ -129,6 +134,7 @@ fn decode_header(header: &[u8; HEADER_BYTES]) -> io::Result<(FrameKind, u64, usi
     Ok((kind, request, length))
 }
 
+#[cfg(not(target_family = "wasm"))]
 pub fn read_frame(reader: &mut impl Read, payload: &mut Vec<u8>) -> io::Result<Option<Frame>> {
     let mut header = [0u8; HEADER_BYTES];
     if reader.read(&mut header[..1])? == 0 {
@@ -195,6 +201,7 @@ pub fn decode_control<T: DeserializeOwned>(payload: &[u8]) -> io::Result<T> {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn read_exact(reader: &mut impl Read, buffer: &mut [u8]) -> io::Result<()> {
     reader
         .read_exact(buffer)

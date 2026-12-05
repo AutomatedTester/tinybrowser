@@ -13,13 +13,6 @@ pub(crate) use windows::ProcessJob;
 use std::io;
 use std::path::PathBuf;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum RendererSandbox {
-    #[default]
-    Enabled,
-    Disabled,
-}
-
 pub(super) fn engage(font_dirs: &[PathBuf]) -> io::Result<()> {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {

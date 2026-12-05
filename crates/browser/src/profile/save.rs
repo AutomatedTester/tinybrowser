@@ -1,11 +1,11 @@
 use std::io;
 use std::sync::Arc;
 
-use super::store::ProfileStore;
+use super::store::ProfileStorage;
 use crate::storage::{CookieStore, StorageAreas};
 
 pub(crate) async fn persist(
-    store: Arc<ProfileStore>,
+    store: Arc<dyn ProfileStorage>,
     cookies: Arc<CookieStore>,
     local_storage: Arc<StorageAreas>,
     indexed_db: Arc<StorageAreas>,

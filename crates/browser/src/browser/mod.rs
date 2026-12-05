@@ -14,13 +14,19 @@ use url::Url;
 use self::task::BrowserTask;
 use crate::actor::{NavigationInitiator, TabHandle, TabId};
 use crate::automation::{AutomationSession, AutomationSessionId};
-use crate::child::RendererSandbox;
+use crate::carrier::RendererCarrier;
 use crate::context::{BrowserContext, UserContextId};
 use crate::intercept::NetworkBroker;
 use crate::manager::{RendererProcessManager, RendererState, SpawnError};
-use crate::profile::Profile;
+use crate::network::TransportFactory;
+#[cfg(not(target_family = "wasm"))]
 use crate::profile::default_data_home;
+#[cfg(not(target_family = "wasm"))]
+use crate::profile::disk::ProfileStore;
+use crate::profile::store::{MemoryProfileStorage, ProfileStorage};
+use crate::profile::{Profile, ProfilePersistence};
 use crate::prompt::PromptBroker;
+use crate::sandbox::RendererSandbox;
 
 const BROWSER_COMMAND_CAPACITY: usize = 256;
 const LIFECYCLE_EVENT_CAPACITY: usize = 256;
@@ -38,12 +44,48 @@ pub enum BrowserLifecycleEvent {
     },
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct BrowserOptions {
     pub data_home: Option<PathBuf>,
     pub profile: Profile,
+    pub persistence: ProfilePersistence,
     pub network: net::AgentOptions,
     pub sandbox: RendererSandbox,
+    pub transport: Option<Arc<dyn net::Transport>>,
+    pub carrier: Option<Arc<dyn RendererCarrier>>,
+}
+
+impl fmt::Debug for BrowserOptions {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("BrowserOptions")
+            .field("data_home", &self.data_home)
+            .field("profile", &self.profile)
+            .field("persistence", &self.persistence)
+            .field("network", &self.network)
+            .field("sandbox", &self.sandbox)
+            .field("has_transport", &self.transport.is_some())
+            .field("has_carrier", &self.carrier.is_some())
+            .finish()
+    }
+}
+
+fn open_profile_storage(
+    options: &BrowserOptions,
+) -> Result<Arc<dyn ProfileStorage>, BrowserOpenError> {
+    match options.persistence {
+        #[cfg(not(target_family = "wasm"))]
+        ProfilePersistence::File => {
+            let data_home = match &options.data_home {
+                Some(data_home) => data_home.clone(),
+                None => default_data_home().map_err(BrowserOpenError::Profile)?,
+            };
+            let store = ProfileStore::open_in(&data_home, &options.profile)
+                .map_err(BrowserOpenError::Profile)?;
+            Ok(Arc::new(store))
+        }
+        ProfilePersistence::Memory => Ok(Arc::new(MemoryProfileStorage)),
+    }
 }
 
 pub struct Browser {
@@ -116,17 +158,31 @@ impl Browser {
         if !rt::available() {
             return Err(BrowserOpenError::RuntimeUnavailable);
         }
-        let data_home = match options.data_home {
-            Some(data_home) => data_home,
-            None => default_data_home().map_err(BrowserOpenError::Profile)?,
+        let store = open_profile_storage(&options)?;
+        let transport: TransportFactory = match &options.transport {
+            Some(transport) => {
+                let transport = Arc::clone(transport);
+                Arc::new(move |_| Arc::clone(&transport))
+            }
+            #[cfg(not(target_family = "wasm"))]
+            None => Arc::new(net::native_transport),
+            #[cfg(target_family = "wasm")]
+            None => return Err(BrowserOpenError::TransportUnavailable),
+        };
+        let carrier: Arc<dyn RendererCarrier> = match &options.carrier {
+            Some(carrier) => Arc::clone(carrier),
+            #[cfg(not(target_family = "wasm"))]
+            None => Arc::new(crate::link::process::ProcessCarrier::new(options.sandbox)),
+            #[cfg(target_family = "wasm")]
+            None => return Err(BrowserOpenError::CarrierUnavailable),
         };
         let network_broker = Arc::new(NetworkBroker::new());
         let prompt_broker = Arc::new(PromptBroker::new());
         let context = Arc::new(
             BrowserContext::open(
-                &data_home,
-                &options.profile,
+                store,
                 options.network,
+                transport,
                 Arc::clone(&network_broker),
             )
             .map_err(BrowserOpenError::Profile)?,
@@ -154,7 +210,7 @@ impl Browser {
             handle.clone(),
             tabs.clone(),
             (*identity).clone(),
-            options.sandbox,
+            carrier,
         ));
         let _ = renderers_slot.set(Arc::clone(&renderers));
         renderers.warm_spare();
@@ -457,6 +513,8 @@ fn stopped() -> io::Error {
 pub enum BrowserOpenError {
     Profile(io::Error),
     RuntimeUnavailable,
+    TransportUnavailable,
+    CarrierUnavailable,
 }
 
 impl fmt::Display for BrowserOpenError {
@@ -464,6 +522,8 @@ impl fmt::Display for BrowserOpenError {
         match self {
             Self::Profile(error) => write!(formatter, "profile failed: {error}"),
             Self::RuntimeUnavailable => formatter.write_str("browser runtime unavailable"),
+            Self::TransportUnavailable => formatter.write_str("network transport unavailable"),
+            Self::CarrierUnavailable => formatter.write_str("renderer carrier unavailable"),
         }
     }
 }
@@ -472,7 +532,9 @@ impl std::error::Error for BrowserOpenError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Profile(error) => Some(error),
-            Self::RuntimeUnavailable => None,
+            Self::RuntimeUnavailable | Self::TransportUnavailable | Self::CarrierUnavailable => {
+                None
+            }
         }
     }
 }
@@ -484,6 +546,8 @@ impl From<BrowserOpenError> for io::Error {
                 Self::new(error.kind(), format!("profile failed: {error}"))
             }
             BrowserOpenError::RuntimeUnavailable => Self::other("browser runtime unavailable"),
+            BrowserOpenError::TransportUnavailable => Self::other("network transport unavailable"),
+            BrowserOpenError::CarrierUnavailable => Self::other("renderer carrier unavailable"),
         }
     }
 }

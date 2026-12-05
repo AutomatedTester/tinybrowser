@@ -1,7 +1,10 @@
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(not(target_family = "wasm"))]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(not(target_family = "wasm"))]
 use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -248,6 +251,7 @@ pub(crate) fn pair<T>(control: usize, data: usize) -> (Sender<T>, Receiver<T>) {
     )
 }
 
+#[cfg(not(target_family = "wasm"))]
 pub(crate) struct BlockingSender<T> {
     control: std_mpsc::SyncSender<T>,
     data: std_mpsc::SyncSender<T>,
@@ -255,6 +259,7 @@ pub(crate) struct BlockingSender<T> {
     closed: Arc<AtomicBool>,
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl<T> Clone for BlockingSender<T> {
     fn clone(&self) -> Self {
         Self {
@@ -266,6 +271,7 @@ impl<T> Clone for BlockingSender<T> {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl<T> BlockingSender<T> {
     fn channel(&self, queue: Queue) -> &std_mpsc::SyncSender<T> {
         match queue {
@@ -318,6 +324,7 @@ impl<T> BlockingSender<T> {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 pub(crate) struct BlockingReceiver<T> {
     control: std_mpsc::Receiver<T>,
     data: std_mpsc::Receiver<T>,
@@ -325,6 +332,7 @@ pub(crate) struct BlockingReceiver<T> {
     closed: Arc<AtomicBool>,
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl<T> BlockingReceiver<T> {
     pub(crate) fn recv(&self) -> Option<T> {
         loop {
@@ -348,6 +356,7 @@ impl<T> BlockingReceiver<T> {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 pub(crate) fn blocking_pair<T>(
     control: usize,
     data: usize,
@@ -842,17 +851,20 @@ where
     (client, server)
 }
 
+#[cfg(not(target_family = "wasm"))]
 enum BlockingPending<R> {
     Wait(std_mpsc::SyncSender<Result<R, Error>>),
     Callback(Box<dyn FnOnce(Result<R, Error>) + Send>),
 }
 
+#[cfg(not(target_family = "wasm"))]
 pub(crate) struct BlockingClient<C, OR, N, IR> {
     tx: BlockingSender<Frame<C, OR, N>>,
     pending: Mutex<HashMap<RequestId, BlockingPending<IR>>>,
     next: AtomicU64,
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl<C, OR, N, IR> BlockingClient<C, OR, N, IR> {
     pub(crate) fn new(tx: BlockingSender<Frame<C, OR, N>>) -> Self {
         Self {

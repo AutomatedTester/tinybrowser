@@ -1,4 +1,6 @@
 #[cfg(not(target_family = "wasm"))]
+pub(crate) mod disk;
+#[cfg(not(target_family = "wasm"))]
 pub(crate) mod save;
 pub(crate) mod store;
 
@@ -78,6 +80,15 @@ impl fmt::Display for ProfileName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ProfilePersistence {
+    #[cfg(not(target_family = "wasm"))]
+    #[cfg_attr(not(target_family = "wasm"), default)]
+    File,
+    #[cfg_attr(target_family = "wasm", default)]
+    Memory,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

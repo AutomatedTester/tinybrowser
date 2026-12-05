@@ -3,6 +3,8 @@ mod assignment;
 mod automation;
 mod broadcast;
 mod browser;
+mod carrier;
+#[cfg(not(target_family = "wasm"))]
 pub mod child;
 mod context;
 mod exchange;
@@ -14,6 +16,7 @@ mod manager;
 mod network;
 mod profile;
 mod prompt;
+mod sandbox;
 mod site;
 mod storage;
 mod wire;
@@ -25,7 +28,7 @@ pub use automation::{AutomationSession, AutomationSessionId};
 pub use browser::{
     Browser, BrowserError, BrowserHandle, BrowserLifecycleEvent, BrowserOpenError, BrowserOptions,
 };
-pub use child::RendererSandbox;
+pub use carrier::{RendererCarrier, RendererLink};
 pub use context::{DEFAULT_USER_CONTEXT, UserContextId};
 pub use frames::FrameInfo;
 pub use history::{EntryId, HistoryEntry, HistorySnapshot};
@@ -37,11 +40,12 @@ pub use intercept::{
 pub use manager::{RendererState, SpawnError};
 pub use net::{
     Agent, AgentOptions, Brand, CookieFilter, CookieRecord, CookieSameSite, DirectCookie, Identity,
-    InvalidCa, InvalidIdentity, InvalidProxy, InvalidResolveRule, Proxy, ResolveRule, TrustedCa,
-    UserAgent, ValidIdentity,
+    InvalidIdentity, UserAgent, ValidIdentity,
 };
+#[cfg(not(target_family = "wasm"))]
+pub use net::{InvalidCa, InvalidProxy, InvalidResolveRule, Proxy, ResolveRule, TrustedCa};
 pub use network::mime_from_headers;
-pub use profile::{Profile, ProfileError, ProfileName, default_data_home};
+pub use profile::{Profile, ProfileError, ProfileName, ProfilePersistence, default_data_home};
 pub use prompt::{ActivePromptInfo, PromptBehavior, PromptBehaviorMap, PromptBroker, PromptEvent};
 pub use renderer::{
     AxNode, AxProperty, AxPropertyValue, AxTreeOptions, ConsoleLevel, ContextName,
@@ -50,3 +54,4 @@ pub use renderer::{
     RemoteValue, ResourceLimit, ScreenshotClip, ScreenshotFormat, ScreenshotRequest, ScriptFailure,
     ScriptSource, TabError, TimeZone, Viewport,
 };
+pub use sandbox::RendererSandbox;

@@ -12,7 +12,7 @@ workspace = true
 vendored-tls = ["net/vendored-tls"]
 
 [dependencies]
-net = { workspace = true, features = ["native"] }
+net = { workspace = true }
 dial = { workspace = true }
 renderer = { workspace = true }
 rt = { workspace = true }
@@ -23,8 +23,12 @@ logging = { workspace = true }
 # and JSON string escaping buy nothing and cost ~100 KiB of derived impls.
 serde = { version = "1", features = ["derive"] }
 postcard = { version = "1.1", default-features = false, features = ["alloc"] }
-tokio = { version = "1.53", default-features = false, features = ["rt", "sync", "time", "macros", "io-util", "net", "process"] }
+tokio = { version = "1.53", default-features = false, features = ["rt", "sync", "time", "macros", "io-util"] }
 url = { version = "2", features = ["serde"] }
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+net = { workspace = true, features = ["native"] }
+tokio = { version = "1.53", default-features = false, features = ["net", "process"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 landlock = "0.4"

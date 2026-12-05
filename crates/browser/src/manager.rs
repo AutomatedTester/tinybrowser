@@ -11,7 +11,7 @@ use tokio::sync::{Semaphore, mpsc, watch};
 use crate::actor::TabId;
 use crate::assignment::{Assignment, AssignmentRegistry};
 use crate::browser::TabRegistry;
-use crate::child::RendererSandbox;
+use crate::carrier::RendererCarrier;
 use crate::context::{PartitionServices, UserContextId};
 use crate::link::{RendererHandle, RendererLock, RendererServices, spawn_process};
 use crate::network::TabNetworkHandle;
@@ -74,7 +74,7 @@ struct ManagerInner {
     sessions: Arc<SessionStorage>,
     browser: crate::browser::BrowserHandle,
     tabs: TabRegistry,
-    sandbox: RendererSandbox,
+    carrier: Arc<dyn RendererCarrier>,
     next: AtomicU64,
     slots: Arc<Semaphore>,
     registry: Arc<AssignmentRegistry>,
@@ -107,14 +107,8 @@ impl RendererProcessManager {
         browser: crate::browser::BrowserHandle,
         tabs: TabRegistry,
         identity: net::ValidIdentity,
-        sandbox: RendererSandbox,
+        carrier: Arc<dyn RendererCarrier>,
     ) -> Self {
-        if sandbox == RendererSandbox::Disabled {
-            logging::warn!(
-                target: "browser::sandbox",
-                "renderer OS sandbox disabled via --no-sandbox"
-            );
-        }
         let (releases, release_rx) = mpsc::unbounded_channel();
         let (spare_gen, _spare_gen_rx) = watch::channel(0);
         let inner = Arc::new(ManagerInner {
@@ -122,9 +116,9 @@ impl RendererProcessManager {
             sessions,
             browser,
             tabs,
-            sandbox,
+            slots: Arc::new(Semaphore::new(carrier.renderer_limit())),
+            carrier,
             next: AtomicU64::new(1),
-            slots: Arc::new(Semaphore::new(renderer_process_limit())),
             registry: Arc::new(AssignmentRegistry::new(releases)),
             state: tokio::sync::Mutex::new(ManagerState::default()),
             spare_task: tokio::sync::Mutex::new(None),
@@ -484,65 +478,10 @@ async fn spawn_slot(
                 browser: inner.browser.clone(),
                 registry: Arc::clone(&inner.registry),
                 tabs: inner.tabs.clone(),
-                sandbox: inner.sandbox,
+                carrier: Arc::clone(&inner.carrier),
             },
             slot,
         )
         .await?,
     )))
-}
-
-fn renderer_process_limit() -> usize {
-    if let Some(limit) = std::env::var_os("TINYBROWSER_RENDERER_PROCESS_LIMIT")
-        .and_then(|value| value.to_str()?.parse::<usize>().ok())
-        .filter(|limit| *limit > 0)
-    {
-        return limit;
-    }
-    if let Some(available_kib) = system_memory_kib() {
-        return (available_kib / (64 * 1024)).clamp(1, 128);
-    }
-    std::thread::available_parallelism()
-        .map_or(1, std::num::NonZeroUsize::get)
-        .saturating_mul(2)
-        .clamp(1, 128)
-}
-
-fn system_memory_kib() -> Option<usize> {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    {
-        let text = std::fs::read_to_string("/proc/meminfo").ok()?;
-        parse_meminfo_kib(&text, "MemAvailable:").or_else(|| parse_meminfo_kib(&text, "MemTotal:"))
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let output = std::process::Command::new("sysctl")
-            .args(["-n", "hw.memsize"])
-            .output()
-            .ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        let bytes = std::str::from_utf8(&output.stdout)
-            .ok()?
-            .trim()
-            .parse::<u64>()
-            .ok()?;
-        usize::try_from(bytes / 1024).ok()
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
-    {
-        None
-    }
-}
-
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn parse_meminfo_kib(text: &str, prefix: &str) -> Option<usize> {
-    text.lines().find_map(|line| {
-        line.strip_prefix(prefix)?
-            .split_whitespace()
-            .next()?
-            .parse::<usize>()
-            .ok()
-    })
 }

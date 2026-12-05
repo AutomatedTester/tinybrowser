@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use dial::body::{BodyEvent, BodyReader};
 use dial::{Admission, BodySink, DialHead, Dialer, HttpCache, StreamInput, StreamStart};
-use net::{Agent, AgentOptions, InitiatorKind, Method, Request};
+use net::{Agent, AgentOptions, InitiatorKind, Method, Request, Transport};
 use renderer::{DialFailure, DialKind, DialOutcome, DialRequest, ResponseBody, StreamId};
 use tokio::sync::Semaphore;
 use tokio::sync::mpsc::UnboundedSender;
@@ -163,6 +163,8 @@ pub(crate) struct NavOutcome {
     _permit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
+pub(crate) type TransportFactory = Arc<dyn Fn(&AgentOptions) -> Arc<dyn Transport> + Send + Sync>;
+
 pub(crate) struct NetworkContext {
     agent: Agent,
     permits: NetworkPermits,
@@ -176,6 +178,7 @@ pub(crate) struct NetworkContext {
 impl NetworkContext {
     pub(crate) fn new(
         mut options: AgentOptions,
+        transport: Arc<dyn Transport>,
         broker: Arc<NetworkBroker>,
         user_context: crate::context::UserContextId,
     ) -> Self {
@@ -184,7 +187,7 @@ impl NetworkContext {
         }
         let clock = options.clock.clone();
         Self {
-            agent: Agent::new(options),
+            agent: Agent::with_transport(options, transport),
             cache: Arc::new(HttpCache::new(clock)),
             permits: NetworkPermits::new(),
             streams: Arc::new(Mutex::new(HashMap::new())),
@@ -1182,6 +1185,17 @@ mod tests {
     use renderer::RequestPolicy;
     use std::time::Duration;
 
+    fn context() -> NetworkContext {
+        let options = AgentOptions::default();
+        let transport = net::native_transport(&options);
+        NetworkContext::new(
+            options,
+            transport,
+            Arc::new(NetworkBroker::new()),
+            crate::context::UserContextId::default_context(),
+        )
+    }
+
     fn dial(policy: RequestPolicy, url: &str) -> DialRequest {
         let url = Url::parse(url).expect("dial URL");
         let initiator = Url::parse("http://a.test/page").expect("page URL");
@@ -1504,11 +1518,7 @@ mod tests {
     async fn a_cancelled_stream_releases_its_permit_for_the_next_dial() {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-        let mut context = NetworkContext::new(
-            AgentOptions::default(),
-            Arc::new(NetworkBroker::new()),
-            crate::context::UserContextId::default_context(),
-        );
+        let mut context = context();
         context.permits.global = Arc::new(Semaphore::new(1));
         let handle = context.tab_handle();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -1612,11 +1622,7 @@ mod tests {
                 socket.write_all(body).await.expect("response body");
             });
         });
-        let context = NetworkContext::new(
-            AgentOptions::default(),
-            Arc::new(NetworkBroker::new()),
-            crate::context::UserContextId::default_context(),
-        );
+        let context = context();
         let handle = context.tab_handle();
         let initiator = Url::parse("http://localhost/page")
             .expect("page URL")
@@ -1667,11 +1673,7 @@ mod tests {
                 });
             }
         });
-        let context = NetworkContext::new(
-            AgentOptions::default(),
-            Arc::new(NetworkBroker::new()),
-            crate::context::UserContextId::default_context(),
-        );
+        let context = context();
         let handle = context.tab_handle();
         let initiator = Url::parse("http://localhost/page")
             .expect("page URL")
@@ -1731,11 +1733,7 @@ mod tests {
     async fn revalidation_sends_a_non_ascii_etag_as_one_byte_per_code_point() {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-        let context = NetworkContext::new(
-            AgentOptions::default(),
-            Arc::new(NetworkBroker::new()),
-            crate::context::UserContextId::default_context(),
-        );
+        let context = context();
         let handle = context.tab_handle();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await

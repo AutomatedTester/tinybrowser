@@ -194,32 +194,22 @@ impl std::fmt::Debug for Agent {
     }
 }
 
+#[cfg(feature = "native")]
+#[must_use]
+pub fn native_transport(options: &AgentOptions) -> Arc<dyn Transport> {
+    Arc::new(HttpEngine::new(
+        options.proxy.clone(),
+        options.resolve.clone().into(),
+        &options.tls_cas,
+    ))
+}
+
 impl Agent {
     #[cfg(feature = "native")]
     #[must_use]
     pub fn new(options: AgentOptions) -> Agent {
-        let AgentOptions {
-            identity,
-            timeout_global,
-            timeout_per_call,
-            max_redirects,
-            proxy,
-            clock,
-            cookie_jar,
-            resolve,
-            tls_cas,
-        } = options;
-        let transport = Arc::new(HttpEngine::new(proxy, resolve.into(), &tls_cas));
-        Agent {
-            transport,
-            identity,
-            preflight_cache: Arc::new(Mutex::new(crate::cors::PreflightCache::default())),
-            max_redirects,
-            jar: cookie_jar.unwrap_or_else(|| Arc::new(Mutex::new(CookieJar::default()))),
-            clock,
-            timeout_global,
-            timeout_per_call,
-        }
+        let transport = native_transport(&options);
+        Agent::with_transport(options, transport)
     }
 
     // https://fetch.spec.whatwg.org/#concept-http-network-fetch

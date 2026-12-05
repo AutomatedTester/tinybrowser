@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::io;
-use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 
@@ -11,9 +10,8 @@ use url::Url;
 use crate::actor::TabId;
 use crate::broadcast::RendererEventHub;
 use crate::intercept::NetworkBroker;
-use crate::network::{NetworkContext, TabNetworkHandle};
-use crate::profile::Profile;
-use crate::profile::store::ProfileStore;
+use crate::network::{NetworkContext, TabNetworkHandle, TransportFactory};
+use crate::profile::store::ProfileStorage;
 use crate::storage::{CookieStore, SessionStorage, StorageAreas};
 
 // https://w3c.github.io/webdriver-bidi/#type-browser-UserContext
@@ -85,8 +83,9 @@ struct StoragePartition {
 }
 
 pub(crate) struct BrowserContext {
-    store: Arc<ProfileStore>,
+    store: Arc<dyn ProfileStorage>,
     base_network: net::AgentOptions,
+    transport: TransportFactory,
     broker: Arc<NetworkBroker>,
     default_partition: Arc<StoragePartition>,
     ephemeral: RwLock<HashMap<UserContextId, Arc<StoragePartition>>>,
@@ -96,18 +95,19 @@ pub(crate) struct BrowserContext {
 
 impl BrowserContext {
     pub(crate) fn open(
-        data_home: &Path,
-        profile: &Profile,
+        store: Arc<dyn ProfileStorage>,
         network_options: net::AgentOptions,
+        transport: TransportFactory,
         broker: Arc<NetworkBroker>,
     ) -> io::Result<Self> {
-        let store = ProfileStore::open_in(data_home, profile)?;
         let cookies = Arc::new(CookieStore::new(network_options.clock.clone()));
         store.load_cookies(&cookies)?;
         let mut default_options = network_options.clone();
         default_options.cookie_jar = Some(cookies.jar());
+        let default_transport = transport(&default_options);
         let network = NetworkContext::new(
             default_options,
+            default_transport,
             Arc::clone(&broker),
             UserContextId::default_context(),
         );
@@ -116,8 +116,9 @@ impl BrowserContext {
         let indexed_db = Arc::new(StorageAreas::default());
         store.load_indexed_db(&indexed_db)?;
         Ok(Self {
-            store: Arc::new(store),
+            store,
             base_network: network_options,
+            transport,
             broker,
             default_partition: Arc::new(StoragePartition {
                 network,
@@ -153,7 +154,8 @@ impl BrowserContext {
         let cookies = Arc::new(CookieStore::new(self.base_network.clock.clone()));
         let mut options = self.base_network.clone();
         options.cookie_jar = Some(cookies.jar());
-        let network = NetworkContext::new(options, Arc::clone(&self.broker), id.clone());
+        let transport = (self.transport)(&options);
+        let network = NetworkContext::new(options, transport, Arc::clone(&self.broker), id.clone());
         self.ephemeral
             .write()
             .unwrap_or_else(PoisonError::into_inner)

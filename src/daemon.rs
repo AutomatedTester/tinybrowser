@@ -224,6 +224,7 @@ async fn serve_inner(
         profile: profile.clone(),
         network,
         sandbox,
+        ..BrowserOptions::default()
     })
     .map_err(io::Error::from)?;
     if let Err(error) = browser.handle().ensure_renderer_ready().await {

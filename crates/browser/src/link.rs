@@ -1,15 +1,14 @@
 use std::collections::HashMap;
 use std::io;
-use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
-use tokio::process::Child;
 
 use crate::actor::TabId;
 use crate::assignment::{Assignment, AssignmentRegistry};
 use crate::broadcast::{BroadcastMessage, ContextEvent, StorageBroadcast};
 use crate::browser::TabRegistry;
+use crate::carrier::RendererCarrier;
 use crate::context::{PartitionServices, UserContextId};
 use crate::exchange::{self, Frame, RequestId, ServerInput};
 use crate::manager::RendererId;
@@ -22,11 +21,13 @@ use crate::wire::{
 };
 use renderer::{BrowserEvent, FrameId, Mount, StorageChange, StorageKey, StorageKind, TabError};
 use rt::timeout;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite};
-use tokio::process::Command;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 use url::Url;
+
+#[cfg(not(target_family = "wasm"))]
+pub(crate) mod process;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -1747,111 +1748,6 @@ async fn send_reply(
         .map_err(|_| RendererViolation)
 }
 
-const MAX_STDERR_LINE_BYTES: usize = 16 * 1024;
-
-async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
-    reader: &mut R,
-    out: &mut Vec<u8>,
-) -> io::Result<Option<bool>> {
-    out.clear();
-    let mut saw_any = false;
-    let mut truncated = false;
-    loop {
-        let available = reader.fill_buf().await?;
-        if available.is_empty() {
-            return Ok(saw_any.then_some(truncated));
-        }
-        saw_any = true;
-        let newline = available.iter().position(|&b| b == b'\n');
-        let take = newline.map_or(available.len(), |pos| pos + 1);
-        let remaining = MAX_STDERR_LINE_BYTES.saturating_sub(out.len());
-        let copy = take.min(remaining);
-        out.extend_from_slice(&available[..copy]);
-        if take > copy {
-            truncated = true;
-        }
-        reader.consume(take);
-        if newline.is_some() {
-            return Ok(Some(truncated));
-        }
-    }
-}
-
-async fn forward_stderr(stderr: tokio::process::ChildStderr) {
-    let mut reader = tokio::io::BufReader::new(stderr);
-    let mut bytes = Vec::new();
-    while let Ok(Some(truncated)) = read_bounded_line(&mut reader, &mut bytes).await {
-        let text = String::from_utf8_lossy(&bytes);
-        if truncated {
-            logging::log_forwarded(&format!("{text} [truncated]\n"));
-        } else {
-            logging::log_forwarded(&text);
-        }
-    }
-}
-
-struct SpawnedRenderer {
-    child: Child,
-    reader: Box<dyn AsyncRead + Send + Unpin>,
-    writer: Box<dyn AsyncWrite + Send + Unpin>,
-    #[cfg(windows)]
-    job: Option<crate::child::sandbox::ProcessJob>,
-}
-
-#[cfg(unix)]
-fn spawn_transport(sandbox: crate::child::RendererSandbox) -> io::Result<SpawnedRenderer> {
-    let mut command = renderer_command(sandbox)?;
-    let (host, child_end) = std::os::unix::net::UnixStream::pair()?;
-    command
-        .stdin(Stdio::from(std::os::fd::OwnedFd::from(child_end)))
-        .stdout(Stdio::null());
-    let child = command.spawn()?;
-    let writer_std = host.try_clone()?;
-    host.set_nonblocking(true)?;
-    writer_std.set_nonblocking(true)?;
-    let reader = tokio::net::UnixStream::from_std(host)?;
-    let writer = tokio::net::UnixStream::from_std(writer_std)?;
-    Ok(SpawnedRenderer {
-        child,
-        reader: Box::new(reader),
-        writer: Box::new(writer),
-    })
-}
-
-#[cfg(not(unix))]
-fn spawn_transport(sandbox: crate::child::RendererSandbox) -> io::Result<SpawnedRenderer> {
-    let mut command = renderer_command(sandbox)?;
-    command.stdin(Stdio::piped()).stdout(Stdio::piped());
-    let mut child = command.spawn()?;
-    #[cfg(windows)]
-    let job = match child
-        .raw_handle()
-        .ok_or_else(|| io::Error::other("renderer process handle missing"))
-        .and_then(|handle| crate::child::sandbox::ProcessJob::assign(handle, sandbox))
-    {
-        Ok(job) => Some(job),
-        Err(error) => {
-            let _ = child.start_kill();
-            return Err(error);
-        }
-    };
-    let Some(stdin) = child.stdin.take() else {
-        let _ = child.start_kill();
-        return Err(io::Error::other("renderer stdin missing"));
-    };
-    let Some(stdout) = child.stdout.take() else {
-        let _ = child.start_kill();
-        return Err(io::Error::other("renderer stdout missing"));
-    };
-    Ok(SpawnedRenderer {
-        child,
-        reader: Box::new(stdout),
-        writer: Box::new(stdin),
-        #[cfg(windows)]
-        job,
-    })
-}
-
 fn subscribe_renderer_events(
     partition: &PartitionServices,
     client: &RendererClient,
@@ -1899,53 +1795,7 @@ pub(crate) struct RendererServices {
     pub(crate) browser: crate::browser::BrowserHandle,
     pub(crate) registry: Arc<AssignmentRegistry>,
     pub(crate) tabs: TabRegistry,
-    pub(crate) sandbox: crate::child::RendererSandbox,
-}
-
-fn renderer_command(sandbox: crate::child::RendererSandbox) -> io::Result<Command> {
-    let mut command = Command::new(std::env::current_exe()?);
-    command.arg("--renderer");
-    match sandbox {
-        crate::child::RendererSandbox::Enabled => {}
-        crate::child::RendererSandbox::Disabled => {
-            command.arg("--no-sandbox");
-        }
-    }
-    command
-        .env_clear()
-        .env("TINYBROWSER_LOG", logging::level().as_str())
-        .stderr(Stdio::piped());
-    #[cfg(unix)]
-    command.process_group(0);
-    #[cfg(target_os = "linux")]
-    {
-        static LINUX_FONT_DIRS: std::sync::OnceLock<Option<std::ffi::OsString>> =
-            std::sync::OnceLock::new();
-        if let Some(joined) = LINUX_FONT_DIRS.get_or_init(|| {
-            let dirs = renderer::linux_system_font_dirs();
-            if dirs.is_empty() {
-                None
-            } else {
-                std::env::join_paths(dirs).ok()
-            }
-        }) {
-            command.env("TINYBROWSER_FONT_DIRS", joined);
-        }
-    }
-    for key in [
-        "FONTCONFIG_FILE",
-        "FONTCONFIG_PATH",
-        "XDG_DATA_DIRS",
-        "LANG",
-        "LC_ALL",
-        "TZ",
-        "SYSTEMROOT",
-    ] {
-        if let Ok(value) = std::env::var(key) {
-            command.env(key, value);
-        }
-    }
-    Ok(command)
+    pub(crate) carrier: Arc<dyn RendererCarrier>,
 }
 
 pub(crate) async fn spawn_process(
@@ -1960,22 +1810,16 @@ pub(crate) async fn spawn_process(
         browser,
         registry,
         tabs,
-        sandbox,
+        carrier,
     } = services;
-    let SpawnedRenderer {
-        mut child,
+    let (kill, kill_rx) = watch::channel(false);
+    let crate::carrier::RendererLink {
         reader,
         writer,
-        #[cfg(windows)]
-        job,
-    } = spawn_transport(sandbox)?;
-    let Some(stderr) = child.stderr.take() else {
-        let _ = child.start_kill();
-        return Err(io::Error::other("renderer stderr missing"));
-    };
+        tasks: carrier_tasks,
+    } = carrier.spawn(kill_rx.clone()).await?;
     let (tx, rx) = exchange::pair(COMMAND_CAPACITY, COMMAND_CAPACITY);
     let (client, server, router) = exchange::endpoint(tx, COMMAND_CAPACITY);
-    let (kill, kill_rx) = watch::channel(false);
     let lock = match bound {
         Some((lock, partition)) => {
             subscribe_renderer_events(
@@ -2013,14 +1857,8 @@ pub(crate) async fn spawn_process(
     };
     let reader_task = tokio::spawn(reader_task(reader, failure, Some(ready_tx)));
     let service_task = tokio::spawn(service_task(server, service_context));
-    let stderr_task = tokio::spawn(forward_stderr(stderr));
-    let _reaper = tokio::spawn(child_task(
-        child,
-        kill_rx,
-        #[cfg(windows)]
-        job,
-    ));
-    let tasks = vec![writer_task, reader_task, service_task, stderr_task];
+    let mut tasks = vec![writer_task, reader_task, service_task];
+    tasks.extend(carrier_tasks);
     if let Err(error) = complete_handshake(&client, identity, ready_rx).await {
         let _ = kill.send(true);
         for task in tasks {
@@ -2065,33 +1903,6 @@ async fn complete_handshake(
             io::ErrorKind::TimedOut,
             "renderer handshake timed out",
         )),
-    }
-}
-
-async fn child_task(
-    mut child: Child,
-    mut kill: watch::Receiver<bool>,
-    #[cfg(windows)] _job: Option<crate::child::sandbox::ProcessJob>,
-) {
-    if *kill.borrow() {
-        let _ = child.start_kill();
-        let _ = child.wait().await;
-        return;
-    }
-    tokio::select! {
-        _ = kill.changed() => {
-            let _ = child.start_kill();
-            let _ = child.wait().await;
-        }
-        status = child.wait() => match status {
-            Ok(status) if status.success() => {}
-            Ok(status) => {
-                logging::error!(target: "browser::link", "renderer exited: {status}");
-            }
-            Err(error) => {
-                logging::error!(target: "browser::link", "renderer wait failed: {error}");
-            }
-        },
     }
 }
 
@@ -2269,34 +2080,5 @@ mod tests {
             &target,
             std::slice::from_ref(&same_origin),
         ));
-    }
-
-    #[tokio::test]
-    async fn read_bounded_line_caps_unbounded_stderr_and_recovers() {
-        let mut input = vec![b'a'; super::MAX_STDERR_LINE_BYTES + 4096];
-        input.push(b'\n');
-        input.extend_from_slice(b"next line\n");
-        let mut reader = tokio::io::BufReader::new(std::io::Cursor::new(input));
-        let mut buf = Vec::new();
-        assert_eq!(
-            super::read_bounded_line(&mut reader, &mut buf)
-                .await
-                .expect("first line"),
-            Some(true)
-        );
-        assert_eq!(buf.len(), super::MAX_STDERR_LINE_BYTES);
-        assert_eq!(
-            super::read_bounded_line(&mut reader, &mut buf)
-                .await
-                .expect("second line"),
-            Some(false)
-        );
-        assert_eq!(buf, b"next line\n");
-        assert_eq!(
-            super::read_bounded_line(&mut reader, &mut buf)
-                .await
-                .expect("eof"),
-            None
-        );
     }
 }

@@ -1,7 +1,7 @@
 pub(crate) mod sandbox;
 mod session;
 
-pub use sandbox::RendererSandbox;
+pub(crate) use crate::sandbox::RendererSandbox;
 
 const INBOX_CAPACITY: usize = 256;
 

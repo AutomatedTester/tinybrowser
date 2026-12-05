@@ -145,10 +145,12 @@ impl CookieStore {
         self.lock().clear();
     }
 
+    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn import(&self, records: Vec<CookieRecord>) {
         self.lock().restore(records, self.clock.now());
     }
 
+    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn export(&self) -> Vec<CookieRecord> {
         self.lock().snapshot()
     }
