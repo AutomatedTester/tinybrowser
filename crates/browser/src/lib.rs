@@ -16,6 +16,7 @@ mod manager;
 mod network;
 mod profile;
 mod prompt;
+mod renderer_session;
 mod sandbox;
 mod site;
 mod storage;
@@ -37,6 +38,7 @@ pub use intercept::{
     InterceptScope, NetworkBroker, NetworkEvent, NetworkRequestId, UrlPattern, now_millis,
     wildcard_matches,
 };
+pub use link::embedded::EmbeddedCarrier;
 #[cfg(not(target_family = "wasm"))]
 pub use link::process::ProcessCarrier;
 pub use manager::{RendererState, SpawnError};

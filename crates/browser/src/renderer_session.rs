@@ -1,20 +1,23 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::future::ready;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use renderer::{
-    Engine, EngineGroup, FrameId, MAX_RESPONSE_BODY_BYTES, Stop, TURN_SCRIPT_BUDGET, TabError,
+    BrowsingContextHost, DialCancellation, DialCompletion, DialRequest, Engine, EngineGroup,
+    FrameId, MAX_RESPONSE_BODY_BYTES, MessagingHost, NetworkHost, Stop, StorageChange,
+    StorageError, StorageHost, StorageKind, TURN_SCRIPT_BUDGET, TabError,
 };
 use tokio::sync::Notify;
+use url::Url;
 
-use super::{HostServices, ServiceClient};
-use crate::exchange::{self, Frame, RequestId};
+use crate::exchange::{Frame, RequestId};
 use crate::wire::MAX_BODY_CHUNK_BYTES;
 use crate::wire::{
-    Command, FromRenderer, HostNotice, RendererAssignmentId, RendererCall, RendererNotice,
-    RendererReply, Reply, ResponseStart, ToRenderer,
+    BodyChunk, BrowsingContextCall, Command, FromRenderer, HostNotice, MessagingCall, NetworkCall,
+    RendererAssignmentId, RendererCall, RendererNotice, RendererReply, Reply, ResponseStart,
+    ServiceCall, ServiceReply, StorageCall, ToRenderer,
 };
+use renderer::{OpenerPolicy, WindowId};
 
 const MAX_CANCELLED_STREAMS: usize = 256;
 
@@ -29,50 +32,442 @@ pub(crate) struct Pump {
     pub(crate) failed: bool,
 }
 
-pub(super) async fn run(
-    mut inbox: exchange::Receiver<ToRenderer>,
-    outbox: &exchange::BlockingSender<FromRenderer>,
-    client: Arc<ServiceClient>,
-    stop: &Arc<Stop>,
-    wake: Arc<Notify>,
-) {
-    let mut session = Session::new(Arc::clone(stop), Arc::clone(&wake), client);
-    let mut out = |message| outbox.try_send(message).is_ok();
-    loop {
-        if stop.is_set() {
-            stop.request();
-            break;
-        }
-        let pumped = session.pump(Instant::now(), &mut out);
-        if pumped.failed {
-            stop.request();
-            break;
-        }
-        if pumped.ran {
-            match poll_inbox(&mut inbox).await {
-                Polled::Empty => {}
-                Polled::Received(received) => {
-                    if !session.handle(*received, &mut out) {
-                        stop.request();
-                        break;
-                    }
-                }
-            }
+pub(crate) trait HostClient: Send + Sync + 'static {
+    fn call(&self, assignment: RendererAssignmentId, call: ServiceCall) -> Option<ServiceReply>;
+
+    fn start_dial(
+        &self,
+        assignment: RendererAssignmentId,
+        request: DialRequest,
+        completion: DialCompletion,
+    ) -> DialCancellation;
+
+    fn dial_blocking(
+        &self,
+        assignment: RendererAssignmentId,
+        request: DialRequest,
+        timeout: Duration,
+    ) -> Result<renderer::DialOutcome, renderer::DialFailure> {
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        let cancel = self.start_dial(
+            assignment,
+            request,
+            Box::new(move |outcome| {
+                let _ = send.send(outcome);
+            }),
+        );
+        if let Ok(outcome) = receive.recv_timeout(timeout) {
+            outcome
         } else {
-            let deadline = pumped.next_deadline;
-            tokio::select! {
-                received = inbox.recv() => {
-                    if !session.handle(received, &mut out) {
-                        stop.request();
-                        break;
-                    }
-                }
-                () = wake.notified() => {}
-                () = wait_for_deadline(deadline) => {}
-            }
+            cancel();
+            Err(renderer::DialFailure::Timeout)
         }
     }
-    session.shutdown();
+}
+
+pub(crate) trait SyncServiceHost: Send + Sync + 'static {
+    fn call(&self, assignment: RendererAssignmentId, call: ServiceCall) -> Option<ServiceReply>;
+}
+
+pub(crate) struct HostServices {
+    assignment: RendererAssignmentId,
+    client: Arc<dyn HostClient>,
+}
+
+impl HostServices {
+    pub(crate) fn new(assignment: RendererAssignmentId, client: Arc<dyn HostClient>) -> Self {
+        Self { assignment, client }
+    }
+
+    fn call(&self, call: ServiceCall) -> Option<ServiceReply> {
+        self.client.call(self.assignment, call)
+    }
+}
+
+impl NetworkHost for HostServices {
+    fn start_dial(&self, request: DialRequest, completion: DialCompletion) -> DialCancellation {
+        self.client.start_dial(self.assignment, request, completion)
+    }
+
+    fn dial_blocking(
+        &self,
+        request: DialRequest,
+        timeout: Duration,
+    ) -> Result<renderer::DialOutcome, renderer::DialFailure> {
+        self.client.dial_blocking(self.assignment, request, timeout)
+    }
+
+    fn dial_read(
+        &self,
+        stream: renderer::StreamId,
+    ) -> Result<Option<Vec<u8>>, renderer::DialFailure> {
+        match self.call(ServiceCall::Network(NetworkCall::DialRead { id: stream })) {
+            Some(ServiceReply::StreamChunk(result)) => {
+                result.map(|chunk| chunk.map(BodyChunk::into_bytes))
+            }
+            _ => Err(renderer::DialFailure::Connect),
+        }
+    }
+
+    fn cancel_stream(&self, stream: renderer::StreamId) {
+        let _result = self.call(ServiceCall::Network(NetworkCall::CancelStream {
+            id: stream,
+        }));
+    }
+
+    fn dial_sync(
+        &self,
+        request: renderer::DialRequest,
+    ) -> Result<renderer::DialOutcome, renderer::DialFailure> {
+        match self.call(ServiceCall::Network(NetworkCall::Dial(Box::new(request)))) {
+            Some(ServiceReply::Dial(outcome)) => *outcome,
+            _ => Err(renderer::DialFailure::Connect),
+        }
+    }
+}
+
+fn claim(origin: &renderer::StorageKey) -> renderer::SerializedOrigin {
+    renderer::SerializedOrigin::from(origin.origin())
+}
+
+impl StorageHost for HostServices {
+    fn cookies_for(&self, url: &Url, partition_key: Option<&str>) -> String {
+        match self.call(ServiceCall::Storage(StorageCall::CookieGet {
+            url: url.to_string(),
+            partition_key: partition_key.map(str::to_owned),
+        })) {
+            Some(ServiceReply::Cookie(value)) => value,
+            _ => String::new(),
+        }
+    }
+
+    fn set_cookie(&self, value: &str, url: &Url, partition_key: Option<&str>) {
+        let _result = self.call(ServiceCall::Storage(StorageCall::CookieSet {
+            value: value.to_owned(),
+            url: url.to_string(),
+            partition_key: partition_key.map(str::to_owned),
+        }));
+    }
+
+    fn cookie_store_records(
+        &self,
+        url: &Url,
+        partition_key: Option<&str>,
+    ) -> Vec<renderer::ScriptCookie> {
+        match self.call(ServiceCall::Storage(StorageCall::CookieStoreGet {
+            url: url.to_string(),
+            partition_key: partition_key.map(str::to_owned),
+        })) {
+            Some(ServiceReply::CookieStore(records)) => records,
+            _ => Vec::new(),
+        }
+    }
+
+    fn cookie_store_store(
+        &self,
+        write: &net::ScriptCookieWrite,
+        url: &Url,
+        partition_key: Option<&str>,
+    ) {
+        let _reply = self.call(ServiceCall::Storage(StorageCall::CookieStoreSet {
+            write: write.clone(),
+            url: url.to_string(),
+            partition_key: partition_key.map(str::to_owned),
+        }));
+    }
+
+    fn remote_session_get(
+        &self,
+        window: WindowId,
+        origin: &renderer::StorageKey,
+        key: &str,
+    ) -> Option<String> {
+        match self.call(ServiceCall::Storage(StorageCall::RemoteSessionGet {
+            window,
+            origin: claim(origin),
+            key: key.to_owned(),
+        })) {
+            Some(ServiceReply::StorageValue(value)) => value,
+            _ => None,
+        }
+    }
+    fn storage_get(
+        &self,
+        kind: StorageKind,
+        origin: &renderer::StorageKey,
+        key: &str,
+    ) -> Option<String> {
+        match self.call(ServiceCall::Storage(StorageCall::Get {
+            kind,
+            origin: claim(origin),
+            key: key.to_owned(),
+        })) {
+            Some(ServiceReply::StorageValue(value)) => value,
+            _ => None,
+        }
+    }
+
+    fn storage_keys(&self, kind: StorageKind, origin: &renderer::StorageKey) -> Vec<String> {
+        match self.call(ServiceCall::Storage(StorageCall::Keys {
+            kind,
+            origin: claim(origin),
+        })) {
+            Some(ServiceReply::StorageKeys(keys)) => keys,
+            _ => Vec::new(),
+        }
+    }
+
+    fn storage_set(
+        &self,
+        kind: StorageKind,
+        origin: &renderer::StorageKey,
+        url: &str,
+        key: &str,
+        value: &str,
+        source: FrameId,
+    ) -> Result<Option<StorageChange>, StorageError> {
+        match self.call(ServiceCall::Storage(StorageCall::Set {
+            kind,
+            origin: claim(origin),
+            url: url.to_owned(),
+            key: key.to_owned(),
+            value: value.to_owned(),
+            source,
+        })) {
+            Some(ServiceReply::StorageChanged(change)) => change,
+            _ => Ok(None),
+        }
+    }
+
+    fn storage_remove(
+        &self,
+        kind: StorageKind,
+        origin: &renderer::StorageKey,
+        url: &str,
+        key: &str,
+        source: FrameId,
+    ) -> Option<StorageChange> {
+        match self.call(ServiceCall::Storage(StorageCall::Remove {
+            kind,
+            origin: claim(origin),
+            url: url.to_owned(),
+            key: key.to_owned(),
+            source,
+        })) {
+            Some(ServiceReply::StorageChanged(Ok(change))) => change,
+            _ => None,
+        }
+    }
+
+    fn storage_clear(
+        &self,
+        kind: StorageKind,
+        origin: &renderer::StorageKey,
+        url: &str,
+        source: FrameId,
+    ) -> Option<StorageChange> {
+        match self.call(ServiceCall::Storage(StorageCall::Clear {
+            kind,
+            origin: claim(origin),
+            url: url.to_owned(),
+            source,
+        })) {
+            Some(ServiceReply::StorageChanged(Ok(change))) => change,
+            _ => None,
+        }
+    }
+
+    fn create_object_url(
+        &self,
+        scope: u64,
+        origin: &renderer::SerializedOrigin,
+        contents: String,
+        content_type: String,
+    ) -> Option<String> {
+        match self.call(ServiceCall::Storage(StorageCall::BlobCreate {
+            scope,
+            origin: origin.clone(),
+            contents,
+            content_type,
+        })) {
+            Some(ServiceReply::BlobUrl(url)) => url,
+            _ => None,
+        }
+    }
+
+    fn resolve_object_url(
+        &self,
+        scope: u64,
+        origin: &renderer::SerializedOrigin,
+        url: &str,
+    ) -> Option<renderer::BlobRecord> {
+        match self.call(ServiceCall::Storage(StorageCall::BlobResolve {
+            scope,
+            origin: origin.clone(),
+            url: url.to_owned(),
+        })) {
+            Some(ServiceReply::Blob(record)) => record,
+            _ => None,
+        }
+    }
+
+    fn revoke_object_url(&self, scope: u64, origin: &renderer::SerializedOrigin, url: &str) {
+        let _result = self.call(ServiceCall::Storage(StorageCall::BlobRevoke {
+            scope,
+            origin: origin.clone(),
+            url: url.to_owned(),
+        }));
+    }
+
+    fn unload_object_urls(&self, scope: u64) {
+        let _result = self.call(ServiceCall::Storage(StorageCall::BlobUnload { scope }));
+    }
+}
+
+impl BrowsingContextHost for HostServices {
+    fn window_open(
+        &self,
+        url: Option<&Url>,
+        target: &renderer::TargetName,
+        opener: OpenerPolicy,
+        source: &renderer::NavigationSource,
+    ) -> Option<renderer::OpenedWindow> {
+        match self.call(ServiceCall::BrowsingContext(
+            BrowsingContextCall::WindowOpen {
+                url: url.cloned(),
+                target: target.clone(),
+                opener,
+                source: source.clone(),
+            },
+        )) {
+            Some(ServiceReply::OpenedWindow(window)) => window,
+            _ => None,
+        }
+    }
+
+    fn for_assignment(&self, assignment: u64) -> Option<Arc<dyn renderer::BrowserServices>> {
+        Some(Arc::new(HostServices::new(
+            RendererAssignmentId::new(assignment),
+            Arc::clone(&self.client),
+        )))
+    }
+
+    fn navigate_named(
+        &self,
+        name: &renderer::ContextName,
+        url: Option<&Url>,
+        opener: OpenerPolicy,
+        source: &renderer::NavigationSource,
+    ) -> Option<WindowId> {
+        match self.call(ServiceCall::BrowsingContext(
+            BrowsingContextCall::NavigateNamed {
+                name: name.clone(),
+                url: url.cloned(),
+                opener,
+                source: source.clone(),
+            },
+        )) {
+            Some(ServiceReply::Window(tab)) => tab,
+            _ => None,
+        }
+    }
+
+    fn navigate_top_level(&self, url: &Url, source: &renderer::NavigationSource) -> bool {
+        matches!(
+            self.call(ServiceCall::BrowsingContext(
+                BrowsingContextCall::NavigateTopLevel {
+                    url: url.clone(),
+                    source: source.clone(),
+                },
+            )),
+            Some(ServiceReply::Unit)
+        )
+    }
+
+    fn frame_created(
+        &self,
+        frame: FrameId,
+        parent: FrameId,
+        kind: renderer::FrameKind,
+        sandbox: renderer::SandboxFlags,
+    ) {
+        let _result = self.call(ServiceCall::BrowsingContext(
+            BrowsingContextCall::FrameCreated {
+                frame,
+                parent,
+                kind,
+                sandbox,
+            },
+        ));
+    }
+
+    fn frame_destroyed(&self, frame: FrameId) {
+        let _result = self.call(ServiceCall::BrowsingContext(
+            BrowsingContextCall::FrameDestroyed { frame },
+        ));
+    }
+
+    fn set_window_name(&self, change: renderer::NameChange) {
+        let _result = self.call(ServiceCall::BrowsingContext(
+            BrowsingContextCall::WindowName { change },
+        ));
+    }
+
+    fn window_close(&self, window: WindowId) {
+        let _result = self.call(ServiceCall::BrowsingContext(
+            BrowsingContextCall::WindowClose { window },
+        ));
+    }
+
+    fn window_opener(&self) -> Option<WindowId> {
+        match self.call(ServiceCall::BrowsingContext(BrowsingContextCall::Opener)) {
+            Some(ServiceReply::Window(tab)) => tab,
+            _ => None,
+        }
+    }
+
+    fn window_post_message(&self, window: WindowId, message: renderer::PostedMessage) {
+        let _result = self.call(ServiceCall::BrowsingContext(
+            BrowsingContextCall::WindowMessage { window, message },
+        ));
+    }
+
+    fn user_prompt(
+        &self,
+        frame: FrameId,
+        kind: renderer::PromptKind,
+        message: &str,
+        default_value: Option<&str>,
+    ) -> renderer::PromptOutcome {
+        match self.call(ServiceCall::BrowsingContext(
+            BrowsingContextCall::UserPrompt {
+                frame,
+                kind,
+                message: message.to_owned(),
+                default_value: default_value.map(str::to_owned),
+            },
+        )) {
+            Some(ServiceReply::Prompt(outcome)) => outcome,
+            _ => renderer::PromptOutcome::Dismissed,
+        }
+    }
+}
+
+impl MessagingHost for HostServices {
+    fn broadcast_post(
+        &self,
+        origin: &renderer::StorageKey,
+        name: &str,
+        payload: &str,
+        channel: u64,
+    ) {
+        let _result = self.call(ServiceCall::Messaging(MessagingCall::BroadcastPost {
+            origin: claim(origin),
+            name: name.to_owned(),
+            payload: payload.to_owned(),
+            channel,
+        }));
+    }
 }
 
 pub(crate) struct Session {
@@ -83,11 +478,11 @@ pub(crate) struct Session {
     generations: HashMap<RendererAssignmentId, u64>,
     stop: Arc<Stop>,
     wake: Arc<Notify>,
-    client: Arc<ServiceClient>,
+    client: Arc<dyn HostClient>,
 }
 
 impl Session {
-    pub(crate) fn new(stop: Arc<Stop>, wake: Arc<Notify>, client: Arc<ServiceClient>) -> Self {
+    pub(crate) fn new(stop: Arc<Stop>, wake: Arc<Notify>, client: Arc<dyn HostClient>) -> Self {
         Self {
             group: EngineGroup::new(&renderer::Fonts::default()),
             engines: HashMap::new(),
@@ -390,19 +785,6 @@ fn reply_result(
     })
 }
 
-enum Polled {
-    Empty,
-    Received(Box<Option<ToRenderer>>),
-}
-
-async fn poll_inbox(inbox: &mut exchange::Receiver<ToRenderer>) -> Polled {
-    tokio::select! {
-        biased;
-        received = inbox.recv() => Polled::Received(Box::new(received)),
-        () = ready(()) => Polled::Empty,
-    }
-}
-
 const DRAIN_SLICE: Duration = Duration::from_millis(50);
 
 struct ActiveResponse {
@@ -594,13 +976,6 @@ fn stream_error(message: &str) -> TabError {
     }
 }
 
-async fn wait_for_deadline(deadline: Option<std::time::Instant>) {
-    match deadline {
-        Some(deadline) => rt::sleep_until(deadline).await,
-        None => std::future::pending().await,
-    }
-}
-
 fn handle_command(engine: &mut Engine, command: Command) -> Handled {
     match command {
         Command::ExecuteScript {
@@ -771,17 +1146,36 @@ fn publish(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::exchange::blocking_pair;
     use renderer::{RemoteValue, ResponseHead, ScriptSource, TabState};
     use url::Url;
 
+    struct NullHost;
+
+    impl HostClient for NullHost {
+        fn call(
+            &self,
+            _assignment: RendererAssignmentId,
+            _call: ServiceCall,
+        ) -> Option<ServiceReply> {
+            None
+        }
+
+        fn start_dial(
+            &self,
+            _assignment: RendererAssignmentId,
+            _request: DialRequest,
+            completion: DialCompletion,
+        ) -> DialCancellation {
+            completion(Err(renderer::DialFailure::Connect));
+            Box::new(|| {})
+        }
+    }
+
     fn session() -> Session {
-        let (service_tx, service_rx) = blocking_pair::<FromRenderer>(16, 16);
-        drop(service_rx);
         Session::new(
             Arc::new(Stop::new()),
             Arc::new(Notify::new()),
-            Arc::new(ServiceClient::new(service_tx)),
+            Arc::new(NullHost),
         )
     }
 
@@ -867,7 +1261,13 @@ mod tests {
             .iter()
             .find_map(|message| match message {
                 Frame::Reply { id, body } if id.get() == request => Some(&body.reply),
-                _ => None,
+                Frame::Call { .. }
+                | Frame::Reply { .. }
+                | Frame::Notify(_)
+                | Frame::RequestChunk { .. }
+                | Frame::RequestEnd { .. }
+                | Frame::ResponseChunk { .. }
+                | Frame::Cancel { .. } => None,
             })
             .expect("reply");
         match reply {

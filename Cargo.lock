@@ -289,6 +289,7 @@ dependencies = [
 name = "browser"
 version = "0.0.16"
 dependencies = [
+ "bytes",
  "dial",
  "landlock",
  "libc",

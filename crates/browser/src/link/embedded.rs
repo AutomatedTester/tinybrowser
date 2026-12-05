@@ -1,0 +1,517 @@
+use std::collections::HashMap;
+use std::future::Future;
+use std::io;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Instant;
+
+use renderer::{DialCancellation, DialCompletion, DialFailure, DialRequest, Stop};
+use tokio::sync::{Notify, watch};
+
+use crate::carrier::{FRAME_CAPACITY, RendererCarrier, RendererLink};
+use crate::exchange::{self, Frame, RequestId};
+use crate::renderer_session::{HostClient, Session, SyncServiceHost};
+use crate::wire::{
+    BrowserCall, FromRenderer, NetworkCall, RendererAssignmentId, RendererNotice, ServiceCall,
+    ServiceReply, ToRenderer,
+};
+
+// https://html.spec.whatwg.org/multipage/webappapis.html#integration-with-the-javascript-agent-cluster-construct — the embedded renderer shares the caller's one agent cluster, so one carrier drives one session.
+const EMBEDDED_RENDERER_LIMIT: usize = 1;
+
+pub struct EmbeddedCarrier;
+
+impl Default for EmbeddedCarrier {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EmbeddedCarrier {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl RendererCarrier for EmbeddedCarrier {
+    fn renderer_limit(&self) -> usize {
+        EMBEDDED_RENDERER_LIMIT
+    }
+
+    fn spawn(
+        &self,
+        kill: watch::Receiver<bool>,
+    ) -> Pin<Box<dyn Future<Output = io::Result<RendererLink>> + Send + '_>> {
+        Box::pin(async move {
+            let (to_renderer, to_renderer_rx) = exchange::pair(FRAME_CAPACITY, FRAME_CAPACITY);
+            let (from_renderer_tx, from_renderer) = exchange::pair(FRAME_CAPACITY, FRAME_CAPACITY);
+            let (broken, broken_rx) = watch::channel(false);
+            let (services, services_rx) = tokio::sync::oneshot::channel();
+            let stop = Arc::new(Stop::new());
+            let task = rt::spawn_local(drive(
+                to_renderer_rx,
+                from_renderer_tx,
+                services_rx,
+                stop,
+                Arc::new(Notify::new()),
+                kill,
+                broken,
+            ));
+            Ok(RendererLink {
+                to_renderer,
+                from_renderer,
+                broken: broken_rx,
+                tasks: vec![task],
+                services: Some(services),
+            })
+        })
+    }
+}
+
+struct EmbeddedClient {
+    inner: Arc<ClientInner>,
+}
+
+type Pending = Box<dyn FnOnce(Result<ServiceReply, exchange::Error>) + Send + 'static>;
+
+struct ClientInner {
+    from_renderer: exchange::Sender<FromRenderer>,
+    services: Arc<dyn SyncServiceHost>,
+    pending: Mutex<HashMap<RequestId, Pending>>,
+    next: AtomicU64,
+}
+
+impl ClientInner {
+    fn deliver(&self, id: RequestId, body: ServiceReply) {
+        if let Some(callback) = lock(&self.pending).remove(&id) {
+            callback(Ok(body));
+        }
+    }
+
+    fn close(&self) {
+        let waiting: Vec<Pending> = lock(&self.pending)
+            .drain()
+            .map(|(_, callback)| callback)
+            .collect();
+        for callback in waiting {
+            callback(Err(exchange::Error::Closed));
+        }
+    }
+
+    fn send_with(
+        &self,
+        assignment: RendererAssignmentId,
+        call: ServiceCall,
+        callback: Pending,
+    ) -> Option<RequestId> {
+        let id = RequestId::new(self.next.fetch_add(1, Ordering::Relaxed));
+        lock(&self.pending).insert(id, callback);
+        if self
+            .from_renderer
+            .try_send(Frame::Call {
+                id,
+                body: BrowserCall { assignment, call },
+            })
+            .is_err()
+        {
+            if let Some(callback) = lock(&self.pending).remove(&id) {
+                callback(Err(exchange::Error::Closed));
+            }
+            return None;
+        }
+        Some(id)
+    }
+}
+
+impl HostClient for EmbeddedClient {
+    fn call(&self, assignment: RendererAssignmentId, call: ServiceCall) -> Option<ServiceReply> {
+        self.inner.services.call(assignment, call)
+    }
+
+    fn start_dial(
+        &self,
+        assignment: RendererAssignmentId,
+        request: DialRequest,
+        completion: DialCompletion,
+    ) -> DialCancellation {
+        let id = self.inner.send_with(
+            assignment,
+            ServiceCall::Network(NetworkCall::Dial(Box::new(request))),
+            Box::new(move |reply| match reply {
+                Ok(ServiceReply::Dial(outcome)) => completion(*outcome),
+                Ok(_) | Err(_) => completion(Err(DialFailure::Connect)),
+            }),
+        );
+        let inner = Arc::clone(&self.inner);
+        Box::new(move || {
+            if let Some(id) = id {
+                let _sent = inner.send_with(
+                    assignment,
+                    ServiceCall::Network(NetworkCall::CancelDial { id }),
+                    Box::new(|_| {}),
+                );
+            }
+        })
+    }
+
+    // https://fetch.spec.whatwg.org/#synchronous-flag — the renderer session and the host share this thread, so a blocking dial can never be settled by the same thread; fail it now instead of waiting out the deadline.
+    fn dial_blocking(
+        &self,
+        _assignment: RendererAssignmentId,
+        _request: DialRequest,
+        _timeout: std::time::Duration,
+    ) -> Result<renderer::DialOutcome, DialFailure> {
+        Err(DialFailure::Connect)
+    }
+}
+
+async fn drive(
+    mut inbox: exchange::Receiver<ToRenderer>,
+    from_renderer: exchange::Sender<FromRenderer>,
+    services: tokio::sync::oneshot::Receiver<Arc<dyn SyncServiceHost>>,
+    stop: Arc<Stop>,
+    wake: Arc<Notify>,
+    mut kill: watch::Receiver<bool>,
+    broken: watch::Sender<bool>,
+) {
+    let Ok(services) = services.await else {
+        let _ = broken.send(true);
+        return;
+    };
+    let client = Arc::new(EmbeddedClient {
+        inner: Arc::new(ClientInner {
+            from_renderer: from_renderer.clone(),
+            services,
+            pending: Mutex::new(HashMap::new()),
+            next: AtomicU64::new(1),
+        }),
+    });
+    let mut session = Session::new(
+        Arc::clone(&stop),
+        Arc::clone(&wake),
+        Arc::clone(&client) as Arc<dyn HostClient>,
+    );
+    let mut out = |message| from_renderer.try_send(message).is_ok();
+    let _ready = from_renderer.try_send(Frame::Notify(RendererNotice::Ready));
+    loop {
+        if stop.is_set() || *kill.borrow() {
+            stop.request();
+            break;
+        }
+        let pumped = session.pump(Instant::now(), &mut out);
+        if pumped.failed {
+            stop.request();
+            break;
+        }
+        let alive = if pumped.ran {
+            match poll_frame(&mut inbox, &mut kill).await {
+                Polled::Frame(Some(frame)) => route(frame, &mut session, &client, &mut out),
+                Polled::Frame(None) | Polled::Killed => false,
+                Polled::Empty => true,
+            }
+        } else {
+            let deadline = pumped.next_deadline;
+            tokio::select! {
+                biased;
+                () = wait_signal(&mut kill) => false,
+                received = inbox.recv() => match received {
+                    Some(frame) => route(frame, &mut session, &client, &mut out),
+                    None => false,
+                },
+                () = wake.notified() => true,
+                () = wait_for_deadline(deadline) => true,
+            }
+        };
+        if !alive {
+            stop.request();
+            break;
+        }
+    }
+    session.shutdown();
+    client.inner.close();
+    let _ = broken.send(true);
+}
+
+fn route(
+    frame: ToRenderer,
+    session: &mut Session,
+    client: &EmbeddedClient,
+    out: &mut impl FnMut(FromRenderer) -> bool,
+) -> bool {
+    match frame {
+        Frame::Reply { id, body } => {
+            client.inner.deliver(id, body);
+            true
+        }
+        other => session.handle(Some(other), out),
+    }
+}
+
+enum Polled {
+    Frame(Option<ToRenderer>),
+    Empty,
+    Killed,
+}
+
+async fn poll_frame(
+    inbox: &mut exchange::Receiver<ToRenderer>,
+    kill: &mut watch::Receiver<bool>,
+) -> Polled {
+    tokio::select! {
+        biased;
+        () = wait_signal(kill) => Polled::Killed,
+        received = inbox.recv() => Polled::Frame(received),
+        () = std::future::ready(()) => Polled::Empty,
+    }
+}
+
+async fn wait_signal(signal: &mut watch::Receiver<bool>) {
+    loop {
+        if *signal.borrow_and_update() {
+            return;
+        }
+        if signal.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+async fn wait_for_deadline(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => rt::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use renderer::{FrameId, RemoteValue, ScriptSource};
+    use tokio::sync::watch;
+    use tokio::task::LocalSet;
+
+    use super::EmbeddedCarrier;
+    use crate::actor::{ExecuteScriptOptions, RunUntilJsTrueOptions};
+    use crate::browser::{Browser, BrowserOptions};
+    use crate::carrier::{RendererCarrier, RendererLink};
+    use crate::exchange::{Frame, RequestId};
+    use crate::network::TransportFactory;
+    use crate::profile::{Profile, ProfilePersistence};
+    use crate::renderer_session::SyncServiceHost;
+    use crate::wire::{
+        Command, RendererAssignmentId, RendererCall, ServiceCall, ServiceReply, ToRenderer,
+    };
+
+    struct TestTransport;
+
+    impl net::Transport for TestTransport {
+        fn exchange(
+            &self,
+            request: net::WireRequest,
+            _budget: net::HopBudget,
+        ) -> Pin<Box<dyn Future<Output = Result<net::WireResponse, net::NetError>> + Send + '_>>
+        {
+            Box::pin(async move {
+                let body = match request.url.path() {
+                    "/a" => "<!doctype html><title>a</title>",
+                    "/b" => "<!doctype html><title>b</title>",
+                    _ => "<!doctype html><title>test</title>",
+                };
+                let mut headers = net::HeaderMap::new();
+                headers
+                    .insert("content-type", "text/html; charset=utf-8")
+                    .expect("a valid content type");
+                Ok(net::WireResponse {
+                    status: 200,
+                    headers,
+                    body: net::buffered_body(bytes::Bytes::from_static(body.as_bytes())),
+                    http2: false,
+                })
+            })
+        }
+    }
+
+    fn page(source: &str) -> ExecuteScriptOptions<'_> {
+        ExecuteScriptOptions {
+            frame: FrameId::MAIN,
+            source: ScriptSource::Page(source),
+            timeout: None,
+        }
+    }
+
+    fn string(value: RemoteValue) -> String {
+        match value {
+            RemoteValue::String(text) => text,
+            other => panic!("expected a string, got {other:?}"),
+        }
+    }
+
+    struct NullServices;
+
+    impl SyncServiceHost for NullServices {
+        fn call(
+            &self,
+            _assignment: RendererAssignmentId,
+            _call: ServiceCall,
+        ) -> Option<ServiceReply> {
+            None
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn embedded_carrier_answers_synchronous_host_calls_on_one_thread() {
+        let local = LocalSet::new();
+        let _entered = local.enter();
+        let completed = rt::timeout(
+            Duration::from_secs(30),
+            local.run_until(async {
+                    let transport: TransportFactory = Arc::new(
+                        |_options: &net::AgentOptions| Arc::new(TestTransport) as Arc<dyn net::Transport>,
+                    );
+                    let browser = Browser::new(BrowserOptions {
+                        profile: Profile::default(),
+                        persistence: ProfilePersistence::Memory,
+                        network: net::AgentOptions::default(),
+                        transport,
+                        carrier: Arc::new(EmbeddedCarrier::new()),
+                    })
+                    .expect("browser opens");
+                    let handle = browser.handle();
+                    let first = handle.create_tab().await.expect("first tab");
+                    first.goto("https://example.test/a").await.expect("first page");
+                    let second = handle.create_tab().await.expect("second tab");
+                    second.goto("https://example.test/b").await.expect("second page");
+
+                    second
+                        .execute_script(page(
+                            "window.received = null; new BroadcastChannel('sync').onmessage = (event) => { window.received = event.data; };",
+                        ))
+                        .await
+                        .expect("listener installs");
+                    first
+                        .execute_script(page(
+                            "localStorage.setItem('key', 'value'); document.cookie = 'session=abc; path=/'; new BroadcastChannel('sync').postMessage('hello');",
+                        ))
+                        .await
+                        .expect("synchronous writes complete");
+
+                    let stored = first
+                        .execute_script(page("localStorage.getItem('key')"))
+                        .await
+                        .expect("localStorage read");
+                    assert_eq!(string(stored), "value");
+                    let cookie = first
+                        .execute_script(page("document.cookie"))
+                        .await
+                        .expect("cookie read");
+                    assert!(
+                        string(cookie).contains("session=abc"),
+                        "the engine reads its own cookie back"
+                    );
+
+                    let received = second
+                        .run_until_js_true(RunUntilJsTrueOptions {
+                            frame: FrameId::MAIN,
+                            source: ScriptSource::Page("window.received === 'hello'"),
+                            timeout: Duration::from_secs(10),
+                        })
+                        .await
+                        .expect("broadcast arrives");
+                    assert!(
+                        received,
+                        "the second tab receives the BroadcastChannel message"
+                    );
+                    let value = second
+                        .execute_script(page("window.received"))
+                        .await
+                        .expect("broadcast read");
+                    assert_eq!(string(value), "hello");
+
+                    let sync = first
+                        .execute_script(page(
+                            "(() => { const xhr = new XMLHttpRequest(); xhr.open('GET', 'https://example.test/missing', false); try { xhr.send(); return 'ok'; } catch (error) { return error.name; } })()",
+                        ))
+                        .await
+                        .expect("sync XHR returns");
+                    assert_eq!(
+                        string(sync),
+                        "NetworkError",
+                        "a synchronous XHR fails instead of blocking the shared thread"
+                    );
+
+                    browser.close().await.expect("browser closes");
+                }),
+        )
+        .await;
+        assert!(
+            completed.is_ok(),
+            "the embedded carrier deadlocked a synchronous service call"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn kill_breaks_the_embedded_session_and_fails_requests() {
+        let local = LocalSet::new();
+        let _entered = local.enter();
+        let completed = rt::timeout(
+            Duration::from_secs(10),
+            local.run_until(async {
+                let (kill, kill_rx) = watch::channel(false);
+                let carrier = EmbeddedCarrier::new();
+                let RendererLink {
+                    to_renderer,
+                    mut from_renderer,
+                    mut broken,
+                    tasks,
+                    services,
+                } = carrier.spawn(kill_rx).await.expect("spawn");
+                let installed = services
+                    .expect("embedded carriers install services")
+                    .send(Arc::new(NullServices));
+                assert!(installed.is_ok(), "the session accepts services");
+                let _sent = kill.send(true);
+                for task in tasks {
+                    task.await.expect("the session stops on kill");
+                }
+                while from_renderer.recv().await.is_some() {}
+                let request: ToRenderer = Frame::Call {
+                    id: RequestId::new(1),
+                    body: RendererCall::Command {
+                        assignment: RendererAssignmentId::new(1),
+                        command: Command::ContentSize {
+                            frame: FrameId::MAIN,
+                        },
+                    },
+                };
+                assert!(
+                    to_renderer.try_send(request).is_err(),
+                    "a killed session cannot accept requests"
+                );
+                loop {
+                    if *broken.borrow_and_update() {
+                        break;
+                    }
+                    if broken.changed().await.is_err() {
+                        break;
+                    }
+                }
+                assert!(
+                    *broken.borrow_and_update(),
+                    "the killed session reports itself broken"
+                );
+            }),
+        )
+        .await;
+        assert!(completed.is_ok(), "kill did not stop the embedded session");
+    }
+}

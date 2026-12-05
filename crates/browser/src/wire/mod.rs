@@ -361,7 +361,6 @@ impl BodyChunk {
         Self(bytes)
     }
 
-    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn into_bytes(self) -> Vec<u8> {
         self.0
     }

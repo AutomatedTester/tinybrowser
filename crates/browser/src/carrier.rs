@@ -1,11 +1,13 @@
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
+use std::sync::Arc;
 
 use rt::JoinHandle;
 use tokio::sync::watch;
 
 use crate::exchange::{Receiver, Sender};
+use crate::renderer_session::SyncServiceHost;
 use crate::wire::{FromRenderer, ToRenderer};
 
 pub(crate) const FRAME_CAPACITY: usize = 256;
@@ -15,6 +17,7 @@ pub struct RendererLink {
     pub(crate) from_renderer: Receiver<FromRenderer>,
     pub(crate) broken: watch::Receiver<bool>,
     pub(crate) tasks: Vec<JoinHandle<()>>,
+    pub(crate) services: Option<tokio::sync::oneshot::Sender<Arc<dyn SyncServiceHost>>>,
 }
 
 pub trait RendererCarrier: Send + Sync + 'static {

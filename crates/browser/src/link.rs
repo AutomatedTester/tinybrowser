@@ -12,6 +12,7 @@ use crate::carrier::{FRAME_CAPACITY, RendererCarrier};
 use crate::context::{PartitionServices, UserContextId};
 use crate::exchange::{self, Frame, RequestId, ServerInput};
 use crate::manager::RendererId;
+use crate::renderer_session::SyncServiceHost;
 use crate::site::Site;
 use crate::storage::SessionStorage;
 use crate::wire::{
@@ -25,6 +26,7 @@ use rt::timeout;
 use tokio::sync::{oneshot, watch};
 use url::Url;
 
+pub(crate) mod embedded;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) mod process;
 
@@ -352,6 +354,7 @@ struct ActiveDial {
     cancel: watch::Sender<bool>,
 }
 
+#[derive(Clone)]
 struct ServiceContext {
     responder: BrowserServiceResponder,
     renderer: RendererId,
@@ -389,7 +392,13 @@ async fn reader_task(
                     let _ = ready_tx.send(Err(message));
                     break;
                 }
-                _ => {
+                Frame::Call { .. }
+                | Frame::Reply { .. }
+                | Frame::Notify(_)
+                | Frame::RequestChunk { .. }
+                | Frame::RequestEnd { .. }
+                | Frame::ResponseChunk { .. }
+                | Frame::Cancel { .. } => {
                     let _ =
                         ready_tx.send(Err("unexpected message during renderer handshake".into()));
                     break;
@@ -1178,19 +1187,18 @@ struct StorageRouter<'a> {
     context: &'a ServiceContext,
     assignment: RendererAssignmentId,
     authority: &'a Assignment,
-    request: RequestId,
 }
 
 impl StorageRouter<'_> {
-    async fn route(&self, call: StorageCall) -> Result<(), RendererViolation> {
+    fn route(&self, call: StorageCall) -> Result<ServiceReply, RendererViolation> {
         match call {
             StorageCall::Get { kind, origin, key } => {
                 let origin = self.key(&origin)?;
-                self.get(kind, &origin, &key).await
+                Ok(self.get(kind, &origin, &key))
             }
             StorageCall::Keys { kind, origin } => {
                 let origin = self.key(&origin)?;
-                self.keys(kind, &origin).await
+                Ok(self.keys(kind, &origin))
             }
             StorageCall::Set {
                 kind,
@@ -1201,7 +1209,7 @@ impl StorageRouter<'_> {
                 source,
             } => {
                 let origin = self.key(&origin)?;
-                self.set(kind, &origin, &url, &key, &value, source).await
+                self.set(kind, &origin, &url, &key, &value, source)
             }
             StorageCall::Remove {
                 kind,
@@ -1211,7 +1219,7 @@ impl StorageRouter<'_> {
                 source,
             } => {
                 let origin = self.key(&origin)?;
-                self.remove(kind, &origin, &url, &key, source).await
+                self.remove(kind, &origin, &url, &key, source)
             }
             StorageCall::Clear {
                 kind,
@@ -1220,7 +1228,7 @@ impl StorageRouter<'_> {
                 source,
             } => {
                 let origin = self.key(&origin)?;
-                self.clear(kind, &origin, &url, source).await
+                self.clear(kind, &origin, &url, source)
             }
             StorageCall::RemoteSessionGet {
                 window,
@@ -1228,52 +1236,49 @@ impl StorageRouter<'_> {
                 key,
             } => {
                 let origin = self.key(&origin)?;
-                self.remote_session_get(window, &origin, &key).await
+                Ok(self.remote_session_get(window, &origin, &key))
             }
             StorageCall::CookieGet {
                 url,
                 partition_key: _,
-            } => self.cookie_get(&url).await,
+            } => self.cookie_get(&url),
             StorageCall::CookieSet {
                 value,
                 url,
                 partition_key: _,
-            } => self.cookie_set(&value, &url).await,
+            } => self.cookie_set(&value, &url),
             StorageCall::CookieStoreGet {
                 url,
                 partition_key: _,
-            } => self.cookie_store_get(&url).await,
+            } => self.cookie_store_get(&url),
             StorageCall::CookieStoreSet {
                 write,
                 url,
                 partition_key: _,
-            } => self.cookie_store_set(&write, &url).await,
+            } => self.cookie_store_set(&write, &url),
             StorageCall::BlobCreate {
                 scope,
                 origin,
                 contents,
                 content_type,
-            } => {
-                self.blob_create(scope, &origin, contents, content_type)
-                    .await
-            }
+            } => self.blob_create(scope, &origin, contents, content_type),
             StorageCall::BlobResolve { scope, origin, url } => {
-                self.blob_resolve(scope, &origin, &url).await
+                self.blob_resolve(scope, &origin, &url)
             }
             StorageCall::BlobRevoke { scope, origin, url } => {
-                self.blob_revoke(scope, &origin, &url).await
+                self.blob_revoke(scope, &origin, &url)
             }
-            StorageCall::BlobUnload { scope } => self.blob_unload(scope).await,
+            StorageCall::BlobUnload { scope } => Ok(self.blob_unload(scope)),
         }
     }
 
-    async fn blob_create(
+    fn blob_create(
         &self,
         scope: u64,
         origin: &renderer::SerializedOrigin,
         contents: String,
         content_type: String,
-    ) -> Result<(), RendererViolation> {
+    ) -> Result<ServiceReply, RendererViolation> {
         let origin = self.authorize_blob_origin(origin)?;
         let url = self.authority.partition.object_urls.create(
             self.assignment,
@@ -1282,20 +1287,15 @@ impl StorageRouter<'_> {
             contents,
             content_type,
         );
-        send_reply(
-            &self.context.responder,
-            self.request,
-            ServiceReply::BlobUrl(url),
-        )
-        .await
+        Ok(ServiceReply::BlobUrl(url))
     }
 
-    async fn blob_resolve(
+    fn blob_resolve(
         &self,
         scope: u64,
         origin: &renderer::SerializedOrigin,
         url: &str,
-    ) -> Result<(), RendererViolation> {
+    ) -> Result<ServiceReply, RendererViolation> {
         let origin = self.authorize_blob_origin(origin)?;
         let record = self.authority.partition.object_urls.resolve(
             self.assignment,
@@ -1303,34 +1303,29 @@ impl StorageRouter<'_> {
             origin.as_ref(),
             url,
         );
-        send_reply(
-            &self.context.responder,
-            self.request,
-            ServiceReply::Blob(record),
-        )
-        .await
+        Ok(ServiceReply::Blob(record))
     }
 
-    async fn blob_revoke(
+    fn blob_revoke(
         &self,
         scope: u64,
         origin: &renderer::SerializedOrigin,
         url: &str,
-    ) -> Result<(), RendererViolation> {
+    ) -> Result<ServiceReply, RendererViolation> {
         let origin = self.authorize_blob_origin(origin)?;
         self.authority
             .partition
             .object_urls
             .revoke(self.assignment, scope, origin.as_ref(), url);
-        send_reply(&self.context.responder, self.request, ServiceReply::Unit).await
+        Ok(ServiceReply::Unit)
     }
 
-    async fn blob_unload(&self, scope: u64) -> Result<(), RendererViolation> {
+    fn blob_unload(&self, scope: u64) -> ServiceReply {
         self.authority
             .partition
             .object_urls
             .unload_scope(self.assignment, scope);
-        send_reply(&self.context.responder, self.request, ServiceReply::Unit).await
+        ServiceReply::Unit
     }
 
     fn authorize_blob_origin(
@@ -1348,27 +1343,22 @@ impl StorageRouter<'_> {
         }
     }
 
-    async fn remote_session_get(
+    fn remote_session_get(
         &self,
         window: renderer::WindowId,
         origin: &StorageKey,
         key: &str,
-    ) -> Result<(), RendererViolation> {
+    ) -> ServiceReply {
         let target = TabId::new(window.get());
         let value = message_related(self.context, self.authority, target)
             .then(|| self.context.sessions.get(target, origin, key))
             .flatten();
-        send_reply(
-            &self.context.responder,
-            self.request,
-            ServiceReply::StorageValue(value),
-        )
-        .await
+        ServiceReply::StorageValue(value)
     }
 
     // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks
     // https://privacycg.github.io/CHIPS/
-    async fn cookie_get(&self, url: &str) -> Result<(), RendererViolation> {
+    fn cookie_get(&self, url: &str) -> Result<ServiceReply, RendererViolation> {
         let url = self.authorize_cookie_url(url)?;
         let partition_key = self.authority.site.as_partition_key();
         let cookies = self
@@ -1376,25 +1366,20 @@ impl StorageRouter<'_> {
             .partition
             .cookies
             .cookies_for(&url, partition_key);
-        send_reply(
-            &self.context.responder,
-            self.request,
-            ServiceReply::Cookie(cookies),
-        )
-        .await
+        Ok(ServiceReply::Cookie(cookies))
     }
 
-    async fn cookie_set(&self, value: &str, url: &str) -> Result<(), RendererViolation> {
+    fn cookie_set(&self, value: &str, url: &str) -> Result<ServiceReply, RendererViolation> {
         let url = self.authorize_cookie_url(url)?;
         let partition_key = self.authority.site.as_partition_key();
         self.authority
             .partition
             .cookies
             .set_cookie(value, &url, partition_key);
-        send_reply(&self.context.responder, self.request, ServiceReply::Unit).await
+        Ok(ServiceReply::Unit)
     }
 
-    async fn cookie_store_get(&self, url: &str) -> Result<(), RendererViolation> {
+    fn cookie_store_get(&self, url: &str) -> Result<ServiceReply, RendererViolation> {
         let url = self.authorize_cookie_url(url)?;
         let partition_key = self.authority.site.as_partition_key();
         let records = self
@@ -1402,26 +1387,21 @@ impl StorageRouter<'_> {
             .partition
             .cookies
             .cookie_store_records(&url, partition_key);
-        send_reply(
-            &self.context.responder,
-            self.request,
-            ServiceReply::CookieStore(records),
-        )
-        .await
+        Ok(ServiceReply::CookieStore(records))
     }
 
-    async fn cookie_store_set(
+    fn cookie_store_set(
         &self,
         write: &net::ScriptCookieWrite,
         url: &str,
-    ) -> Result<(), RendererViolation> {
+    ) -> Result<ServiceReply, RendererViolation> {
         let url = self.authorize_cookie_url(url)?;
         let partition_key = self.authority.site.as_partition_key();
         self.authority
             .partition
             .cookies
             .cookie_store_store(write, &url, partition_key);
-        send_reply(&self.context.responder, self.request, ServiceReply::Unit).await
+        Ok(ServiceReply::Unit)
     }
 
     fn key(&self, origin: &renderer::SerializedOrigin) -> Result<StorageKey, RendererViolation> {
@@ -1457,40 +1437,25 @@ impl StorageRouter<'_> {
             .ok_or(RendererViolation)
     }
 
-    async fn get(
-        &self,
-        kind: StorageKind,
-        origin: &StorageKey,
-        key: &str,
-    ) -> Result<(), RendererViolation> {
+    fn get(&self, kind: StorageKind, origin: &StorageKey, key: &str) -> ServiceReply {
         let value = match kind {
             StorageKind::Local => self.authority.partition.local_storage.get(origin, key),
             StorageKind::Session => self.context.sessions.get(self.authority.tab, origin, key),
             StorageKind::IndexedDb => self.authority.partition.indexed_db.get(origin, key),
         };
-        send_reply(
-            &self.context.responder,
-            self.request,
-            ServiceReply::StorageValue(value),
-        )
-        .await
+        ServiceReply::StorageValue(value)
     }
 
-    async fn keys(&self, kind: StorageKind, origin: &StorageKey) -> Result<(), RendererViolation> {
+    fn keys(&self, kind: StorageKind, origin: &StorageKey) -> ServiceReply {
         let keys = match kind {
             StorageKind::Local => self.authority.partition.local_storage.keys(origin),
             StorageKind::Session => self.context.sessions.keys(self.authority.tab, origin),
             StorageKind::IndexedDb => self.authority.partition.indexed_db.keys(origin),
         };
-        send_reply(
-            &self.context.responder,
-            self.request,
-            ServiceReply::StorageKeys(keys),
-        )
-        .await
+        ServiceReply::StorageKeys(keys)
     }
 
-    async fn set(
+    fn set(
         &self,
         kind: StorageKind,
         origin: &StorageKey,
@@ -1498,7 +1463,7 @@ impl StorageRouter<'_> {
         key: &str,
         value: &str,
         source: FrameId,
-    ) -> Result<(), RendererViolation> {
+    ) -> Result<ServiceReply, RendererViolation> {
         self.authorize_storage_event_url(url)?;
         let change = match kind {
             StorageKind::Local => self
@@ -1520,22 +1485,17 @@ impl StorageRouter<'_> {
             url,
             change.as_ref().ok().and_then(Option::as_ref),
         );
-        send_reply(
-            &self.context.responder,
-            self.request,
-            ServiceReply::StorageChanged(change),
-        )
-        .await
+        Ok(ServiceReply::StorageChanged(change))
     }
 
-    async fn remove(
+    fn remove(
         &self,
         kind: StorageKind,
         origin: &StorageKey,
         url: &str,
         key: &str,
         source: FrameId,
-    ) -> Result<(), RendererViolation> {
+    ) -> Result<ServiceReply, RendererViolation> {
         self.authorize_storage_event_url(url)?;
         let change = match kind {
             StorageKind::Local => self.authority.partition.local_storage.remove(origin, key),
@@ -1546,21 +1506,16 @@ impl StorageRouter<'_> {
             StorageKind::IndexedDb => self.authority.partition.indexed_db.remove(origin, key),
         };
         self.publish(source, kind, origin, url, change.as_ref());
-        send_reply(
-            &self.context.responder,
-            self.request,
-            ServiceReply::StorageChanged(Ok(change)),
-        )
-        .await
+        Ok(ServiceReply::StorageChanged(Ok(change)))
     }
 
-    async fn clear(
+    fn clear(
         &self,
         kind: StorageKind,
         origin: &StorageKey,
         url: &str,
         source: FrameId,
-    ) -> Result<(), RendererViolation> {
+    ) -> Result<ServiceReply, RendererViolation> {
         self.authorize_storage_event_url(url)?;
         let change = match kind {
             StorageKind::Local => self.authority.partition.local_storage.clear(origin),
@@ -1568,12 +1523,7 @@ impl StorageRouter<'_> {
             StorageKind::IndexedDb => self.authority.partition.indexed_db.clear(origin),
         };
         self.publish(source, kind, origin, url, change.as_ref());
-        send_reply(
-            &self.context.responder,
-            self.request,
-            ServiceReply::StorageChanged(Ok(change)),
-        )
-        .await
+        Ok(ServiceReply::StorageChanged(Ok(change)))
     }
 
     fn publish(
@@ -1607,14 +1557,184 @@ async fn route_storage_call(
     id: RequestId,
     call: StorageCall,
 ) -> Result<(), RendererViolation> {
-    StorageRouter {
+    let reply = StorageRouter {
         context,
         assignment,
         authority,
-        request: id,
     }
-    .route(call)
-    .await
+    .route(call)?;
+    send_reply(&context.responder, id, reply).await
+}
+
+struct SyncRouter {
+    context: ServiceContext,
+}
+
+impl SyncServiceHost for SyncRouter {
+    fn call(&self, assignment: RendererAssignmentId, call: ServiceCall) -> Option<ServiceReply> {
+        self.context.sync_call(assignment, call)
+    }
+}
+
+impl ServiceContext {
+    fn sync_call(
+        &self,
+        assignment: RendererAssignmentId,
+        call: ServiceCall,
+    ) -> Option<ServiceReply> {
+        let authority = self
+            .registry
+            .resolve(assignment)
+            .filter(|authority| authority.hosted_by(self.renderer));
+        let Some(authority) = authority else {
+            return Some(ServiceReply::benign(&call));
+        };
+        match call {
+            ServiceCall::Storage(call) => StorageRouter {
+                context: self,
+                assignment,
+                authority: &authority,
+            }
+            .route(call)
+            .ok(),
+            ServiceCall::Messaging(MessagingCall::BroadcastPost {
+                origin,
+                name,
+                payload,
+                channel,
+            }) => {
+                let origin = self
+                    .tabs
+                    .storage_key(authority.tab, &authority.site, &origin)?;
+                authority
+                    .partition
+                    .events
+                    .broadcast(&ContextEvent::Broadcast(BroadcastMessage {
+                        origin,
+                        name,
+                        payload,
+                        source: (assignment, channel),
+                    }));
+                Some(ServiceReply::Unit)
+            }
+            ServiceCall::BrowsingContext(call) => self.sync_window_call(&authority, call),
+            ServiceCall::Network(NetworkCall::CancelStream { id }) => {
+                authority.network.cancel_stream(assignment, id);
+                Some(ServiceReply::Unit)
+            }
+            ServiceCall::Network(NetworkCall::DialRead { .. }) => Some(ServiceReply::StreamChunk(
+                Err(renderer::DialFailure::Connect),
+            )),
+            ServiceCall::Network(NetworkCall::Dial(_)) => Some(ServiceReply::Dial(Box::new(Err(
+                renderer::DialFailure::Connect,
+            )))),
+            ServiceCall::Network(NetworkCall::CancelDial { .. }) => Some(ServiceReply::Unit),
+        }
+    }
+
+    fn sync_window_call(
+        &self,
+        assignment: &Assignment,
+        call: BrowsingContextCall,
+    ) -> Option<ServiceReply> {
+        match call {
+            BrowsingContextCall::WindowName { change } => {
+                self.tabs.rename(assignment.tab, change);
+                Some(ServiceReply::Unit)
+            }
+            BrowsingContextCall::NavigateTopLevel { url, source } => {
+                if let Some(url) = navigable_popup_url(url) {
+                    let initiator = window_initiator(
+                        &self.tabs,
+                        assignment,
+                        source,
+                        renderer::OpenerPolicy::Keep,
+                    )
+                    .ok()?;
+                    if let Ok(handle) = self.browser.tab(assignment.tab) {
+                        rt::spawn(async move {
+                            let _result = handle.goto_from(url.as_str(), initiator).await;
+                        });
+                    }
+                }
+                Some(ServiceReply::Unit)
+            }
+            BrowsingContextCall::NavigateNamed {
+                name,
+                url,
+                opener,
+                source,
+            } => {
+                let target = self.tabs.find_by_name(assignment.tab, &name)?;
+                if let Some(url) = url.and_then(navigable_popup_url) {
+                    let active = self.tabs.frame_sandbox(assignment.tab, source.frame)?;
+                    let created_by_caller = self.tabs.opener(target) == Some(assignment.tab)
+                        && self.tabs.opener_frame(target) == Some(source.frame);
+                    if target == assignment.tab || !active.blocks_navigation() || created_by_caller
+                    {
+                        let initiator =
+                            window_initiator(&self.tabs, assignment, source, opener).ok()?;
+                        if let Ok(handle) = self.browser.tab(target) {
+                            rt::spawn(async move {
+                                let _result = handle.goto_from(url.as_str(), initiator).await;
+                            });
+                        }
+                    }
+                }
+                Some(ServiceReply::Window(Some(renderer::WindowId::new(
+                    target.get(),
+                ))))
+            }
+            BrowsingContextCall::FrameCreated {
+                frame,
+                parent,
+                kind,
+                sandbox,
+            } => self
+                .tabs
+                .register_frame(assignment.tab, frame, parent, kind, sandbox)
+                .then_some(ServiceReply::Unit),
+            BrowsingContextCall::FrameDestroyed { frame } => self
+                .tabs
+                .remove_frame(assignment.tab, frame)
+                .then_some(ServiceReply::Unit),
+            BrowsingContextCall::WindowClose { window } => {
+                let target = TabId::new(window.get());
+                spawn_window_close(
+                    self.browser.clone(),
+                    self.tabs.clone(),
+                    assignment.tab,
+                    target,
+                );
+                Some(ServiceReply::Unit)
+            }
+            BrowsingContextCall::Opener => Some(ServiceReply::Window(
+                self.tabs
+                    .opener(assignment.tab)
+                    .map(|tab| renderer::WindowId::new(tab.get())),
+            )),
+            BrowsingContextCall::WindowMessage { window, message } => {
+                if !self.tabs.allows_message_origin(
+                    assignment.tab,
+                    &assignment.site,
+                    &message.origin,
+                ) {
+                    return None;
+                }
+                let target = TabId::new(window.get());
+                if message_related(self, assignment, target) {
+                    let _queued = self
+                        .tabs
+                        .deliver(target, crate::actor::RemoteWindowMessage { message });
+                }
+                Some(ServiceReply::Unit)
+            }
+            BrowsingContextCall::WindowOpen { .. } => Some(ServiceReply::OpenedWindow(None)),
+            BrowsingContextCall::UserPrompt { .. } => {
+                Some(ServiceReply::Prompt(renderer::PromptOutcome::Dismissed))
+            }
+        }
+    }
 }
 
 fn broadcast_local_storage_event(
@@ -1733,6 +1853,7 @@ pub(crate) async fn spawn_process(
         from_renderer,
         broken,
         tasks: carrier_tasks,
+        services: services_install,
     } = carrier.spawn(kill_rx).await?;
     let (client, server, router) = exchange::endpoint(to_renderer, FRAME_CAPACITY);
     let lock = match bound {
@@ -1769,6 +1890,11 @@ pub(crate) async fn spawn_process(
         browser,
         dials: Arc::new(Mutex::new(HashMap::new())),
     };
+    if let Some(install) = services_install {
+        let _ = install.send(Arc::new(SyncRouter {
+            context: service_context.clone(),
+        }));
+    }
     let reader_task = rt::spawn(reader_task(from_renderer, broken, failure, Some(ready_tx)));
     let service_task = rt::spawn(service_task(server, service_context));
     let mut tasks = vec![reader_task, service_task];

@@ -29,6 +29,7 @@ it (#239).
 | Per-origin key/value rows and `blob:` object URLs | `crates/webstorage/src/lib.rs` (`StorageService`, `StorageAreas`, `SessionStorage`, `StorageKey`, `ObjectUrlStore`) | `StorageKind` plus authorized `StorageKey`, or `ObjectUrlStore` through `StorageHost` |
 | IndexedDB databases and records | `crates/renderer/src/js/scripts/web/indexeddb.js` | the `indexeddb` area through the storage seam |
 | Carrier dial adapter | `crates/dial` | one conversion from `DialRequest` to `net::Request`, plus the buffered body reader |
+| Renderer session core | `crates/browser/src/renderer_session.rs` (`Session`, `HostClient`, `SyncServiceHost`) | the process child and the embedded carrier each drive one session; a carrier supplies the host transport, never a second engine loop |
 | Wasm host contract | `crates/wasm/wit/browser.wit` | one `WireRequest` per `host.start-fetch`; policy stays in `net` |
 | WPT timeout policy | `tools/wpt/timeouts.py` | flags from `cli.py` |
 | WPT test selection | `tools/wpt-harness/src/suite.rs` (manifest) | — |

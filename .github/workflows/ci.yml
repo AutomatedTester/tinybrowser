@@ -257,6 +257,45 @@ jobs:
           RUSTC_WRAPPER: "sccache"
         run: tools/playwright/run internal-bridge.spec.js
 
+  wasm-core:
+    name: wasm-core
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - name: System libraries
+        run: >
+          sudo apt-get update -qq &&
+          sudo apt-get install -y -qq --no-install-recommends
+          libssl-dev pkg-config
+      - name: Toolchain
+        run: |
+          rustup toolchain install --profile minimal --component rust-src
+          rustup target add wasm32-wasip2
+          cargo --version
+      - name: Submodules (build inputs, shallow)
+        run: |
+          git submodule update --init --depth 1 --jobs 4 \
+            third_party/blitz third_party/rquickjs third_party/html5ever
+          git -C third_party/rquickjs submodule update --init --depth 1 sys/quickjs
+      - name: Cargo cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+      - name: sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
+        with:
+          version: "v0.18.0"
+      - name: Manager and automation cores for wasm
+        env:
+          SCCACHE_GHA_ENABLED: "true"
+          RUSTC_WRAPPER: "sccache"
+        run: cargo check -p browser -p cdp -p webdriver --no-default-features --target wasm32-wasip2
+
   sandbox:
     strategy:
       fail-fast: false
