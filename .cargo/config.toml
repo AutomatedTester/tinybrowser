@@ -4,8 +4,14 @@ RUST_TEST_THREADS = "1"
 # QuickJS-ng is the only C compiled in the graph (rquickjs-sys via cc). C
 # unwind tables serve backtraces only: nothing unwinds (release panics abort;
 # QuickJS-ng uses setjmp instead of exceptions), so drop them (about 53 KB).
-# Plain [env], no force, so an ambient CFLAGS still wins.
-CFLAGS = "-fno-unwind-tables -fno-asynchronous-unwind-tables"
+# Scope the flags per target: `cc` reads `CFLAGS_<triple>` before `CFLAGS`, so
+# an MSVC target (or a wasm build that installs its own `CFLAGS`) never sees
+# them. Add a key when a new cc-built non-MSVC target starts shipping.
+CFLAGS_x86_64_unknown_linux_gnu = "-fno-unwind-tables -fno-asynchronous-unwind-tables"
+CFLAGS_x86_64_unknown_linux_musl = "-fno-unwind-tables -fno-asynchronous-unwind-tables"
+CFLAGS_aarch64_apple_darwin = "-fno-unwind-tables -fno-asynchronous-unwind-tables"
+CFLAGS_x86_64_apple_darwin = "-fno-unwind-tables -fno-asynchronous-unwind-tables"
+CFLAGS_aarch64_linux_android = "-fno-unwind-tables -fno-asynchronous-unwind-tables"
 
 # Build-std for every target build (dev, test, release). The pinned toolchain
 # is nightly specifically for `[profile.release] rustflags` (see Cargo.toml)
