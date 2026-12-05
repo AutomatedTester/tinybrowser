@@ -783,20 +783,43 @@ pub(crate) async fn blank_window(
     Ok(tab)
 }
 
-pub(crate) async fn status(sessions: &tokio::sync::Mutex<Sessions>) -> (bool, String) {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Readiness {
+    Ready,
+    SessionActive,
+    NoRenderer,
+    RendererFailed(browser::SpawnError),
+}
+
+impl Readiness {
+    pub(crate) fn ready(&self) -> bool {
+        matches!(self, Self::Ready)
+    }
+}
+
+impl std::fmt::Display for Readiness {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Ready => formatter.write_str("ready"),
+            Self::SessionActive => formatter.write_str("session already started"),
+            Self::NoRenderer => formatter.write_str("no live renderer"),
+            Self::RendererFailed(error) => error.fmt(formatter),
+        }
+    }
+}
+
+pub(crate) async fn status(sessions: &tokio::sync::Mutex<Sessions>) -> Readiness {
     let browser = {
         let guard = sessions.lock().await;
         if !guard.open.is_empty() || guard.creating {
-            return (false, "session already started".to_owned());
+            return Readiness::SessionActive;
         }
         guard.browser.clone()
     };
     match browser.renderer_health().await {
-        browser::RendererState::Live | browser::RendererState::Starting => {
-            (true, "ready".to_owned())
-        }
-        browser::RendererState::NoneLive => (false, "no live renderer".to_owned()),
-        browser::RendererState::Failed(error) => (false, error.to_string()),
+        browser::RendererState::Live | browser::RendererState::Starting => Readiness::Ready,
+        browser::RendererState::NoneLive => Readiness::NoRenderer,
+        browser::RendererState::Failed(error) => Readiness::RendererFailed(error),
     }
 }
 

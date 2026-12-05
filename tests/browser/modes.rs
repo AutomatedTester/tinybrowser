@@ -1,35 +1,5 @@
 use crate::fixture::Fixture;
 
-fn run(fixture: &Fixture, args: &[&str]) -> std::process::Output {
-    use std::process::Stdio;
-    use std::time::{Duration, Instant};
-
-    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_tinybrowser"))
-        .args(args)
-        .env("XDG_RUNTIME_DIR", fixture.runtime())
-        .env("XDG_DATA_HOME", fixture.data())
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn");
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        if child.try_wait().expect("wait").is_some() {
-            return child.wait_with_output().expect("output");
-        }
-        if Instant::now() >= deadline {
-            child.kill().expect("kill");
-            let output = child.wait_with_output().expect("output");
-            panic!(
-                "{args:?} did not exit within 10s; stderr: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-}
-
 #[test]
 fn version_short_circuits_anywhere() {
     let fixture = Fixture::new("tinybrowser-version-global");
@@ -41,7 +11,7 @@ fn version_short_circuits_anywhere() {
         &["daemon", "serve", "--port=0", "-V"],
         &["daemon", "stop", "-v"],
     ] {
-        let output = run(&fixture, args);
+        let output = fixture.run_cli(args);
         assert!(output.status.success(), "{args:?}");
         let out = String::from_utf8_lossy(&output.stdout);
         assert!(out.contains("tinybrowser"), "{args:?}: {out}");
@@ -52,7 +22,7 @@ fn version_short_circuits_anywhere() {
 #[test]
 fn bare_invocation_prints_help() {
     let fixture = Fixture::new("tinybrowser-bare-help");
-    let output = run(&fixture, &[]);
+    let output = fixture.run_cli(&[]);
     assert!(output.status.success());
     let out = String::from_utf8_lossy(&output.stdout);
     assert!(
@@ -64,7 +34,7 @@ fn bare_invocation_prints_help() {
 #[test]
 fn bare_daemon_prints_daemon_help() {
     let fixture = Fixture::new("tinybrowser-bare-daemon-help");
-    let output = run(&fixture, &["daemon"]);
+    let output = fixture.run_cli(&["daemon"]);
     assert!(output.status.success());
     let out = String::from_utf8_lossy(&output.stdout);
     assert!(
@@ -78,12 +48,12 @@ fn bare_daemon_prints_daemon_help() {
 #[test]
 fn flags_without_command_are_rejected() {
     let fixture = Fixture::new("tinybrowser-missing-cmd");
-    let output = run(&fixture, &["--port=0"]);
+    let output = fixture.run_cli(&["--port=0"]);
     assert_eq!(output.status.code(), Some(2));
     let err = String::from_utf8_lossy(&output.stderr);
     assert!(err.contains("missing command"), "{err}");
 
-    let daemon_output = run(&fixture, &["daemon", "--port=0"]);
+    let daemon_output = fixture.run_cli(&["daemon", "--port=0"]);
     assert_eq!(daemon_output.status.code(), Some(2));
     let daemon_err = String::from_utf8_lossy(&daemon_output.stderr);
     assert!(daemon_err.contains("missing subcommand"), "{daemon_err}");
@@ -92,7 +62,7 @@ fn flags_without_command_are_rejected() {
 #[test]
 fn rejects_unknown_log_level() {
     let fixture = Fixture::new("tinybrowser-log-level");
-    let output = run(&fixture, &["daemon", "serve", "--log-level=noisy"]);
+    let output = fixture.run_cli(&["daemon", "serve", "--log-level=noisy"]);
     assert_eq!(output.status.code(), Some(2));
     let err = String::from_utf8_lossy(&output.stderr);
     assert!(err.contains("unknown log level"), "{err}");
@@ -102,7 +72,7 @@ fn rejects_unknown_log_level() {
 fn help_documents_root_and_subcommands() {
     let fixture = Fixture::new("tinybrowser-help");
     for flag in ["--help", "-h"] {
-        let root = run(&fixture, &[flag]);
+        let root = fixture.run_cli(&[flag]);
         assert!(root.status.success(), "{flag}");
         let out = String::from_utf8_lossy(&root.stdout);
         assert!(
@@ -122,7 +92,7 @@ fn help_documents_root_and_subcommands() {
         assert!(out.contains("tinybrowser daemon start"), "{out}");
         assert!(out.contains("--renderer"), "{out}");
 
-        let daemon = run(&fixture, &["daemon", flag]);
+        let daemon = fixture.run_cli(&["daemon", flag]);
         assert!(daemon.status.success(), "daemon {flag}");
         let daemon_out = String::from_utf8_lossy(&daemon.stdout);
         assert!(
@@ -157,7 +127,7 @@ fn help_documents_root_and_subcommands() {
         );
         assert!(daemon_out.contains("daemon.json"), "{daemon_out}");
 
-        let start = run(&fixture, &["daemon", "start", flag]);
+        let start = fixture.run_cli(&["daemon", "start", flag]);
         assert!(start.status.success(), "daemon start {flag}");
         let start_out = String::from_utf8_lossy(&start.stdout);
         assert!(
@@ -168,7 +138,7 @@ fn help_documents_root_and_subcommands() {
         assert!(start_out.contains("--profile <NAME>"), "{start_out}");
         assert!(start_out.contains("--no-sandbox"), "{start_out}");
 
-        let status = run(&fixture, &["daemon", "status", flag]);
+        let status = fixture.run_cli(&["daemon", "status", flag]);
         assert!(status.status.success(), "daemon status {flag}");
         let status_out = String::from_utf8_lossy(&status.stdout);
         assert!(
@@ -178,7 +148,7 @@ fn help_documents_root_and_subcommands() {
         assert!(status_out.contains("--profile <NAME>"), "{status_out}");
         assert!(!status_out.contains("--port <PORT>"), "{status_out}");
 
-        let stop = run(&fixture, &["daemon", "stop", flag]);
+        let stop = fixture.run_cli(&["daemon", "stop", flag]);
         assert!(stop.status.success(), "daemon stop {flag}");
         let stop_out = String::from_utf8_lossy(&stop.stdout);
         assert!(
@@ -188,7 +158,7 @@ fn help_documents_root_and_subcommands() {
         assert!(stop_out.contains("--profile <NAME>"), "{stop_out}");
         assert!(!stop_out.contains("--port <PORT>"), "{stop_out}");
 
-        let serve = run(&fixture, &["daemon", "serve", flag]);
+        let serve = fixture.run_cli(&["daemon", "serve", flag]);
         assert!(serve.status.success(), "daemon serve {flag}");
         let serve_out = String::from_utf8_lossy(&serve.stdout);
         assert!(
@@ -197,7 +167,7 @@ fn help_documents_root_and_subcommands() {
         );
         assert!(serve_out.contains("--port <PORT>"), "{serve_out}");
 
-        let ext = run(&fixture, &["extension", flag]);
+        let ext = fixture.run_cli(&["extension", flag]);
         assert!(ext.status.success(), "extension {flag}");
         let ext_out = String::from_utf8_lossy(&ext.stdout);
         assert!(
@@ -211,7 +181,7 @@ fn help_documents_root_and_subcommands() {
 #[test]
 fn extension_command_is_reserved() {
     let fixture = Fixture::new("tinybrowser-extension-reserved");
-    let output = run(&fixture, &["extension"]);
+    let output = fixture.run_cli(&["extension"]);
     assert_eq!(output.status.code(), Some(1));
     let err = String::from_utf8_lossy(&output.stderr);
     assert!(err.contains("not yet implemented"), "{err}");
@@ -221,7 +191,7 @@ fn extension_command_is_reserved() {
         &["extension", "--profile=default"],
         &["extension", "--port=4444"],
     ] {
-        let bad = run(&fixture, args);
+        let bad = fixture.run_cli(args);
         assert_eq!(bad.status.code(), Some(2), "{args:?}");
         let bad_err = String::from_utf8_lossy(&bad.stderr);
         assert!(
@@ -249,7 +219,7 @@ fn unknown_subcommands_and_positionals_are_rejected() {
         &["--", "daemon"],
         &["--", "nonsense"],
     ] {
-        let output = run(&fixture, args);
+        let output = fixture.run_cli(args);
         assert_eq!(output.status.code(), Some(2), "{args:?}");
         let err = String::from_utf8_lossy(&output.stderr);
         assert!(err.contains("unexpected argument"), "{args:?}: {err}");
@@ -267,7 +237,7 @@ fn stop_and_status_reject_daemon_only_flags() {
         &["daemon", "stop", "--proxy=http://127.0.0.1:1"],
         &["daemon", "status", "--resolve=*.test=127.0.0.1"],
     ] {
-        let output = run(&fixture, args);
+        let output = fixture.run_cli(args);
         assert_eq!(output.status.code(), Some(2), "{args:?}");
         let err = String::from_utf8_lossy(&output.stderr);
         assert!(err.contains("unexpected argument"), "{args:?}: {err}");
@@ -285,7 +255,7 @@ fn repeated_single_value_flags_are_rejected() {
         &["daemon", "serve", "--no-sandbox", "--no-sandbox"],
         &["--renderer", "--renderer"],
     ] {
-        let output = run(&fixture, args);
+        let output = fixture.run_cli(args);
         assert_eq!(output.status.code(), Some(2), "{args:?}");
     }
 }
@@ -293,15 +263,12 @@ fn repeated_single_value_flags_are_rejected() {
 #[test]
 fn rejects_an_invalid_proxy_before_starting() {
     let fixture = Fixture::new("tinybrowser-proxy");
-    let output = run(
-        &fixture,
-        &[
-            "daemon",
-            "start",
-            "--port=0",
-            "--proxy=http://proxy.test/path",
-        ],
-    );
+    let output = fixture.run_cli(&[
+        "daemon",
+        "start",
+        "--port=0",
+        "--proxy=http://proxy.test/path",
+    ]);
     assert_eq!(output.status.code(), Some(2));
     let err = String::from_utf8_lossy(&output.stderr);
     assert!(err.contains("proxy URI"), "{err}");
@@ -310,30 +277,24 @@ fn rejects_an_invalid_proxy_before_starting() {
 #[test]
 fn rejects_an_invalid_resolve_spec_before_starting() {
     let fixture = Fixture::new("tinybrowser-resolve");
-    let output = run(
-        &fixture,
-        &["daemon", "start", "--port=0", "--resolve=not-a-spec"],
-    );
+    let output = fixture.run_cli(&["daemon", "start", "--port=0", "--resolve=not-a-spec"]);
     assert_eq!(output.status.code(), Some(2));
     let err = String::from_utf8_lossy(&output.stderr);
     assert!(err.contains("resolve spec"), "{err}");
 }
 
 #[test]
-fn rejects_an_unparseable_tls_ca_before_starting() {
+fn start_reports_an_unparseable_tls_ca_from_the_serve_child() {
     let fixture = Fixture::new("tinybrowser-tls-ca");
     let ca = fixture.data().join("not-a-cert.pem");
     std::fs::write(&ca, b"not a certificate").expect("write CA");
-    let output = run(
-        &fixture,
-        &[
-            "daemon",
-            "start",
-            "--port=0",
-            &format!("--tls-ca={}", ca.display()),
-        ],
-    );
-    assert_eq!(output.status.code(), Some(2));
+    let output = fixture.run_cli(&[
+        "daemon",
+        "start",
+        "--port=0",
+        &format!("--tls-ca={}", ca.display()),
+    ]);
+    assert_eq!(output.status.code(), Some(1));
     let err = String::from_utf8_lossy(&output.stderr);
     assert!(
         err.contains(&format!("--tls-ca {}:", ca.display())),
@@ -343,19 +304,35 @@ fn rejects_an_unparseable_tls_ca_before_starting() {
 }
 
 #[test]
-fn rejects_a_missing_tls_ca_file_before_starting() {
+fn serve_rejects_an_unparseable_tls_ca() {
+    let fixture = Fixture::new("tinybrowser-tls-ca-serve");
+    let ca = fixture.data().join("not-a-cert.pem");
+    std::fs::write(&ca, b"not a certificate").expect("write CA");
+    let output = fixture.run_cli(&[
+        "daemon",
+        "serve",
+        "--port=0",
+        &format!("--tls-ca={}", ca.display()),
+    ]);
+    assert_eq!(output.status.code(), Some(2));
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        err.contains(&format!("--tls-ca {}:", ca.display())),
+        "{err}"
+    );
+}
+
+#[test]
+fn start_reports_a_missing_tls_ca_file_from_the_serve_child() {
     let fixture = Fixture::new("tinybrowser-tls-ca-missing");
     let missing = fixture.data().join("missing/test-ca.pem");
-    let output = run(
-        &fixture,
-        &[
-            "daemon",
-            "start",
-            "--port=0",
-            &format!("--tls-ca={}", missing.display()),
-        ],
-    );
-    assert_eq!(output.status.code(), Some(2));
+    let output = fixture.run_cli(&[
+        "daemon",
+        "start",
+        "--port=0",
+        &format!("--tls-ca={}", missing.display()),
+    ]);
+    assert_eq!(output.status.code(), Some(1));
     let err = String::from_utf8_lossy(&output.stderr);
     assert!(
         err.contains(&format!("--tls-ca {}:", missing.display())),
@@ -365,12 +342,27 @@ fn rejects_a_missing_tls_ca_file_before_starting() {
 }
 
 #[test]
+fn serve_rejects_a_missing_tls_ca_file() {
+    let fixture = Fixture::new("tinybrowser-tls-ca-missing-serve");
+    let missing = fixture.data().join("missing/test-ca.pem");
+    let output = fixture.run_cli(&[
+        "daemon",
+        "serve",
+        "--port=0",
+        &format!("--tls-ca={}", missing.display()),
+    ]);
+    assert_eq!(output.status.code(), Some(2));
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        err.contains(&format!("--tls-ca {}:", missing.display())),
+        "{err}"
+    );
+}
+
+#[test]
 fn help_wins_over_an_unreadable_tls_ca() {
     let fixture = Fixture::new("tinybrowser-help-tls-ca");
-    let output = run(
-        &fixture,
-        &["daemon", "start", "--tls-ca=/missing", "--help"],
-    );
+    let output = fixture.run_cli(&["daemon", "start", "--tls-ca=/missing", "--help"]);
     assert!(output.status.success(), "{output:?}");
     let out = String::from_utf8_lossy(&output.stdout);
     assert!(
@@ -399,7 +391,7 @@ fn renderer_rejects_daemon_flags_and_commands_in_either_order() {
         &["--renderer", "--tls-ca=/missing"],
         &["--tls-ca=/missing", "--renderer"],
     ] {
-        let output = run(&fixture, args);
+        let output = fixture.run_cli(args);
         assert_eq!(output.status.code(), Some(2), "{args:?}");
         let err = String::from_utf8_lossy(&output.stderr);
         assert!(err.contains("unexpected argument"), "{args:?}: {err}");
@@ -410,14 +402,11 @@ fn renderer_rejects_daemon_flags_and_commands_in_either_order() {
 fn log_file_flag_names_the_log_file() {
     let fixture = Fixture::new("tinybrowser-log-file");
     let path = fixture.data().join("explicit.log");
-    let output = run(
-        &fixture,
-        &[
-            "--log-file",
-            path.to_str().expect("utf-8 path"),
-            "--renderer",
-        ],
-    );
+    let output = fixture.run_cli(&[
+        "--log-file",
+        path.to_str().expect("utf-8 path"),
+        "--renderer",
+    ]);
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     let logged = std::fs::read_to_string(&path).expect("log file created");
     assert!(logged.contains("INFO renderer ready"), "{logged}");
@@ -426,7 +415,7 @@ fn log_file_flag_names_the_log_file() {
 #[test]
 fn no_sandbox_rejects_inline_value() {
     let fixture = Fixture::new("tinybrowser-no-sandbox-value");
-    let output = run(&fixture, &["daemon", "serve", "--no-sandbox=true"]);
+    let output = fixture.run_cli(&["daemon", "serve", "--no-sandbox=true"]);
     assert_eq!(output.status.code(), Some(2));
     let err = String::from_utf8_lossy(&output.stderr);
     assert!(err.contains("unexpected value for '--no-sandbox'"), "{err}");
@@ -533,7 +522,7 @@ fn log_file_rejects_missing_and_repeated_values() {
         &["daemon", "serve", "--log-file="],
         &["daemon", "serve", "--log-file=a.log", "--log-file=b.log"],
     ] {
-        let output = run(&fixture, args);
+        let output = fixture.run_cli(args);
         assert_eq!(output.status.code(), Some(2), "{args:?}");
     }
 }

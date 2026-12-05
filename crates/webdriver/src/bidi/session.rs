@@ -11,10 +11,10 @@ use crate::session::{CapabilityError, parse_context_id, process_capabilities};
 
 // https://w3c.github.io/webdriver-bidi/#command-session-status
 pub(crate) async fn status(state: &Arc<BidiState>) -> BidiResult {
-    let (ready, message) = crate::session::status(&state.sessions).await;
+    let readiness = crate::session::status(&state.sessions).await;
     Ok(json!({
-        "ready": ready,
-        "message": message,
+        "ready": readiness.ready(),
+        "message": readiness.to_string(),
     }))
 }
 

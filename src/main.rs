@@ -3,16 +3,17 @@ mod daemon;
 
 use std::ffi::OsString;
 use std::future::Future;
-use std::io;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::SystemTime;
 
-use browser::{Profile, default_data_home};
-use cli::{Cli, DaemonMode, Mode};
-use logging::Level;
+use browser::Profile;
+use cli::{LogConfig, Mode, RendererConfig, ServeConfig, StartConfig};
+use daemon::{DaemonStatus, Readiness};
 
 fn main() -> ExitCode {
     let raw_args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let mut handshake = daemon::HandshakeChannel::from_env();
     match cli::parse(raw_args.iter().cloned()) {
         Ok(cli::Outcome::Version) => {
             println!("tinybrowser {}", env!("CARGO_PKG_VERSION"));
@@ -22,145 +23,177 @@ fn main() -> ExitCode {
             print!("{}", spec.render_help());
             ExitCode::SUCCESS
         }
-        Ok(cli::Outcome::Run(cli)) => {
-            let mut handshake = if matches!(cli.mode, Mode::Daemon(DaemonMode::Serve(_))) {
-                daemon::HandshakeChannel::from_env()
-            } else {
-                None
-            };
-            let needs_logger = matches!(
-                cli.mode,
-                Mode::Daemon(DaemonMode::Serve(_)) | Mode::Renderer
-            );
-            if needs_logger && let Err(error) = install_logger(&cli) {
-                if let Some(channel) = handshake.take() {
-                    channel.send_failed(&error.to_string());
-                } else {
-                    eprintln!("error: {error}");
-                    if let Some(source) = std::error::Error::source(&error) {
-                        eprintln!("  caused by: {source}");
-                    }
-                }
-                return ExitCode::from(2);
-            }
-            let code = run(*cli, &raw_args, handshake);
-            if needs_logger && !logging::flush() {
-                logging::error!(target: "logging", "file log did not flush before exit");
-            }
-            code
-        }
+        Ok(cli::Outcome::Run(mode)) => run(*mode, &raw_args, handshake),
         Err(error) => {
-            eprintln!("error: {error}");
+            report_startup(&mut handshake, &error);
             ExitCode::from(2)
         }
     }
 }
 
-fn run(cli: Cli, raw_args: &[OsString], handshake: Option<daemon::HandshakeChannel>) -> ExitCode {
-    let sandbox = cli.sandbox;
-    match cli.mode {
-        Mode::Renderer => match browser::child::serve(sandbox) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                logging::error!(target: "renderer", "{error}");
-                ExitCode::from(1)
-            }
-        },
-        Mode::Extension => {
-            eprintln!(
-                "error: 'tinybrowser extension' is reserved for future Chrome Web Store extension management and is not yet implemented"
-            );
+fn run(mode: Mode, raw_args: &[OsString], handshake: Option<daemon::HandshakeChannel>) -> ExitCode {
+    match mode {
+        Mode::Serve(config) => serve(*config, handshake),
+        Mode::Start(config) => start(&config, raw_args),
+        Mode::Stop { profile } => stop(&profile),
+        Mode::Status { profile } => status(&profile),
+        Mode::Renderer(config) => renderer(&config),
+        Mode::Extension => extension(),
+    }
+}
+
+fn serve(config: ServeConfig, mut handshake: Option<daemon::HandshakeChannel>) -> ExitCode {
+    let default_log = profile_log_file(&config.profile);
+    if let Err(error) = install_logger(&config.log, default_log) {
+        report_startup(&mut handshake, &error);
+        return ExitCode::from(2);
+    }
+    let ServeConfig {
+        profile,
+        port,
+        network,
+        sandbox,
+        ..
+    } = config;
+    let code = run_browser_process(handshake, |handshake| async move {
+        let home = browser::default_data_home()?;
+        daemon::serve(&profile, &home, port, network, sandbox, handshake).await
+    });
+    flush_logs();
+    code
+}
+
+fn start(config: &StartConfig, raw_args: &[OsString]) -> ExitCode {
+    let serve_args = config.serve_args(raw_args);
+    let result = browser::default_data_home()
+        .map_err(daemon::DaemonError::from)
+        .and_then(|home| daemon::start(&config.profile, &home, config.port, &serve_args));
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            report(&error);
             ExitCode::from(1)
-        }
-        Mode::Daemon(DaemonMode::Serve(config)) => {
-            run_browser_process(handshake, |handshake| async move {
-                let home = default_data_home()?;
-                daemon::serve(
-                    &config.profile,
-                    &home,
-                    config.port,
-                    config.network,
-                    sandbox,
-                    handshake,
-                )
-                .await
-            })
-        }
-        Mode::Daemon(DaemonMode::Start {
-            config,
-            command_index,
-        }) => {
-            let mut serve_args = raw_args.to_vec();
-            if let Some(slot) = serve_args.get_mut(command_index) {
-                *slot = OsString::from("serve");
-            }
-            match default_data_home()
-                .and_then(|home| daemon::start(&config.profile, &home, config.port, &serve_args))
-            {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(error) => {
-                    eprintln!("error: {error}");
-                    ExitCode::from(1)
-                }
-            }
-        }
-        Mode::Daemon(DaemonMode::Stop { profile }) => {
-            match default_data_home().and_then(|home| daemon::stop(&profile, &home)) {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(error) => {
-                    eprintln!("error: {error}");
-                    ExitCode::from(1)
-                }
-            }
-        }
-        Mode::Daemon(DaemonMode::Status { profile }) => {
-            match default_data_home().and_then(|home| daemon::status(&profile, &home)) {
-                Ok(true) => ExitCode::SUCCESS,
-                Ok(false) => ExitCode::from(1),
-                Err(error) => {
-                    eprintln!("error: {error}");
-                    ExitCode::from(1)
-                }
-            }
         }
     }
 }
 
-fn install_logger(cli: &Cli) -> Result<(), logging::InstallError> {
-    let requested = cli.log_level.or(if cli.verbose {
-        Some(Level::Debug)
-    } else {
-        None
-    });
-    let level = requested.or_else(env_level).unwrap_or(Level::Info);
-    let file = cli.log_file.clone().or_else(|| match &cli.mode {
-        Mode::Daemon(DaemonMode::Serve(config)) => profile_log_file(&config.profile),
-        Mode::Daemon(
-            DaemonMode::Start { .. } | DaemonMode::Stop { .. } | DaemonMode::Status { .. },
-        )
-        | Mode::Extension
-        | Mode::Renderer => None,
-    });
-    logging::install(level, file, std::time::SystemTime::now)
+fn stop(profile: &Profile) -> ExitCode {
+    let result = browser::default_data_home()
+        .map_err(daemon::DaemonError::from)
+        .and_then(|home| daemon::stop(profile, &home));
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            report(&error);
+            ExitCode::from(1)
+        }
+    }
 }
 
-fn env_level() -> Option<Level> {
-    std::env::var("TINYBROWSER_LOG")
-        .ok()
-        .and_then(|value| value.parse().ok())
+fn status(profile: &Profile) -> ExitCode {
+    let result = browser::default_data_home()
+        .map_err(daemon::DaemonError::from)
+        .and_then(|home| daemon::status(profile, &home));
+    match result {
+        Ok(status) => {
+            daemon::publish_status(&status, profile);
+            match status {
+                DaemonStatus::Running {
+                    readiness: Readiness::Ready,
+                    ..
+                } => ExitCode::SUCCESS,
+                DaemonStatus::Running { .. }
+                | DaemonStatus::Starting
+                | DaemonStatus::Stopped
+                | DaemonStatus::Crashed { .. } => ExitCode::from(1),
+            }
+        }
+        Err(error) => {
+            report(&error);
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn renderer(config: &RendererConfig) -> ExitCode {
+    if let Err(error) = install_logger(&config.log, None) {
+        report(&error);
+        return ExitCode::from(2);
+    }
+    let code = match browser::child::serve(config.sandbox) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            logging::error!(target: "renderer", "{}", error_chain(&error));
+            ExitCode::from(1)
+        }
+    };
+    flush_logs();
+    code
+}
+
+fn extension() -> ExitCode {
+    eprintln!(
+        "error: 'tinybrowser extension' is reserved for future Chrome Web Store extension management and is not yet implemented"
+    );
+    ExitCode::from(1)
+}
+
+fn install_logger(
+    log: &LogConfig,
+    default_file: Option<PathBuf>,
+) -> Result<(), logging::InstallError> {
+    logging::install(
+        log.level,
+        log.file.clone().or(default_file),
+        SystemTime::now,
+    )
+}
+
+fn flush_logs() {
+    if !logging::flush() {
+        logging::error!(target: "logging", "file log did not flush before exit");
+    }
 }
 
 fn profile_log_file(profile: &Profile) -> Option<PathBuf> {
-    let home = default_data_home().ok()?;
+    let home = browser::default_data_home().ok()?;
     Some(daemon::profile_log_file(profile.name(), &home))
 }
 
-fn run_browser_process<F>(
+fn report_startup(handshake: &mut Option<daemon::HandshakeChannel>, error: &dyn std::error::Error) {
+    match handshake.take() {
+        Some(channel) => channel.send_failed(&error_chain(error)),
+        None => report(error),
+    }
+}
+
+fn report(error: &dyn std::error::Error) {
+    eprintln!("error: {error}");
+    let mut source = error.source();
+    while let Some(cause) = source {
+        eprintln!("  caused by: {cause}");
+        source = cause.source();
+    }
+}
+
+pub(crate) fn error_chain(error: &dyn std::error::Error) -> String {
+    let mut described = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        described.push_str(": ");
+        described.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    described
+}
+
+fn run_browser_process<F, E>(
     handshake: Option<daemon::HandshakeChannel>,
     build: impl FnOnce(Option<daemon::HandshakeChannel>) -> F,
 ) -> ExitCode
 where
-    F: Future<Output = io::Result<()>>,
+    F: Future<Output = Result<(), E>>,
+    E: std::error::Error,
 {
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -170,7 +203,7 @@ where
         Ok(runtime) => runtime,
         Err(error) => {
             if let Some(channel) = handshake {
-                channel.send_failed(&format!("runtime failed: {error}"));
+                channel.send_failed(&error.to_string());
             }
             logging::error!(target: "daemon", "runtime failed: {error}");
             return ExitCode::from(1);
@@ -179,7 +212,7 @@ where
     match runtime.block_on(build(handshake)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            logging::error!(target: "daemon", "{error}");
+            logging::error!(target: "daemon", "{}", error_chain(&error));
             ExitCode::from(1)
         }
     }

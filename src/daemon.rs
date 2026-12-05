@@ -1,16 +1,17 @@
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, BufRead as _, Read as _, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use browser::{
-    AgentOptions, Browser, BrowserHandle, BrowserOptions, ProcessCarrier, Profile, ProfileName,
-    ProfilePersistence, RendererSandbox, RendererState,
+    AgentOptions, Browser, BrowserError, BrowserHandle, BrowserOpenError, BrowserOptions,
+    ProcessCarrier, Profile, ProfileName, ProfilePersistence, RendererSandbox, RendererState,
+    TabError,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -27,10 +28,44 @@ const CONTROL_STATUS_PATH: &str = "/_tinybrowser/status";
 const CONTROL_STOP_PATH: &str = "/_tinybrowser/stop";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct DaemonEndpoint {
-    pub pid: u32,
-    pub host: String,
-    pub port: u16,
+#[serde(try_from = "DaemonEndpointWire", into = "DaemonEndpointWire")]
+pub(crate) struct DaemonEndpoint {
+    pid: u32,
+    addr: SocketAddr,
+}
+
+#[derive(Serialize, Deserialize)]
+struct DaemonEndpointWire {
+    pid: u32,
+    host: String,
+    port: u16,
+}
+
+impl TryFrom<DaemonEndpointWire> for DaemonEndpoint {
+    type Error = io::Error;
+
+    fn try_from(wire: DaemonEndpointWire) -> io::Result<Self> {
+        let ip: IpAddr = wire.host.parse().map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid daemon host {}: {error}", wire.host),
+            )
+        })?;
+        Ok(Self {
+            pid: wire.pid,
+            addr: SocketAddr::new(ip, wire.port),
+        })
+    }
+}
+
+impl From<DaemonEndpoint> for DaemonEndpointWire {
+    fn from(endpoint: DaemonEndpoint) -> Self {
+        Self {
+            pid: endpoint.pid,
+            host: endpoint.addr.ip().to_string(),
+            port: endpoint.addr.port(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -42,10 +77,42 @@ struct DaemonReady {
     url: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct ControlStatus {
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "ReadinessWire", into = "ReadinessWire")]
+pub(crate) enum Readiness {
+    Ready,
+    Unavailable(String),
+}
+
+#[derive(Serialize, Deserialize)]
+struct ReadinessWire {
     ready: bool,
     message: String,
+}
+
+impl From<ReadinessWire> for Readiness {
+    fn from(wire: ReadinessWire) -> Self {
+        if wire.ready {
+            Self::Ready
+        } else {
+            Self::Unavailable(wire.message)
+        }
+    }
+}
+
+impl From<Readiness> for ReadinessWire {
+    fn from(readiness: Readiness) -> Self {
+        match readiness {
+            Readiness::Ready => Self {
+                ready: true,
+                message: "ready".to_owned(),
+            },
+            Readiness::Unavailable(message) => Self {
+                ready: false,
+                message,
+            },
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,14 +124,25 @@ enum DaemonStatusState {
     Crashed,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) enum DaemonStatus {
+    Stopped,
+    Starting,
+    Running {
+        endpoint: DaemonEndpoint,
+        readiness: Readiness,
+    },
+    Crashed {
+        endpoint: DaemonEndpoint,
+        crash_log: Option<PathBuf>,
+    },
+}
+
+#[derive(Serialize)]
 struct DaemonStatusOutput {
     running: bool,
     state: DaemonStatusState,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    ready: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    message: Option<String>,
+    #[serde(flatten)]
+    readiness: Option<Readiness>,
     #[serde(skip_serializing_if = "Option::is_none")]
     crash_log: Option<PathBuf>,
     profile: String,
@@ -78,7 +156,86 @@ struct DaemonStatusOutput {
     url: Option<String>,
 }
 
-#[derive(Clone, Debug)]
+impl DaemonStatus {
+    fn output(&self, profile: &ProfileName) -> DaemonStatusOutput {
+        let mut output = DaemonStatusOutput {
+            running: false,
+            state: DaemonStatusState::Stopped,
+            readiness: None,
+            crash_log: None,
+            profile: profile.as_str().to_owned(),
+            pid: None,
+            host: None,
+            port: None,
+            url: None,
+        };
+        match self {
+            Self::Stopped => {}
+            Self::Starting => {
+                output.running = true;
+                output.state = DaemonStatusState::Starting;
+                output.readiness = Some(Readiness::Unavailable("daemon is starting".to_owned()));
+            }
+            Self::Crashed {
+                endpoint,
+                crash_log,
+            } => {
+                output.state = DaemonStatusState::Crashed;
+                output.readiness =
+                    Some(Readiness::Unavailable(crash_message(crash_log.as_deref())));
+                output.crash_log.clone_from(crash_log);
+                output.pid = Some(endpoint.pid);
+                output.host = Some(endpoint.addr.ip().to_string());
+                output.port = Some(endpoint.addr.port());
+                output.url = Some(endpoint.url());
+            }
+            Self::Running {
+                endpoint,
+                readiness,
+            } => {
+                output.running = true;
+                output.state = DaemonStatusState::Running;
+                output.readiness = Some(readiness.clone());
+                output.pid = Some(endpoint.pid);
+                output.host = Some(endpoint.addr.ip().to_string());
+                output.port = Some(endpoint.addr.port());
+                output.url = Some(endpoint.url());
+            }
+        }
+        output
+    }
+}
+
+fn crash_message(crash_log: Option<&Path>) -> String {
+    match crash_log {
+        Some(path) => format!("daemon crashed; see {}", path.display()),
+        None => "daemon crashed".to_owned(),
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum DaemonError {
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    #[error(transparent)]
+    Open(#[from] BrowserOpenError),
+    #[error("bind failed")]
+    Bind(#[source] io::Error),
+    #[error("renderer failed to start")]
+    Renderer(#[source] io::Error),
+    #[error("create tab failed")]
+    CreateTab(#[source] BrowserError),
+    #[error("load initial page failed")]
+    LoadInitialPage(#[source] TabError),
+    #[error("invalid daemon startup response")]
+    Handshake(#[source] serde_json::Error),
+    #[error("daemon exited before completing startup handshake ({0})")]
+    ChildExited(ExitStatus),
+    #[error("{message}")]
+    Startup { message: String },
+}
+
+#[derive(Debug)]
 enum DaemonState {
     Running(DaemonEndpoint),
     Starting,
@@ -147,40 +304,34 @@ impl HandshakeChannel {
 }
 
 impl DaemonEndpoint {
-    fn addr(&self) -> io::Result<SocketAddr> {
-        format!("{}:{}", self.host, self.port)
-            .parse()
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, format!("{error}")))
-    }
-
     fn url(&self) -> String {
-        format!("http://{}:{}", self.host, self.port)
+        format!("http://{}", self.addr)
     }
 
     fn to_ready(&self, profile: &ProfileName) -> DaemonReady {
         DaemonReady {
             profile: profile.as_str().to_owned(),
             pid: self.pid,
-            host: self.host.clone(),
-            port: self.port,
+            host: self.addr.ip().to_string(),
+            port: self.addr.port(),
             url: self.url(),
         }
     }
 }
 
-pub async fn serve(
+pub(crate) async fn serve(
     profile: &Profile,
     data_home: &Path,
     port: Option<u16>,
     network: AgentOptions,
     sandbox: RendererSandbox,
     mut handshake: Option<HandshakeChannel>,
-) -> io::Result<()> {
+) -> Result<(), DaemonError> {
     let result = serve_inner(profile, data_home, port, network, sandbox, &mut handshake).await;
     if let Err(ref error) = result
         && let Some(channel) = handshake.take()
     {
-        channel.send_failed(&error.to_string());
+        channel.send_failed(&crate::error_chain(error));
     }
     result
 }
@@ -192,27 +343,25 @@ async fn serve_inner(
     network: AgentOptions,
     sandbox: RendererSandbox,
     handshake: &mut Option<HandshakeChannel>,
-) -> io::Result<()> {
+) -> Result<(), DaemonError> {
     let runtime = profile_runtime_dir(profile.name(), data_home);
-    fs::create_dir_all(&runtime)?;
-    restrict_dir(&runtime)?;
+    create_private_dir(&runtime)?;
     let Some(_lock) = acquire_lock(&runtime)? else {
         let existing = wait_for_endpoint(&runtime, ENDPOINT_WAIT_TIMEOUT)?;
         check_port_conflict(profile.name(), port, &existing)?;
         logging::info!(
             target: "daemon",
-            "profile {} already has a running daemon on {}:{}",
+            "profile {} already has a running daemon on {}",
             profile.name().as_str(),
-            existing.host,
-            existing.port
+            existing.addr
         );
         announce_ready(handshake, &existing.to_ready(profile.name()));
         return Ok(());
     };
     remove_endpoint(&runtime);
     logging::debug!(target: "daemon", "runtime dir {}", runtime.display());
-    let listener = TcpListener::bind(("127.0.0.1", port.unwrap_or(0)))
-        .map_err(|error| io::Error::new(error.kind(), format!("bind failed: {error}")))?;
+    let listener =
+        TcpListener::bind(("127.0.0.1", port.unwrap_or(0))).map_err(DaemonError::Bind)?;
     let addr = listener.local_addr()?;
     logging::info!(
         target: "daemon",
@@ -220,6 +369,10 @@ async fn serve_inner(
         profile.name().as_str(),
         addr.port()
     );
+    #[cfg(unix)]
+    let terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    #[cfg(not(unix))]
+    let terminate = ();
     let browser = Browser::new(BrowserOptions {
         persistence: ProfilePersistence::File {
             data_home: Some(data_home.to_path_buf()),
@@ -228,39 +381,43 @@ async fn serve_inner(
         network,
         carrier: Arc::new(ProcessCarrier::new(sandbox)),
         ..BrowserOptions::default()
-    })
-    .map_err(io::Error::from)?;
-    if let Err(error) = browser.handle().ensure_renderer_ready().await {
-        let _ = browser.close().await;
-        return Err(io::Error::other(format!(
-            "renderer failed to start: {error}"
-        )));
-    }
-    let initial = match browser.handle().create_tab().await {
-        Ok(tab) => tab,
-        Err(error) => {
-            let _ = browser.close().await;
-            return Err(io::Error::other(error.to_string()));
-        }
-    };
-    if let Err(error) = initial.load_html("<!doctype html><title></title>").await {
-        let _ = browser.close().await;
-        return Err(io::Error::other(error.to_string()));
-    }
+    })?;
+    let result = start_serving(&browser, &runtime, &listener, profile, handshake, terminate).await;
+    remove_endpoint(&runtime);
+    let close = browser.close().await.map_err(DaemonError::from);
+    result.and(close)
+}
+
+async fn start_serving(
+    browser: &Browser,
+    runtime: &Path,
+    listener: &TcpListener,
+    profile: &Profile,
+    handshake: &mut Option<HandshakeChannel>,
+    terminate: TerminateStream,
+) -> Result<(), DaemonError> {
+    browser
+        .handle()
+        .ensure_renderer_ready()
+        .await
+        .map_err(DaemonError::Renderer)?;
+    let initial = browser
+        .handle()
+        .create_tab()
+        .await
+        .map_err(DaemonError::CreateTab)?;
+    initial
+        .load_html("<!doctype html><title></title>")
+        .await
+        .map_err(DaemonError::LoadInitialPage)?;
     let endpoint = DaemonEndpoint {
         pid: std::process::id(),
-        host: "127.0.0.1".into(),
-        port: addr.port(),
+        addr: listener.local_addr()?,
     };
-    if let Err(error) = write_endpoint(&runtime, &endpoint) {
-        let _ = browser.close().await;
-        return Err(error);
-    }
+    write_endpoint(runtime, &endpoint)?;
     announce_ready(handshake, &endpoint.to_ready(profile.name()));
-    let result = serve_http(&listener, browser.handle()).await;
-    remove_endpoint(&runtime);
-    let close = browser.close().await;
-    result.and(close)
+    serve_http(listener, browser.handle(), terminate).await?;
+    Ok(())
 }
 
 fn announce_ready(handshake: &mut Option<HandshakeChannel>, ready: &DaemonReady) {
@@ -271,27 +428,26 @@ fn announce_ready(handshake: &mut Option<HandshakeChannel>, ready: &DaemonReady)
     }
 }
 
-pub fn start(
+pub(crate) fn start(
     profile: &Profile,
     data_home: &Path,
     port: Option<u16>,
     serve_args: &[OsString],
-) -> io::Result<()> {
+) -> Result<(), DaemonError> {
     let runtime = profile_runtime_dir(profile.name(), data_home);
-    fs::create_dir_all(&runtime)?;
-    restrict_dir(&runtime)?;
+    create_private_dir(&runtime)?;
     let _start = acquire_start_lock(&runtime)?;
     match daemon_state(&runtime, data_home, profile.name())? {
         DaemonState::Running(existing) => {
             check_port_conflict(profile.name(), port, &existing)?;
-            let _ = probe_control_status(&existing)?;
+            probe_control_status(&existing)?;
             emit_serialized(&existing.to_ready(profile.name()));
             return Ok(());
         }
         DaemonState::Starting => {
             let existing = wait_for_endpoint(&runtime, START_TIMEOUT)?;
             check_port_conflict(profile.name(), port, &existing)?;
-            let _ = probe_control_status(&existing)?;
+            probe_control_status(&existing)?;
             emit_serialized(&existing.to_ready(profile.name()));
             return Ok(());
         }
@@ -322,8 +478,44 @@ pub fn start(
     spawn_and_await_handshake(command)
 }
 
+struct ChildGuard {
+    child: std::process::Child,
+    armed: bool,
+}
+
+impl ChildGuard {
+    fn spawn(command: &mut Command) -> io::Result<Self> {
+        Ok(Self {
+            child: command.spawn()?,
+            armed: true,
+        })
+    }
+
+    #[cfg(not(unix))]
+    fn child(&mut self) -> &mut std::process::Child {
+        &mut self.child
+    }
+
+    fn wait(&mut self) -> io::Result<ExitStatus> {
+        self.child.wait()
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
 #[cfg(unix)]
-fn spawn_and_await_handshake(mut command: Command) -> io::Result<()> {
+fn spawn_and_await_handshake(mut command: Command) -> Result<(), DaemonError> {
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixStream;
 
@@ -332,16 +524,14 @@ fn spawn_and_await_handshake(mut command: Command) -> io::Result<()> {
         .stdin(Stdio::from(OwnedFd::from(child_end)))
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    let mut child = command.spawn()?;
+    let mut child = ChildGuard::spawn(&mut command)?;
     parent_end.set_read_timeout(Some(START_TIMEOUT))?;
     let mut reader = io::BufReader::new(parent_end);
     let mut line = String::new();
     match reader.read_line(&mut line) {
         Ok(0) => {
             let status = child.wait()?;
-            Err(io::Error::other(format!(
-                "daemon exited before completing startup handshake ({status})"
-            )))
+            Err(DaemonError::ChildExited(status))
         }
         Ok(_) => decode_handshake_line(line.trim(), &mut child),
         Err(error)
@@ -350,35 +540,30 @@ fn spawn_and_await_handshake(mut command: Command) -> io::Result<()> {
                 io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
             ) =>
         {
-            let _ = child.kill();
-            let _ = child.wait();
             Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "timed out waiting for daemon to start",
-            ))
+            )
+            .into())
         }
-        Err(error) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            Err(error)
-        }
+        Err(error) => Err(error.into()),
     }
 }
 
 #[cfg(not(unix))]
-fn spawn_and_await_handshake(mut command: Command) -> io::Result<()> {
+fn spawn_and_await_handshake(mut command: Command) -> Result<(), DaemonError> {
     use std::sync::mpsc;
 
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let mut child = command.spawn()?;
-    let Some(stdout) = child.stdout.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(io::Error::other("daemon handshake pipe missing"));
-    };
+    let mut child = ChildGuard::spawn(&mut command)?;
+    let stdout = child
+        .child()
+        .stdout
+        .take()
+        .expect("stdout is piped after a successful spawn");
     let (ready_tx, ready_rx) = mpsc::channel();
     let _reader = thread::spawn(move || {
         let mut reader = io::BufReader::new(stdout);
@@ -390,118 +575,59 @@ fn spawn_and_await_handshake(mut command: Command) -> io::Result<()> {
         Ok(Ok(line)) if !line.trim().is_empty() => decode_handshake_line(line.trim(), &mut child),
         Ok(Ok(_) | Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => {
             let status = child.wait()?;
-            Err(io::Error::other(format!(
-                "daemon exited before completing startup handshake ({status})"
-            )))
+            Err(DaemonError::ChildExited(status))
         }
-        Err(mpsc::RecvTimeoutError::Timeout) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "timed out waiting for daemon to start",
-            ))
-        }
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "timed out waiting for daemon to start",
+        )
+        .into()),
     }
 }
 
-fn decode_handshake_line(trimmed: &str, child: &mut std::process::Child) -> io::Result<()> {
-    let parsed: StartHandshake = serde_json::from_str(trimmed)
-        .map_err(|error| io::Error::other(format!("invalid daemon startup response: {error}")))?;
+fn decode_handshake_line(trimmed: &str, child: &mut ChildGuard) -> Result<(), DaemonError> {
+    let parsed: StartHandshake = serde_json::from_str(trimmed).map_err(DaemonError::Handshake)?;
     match parsed {
         StartHandshake::Ready(ready) => {
             emit_serialized(&ready);
+            child.disarm();
             Ok(())
         }
         StartHandshake::Failed { message } => {
-            let _ = child.wait();
-            Err(io::Error::other(message))
+            let _status = child.wait()?;
+            Err(DaemonError::Startup { message })
         }
     }
 }
 
-pub fn status(profile: &Profile, data_home: &Path) -> io::Result<bool> {
+pub(crate) fn status(profile: &Profile, data_home: &Path) -> Result<DaemonStatus, DaemonError> {
     let runtime = profile_runtime_dir(profile.name(), data_home);
-    match daemon_state(&runtime, data_home, profile.name())? {
-        DaemonState::Stopped => {
-            emit_serialized(&stopped_status(profile.name()));
-            Ok(false)
-        }
+    Ok(match daemon_state(&runtime, data_home, profile.name())? {
+        DaemonState::Stopped => DaemonStatus::Stopped,
         DaemonState::Crashed {
             endpoint,
             crash_log,
-        } => {
-            let message = match &crash_log {
-                Some(path) => format!("daemon crashed; see {}", path.display()),
-                None => "daemon crashed".to_owned(),
-            };
-            emit_serialized(&DaemonStatusOutput {
-                running: false,
-                state: DaemonStatusState::Crashed,
-                ready: Some(false),
-                message: Some(message),
-                crash_log,
-                profile: profile.name().as_str().to_owned(),
-                pid: Some(endpoint.pid),
-                host: Some(endpoint.host.clone()),
-                port: Some(endpoint.port),
-                url: Some(endpoint.url()),
-            });
-            Ok(false)
-        }
-        DaemonState::Starting => {
-            emit_serialized(&DaemonStatusOutput {
-                running: true,
-                state: DaemonStatusState::Starting,
-                ready: Some(false),
-                message: Some("daemon is starting".to_owned()),
-                crash_log: None,
-                profile: profile.name().as_str().to_owned(),
-                pid: None,
-                host: None,
-                port: None,
-                url: None,
-            });
-            Ok(false)
-        }
+        } => DaemonStatus::Crashed {
+            endpoint,
+            crash_log,
+        },
+        DaemonState::Starting => DaemonStatus::Starting,
         DaemonState::Running(endpoint) => {
-            let (ready, message) = match probe_control_status(&endpoint) {
-                Ok(control) => (control.ready, control.message),
-                Err(error) => (false, error.to_string()),
-            };
-            emit_serialized(&DaemonStatusOutput {
-                running: true,
-                state: DaemonStatusState::Running,
-                ready: Some(ready),
-                message: Some(message),
-                crash_log: None,
-                profile: profile.name().as_str().to_owned(),
-                pid: Some(endpoint.pid),
-                host: Some(endpoint.host.clone()),
-                port: Some(endpoint.port),
-                url: Some(endpoint.url()),
-            });
-            Ok(ready)
+            let readiness = probe_control_status(&endpoint)
+                .unwrap_or_else(|error| Readiness::Unavailable(crate::error_chain(&error)));
+            DaemonStatus::Running {
+                endpoint,
+                readiness,
+            }
         }
-    }
+    })
 }
 
-fn stopped_status(profile: &ProfileName) -> DaemonStatusOutput {
-    DaemonStatusOutput {
-        running: false,
-        state: DaemonStatusState::Stopped,
-        ready: None,
-        message: None,
-        crash_log: None,
-        profile: profile.as_str().to_owned(),
-        pid: None,
-        host: None,
-        port: None,
-        url: None,
-    }
+pub(crate) fn publish_status(status: &DaemonStatus, profile: &Profile) {
+    emit_serialized(&status.output(profile.name()));
 }
 
-pub fn stop(profile: &Profile, data_home: &Path) -> io::Result<()> {
+pub(crate) fn stop(profile: &Profile, data_home: &Path) -> Result<(), DaemonError> {
     let runtime = profile_runtime_dir(profile.name(), data_home);
     if !runtime.exists() {
         emit_json(&json!({
@@ -536,7 +662,7 @@ pub fn stop(profile: &Profile, data_home: &Path) -> io::Result<()> {
         }
         DaemonState::Starting => {
             if let Some(endpoint) = wait_for_endpoint_while_locked(&runtime, START_TIMEOUT)? {
-                stop_live(&runtime, profile.name(), &endpoint)
+                Ok(stop_live(&runtime, profile.name(), &endpoint)?)
             } else {
                 remove_endpoint(&runtime);
                 emit_json(&json!({
@@ -547,7 +673,7 @@ pub fn stop(profile: &Profile, data_home: &Path) -> io::Result<()> {
                 Ok(())
             }
         }
-        DaemonState::Running(endpoint) => stop_live(&runtime, profile.name(), &endpoint),
+        DaemonState::Running(endpoint) => Ok(stop_live(&runtime, profile.name(), &endpoint)?),
     }
 }
 
@@ -699,15 +825,14 @@ fn check_port_conflict(
 ) -> io::Result<()> {
     if let Some(port) = requested
         && port != 0
-        && port != existing.port
+        && port != existing.addr.port()
     {
         return Err(io::Error::new(
             io::ErrorKind::AddrInUse,
             format!(
-                "profile '{}' is already running on {}:{} (stop it first or use --profile <NAME>)",
+                "profile '{}' is already running on {} (stop it first or use --profile <NAME>)",
                 profile.as_str(),
-                existing.host,
-                existing.port
+                existing.addr
             ),
         ));
     }
@@ -719,8 +844,7 @@ fn control_http_request(
     method: &str,
     path: &str,
 ) -> io::Result<Vec<u8>> {
-    let addr = endpoint.addr()?;
-    let mut stream = TcpStream::connect_timeout(&addr, PROBE_TIMEOUT)?;
+    let mut stream = TcpStream::connect_timeout(&endpoint.addr, PROBE_TIMEOUT)?;
     stream.set_read_timeout(Some(PROBE_TIMEOUT))?;
     stream.set_write_timeout(Some(PROBE_TIMEOUT))?;
     write!(
@@ -736,10 +860,9 @@ fn control_http_request(
     Ok(response[split + 4..].to_vec())
 }
 
-fn probe_control_status(endpoint: &DaemonEndpoint) -> io::Result<ControlStatus> {
+fn probe_control_status(endpoint: &DaemonEndpoint) -> io::Result<Readiness> {
     let body = control_http_request(endpoint, "GET", CONTROL_STATUS_PATH)?;
-    serde_json::from_slice(&body)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, format!("{error}")))
+    serde_json::from_slice(&body).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
 fn request_control_stop(endpoint: &DaemonEndpoint) -> io::Result<()> {
@@ -755,10 +878,14 @@ struct CombinedRouter {
     webdriver: webdriver::Router,
 }
 
-async fn serve_http(listener: &TcpListener, browser: &BrowserHandle) -> io::Result<()> {
+async fn serve_http(
+    listener: &TcpListener,
+    browser: &BrowserHandle,
+    terminate: TerminateStream,
+) -> io::Result<()> {
     let bound = listener.local_addr()?;
     let shutdown = Shutdown::new();
-    spawn_signal_watcher(shutdown.clone());
+    spawn_signal_watcher(shutdown.clone(), terminate);
     let router = CombinedRouter {
         browser: browser.clone(),
         shutdown: shutdown.clone(),
@@ -768,26 +895,27 @@ async fn serve_http(listener: &TcpListener, browser: &BrowserHandle) -> io::Resu
     server::serve(listener, shutdown, router, serve_request).await
 }
 
-fn spawn_signal_watcher(shutdown: Shutdown) {
+#[cfg(unix)]
+type TerminateStream = tokio::signal::unix::Signal;
+#[cfg(not(unix))]
+type TerminateStream = ();
+
+fn spawn_signal_watcher(shutdown: Shutdown, terminate: TerminateStream) {
     tokio::spawn(async move {
         #[cfg(unix)]
         {
-            use tokio::signal::unix::{SignalKind, signal};
-            let mut term = signal(SignalKind::terminate()).ok();
+            let mut terminate = terminate;
             tokio::select! {
                 _ = tokio::signal::ctrl_c() => shutdown.request(),
                 () = async {
-                    if let Some(ref mut stream) = term {
-                        let _ = stream.recv().await;
-                    } else {
-                        std::future::pending::<()>().await;
-                    }
+                    let _ = terminate.recv().await;
                 } => shutdown.request(),
                 () = shutdown.wait() => {}
             }
         }
         #[cfg(not(unix))]
         {
+            drop(terminate);
             tokio::select! {
                 _ = tokio::signal::ctrl_c() => shutdown.request(),
                 () = shutdown.wait() => {}
@@ -841,20 +969,11 @@ async fn serve_control_status(request: &Request, browser: &BrowserHandle) -> Res
     }
 }
 
-fn control_status(state: RendererState) -> ControlStatus {
+fn control_status(state: RendererState) -> Readiness {
     match state {
-        RendererState::Live | RendererState::Starting => ControlStatus {
-            ready: true,
-            message: "ready".to_owned(),
-        },
-        RendererState::NoneLive => ControlStatus {
-            ready: false,
-            message: "no live renderer".to_owned(),
-        },
-        RendererState::Failed(error) => ControlStatus {
-            ready: false,
-            message: error.to_string(),
-        },
+        RendererState::Live | RendererState::Starting => Readiness::Ready,
+        RendererState::NoneLive => Readiness::Unavailable("no live renderer".to_owned()),
+        RendererState::Failed(error) => Readiness::Unavailable(error.to_string()),
     }
 }
 
@@ -932,14 +1051,7 @@ fn env_runtime_dir() -> Option<PathBuf> {
 }
 
 fn acquire_lock(runtime: &Path) -> io::Result<Option<File>> {
-    let path = runtime.join("lock");
-    let file = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .open(&path)?;
-    restrict_file(&path)?;
+    let file = private_options().create(true).open(runtime.join("lock"))?;
     match file.try_lock() {
         Ok(()) => Ok(Some(file)),
         Err(TryLockError::WouldBlock) => Ok(None),
@@ -948,14 +1060,9 @@ fn acquire_lock(runtime: &Path) -> io::Result<Option<File>> {
 }
 
 fn acquire_start_lock(runtime: &Path) -> io::Result<File> {
-    let path = runtime.join("start.lock");
-    let file = OpenOptions::new()
+    let file = private_options()
         .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .open(&path)?;
-    restrict_file(&path)?;
+        .open(runtime.join("start.lock"))?;
     let deadline = Instant::now() + START_LOCK_TIMEOUT;
     loop {
         match file.try_lock() {
@@ -980,8 +1087,7 @@ fn acquire_start_lock(runtime: &Path) -> io::Result<File> {
 fn read_endpoint(runtime: &Path) -> io::Result<DaemonEndpoint> {
     let path = runtime.join("daemon.json");
     let text = fs::read_to_string(&path)?;
-    serde_json::from_str(&text)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, format!("{error}")))
+    serde_json::from_str(&text).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
 fn wait_for_endpoint(runtime: &Path, timeout: Duration) -> io::Result<DaemonEndpoint> {
@@ -999,51 +1105,38 @@ fn remove_endpoint(runtime: &Path) {
     let _ = fs::remove_file(runtime.join("daemon.json"));
 }
 
-fn restrict_dir(path: &Path) -> io::Result<()> {
+fn create_private_dir(path: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
     }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-    }
-    Ok(())
+    builder.create(path)
 }
 
-fn restrict_file(path: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-    }
-    Ok(())
-}
-
-fn write_endpoint(runtime: &Path, endpoint: &DaemonEndpoint) -> io::Result<()> {
-    let path = runtime.join("daemon.json");
-    let tmp = runtime.join(format!("daemon.{}.tmp", endpoint.pid));
-    let body = serde_json::to_string(endpoint)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, format!("{error}")))?;
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
+fn private_options() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    options.write(true).truncate(false);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
         options.mode(0o600);
     }
+    options
+}
+
+fn write_endpoint(runtime: &Path, endpoint: &DaemonEndpoint) -> io::Result<()> {
+    let path = runtime.join("daemon.json");
+    let tmp = runtime.join(format!("daemon.{}.tmp", endpoint.pid));
+    let body = serde_json::to_string(endpoint).map_err(io::Error::other)?;
     let write_result = (|| -> io::Result<()> {
-        let mut file = options.open(&tmp)?;
-        restrict_file(&tmp)?;
+        let mut file = private_options().create_new(true).open(&tmp)?;
         file.write_all(body.as_bytes())?;
         file.sync_all()?;
         fs::rename(&tmp, &path)?;
-        restrict_file(&path)
+        File::open(runtime)?.sync_all()
     })();
     if let Err(error) = write_result {
         let _removed = fs::remove_file(&tmp);
@@ -1086,8 +1179,7 @@ mod tests {
     fn endpoint() -> DaemonEndpoint {
         DaemonEndpoint {
             pid: 4242,
-            host: "127.0.0.1".to_owned(),
-            port: 4242,
+            addr: SocketAddr::from(([127, 0, 0, 1], 4242)),
         }
     }
 
@@ -1095,7 +1187,7 @@ mod tests {
     fn profile_lock_is_exclusive() {
         let dir = TempDir::new("daemon-lock");
         let runtime = dir.path().join("run");
-        std::fs::create_dir_all(&runtime).expect("runtime");
+        create_private_dir(&runtime).expect("runtime");
         let first = acquire_lock(&runtime).expect("lock").expect("first lock");
         assert!(
             acquire_lock(&runtime).expect("second lock").is_none(),
@@ -1113,12 +1205,12 @@ mod tests {
         let dir = TempDir::new("daemon-crashed");
         let runtime = dir.path().join("run");
         let data = dir.path().join("data");
-        std::fs::create_dir_all(&runtime).expect("runtime");
-        std::fs::create_dir_all(&data).expect("data");
+        create_private_dir(&runtime).expect("runtime");
+        create_private_dir(&data).expect("data");
         write_endpoint(&runtime, &endpoint()).expect("endpoint");
         let name = Profile::default_named().name().clone();
         let log = profile_log_file(&name, &data);
-        std::fs::create_dir_all(log.parent().expect("log parent")).expect("log dir");
+        create_private_dir(log.parent().expect("log parent")).expect("log dir");
         std::fs::write(&log, "crash\n").expect("log");
         match daemon_state(&runtime, &data, &name).expect("state") {
             DaemonState::Crashed {
@@ -1137,8 +1229,8 @@ mod tests {
         let dir = TempDir::new("daemon-running");
         let runtime = dir.path().join("run");
         let data = dir.path().join("data");
-        std::fs::create_dir_all(&runtime).expect("runtime");
-        std::fs::create_dir_all(&data).expect("data");
+        create_private_dir(&runtime).expect("runtime");
+        create_private_dir(&data).expect("data");
         let lock = acquire_lock(&runtime).expect("lock").expect("held");
         write_endpoint(&runtime, &endpoint()).expect("endpoint");
         let name = Profile::default_named().name().clone();
@@ -1154,8 +1246,8 @@ mod tests {
         let dir = TempDir::new("daemon-starting");
         let runtime = dir.path().join("run");
         let data = dir.path().join("data");
-        std::fs::create_dir_all(&runtime).expect("runtime");
-        std::fs::create_dir_all(&data).expect("data");
+        create_private_dir(&runtime).expect("runtime");
+        create_private_dir(&data).expect("data");
         let lock = acquire_lock(&runtime).expect("lock").expect("held");
         let name = Profile::default_named().name().clone();
         match daemon_state(&runtime, &data, &name).expect("state") {
@@ -1167,8 +1259,33 @@ mod tests {
 
     #[test]
     fn no_live_renderer_is_not_ready() {
-        let status = control_status(RendererState::NoneLive);
-        assert!(!status.ready);
-        assert_eq!(status.message, "no live renderer");
+        assert_eq!(
+            control_status(RendererState::NoneLive),
+            Readiness::Unavailable("no live renderer".to_owned())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn endpoint_file_and_runtime_dir_are_private() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = TempDir::new("daemon-private");
+        let runtime = dir.path().join("run");
+        create_private_dir(&runtime).expect("runtime");
+        write_endpoint(&runtime, &endpoint()).expect("endpoint");
+
+        let dir_mode = std::fs::metadata(&runtime)
+            .expect("runtime metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700, "runtime dir mode");
+        let file_mode = std::fs::metadata(runtime.join("daemon.json"))
+            .expect("endpoint metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(file_mode, 0o600, "daemon.json mode");
     }
 }

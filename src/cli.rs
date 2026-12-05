@@ -10,44 +10,54 @@ use browser::{
 };
 use logging::Level;
 
-pub(crate) struct Cli {
-    pub(crate) log_level: Option<Level>,
-    pub(crate) log_file: Option<PathBuf>,
-    pub(crate) verbose: bool,
+pub(crate) struct ServeConfig {
+    pub(crate) profile: Profile,
+    pub(crate) port: Option<u16>,
+    pub(crate) network: AgentOptions,
     pub(crate) sandbox: RendererSandbox,
-    pub(crate) mode: Mode,
+    pub(crate) log: LogConfig,
 }
 
-pub(crate) struct DaemonConfig {
-    pub(crate) port: Option<u16>,
+pub(crate) struct RendererConfig {
+    pub(crate) sandbox: RendererSandbox,
+    pub(crate) log: LogConfig,
+}
+
+pub(crate) struct StartConfig {
     pub(crate) profile: Profile,
-    pub(crate) network: AgentOptions,
+    pub(crate) port: Option<u16>,
+    pub(crate) command_index: usize,
+}
+
+impl StartConfig {
+    pub(crate) fn serve_args(&self, args: &[OsString]) -> Vec<OsString> {
+        let mut forwarded = args.to_vec();
+        if let Some(slot) = forwarded.get_mut(self.command_index) {
+            *slot = OsString::from("serve");
+        }
+        forwarded
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LogConfig {
+    pub(crate) level: Level,
+    pub(crate) file: Option<PathBuf>,
 }
 
 pub(crate) enum Mode {
-    Daemon(DaemonMode),
+    Serve(Box<ServeConfig>),
+    Start(StartConfig),
+    Stop { profile: Profile },
+    Status { profile: Profile },
+    Renderer(RendererConfig),
     Extension,
-    Renderer,
-}
-
-pub(crate) enum DaemonMode {
-    Start {
-        config: Box<DaemonConfig>,
-        command_index: usize,
-    },
-    Serve(Box<DaemonConfig>),
-    Stop {
-        profile: Profile,
-    },
-    Status {
-        profile: Profile,
-    },
 }
 
 pub(crate) enum Outcome {
     Help(&'static CommandSpec),
     Version,
-    Run(Box<Cli>),
+    Run(Box<Mode>),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -65,6 +75,8 @@ pub(crate) enum CliError {
     },
     #[error("the argument '{spelling}' was provided more than once")]
     Repeated { spelling: &'static str },
+    #[error("'--log-level <LEVEL>' and '--verbose' cannot be combined")]
+    ConflictingLogLevel,
     #[error("unexpected value for '--{flag}'")]
     UnexpectedValue { flag: &'static str },
     #[error("unexpected argument '{0}' found")]
@@ -445,9 +457,8 @@ struct Scanner<I: Iterator<Item = OsString>> {
     end_of_flags: bool,
     path: CommandPath,
     action_index: Option<usize>,
-    log_level: Option<Level>,
+    log_level: Option<LogFlag>,
     log_file: Option<PathBuf>,
-    verbose: bool,
     sandbox: Option<RendererSandbox>,
     profile: Option<Profile>,
     port: Option<u16>,
@@ -456,6 +467,35 @@ struct Scanner<I: Iterator<Item = OsString>> {
     tls_ca: Vec<PathBuf>,
     first_flag: Option<&'static str>,
     first_daemon_run_flag: Option<&'static str>,
+}
+
+#[derive(Clone, Copy)]
+enum LogFlag {
+    Level(Level),
+    Verbose,
+}
+
+impl LogFlag {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Level(_) => "log-level",
+            Self::Verbose => "verbose",
+        }
+    }
+
+    fn repeated_spelling(self) -> &'static str {
+        match self {
+            Self::Level(_) => "--log-level <LEVEL>",
+            Self::Verbose => "--verbose",
+        }
+    }
+
+    fn level(self) -> Level {
+        match self {
+            Self::Level(level) => level,
+            Self::Verbose => Level::Debug,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -499,7 +539,6 @@ impl<I: Iterator<Item = OsString>> Scanner<I> {
             action_index: None,
             log_level: None,
             log_file: None,
-            verbose: false,
             sandbox: None,
             profile: None,
             port: None,
@@ -533,6 +572,20 @@ impl<I: Iterator<Item = OsString>> Scanner<I> {
         if self.first_flag.is_none() {
             self.first_flag = Some(name);
         }
+    }
+
+    fn set_log(&mut self, flag: LogFlag) -> Result<(), CliError> {
+        match self.log_level {
+            None => self.log_level = Some(flag),
+            Some(existing) if existing.name() == flag.name() => {
+                return Err(CliError::Repeated {
+                    spelling: flag.repeated_spelling(),
+                });
+            }
+            Some(_) => return Err(CliError::ConflictingLogLevel),
+        }
+        self.record_flag(flag.name());
+        Ok(())
     }
 
     fn token(&mut self, text: &str, token_index: usize) -> Result<Option<Outcome>, CliError> {
@@ -620,13 +673,7 @@ impl<I: Iterator<Item = OsString>> Scanner<I> {
             }
             "log-level" => {
                 let raw = self.value("log-level", "<LEVEL>", inline)?;
-                if self.log_level.is_some() {
-                    return Err(CliError::Repeated {
-                        spelling: "--log-level <LEVEL>",
-                    });
-                }
-                self.log_level = Some(raw.parse()?);
-                self.record_flag("log-level");
+                self.set_log(LogFlag::Level(raw.parse()?))?;
                 Ok(None)
             }
             "log-file" => {
@@ -644,13 +691,7 @@ impl<I: Iterator<Item = OsString>> Scanner<I> {
                 if inline.is_some() {
                     return Err(CliError::UnexpectedValue { flag: "verbose" });
                 }
-                if self.verbose {
-                    return Err(CliError::Repeated {
-                        spelling: "--verbose",
-                    });
-                }
-                self.verbose = true;
-                self.record_flag("verbose");
+                self.set_log(LogFlag::Verbose)?;
                 Ok(None)
             }
             "no-sandbox" => {
@@ -779,7 +820,7 @@ impl<I: Iterator<Item = OsString>> Scanner<I> {
         }
     }
 
-    fn finish(mut self) -> Result<Outcome, CliError> {
+    fn finish(self) -> Result<Outcome, CliError> {
         if !self.saw_any {
             return Ok(Outcome::Help(&ROOT_SPEC));
         }
@@ -804,64 +845,85 @@ impl<I: Iterator<Item = OsString>> Scanner<I> {
                 if self.profile.is_some() {
                     return Err(unexpected("profile"));
                 }
-                Mode::Renderer
+                Mode::Renderer(RendererConfig {
+                    sandbox: self.sandbox.unwrap_or(RendererSandbox::Enabled),
+                    log: self.log_config(),
+                })
             }
-            CommandPath::Daemon(Some(action)) => match action {
-                DaemonAction::Stop | DaemonAction::Status => {
-                    if let Some(flag) = self.first_daemon_run_flag {
-                        return Err(unexpected(flag));
-                    }
-                    if self.log_level.is_some() {
-                        return Err(unexpected("log-level"));
-                    }
-                    if self.log_file.is_some() {
-                        return Err(unexpected("log-file"));
-                    }
-                    if self.verbose {
-                        return Err(unexpected("verbose"));
-                    }
-                    if self.sandbox.is_some() {
-                        return Err(unexpected("no-sandbox"));
-                    }
-                    let profile = self.profile.unwrap_or_default();
-                    if action == DaemonAction::Stop {
-                        Mode::Daemon(DaemonMode::Stop { profile })
-                    } else {
-                        Mode::Daemon(DaemonMode::Status { profile })
-                    }
+            CommandPath::Daemon(Some(DaemonAction::Stop)) => {
+                self.reject_control_flags()?;
+                Mode::Stop {
+                    profile: self.profile.unwrap_or_default(),
                 }
-                DaemonAction::Start | DaemonAction::Serve => {
-                    if let Some(identity) = self.user_agent {
-                        self.network.identity = identity;
-                    }
-                    for path in self.tls_ca {
-                        self.network.tls_cas.push(read_ca(&path)?);
-                    }
-                    let config = Box::new(DaemonConfig {
-                        port: self.port,
-                        profile: self.profile.unwrap_or_default(),
-                        network: self.network,
-                    });
-                    if action == DaemonAction::Start {
-                        Mode::Daemon(DaemonMode::Start {
-                            config,
-                            command_index: self.action_index.unwrap_or(0),
-                        })
-                    } else {
-                        Mode::Daemon(DaemonMode::Serve(config))
-                    }
+            }
+            CommandPath::Daemon(Some(DaemonAction::Status)) => {
+                self.reject_control_flags()?;
+                Mode::Status {
+                    profile: self.profile.unwrap_or_default(),
                 }
-            },
+            }
+            CommandPath::Daemon(Some(DaemonAction::Start)) => Mode::Start(StartConfig {
+                profile: self.profile.unwrap_or_default(),
+                port: self.port,
+                command_index: self.action_index.unwrap_or(0),
+            }),
+            CommandPath::Daemon(Some(DaemonAction::Serve)) => {
+                Mode::Serve(Box::new(self.serve_config()?))
+            }
         };
-        let sandbox = self.sandbox.unwrap_or(RendererSandbox::Enabled);
-        Ok(Outcome::Run(Box::new(Cli {
-            log_level: self.log_level,
-            log_file: self.log_file,
-            verbose: self.verbose,
-            sandbox,
-            mode,
-        })))
+        Ok(Outcome::Run(Box::new(mode)))
     }
+
+    fn reject_control_flags(&self) -> Result<(), CliError> {
+        if let Some(flag) = self.first_daemon_run_flag {
+            return Err(unexpected(flag));
+        }
+        if let Some(log) = &self.log_level {
+            return Err(unexpected(log.name()));
+        }
+        if self.log_file.is_some() {
+            return Err(unexpected("log-file"));
+        }
+        if self.sandbox.is_some() {
+            return Err(unexpected("no-sandbox"));
+        }
+        Ok(())
+    }
+
+    fn serve_config(mut self) -> Result<ServeConfig, CliError> {
+        if let Some(identity) = self.user_agent.take() {
+            self.network.identity = identity;
+        }
+        for path in &self.tls_ca {
+            self.network.tls_cas.push(read_ca(path)?);
+        }
+        let log = self.log_config();
+        Ok(ServeConfig {
+            profile: self.profile.unwrap_or_default(),
+            port: self.port,
+            network: self.network,
+            sandbox: self.sandbox.unwrap_or(RendererSandbox::Enabled),
+            log,
+        })
+    }
+
+    fn log_config(&self) -> LogConfig {
+        let level = self
+            .log_level
+            .map(LogFlag::level)
+            .or_else(env_level)
+            .unwrap_or(Level::Info);
+        LogConfig {
+            level,
+            file: self.log_file.clone(),
+        }
+    }
+}
+
+fn env_level() -> Option<Level> {
+    std::env::var("TINYBROWSER_LOG")
+        .ok()
+        .and_then(|value| value.parse().ok())
 }
 
 fn unexpected(name: &str) -> CliError {
@@ -877,4 +939,80 @@ fn read_ca(path: &std::path::Path) -> Result<TrustedCa, CliError> {
         path: path.to_owned(),
         source: TlsCaError::Parse(source),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mode_from(args: impl Iterator<Item = OsString>) -> Mode {
+        match parse(args) {
+            Ok(Outcome::Run(mode)) => *mode,
+            Ok(Outcome::Help(_)) => panic!("expected a mode, got help"),
+            Ok(Outcome::Version) => panic!("expected a mode, got version"),
+            Err(error) => panic!("parse failed: {error}"),
+        }
+    }
+
+    #[test]
+    fn start_forwards_argv_that_serves_the_same_config() {
+        let invocation = [
+            "daemon",
+            "start",
+            "--profile=work",
+            "--port=9",
+            "--proxy=http://127.0.0.1:1",
+            "--resolve=example.test=127.0.0.1",
+            "--user-agent=chrome",
+            "--log-level=debug",
+            "--log-file=/tmp/tinybrowser.log",
+            "--no-sandbox",
+        ];
+        let Mode::Start(start) = mode_from(invocation.iter().map(OsString::from)) else {
+            panic!("expected start");
+        };
+        let raw: Vec<OsString> = invocation.iter().map(OsString::from).collect();
+        let forwarded = start.serve_args(&raw);
+        assert_eq!(forwarded[0], raw[0]);
+        assert_eq!(forwarded[1], OsString::from("serve"));
+        assert_eq!(forwarded[2..], raw[2..]);
+
+        let Mode::Serve(from_start) = mode_from(forwarded.into_iter()) else {
+            panic!("forwarded argv must serve");
+        };
+        let mut direct = invocation;
+        direct[1] = "serve";
+        let Mode::Serve(from_serve) = mode_from(direct.iter().map(OsString::from)) else {
+            panic!("expected serve");
+        };
+
+        assert_eq!(from_start.profile, from_serve.profile);
+        assert_eq!(from_start.port, from_serve.port);
+        assert_eq!(from_start.sandbox, from_serve.sandbox);
+        assert_eq!(from_start.log, from_serve.log);
+        assert_eq!(from_start.network.identity, from_serve.network.identity);
+        assert_eq!(from_start.network.resolve, from_serve.network.resolve);
+        assert_eq!(
+            from_start.network.proxy.is_some(),
+            from_serve.network.proxy.is_some()
+        );
+        assert_eq!(
+            from_start.network.tls_cas.len(),
+            from_serve.network.tls_cas.len()
+        );
+    }
+
+    #[test]
+    fn verbose_and_log_level_are_mutually_exclusive() {
+        for args in [
+            &["daemon", "serve", "--verbose", "--log-level=info"][..],
+            &["daemon", "serve", "--log-level=info", "--verbose"],
+        ] {
+            let outcome = parse(args.iter().map(OsString::from));
+            assert!(
+                matches!(outcome, Err(CliError::ConflictingLogLevel)),
+                "{args:?} must be rejected"
+            );
+        }
+    }
 }
