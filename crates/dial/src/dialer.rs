@@ -429,6 +429,132 @@ mod tests {
         request
     }
 
+    struct RevalidatingTransport {
+        calls: AtomicUsize,
+        conditional: Mutex<Option<String>>,
+    }
+
+    impl Transport for RevalidatingTransport {
+        fn exchange(
+            &self,
+            request: WireRequest,
+            _budget: HopBudget,
+        ) -> Pin<Box<dyn Future<Output = Result<WireResponse, NetError>> + Send + '_>> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            *self.conditional.lock().unwrap() = request
+                .headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("if-none-match"))
+                .map(|(_, value)| net::isomorphic_decode(value));
+            Box::pin(async move {
+                let mut headers = HeaderMap::new();
+                headers.insert("access-control-allow-origin", "*").unwrap();
+                headers.insert("etag", "\"e\"").unwrap();
+                if call == 0 {
+                    headers.insert("cache-control", "max-age=0").unwrap();
+                    headers.insert("content-length", "6").unwrap();
+                    Ok(WireResponse {
+                        status: 200,
+                        headers,
+                        body: buffered_body(Bytes::from_static(b"body{}")),
+                        http2: false,
+                    })
+                } else {
+                    headers.insert("cache-control", "max-age=60").unwrap();
+                    headers.insert("content-length", "999").unwrap();
+                    Ok(WireResponse {
+                        status: 304,
+                        headers,
+                        body: buffered_body(Bytes::new()),
+                        http2: false,
+                    })
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_304_revalidation_merges_the_stored_response() {
+        let transport = Arc::new(RevalidatingTransport {
+            calls: AtomicUsize::new(0),
+            conditional: Mutex::new(None),
+        });
+        let options = AgentOptions::default();
+        let cache = Arc::new(HttpCache::new(options.clock.clone()));
+        let agent = Agent::with_transport(options, Arc::clone(&transport) as Arc<dyn Transport>);
+        let dialer = Dialer::new(agent, cache);
+        let origin = Url::parse("https://page.test/").unwrap().origin();
+        let request = test_request(
+            "https://page.test/data",
+            RequestPolicy::Fetch(CorsRequest {
+                mode: CorsMode::Cors,
+                credentials: net::cors::CredentialsMode::Include,
+                redirect: net::cors::RedirectMode::Follow,
+            }),
+            ReferrerRequest::Client {
+                url: Url::parse("https://page.test/").unwrap(),
+            },
+        );
+        let first = dialer
+            .dial(
+                &request,
+                &origin,
+                1,
+                net::RequestOverrides::default(),
+                &Unlimited,
+                &BufferedOnly,
+            )
+            .await
+            .expect("first dial");
+        assert_eq!(first.status, 200);
+        let revalidated = dialer
+            .dial(
+                &request,
+                &origin,
+                1,
+                net::RequestOverrides::default(),
+                &Unlimited,
+                &BufferedOnly,
+            )
+            .await
+            .expect("revalidated dial");
+        assert_eq!(
+            transport.conditional.lock().unwrap().as_deref(),
+            Some("\"e\"")
+        );
+        assert_eq!(revalidated.status, 200);
+        assert!(
+            matches!(&revalidated.body, ResponseBody::Bytes(bytes) if bytes == b"body{}"),
+            "the stored body survives a 304"
+        );
+        assert_eq!(
+            net::combined_header_in(&revalidated.headers, "cache-control").as_deref(),
+            Some("max-age=60")
+        );
+        assert_eq!(
+            net::combined_header_in(&revalidated.headers, "content-length").as_deref(),
+            Some("6"),
+            "a 304 cannot replace the stored content length"
+        );
+        let cached = dialer
+            .dial(
+                &request,
+                &origin,
+                1,
+                net::RequestOverrides::default(),
+                &Unlimited,
+                &BufferedOnly,
+            )
+            .await
+            .expect("cached dial");
+        assert!(matches!(&cached.body, ResponseBody::Bytes(bytes) if bytes == b"body{}"));
+        assert_eq!(
+            transport.calls.load(Ordering::SeqCst),
+            2,
+            "the merged freshness answers the third dial"
+        );
+    }
+
     #[tokio::test]
     async fn dialer_caches_responses_forwards_overrides_and_authorizes_sheet_referrer() {
         let transport = Arc::new(RecordingTransport::new());

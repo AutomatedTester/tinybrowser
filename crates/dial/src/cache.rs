@@ -34,6 +34,7 @@ struct CachedResponse {
     stored_wall: SystemTime,
     // https://www.rfc-editor.org/rfc/rfc9111#section-4.1
     request_headers: Vec<(String, String)>,
+    control: CacheControl,
     seq: u64,
 }
 
@@ -48,14 +49,78 @@ impl CachedResponse {
     ) -> Self {
         let mut outcome = outcome.clone();
         outcome.cookies_stored = false;
+        let control = CacheControl::parse(&outcome.headers);
         Self {
             outcome,
             stored_at,
             stored_wall,
             request_headers,
+            control,
             seq,
         }
     }
+}
+
+// https://www.rfc-editor.org/rfc/rfc9111#section-5.2
+#[derive(Clone, Debug, Default)]
+struct CacheControl {
+    directives: HashMap<String, Option<String>>,
+}
+
+enum DeltaSeconds {
+    Absent,
+    Invalid,
+    Seconds(u64),
+}
+
+impl CacheControl {
+    fn parse(headers: &[(String, String)]) -> Self {
+        let mut directives: HashMap<String, Option<String>> = HashMap::new();
+        for directive in net::get_decode_split_decoded(headers, "cache-control").unwrap_or_default()
+        {
+            let (name, value) = directive
+                .split_once('=')
+                .map_or((directive.as_str(), None), |(name, value)| {
+                    (name, Some(value))
+                });
+            // https://www.rfc-editor.org/rfc/rfc9111#section-4.2.1
+            directives
+                .entry(name.trim().to_ascii_lowercase())
+                .or_insert_with(|| value.map(|value| unquote(value.trim()).to_owned()));
+        }
+        Self { directives }
+    }
+
+    fn has(&self, name: &str) -> bool {
+        self.directives.contains_key(name)
+    }
+
+    fn seconds(&self, name: &str) -> Option<u64> {
+        match self.delta_seconds(name) {
+            DeltaSeconds::Seconds(seconds) => Some(seconds),
+            DeltaSeconds::Absent | DeltaSeconds::Invalid => None,
+        }
+    }
+
+    // https://www.rfc-editor.org/rfc/rfc9111#section-1.2.2
+    fn delta_seconds(&self, name: &str) -> DeltaSeconds {
+        match self.directives.get(name) {
+            None => DeltaSeconds::Absent,
+            Some(Some(value)) => match value.parse::<u64>() {
+                Ok(seconds) => DeltaSeconds::Seconds(seconds),
+                Err(_) => DeltaSeconds::Invalid,
+            },
+            Some(None) => DeltaSeconds::Invalid,
+        }
+    }
+}
+
+// https://www.rfc-editor.org/rfc/rfc9110#section-5.6.4
+fn unquote(value: &str) -> &str {
+    value
+        .strip_prefix('"')
+        .and_then(|value| value.strip_suffix('"'))
+        .unwrap_or(value)
 }
 
 type Entries = HashMap<CacheKey, Vec<CachedResponse>>;
@@ -479,28 +544,24 @@ enum MaxStale {
 
 impl RequestDirectives {
     fn parse(headers: &[(String, String)]) -> Self {
-        let mut parsed = Self::default();
-        for directive in net::get_decode_split_decoded(headers, "cache-control").unwrap_or_default()
-        {
-            let (name, value) = directive
-                .split_once('=')
-                .map_or((directive.as_str(), None), |(name, value)| {
-                    (name, Some(value))
-                });
-            let seconds = value.and_then(|value| value.trim().parse::<u64>().ok());
-            match name.trim().to_ascii_lowercase().as_str() {
-                "only-if-cached" => parsed.only_if_cached = true,
-                "no-store" => parsed.no_store = true,
-                "no-cache" => parsed.no_cache = true,
-                "max-age" => parsed.max_age = seconds,
-                "min-fresh" => parsed.min_fresh = seconds,
-                "max-stale" => {
-                    parsed.max_stale = seconds.map_or(MaxStale::Unbounded, MaxStale::Limit);
-                }
-                _ => {}
+        let control = CacheControl::parse(headers);
+        let max_stale = if control.has("max-stale") {
+            match control.delta_seconds("max-stale") {
+                DeltaSeconds::Seconds(limit) => MaxStale::Limit(limit),
+                // https://www.rfc-editor.org/rfc/rfc9111#section-5.2.1.2
+                DeltaSeconds::Absent | DeltaSeconds::Invalid => MaxStale::Unbounded,
             }
+        } else {
+            MaxStale::Unset
+        };
+        Self {
+            only_if_cached: control.has("only-if-cached"),
+            no_store: control.has("no-store"),
+            no_cache: control.has("no-cache"),
+            max_age: control.seconds("max-age"),
+            min_fresh: control.seconds("min-fresh"),
+            max_stale,
         }
-        parsed
     }
 }
 
@@ -527,27 +588,6 @@ fn has_page_conditional(request: &DialRequest) -> bool {
         .headers
         .iter()
         .any(|(name, _)| is_conditional_name(name))
-}
-
-fn directive(headers: &[(String, String)], wanted: &str) -> Option<String> {
-    net::get_decode_split_decoded(headers, "cache-control")?
-        .iter()
-        .find_map(|directive| {
-            let (name, value) = directive
-                .split_once('=')
-                .map_or((directive.as_str(), ""), |(name, value)| (name, value));
-            name.trim_matches([' ', '\t'])
-                .eq_ignore_ascii_case(wanted)
-                .then(|| value.trim_matches([' ', '\t']).to_owned())
-        })
-}
-
-fn has_directive(headers: &[(String, String)], wanted: &str) -> bool {
-    directive(headers, wanted).is_some()
-}
-
-fn directive_seconds(headers: &[(String, String)], wanted: &str) -> Option<u64> {
-    directive(headers, wanted)?.parse::<u64>().ok()
 }
 
 fn header_time(headers: &[(String, String)], name: &str) -> Option<SystemTime> {
@@ -585,9 +625,7 @@ fn stale_usable(
     age: u64,
     lifetime: u64,
 ) -> bool {
-    if has_directive(&entry.outcome.headers, "no-cache")
-        || has_directive(&entry.outcome.headers, "must-revalidate")
-    {
+    if entry.control.has("no-cache") || entry.control.has("must-revalidate") {
         return false;
     }
     match request.max_stale {
@@ -617,12 +655,15 @@ fn current_age(entry: &CachedResponse, clock: &Clock) -> u64 {
 // https://www.rfc-editor.org/rfc/rfc9111#section-4.2.1
 fn freshness_lifetime(entry: &CachedResponse) -> Option<u64> {
     let headers = &entry.outcome.headers;
-    // https://www.rfc-editor.org/rfc/rfc9111#section-5.2.2.10
-    if has_directive(headers, "no-cache") || pragma_no_cache(headers) {
+    // https://www.rfc-editor.org/rfc/rfc9111#section-5.2.2.4
+    if entry.control.has("no-cache") || pragma_no_cache(entry) {
         return Some(0);
     }
-    if let Some(seconds) = directive_seconds(headers, "max-age") {
-        return Some(seconds);
+    match entry.control.delta_seconds("max-age") {
+        DeltaSeconds::Seconds(seconds) => return Some(seconds),
+        // https://www.rfc-editor.org/rfc/rfc9111#section-4.2.1
+        DeltaSeconds::Invalid => return Some(0),
+        DeltaSeconds::Absent => {}
     }
     if headers
         .iter()
@@ -642,11 +683,11 @@ fn freshness_lifetime(entry: &CachedResponse) -> Option<u64> {
 }
 
 // https://www.rfc-editor.org/rfc/rfc9111#section-5.4
-fn pragma_no_cache(headers: &[(String, String)]) -> bool {
-    if has_directive(headers, "immutable") {
+fn pragma_no_cache(entry: &CachedResponse) -> bool {
+    if entry.control.has("immutable") {
         return false;
     }
-    net::get_decode_split_decoded(headers, "pragma").is_some_and(|values| {
+    net::get_decode_split_decoded(&entry.outcome.headers, "pragma").is_some_and(|values| {
         values
             .iter()
             .any(|value| value.eq_ignore_ascii_case("no-cache"))
@@ -656,7 +697,7 @@ fn pragma_no_cache(headers: &[(String, String)]) -> bool {
 // https://www.rfc-editor.org/rfc/rfc9111#section-4.2.2
 fn heuristic_lifetime(entry: &CachedResponse) -> Option<u64> {
     let headers = &entry.outcome.headers;
-    if !has_directive(headers, "public") && !heuristically_cacheable(entry.outcome.status) {
+    if !entry.control.has("public") && !heuristically_cacheable(entry.outcome.status) {
         return None;
     }
     let modified = header_time(headers, "last-modified")?;
@@ -673,9 +714,10 @@ fn heuristically_cacheable(status: u16) -> bool {
     )
 }
 
-fn explicit_freshness(outcome: &DialOutcome) -> bool {
-    has_directive(&outcome.headers, "max-age")
-        || has_directive(&outcome.headers, "s-maxage")
+// https://www.rfc-editor.org/rfc/rfc9111#section-3
+// https://www.rfc-editor.org/rfc/rfc9111#section-5.2.2.10
+fn explicit_freshness(outcome: &DialOutcome, control: &CacheControl) -> bool {
+    control.has("max-age")
         || outcome
             .headers
             .iter()
@@ -760,6 +802,7 @@ fn storable(request: &DialRequest, outcome: &DialOutcome, mode: RequestCache) ->
 }
 
 fn storable_outcome(outcome: &DialOutcome, mode: RequestCache) -> bool {
+    let control = CacheControl::parse(&outcome.headers);
     !matches!(mode, RequestCache::NoStore)
         // https://fetch.spec.whatwg.org/#concept-http-network-fetch
         && !matches!(outcome.body, ResponseBody::Undecodable)
@@ -767,10 +810,10 @@ fn storable_outcome(outcome: &DialOutcome, mode: RequestCache) -> bool {
         && (200..600).contains(&outcome.status)
         && outcome.status != 304
         && !outcome.response_type.is_opaque()
-        && !has_directive(&outcome.headers, "no-store")
+        && !control.has("no-store")
         && !vary_star(outcome)
-        && (explicit_freshness(outcome)
-            || has_directive(&outcome.headers, "public")
+        && (explicit_freshness(outcome, &control)
+            || control.has("public")
             || heuristically_cacheable(outcome.status))
 }
 
@@ -1250,6 +1293,36 @@ mod tests {
         }
     }
 
+    fn policy_request(
+        mode: RequestCache,
+        url: &str,
+        cors: CorsMode,
+        credentials: net::cors::CredentialsMode,
+    ) -> DialRequest {
+        let mut request = request(mode, url);
+        request.policy = RequestPolicy::Fetch(net::CorsRequest {
+            mode: cors,
+            credentials,
+            redirect: net::cors::RedirectMode::Follow,
+        });
+        request
+    }
+
+    fn hit_at(
+        cache: &HttpCache,
+        request: &DialRequest,
+        initiator: &url::Origin,
+        partition: u64,
+    ) -> Option<DialOutcome> {
+        match cache
+            .read(request, &request.headers, initiator, partition)
+            .expect("read")
+        {
+            CacheDecision::Hit(hit) => Some(hit),
+            CacheDecision::Miss { .. } => None,
+        }
+    }
+
     struct ManualClock {
         wall_base: SystemTime,
         monotonic_base: Instant,
@@ -1294,9 +1367,13 @@ mod tests {
             &first,
             &outcome(&[("cache-control", "max-age=60")], b"hit"),
         );
+        manual.advance(59);
         assert_eq!(hit(&cache, &first).expect("fresh hit").body_bytes(), b"hit");
-        manual.advance(61);
-        assert!(hit(&cache, &first).is_none(), "an expired entry is a miss");
+        manual.advance(1);
+        assert!(
+            hit(&cache, &first).is_none(),
+            "an entry older than its lifetime is stale"
+        );
     }
 
     // https://www.rfc-editor.org/rfc/rfc9111#section-4
@@ -1365,17 +1442,53 @@ mod tests {
             narrowed.headers = vec![("cache-control".to_owned(), directive.to_owned())];
             assert!(hit(&cache, &narrowed).is_none(), "{directive} must miss");
         }
-        let mut stale_ok = request(RequestCache::Default, "http://a.test/data");
-        manual.advance(10);
-        stale_ok.headers = vec![("cache-control".to_owned(), "max-stale=60".to_owned())];
+    }
+
+    #[test]
+    fn max_stale_permits_a_stale_entry_up_to_its_limit() {
+        let manual = ManualClock::new();
+        let cache = HttpCache::new(manual.clock());
+        let first = request(RequestCache::Default, "http://a.test/data");
         store(
             &cache,
             &first,
             &outcome(&[("cache-control", "max-age=1")], b"x"),
         );
+        manual.advance(10);
+        let stale = |directive: Option<&str>| {
+            let mut request = request(RequestCache::Default, "http://a.test/data");
+            if let Some(directive) = directive {
+                request.headers = vec![("cache-control".to_owned(), directive.to_owned())];
+            }
+            hit(&cache, &request)
+        };
+        assert!(stale(None).is_none(), "a bare request revalidates");
         assert!(
-            hit(&cache, &stale_ok).is_some(),
-            "max-stale permits a stale entry"
+            stale(Some("max-stale")).is_some(),
+            "an unbounded max-stale accepts any age"
+        );
+        assert!(
+            stale(Some("max-stale=8")).is_none(),
+            "nine stale seconds exceed a limit of eight"
+        );
+        assert!(
+            stale(Some("max-stale=9")).is_some(),
+            "nine stale seconds meet a limit of nine"
+        );
+        assert!(stale(Some("max-stale=60")).is_some());
+
+        let cache = HttpCache::new(manual.clock());
+        store(
+            &cache,
+            &first,
+            &outcome(&[("cache-control", "max-age=1, must-revalidate")], b"x"),
+        );
+        manual.advance(10);
+        let mut allowed = request(RequestCache::Default, "http://a.test/data");
+        allowed.headers = vec![("cache-control".to_owned(), "max-stale".to_owned())];
+        assert!(
+            hit(&cache, &allowed).is_none(),
+            "must-revalidate forbids a stale answer"
         );
     }
 
@@ -1480,27 +1593,54 @@ mod tests {
     }
 
     #[test]
-    fn an_unsafe_response_invalidates_its_content_location() {
+    fn an_unsafe_response_invalidates_its_target() {
         let cache = HttpCache::new(Clock::default());
-        let get = request(RequestCache::Default, "http://a.test/data");
+        let data = request(RequestCache::Default, "http://a.test/data");
+        let other = request(RequestCache::Default, "http://a.test/other");
         store(
             &cache,
-            &get,
+            &data,
+            &outcome(&[("cache-control", "max-age=60")], b"old"),
+        );
+        store(
+            &cache,
+            &other,
             &outcome(&[("cache-control", "max-age=60")], b"old"),
         );
         let mut post = request(RequestCache::Default, "http://a.test/form");
         post.method = Method::parse("POST").expect("POST");
-        cache.remember(
-            &post,
-            &post.headers,
-            &origin(),
-            NO_PARTITION,
-            &outcome(&[("content-location", "/data")], b"new"),
-        );
+        let mut response = outcome(&[("location", "/data")], b"");
+        response.status = 303;
+        response.status_text = "See Other".to_owned();
+        cache.remember(&post, &post.headers, &origin(), NO_PARTITION, &response);
+        assert!(hit(&cache, &data).is_none(), "Location is invalidated");
         assert!(
-            hit(&cache, &get).is_none(),
-            "the Content-Location URL is invalidated"
+            hit(&cache, &other).is_some(),
+            "an unrelated entry is untouched"
         );
+    }
+
+    #[test]
+    fn a_failed_or_cross_origin_unsafe_response_invalidates_nothing() {
+        let cache = HttpCache::new(Clock::default());
+        let data = request(RequestCache::Default, "http://a.test/data");
+        let mut post = request(RequestCache::Default, "http://a.test/form");
+        post.method = Method::parse("POST").expect("POST");
+        for (status, location) in [(500, "/data"), (200, "http://b.test/data")] {
+            cache.clear();
+            store(
+                &cache,
+                &data,
+                &outcome(&[("cache-control", "max-age=60")], b"old"),
+            );
+            let mut response = outcome(&[("location", location)], b"");
+            response.status = status;
+            cache.remember(&post, &post.headers, &origin(), NO_PARTITION, &response);
+            assert!(
+                hit(&cache, &data).is_some(),
+                "{status} {location} must not invalidate /data"
+            );
+        }
     }
 
     #[test]
@@ -1512,11 +1652,35 @@ mod tests {
             &first,
             &outcome(&[("cache-control", "max-age=60")], b"0123456789"),
         );
-        let mut ranged = request(RequestCache::Default, "http://a.test/data");
-        ranged.headers = vec![("range".to_owned(), "bytes=2-5".to_owned())];
-        let hit = hit(&cache, &ranged).expect("a partial hit");
-        assert_eq!(hit.status, 206);
-        assert_eq!(hit.body_bytes(), b"2345");
+        for (value, content_range, body) in [
+            ("bytes=2-5", "bytes 2-5/10", "2345"),
+            ("bytes=-3", "bytes 7-9/10", "789"),
+            ("bytes=7-", "bytes 7-9/10", "789"),
+            ("bytes=5-100", "bytes 5-9/10", "56789"),
+            ("bytes=0-0", "bytes 0-0/10", "0"),
+        ] {
+            let mut ranged = request(RequestCache::Default, "http://a.test/data");
+            ranged.headers = vec![("range".to_owned(), value.to_owned())];
+            let hit = hit(&cache, &ranged).unwrap_or_else(|| panic!("{value} is served"));
+            assert_eq!(hit.status, 206, "{value}");
+            assert_eq!(hit.status_text, "Partial Content", "{value}");
+            assert_eq!(hit.body_bytes(), body.as_bytes(), "{value}");
+            assert_eq!(
+                net::combined_header_in(&hit.headers, "content-range").as_deref(),
+                Some(content_range),
+                "{value}"
+            );
+            assert_eq!(
+                net::combined_header_in(&hit.headers, "content-length"),
+                Some(body.len().to_string()),
+                "{value}"
+            );
+        }
+        for value in ["bytes=10-", "bytes=9-8", "bytes=0-1,4-5", "bytes=-0"] {
+            let mut ranged = request(RequestCache::Default, "http://a.test/data");
+            ranged.headers = vec![("range".to_owned(), value.to_owned())];
+            assert!(hit(&cache, &ranged).is_none(), "{value} is not answerable");
+        }
     }
 
     #[test]
@@ -1549,39 +1713,87 @@ mod tests {
         let manual = ManualClock::new();
         let cache = HttpCache::new(manual.clock());
         let mut requests = Vec::new();
-        for index in 0..=MAX_ENTRIES {
+        for index in 0..MAX_ENTRIES {
             let item = request(RequestCache::Default, &format!("http://a.test/{index}"));
             store(
                 &cache,
                 &item,
-                &outcome(&[("cache-control", "max-age=60")], b"x"),
+                &outcome(&[("cache-control", "max-age=3600")], b"x"),
             );
             manual.advance(1);
             requests.push(item);
         }
         assert!(
+            hit(&cache, &requests[0]).is_some(),
+            "the entry limit itself evicts nothing"
+        );
+        let extra = request(RequestCache::Default, "http://a.test/extra");
+        store(
+            &cache,
+            &extra,
+            &outcome(&[("cache-control", "max-age=3600")], b"x"),
+        );
+        assert!(
             hit(&cache, &requests[0]).is_none(),
             "the oldest entry is evicted"
         );
-        assert!(hit(&cache, &requests[MAX_ENTRIES]).is_some());
+        assert!(hit(&cache, &extra).is_some());
     }
 
     #[test]
-    fn a_same_origin_request_is_not_answered_by_a_cross_origin_redirect() {
+    fn a_same_origin_request_is_not_answered_by_a_cross_origin_response() {
         let cache = HttpCache::new(Clock::default());
-        let first = request(RequestCache::Default, "http://a.test/data");
-        let mut redirected = outcome(&[("cache-control", "max-age=60")], b"x");
+        let same_origin = policy_request(
+            RequestCache::Default,
+            "http://a.test/data",
+            CorsMode::SameOrigin,
+            net::cors::CredentialsMode::SameOrigin,
+        );
+        let cors = policy_request(
+            RequestCache::Default,
+            "http://a.test/data",
+            CorsMode::Cors,
+            net::cors::CredentialsMode::SameOrigin,
+        );
+        store(
+            &cache,
+            &same_origin,
+            &outcome(&[("cache-control", "max-age=60")], b"same"),
+        );
+        assert!(
+            hit(&cache, &cors).is_some(),
+            "the control read uses the stored key"
+        );
+        assert!(hit(&cache, &same_origin).is_some());
+
+        cache.clear();
+        let mut redirected = outcome(&[("cache-control", "max-age=60")], b"cross");
         redirected.final_url = Url::parse("http://b.test/data").expect("URL");
-        store(&cache, &first, &redirected);
-        let mut same_origin = request(RequestCache::Default, "http://a.test/data");
-        same_origin.policy = RequestPolicy::Fetch(net::CorsRequest {
-            mode: CorsMode::SameOrigin,
-            credentials: net::cors::CredentialsMode::SameOrigin,
-            redirect: net::cors::RedirectMode::Follow,
-        });
+        store(&cache, &same_origin, &redirected);
+        assert!(
+            hit(&cache, &cors).is_some(),
+            "the same key answers a CORS request"
+        );
         assert!(
             hit(&cache, &same_origin).is_none(),
             "a cross-origin redirect's response is not same-origin"
+        );
+
+        cache.clear();
+        let cross_request = policy_request(
+            RequestCache::Default,
+            "http://b.test/data",
+            CorsMode::SameOrigin,
+            net::cors::CredentialsMode::SameOrigin,
+        );
+        store(
+            &cache,
+            &cross_request,
+            &outcome(&[("cache-control", "max-age=60")], b"cross"),
+        );
+        assert!(
+            hit(&cache, &cross_request).is_none(),
+            "a request URL outside the initiator is not same-origin"
         );
     }
 
@@ -1839,6 +2051,417 @@ mod tests {
             !cache.may_store(&post, &post.headers, &head),
             "a no-store request buffers nothing"
         );
+    }
+
+    #[test]
+    fn responses_the_cache_must_refuse_are_not_stored() {
+        let cache = HttpCache::new(Clock::default());
+        let refuse = |url: &str, stored: &DialOutcome| {
+            let first = request(RequestCache::Default, url);
+            assert!(
+                !cache.may_store(&first, &first.headers, stored),
+                "{url} must be refused at the store boundary"
+            );
+            store(&cache, &first, stored);
+            let forced = request(RequestCache::ForceCache, url);
+            assert!(hit(&cache, &forced).is_none(), "{url} must not be stored");
+        };
+        let mut undecodable = outcome(&[("cache-control", "max-age=60")], b"");
+        undecodable.body = ResponseBody::Undecodable;
+        refuse("http://a.test/undecodable", &undecodable);
+        let mut not_modified = outcome(&[("cache-control", "max-age=60")], b"");
+        not_modified.status = 304;
+        refuse("http://a.test/not-modified", &not_modified);
+        let mut opaque = outcome(&[("cache-control", "max-age=60")], b"");
+        opaque.response_type = net::cors::ResponseType::Opaque;
+        refuse("http://a.test/opaque", &opaque);
+        refuse(
+            "http://a.test/no-store",
+            &outcome(&[("cache-control", "no-store, max-age=60")], b""),
+        );
+        refuse(
+            "http://a.test/vary-star",
+            &outcome(&[("cache-control", "max-age=60"), ("vary", "*")], b""),
+        );
+        let mut not_heuristic = outcome(&[], b"");
+        not_heuristic.status = 302;
+        refuse("http://a.test/not-heuristic", &not_heuristic);
+
+        let first = request(RequestCache::Default, "http://a.test/heuristic");
+        store(&cache, &first, &outcome(&[], b"ok"));
+        assert!(
+            hit(
+                &cache,
+                &request(RequestCache::ForceCache, "http://a.test/heuristic")
+            )
+            .is_some(),
+            "a heuristically cacheable status stores without explicit freshness"
+        );
+        let first = request(RequestCache::Default, "http://a.test/public");
+        let mut public = outcome(&[("cache-control", "public")], b"public");
+        public.status = 302;
+        store(&cache, &first, &public);
+        assert!(
+            hit(
+                &cache,
+                &request(RequestCache::ForceCache, "http://a.test/public")
+            )
+            .is_some(),
+            "a public directive stores a non-heuristic status"
+        );
+    }
+
+    #[test]
+    fn s_maxage_does_not_make_a_response_explicitly_storable_or_fresh() {
+        let cache = HttpCache::new(Clock::default());
+        let mut redirect = outcome(&[("cache-control", "s-maxage=60")], b"");
+        redirect.status = 302;
+        let first = request(RequestCache::Default, "http://a.test/redirect");
+        store(&cache, &first, &redirect);
+        assert!(
+            hit(
+                &cache,
+                &request(RequestCache::ForceCache, "http://a.test/redirect")
+            )
+            .is_none(),
+            "a private cache takes no explicit freshness from s-maxage"
+        );
+        let first = request(RequestCache::Default, "http://a.test/data");
+        store(
+            &cache,
+            &first,
+            &outcome(&[("cache-control", "s-maxage=60")], b"x"),
+        );
+        assert!(
+            hit(
+                &cache,
+                &request(RequestCache::ForceCache, "http://a.test/data")
+            )
+            .is_some(),
+            "a 200 is heuristically storable"
+        );
+        assert!(
+            hit(&cache, &first).is_none(),
+            "s-maxage never makes a private cache's entry fresh"
+        );
+    }
+
+    #[test]
+    fn a_quoted_delta_seconds_argument_is_accepted() {
+        let manual = ManualClock::new();
+        let cache = HttpCache::new(manual.clock());
+        let first = request(RequestCache::Default, "http://a.test/data");
+        store(
+            &cache,
+            &first,
+            &outcome(&[("cache-control", "max-age=\"60\"")], b"x"),
+        );
+        manual.advance(59);
+        assert!(
+            hit(&cache, &first).is_some(),
+            "a quoted max-age is still a delta-seconds argument"
+        );
+        let mut narrowed = request(RequestCache::Default, "http://a.test/data");
+        narrowed.headers = vec![("cache-control".to_owned(), "max-age=\"0\"".to_owned())];
+        assert!(
+            hit(&cache, &narrowed).is_none(),
+            "the request form accepts quotes too"
+        );
+        manual.advance(2);
+        assert!(hit(&cache, &first).is_none());
+    }
+
+    #[test]
+    fn an_invalid_max_age_considers_the_response_stale() {
+        let now = SystemTime::now();
+        let date = httpdate::fmt_http_date(now);
+        let modified = httpdate::fmt_http_date(now - Duration::from_secs(1000));
+        let cache = HttpCache::new(Clock::default());
+        let first = request(RequestCache::Default, "http://a.test/data");
+        store(
+            &cache,
+            &first,
+            &outcome(
+                &[
+                    ("cache-control", "max-age=later"),
+                    ("date", &date),
+                    ("last-modified", &modified),
+                ],
+                b"x",
+            ),
+        );
+        assert!(
+            hit(&cache, &first).is_none(),
+            "invalid freshness is stale, never heuristic"
+        );
+    }
+
+    #[test]
+    fn the_first_max_age_directive_wins() {
+        let manual = ManualClock::new();
+        let cache = HttpCache::new(manual.clock());
+        let first = request(RequestCache::Default, "http://a.test/data");
+        store(
+            &cache,
+            &first,
+            &outcome(&[("cache-control", "max-age=60, max-age=1")], b"x"),
+        );
+        manual.advance(30);
+        assert!(
+            hit(&cache, &first).is_some(),
+            "the first occurrence is the lifetime"
+        );
+    }
+
+    #[test]
+    fn pragma_no_cache_is_ignored_for_an_immutable_response() {
+        let manual = ManualClock::new();
+        let cache = HttpCache::new(manual.clock());
+        let first = request(RequestCache::Default, "http://a.test/data");
+        store(
+            &cache,
+            &first,
+            &outcome(
+                &[("cache-control", "max-age=60"), ("pragma", "no-cache")],
+                b"x",
+            ),
+        );
+        assert!(hit(&cache, &first).is_none());
+
+        let cache = HttpCache::new(manual.clock());
+        store(
+            &cache,
+            &first,
+            &outcome(
+                &[
+                    ("cache-control", "max-age=60, immutable"),
+                    ("pragma", "no-cache"),
+                ],
+                b"x",
+            ),
+        );
+        assert!(
+            hit(&cache, &first).is_some(),
+            "immutable suppresses Pragma: no-cache"
+        );
+    }
+
+    #[test]
+    fn a_page_conditional_bypasses_the_cache() {
+        let cache = HttpCache::new(Clock::default());
+        let first = request(RequestCache::Default, "http://a.test/data");
+        store(
+            &cache,
+            &first,
+            &outcome(&[("cache-control", "max-age=60")], b"x"),
+        );
+        let mut conditional = request(RequestCache::Default, "http://a.test/data");
+        conditional.headers = vec![("if-none-match".to_owned(), "\"e\"".to_owned())];
+        assert!(matches!(
+            decision(&cache, &conditional).expect("read"),
+            CacheDecision::Miss {
+                mode: RequestCache::NoStore,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_no_store_request_writes_nothing() {
+        let cache = HttpCache::new(Clock::default());
+        let mut no_store = request(RequestCache::Default, "http://a.test/data");
+        no_store.headers = vec![("cache-control".to_owned(), "no-store".to_owned())];
+        let response = outcome(&[("cache-control", "max-age=60")], b"x");
+        assert!(!cache.may_store(&no_store, &no_store.headers, &response));
+        store(&cache, &no_store, &response);
+        let plain = request(RequestCache::Default, "http://a.test/data");
+        assert!(
+            hit(&cache, &plain).is_none(),
+            "a no-store request stores nothing"
+        );
+    }
+
+    #[test]
+    fn clear_forgets_every_partition() {
+        let cache = HttpCache::new(Clock::default());
+        let first = request(RequestCache::Default, "http://a.test/data");
+        for partition in [1, 2] {
+            cache.remember(
+                &first,
+                &first.headers,
+                &origin(),
+                partition,
+                &outcome(&[("cache-control", "max-age=60")], b"x"),
+            );
+        }
+        cache.clear();
+        for partition in [1, 2] {
+            assert!(hit_at(&cache, &first, &origin(), partition).is_none());
+        }
+    }
+
+    #[test]
+    fn a_body_over_the_response_limit_is_not_stored() {
+        let cache = HttpCache::new(Clock::default());
+        let first = request(RequestCache::Default, "http://a.test/big");
+        let body = vec![0u8; MAX_RESPONSE_BODY_BYTES + 1];
+        store(
+            &cache,
+            &first,
+            &outcome(&[("cache-control", "max-age=60")], &body),
+        );
+        assert!(
+            hit(
+                &cache,
+                &request(RequestCache::ForceCache, "http://a.test/big")
+            )
+            .is_none(),
+            "a body over the response limit is not stored"
+        );
+    }
+
+    #[test]
+    fn eviction_keeps_the_byte_budget() {
+        let manual = ManualClock::new();
+        let cache = HttpCache::new(manual.clock());
+        let chunk = vec![0u8; 7 * 1024 * 1024];
+        let count = MAX_BYTES / chunk.len() + 2;
+        let mut requests = Vec::new();
+        for index in 0..count {
+            let item = request(
+                RequestCache::Default,
+                &format!("http://a.test/bytes{index}"),
+            );
+            store(
+                &cache,
+                &item,
+                &outcome(&[("cache-control", "max-age=3600")], &chunk),
+            );
+            requests.push(item);
+        }
+        assert!(
+            hit(&cache, &requests[0]).is_none(),
+            "the oldest bytes are reclaimed"
+        );
+        assert!(hit(&cache, &requests[count - 1]).is_some());
+    }
+
+    #[test]
+    fn heuristic_freshness_is_a_tenth_of_the_last_modified_interval() {
+        let now = SystemTime::now();
+        let mut stored = outcome(&[], b"");
+        stored.headers = vec![
+            ("date".to_owned(), httpdate::fmt_http_date(now)),
+            (
+                "last-modified".to_owned(),
+                httpdate::fmt_http_date(now - Duration::from_secs(1000)),
+            ),
+        ];
+        let entry = CachedResponse::stored_exchange(&stored, Instant::now(), now, Vec::new(), 0);
+        assert_eq!(heuristic_lifetime(&entry), Some(100));
+    }
+
+    #[test]
+    fn a_304_does_not_replace_the_protected_headers() {
+        for name in [
+            "content-length",
+            "Content-Encoding",
+            "content-range",
+            "transfer-encoding",
+            "age",
+        ] {
+            assert!(is_merge_protected(name), "{name}");
+        }
+        assert!(!is_merge_protected("cache-control"));
+    }
+
+    #[test]
+    fn conditional_names_match_case_insensitively() {
+        for name in [
+            "If-None-Match",
+            "if-modified-since",
+            "IF-MATCH",
+            "If-Unmodified-Since",
+            "if-range",
+        ] {
+            assert!(is_conditional_name(name), "{name}");
+        }
+        assert!(!is_conditional_name("range"));
+    }
+
+    #[test]
+    fn no_vary_search_stays_inside_its_cache_key() {
+        let cache = HttpCache::new(Clock::default());
+        let stored = request(RequestCache::Default, "http://a.test/data?a=1");
+        let headers = [
+            ("cache-control", "max-age=60"),
+            ("no-vary-search", "params"),
+        ];
+        cache.remember(
+            &stored,
+            &stored.headers,
+            &origin(),
+            1,
+            &outcome(&headers, b"x"),
+        );
+        let other_query = request(RequestCache::Default, "http://a.test/data?a=9");
+        assert!(
+            hit_at(&cache, &other_query, &origin(), 1).is_some(),
+            "the control matches a different query"
+        );
+        assert!(
+            hit_at(&cache, &other_query, &origin(), 2).is_none(),
+            "another partition is a miss"
+        );
+        let other_site = Url::parse("http://b.test/page").expect("page").origin();
+        assert!(
+            hit_at(&cache, &other_query, &other_site, 1).is_none(),
+            "another initiator is a miss"
+        );
+        let omitted = policy_request(
+            RequestCache::Default,
+            "http://a.test/data?a=9",
+            CorsMode::Cors,
+            net::cors::CredentialsMode::Omit,
+        );
+        assert!(
+            hit_at(&cache, &omitted, &origin(), 1).is_none(),
+            "another credentials mode is a miss"
+        );
+        let mut head = request(RequestCache::Default, "http://a.test/data?a=9");
+        head.method = Method::parse("HEAD").expect("HEAD");
+        assert!(
+            hit_at(&cache, &head, &origin(), 1).is_none(),
+            "another method is a miss"
+        );
+    }
+
+    #[test]
+    fn no_vary_search_names_the_params_that_are_ignored() {
+        let unknown = NoVarySearch::parse("unknown-member").expect("a rule");
+        assert!(unknown.is_default());
+        assert!(unknown.query_matches(Some("a=1"), Some("a=1")));
+        assert!(!unknown.query_matches(Some("a=1"), Some("a=2")));
+        let all = NoVarySearch::parse("params").expect("a rule");
+        assert!(all.query_matches(Some("a=1&b=2"), Some("b=9")));
+        let listed = NoVarySearch::parse("params=(\"a\")").expect("a rule");
+        assert!(listed.query_matches(Some("a=1&b=2"), Some("a=9&b=2")));
+        assert!(!listed.query_matches(Some("a=1&b=2"), Some("a=1&b=9")));
+        let except = NoVarySearch::parse("params, except=(\"a\")").expect("a rule");
+        assert!(!except.query_matches(Some("a=1&b=2"), Some("a=9&b=2")));
+        assert!(except.query_matches(Some("a=1&b=2"), Some("a=1&b=9")));
+        let key_order = NoVarySearch::parse("key-order").expect("a rule");
+        assert!(key_order.query_matches(Some("a=1&b=2"), Some("b=2&a=1")));
+        assert!(NoVarySearch::parse("except=(\"a\")").is_none());
+        assert!(NoVarySearch::parse("params=(not-a-string)").is_none());
+    }
+
+    #[test]
+    fn no_vary_search_decodes_percent_escapes_and_plus() {
+        assert_eq!(parse_key("a+b%20c"), "a b c");
+        assert_eq!(parse_key("%C3%A9"), "é");
+        assert_eq!(parse_key("100%"), "100%");
+        assert_eq!(parse_key("%zz"), "%zz");
     }
 
     trait BodyBytes {
