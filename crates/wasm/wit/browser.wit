@@ -9,6 +9,18 @@
 package tinybrowser:browser@0.9.0;
 
 interface types {
+    /// How the browser identifies itself on the wire.
+    ///
+    /// `tinybrowser` and `chrome` select a complete built-in identity: the
+    /// `User-Agent` header, the `Sec-CH-UA` client hints, and the `navigator`
+    /// values that describe the same build. `custom` sets only the
+    /// `User-Agent` header value and leaves the client hints absent.
+    variant identity-spec {
+        tinybrowser,
+        chrome,
+        custom(string),
+    }
+
     /// One header field, name and value verbatim.
     ///
     /// Values are isomorphic: each `u8` of the wire value is the code point
@@ -160,7 +172,7 @@ interface host {
 
 /// Page engine the host drives.
 interface engine {
-    use types.{fetch-error, fetch-response, header};
+    use types.{fetch-error, fetch-response, header, identity-spec};
 
     /// A JavaScript console level, in the CDP spelling.
     enum console-level {
@@ -515,14 +527,14 @@ interface engine {
     resource context {
         /// Creates a fresh isolated browser context.
         ///
-        /// `user-agent` accepts `"tinybrowser"` (default), `"chrome"`, or any
-        /// custom User-Agent string (matching the CLI `--user-agent` flag).
+        /// `identity` selects how the context identifies itself: `tinybrowser`
+        /// (default), `chrome`, or `custom` with a literal `User-Agent` value.
         ///
         /// `time-zone` is an IANA time zone name such as `"Asia/Jakarta"` that
         /// backs `Date` and `Intl.DateTimeFormat` in every tab of the context;
         /// `none` uses the host zone. WASI libc has no time zone database, so a
         /// host that wants the host's zone must pass its name.
-        constructor(user-agent: option<string>, time-zone: option<string>) -> result<context, string>;
+        constructor(identity: option<identity-spec>, time-zone: option<string>) -> result<context, string>;
         /// Returns this context's default `User-Agent` header value.
         user-agent: func() -> string;
         /// Opens a new tab bound to this context and mounts `html` at `url`.
@@ -681,9 +693,9 @@ interface engine {
         /// Dispatches a trusted pointer, touch, wheel, or keyboard event
         /// through the engine's input pipeline.
         dispatch-input: func(event: input-event) -> result<_, string>;
-        /// Overrides this tab's `User-Agent` / identity (`"tinybrowser"`,
-        /// `"chrome"`, a custom User-Agent string, or `none` to reset).
-        set-user-agent: func(value: option<string>) -> result<_, string>;
+        /// Overrides this tab's identity: `tinybrowser`, `chrome`, or `custom`
+        /// with a literal `User-Agent` value. `none` removes the override.
+        set-identity: func(value: option<identity-spec>) -> result<_, string>;
         /// Returns this tab's active `User-Agent` header value.
         user-agent: func() -> string;
         /// Sets the main frame's live layout viewport in CSS pixels. The

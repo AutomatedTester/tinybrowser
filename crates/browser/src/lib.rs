@@ -44,7 +44,7 @@ pub use link::process::ProcessCarrier;
 pub use manager::{RendererState, SpawnError};
 pub use net::{
     Agent, AgentOptions, Brand, CookieFilter, CookieRecord, CookieSameSite, DirectCookie, Identity,
-    InvalidIdentity, UserAgent, ValidIdentity,
+    IdentitySpec, InvalidIdentity, UserAgent, ValidIdentity,
 };
 #[cfg(not(target_family = "wasm"))]
 pub use net::{InvalidCa, InvalidProxy, InvalidResolveRule, Proxy, ResolveRule, TrustedCa};

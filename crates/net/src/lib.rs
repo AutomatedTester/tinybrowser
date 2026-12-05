@@ -32,7 +32,9 @@ pub use fetch::{
     DialRequest, FrameId, MAX_RESPONSE_BODY_BYTES, ReferrerRequest, RequestCache, RequestPolicy,
     ResponseBody, SandboxFlag, SandboxFlags, SerializedOrigin, StreamId, cross_origin_credentials,
 };
-pub use identity::{Brand, ClientHints, Identity, InvalidIdentity, UserAgent, ValidIdentity};
+pub use identity::{
+    Brand, ClientHints, Identity, IdentitySpec, InvalidIdentity, UserAgent, ValidIdentity,
+};
 pub use protocol::{
     HeaderError, HeaderMap, InvalidMethod, Method, combined_header, combined_header_in,
     get_decode_split, get_decode_split_decoded, isomorphic_decode, isomorphic_encode,

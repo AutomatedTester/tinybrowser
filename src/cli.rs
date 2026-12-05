@@ -5,8 +5,8 @@ use std::iter::Peekable;
 use std::path::PathBuf;
 
 use browser::{
-    AgentOptions, InvalidCa, InvalidIdentity, InvalidProxy, InvalidResolveRule, Profile,
-    ProfileError, Proxy, RendererSandbox, TrustedCa, ValidIdentity,
+    AgentOptions, IdentitySpec, InvalidCa, InvalidIdentity, InvalidProxy, InvalidResolveRule,
+    Profile, ProfileError, Proxy, RendererSandbox, TrustedCa, UserAgent, ValidIdentity,
 };
 use logging::Level;
 
@@ -81,6 +81,10 @@ pub(crate) enum CliError {
     InvalidProxy(#[from] InvalidProxy),
     #[error("--user-agent: {0}")]
     InvalidUserAgent(#[from] InvalidIdentity),
+    #[error("invalid value '{0}' for '--identity'; expected tinybrowser or chrome")]
+    InvalidIdentityPreset(String),
+    #[error("'--identity' and '--user-agent' cannot be used together")]
+    ConflictingIdentity,
     #[error("--tls-ca {}: {source}", path.display())]
     TlsCa { path: PathBuf, source: TlsCaError },
 }
@@ -234,9 +238,14 @@ const DAEMON_RUN_OPTIONS: &[OptionGroup] = &[OptionGroup {
         },
         OptionSpec {
             short: None,
+            long: "--identity <NAME>",
+            description: &["Browser identity: `tinybrowser` (default) or `chrome`"],
+        },
+        OptionSpec {
+            short: None,
             long: "--user-agent <VALUE>",
             description: &[
-                "Browser identity: `tinybrowser` (default), `chrome`, or a custom User-Agent string",
+                "Custom `User-Agent` header value; cannot be combined with `--identity`",
             ],
         },
         OptionSpec {
@@ -451,7 +460,8 @@ struct Scanner<I: Iterator<Item = OsString>> {
     sandbox: Option<RendererSandbox>,
     profile: Option<Profile>,
     port: Option<u16>,
-    user_agent: Option<ValidIdentity>,
+    identity: Option<IdentitySpec>,
+    identity_flag: Option<&'static str>,
     network: AgentOptions,
     tls_ca: Vec<PathBuf>,
     first_flag: Option<&'static str>,
@@ -503,7 +513,8 @@ impl<I: Iterator<Item = OsString>> Scanner<I> {
             sandbox: None,
             profile: None,
             port: None,
-            user_agent: None,
+            identity: None,
+            identity_flag: None,
             network: AgentOptions::default(),
             tls_ca: Vec::new(),
             first_flag: None,
@@ -533,6 +544,23 @@ impl<I: Iterator<Item = OsString>> Scanner<I> {
         if self.first_flag.is_none() {
             self.first_flag = Some(name);
         }
+    }
+
+    fn set_identity(
+        &mut self,
+        identity: IdentitySpec,
+        spelling: &'static str,
+    ) -> Result<(), CliError> {
+        match self.identity_flag {
+            Some(existing) if existing == spelling => {
+                return Err(CliError::Repeated { spelling });
+            }
+            Some(_) => return Err(CliError::ConflictingIdentity),
+            None => {}
+        }
+        self.identity_flag = Some(spelling);
+        self.identity = Some(identity);
+        Ok(())
     }
 
     fn token(&mut self, text: &str, token_index: usize) -> Result<Option<Outcome>, CliError> {
@@ -723,15 +751,22 @@ impl<I: Iterator<Item = OsString>> Scanner<I> {
                 self.network.proxy = Some(proxy);
                 "proxy"
             }
+            "identity" => {
+                let raw = self.value("identity", "<NAME>", inline)?;
+                let identity = if raw.eq_ignore_ascii_case("tinybrowser") {
+                    IdentitySpec::Tinybrowser
+                } else if raw.eq_ignore_ascii_case("chrome") {
+                    IdentitySpec::Chrome
+                } else {
+                    return Err(CliError::InvalidIdentityPreset(raw));
+                };
+                self.set_identity(identity, "--identity <NAME>")?;
+                "identity"
+            }
             "user-agent" => {
                 let raw = self.value("user-agent", "<VALUE>", inline)?;
-                let identity = ValidIdentity::parse_spec(&raw)?;
-                if self.user_agent.is_some() {
-                    return Err(CliError::Repeated {
-                        spelling: "--user-agent <VALUE>",
-                    });
-                }
-                self.user_agent = Some(identity);
+                let user_agent = UserAgent::parse(&raw).map_err(InvalidIdentity::from)?;
+                self.set_identity(IdentitySpec::Custom(user_agent), "--user-agent <VALUE>")?;
                 "user-agent"
             }
             _ => return Err(unexpected(name)),
@@ -831,8 +866,8 @@ impl<I: Iterator<Item = OsString>> Scanner<I> {
                     }
                 }
                 DaemonAction::Start | DaemonAction::Serve => {
-                    if let Some(identity) = self.user_agent {
-                        self.network.identity = identity;
+                    if let Some(identity) = self.identity {
+                        self.network.identity = ValidIdentity::try_from(identity)?;
                     }
                     for path in self.tls_ca {
                         self.network.tls_cas.push(read_ca(&path)?);
@@ -877,4 +912,106 @@ fn read_ca(path: &std::path::Path) -> Result<TrustedCa, CliError> {
         path: path.to_owned(),
         source: TlsCaError::Parse(source),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsString;
+
+    use browser::AgentOptions;
+
+    use super::{CliError, DaemonMode, Mode, Outcome, parse};
+
+    fn network(args: &[&str]) -> AgentOptions {
+        let args = args.iter().map(OsString::from);
+        let Outcome::Run(cli) = parse(args).expect("valid arguments") else {
+            panic!("expected a run outcome");
+        };
+        match cli.mode {
+            Mode::Daemon(DaemonMode::Start { config, .. } | DaemonMode::Serve(config)) => {
+                config.network
+            }
+            _ => panic!("expected a daemon run mode"),
+        }
+    }
+
+    fn parse_error(args: &[&str]) -> CliError {
+        let args = args.iter().map(OsString::from);
+        let Err(error) = parse(args) else {
+            panic!("expected a parse error");
+        };
+        error
+    }
+
+    #[test]
+    fn identity_flag_selects_the_built_in_identity() {
+        let chrome = network(&["daemon", "start", "--identity", "chrome"]);
+        assert!(chrome.identity.user_agent.as_str().contains("Chrome/"));
+        assert_eq!(chrome.identity.vendor, "Google Inc.");
+
+        let tinybrowser = network(&["daemon", "start", "--identity", "tinybrowser"]);
+        assert_eq!(tinybrowser.identity, AgentOptions::default().identity);
+    }
+
+    #[test]
+    fn user_agent_flag_sets_a_custom_identity_even_when_it_names_chrome() {
+        let custom = network(&["daemon", "start", "--user-agent", "Mozilla/5.0 Chrome/1.0"]);
+        assert_eq!(
+            custom.identity.user_agent.as_str(),
+            "Mozilla/5.0 Chrome/1.0"
+        );
+        assert!(
+            custom.identity.brands.is_empty(),
+            "a custom string never selects the chrome preset"
+        );
+    }
+
+    #[test]
+    fn identity_and_user_agent_cannot_be_combined() {
+        let error = parse_error(&[
+            "daemon",
+            "start",
+            "--identity",
+            "chrome",
+            "--user-agent",
+            "probe/1.0",
+        ]);
+        assert!(matches!(error, CliError::ConflictingIdentity), "{error}");
+    }
+
+    #[test]
+    fn an_identity_flag_cannot_repeat() {
+        let error = parse_error(&[
+            "daemon",
+            "start",
+            "--identity",
+            "chrome",
+            "--identity",
+            "chrome",
+        ]);
+        assert!(
+            matches!(
+                error,
+                CliError::Repeated {
+                    spelling: "--identity <NAME>"
+                }
+            ),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn an_unknown_identity_preset_is_rejected() {
+        let error = parse_error(&["daemon", "start", "--identity", "firefox"]);
+        assert!(
+            matches!(error, CliError::InvalidIdentityPreset(ref value) if value == "firefox"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_user_agent_value_must_be_a_header_value() {
+        let error = parse_error(&["daemon", "start", "--user-agent", "bad\nvalue"]);
+        assert!(matches!(error, CliError::InvalidUserAgent(_)), "{error}");
+    }
 }

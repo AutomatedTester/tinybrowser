@@ -75,8 +75,8 @@ const wasmApi = [
     "Boots one engine. fonts, loadFonts, onWake, and onError are optional.",
   ],
   [
-    "browser.createContext({ userAgent, storageState })",
-    "A cookie and storage jar. Tabs belong to a context.",
+    "browser.createContext({ identity, storageState })",
+    "A cookie and storage jar. Tabs belong to a context. identity is \"tinybrowser\", \"chrome\", or { userAgent }.",
   ],
   [
     "context.openTab(url?, html?)",

@@ -21,6 +21,7 @@ import type {
   NodeState,
   RawContext,
   RawEngine,
+  RawIdentitySpec,
   RawInputEvent,
   RawOpenedTab,
   RawScreenshotRequest,
@@ -46,6 +47,18 @@ import type {
   PlaywrightBrowser,
   PlaywrightPage,
 } from "../src/playwright.js";
+
+function identityUserAgent(identity: RawIdentitySpec | undefined): string {
+  if (identity === undefined) return "tinybrowser";
+  switch (identity.tag) {
+    case "tinybrowser":
+      return "tinybrowser";
+    case "chrome":
+      return "Chrome";
+    case "custom":
+      return identity.val;
+  }
+}
 
 const VOID_TAGS: ReadonlySet<string> = new Set([
   "area",
@@ -848,8 +861,8 @@ class FakeTab implements RawTab {
     }
   }
 
-  setUserAgent(value?: string): void {
-    this.#userAgent = value ?? "tinybrowser";
+  setIdentity(value?: RawIdentitySpec): void {
+    this.#userAgent = identityUserAgent(value);
   }
 
   userAgent(): string {
@@ -1309,10 +1322,10 @@ class FakeContext implements RawContext {
   readonly #localStorage = new Map<string, WitStorageEntry[]>();
   readonly #indexedDb = new Map<string, WitStorageEntry[]>();
 
-  constructor(state: FakeState, userAgent?: string, timeZone?: string) {
+  constructor(state: FakeState, identity?: RawIdentitySpec, timeZone?: string) {
     this.#state = state;
     this.timeZone = timeZone;
-    this.#userAgent = userAgent ?? "tinybrowser";
+    this.#userAgent = identityUserAgent(identity);
     state.contexts.push(this);
   }
 
@@ -1493,8 +1506,8 @@ async function createFakeBrowser(
   };
   const engine: RawEngine = {
     Context: class extends FakeContext {
-      constructor(userAgent?: string, timeZone?: string) {
-        super(state, userAgent, timeZone);
+      constructor(identity?: RawIdentitySpec, timeZone?: string) {
+        super(state, identity, timeZone);
       }
     },
     registerFont: (_data: Uint8Array): number => 1,

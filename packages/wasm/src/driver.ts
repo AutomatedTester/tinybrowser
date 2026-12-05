@@ -22,6 +22,7 @@ import type {
   FetchHeader,
   FrameEvent,
   FrameInfo,
+  Identity,
   InputEvent,
   Instantiate,
   KeyInput,
@@ -36,6 +37,7 @@ import type {
   PromptRequest,
   RawContext,
   RawEngine,
+  RawIdentitySpec,
   RawInputEvent,
   RawOpenedTab,
   RawPointerEvent,
@@ -75,6 +77,12 @@ function hostTimeZone(): string {
   return Intl.DateTimeFormat().resolvedOptions().timeZone;
 }
 
+function identityToWit(identity: Identity): RawIdentitySpec {
+  if (identity === "tinybrowser") return { tag: "tinybrowser" };
+  if (identity === "chrome") return { tag: "chrome" };
+  return { tag: "custom", val: identity.userAgent };
+}
+
 export interface TinyBrowserOptions {
   instantiate: Instantiate;
   module: CoreModuleLoader;
@@ -88,7 +96,7 @@ export interface TinyBrowserOptions {
 }
 
 export interface CreateContextOptions {
-  userAgent?: string;
+  identity?: Identity;
   timeZone?: string;
   storageState?: StorageState;
   onUserPrompt?: PromptHandler;
@@ -508,7 +516,10 @@ export class TinyBrowser {
       options.storageState === undefined
         ? undefined
         : storageStateToWit(options.storageState);
-    const rawContext = new this.raw.Context(options.userAgent, options.timeZone ?? hostTimeZone());
+    const rawContext = new this.raw.Context(
+      options.identity === undefined ? undefined : identityToWit(options.identity),
+      options.timeZone ?? hostTimeZone(),
+    );
     let context: BrowserContext;
     context = new BrowserContext({
       raw: rawContext,
@@ -857,9 +868,9 @@ export class BrowserTab {
     return this.raw.userAgent();
   }
 
-  setUserAgent(value?: string): void {
+  setIdentity(value?: Identity): void {
     this.#assertLive();
-    this.raw.setUserAgent(value);
+    this.raw.setIdentity(value === undefined ? undefined : identityToWit(value));
   }
 
   canGoBack(): boolean {

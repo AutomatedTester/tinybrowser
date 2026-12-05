@@ -40,7 +40,9 @@ impl UserAgent {
 
     #[must_use]
     pub fn as_str(&self) -> &str {
-        self.0.to_str().unwrap_or_default()
+        self.0
+            .to_str()
+            .expect("a UserAgent is built from visible ASCII")
     }
 
     pub(crate) fn header(&self) -> &HeaderValue {
@@ -208,6 +210,23 @@ impl Identity {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IdentitySpec {
+    Tinybrowser,
+    Chrome,
+    Custom(UserAgent),
+}
+
+impl From<IdentitySpec> for Identity {
+    fn from(spec: IdentitySpec) -> Self {
+        match spec {
+            IdentitySpec::Tinybrowser => Self::default(),
+            IdentitySpec::Chrome => Self::chrome(),
+            IdentitySpec::Custom(user_agent) => Self::custom(user_agent),
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum InvalidIdentity {
     #[error("an identity needs at least one language")]
@@ -229,17 +248,6 @@ impl ValidIdentity {
     #[must_use]
     pub fn chrome() -> Self {
         Self::try_from(Identity::chrome()).expect("the built-in chrome identity is valid")
-    }
-
-    pub fn parse_spec(spec: &str) -> Result<Self, InvalidIdentity> {
-        if spec.eq_ignore_ascii_case("tinybrowser") {
-            return Ok(Self::default());
-        }
-        if spec.eq_ignore_ascii_case("chrome") {
-            return Ok(Self::chrome());
-        }
-        let user_agent = UserAgent::parse(spec)?;
-        Self::try_from(Identity::custom(user_agent))
     }
 
     #[must_use]
@@ -270,6 +278,14 @@ impl TryFrom<Identity> for ValidIdentity {
             accept_language: accept_language(&identity.languages)?,
             identity,
         })
+    }
+}
+
+impl TryFrom<IdentitySpec> for ValidIdentity {
+    type Error = InvalidIdentity;
+
+    fn try_from(spec: IdentitySpec) -> Result<Self, InvalidIdentity> {
+        Self::try_from(Identity::from(spec))
     }
 }
 
@@ -382,7 +398,8 @@ fn quote(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        Brand, ClientHints, Identity, InvalidIdentity, UserAgent, ValidIdentity, accept_language,
+        Brand, ClientHints, Identity, IdentitySpec, InvalidIdentity, UserAgent, ValidIdentity,
+        accept_language,
     };
     use url::Url;
 
@@ -416,12 +433,12 @@ mod tests {
     }
 
     #[test]
-    fn parse_spec_selects_presets_or_clears_brands_for_custom_ua() {
+    fn identity_specs_select_presets_or_a_custom_user_agent() {
         assert_eq!(
-            ValidIdentity::parse_spec("tinybrowser").expect("tinybrowser preset"),
+            ValidIdentity::try_from(IdentitySpec::Tinybrowser).expect("tinybrowser preset"),
             ValidIdentity::default()
         );
-        let chrome = ValidIdentity::parse_spec("Chrome").expect("chrome preset");
+        let chrome = ValidIdentity::try_from(IdentitySpec::Chrome).expect("chrome preset");
         assert!(chrome.user_agent.as_str().contains("Chrome/152.0.0.0"));
         assert_eq!(chrome.vendor, "Google Inc.");
         assert_eq!(
@@ -429,7 +446,10 @@ mod tests {
             r#""Not_A Brand";v="99", "Chromium";v="152", "Google Chrome";v="152""#
         );
 
-        let custom = ValidIdentity::parse_spec("my-agent/1.0").expect("custom UA");
+        let custom = ValidIdentity::try_from(IdentitySpec::Custom(
+            UserAgent::parse("my-agent/1.0").expect("custom user agent"),
+        ))
+        .expect("custom identity");
         assert_eq!(custom.user_agent.as_str(), "my-agent/1.0");
         assert_eq!(custom.brands, [] as [Brand; 0]);
         assert_eq!(custom.vendor, "");
@@ -438,6 +458,22 @@ mod tests {
             .hints()
             .write(&mut headers, &url("https://example.test/"));
         assert!(headers.get("sec-ch-ua").is_none());
+
+        let literal = ValidIdentity::try_from(IdentitySpec::Custom(
+            UserAgent::parse("Mozilla/5.0 Chrome/1.0").expect("custom user agent"),
+        ))
+        .expect("custom identity");
+        assert_eq!(literal.user_agent.as_str(), "Mozilla/5.0 Chrome/1.0");
+        assert_eq!(
+            literal.brands,
+            [] as [Brand; 0],
+            "a custom string never selects the chrome preset"
+        );
+        assert_eq!(
+            literal.full_version_list,
+            [] as [Brand; 0],
+            "a custom string never selects the chrome preset"
+        );
     }
 
     #[test]

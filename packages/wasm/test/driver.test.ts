@@ -115,7 +115,9 @@ async function createBrowser(
 describe("driver navigation", () => {
   test("pumps a new tab until load", async () => {
     const { browser, module } = await createBrowser();
-    const context = browser.createContext({ userAgent: "test-agent" });
+    const context = browser.createContext({
+      identity: { userAgent: "test-agent" },
+    });
     const tab = context.openTab("http://tinybrowser.invalid/", "");
 
     const result = await tab.goto("https://example.com/");
