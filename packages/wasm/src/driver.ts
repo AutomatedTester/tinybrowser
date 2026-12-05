@@ -6,6 +6,7 @@ import {
   tabStateFromWit,
   tabStateToWit,
 } from "./state.js";
+import { CdpAdapter, CdpSession } from "./cdp.js";
 import { BrowserDisposedError, DomNodeError } from "./types.js";
 import type {
   AxNode,
@@ -17,6 +18,7 @@ import type {
   DomError,
   DomRect,
   EngineExports,
+  EngineProtocol,
   FetchHeader,
   FrameEvent,
   FrameInfo,
@@ -49,6 +51,7 @@ import type {
   UploadFile,
   WaitUntil,
 } from "./types.js";
+import { WebDriverAdapter, WebDriverCore } from "./webdriver.js";
 import { HostBridge } from "./transport.js";
 import type { Transport } from "./transport.js";
 import { createMinimalWasi } from "./wasi.js";
@@ -364,6 +367,45 @@ class OwnerWakeups {
   }
 }
 
+class WakeBus {
+  readonly #listeners = new Set<() => void>();
+
+  listen(listener: () => void): () => void {
+    this.#listeners.add(listener);
+    return () => {
+      this.#listeners.delete(listener);
+    };
+  }
+
+  emit(): void {
+    for (const listener of [...this.#listeners]) listener();
+  }
+}
+
+function requireEngineProtocol(raw: RawEngine): EngineProtocol {
+  const {
+    CdpSession,
+    WebdriverCore,
+    step,
+    cdpVersion,
+    cdpList,
+    cdpProtocol,
+  } = raw;
+  if (
+    CdpSession === undefined ||
+    WebdriverCore === undefined ||
+    step === undefined ||
+    cdpVersion === undefined ||
+    cdpList === undefined ||
+    cdpProtocol === undefined
+  ) {
+    throw new Error(
+      "the WebAssembly engine does not expose the CDP and WebDriver protocol surface",
+    );
+  }
+  return { CdpSession, WebdriverCore, step, cdpVersion, cdpList, cdpProtocol };
+}
+
 function nowMs(): number {
   return typeof performance === "undefined" ? Date.now() : performance.now();
 }
@@ -426,11 +468,14 @@ export class TinyBrowser {
   readonly #root: EngineExports;
   readonly #wakeups: OwnerWakeups;
   readonly #router: PromptRouter;
+  readonly #wake: WakeBus;
   readonly #contexts = new Set<BrowserContext>();
+  readonly #adapters = new Set<{ dispose(): void }>();
   readonly #loadFonts: (() => Promise<readonly Uint8Array[]>) | undefined;
   #fontsLoading: Promise<void> | undefined;
   #fontsLoaded = false;
   #fontFamilyCount = 0;
+  #protocol: EngineProtocol | undefined;
   #disposed = false;
 
   constructor(
@@ -438,6 +483,7 @@ export class TinyBrowser {
     bridge: HostBridge,
     wakeups: OwnerWakeups,
     router: PromptRouter,
+    wake: WakeBus,
     options: TinyBrowserOptions,
   ) {
     this.#root = root;
@@ -445,6 +491,7 @@ export class TinyBrowser {
     this.bridge = bridge;
     this.#wakeups = wakeups;
     this.#router = router;
+    this.#wake = wake;
     this.#loadFonts = options.loadFonts;
     for (const font of options.fonts ?? []) {
       this.#fontFamilyCount += this.raw.registerFont(font);
@@ -488,6 +535,64 @@ export class TinyBrowser {
     return families;
   }
 
+  onWake(listener: () => void): () => void {
+    this.#assertLive();
+    return this.#wake.listen(listener);
+  }
+
+  step(): bigint | null {
+    this.#assertLive();
+    return this.#protocolSurface().step() ?? null;
+  }
+
+  cdpVersion(webSocketHost: string): string {
+    this.#assertLive();
+    return this.#protocolSurface().cdpVersion(webSocketHost);
+  }
+
+  cdpList(webSocketHost: string): string {
+    this.#assertLive();
+    return this.#protocolSurface().cdpList(webSocketHost);
+  }
+
+  cdpProtocol(): string {
+    this.#assertLive();
+    return this.#protocolSurface().cdpProtocol();
+  }
+
+  openCdpSession(targetTab?: bigint): CdpSession {
+    this.#assertLive();
+    const Cdp = this.#protocolSurface().CdpSession;
+    return new CdpSession(new Cdp(targetTab));
+  }
+
+  openWebDriver(wsBaseUrl?: string): WebDriverCore {
+    this.#assertLive();
+    const WebdriverCore = this.#protocolSurface().WebdriverCore;
+    return new WebDriverCore(new WebdriverCore(wsBaseUrl));
+  }
+
+  createCdpAdapter(): CdpAdapter {
+    this.#assertLive();
+    const adapter = new CdpAdapter({
+      engine: this.#protocolSurface(),
+      onWake: (listener) => this.onWake(listener),
+    });
+    this.#adapters.add(adapter);
+    return adapter;
+  }
+
+  createWebDriverAdapter(wsBaseUrl?: string): WebDriverAdapter {
+    this.#assertLive();
+    const WebdriverCore = this.#protocolSurface().WebdriverCore;
+    const adapter = new WebDriverAdapter(
+      new WebdriverCore(wsBaseUrl),
+      { onWake: (listener) => this.onWake(listener) },
+    );
+    this.#adapters.add(adapter);
+    return adapter;
+  }
+
   isDisposed(): boolean {
     return this.#disposed;
   }
@@ -495,6 +600,8 @@ export class TinyBrowser {
   dispose(): void {
     if (this.#disposed) return;
     this.#disposed = true;
+    for (const adapter of [...this.#adapters]) adapter.dispose();
+    this.#adapters.clear();
     this.bridge.cancelAll();
     for (const context of [...this.#contexts]) context.dispose();
     this.#contexts.clear();
@@ -522,6 +629,11 @@ export class TinyBrowser {
 
   #assertLive(): void {
     if (this.#disposed) throw new BrowserDisposedError("TinyBrowser");
+  }
+
+  #protocolSurface(): EngineProtocol {
+    this.#protocol ??= requireEngineProtocol(this.raw);
+    return this.#protocol;
   }
 }
 
@@ -1441,10 +1553,12 @@ export async function createTinyBrowser(
   options: TinyBrowserOptions,
 ): Promise<TinyBrowser> {
   const wakeups = new OwnerWakeups();
+  const wake = new WakeBus();
   const bridge = new HostBridge({
     transport: options.transport,
     onWake: (owner) => {
       wakeups.wake(owner);
+      wake.emit();
       options.onWake?.(owner);
     },
     ...(options.onError === undefined ? {} : { onError: options.onError }),
@@ -1467,5 +1581,5 @@ export async function createTinyBrowser(
 
   const root = await options.instantiate(options.module, imports);
   bridge.bind(root.engine);
-  return new TinyBrowser(root, bridge, wakeups, router, options);
+  return new TinyBrowser(root, bridge, wakeups, router, wake, options);
 }

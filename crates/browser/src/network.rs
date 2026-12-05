@@ -473,6 +473,7 @@ impl TabNetworkHandle {
     ) -> Request {
         let mut request = Request::new(prepared.method, prepared.url.clone());
         request.overrides = self.current_overrides();
+        request.owner = self.tab_id().map(TabId::get);
         dial::apply_navigation_headers(&mut request, &prepared.url);
         if let Some(headers) = prepared.headers {
             for (name, value) in headers {

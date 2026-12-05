@@ -940,6 +940,134 @@ struct WindowRouter<'a> {
     request: RequestId,
 }
 
+enum WindowOpenPlan {
+    Refused,
+    Open(Box<crate::browser::OpenWindowOptions>),
+}
+
+fn plan_window_open(
+    context: &ServiceContext,
+    assignment: &Assignment,
+    url: Option<Url>,
+    target: renderer::TargetName,
+    opener: renderer::OpenerPolicy,
+    source: renderer::NavigationSource,
+    opener_assignment: Option<Arc<Assignment>>,
+) -> Result<WindowOpenPlan, RendererViolation> {
+    if matches!(
+        target,
+        renderer::TargetName::Current | renderer::TargetName::Parent | renderer::TargetName::Top
+    ) || !target.is_canonical()
+    {
+        return Err(RendererViolation);
+    }
+    // https://html.spec.whatwg.org/multipage/browsers.html#sandboxed-auxiliary-navigation-browsing-context-flag
+    let Some(active) = context.tabs.frame_sandbox(assignment.tab, source.frame) else {
+        return Err(RendererViolation);
+    };
+    if active.blocks_auxiliary_navigation() {
+        logging::debug!(
+            target: "browser::tabs",
+            "window.open refused: the browser's sandbox set blocks auxiliary navigation"
+        );
+        return Err(RendererViolation);
+    }
+    let url = match url {
+        Some(url) => {
+            let Some(url) = navigable_popup_url(url) else {
+                return Ok(WindowOpenPlan::Refused);
+            };
+            Some(url)
+        }
+        None => None,
+    };
+    let calling_frame = source.frame;
+    let initiator = window_initiator(&context.tabs, assignment, source, opener)?;
+    // https://html.spec.whatwg.org/multipage/browsers.html#sandbox-propagates-to-auxiliary-browsing-contexts-flag
+    let popup_sandbox = active.auxiliary_flags();
+    Ok(WindowOpenPlan::Open(Box::new(
+        crate::browser::OpenWindowOptions {
+            url,
+            target,
+            source: Some(assignment.tab),
+            source_frame: calling_frame,
+            opener,
+            initiator,
+            popup_sandbox,
+            opener_assignment,
+        },
+    )))
+}
+
+async fn open_browser_window(
+    context: &ServiceContext,
+    assignment: &Assignment,
+    options: Box<crate::browser::OpenWindowOptions>,
+) -> Option<renderer::OpenedWindow> {
+    let window = context
+        .browser
+        .open_window(*options)
+        .await
+        .ok()
+        .map(|opened| renderer::OpenedWindow {
+            id: renderer::WindowId::new(opened.handle.id().get()),
+            local: opened.local,
+        });
+    if let Some(opened) = &window {
+        context.tabs.emit(
+            assignment.tab,
+            crate::actor::TabEvent::WindowOpened(opened.id.get()),
+        );
+    }
+    window
+}
+
+fn sync_window_open(
+    context: &ServiceContext,
+    assignment: &Assignment,
+    url: Option<Url>,
+    target: renderer::TargetName,
+    opener: renderer::OpenerPolicy,
+    source: renderer::NavigationSource,
+) -> Option<ServiceReply> {
+    let plan = plan_window_open(context, assignment, url, target, opener, source, None).ok()?;
+    match plan {
+        WindowOpenPlan::Refused => Some(ServiceReply::Window(None)),
+        WindowOpenPlan::Open(options) => {
+            #[cfg(target_family = "wasm")]
+            {
+                let window =
+                    rt::local::block_on(open_browser_window(context, assignment, options))?;
+                Some(ServiceReply::OpenedWindow(window))
+            }
+            #[cfg(not(target_family = "wasm"))]
+            {
+                let _ = options;
+                Some(ServiceReply::OpenedWindow(None))
+            }
+        }
+    }
+}
+
+fn sync_dial_read(
+    authority: &Assignment,
+    assignment: RendererAssignmentId,
+    id: renderer::StreamId,
+) -> ServiceReply {
+    #[cfg(target_family = "wasm")]
+    {
+        let result = rt::local::block_on(authority.network.read_stream(assignment, id))
+            .unwrap_or(Err(renderer::DialFailure::Connect))
+            .map(|chunk| chunk.map(BodyChunk::new));
+        ServiceReply::StreamChunk(result)
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let _ = (authority, assignment, id);
+        ServiceReply::StreamChunk(Err(renderer::DialFailure::Connect))
+    }
+}
+
 impl WindowRouter<'_> {
     async fn open(
         self,
@@ -953,64 +1081,24 @@ impl WindowRouter<'_> {
             assignment,
             request: id,
         } = self;
-        if matches!(
+        let plan = plan_window_open(
+            context,
+            assignment,
+            url,
             target,
-            renderer::TargetName::Current
-                | renderer::TargetName::Parent
-                | renderer::TargetName::Top
-        ) || !target.is_canonical()
-        {
-            return Err(RendererViolation);
-        }
-        // https://html.spec.whatwg.org/multipage/browsers.html#sandboxed-auxiliary-navigation-browsing-context-flag
-        let Some(active) = context.tabs.frame_sandbox(assignment.tab, source.frame) else {
-            return Err(RendererViolation);
-        };
-        if active.blocks_auxiliary_navigation() {
-            logging::debug!(
-                target: "browser::tabs",
-                "window.open refused: the browser's sandbox set blocks auxiliary navigation"
-            );
-            return Err(RendererViolation);
-        }
-        let url = match url {
-            Some(url) => {
-                let Some(url) = navigable_popup_url(url) else {
-                    return send_reply(&context.responder, id, ServiceReply::Window(None)).await;
-                };
-                Some(url)
+            opener,
+            source,
+            Some(Arc::clone(assignment)),
+        )?;
+        match plan {
+            WindowOpenPlan::Refused => {
+                send_reply(&context.responder, id, ServiceReply::Window(None)).await
             }
-            None => None,
-        };
-        let calling_frame = source.frame;
-        let initiator = window_initiator(&context.tabs, assignment, source, opener)?;
-        // https://html.spec.whatwg.org/multipage/browsers.html#sandbox-propagates-to-auxiliary-browsing-contexts-flag
-        let popup_sandbox = active.auxiliary_flags();
-        let window = context
-            .browser
-            .open_window(crate::browser::OpenWindowOptions {
-                url,
-                target,
-                source: Some(assignment.tab),
-                source_frame: calling_frame,
-                opener,
-                initiator,
-                popup_sandbox,
-                opener_assignment: Some(Arc::clone(assignment)),
-            })
-            .await
-            .ok()
-            .map(|opened| renderer::OpenedWindow {
-                id: renderer::WindowId::new(opened.handle.id().get()),
-                local: opened.local,
-            });
-        if let Some(opened) = &window {
-            context.tabs.emit(
-                assignment.tab,
-                crate::actor::TabEvent::WindowOpened(opened.id.get()),
-            );
+            WindowOpenPlan::Open(options) => {
+                let window = open_browser_window(context, assignment, options).await;
+                send_reply(&context.responder, id, ServiceReply::OpenedWindow(window)).await
+            }
         }
-        send_reply(&context.responder, id, ServiceReply::OpenedWindow(window)).await
     }
 
     async fn navigate(
@@ -1681,9 +1769,9 @@ impl ServiceContext {
                 authority.network.cancel_stream(assignment, id);
                 Some(ServiceReply::Unit)
             }
-            ServiceCall::Network(NetworkCall::DialRead { .. }) => Some(ServiceReply::StreamChunk(
-                Err(renderer::DialFailure::Connect),
-            )),
+            ServiceCall::Network(NetworkCall::DialRead { id }) => {
+                Some(sync_dial_read(&authority, assignment, id))
+            }
             ServiceCall::Network(NetworkCall::Dial(_)) => Some(ServiceReply::Dial(Box::new(Err(
                 renderer::DialFailure::Connect,
             )))),
@@ -1773,22 +1861,14 @@ impl ServiceContext {
                     .map(|tab| renderer::WindowId::new(tab.get())),
             )),
             BrowsingContextCall::WindowMessage { window, message } => {
-                if !self.tabs.allows_message_origin(
-                    assignment.tab,
-                    &assignment.site,
-                    &message.origin,
-                ) {
-                    return None;
-                }
-                let target = TabId::new(window.get());
-                if message_related(self, assignment, target) {
-                    let _queued = self
-                        .tabs
-                        .deliver(target, crate::actor::RemoteWindowMessage { message });
-                }
-                Some(ServiceReply::Unit)
+                self.sync_window_message(assignment, window, message)
             }
-            BrowsingContextCall::WindowOpen { .. } => Some(ServiceReply::OpenedWindow(None)),
+            BrowsingContextCall::WindowOpen {
+                url,
+                target,
+                opener,
+                source,
+            } => sync_window_open(self, assignment, url, target, opener, source),
             BrowsingContextCall::UserPrompt {
                 frame,
                 kind,
@@ -1796,6 +1876,27 @@ impl ServiceContext {
                 default_value,
             } => Some(self.sync_user_prompt(frame, kind, message, default_value)),
         }
+    }
+
+    fn sync_window_message(
+        &self,
+        assignment: &Assignment,
+        window: renderer::WindowId,
+        message: renderer::PostedMessage,
+    ) -> Option<ServiceReply> {
+        if !self
+            .tabs
+            .allows_message_origin(assignment.tab, &assignment.site, &message.origin)
+        {
+            return None;
+        }
+        let target = TabId::new(window.get());
+        if message_related(self, assignment, target) {
+            let _queued = self
+                .tabs
+                .deliver(target, crate::actor::RemoteWindowMessage { message });
+        }
+        Some(ServiceReply::Unit)
     }
 
     fn sync_user_prompt(

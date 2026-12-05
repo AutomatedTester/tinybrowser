@@ -2730,6 +2730,13 @@ impl InspectionCommand {
             Self::StopLoading { reply } => {
                 tab.cancel_dial();
                 tab.nav = None;
+                if tab.renderer.is_some() {
+                    let _result = tab
+                        .renderer_request(RendererCommand::StopLoading {
+                            frame: FrameId::MAIN,
+                        })
+                        .await;
+                }
                 let _result = reply.send(Ok(()));
             }
             Self::Opener { reply } => {

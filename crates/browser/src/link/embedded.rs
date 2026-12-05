@@ -18,8 +18,8 @@ use crate::wire::{
     ServiceReply, ToRenderer,
 };
 
-// https://html.spec.whatwg.org/multipage/webappapis.html#integration-with-the-javascript-agent-cluster-construct — the embedded renderer shares the caller's one agent cluster, so one carrier drives one session.
-const EMBEDDED_RENDERER_LIMIT: usize = 1;
+// https://html.spec.whatwg.org/multipage/webappapis.html#integration-with-the-javascript-agent-cluster-construct — embedded sessions share one agent cluster and event loop, so the cap is fixed rather than memory-derived.
+const EMBEDDED_RENDERER_LIMIT: usize = 8;
 
 pub struct EmbeddedCarrier {
     prompt_handler: Option<Arc<PromptHandler>>,

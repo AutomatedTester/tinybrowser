@@ -25,28 +25,16 @@ import type {
   ServeProtocolOptions,
   WebSocketPeerOptions,
 } from "./node-protocol.ts";
+import type { CdpCoreAdapter } from "./protocol.ts";
+import type { TinyBrowser } from "./driver.ts";
 
 export type {
   ServeProtocolOptions,
   WebSocketPeerOptions,
 } from "./node-protocol.ts";
+export type { CdpCoreAdapter, CdpOutboundMessage } from "./protocol.ts";
 
-export interface CdpOutboundMessage {
-  readonly sessionId: string;
-  readonly text: string;
-}
-
-export interface CdpCoreAdapter {
-  openSession(target?: string): string | null;
-  closeSession(sessionId: string): void;
-  handleMessage(sessionId: string, text: string): void;
-  takeOutbound(): readonly CdpOutboundMessage[];
-  nextDeadline(): number | null;
-  step(): void;
-  httpVersion(webSocketHost: string): unknown;
-  httpList(webSocketHost: string): readonly unknown[];
-  httpProtocol(): unknown;
-}
+export type CdpServeTarget = CdpCoreAdapter | TinyBrowser;
 
 export interface CdpServerHandle {
   readonly url: string;
@@ -87,9 +75,10 @@ function isGetOrHead(request: IncomingMessage): boolean {
 }
 
 export async function serveCdp(
-  core: CdpCoreAdapter,
+  target: CdpServeTarget,
   options: ServeProtocolOptions = {},
 ): Promise<CdpServerHandle> {
+  const core = "openSession" in target ? target : target.createCdpAdapter();
   const resolved = resolveServeOptions(options);
   const peerOptions: WebSocketPeerOptions = {
     maxFrameBytes: resolved.maxFrameBytes,
@@ -140,6 +129,8 @@ export async function serveCdp(
     flush();
     schedule();
   };
+
+  const unsubscribe = core.onWake?.(pump);
 
   const openPeer = (
     socket: Socket,
@@ -331,6 +322,7 @@ export async function serveCdp(
   const close = (): Promise<void> => {
     if (closePromise !== null) return closePromise;
     closing = true;
+    void unsubscribe?.();
     if (timer !== null) {
       clearTimeout(timer);
       timer = null;
@@ -339,6 +331,7 @@ export async function serveCdp(
     peers.clear();
     for (const socket of sockets) socket.destroy();
     sockets.clear();
+    core.dispose?.();
     closePromise = new Promise<void>((resolve) => {
       server.close(() => resolve());
       server.closeAllConnections();

@@ -286,7 +286,7 @@ impl GuestTab for Tab {
     }
 
     fn add_binding(&self, name: String) {
-        let _ = runtime::drive_sync(self.handle.add_binding(&name, false));
+        let _ = runtime::drive_sync(self.handle.add_binding(&name, true));
     }
 
     fn eval(&self, source: String) -> Result<String, String> {

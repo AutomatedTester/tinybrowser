@@ -11,6 +11,7 @@ export type {
   DomError,
   DomRect,
   EngineExports,
+  EngineProtocol,
   FetchError,
   FetchHeader,
   FetchOutcome,
@@ -36,6 +37,8 @@ export type {
   PromptKind,
   PromptOutcome,
   PromptRequest,
+  RawCdpSession,
+  RawCdpSessionConstructor,
   RawContext,
   RawContextConstructor,
   RawEngine,
@@ -47,6 +50,11 @@ export type {
   RawScreenshotRequest,
   RawTab,
   RawTabConstructor,
+  RawWebDriverClassicResult,
+  RawWebDriverCore,
+  RawWebDriverCoreConstructor,
+  RawWebDriverHttpReply,
+  RawWebDriverOutbound,
   RawWheelEvent,
   RenderedFrame,
   SameSitePolicy,
@@ -64,6 +72,10 @@ export type {
   TabState,
   UploadFile,
   WaitUntil,
+  WebDriverClassicPending,
+  WebDriverClassicReply,
+  WebDriverClassicResult,
+  WebDriverCoreOutbound,
   WheelEventPayload,
   WitCookie,
   WitHistoryEntry,
@@ -117,6 +129,24 @@ export type {
   HostBridgeOptions,
   Transport,
 } from "./transport.js";
+
+export { CdpAdapter, CdpSession } from "./cdp.js";
+export type { CdpAdapterHost } from "./cdp.js";
+export { WebDriverAdapter, WebDriverCore } from "./webdriver.js";
+export type { WebDriverAdapterHost } from "./webdriver.js";
+export type {
+  CdpCoreAdapter,
+  CdpOutboundMessage,
+  WakeSource,
+  WebDriverBidiClose,
+  WebDriverBidiOutbound,
+  WebDriverCoreAdapter,
+  WebDriverHttpOutbound,
+  WebDriverHttpPending,
+  WebDriverHttpReply,
+  WebDriverHttpResult,
+  WebDriverOutbound,
+} from "./protocol.js";
 
 export { createMinimalWasi, WASI_IMPORT_NAMES, WasiExitError } from "./wasi.js";
 export type { MinimalWasiOptions, WasiImports } from "./wasi.js";

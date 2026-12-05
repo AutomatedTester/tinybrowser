@@ -520,7 +520,7 @@ describe("live Wasm integration", () => {
 
         expect(savedTab.history).toContainEqual({
           tag: "remote",
-          val: loginUrl,
+          val: `${live.baseUrl}${APP_PATH}`,
         });
         expect(savedTab.historyIndex).toBe(savedTab.history.length - 1);
 
@@ -798,7 +798,6 @@ describe("live Wasm integration", () => {
         const owner = tab.owner();
         expect(browser.bridge.inFlightFor(owner)).toBe(1);
 
-        const owner = tab.owner();
         tab.dispose();
         expect(browser.bridge.inFlightFor(owner)).toBe(0);
       } finally {

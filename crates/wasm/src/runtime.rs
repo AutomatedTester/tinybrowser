@@ -43,14 +43,18 @@ fn open_browser() -> Result<Browser, String> {
     let factory: TransportFactory =
         Arc::new(move |_options: &net::AgentOptions| Arc::clone(&transport) as Arc<dyn Transport>);
     let prompt: Arc<browser::PromptHandler> = Arc::new(|request| host_prompt(&request));
-    Browser::new(BrowserOptions {
+    let browser = Browser::new(BrowserOptions {
         profile: Profile::default(),
         persistence: ProfilePersistence::Memory,
         network: net::AgentOptions::default(),
         transport: factory,
         carrier: Arc::new(EmbeddedCarrier::new().with_prompt_handler(prompt)),
     })
-    .map_err(|error| error.to_string())
+    .map_err(|error| error.to_string())?;
+    drive_sync(browser.handle().ensure_renderer_ready())
+        .map_err(|_| "the renderer did not settle without host input".to_owned())?
+        .map_err(|error| error.to_string())?;
+    Ok(browser)
 }
 
 pub(crate) fn handle() -> Result<BrowserHandle, String> {

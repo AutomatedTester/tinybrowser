@@ -26,59 +26,25 @@ import type {
   ServeProtocolOptions,
   WebSocketPeerOptions,
 } from "./node-protocol.ts";
+import type { WebDriverCoreAdapter } from "./protocol.ts";
+import type { TinyBrowser } from "./driver.ts";
 
 export type {
   ServeProtocolOptions,
   WebSocketPeerOptions,
 } from "./node-protocol.ts";
+export type {
+  WebDriverBidiClose,
+  WebDriverBidiOutbound,
+  WebDriverCoreAdapter,
+  WebDriverHttpOutbound,
+  WebDriverHttpPending,
+  WebDriverHttpReply,
+  WebDriverHttpResult,
+  WebDriverOutbound,
+} from "./protocol.ts";
 
-const NO_CACHE: Readonly<Record<string, string>> = {
-  "Cache-Control": "no-cache",
-};
-
-export interface WebDriverHttpReply {
-  readonly tag: "reply";
-  readonly status: number;
-  readonly body: unknown;
-}
-
-export interface WebDriverHttpPending {
-  readonly tag: "pending";
-  readonly requestId: string;
-}
-
-export type WebDriverHttpResult =
-  | WebDriverHttpReply
-  | WebDriverHttpPending;
-
-export interface WebDriverHttpOutbound {
-  readonly tag: "http";
-  readonly requestId: string;
-  readonly status: number;
-  readonly body: unknown;
-}
-
-export interface WebDriverBidiOutbound {
-  readonly tag: "bidi";
-  readonly connectionId: string;
-  readonly text: string;
-}
-
-export type WebDriverOutbound =
-  | WebDriverHttpOutbound
-  | WebDriverBidiOutbound;
-
-export interface WebDriverCoreAdapter {
-  handleHttp(method: string, path: string, body: string): WebDriverHttpResult;
-  handleBidi(connectionId: string, text: string): void;
-  openBidi(initialSession?: string): string;
-  closeBidi(connectionId: string): void;
-  hasSession(sessionId: string): boolean;
-  shutdownRequested(): boolean;
-  takeOutbound(): readonly WebDriverOutbound[];
-  nextDeadline(): number | null;
-  step(): void;
-}
+export type WebDriverServeTarget = WebDriverCoreAdapter | TinyBrowser;
 
 export interface WebDriverServerHandle {
   readonly url: string;
@@ -109,8 +75,12 @@ function isBodyMethod(method: string): boolean {
   return method === "POST" || method === "PUT" || method === "PATCH";
 }
 
+const NO_CACHE: Readonly<Record<string, string>> = {
+  "Cache-Control": "no-cache",
+};
+
 export async function serveWebDriver(
-  core: WebDriverCoreAdapter,
+  target: WebDriverServeTarget,
   options: ServeProtocolOptions = {},
 ): Promise<WebDriverServerHandle> {
   const resolved = resolveServeOptions(options);
@@ -124,6 +94,43 @@ export async function serveWebDriver(
   let timer: ReturnType<typeof setTimeout> | null = null;
   let closing = false;
   let closePromise: Promise<void> | null = null;
+  let unsubscribe: (() => void) | undefined;
+
+  const server = createServer();
+
+  await new Promise<void>((resolve, reject) => {
+    const onError = (error: Error): void => {
+      server.close();
+      reject(error);
+    };
+    server.once("error", onError);
+    server.listen(resolved.port, resolved.hostname, () => {
+      server.off("error", onError);
+      resolve();
+    });
+  });
+
+  const address = server.address();
+  if (address === null || typeof address === "string") {
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve());
+    });
+    throw new Error("serveWebDriver failed to read the bound address");
+  }
+  const bound = address as AddressInfo;
+  const authority = formatAuthority(bound.address, bound.port);
+  let core: WebDriverCoreAdapter;
+  try {
+    core =
+      "handleHttp" in target
+        ? target
+        : target.createWebDriverAdapter(`ws://${authority}`);
+  } catch (error) {
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve());
+    });
+    throw error;
+  }
 
   const flush = (): void => {
     for (const message of core.takeOutbound()) {
@@ -142,8 +149,38 @@ export async function serveWebDriver(
         }
         continue;
       }
+      if (message.tag === "bidi-close") {
+        const peer = peers.get(message.connectionId);
+        if (peer !== undefined) {
+          peers.delete(message.connectionId);
+          peer.sendClose(1000);
+        }
+        continue;
+      }
       peers.get(message.connectionId)?.sendText(message.text);
     }
+  };
+
+  const close = (): Promise<void> => {
+    if (closePromise !== null) return closePromise;
+    closing = true;
+    void unsubscribe?.();
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    for (const peer of peers.values()) peer.terminate();
+    peers.clear();
+    for (const socket of sockets) socket.destroy();
+    sockets.clear();
+    for (const response of pending.values()) response.destroy();
+    pending.clear();
+    core.dispose?.();
+    closePromise = new Promise<void>((resolve) => {
+      server.close(() => resolve());
+      server.closeAllConnections();
+    });
+    return closePromise;
   };
 
   const schedule = (): void => {
@@ -173,6 +210,8 @@ export async function serveWebDriver(
     if (core.shutdownRequested()) void close();
   };
 
+  unsubscribe = core.onWake?.(pump);
+
   const openPeer = (
     socket: Socket,
     head: Buffer,
@@ -186,7 +225,7 @@ export async function serveWebDriver(
       },
       onClose: () => {
         peers.delete(connectionId);
-        core.closeBidi(connectionId);
+        if (!closing) core.closeBidi(connectionId);
         schedule();
       },
     });
@@ -310,7 +349,7 @@ export async function serveWebDriver(
     }
   };
 
-  const server = createServer((request, response) => {
+  server.on("request", (request, response) => {
     handleRequest(request, response).catch(() => {
       if (!response.headersSent) {
         sendJson(
@@ -367,48 +406,6 @@ export async function serveWebDriver(
       refuseTextSocket(socket, 500, "internal server error", NO_CACHE);
     }
   });
-
-  await new Promise<void>((resolve, reject) => {
-    const onError = (error: Error): void => {
-      server.close();
-      reject(error);
-    };
-    server.once("error", onError);
-    server.listen(resolved.port, resolved.hostname, () => {
-      server.off("error", onError);
-      resolve();
-    });
-  });
-
-  const address = server.address();
-  if (address === null || typeof address === "string") {
-    await new Promise<void>((resolve) => {
-      server.close(() => resolve());
-    });
-    throw new Error("serveWebDriver failed to read the bound address");
-  }
-  const bound = address as AddressInfo;
-  const authority = formatAuthority(bound.address, bound.port);
-
-  const close = (): Promise<void> => {
-    if (closePromise !== null) return closePromise;
-    closing = true;
-    if (timer !== null) {
-      clearTimeout(timer);
-      timer = null;
-    }
-    for (const peer of peers.values()) peer.terminate();
-    peers.clear();
-    for (const socket of sockets) socket.destroy();
-    sockets.clear();
-    for (const response of pending.values()) response.destroy();
-    pending.clear();
-    closePromise = new Promise<void>((resolve) => {
-      server.close(() => resolve());
-      server.closeAllConnections();
-    });
-    return closePromise;
-  };
 
   return {
     url: `http://${authority}`,

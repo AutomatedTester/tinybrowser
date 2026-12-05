@@ -76,6 +76,10 @@ pub enum Command {
         frame: FrameId,
         history: renderer::HistorySnapshot,
     },
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#stop-document-loading
+    StopLoading {
+        frame: FrameId,
+    },
     AddInitScript {
         id: u64,
         source: String,

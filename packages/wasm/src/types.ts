@@ -455,11 +455,91 @@ export interface RawTabConstructor {
   new (url: string, html: string): RawTab;
 }
 
+export interface RawCdpSession extends Partial<Disposable> {
+  handleMessage(text: string): void;
+  takeOutbound(): string[];
+  nextDeadline(): bigint | undefined;
+  step(): bigint | undefined;
+}
+
+export interface RawCdpSessionConstructor {
+  new (targetTab?: bigint): RawCdpSession;
+}
+
+export interface RawWebDriverHttpReply {
+  status: number;
+  body: string;
+}
+
+export type RawWebDriverClassicResult =
+  | { tag: "immediate"; val: RawWebDriverHttpReply }
+  | { tag: "pending"; val: bigint };
+
+export type RawWebDriverOutbound =
+  | { tag: "http"; val: [bigint, number, string] }
+  | { tag: "bidi"; val: [bigint, string] }
+  | { tag: "bidi-close"; val: bigint };
+
+export interface RawWebDriverCore extends Partial<Disposable> {
+  handleClassic(
+    method: string,
+    path: string,
+    body: string,
+  ): RawWebDriverClassicResult;
+  hasSession(sessionId: string): boolean;
+  openBidi(sessionId?: string): bigint;
+  closeBidi(connectionId: bigint): void;
+  handleBidi(connectionId: bigint, text: string): void;
+  takeOutbound(): RawWebDriverOutbound[];
+  shutdownRequested(): boolean;
+  nextDeadline(): bigint | undefined;
+  step(): bigint | undefined;
+}
+
+export interface RawWebDriverCoreConstructor {
+  new (wsBaseUrl?: string): RawWebDriverCore;
+}
+
+export interface WebDriverClassicReply {
+  tag: "immediate";
+  status: number;
+  body: string;
+}
+
+export interface WebDriverClassicPending {
+  tag: "pending";
+  id: bigint;
+}
+
+export type WebDriverClassicResult =
+  | WebDriverClassicReply
+  | WebDriverClassicPending;
+
+export interface EngineProtocol {
+  CdpSession: RawCdpSessionConstructor;
+  WebdriverCore: RawWebDriverCoreConstructor;
+  step(): bigint | undefined;
+  cdpVersion(wsHost: string): string;
+  cdpList(wsHost: string): string;
+  cdpProtocol(): string;
+}
+
+export type WebDriverCoreOutbound =
+  | { tag: "http"; requestId: bigint; status: number; body: string }
+  | { tag: "bidi"; connectionId: bigint; text: string }
+  | { tag: "bidi-close"; connectionId: bigint };
+
 export interface RawEngine {
   Context: RawContextConstructor;
   Tab?: RawTabConstructor;
+  CdpSession?: RawCdpSessionConstructor;
+  WebdriverCore?: RawWebDriverCoreConstructor;
   registerFont(data: Uint8Array): number;
   completeFetch(id: bigint, outcome: FetchOutcome): boolean;
+  step?: () => bigint | undefined;
+  cdpVersion?: (wsHost: string) => string;
+  cdpList?: (wsHost: string) => string;
+  cdpProtocol?: () => string;
 }
 
 export interface EngineExports {

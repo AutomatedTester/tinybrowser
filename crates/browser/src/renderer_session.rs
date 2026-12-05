@@ -712,7 +712,8 @@ impl Session {
                 | Command::HistoryTraverse { .. }
                 | Command::HistoryTraverseFrame { .. }
                 | Command::HistoryEvicted { .. }
-                | Command::SetHistory { .. } => {
+                | Command::SetHistory { .. }
+                | Command::StopLoading { .. } => {
                     Reply::Unit(Err(stream_error("unknown assignment")))
                 }
             };
@@ -1089,6 +1090,8 @@ fn handle_command(engine: &mut Engine, command: Command) -> Handled {
             engine.set_history(frame, &history);
             Handled::Reply(Reply::Unit(Ok(())))
         }
+        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#stop-document-loading
+        Command::StopLoading { frame } => Handled::Reply(Reply::Unit(engine.stop_loading(frame))),
     }
 }
 

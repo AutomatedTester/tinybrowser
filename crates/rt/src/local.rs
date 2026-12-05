@@ -352,9 +352,36 @@ pub fn run_ready(budget: Duration) -> bool {
 }
 
 #[must_use]
+pub fn block_on<F: Future>(future: F) -> Option<F::Output> {
+    const MAX_ROUNDS: usize = 1024;
+    let mut future = std::pin::pin!(future);
+    let mut context = Context::from_waker(Waker::noop());
+    for _ in 0..MAX_ROUNDS {
+        if let Poll::Ready(output) = future.as_mut().poll(&mut context) {
+            return Some(output);
+        }
+        if !run_ready(Duration::from_millis(5)) {
+            return None;
+        }
+    }
+    None
+}
+
+#[must_use]
 pub fn next_deadline() -> Option<Instant> {
     let executor = current_executor();
     let mut state = lock(&executor);
+    let runnable = state.ready.iter().copied().any(|id| {
+        TASKS.with(|tasks| {
+            tasks
+                .borrow()
+                .get(&id)
+                .is_some_and(|task| !task.abort.load(Ordering::SeqCst))
+        })
+    });
+    if runnable {
+        return Some(Instant::now());
+    }
     loop {
         let cancelled = match state.timers.peek() {
             Some(Reverse(timer)) => timer.cancelled.load(Ordering::SeqCst),
@@ -586,5 +613,32 @@ mod tests {
         };
         assert!(super::run_ready(Duration::from_millis(100)));
         assert_eq!(polls.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn block_on_settles_a_future_from_another_task() {
+        reset();
+        let done = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&done);
+        let _handle = super::spawn(async move {
+            flag.store(true, Ordering::SeqCst);
+        });
+        let value = super::block_on(poll_fn(|_| {
+            if done.load(Ordering::SeqCst) {
+                Poll::Ready(7)
+            } else {
+                Poll::Pending
+            }
+        }));
+        assert_eq!(value, Some(7));
+    }
+
+    #[test]
+    fn next_deadline_reports_a_ready_task() {
+        reset();
+        let _handle = super::spawn(async { std::future::pending::<()>().await });
+        assert!(super::next_deadline().is_some_and(|deadline| deadline <= Instant::now()));
+        assert!(super::run_ready(Duration::from_millis(10)));
+        assert_eq!(super::next_deadline(), None);
     }
 }
