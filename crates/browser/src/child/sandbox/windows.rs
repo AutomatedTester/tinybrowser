@@ -50,7 +50,7 @@ mod ffi {
     impl ProcessJob {
         pub(crate) fn assign(
             process_handle: *mut c_void,
-            sandbox: super::super::RendererSandbox,
+            sandbox: crate::sandbox::RendererSandbox,
         ) -> io::Result<Self> {
             // SAFETY: Null security attributes and name create an anonymous job owned by the browser parent.
             let job = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
@@ -62,13 +62,13 @@ mod ffi {
             // SAFETY: Zero-initialized POD Win32 struct with explicit limit flags.
             let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
             limits.BasicLimitInformation.LimitFlags = match sandbox {
-                super::super::RendererSandbox::Enabled => {
+                crate::sandbox::RendererSandbox::Enabled => {
                     limits.BasicLimitInformation.ActiveProcessLimit = 1;
                     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
                         | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
                         | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION
                 }
-                super::super::RendererSandbox::Disabled => JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                crate::sandbox::RendererSandbox::Disabled => JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
             };
             // SAFETY: `guard.0` is a valid job handle and `limits` matches `JobObjectExtendedLimitInformation`.
             let ok = unsafe {
@@ -83,7 +83,7 @@ mod ffi {
                 return Err(io::Error::last_os_error());
             }
 
-            if sandbox == super::super::RendererSandbox::Enabled {
+            if sandbox == crate::sandbox::RendererSandbox::Enabled {
                 let ui = JOBOBJECT_BASIC_UI_RESTRICTIONS {
                     UIRestrictionsClass: JOB_OBJECT_UILIMIT_DESKTOP
                         | JOB_OBJECT_UILIMIT_DISPLAYSETTINGS
@@ -280,7 +280,7 @@ mod tests {
             .expect("spawn sandbox child");
         let _job = ProcessJob::assign(
             child.as_raw_handle(),
-            super::super::RendererSandbox::Enabled,
+            crate::sandbox::RendererSandbox::Enabled,
         )
         .expect("assign child to parent job");
         let status = child.wait().expect("wait sandbox child");
