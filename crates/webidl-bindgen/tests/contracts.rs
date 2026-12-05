@@ -528,11 +528,11 @@ fn mixin_implementations_install_on_includers() {
         );
     }
     assert!(
-        !source.contains("INSTALL_Nodes"),
+        !source.contains("INSTALL_NODES"),
         "mixin must not install on itself"
     );
     assert!(
-        !source.contains("INSTALL_Ghost"),
+        !source.contains("INSTALL_GHOST"),
         "mixin must not install on unimplemented includers"
     );
 }
