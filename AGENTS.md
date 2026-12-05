@@ -1,6 +1,6 @@
 # Tinybrowser
 
-We are building the smallest, lightest, and fastest headless browser for AI agents.
+We are building the smallest, lightest, and fastest embeddable browser.
 Maximize web spec conformance per byte.
 
 - WHATWG specs are ground truth. Start every implementation and review from the spec. Follow exact algorithm order and cite the spec URL (`// https://...` or `/// <https://...>`) at the implementation site.

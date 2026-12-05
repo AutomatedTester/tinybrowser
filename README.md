@@ -1,6 +1,6 @@
 # tinybrowser
 
-A headless browser for AI agents in one small Rust binary.
+A pretty tiny browser you can embed anywhere.
 
 It speaks the Chrome DevTools Protocol and W3C WebDriver (Classic and BiDi), so
 Playwright and Selenium can drive it. It also compiles to WebAssembly, which is
@@ -19,6 +19,14 @@ tinybrowser is experimental:
 Full documentation: <https://tinybrowser.ericc.ch/#documentation>
 
 ## Install
+
+WebAssembly SDK:
+
+```sh
+npm install @tinybrowser/wasm
+# or
+bun add @tinybrowser/wasm
+```
 
 macOS and Linux:
 
@@ -42,43 +50,8 @@ npx tinybrowser daemon start
 npm install -g tinybrowser
 ```
 
-WebAssembly SDK:
-
-```sh
-npm install @tinybrowser/wasm
-# or
-bun add @tinybrowser/wasm
-```
-
 Archives for every platform are on
 [GitHub Releases](https://github.com/tinybrowser-dev/tinybrowser/releases).
-
-## Daemon
-
-Start the daemon. It prints its endpoint as JSON:
-
-```sh
-tinybrowser daemon start
-# {"profile":"default","pid":12345,"host":"127.0.0.1","port":41234,"url":"http://127.0.0.1:41234"}
-
-tinybrowser daemon status
-tinybrowser daemon stop
-```
-
-To connect Playwright over CDP, pass the printed URL to
-`chromium.connectOverCDP`:
-
-```js
-import { chromium } from "playwright-core"
-
-const browser = await chromium.connectOverCDP("http://127.0.0.1:41234")
-const page = browser.contexts()[0].pages()[0]
-await page.goto("https://example.com")
-console.log(await page.title())
-```
-
-For WebDriver Classic, send `POST /session` to the same port. For BiDi, connect
-to `ws://127.0.0.1:<port>/session`.
 
 ## WebAssembly
 
@@ -112,6 +85,33 @@ browser.dispose()
 The `waitUntil` modes and the full API are in
 [packages/wasm/README.md](packages/wasm/README.md) and on the
 [website](https://tinybrowser.ericc.ch/#documentation).
+
+## Daemon
+
+Start the daemon. It prints its endpoint as JSON:
+
+```sh
+tinybrowser daemon start
+# {"profile":"default","pid":12345,"host":"127.0.0.1","port":41234,"url":"http://127.0.0.1:41234"}
+
+tinybrowser daemon status
+tinybrowser daemon stop
+```
+
+To connect Playwright over CDP, pass the printed URL to
+`chromium.connectOverCDP`:
+
+```js
+import { chromium } from "playwright-core"
+
+const browser = await chromium.connectOverCDP("http://127.0.0.1:41234")
+const page = browser.contexts()[0].pages()[0]
+await page.goto("https://example.com")
+console.log(await page.title())
+```
+
+For WebDriver Classic, send `POST /session` to the same port. For BiDi, connect
+to `ws://127.0.0.1:<port>/session`.
 
 ## Source reference
 

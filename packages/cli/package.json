@@ -1,7 +1,7 @@
 {
   "name": "tinybrowser",
   "version": "0.0.16",
-  "description": "tinybrowser native headless browser CLI",
+  "description": "Tiny headless browser binary for Playwright, CDP, and WebDriver.",
   "license": "MIT",
   "publishConfig": {
     "access": "public"

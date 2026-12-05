@@ -14,7 +14,7 @@ interface Props {
 const sizeMb = await binarySizeMb()
 const {
   title,
-  description = `An experimental headless browser for AI agents in a single ~${sizeMb} MB Rust binary.`,
+  description = `A pretty tiny browser you can embed anywhere: ~${sizeMb} MB, runs as WebAssembly or a native binary.`,
 } = Astro.props
 
 const canonical = new URL(Astro.url.pathname, Astro.site)

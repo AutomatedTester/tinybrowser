@@ -1,5 +1,6 @@
 ---
 import AgentReviews from "@/components/AgentReviews.astro"
+import CodeBlock from "@/components/CodeBlock.astro"
 import { DemoApp } from "@/demo/DemoApp"
 import { CORE_WASM_URL } from "@/demo/wasm-assets"
 import Base from "@/layouts/Base.astro"
@@ -113,26 +114,23 @@ const wasmApi = [
   ["browser.dispose()", "Closes contexts, tabs, and the engine."],
 ]
 
-const agentPrompt = `Install tinybrowser and set it up for browser automation:
+const agentPrompt = `Install tinybrowser, a pretty tiny browser you can embed anywhere:
 
-1. Install the binary:
+1. To embed it (Cloudflare Workers, Node, Bun, or a web page), use the WebAssembly build:
+   - \`npm install @tinybrowser/wasm\` (or \`bun add @tinybrowser/wasm\`)
+   - Read ${wasmDocs} and pick the loader that matches your runtime (Node, Bun, browser, or Workers).
+2. To drive it with Playwright, Selenium, CDP, or WebDriver, install the native binary:
    - npm (no global install): npx tinybrowser --help
    - macOS / Linux: ${unixCmd}
    - Windows (PowerShell): ${winCmd}
    - Ensure the install directory (~/.local/bin, %LOCALAPPDATA%\\tinybrowser\\bin, or $PREFIX/bin on Termux) is on PATH, then run \`tinybrowser --help\`, \`tinybrowser daemon --help\`, and \`tinybrowser daemon start --help\` to inspect all commands, endpoints, flags, and paths.
-2. Start the browser daemon once per profile (stays open across tabs and commands; serves both CDP and W3C WebDriver on one loopback port):
-   - \`tinybrowser daemon start\` (or \`tinybrowser daemon start --port 4444\`)
-     Waits until the server is bound and a renderer is verified ready, then prints \`{"profile","pid","host","port","url"}\` on stdout.
+   - Start the browser daemon once per profile with \`tinybrowser daemon start\` (or \`tinybrowser daemon start --port 4444\`). It stays open across tabs and commands and serves both CDP and W3C WebDriver on one loopback port. It waits until the server is bound and a renderer is verified ready, then prints \`{"profile","pid","host","port","url"}\` on stdout.
    - Check or stop explicitly with \`tinybrowser daemon status\` and \`tinybrowser daemon stop\` (use \`tinybrowser daemon serve\` for foreground/supervisor mode).
-3. Connect over CDP (\`chromium.connectOverCDP("http://127.0.0.1:<port>")\`, using \`browser.contexts()[0].pages()[0]\`) or W3C WebDriver (\`POST http://127.0.0.1:<port>/session\`).
-4. For the WebAssembly build instead of the native binary: \`npm install @tinybrowser/wasm\`, then read ${wasmDocs}.
-5. Treat the source as ground truth. The documentation source pointers (${docsUrl}) map every topic to its file: \`crates/wasm/wit/browser.wit\` for the WIT interface, \`packages/wasm/README.md\` for the loaders and storage state, and \`tinybrowser --help\` for flags and paths.`
+   - Connect over CDP (\`chromium.connectOverCDP("http://127.0.0.1:<port>")\`, using \`browser.contexts()[0].pages()[0]\`) or W3C WebDriver (\`POST http://127.0.0.1:<port>/session\`).
+3. Treat the source as ground truth. The documentation source pointers (${docsUrl}) map every topic to its file: \`crates/wasm/wit/browser.wit\` for the WIT interface, \`packages/wasm/README.md\` for the loaders and storage state, and \`tinybrowser --help\` for flags and paths.`
 ---
 
-<Base
-  title="tinybrowser"
-  description={`A headless web browser for AI agents and automated tools in a single ~${sizeMb} MB Rust binary.`}
->
+<Base title="tinybrowser">
   <Fragment slot="head">
     <link rel="preload" as="fetch" type="application/wasm" href={CORE_WASM_URL} crossorigin />
   </Fragment>
@@ -149,7 +147,7 @@ const agentPrompt = `Install tinybrowser and set it up for browser automation:
 
   <section class="hook-section">
     <p class="hook">
-      tinybrowser is an experimental headless browser in a single ~{sizeMb} MB Rust binary.
+      tinybrowser is an experimental browser you can embed anywhere.
       {wptSubtests !== null && wptFiles !== null ? (
         <>
           {" "}
@@ -164,9 +162,9 @@ const agentPrompt = `Install tinybrowser and set it up for browser automation:
       )}
     </p>
     <p class="hook">
-      It speaks Chrome DevTools Protocol and W3C WebDriver (Classic + BiDi), so Playwright and
-      Selenium *should* work. It also compiles to WebAssembly, which is how the
-      <a href="#demo">demo above</a> runs right inside your browser.
+      It compiles to WebAssembly, so it runs in Cloudflare Workers, Node, Bun, and browsers. There's
+      also a ~{sizeMb} MB native binary that speaks Chrome DevTools Protocol and W3C WebDriver
+      (Classic + BiDi), so Playwright and Selenium *should* work.
     </p>
     <p class="hook-note">
       WEE WOO: still very experimental. Not all Web APIs are implemented yet (check the
@@ -191,33 +189,33 @@ const agentPrompt = `Install tinybrowser and set it up for browser automation:
       </details>
       <div>
         <div class="install-head">
+          <span class="install-label">WebAssembly SDK</span>
+          <button type="button" class="copy-btn" data-copy={wasmInstallCmd} data-label="Copy">
+            Copy
+          </button>
+        </div>
+        <CodeBlock code={wasmInstallCmd} lang="bash" />
+      </div>
+      <div>
+        <div class="install-head">
           <span class="install-label">macOS and Linux</span>
           <button type="button" class="copy-btn" data-copy={unixCmd} data-label="Copy">Copy</button>
         </div>
-        <pre class="code-block"><code>{unixCmd}</code></pre>
+        <CodeBlock code={unixCmd} lang="bash" />
       </div>
       <div>
         <div class="install-head">
           <span class="install-label">Windows (PowerShell)</span>
           <button type="button" class="copy-btn" data-copy={winCmd} data-label="Copy">Copy</button>
         </div>
-        <pre class="code-block"><code>{winCmd}</code></pre>
+        <CodeBlock code={winCmd} lang="powershell" />
       </div>
       <div>
         <div class="install-head">
           <span class="install-label">npm</span>
           <button type="button" class="copy-btn" data-copy={npmCmd} data-label="Copy">Copy</button>
         </div>
-        <pre class="code-block"><code>{npmCmd}</code></pre>
-      </div>
-      <div>
-        <div class="install-head">
-          <span class="install-label">WebAssembly SDK</span>
-          <button type="button" class="copy-btn" data-copy={wasmInstallCmd} data-label="Copy">
-            Copy
-          </button>
-        </div>
-        <pre class="code-block"><code>{wasmInstallCmd}</code></pre>
+        <CodeBlock code={npmCmd} lang="bash" />
       </div>
     </div>
 
@@ -232,25 +230,6 @@ const agentPrompt = `Install tinybrowser and set it up for browser automation:
 
   <section class="section docs" id="documentation">
     <h2>Documentation</h2>
-    <h3>Daemon</h3>
-    <div class="install-head">
-      <span class="install-label">Start the daemon</span>
-      <button type="button" class="copy-btn" data-copy={startCmd} data-label="Copy">Copy</button>
-    </div>
-    <pre class="code-block"><code>{startCmd}</code></pre>
-    <p>
-      To connect Playwright over CDP, pass the printed URL to <code>chromium.connectOverCDP</code>.
-    </p>
-    <div class="install-head">
-      <span class="install-label">Connect over CDP</span>
-      <button type="button" class="copy-btn" data-copy={cdpCmd} data-label="Copy">Copy</button>
-    </div>
-    <pre class="code-block"><code>{cdpCmd}</code></pre>
-    <p class="muted">
-      For WebDriver Classic, send <code>POST /session</code> to the same port. For BiDi, connect to
-      <code>ws://127.0.0.1:&lt;port&gt;/session</code>.
-    </p>
-
     <h3>WebAssembly</h3>
     <p>
       <code>@tinybrowser/wasm</code> ships as a WASI Preview 2 component. You pass the component,
@@ -267,7 +246,7 @@ const agentPrompt = `Install tinybrowser and set it up for browser automation:
         Copy
       </button>
     </div>
-    <pre class="code-block"><code>{wasmQuickstart}</code></pre>
+    <CodeBlock code={wasmQuickstart} lang="js" />
     <h4><code>waitUntil</code> modes</h4>
     <div class="table-scroll">
       <table>
@@ -307,6 +286,25 @@ const agentPrompt = `Install tinybrowser and set it up for browser automation:
         </tbody>
       </table>
     </div>
+
+    <h3>Daemon</h3>
+    <div class="install-head">
+      <span class="install-label">Start the daemon</span>
+      <button type="button" class="copy-btn" data-copy={startCmd} data-label="Copy">Copy</button>
+    </div>
+    <CodeBlock code={startCmd} lang="bash" />
+    <p>
+      To connect Playwright over CDP, pass the printed URL to <code>chromium.connectOverCDP</code>.
+    </p>
+    <div class="install-head">
+      <span class="install-label">Connect over CDP</span>
+      <button type="button" class="copy-btn" data-copy={cdpCmd} data-label="Copy">Copy</button>
+    </div>
+    <CodeBlock code={cdpCmd} lang="js" />
+    <p class="muted">
+      For WebDriver Classic, send <code>POST /session</code> to the same port. For BiDi, connect to
+      <code>ws://127.0.0.1:&lt;port&gt;/session</code>.
+    </p>
 
     <h3>Source reference</h3>
 

@@ -361,8 +361,8 @@ const DAEMON_SECTIONS: &[HelpSection] = &[
 
 static ROOT_SPEC: CommandSpec = CommandSpec {
     name: "tinybrowser",
-    summary: "Headless web browser for AI agents",
-    about: "Headless web browser for AI agents (CDP + W3C WebDriver on one loopback port).",
+    summary: "Tiny headless web browser",
+    about: "Tiny headless web browser (CDP + W3C WebDriver on one loopback port).",
     usage: "tinybrowser <COMMAND> [OPTIONS]",
     subcommands: &[&DAEMON_SPEC, &EXTENSION_SPEC],
     options: ROOT_OPTIONS,

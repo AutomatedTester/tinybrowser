@@ -1,7 +1,7 @@
 {
   "name": "@tinybrowser/wasm",
   "version": "0.0.16",
-  "description": "Explicit JavaScript driver for the tinybrowser WebAssembly component",
+  "description": "A tiny web browser as a WebAssembly component. Embed it in Workers, Node, Bun, or a web page.",
   "license": "MIT",
   "publishConfig": {
     "access": "public"

@@ -1,0 +1,12 @@
+---
+import { Code } from "astro:components"
+
+interface Props {
+  code: string
+  lang: "bash" | "powershell" | "js"
+}
+
+const { code, lang } = Astro.props
+---
+
+<Code code={code} lang={lang} theme="vitesse-light" class="code-block" />
