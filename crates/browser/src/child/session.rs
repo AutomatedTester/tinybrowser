@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::ready;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use renderer::{
     Engine, EngineGroup, FrameId, MAX_RESPONSE_BODY_BYTES, Stop, TURN_SCRIPT_BUDGET, TabError,
@@ -23,6 +23,12 @@ enum Handled {
     Screenshot(Vec<u8>),
 }
 
+pub(crate) struct Pump {
+    pub(crate) ran: bool,
+    pub(crate) next_deadline: Option<Instant>,
+    pub(crate) failed: bool,
+}
+
 pub(super) async fn run(
     mut inbox: exchange::Receiver<ToRenderer>,
     outbox: &exchange::BlockingSender<FromRenderer>,
@@ -30,340 +36,358 @@ pub(super) async fn run(
     stop: &Arc<Stop>,
     wake: Arc<Notify>,
 ) {
-    let mut engines = HashMap::<RendererAssignmentId, Engine>::new();
-    let mut responses = ResponseStreams::default();
-    let group = EngineGroup::new(&renderer::Fonts::default());
-    let mut session = Session {
-        identity: net::ValidIdentity::default(),
-        generations: HashMap::new(),
-        stop: Arc::clone(stop),
-        wake: Arc::clone(&wake),
-    };
+    let mut session = Session::new(Arc::clone(stop), Arc::clone(&wake), client);
+    let mut out = |message| outbox.try_send(message).is_ok();
     loop {
         if stop.is_set() {
             stop.request();
             break;
         }
-        drain_pending_windows(&group, &mut engines);
-        match drain_engines(&mut engines, &session.generations, outbox) {
-            Drained::Failed => {
-                stop.request();
-                break;
-            }
-            Drained::Yielded => match poll_inbox(&mut inbox).await {
+        let pumped = session.pump(Instant::now(), &mut out);
+        if pumped.failed {
+            stop.request();
+            break;
+        }
+        if pumped.ran {
+            match poll_inbox(&mut inbox).await {
                 Polled::Empty => {}
                 Polled::Received(received) => {
-                    if !handle_host(
-                        *received,
-                        &group,
-                        &mut engines,
-                        &mut responses,
-                        outbox,
-                        &client,
-                        &mut session,
-                    ) {
+                    if !session.handle(*received, &mut out) {
                         stop.request();
                         break;
                     }
                 }
-            },
-            Drained::Idle => {
-                let deadline = engines.values().filter_map(Engine::next_deadline).min();
-                tokio::select! {
-                    received = inbox.recv() => {
-                        if !handle_host(
-                            received,
-                            &group,
-                            &mut engines,
-                            &mut responses,
-                            outbox,
-                            &client,
-                            &mut session,
-                        ) {
-                            stop.request();
-                            break;
-                        }
+            }
+        } else {
+            let deadline = pumped.next_deadline;
+            tokio::select! {
+                received = inbox.recv() => {
+                    if !session.handle(received, &mut out) {
+                        stop.request();
+                        break;
                     }
-                    () = wake.notified() => {}
-                    () = wait_for_deadline(deadline) => {}
                 }
+                () = wake.notified() => {}
+                () = wait_for_deadline(deadline) => {}
             }
         }
     }
-    for (_, mut engine) in engines {
-        engine.shutdown();
-    }
+    session.shutdown();
 }
 
-struct Session {
+pub(crate) struct Session {
+    group: EngineGroup,
+    engines: HashMap<RendererAssignmentId, Engine>,
+    responses: ResponseStreams,
     identity: net::ValidIdentity,
     generations: HashMap<RendererAssignmentId, u64>,
     stop: Arc<Stop>,
     wake: Arc<Notify>,
+    client: Arc<ServiceClient>,
 }
 
-fn handle_host(
-    received: Option<ToRenderer>,
-    group: &EngineGroup,
-    engines: &mut HashMap<RendererAssignmentId, Engine>,
-    responses: &mut ResponseStreams,
-    outbox: &exchange::BlockingSender<FromRenderer>,
-    client: &Arc<ServiceClient>,
-    session: &mut Session,
-) -> bool {
-    match received {
-        Some(Frame::Notify(HostNotice::Hello { identity })) => {
-            session.identity = *identity;
-            true
+impl Session {
+    pub(crate) fn new(stop: Arc<Stop>, wake: Arc<Notify>, client: Arc<ServiceClient>) -> Self {
+        Self {
+            group: EngineGroup::new(&renderer::Fonts::default()),
+            engines: HashMap::new(),
+            responses: ResponseStreams::default(),
+            identity: net::ValidIdentity::default(),
+            generations: HashMap::new(),
+            stop,
+            wake,
+            client,
         }
-        Some(Frame::Notify(HostNotice::Assign { assignment })) => {
-            session.generations.insert(assignment, 0);
-            assign_engine(engines, group, assignment, client, session)
-        }
-        Some(Frame::Notify(HostNotice::Release { assignment })) => {
-            responses.release(assignment, engines);
-            session.generations.remove(&assignment);
-            if let Some(mut engine) = engines.remove(&assignment) {
-                engine.release();
-            }
-            true
-        }
-        Some(Frame::Call {
-            id,
-            body:
-                RendererCall::Command {
-                    assignment,
-                    command,
-                },
-        }) => handle_request(engines, outbox, id, assignment, command),
-        Some(Frame::Call {
-            id,
-            body: RendererCall::Response { response },
-        }) => handle_response_start(id, &response, engines, responses, outbox, session),
-        Some(Frame::RequestChunk { id, bytes }) => match responses.push(id, &bytes, engines) {
-            Ok(()) => true,
-            Err((assignment, error)) => reply_result(outbox, id, (assignment, Err(error))),
-        },
-        Some(Frame::RequestEnd { id, error: None }) => {
-            if responses.is_cancelled(id) {
-                true
-            } else {
-                reply_result(outbox, id, responses.finish(id, engines))
-            }
-        }
-        Some(Frame::RequestEnd {
-            id,
-            error: Some(error),
-        }) => {
-            if responses.is_cancelled(id) {
-                true
-            } else {
-                reply_result(outbox, id, responses.abort(id, &error, engines))
-            }
-        }
-        Some(Frame::Notify(HostNotice::StorageEvent {
-            origin,
-            kind,
-            key,
-            old_value,
-            new_value,
-            url,
-            source,
-        })) => {
-            queue_storage_event(
-                engines,
-                &renderer::PendingStorageEvent::broadcast(
-                    origin, kind, key, old_value, new_value, url,
-                ),
-                source,
-            );
-            true
-        }
-        Some(Frame::Notify(HostNotice::BroadcastMessage {
-            origin,
-            name,
-            payload,
-            source,
-        })) => {
-            queue_broadcast_message(engines, &origin, &name, &payload, source);
-            true
-        }
-        Some(Frame::Cancel { id }) => {
-            responses.cancel(id, engines);
-            true
-        }
-        Some(
-            Frame::Notify(HostNotice::Shutdown) | Frame::Reply { .. } | Frame::ResponseChunk { .. },
-        )
-        | None => false,
     }
-}
 
-fn handle_response_start(
-    id: RequestId,
-    response: &ResponseStart,
-    engines: &mut HashMap<RendererAssignmentId, Engine>,
-    responses: &mut ResponseStreams,
-    outbox: &exchange::BlockingSender<FromRenderer>,
-    session: &mut Session,
-) -> bool {
-    let Some(engine) = engines.get_mut(&response.assignment) else {
-        responses.cancel(id, engines);
-        return reply_result(
-            outbox,
-            id,
-            (
-                response.assignment,
-                Err(stream_error("response assignment is gone")),
+    pub(crate) fn handle(
+        &mut self,
+        input: Option<ToRenderer>,
+        out: &mut impl FnMut(FromRenderer) -> bool,
+    ) -> bool {
+        match input {
+            Some(Frame::Notify(HostNotice::Hello { identity })) => {
+                self.identity = *identity;
+                true
+            }
+            Some(Frame::Notify(HostNotice::Assign { assignment })) => {
+                self.generations.insert(assignment, 0);
+                self.assign_engine(assignment)
+            }
+            Some(Frame::Notify(HostNotice::Release { assignment })) => {
+                self.responses.release(assignment, &mut self.engines);
+                self.generations.remove(&assignment);
+                if let Some(mut engine) = self.engines.remove(&assignment) {
+                    engine.release();
+                }
+                true
+            }
+            Some(Frame::Call {
+                id,
+                body:
+                    RendererCall::Command {
+                        assignment,
+                        command,
+                    },
+            }) => self.handle_request(out, id, assignment, command),
+            Some(Frame::Call {
+                id,
+                body: RendererCall::Response { response },
+            }) => self.handle_response_start(out, id, &response),
+            Some(Frame::RequestChunk { id, bytes }) => {
+                match self.responses.push(id, &bytes, &mut self.engines) {
+                    Ok(()) => true,
+                    Err((assignment, error)) => reply_result(out, id, (assignment, Err(error))),
+                }
+            }
+            Some(Frame::RequestEnd { id, error: None }) => {
+                if self.responses.is_cancelled(id) {
+                    true
+                } else {
+                    let result = self.responses.finish(id, &mut self.engines);
+                    reply_result(out, id, result)
+                }
+            }
+            Some(Frame::RequestEnd {
+                id,
+                error: Some(error),
+            }) => {
+                if self.responses.is_cancelled(id) {
+                    true
+                } else {
+                    let result = self.responses.abort(id, &error, &mut self.engines);
+                    reply_result(out, id, result)
+                }
+            }
+            Some(Frame::Notify(HostNotice::StorageEvent {
+                origin,
+                kind,
+                key,
+                old_value,
+                new_value,
+                url,
+                source,
+            })) => {
+                self.queue_storage_event(
+                    &renderer::PendingStorageEvent::broadcast(
+                        origin, kind, key, old_value, new_value, url,
+                    ),
+                    source,
+                );
+                true
+            }
+            Some(Frame::Notify(HostNotice::BroadcastMessage {
+                origin,
+                name,
+                payload,
+                source,
+            })) => {
+                self.queue_broadcast_message(&origin, &name, &payload, source);
+                true
+            }
+            Some(Frame::Cancel { id }) => {
+                self.responses.cancel(id, &mut self.engines);
+                true
+            }
+            Some(
+                Frame::Notify(HostNotice::Shutdown)
+                | Frame::Reply { .. }
+                | Frame::ResponseChunk { .. },
+            )
+            | None => false,
+        }
+    }
+
+    pub(crate) fn pump(
+        &mut self,
+        now: Instant,
+        out: &mut impl FnMut(FromRenderer) -> bool,
+    ) -> Pump {
+        self.drain_pending_windows();
+        let yield_deadline = now + DRAIN_SLICE;
+        let script_deadline = now + TURN_SCRIPT_BUDGET;
+        let mut ran = false;
+        let mut failed = false;
+        for (assignment, engine) in &mut self.engines {
+            if Instant::now() >= yield_deadline {
+                ran = true;
+                break;
+            }
+            if engine.drain_ready_slice(yield_deadline, script_deadline) {
+                ran = true;
+            }
+            let generation = self.generations.get(assignment).copied().unwrap_or(0);
+            if !publish(*assignment, generation, engine, out) {
+                failed = true;
+                break;
+            }
+            if engine.has_ready_work() {
+                ran = true;
+            }
+        }
+        Pump {
+            ran,
+            next_deadline: self
+                .engines
+                .values()
+                .filter_map(Engine::next_deadline)
+                .min(),
+            failed,
+        }
+    }
+
+    pub(crate) fn shutdown(&mut self) {
+        for (_, mut engine) in self.engines.drain() {
+            engine.shutdown();
+        }
+    }
+
+    fn handle_response_start(
+        &mut self,
+        out: &mut impl FnMut(FromRenderer) -> bool,
+        id: RequestId,
+        response: &ResponseStart,
+    ) -> bool {
+        let Some(engine) = self.engines.get_mut(&response.assignment) else {
+            self.responses.cancel(id, &mut self.engines);
+            return reply_result(
+                out,
+                id,
+                (
+                    response.assignment,
+                    Err(stream_error("response assignment is gone")),
+                ),
+            );
+        };
+        if response.frame == FrameId::MAIN {
+            let _ = engine.take_browser_events();
+            self.generations
+                .insert(response.assignment, response.generation);
+        }
+        match self.responses.start(id, response, engine) {
+            Ok(()) => true,
+            Err(error) => reply_result(out, id, (response.assignment, Err(error))),
+        }
+    }
+
+    fn handle_request(
+        &mut self,
+        out: &mut impl FnMut(FromRenderer) -> bool,
+        id: RequestId,
+        assignment: RendererAssignmentId,
+        command: Command,
+    ) -> bool {
+        let Some(engine) = self.engines.get_mut(&assignment) else {
+            let reply = match command {
+                Command::ExecuteScript { .. } => {
+                    Reply::Value(Err(stream_error("unknown assignment")))
+                }
+                Command::Screenshot { .. } => Reply::Screenshot {
+                    result: Err(stream_error("unknown assignment")),
+                },
+                Command::Dom { .. } => Reply::Dom(Err(stream_error("unknown assignment"))),
+                Command::DocumentState { .. } => {
+                    Reply::DocumentState(Err(stream_error("unknown assignment")))
+                }
+                Command::AddInitScript { .. }
+                | Command::AddBinding { .. }
+                | Command::RemoveInitScript { .. }
+                | Command::SetViewport { .. }
+                | Command::SetIdentity { .. }
+                | Command::SetTimeZone { .. }
+                | Command::ContentSize { .. }
+                | Command::WaitForJs { .. }
+                | Command::CancelWait { .. }
+                | Command::WindowMessage(..)
+                | Command::HistoryTraverse { .. }
+                | Command::HistoryTraverseFrame { .. }
+                | Command::HistoryEvicted { .. }
+                | Command::SetHistory { .. } => {
+                    Reply::Unit(Err(stream_error("unknown assignment")))
+                }
+            };
+            return out(Frame::Reply {
+                id,
+                body: RendererReply { assignment, reply },
+            });
+        };
+        match handle_command(engine, command) {
+            Handled::Reply(reply) => out(Frame::Reply {
+                id,
+                body: RendererReply { assignment, reply },
+            }),
+            Handled::Screenshot(png) => stream_screenshot(out, id, assignment, png),
+        }
+    }
+
+    fn assign_engine(&mut self, assignment: RendererAssignmentId) -> bool {
+        if self.engines.contains_key(&assignment) {
+            return true;
+        }
+        let assignment_services = Arc::new(HostServices::new(assignment, Arc::clone(&self.client)));
+        self.engines.insert(
+            assignment,
+            Engine::in_group(
+                &self.group,
+                assignment_services,
+                Arc::clone(&self.stop),
+                Arc::clone(&self.wake),
+                self.identity.clone(),
             ),
         );
-    };
-    if response.frame == FrameId::MAIN {
-        let _ = engine.take_browser_events();
-        session
-            .generations
-            .insert(response.assignment, response.generation);
+        true
     }
-    match responses.start(id, response, engine) {
-        Ok(()) => true,
-        Err(error) => reply_result(outbox, id, (response.assignment, Err(error))),
-    }
-}
 
-fn handle_request(
-    engines: &mut HashMap<RendererAssignmentId, Engine>,
-    outbox: &exchange::BlockingSender<FromRenderer>,
-    id: RequestId,
-    assignment: RendererAssignmentId,
-    command: Command,
-) -> bool {
-    let Some(engine) = engines.get_mut(&assignment) else {
-        let reply = match command {
-            Command::ExecuteScript { .. } => Reply::Value(Err(stream_error("unknown assignment"))),
-            Command::Screenshot { .. } => Reply::Screenshot {
-                result: Err(stream_error("unknown assignment")),
-            },
-            Command::Dom { .. } => Reply::Dom(Err(stream_error("unknown assignment"))),
-            Command::DocumentState { .. } => {
-                Reply::DocumentState(Err(stream_error("unknown assignment")))
-            }
-            Command::AddInitScript { .. }
-            | Command::AddBinding { .. }
-            | Command::RemoveInitScript { .. }
-            | Command::SetViewport { .. }
-            | Command::SetIdentity { .. }
-            | Command::SetTimeZone { .. }
-            | Command::ContentSize { .. }
-            | Command::WaitForJs { .. }
-            | Command::CancelWait { .. }
-            | Command::WindowMessage(..)
-            | Command::HistoryTraverse { .. }
-            | Command::HistoryTraverseFrame { .. }
-            | Command::HistoryEvicted { .. }
-            | Command::SetHistory { .. } => Reply::Unit(Err(stream_error("unknown assignment"))),
-        };
-        return send_to_browser(
-            outbox,
-            Frame::Reply {
-                id,
-                body: RendererReply { assignment, reply },
-            },
-        );
-    };
-    match handle_command(engine, command) {
-        Handled::Reply(reply) => send_to_browser(
-            outbox,
-            Frame::Reply {
-                id,
-                body: RendererReply { assignment, reply },
-            },
-        ),
-        Handled::Screenshot(png) => stream_screenshot(outbox, id, assignment, png),
+    fn drain_pending_windows(&mut self) {
+        for (assignment, engine) in self.group.take_pending_windows() {
+            self.engines
+                .entry(RendererAssignmentId::new(assignment))
+                .or_insert(engine);
+        }
+    }
+
+    fn queue_broadcast_message(
+        &mut self,
+        origin: &renderer::StorageKey,
+        name: &str,
+        payload: &str,
+        source: Option<(RendererAssignmentId, u64)>,
+    ) {
+        for (assignment, engine) in &mut self.engines {
+            let source_channel = source.and_then(|(source_assignment, channel)| {
+                (source_assignment == *assignment).then_some(channel)
+            });
+            engine.receive_broadcast_message(origin, name, payload, source_channel);
+        }
+    }
+
+    fn queue_storage_event(
+        &mut self,
+        event: &renderer::PendingStorageEvent,
+        source: Option<(RendererAssignmentId, FrameId)>,
+    ) {
+        for (assignment, engine) in &mut self.engines {
+            let mut event = event.clone();
+            event.source = source.and_then(|(source_assignment, frame)| {
+                (source_assignment == *assignment).then_some(frame)
+            });
+            engine.receive_storage_event(event);
+        }
     }
 }
 
 fn reply_result(
-    outbox: &exchange::BlockingSender<FromRenderer>,
+    out: &mut impl FnMut(FromRenderer) -> bool,
     id: RequestId,
     (assignment, result): (RendererAssignmentId, Result<(), TabError>),
 ) -> bool {
-    send_to_browser(
-        outbox,
-        Frame::Reply {
-            id,
-            body: RendererReply {
-                assignment,
-                reply: Reply::Unit(result),
-            },
+    out(Frame::Reply {
+        id,
+        body: RendererReply {
+            assignment,
+            reply: Reply::Unit(result),
         },
-    )
-}
-
-fn assign_engine(
-    engines: &mut HashMap<RendererAssignmentId, Engine>,
-    group: &EngineGroup,
-    assignment: RendererAssignmentId,
-    client: &Arc<ServiceClient>,
-    session: &Session,
-) -> bool {
-    if engines.contains_key(&assignment) {
-        return true;
-    }
-    let assignment_services = Arc::new(HostServices::new(assignment, Arc::clone(client)));
-    engines.insert(
-        assignment,
-        Engine::in_group(
-            group,
-            assignment_services,
-            Arc::clone(&session.stop),
-            Arc::clone(&session.wake),
-            session.identity.clone(),
-        ),
-    );
-    true
-}
-
-fn drain_pending_windows(group: &EngineGroup, engines: &mut HashMap<RendererAssignmentId, Engine>) {
-    for (assignment, engine) in group.take_pending_windows() {
-        engines
-            .entry(RendererAssignmentId::new(assignment))
-            .or_insert(engine);
-    }
-}
-
-fn queue_broadcast_message(
-    engines: &mut HashMap<RendererAssignmentId, Engine>,
-    origin: &renderer::StorageKey,
-    name: &str,
-    payload: &str,
-    source: Option<(RendererAssignmentId, u64)>,
-) {
-    for (assignment, engine) in engines {
-        let source_channel = source.and_then(|(source_assignment, channel)| {
-            (source_assignment == *assignment).then_some(channel)
-        });
-        engine.receive_broadcast_message(origin, name, payload, source_channel);
-    }
-}
-
-fn queue_storage_event(
-    engines: &mut HashMap<RendererAssignmentId, Engine>,
-    event: &renderer::PendingStorageEvent,
-    source: Option<(RendererAssignmentId, FrameId)>,
-) {
-    for (assignment, engine) in engines {
-        let mut event = event.clone();
-        event.source = source.and_then(|(source_assignment, frame)| {
-            (source_assignment == *assignment).then_some(frame)
-        });
-        engine.receive_storage_event(event);
-    }
-}
-
-enum Drained {
-    Idle,
-    Yielded,
-    Failed,
+    })
 }
 
 enum Polled {
@@ -380,38 +404,6 @@ async fn poll_inbox(inbox: &mut exchange::Receiver<ToRenderer>) -> Polled {
 }
 
 const DRAIN_SLICE: Duration = Duration::from_millis(50);
-
-fn drain_engines(
-    engines: &mut HashMap<RendererAssignmentId, Engine>,
-    generations: &HashMap<RendererAssignmentId, u64>,
-    outbox: &exchange::BlockingSender<FromRenderer>,
-) -> Drained {
-    let now = std::time::Instant::now();
-    let yield_deadline = now + DRAIN_SLICE;
-    let script_deadline = now + TURN_SCRIPT_BUDGET;
-    let mut yielded = false;
-    for (assignment, engine) in engines {
-        if std::time::Instant::now() >= yield_deadline {
-            yielded = true;
-            break;
-        }
-        if engine.drain_ready_slice(yield_deadline, script_deadline) {
-            yielded = true;
-        }
-        let generation = generations.get(assignment).copied().unwrap_or(0);
-        if !publish(*assignment, generation, engine, outbox) {
-            return Drained::Failed;
-        }
-        if engine.has_ready_work() {
-            yielded = true;
-        }
-    }
-    if yielded {
-        Drained::Yielded
-    } else {
-        Drained::Idle
-    }
-}
 
 struct ActiveResponse {
     assignment: RendererAssignmentId,
@@ -706,98 +698,207 @@ fn handle_command(engine: &mut Engine, command: Command) -> Handled {
 }
 
 fn stream_screenshot(
-    outbox: &exchange::BlockingSender<FromRenderer>,
+    out: &mut impl FnMut(FromRenderer) -> bool,
     id: RequestId,
     assignment: RendererAssignmentId,
     png: Vec<u8>,
 ) -> bool {
     let Ok(len) = u32::try_from(png.len()) else {
-        return send_to_browser(
-            outbox,
-            Frame::Reply {
-                id,
-                body: RendererReply {
-                    assignment,
-                    reply: Reply::Screenshot {
-                        result: Err(stream_error("screenshot exceeds the IPC length cap")),
-                    },
+        return out(Frame::Reply {
+            id,
+            body: RendererReply {
+                assignment,
+                reply: Reply::Screenshot {
+                    result: Err(stream_error("screenshot exceeds the IPC length cap")),
                 },
             },
-        );
+        });
     };
     if png.len() <= MAX_BODY_CHUNK_BYTES {
-        if outbox
-            .try_send(Frame::ResponseChunk { id, bytes: png })
-            .is_err()
-        {
+        if !out(Frame::ResponseChunk { id, bytes: png }) {
             return false;
         }
     } else {
         for chunk in png.chunks(MAX_BODY_CHUNK_BYTES) {
-            if outbox
-                .try_send(Frame::ResponseChunk {
-                    id,
-                    bytes: chunk.to_vec(),
-                })
-                .is_err()
-            {
+            if !out(Frame::ResponseChunk {
+                id,
+                bytes: chunk.to_vec(),
+            }) {
                 return false;
             }
         }
     }
-    send_to_browser(
-        outbox,
-        Frame::Reply {
-            id,
-            body: RendererReply {
-                assignment,
-                reply: Reply::Screenshot { result: Ok(len) },
-            },
+    out(Frame::Reply {
+        id,
+        body: RendererReply {
+            assignment,
+            reply: Reply::Screenshot { result: Ok(len) },
         },
-    )
+    })
 }
 
 fn publish(
     assignment: RendererAssignmentId,
     generation: u64,
     engine: &mut Engine,
-    outbox: &exchange::BlockingSender<FromRenderer>,
+    out: &mut impl FnMut(FromRenderer) -> bool,
 ) -> bool {
     let settled = engine.settle_js_waiters();
     let Ok(events) = engine.take_browser_events() else {
         return false;
     };
     for (frame, event) in events {
-        if !send_to_browser(
-            outbox,
-            Frame::Notify(RendererNotice::Event {
-                assignment,
-                generation,
-                frame,
-                event,
-            }),
-        ) {
+        if !out(Frame::Notify(RendererNotice::Event {
+            assignment,
+            generation,
+            frame,
+            event,
+        })) {
             return false;
         }
     }
     for id in settled {
-        if !send_to_browser(
-            outbox,
-            Frame::Notify(RendererNotice::WaiterSettled { assignment, id }),
-        ) {
+        if !out(Frame::Notify(RendererNotice::WaiterSettled {
+            assignment,
+            id,
+        })) {
             return false;
         }
     }
     true
 }
 
-fn send_to_browser(outbox: &exchange::BlockingSender<FromRenderer>, message: FromRenderer) -> bool {
-    outbox.try_send(message).is_ok()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::exchange::blocking_pair;
+    use renderer::{RemoteValue, ResponseHead, ScriptSource, TabState};
+    use url::Url;
+
+    fn session() -> Session {
+        let (service_tx, service_rx) = blocking_pair::<FromRenderer>(16, 16);
+        drop(service_rx);
+        Session::new(
+            Arc::new(Stop::new()),
+            Arc::new(Notify::new()),
+            Arc::new(ServiceClient::new(service_tx)),
+        )
+    }
+
+    fn assign(session: &mut Session, id: u64, out: &mut impl FnMut(FromRenderer) -> bool) {
+        let assignment = RendererAssignmentId::new(id);
+        assert!(session.handle(Some(Frame::Notify(HostNotice::Assign { assignment })), out));
+    }
+
+    fn mount(
+        session: &mut Session,
+        request: u64,
+        assignment: RendererAssignmentId,
+        url: &str,
+        body: &str,
+        out: &mut impl FnMut(FromRenderer) -> bool,
+    ) {
+        let id = RequestId::new(request);
+        let response = ResponseStart {
+            assignment,
+            frame: FrameId::MAIN,
+            generation: 0,
+            head: ResponseHead::local(
+                Url::parse(url).expect("URL"),
+                Some("text/html".to_owned()),
+                None,
+            ),
+            tab: TabState::default(),
+        };
+        assert!(session.handle(
+            Some(Frame::Call {
+                id,
+                body: RendererCall::Response {
+                    response: Box::new(response),
+                },
+            }),
+            out,
+        ));
+        assert!(session.handle(
+            Some(Frame::RequestChunk {
+                id,
+                bytes: body.as_bytes().to_vec(),
+            }),
+            out,
+        ));
+        assert!(session.handle(Some(Frame::RequestEnd { id, error: None }), out,));
+    }
+
+    fn pump_until_idle(session: &mut Session, out: &mut impl FnMut(FromRenderer) -> bool) {
+        loop {
+            let pumped = session.pump(Instant::now(), out);
+            assert!(!pumped.failed, "the in-memory sink never fails");
+            if !pumped.ran {
+                return;
+            }
+        }
+    }
+
+    fn execute(
+        session: &mut Session,
+        request: u64,
+        assignment: RendererAssignmentId,
+        source: &str,
+        out: &mut impl FnMut(FromRenderer) -> bool,
+    ) {
+        assert!(session.handle(
+            Some(Frame::Call {
+                id: RequestId::new(request),
+                body: RendererCall::Command {
+                    assignment,
+                    command: Command::ExecuteScript {
+                        frame: FrameId::MAIN,
+                        source: ScriptSource::Page(source.to_owned()),
+                        timeout_ms: None,
+                    },
+                },
+            }),
+            out,
+        ));
+    }
+
+    fn assert_string_reply(out: &[FromRenderer], request: u64, expected: &str) {
+        let reply = out
+            .iter()
+            .find_map(|message| match message {
+                Frame::Reply { id, body } if id.get() == request => Some(&body.reply),
+                _ => None,
+            })
+            .expect("reply");
+        match reply {
+            Reply::Value(Ok(RemoteValue::String(actual))) => assert_eq!(actual, expected),
+            other => panic!("unexpected reply: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_session_steps_engines_without_tokio() {
+        let mut session = session();
+        let assignment = RendererAssignmentId::new(1);
+        let mut out = Vec::new();
+        let mut sink = |message| {
+            out.push(message);
+            true
+        };
+        assign(&mut session, 1, &mut sink);
+        mount(
+            &mut session,
+            1,
+            assignment,
+            "https://example.test/page",
+            "<!doctype html><script>setTimeout(() => { document.title = 'stepped'; }, 0);</script>",
+            &mut sink,
+        );
+        pump_until_idle(&mut session, &mut sink);
+        execute(&mut session, 2, assignment, "document.title", &mut sink);
+        drop(sink);
+        assert_string_reply(&out, 2, "stepped");
+    }
 
     #[test]
     fn leftover_chunks_after_cancel_are_ignored() {
