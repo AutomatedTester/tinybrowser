@@ -1068,11 +1068,67 @@ fn bidi_session_roundtrip() {
     });
 }
 
+async fn bidi_ok(socket: &mut BidiSocket, next_id: &mut u64, method: &str, params: Value) -> Value {
+    let reply = bidi_call(socket, next_id, method, params).await;
+    assert!(reply.get("error").is_none(), "{method}: {reply}");
+    reply["result"].clone()
+}
+
+async fn bidi_user_context(socket: &mut BidiSocket, next_id: &mut u64) -> String {
+    bidi_ok(socket, next_id, "browser.createUserContext", json!({})).await["userContext"]
+        .as_str()
+        .expect("user context")
+        .to_owned()
+}
+
+async fn bidi_open_tab(
+    socket: &mut BidiSocket,
+    next_id: &mut u64,
+    user_context: &str,
+    url: &str,
+) -> String {
+    let context = bidi_ok(
+        socket,
+        next_id,
+        "browsingContext.create",
+        json!({"type": "tab", "userContext": user_context}),
+    )
+    .await["context"]
+        .as_str()
+        .expect("context")
+        .to_owned();
+    bidi_ok(
+        socket,
+        next_id,
+        "browsingContext.navigate",
+        json!({"context": context, "url": url, "wait": "complete"}),
+    )
+    .await;
+    context
+}
+
+async fn bidi_emulation_probe(socket: &mut BidiSocket, next_id: &mut u64, context: &str) -> String {
+    bidi_ok(
+        socket,
+        next_id,
+        "script.evaluate",
+        json!({
+            "expression": "new Date(Date.UTC(2024, 0, 1)).getTimezoneOffset() + ' ' + Intl.DateTimeFormat().resolvedOptions().timeZone + ' ' + navigator.userAgent",
+            "target": {"context": context},
+            "awaitPromise": false,
+            "resultOwnership": "none",
+        }),
+    )
+    .await["result"]["value"]
+        .as_str()
+        .expect("probe value")
+        .to_owned()
+}
+
 // https://w3c.github.io/webdriver-bidi/#command-emulation-setTimezoneOverride
 // https://w3c.github.io/webdriver-bidi/#command-emulation-setUserAgentOverride
 #[test]
 fn bidi_user_context_emulation_reaches_tabs_created_later() {
-    const PROBE: &str = "new Date(Date.UTC(2024, 0, 1)).getTimezoneOffset() + ' ' + Intl.DateTimeFormat().resolvedOptions().timeZone + ' ' + navigator.userAgent";
     let server = TestServer::start(
         vec![
             ("/", ok("text/html", b"<!doctype html><title>zone</title>")),
@@ -1104,68 +1160,30 @@ fn bidi_user_context_emulation_reaches_tabs_created_later() {
         let (mut socket, _response) = tokio_tungstenite::connect_async(&url)
             .await
             .expect("bidi websocket");
-        let mut next_id = 1_u64;
-        let mut call = async |method: &str, params: Value| {
-            let reply = bidi_call(&mut socket, &mut next_id, method, params).await;
-            assert!(reply.get("error").is_none(), "{method}: {reply}");
-            reply["result"].clone()
-        };
+        let socket = &mut socket;
+        let next_id = &mut 1_u64;
 
-        let user_context = call("browser.createUserContext", json!({})).await["userContext"]
-            .as_str()
-            .expect("user context")
-            .to_owned();
-        let other_context = call("browser.createUserContext", json!({})).await["userContext"]
-            .as_str()
-            .expect("user context")
-            .to_owned();
-        call(
+        let user_context = bidi_user_context(socket, next_id).await;
+        let other_context = bidi_user_context(socket, next_id).await;
+        bidi_ok(
+            socket,
+            next_id,
             "emulation.setTimezoneOverride",
             json!({"timezone": "Asia/Kathmandu", "userContexts": [user_context]}),
         )
         .await;
-        call(
+        bidi_ok(
+            socket,
+            next_id,
             "emulation.setUserAgentOverride",
             json!({"userAgent": "later-tab/1.0", "userContexts": [user_context]}),
         )
         .await;
 
-        let mut open = async |user_context: &str, path: &str| {
-            let context = call(
-                "browsingContext.create",
-                json!({"type": "tab", "userContext": user_context}),
-            )
-            .await["context"]
-                .as_str()
-                .expect("context")
-                .to_owned();
-            call(
-                "browsingContext.navigate",
-                json!({"context": context, "url": format!("{origin}{path}"), "wait": "complete"}),
-            )
-            .await;
-            context
-        };
-        let later = open(&user_context, "/later").await;
-        let outside = open(&other_context, "/").await;
-        let mut probe = async |context: &str| {
-            call(
-                "script.evaluate",
-                json!({
-                    "expression": PROBE,
-                    "target": {"context": context},
-                    "awaitPromise": false,
-                    "resultOwnership": "none",
-                }),
-            )
-            .await["result"]["value"]
-                .as_str()
-                .expect("probe value")
-                .to_owned()
-        };
-
+        let later = bidi_open_tab(socket, next_id, &user_context, &format!("{origin}/later")).await;
+        let outside = bidi_open_tab(socket, next_id, &other_context, &format!("{origin}/")).await;
         assert_eq!(
-            probe(&later).await,
+            bidi_emulation_probe(socket, next_id, &later).await,
             "-345 Asia/Kathmandu later-tab/1.0",
             "a tab created after the command reads the user context overrides"
         );
@@ -1176,51 +1194,66 @@ fn bidi_user_context_emulation_reaches_tabs_created_later() {
                 .contains("user-agent: later-tab/1.0"),
             "the navigation request of a later tab carries the emulated User-Agent"
         );
-        let host = probe(&outside).await;
+        let host = bidi_emulation_probe(socket, next_id, &outside).await;
         assert!(
             !host.contains("Asia/Kathmandu") && !host.contains("later-tab/1.0"),
             "the overrides stay inside their user context: {host}"
         );
 
-        call(
+        bidi_ok(
+            socket,
+            next_id,
             "emulation.setTimezoneOverride",
             json!({"timezone": "Europe/Berlin", "contexts": [later]}),
         )
         .await;
         assert_eq!(
-            probe(&later).await,
+            bidi_emulation_probe(socket, next_id, &later).await,
             "-60 Europe/Berlin later-tab/1.0",
             "a navigable override takes precedence over its user context"
         );
-        call(
+        bidi_ok(
+            socket,
+            next_id,
             "emulation.setTimezoneOverride",
             json!({"timezone": null, "contexts": [later]}),
         )
         .await;
         assert_eq!(
-            probe(&later).await,
+            bidi_emulation_probe(socket, next_id, &later).await,
             "-345 Asia/Kathmandu later-tab/1.0",
             "removing the navigable override falls back to the user context"
         );
 
-        call(
+        bidi_ok(
+            socket,
+            next_id,
             "emulation.setTimezoneOverride",
             json!({"timezone": null, "userContexts": [user_context]}),
         )
         .await;
-        call(
+        bidi_ok(
+            socket,
+            next_id,
             "emulation.setUserAgentOverride",
             json!({"userAgent": null, "userContexts": [user_context]}),
         )
         .await;
+        bidi_ok(
+            socket,
+            next_id,
+            "browsingContext.navigate",
+            json!({"context": later, "url": format!("{origin}/"), "wait": "complete"}),
+        )
+        .await;
         assert_eq!(
-            probe(&later).await,
+            bidi_emulation_probe(socket, next_id, &later).await,
             host,
-            "an existing tab drops the overrides"
+            "the next document of an existing tab drops the overrides"
         );
-        let cleared = open(&user_context, "/").await;
+        let cleared = bidi_open_tab(socket, next_id, &user_context, &format!("{origin}/")).await;
         assert_eq!(
-            probe(&cleared).await,
+            bidi_emulation_probe(socket, next_id, &cleared).await,
             host,
             "a later tab starts without them"
         );
