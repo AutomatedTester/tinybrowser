@@ -292,8 +292,8 @@ async fn dispatch_misc(
 }
 
 async fn status(sessions: &Mutex<Sessions>) -> (u16, Value) {
-    let (ready, message) = crate::session::status(sessions).await;
-    ok(json!({"ready": ready, "message": message}))
+    let readiness = crate::session::status(sessions).await;
+    ok(json!({"ready": readiness.ready(), "message": readiness.to_string()}))
 }
 
 async fn create_session(sessions: &Mutex<Sessions>, body: &str) -> (u16, Value) {

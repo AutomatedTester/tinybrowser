@@ -133,12 +133,6 @@ fn spawn_cli(fixture: &Fixture, args: &[&str]) -> Child {
         .expect("spawn cli")
 }
 
-fn run_cli(fixture: &Fixture, args: &[&str]) -> std::process::Output {
-    spawn_cli(fixture, args)
-        .wait_with_output()
-        .expect("run cli")
-}
-
 #[cfg(target_os = "linux")]
 fn daemon_json(fixture: &Fixture) -> PathBuf {
     fixture.runtime().join("tinybrowser/default/daemon.json")
@@ -189,17 +183,17 @@ fn daemon_processes(runtime: &Path) -> Vec<u32> {
 }
 
 #[test]
-fn start_status_and_stop_manage_detached_daemon() {
+fn second_start_reuses_the_daemon_and_stop_removes_the_endpoint() {
     let fixture = Fixture::new("tinybrowser-lifecycle");
 
-    let initial_status = run_cli(&fixture, &["daemon", "status"]);
+    let initial_status = fixture.run_cli(&["daemon", "status"]);
     assert_eq!(initial_status.status.code(), Some(1));
     let initial_json: serde_json::Value =
         serde_json::from_slice(&initial_status.stdout).expect("stopped status json");
     assert_eq!(initial_json["running"], serde_json::json!(false));
     assert_eq!(initial_json["profile"], serde_json::json!("default"));
 
-    let started = run_cli(&fixture, &["daemon", "start"]);
+    let started = fixture.run_cli(&["daemon", "start"]);
     assert!(
         started.status.success(),
         "start failed: {}",
@@ -213,27 +207,24 @@ fn start_status_and_stop_manage_detached_daemon() {
     assert_eq!(started_json["url"], format!("http://127.0.0.1:{port}"));
     assert!(pid_alive(pid));
 
-    let again = run_cli(&fixture, &["daemon", "start"]);
+    let again = fixture.run_cli(&["daemon", "start"]);
     assert!(again.status.success());
     let again_json: serde_json::Value =
         serde_json::from_slice(&again.stdout).expect("second start json");
     assert_eq!(again_json["pid"], started_json["pid"]);
     assert_eq!(again_json["port"], started_json["port"]);
 
-    let conflict = run_cli(
-        &fixture,
-        &[
-            "daemon",
-            "start",
-            "--port",
-            &port.wrapping_add(1).to_string(),
-        ],
-    );
+    let conflict = fixture.run_cli(&[
+        "daemon",
+        "start",
+        "--port",
+        &port.wrapping_add(1).to_string(),
+    ]);
     assert_eq!(conflict.status.code(), Some(1));
     let conflict_err = String::from_utf8_lossy(&conflict.stderr);
     assert!(conflict_err.contains("already running"), "{conflict_err}");
 
-    let live_status = run_cli(&fixture, &["daemon", "status"]);
+    let live_status = fixture.run_cli(&["daemon", "status"]);
     assert!(live_status.status.success());
     let live_json: serde_json::Value =
         serde_json::from_slice(&live_status.stdout).expect("live status json");
@@ -242,7 +233,7 @@ fn start_status_and_stop_manage_detached_daemon() {
     assert_eq!(live_json["pid"], started_json["pid"]);
     assert_eq!(live_json["port"], started_json["port"]);
 
-    let stopped = run_cli(&fixture, &["daemon", "stop"]);
+    let stopped = fixture.run_cli(&["daemon", "stop"]);
     assert!(
         stopped.status.success(),
         "stop failed: {}",
@@ -260,18 +251,18 @@ fn start_status_and_stop_manage_detached_daemon() {
         "daemon.json must be removed on clean stop"
     );
 
-    let stopped_again = run_cli(&fixture, &["daemon", "stop"]);
+    let stopped_again = fixture.run_cli(&["daemon", "stop"]);
     assert!(stopped_again.status.success());
     let stopped_again_json: serde_json::Value =
         serde_json::from_slice(&stopped_again.stdout).expect("second stop json");
     assert_eq!(stopped_again_json["stopped"], serde_json::json!(false));
 
-    let after_status = run_cli(&fixture, &["daemon", "status"]);
+    let after_status = fixture.run_cli(&["daemon", "status"]);
     assert_eq!(after_status.status.code(), Some(1));
 }
 
 #[test]
-fn daemon_status_stays_ready_during_active_webdriver_session_and_start_reports_bind_failure() {
+fn bind_failure_is_reported_and_status_stays_ready_during_a_session() {
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
 
@@ -279,10 +270,7 @@ fn daemon_status_stays_ready_during_active_webdriver_session_and_start_reports_b
 
     let busy = TcpListener::bind(("127.0.0.1", 0)).expect("bind busy port");
     let busy_port = busy.local_addr().expect("busy addr").port();
-    let failed = run_cli(
-        &fixture,
-        &["daemon", "start", "--port", &busy_port.to_string()],
-    );
+    let failed = fixture.run_cli(&["daemon", "start", "--port", &busy_port.to_string()]);
     assert_eq!(failed.status.code(), Some(1));
     let failed_err = String::from_utf8_lossy(&failed.stderr);
     assert!(
@@ -291,7 +279,7 @@ fn daemon_status_stays_ready_during_active_webdriver_session_and_start_reports_b
     );
     drop(busy);
 
-    let started = run_cli(&fixture, &["daemon", "--profile", "start", "start"]);
+    let started = fixture.run_cli(&["daemon", "--profile", "start", "start"]);
     assert!(
         started.status.success(),
         "start with profile named 'start' failed: {}",
@@ -312,7 +300,7 @@ fn daemon_status_stays_ready_during_active_webdriver_session_and_start_reports_b
     stream.read_to_string(&mut response).expect("read session");
     assert!(response.contains("sessionId"), "{response}");
 
-    let status_out = run_cli(&fixture, &["daemon", "status", "--profile", "start"]);
+    let status_out = fixture.run_cli(&["daemon", "status", "--profile", "start"]);
     assert!(
         status_out.status.success(),
         "daemon status must remain healthy while a WebDriver session is active: {}",
@@ -323,7 +311,7 @@ fn daemon_status_stays_ready_during_active_webdriver_session_and_start_reports_b
     assert_eq!(status_json["running"], serde_json::json!(true));
     assert_eq!(status_json["ready"], serde_json::json!(true));
 
-    let stopped = run_cli(&fixture, &["daemon", "stop", "--profile", "start"]);
+    let stopped = fixture.run_cli(&["daemon", "stop", "--profile", "start"]);
     assert!(
         stopped.status.success(),
         "stop failed: {}",
@@ -388,7 +376,7 @@ fn concurrent_starts_wait_for_the_profile_start_lock_and_spawn_one_daemon() {
 #[cfg(target_os = "linux")]
 fn stop_escalates_to_sigkill_when_the_daemon_ignores_shutdown() {
     let fixture = Fixture::new("tinybrowser-daemon-wedged");
-    let started = run_cli(&fixture, &["daemon", "start"]);
+    let started = fixture.run_cli(&["daemon", "start"]);
     assert!(
         started.status.success(),
         "start failed: {}",
@@ -404,7 +392,7 @@ fn stop_escalates_to_sigkill_when_the_daemon_ignores_shutdown() {
     assert!(stopped.success(), "SIGSTOP {pid}");
     std::thread::sleep(Duration::from_millis(100));
 
-    let stop = run_cli(&fixture, &["daemon", "stop"]);
+    let stop = fixture.run_cli(&["daemon", "stop"]);
     assert!(
         stop.status.success(),
         "stop failed to escalate: {}",
@@ -418,7 +406,7 @@ fn stop_escalates_to_sigkill_when_the_daemon_ignores_shutdown() {
 #[cfg(target_os = "linux")]
 fn crashed_daemon_status_is_distinct_and_start_recovers() {
     let fixture = Fixture::new("tinybrowser-daemon-crash");
-    let started = run_cli(&fixture, &["daemon", "start"]);
+    let started = fixture.run_cli(&["daemon", "start"]);
     assert!(
         started.status.success(),
         "start failed: {}",
@@ -434,7 +422,7 @@ fn crashed_daemon_status_is_distinct_and_start_recovers() {
     assert!(killed.success(), "SIGKILL {crashed_pid}");
     wait_for_pid_exit(crashed_pid, Duration::from_secs(5));
 
-    let status = run_cli(&fixture, &["daemon", "status"]);
+    let status = fixture.run_cli(&["daemon", "status"]);
     assert_eq!(status.status.code(), Some(1));
     let status: serde_json::Value = serde_json::from_slice(&status.stdout).expect("status json");
     assert_eq!(status["running"], serde_json::json!(false));
@@ -447,7 +435,7 @@ fn crashed_daemon_status_is_distinct_and_start_recovers() {
         "status must keep crash evidence"
     );
 
-    let recovered = run_cli(&fixture, &["daemon", "start"]);
+    let recovered = fixture.run_cli(&["daemon", "start"]);
     assert!(
         recovered.status.success(),
         "start did not recover: {}",
@@ -459,7 +447,7 @@ fn crashed_daemon_status_is_distinct_and_start_recovers() {
     assert_ne!(recovered_pid, crashed_pid);
     assert!(pid_alive(recovered_pid));
 
-    let live = run_cli(&fixture, &["daemon", "status"]);
+    let live = fixture.run_cli(&["daemon", "status"]);
     assert!(live.status.success());
     let live: serde_json::Value = serde_json::from_slice(&live.stdout).expect("live json");
     assert_eq!(live["state"], serde_json::json!("running"));

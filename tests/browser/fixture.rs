@@ -10,6 +10,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::json;
 
+const CLI_TIMEOUT: Duration = Duration::from_secs(60);
+
 pub(crate) fn read_request_head(stream: &mut impl Read) -> Option<String> {
     let head = read_request_head_bytes(stream)?;
     Some(String::from_utf8_lossy(&head).into_owned())
@@ -463,6 +465,34 @@ impl Fixture {
 
     pub fn data(&self) -> &std::path::Path {
         &self.data
+    }
+
+    pub fn run_cli(&self, args: &[&str]) -> std::process::Output {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_tinybrowser"))
+            .args(args)
+            .env("XDG_RUNTIME_DIR", &self.runtime)
+            .env("XDG_DATA_HOME", &self.data)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn cli");
+        let deadline = Instant::now() + CLI_TIMEOUT;
+        loop {
+            if child.try_wait().expect("cli wait").is_some() {
+                return child.wait_with_output().expect("cli output");
+            }
+            if Instant::now() >= deadline {
+                child.kill().expect("kill cli");
+                let output = child.wait_with_output().expect("cli output");
+                panic!(
+                    "{args:?} did not exit within {}s; stderr: {}",
+                    CLI_TIMEOUT.as_secs(),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     pub fn children(&mut self) -> &mut [Child] {
