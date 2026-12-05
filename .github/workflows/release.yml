@@ -241,9 +241,6 @@ jobs:
           restore-keys: cargo-${{ runner.os }}-x86_64-
       - name: Build
         shell: bash
-        env:
-          # Override .cargo/config.toml's GCC/Clang CFLAGS for MSVC cl.exe.
-          CFLAGS: ""
         run: |
           cargo build --release --locked -p tinybrowser --target x86_64-pc-windows-msvc --config 'profile.release.rustflags=[]'
           ls -lh target/x86_64-pc-windows-msvc/release/tinybrowser.exe
