@@ -553,6 +553,51 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn evaluate_returns_the_javascript_string_coercion() {
+        let local = LocalSet::new();
+        let _entered = local.enter();
+        let completed = rt::timeout(
+            Duration::from_secs(60),
+            local.run_until(async {
+                let browser = open(Arc::new(EmbeddedCarrier::new()));
+                let tab = browser.handle().create_tab().await.expect("tab");
+                tab.goto("https://example.test/a")
+                    .await
+                    .expect("first page");
+
+                let cases = [
+                    ("null", ""),
+                    ("undefined", ""),
+                    ("[1, 2]", "1,2"),
+                    ("({ a: 1 })", "[object Object]"),
+                    ("1e21", "1e+21"),
+                ];
+                for (source, expected) in cases {
+                    assert_eq!(
+                        tab.evaluate(source).await.expect(source),
+                        expected,
+                        "{source} coerces with ToString"
+                    );
+                }
+                assert_eq!(
+                    tab.evaluate_in(FrameId::MAIN, "document.title")
+                        .await
+                        .expect("title"),
+                    "a",
+                    "evaluate-in reads the requested frame"
+                );
+
+                browser.close().await.expect("browser closes");
+            }),
+        )
+        .await;
+        assert!(
+            completed.is_ok(),
+            "evaluate did not answer through the embedded carrier"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn embedded_render_document_generation_and_fonts() {
         let local = LocalSet::new();
         let _entered = local.enter();

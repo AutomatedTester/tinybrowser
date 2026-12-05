@@ -95,6 +95,11 @@ impl InitScriptId {
     pub fn get(self) -> u64 {
         self.0
     }
+
+    #[must_use]
+    pub const fn from_raw(raw: u64) -> Self {
+        Self(raw)
+    }
 }
 
 #[derive(Default)]

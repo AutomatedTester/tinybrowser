@@ -462,6 +462,7 @@ impl Agent {
                     body: None,
                     initiator: wire_initiator(dial.initiator, dial.partition_key),
                     initiator_kind: dial.initiator_kind,
+                    owner: dial.owner,
                 },
                 budget,
             )
@@ -552,6 +553,7 @@ impl Agent {
             on_redirect: request.on_redirect.as_ref(),
             same_site_cookie_policy: request.same_site_cookie_policy,
             partition_key: request.partition_key.as_deref(),
+            owner: request.owner,
         };
         let mut hop = Hop {
             method: request.method,
@@ -724,6 +726,7 @@ impl Agent {
                     body: hop.body.clone(),
                     initiator: wire_initiator(dial.initiator, dial.partition_key),
                     initiator_kind: dial.initiator_kind,
+                    owner: dial.owner,
                 },
                 budget.clone(),
             )
@@ -817,6 +820,7 @@ pub struct Request {
     // https://github.com/privacycg/CHIPS#computing-the-cookie-partition-key
     pub partition_key: Option<String>,
     pub overrides: RequestOverrides,
+    pub owner: Option<u64>,
 }
 
 impl std::fmt::Debug for Request {
@@ -837,6 +841,7 @@ impl std::fmt::Debug for Request {
             .field("same_site_cookie_policy", &self.same_site_cookie_policy)
             .field("partition_key", &self.partition_key)
             .field("overrides", &self.overrides)
+            .field("owner", &self.owner)
             .finish()
     }
 }
@@ -865,6 +870,7 @@ impl Request {
             same_site_cookie_policy: SameSiteCookiePolicy::All,
             partition_key: None,
             overrides: RequestOverrides::default(),
+            owner: None,
         }
     }
 }
@@ -1059,6 +1065,7 @@ struct Dial<'a> {
     on_redirect: Option<&'a RedirectGate>,
     same_site_cookie_policy: SameSiteCookiePolicy,
     partition_key: Option<&'a str>,
+    owner: Option<u64>,
 }
 
 impl Dial<'_> {

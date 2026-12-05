@@ -86,6 +86,7 @@ pub struct Dialer {
     cache: Arc<HttpCache>,
     // https://w3c.github.io/webappsec-referrer-policy/#integration-with-css
     sheets: Arc<Mutex<HashMap<url::Origin, HashSet<Url>>>>,
+    owner: Option<u64>,
 }
 
 impl Dialer {
@@ -95,7 +96,14 @@ impl Dialer {
             agent,
             cache,
             sheets: Arc::new(Mutex::new(HashMap::new())),
+            owner: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_owner(mut self, owner: u64) -> Self {
+        self.owner = Some(owner);
+        self
     }
 
     #[must_use]
@@ -143,6 +151,7 @@ impl Dialer {
         let deadline = Instant::now() + crate::budget(request);
         let mut outbound = self.build_outbound(request, initiator, deadline)?;
         outbound.overrides = overrides;
+        outbound.owner = self.owner;
         // https://www.rfc-editor.org/rfc/rfc9111#section-4.1
         let mut sent = sent_headers(&outbound);
         if let Some(cookie) = self.agent.outbound_cookie_header(&outbound) {

@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker};
 
 use bytes::Bytes;
@@ -17,7 +17,6 @@ use crate::bindings::tinybrowser::browser::host;
 use crate::bindings::tinybrowser::browser::types::{
     FetchError, FetchRequest, FetchResponse, Header,
 };
-use crate::lock;
 
 pub(crate) type Answer = Result<FetchResponse, FetchError>;
 
@@ -75,7 +74,11 @@ impl HostTransport {
         lock(&self.exchanges).remove(&id).is_some()
     }
 
-    pub(crate) fn exchange_for(
+    pub(crate) fn has_outstanding(&self) -> bool {
+        !lock(&self.exchanges).is_empty()
+    }
+
+    fn exchange_for(
         &self,
         owner: u64,
         request: WireRequest,
@@ -143,40 +146,7 @@ impl HostTransport {
             })
         })
     }
-}
 
-pub(crate) struct OwnerTransport {
-    inner: Arc<HostTransport>,
-    owner: u64,
-}
-
-impl OwnerTransport {
-    pub(crate) fn new(inner: Arc<HostTransport>, owner: u64) -> Self {
-        Self { inner, owner }
-    }
-}
-
-impl Transport for OwnerTransport {
-    fn exchange(
-        &self,
-        request: WireRequest,
-        budget: HopBudget,
-    ) -> Pin<Box<dyn Future<Output = Result<WireResponse, NetError>> + Send + '_>> {
-        self.inner.exchange_for(self.owner, request, budget)
-    }
-}
-
-impl Transport for HostTransport {
-    fn exchange(
-        &self,
-        _request: WireRequest,
-        _budget: HopBudget,
-    ) -> Pin<Box<dyn Future<Output = Result<WireResponse, NetError>> + Send + '_>> {
-        Box::pin(async { Err(refused("the fetch request has no owner")) })
-    }
-}
-
-impl HostTransport {
     fn map_error(error: FetchError, host: &str, timeout_kind: TimeoutKind) -> NetError {
         let transport = match error {
             FetchError::Dns => TransportError::Dns(host.into()),
@@ -188,6 +158,19 @@ impl HostTransport {
             FetchError::Cancelled => TransportError::Connect("host cancelled the exchange".into()),
         };
         NetError::Transport(transport)
+    }
+}
+
+impl Transport for HostTransport {
+    fn exchange(
+        &self,
+        request: WireRequest,
+        budget: HopBudget,
+    ) -> Pin<Box<dyn Future<Output = Result<WireResponse, NetError>> + Send + '_>> {
+        match request.owner {
+            Some(owner) => self.exchange_for(owner, request, budget),
+            None => Box::pin(async { Err(refused("the fetch request has no owner")) }),
+        }
     }
 }
 
@@ -226,12 +209,14 @@ fn refused(reason: &str) -> NetError {
     NetError::Transport(TransportError::Connect(reason.into()))
 }
 
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::AtomicBool;
     use std::task::Wake;
-
-    use renderer::DialFailure;
 
     use super::*;
 
@@ -248,24 +233,23 @@ mod tests {
     }
 
     #[test]
-    fn host_failures_map_to_dial_failures() {
-        let cases = [
-            (FetchError::Dns, DialFailure::Dns),
-            (FetchError::Connect, DialFailure::Connect),
-            (FetchError::Tls, DialFailure::Tls),
-            (FetchError::Timeout, DialFailure::Timeout),
-            (FetchError::Limit, DialFailure::Limit),
-            (FetchError::QueueFull, DialFailure::QueueFull),
-            (FetchError::Cancelled, DialFailure::Connect),
-        ];
-        for (error, expected) in cases {
-            let mapped = HostTransport::map_error(error, "example.test", TimeoutKind::PerCall);
-            assert_eq!(dial::dial_failure(&mapped), expected, "{error:?}");
-        }
+    fn host_failures_map_to_transport_errors() {
         let dns = HostTransport::map_error(FetchError::Dns, "missing.test", TimeoutKind::PerCall);
         assert!(
             matches!(dns, NetError::Transport(TransportError::Dns(ref host)) if host.as_ref() == "missing.test")
         );
+        assert!(matches!(
+            HostTransport::map_error(FetchError::Timeout, "a.test", TimeoutKind::PerCall),
+            NetError::Transport(TransportError::Timeout(TimeoutKind::PerCall))
+        ));
+        assert!(matches!(
+            HostTransport::map_error(FetchError::Limit, "a.test", TimeoutKind::PerCall),
+            NetError::Transport(TransportError::BodyTooLarge)
+        ));
+        assert!(matches!(
+            HostTransport::map_error(FetchError::QueueFull, "a.test", TimeoutKind::PerCall),
+            NetError::Transport(TransportError::Capacity)
+        ));
     }
 
     #[test]

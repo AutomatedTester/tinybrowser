@@ -685,6 +685,7 @@ impl Session {
                 Command::ExecuteScript { .. } => {
                     Reply::Value(Err(stream_error("unknown assignment")))
                 }
+                Command::Evaluate { .. } => Reply::Text(Err(stream_error("unknown assignment"))),
                 Command::Screenshot { .. } => Reply::Screenshot {
                     result: Err(stream_error("unknown assignment")),
                 },
@@ -1002,6 +1003,9 @@ fn handle_command(engine: &mut Engine, command: Command) -> Handled {
             let value = engine.execute_remote_in(frame, source.as_ref(), timeout);
             Handled::Reply(Reply::Value(value))
         }
+        Command::Evaluate { frame, source } => {
+            Handled::Reply(Reply::Text(engine.eval_in(frame, &source)))
+        }
         Command::AddInitScript {
             id,
             source,
@@ -1050,14 +1054,8 @@ fn handle_command(engine: &mut Engine, command: Command) -> Handled {
             engine.cancel_js_waiter(id);
             Handled::Reply(Reply::Unit(Ok(())))
         }
-        Command::Screenshot { frame, request } => match engine.screenshot_frame(frame, &request) {
-            Ok(png) => Handled::Screenshot(png),
-            Err(error) => Handled::Reply(Reply::Screenshot { result: Err(error) }),
-        },
-        Command::Render { frame, request } => match engine.render_frame(frame, &request) {
-            Ok(image) => Handled::Render(image),
-            Err(error) => Handled::Reply(Reply::Rgba { result: Err(error) }),
-        },
+        Command::Screenshot { frame, request } => screenshot(engine, frame, &request),
+        Command::Render { frame, request } => render(engine, frame, &request),
         Command::DocumentGeneration { frame } => {
             Handled::Reply(Reply::Generation(engine.document_generation(frame)))
         }
@@ -1091,6 +1089,24 @@ fn handle_command(engine: &mut Engine, command: Command) -> Handled {
             engine.set_history(frame, &history);
             Handled::Reply(Reply::Unit(Ok(())))
         }
+    }
+}
+
+fn screenshot(
+    engine: &mut Engine,
+    frame: FrameId,
+    request: &renderer::ScreenshotRequest,
+) -> Handled {
+    match engine.screenshot_frame(frame, request) {
+        Ok(png) => Handled::Screenshot(png),
+        Err(error) => Handled::Reply(Reply::Screenshot { result: Err(error) }),
+    }
+}
+
+fn render(engine: &mut Engine, frame: FrameId, request: &renderer::ScreenshotRequest) -> Handled {
+    match engine.render_frame(frame, request) {
+        Ok(image) => Handled::Render(image),
+        Err(error) => Handled::Reply(Reply::Rgba { result: Err(error) }),
     }
 }
 

@@ -29,7 +29,9 @@ use crate::profile::{Profile, ProfilePersistence};
 use crate::prompt::PromptBroker;
 #[cfg(not(target_family = "wasm"))]
 use crate::sandbox::RendererSandbox;
-use crate::storage::{StorageState, changed_origins, group_origin_rows, origin_storage_rows};
+use crate::storage::{
+    OriginStorage, StorageState, changed_origins, group_origin_rows, origin_storage_rows,
+};
 use webstorage::{StorageChange, StorageKey, StorageKind};
 
 const BROWSER_COMMAND_CAPACITY: usize = 256;
@@ -508,6 +510,24 @@ impl BrowserHandle {
         self.ensure_open()?;
         let key = StorageKey::parse(origin).ok_or(BrowserError::InvalidOrigin)?;
         self.context.session_storage().clear(tab, &key);
+        Ok(())
+    }
+
+    pub fn export_session_storage(&self, tab: TabId) -> Result<Vec<OriginStorage>, BrowserError> {
+        self.ensure_open()?;
+        Ok(group_origin_rows(
+            self.context.session_storage().export(tab),
+        ))
+    }
+
+    pub fn import_session_storage(
+        &self,
+        tab: TabId,
+        state: Vec<OriginStorage>,
+    ) -> Result<(), BrowserError> {
+        self.ensure_open()?;
+        let rows = origin_storage_rows(state).ok_or(BrowserError::InvalidOrigin)?;
+        self.context.session_storage().import(tab, rows);
         Ok(())
     }
 

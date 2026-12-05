@@ -201,6 +201,8 @@ enum Command {
         timeout: Option<Duration>,
         reply: ReplySender<RemoteValue>,
     },
+    // https://tc39.es/ecma262/#sec-tostring
+    Evaluate(EvaluateCommand),
     AddInitScript {
         source: String,
         run_immediately: bool,
@@ -487,6 +489,23 @@ impl TabHandle {
         .await
     }
 
+    // https://tc39.es/ecma262/#sec-tostring
+    pub async fn evaluate(&self, source: &str) -> Result<String, TabError> {
+        self.evaluate_in(FrameId::MAIN, source).await
+    }
+
+    // https://tc39.es/ecma262/#sec-tostring
+    pub async fn evaluate_in(&self, frame: FrameId, source: &str) -> Result<String, TabError> {
+        self.ask(|reply| {
+            Command::Evaluate(EvaluateCommand {
+                frame,
+                source: source.to_owned(),
+                reply,
+            })
+        })
+        .await
+    }
+
     pub async fn viewport(&self) -> Result<renderer::Viewport, TabError> {
         self.ask(|reply| Command::Viewport { reply }).await
     }
@@ -767,6 +786,7 @@ impl TabTask {
         tabs: TabRegistry,
         tab: NewTab,
     ) -> Self {
+        let network = network.with_tab(id);
         let (client, server) = exchange::local(COMMAND_CAPACITY);
         let subscribers = client.subscriber_probe();
         let notifier = server.notifier();
@@ -779,7 +799,7 @@ impl TabTask {
         };
         let tab = Tab::new(
             id,
-            network.with_tab(id),
+            network,
             partition,
             renderers,
             TabEvents {
@@ -2549,6 +2569,7 @@ impl Command {
             | Command::AddBinding { reply, .. } => reply.is_closed(),
             Command::AdoptRenderer { reply, .. } => reply.is_closed(),
             Command::Execute { reply, .. } => reply.is_closed(),
+            Command::Evaluate(evaluate) => evaluate.reply.is_closed(),
             Command::AddInitScript { reply, .. } | Command::DocumentGeneration { reply, .. } => {
                 reply.is_closed()
             }
@@ -2586,6 +2607,7 @@ impl Command {
                 timeout,
                 reply,
             } => answer(reply, execute_script(tab, frame, source, timeout).await),
+            Command::Evaluate(evaluate) => evaluate.serve(tab).await,
             Command::AddInitScript {
                 source,
                 run_immediately,
@@ -2748,6 +2770,24 @@ async fn execute_script(
     })
     .await
     .and_then(reply_value)
+}
+
+struct EvaluateCommand {
+    frame: FrameId,
+    source: String,
+    reply: ReplySender<String>,
+}
+
+impl EvaluateCommand {
+    async fn serve(self, tab: &mut Tab) {
+        answer(self.reply, evaluate(tab, self.frame, self.source).await);
+    }
+}
+
+async fn evaluate(tab: &mut Tab, frame: FrameId, source: String) -> Result<String, TabError> {
+    tab.renderer_request(RendererCommand::Evaluate { frame, source })
+        .await
+        .and_then(reply_text)
 }
 
 async fn add_init_script(
@@ -3092,6 +3132,7 @@ fn reply_unit(reply: Reply) -> Result<(), TabError> {
     match reply {
         Reply::Unit(result) => result,
         Reply::Value(_)
+        | Reply::Text(_)
         | Reply::Screenshot { .. }
         | Reply::Rgba { .. }
         | Reply::Generation(_)
@@ -3105,6 +3146,21 @@ fn reply_value(reply: Reply) -> Result<RemoteValue, TabError> {
     match reply {
         Reply::Value(result) => result,
         Reply::Unit(_)
+        | Reply::Text(_)
+        | Reply::Screenshot { .. }
+        | Reply::Rgba { .. }
+        | Reply::Generation(_)
+        | Reply::ContentSize(_)
+        | Reply::DocumentState(_)
+        | Reply::Dom(_) => Err(TabError::ActorStopped),
+    }
+}
+
+fn reply_text(reply: Reply) -> Result<String, TabError> {
+    match reply {
+        Reply::Text(result) => result,
+        Reply::Unit(_)
+        | Reply::Value(_)
         | Reply::Screenshot { .. }
         | Reply::Rgba { .. }
         | Reply::Generation(_)
@@ -3119,6 +3175,7 @@ fn reply_generation(reply: Reply) -> Result<u64, TabError> {
         Reply::Generation(result) => result,
         Reply::Unit(_)
         | Reply::Value(_)
+        | Reply::Text(_)
         | Reply::Screenshot { .. }
         | Reply::Rgba { .. }
         | Reply::ContentSize(_)
@@ -3132,6 +3189,7 @@ fn reply_content_size(reply: Reply) -> Result<(f32, f32), TabError> {
         Reply::ContentSize(result) => result,
         Reply::Unit(_)
         | Reply::Value(_)
+        | Reply::Text(_)
         | Reply::Screenshot { .. }
         | Reply::Rgba { .. }
         | Reply::Generation(_)
@@ -3145,6 +3203,7 @@ fn reply_dom(reply: Reply) -> Result<renderer::DomReply, TabError> {
         Reply::Dom(result) => result.map(|reply| *reply),
         Reply::Unit(_)
         | Reply::Value(_)
+        | Reply::Text(_)
         | Reply::Screenshot { .. }
         | Reply::Rgba { .. }
         | Reply::Generation(_)

@@ -32,6 +32,11 @@ pub enum Command {
         source: renderer::ScriptSource,
         timeout_ms: Option<u64>,
     },
+    // https://tc39.es/ecma262/#sec-tostring
+    Evaluate {
+        frame: FrameId,
+        source: String,
+    },
     Screenshot {
         frame: FrameId,
         request: renderer::ScreenshotRequest,
@@ -113,6 +118,7 @@ pub enum Command {
 pub enum Reply {
     Unit(Result<(), TabError>),
     Value(Result<RemoteValue, TabError>),
+    Text(Result<String, TabError>),
     Screenshot { result: Result<u32, TabError> },
     Rgba { result: Result<RgbaSize, TabError> },
     Generation(Result<u64, TabError>),

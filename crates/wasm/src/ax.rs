@@ -3,22 +3,29 @@
 
 use std::collections::HashMap;
 
+use browser::{FrameId, TabError, TabHandle};
 use renderer::{
     AxNode as EngineAxNode, AxPropertyValue, AxTreeOptions as EngineAxTreeOptions, DomRect,
-    DomReply, DomRequest, EmbeddedRenderer, FrameId, TabError,
+    DomReply, DomRequest,
 };
 
-use crate::Tab;
 use crate::bindings::exports::tinybrowser::browser::engine::{
-    AxNode, AxProperty, AxPropertyValue as WitAxPropertyValue, AxTree, AxTreeOptions, ContentSize,
-    DomError, NodeHandle, NodeState, Rect,
+    AxNode, AxProperty, AxPropertyValue as WitAxPropertyValue, AxTree, AxTreeOptions, DomError,
+    NodeHandle, NodeState, Rect,
 };
+use crate::runtime;
 
 // https://chromedevtools.github.io/devtools-protocol/tot/Accessibility/#method-getFullAXTree — UA-defined node budget when the caller names none.
 const DEFAULT_AX_NODE_BUDGET: u32 = 16_384;
 
-pub(crate) fn ax_tree(tab: &Tab, options: Option<AxTreeOptions>) -> Result<AxTree, String> {
-    tab.ensure_open()?;
+pub(crate) fn ax_tree(tab: &TabHandle, options: Option<AxTreeOptions>) -> Result<AxTree, String> {
+    runtime::drive_sync(ax_tree_inner(tab, options))?
+}
+
+async fn ax_tree_inner(tab: &TabHandle, options: Option<AxTreeOptions>) -> Result<AxTree, String> {
+    if tab.is_closed() {
+        return Err("tab is closed".to_owned());
+    }
     let options = options.unwrap_or(AxTreeOptions {
         root: None,
         include_ignored: true,
@@ -35,17 +42,17 @@ pub(crate) fn ax_tree(tab: &Tab, options: Option<AxTreeOptions>) -> Result<AxTre
     } else {
         options.max_nodes
     };
-    let mut renderer = tab.renderer.borrow_mut();
     if let Some(handle) = &options.root {
-        check_handle(&renderer, handle).map_err(handle_error)?;
+        check_handle(tab, handle).await.map_err(handle_error)?;
     }
     let mut collected = collect_frame(
-        &mut renderer,
+        tab,
         frame,
         options.root.as_ref().map(|handle| handle.node),
         &options,
         budget,
-    )?;
+    )
+    .await?;
     let mut remaining = budget.saturating_sub(node_count(&collected.nodes));
     let mut truncated = collected.truncated;
     let mut nodes = std::mem::take(&mut collected.nodes);
@@ -54,18 +61,19 @@ pub(crate) fn ax_tree(tab: &Tab, options: Option<AxTreeOptions>) -> Result<AxTre
         .or_else(|| nodes.first().map(|node| node.handle));
     if options.include_frames && options.root.is_none() {
         let targets = iframe_slots(&nodes);
-        for (index, child) in tab.services.child_frames().into_iter().enumerate() {
+        let children = tab.frames().await.map_err(|error| error.to_string())?;
+        for (index, child) in children
+            .iter()
+            .filter(|frame| frame.parent == Some(FrameId::MAIN))
+            .map(|frame| frame.id)
+            .enumerate()
+        {
             if remaining == 0 {
                 truncated = true;
                 break;
             }
-            let Ok(mut child_tree) = collect_frame(
-                &mut renderer,
-                FrameId::new(child),
-                None,
-                &options,
-                remaining,
-            ) else {
+            let Ok(mut child_tree) = collect_frame(tab, child, None, &options, remaining).await
+            else {
                 continue;
             };
             remaining = remaining.saturating_sub(node_count(&child_tree.nodes));
@@ -106,15 +114,16 @@ struct CollectedFrame {
     mutation_epoch: u64,
 }
 
-fn collect_frame(
-    renderer: &mut EmbeddedRenderer,
+async fn collect_frame(
+    tab: &TabHandle,
     frame: FrameId,
     root: Option<u64>,
     options: &AxTreeOptions,
     budget: u32,
 ) -> Result<CollectedFrame, String> {
-    let generation = renderer
+    let generation = tab
         .document_generation(frame)
+        .await
         .map_err(|error| error.to_string())?;
     let request_options = EngineAxTreeOptions {
         root,
@@ -122,13 +131,14 @@ fn collect_frame(
         include_text: options.include_text,
         max_nodes: Some(budget),
     };
-    let reply = renderer
-        .dom(
+    let reply = tab
+        .dom_in(
             frame,
-            &DomRequest::GetFullAxTree {
+            DomRequest::GetFullAxTree {
                 options: request_options,
             },
         )
+        .await
         .map_err(|error| error.to_string())?;
     let DomReply::AxTree {
         nodes,
@@ -232,12 +242,16 @@ fn same_handle(left: &NodeHandle, right: &NodeHandle) -> bool {
         && left.document_generation == right.document_generation
 }
 
-pub(crate) fn ax_node(tab: &Tab, handle: NodeHandle) -> Result<AxNode, DomError> {
-    tab.ensure_open().map_err(DomError::Failed)?;
-    let mut renderer = tab.renderer.borrow_mut();
-    let frame = check_handle(&renderer, &handle)?;
-    let reply = renderer
-        .dom(frame, &DomRequest::GetAxNode { node: handle.node })
+pub(crate) fn ax_node(tab: &TabHandle, handle: NodeHandle) -> Result<AxNode, DomError> {
+    runtime::drive_sync(ax_node_inner(tab, handle)).map_err(DomError::Failed)?
+}
+
+async fn ax_node_inner(tab: &TabHandle, handle: NodeHandle) -> Result<AxNode, DomError> {
+    ensure_dom_open(tab)?;
+    let frame = check_handle(tab, &handle).await?;
+    let reply = tab
+        .dom_in(frame, DomRequest::GetAxNode { node: handle.node })
+        .await
         .map_err(engine_error)?;
     let DomReply::AxNode { node } = reply else {
         return Err(DomError::Failed(
@@ -260,12 +274,16 @@ pub(crate) fn ax_node(tab: &Tab, handle: NodeHandle) -> Result<AxNode, DomError>
     })
 }
 
-pub(crate) fn node_box(tab: &Tab, handle: NodeHandle) -> Result<Option<Rect>, DomError> {
-    tab.ensure_open().map_err(DomError::Failed)?;
-    let mut renderer = tab.renderer.borrow_mut();
-    let frame = check_handle(&renderer, &handle)?;
-    let reply = renderer
-        .dom(frame, &DomRequest::GetViewportBox { node: handle.node })
+pub(crate) fn node_box(tab: &TabHandle, handle: NodeHandle) -> Result<Option<Rect>, DomError> {
+    runtime::drive_sync(node_box_inner(tab, handle)).map_err(DomError::Failed)?
+}
+
+async fn node_box_inner(tab: &TabHandle, handle: NodeHandle) -> Result<Option<Rect>, DomError> {
+    ensure_dom_open(tab)?;
+    let frame = check_handle(tab, &handle).await?;
+    let reply = tab
+        .dom_in(frame, DomRequest::GetViewportBox { node: handle.node })
+        .await
         .map_err(engine_error)?;
     let DomReply::ViewportBox { rect } = reply else {
         return Err(DomError::Failed(
@@ -275,15 +293,20 @@ pub(crate) fn node_box(tab: &Tab, handle: NodeHandle) -> Result<Option<Rect>, Do
     if let Some(rect) = rect {
         return Ok(Some(rect_of(rect)));
     }
-    ensure_node(&mut renderer, frame, &handle)?;
+    ensure_node(tab, frame, &handle).await?;
     Ok(None)
 }
-pub(crate) fn node_quads(tab: &Tab, handle: NodeHandle) -> Result<Vec<Rect>, DomError> {
-    tab.ensure_open().map_err(DomError::Failed)?;
-    let mut renderer = tab.renderer.borrow_mut();
-    let frame = check_handle(&renderer, &handle)?;
-    let reply = renderer
-        .dom(frame, &DomRequest::GetViewportQuads { node: handle.node })
+
+pub(crate) fn node_quads(tab: &TabHandle, handle: NodeHandle) -> Result<Vec<Rect>, DomError> {
+    runtime::drive_sync(node_quads_inner(tab, handle)).map_err(DomError::Failed)?
+}
+
+async fn node_quads_inner(tab: &TabHandle, handle: NodeHandle) -> Result<Vec<Rect>, DomError> {
+    ensure_dom_open(tab)?;
+    let frame = check_handle(tab, &handle).await?;
+    let reply = tab
+        .dom_in(frame, DomRequest::GetViewportQuads { node: handle.node })
+        .await
         .map_err(engine_error)?;
     let DomReply::ViewportQuads { quads } = reply else {
         return Err(DomError::Failed(
@@ -291,17 +314,21 @@ pub(crate) fn node_quads(tab: &Tab, handle: NodeHandle) -> Result<Vec<Rect>, Dom
         ));
     };
     if quads.is_empty() {
-        ensure_node(&mut renderer, frame, &handle)?;
+        ensure_node(tab, frame, &handle).await?;
     }
     Ok(quads.into_iter().map(rect_of).collect())
 }
 
-pub(crate) fn node_state(tab: &Tab, handle: NodeHandle) -> Result<NodeState, DomError> {
-    tab.ensure_open().map_err(DomError::Failed)?;
-    let mut renderer = tab.renderer.borrow_mut();
-    let frame = check_handle(&renderer, &handle)?;
-    let reply = renderer
-        .dom(frame, &DomRequest::GetNodeState { node: handle.node })
+pub(crate) fn node_state(tab: &TabHandle, handle: NodeHandle) -> Result<NodeState, DomError> {
+    runtime::drive_sync(node_state_inner(tab, handle)).map_err(DomError::Failed)?
+}
+
+async fn node_state_inner(tab: &TabHandle, handle: NodeHandle) -> Result<NodeState, DomError> {
+    ensure_dom_open(tab)?;
+    let frame = check_handle(tab, &handle).await?;
+    let reply = tab
+        .dom_in(frame, DomRequest::GetNodeState { node: handle.node })
+        .await
         .map_err(engine_error)?;
     let DomReply::NodeState { state } = reply else {
         return Err(DomError::Failed(
@@ -332,17 +359,27 @@ pub(crate) fn node_state(tab: &Tab, handle: NodeHandle) -> Result<NodeState, Dom
 }
 
 pub(crate) fn node_attributes(
-    tab: &Tab,
+    tab: &TabHandle,
     handle: NodeHandle,
 ) -> Result<Vec<(String, String)>, DomError> {
-    tab.ensure_open().map_err(DomError::Failed)?;
-    let mut renderer = tab.renderer.borrow_mut();
-    let frame = check_handle(&renderer, &handle)?;
-    let reply = match renderer.dom(frame, &DomRequest::GetAttributes { node: handle.node }) {
+    runtime::drive_sync(node_attributes_inner(tab, handle)).map_err(DomError::Failed)?
+}
+
+async fn node_attributes_inner(
+    tab: &TabHandle,
+    handle: NodeHandle,
+) -> Result<Vec<(String, String)>, DomError> {
+    ensure_dom_open(tab)?;
+    let frame = check_handle(tab, &handle).await?;
+    let reply = match tab
+        .dom_in(frame, DomRequest::GetAttributes { node: handle.node })
+        .await
+    {
         Ok(reply) => reply,
         Err(error) => {
             let engine = engine_error(error);
-            return Err(ensure_node(&mut renderer, frame, &handle)
+            return Err(ensure_node(tab, frame, &handle)
+                .await
                 .err()
                 .unwrap_or(engine));
         }
@@ -365,27 +402,41 @@ pub(crate) fn node_attributes(
     Ok(pairs)
 }
 
-pub(crate) fn scroll_into_view(tab: &Tab, handle: NodeHandle) -> Result<(), DomError> {
-    tab.ensure_open().map_err(DomError::Failed)?;
-    let mut renderer = tab.renderer.borrow_mut();
-    let frame = check_handle(&renderer, &handle)?;
-    ensure_node(&mut renderer, frame, &handle)?;
-    let reply = renderer
-        .dom(
+pub(crate) fn scroll_into_view(tab: &TabHandle, handle: NodeHandle) -> Result<(), DomError> {
+    runtime::drive_sync(scroll_into_view_inner(tab, handle)).map_err(DomError::Failed)?
+}
+
+async fn scroll_into_view_inner(tab: &TabHandle, handle: NodeHandle) -> Result<(), DomError> {
+    ensure_dom_open(tab)?;
+    let frame = check_handle(tab, &handle).await?;
+    ensure_node(tab, frame, &handle).await?;
+    let reply = tab
+        .dom_in(
             frame,
-            &DomRequest::ScrollIntoViewIfNeeded { node: handle.node },
+            DomRequest::ScrollIntoViewIfNeeded { node: handle.node },
         )
+        .await
         .map_err(engine_error)?;
     expect_unit(&reply)
 }
 
-pub(crate) fn focus_node(tab: &Tab, handle: NodeHandle) -> Result<Option<NodeHandle>, DomError> {
-    tab.ensure_open().map_err(DomError::Failed)?;
-    let mut renderer = tab.renderer.borrow_mut();
-    let frame = check_handle(&renderer, &handle)?;
+pub(crate) fn focus_node(
+    tab: &TabHandle,
+    handle: NodeHandle,
+) -> Result<Option<NodeHandle>, DomError> {
+    runtime::drive_sync(focus_node_inner(tab, handle)).map_err(DomError::Failed)?
+}
+
+async fn focus_node_inner(
+    tab: &TabHandle,
+    handle: NodeHandle,
+) -> Result<Option<NodeHandle>, DomError> {
+    ensure_dom_open(tab)?;
+    let frame = check_handle(tab, &handle).await?;
     let generation = handle.document_generation;
-    let reply = renderer
-        .dom(frame, &DomRequest::FocusNode { node: handle.node })
+    let reply = tab
+        .dom_in(frame, DomRequest::FocusNode { node: handle.node })
+        .await
         .map_err(engine_error)?;
     let DomReply::Focused { node_id } = reply else {
         return Err(DomError::Failed(
@@ -399,18 +450,25 @@ pub(crate) fn focus_node(tab: &Tab, handle: NodeHandle) -> Result<Option<NodeHan
             document_generation: generation,
         }));
     }
-    ensure_node(&mut renderer, frame, &handle)?;
+    ensure_node(tab, frame, &handle).await?;
     Ok(None)
 }
 
-pub(crate) fn hit_test(tab: &Tab, x: f64, y: f64) -> Result<Option<NodeHandle>, String> {
-    tab.ensure_open()?;
-    let mut renderer = tab.renderer.borrow_mut();
-    let generation = renderer
+pub(crate) fn hit_test(tab: &TabHandle, x: f64, y: f64) -> Result<Option<NodeHandle>, String> {
+    runtime::drive_sync(hit_test_inner(tab, x, y))?
+}
+
+async fn hit_test_inner(tab: &TabHandle, x: f64, y: f64) -> Result<Option<NodeHandle>, String> {
+    if tab.is_closed() {
+        return Err("tab is closed".to_owned());
+    }
+    let generation = tab
         .document_generation(FrameId::MAIN)
+        .await
         .map_err(|error| error.to_string())?;
-    let reply = renderer
-        .dom(FrameId::MAIN, &DomRequest::GetNodeForLocation { x, y })
+    let reply = tab
+        .dom_in(FrameId::MAIN, DomRequest::GetNodeForLocation { x, y })
+        .await
         .map_err(|error| error.to_string())?;
     let DomReply::NodeForLocation { node_id } = reply else {
         return Err("the engine answered a hit test with another reply".to_owned());
@@ -423,39 +481,43 @@ pub(crate) fn hit_test(tab: &Tab, x: f64, y: f64) -> Result<Option<NodeHandle>, 
 }
 
 pub(crate) fn query_selector(
-    tab: &Tab,
+    tab: &TabHandle,
     root: Option<NodeHandle>,
     selector: &str,
 ) -> Result<Option<NodeHandle>, DomError> {
-    let found = query(tab, root, selector, false)?;
-    Ok(found.into_iter().next())
+    let found = runtime::drive_sync(query(tab, root, selector, false)).map_err(DomError::Failed)?;
+    found.map(|nodes| nodes.into_iter().next())
 }
 
 pub(crate) fn query_selector_all(
-    tab: &Tab,
+    tab: &TabHandle,
     root: Option<NodeHandle>,
     selector: &str,
 ) -> Result<Vec<NodeHandle>, DomError> {
-    query(tab, root, selector, true)
+    runtime::drive_sync(query(tab, root, selector, true)).map_err(DomError::Failed)?
 }
 
-fn query(
-    tab: &Tab,
+async fn query(
+    tab: &TabHandle,
     root: Option<NodeHandle>,
     selector: &str,
     all: bool,
 ) -> Result<Vec<NodeHandle>, DomError> {
-    tab.ensure_open().map_err(DomError::Failed)?;
-    let mut renderer = tab.renderer.borrow_mut();
+    ensure_dom_open(tab)?;
     let (frame, node, generation) = if let Some(handle) = &root {
-        let frame = check_handle(&renderer, handle)?;
-        (frame, handle.node, handle.document_generation)
+        (
+            check_handle(tab, handle).await?,
+            handle.node,
+            handle.document_generation,
+        )
     } else {
-        let generation = renderer
+        let generation = tab
             .document_generation(FrameId::MAIN)
+            .await
             .map_err(engine_error)?;
-        let reply = renderer
-            .dom(FrameId::MAIN, &DomRequest::GetDocument)
+        let reply = tab
+            .dom_in(FrameId::MAIN, DomRequest::GetDocument)
+            .await
             .map_err(engine_error)?;
         let DomReply::Document { root } = reply else {
             return Err(DomError::Failed(
@@ -475,7 +537,7 @@ fn query(
             selector: selector.to_owned(),
         }
     };
-    let reply = renderer.dom(frame, &request).map_err(engine_error)?;
+    let reply = tab.dom_in(frame, request).await.map_err(engine_error)?;
     let ids = match reply {
         DomReply::NodeId { node_id } => vec![node_id],
         DomReply::NodeIds { node_ids } => node_ids,
@@ -496,24 +558,18 @@ fn query(
         .collect())
 }
 
-pub(crate) fn check_handle(
-    renderer: &EmbeddedRenderer,
-    handle: &NodeHandle,
-) -> Result<FrameId, DomError> {
+async fn check_handle(tab: &TabHandle, handle: &NodeHandle) -> Result<FrameId, DomError> {
     let frame = FrameId::new(handle.frame);
-    match renderer.document_generation(frame) {
+    match tab.document_generation(frame).await {
         Ok(generation) if generation == handle.document_generation => Ok(frame),
         Ok(_) | Err(_) => Err(DomError::Stale),
     }
 }
 
-fn ensure_node(
-    renderer: &mut EmbeddedRenderer,
-    frame: FrameId,
-    handle: &NodeHandle,
-) -> Result<(), DomError> {
-    let reply = renderer
-        .dom(frame, &DomRequest::GetNodeState { node: handle.node })
+async fn ensure_node(tab: &TabHandle, frame: FrameId, handle: &NodeHandle) -> Result<(), DomError> {
+    let reply = tab
+        .dom_in(frame, DomRequest::GetNodeState { node: handle.node })
+        .await
         .map_err(engine_error)?;
     let DomReply::NodeState { state } = reply else {
         return Err(DomError::Failed(
@@ -521,6 +577,14 @@ fn ensure_node(
         ));
     };
     state.map_or(Err(DomError::Missing), |_state| Ok(()))
+}
+
+fn ensure_dom_open(tab: &TabHandle) -> Result<(), DomError> {
+    if tab.is_closed() {
+        Err(DomError::Failed("tab is closed".to_owned()))
+    } else {
+        Ok(())
+    }
 }
 
 fn expect_unit(reply: &DomReply) -> Result<(), DomError> {
@@ -554,16 +618,4 @@ fn handle_error(error: DomError) -> String {
         DomError::Missing => "missing node".to_owned(),
         DomError::Failed(message) => message,
     }
-}
-
-pub(crate) fn content_size(tab: &Tab, frame: u64) -> Result<ContentSize, String> {
-    let (width, height) = tab
-        .renderer
-        .borrow_mut()
-        .content_size(FrameId::new(frame))
-        .map_err(|error| error.to_string())?;
-    Ok(ContentSize {
-        width: f64::from(width),
-        height: f64::from(height),
-    })
 }

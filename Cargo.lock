@@ -3725,13 +3725,16 @@ name = "tinybrowser-wasm"
 version = "0.0.16"
 dependencies = [
  "base64",
+ "browser",
  "bytes",
- "dial",
+ "cdp",
  "net",
  "renderer",
+ "rt",
  "serde_json",
+ "tokio",
  "url",
- "webstorage",
+ "webdriver",
  "wit-bindgen",
 ]
 

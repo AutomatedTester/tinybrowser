@@ -263,6 +263,7 @@ impl TabNetworkHandle {
     #[must_use]
     pub(crate) fn with_tab(mut self, tab: crate::TabId) -> Self {
         self.tab_id = Some(tab);
+        self.dialer = self.dialer.with_owner(tab.get());
         self
     }
 
