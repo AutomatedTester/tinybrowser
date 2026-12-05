@@ -1,7 +1,7 @@
 name: build environment
 description: >-
-  The checkout, toolchain, submodules and Cargo cache every Rust job starts
-  with. Job-specific steps (uv, node, cloud credentials) stay in the job.
+  The toolchain, submodules and Cargo cache every Rust job starts
+  with, after actions/checkout (a local action loads from the checkout).
 
 inputs:
   apt:
@@ -33,7 +33,6 @@ inputs:
 runs:
   using: composite
   steps:
-    - uses: actions/checkout@v7
     - name: System libraries
       if: ${{ inputs.apt != '' }}
       shell: bash
