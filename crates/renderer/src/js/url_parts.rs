@@ -191,8 +191,7 @@ pub(super) fn encoding_parse_url(
 ) -> Option<url::Url> {
     let mut url = base.join(href).ok()?;
     // https://url.spec.whatwg.org/#query-state
-    if encoding.name() == encoding_rs::UTF_8.name()
-        || !matches!(url.scheme(), "ftp" | "file" | "http" | "https")
+    if encoding == encoding_rs::UTF_8 || !matches!(url.scheme(), "ftp" | "file" | "http" | "https")
     {
         return Some(url);
     }
@@ -208,15 +207,14 @@ pub(super) fn encoding_parse_url(
     loop {
         let (result, read, written) =
             encoder.encode_from_utf8_without_replacement(remaining, &mut buffer, true);
-        for &byte in &buffer[..written] {
-            if byte.is_ascii() {
-                query.push(byte as char);
-            } else {
-                query.push('%');
-                query.push(HEX[(byte >> 4) as usize] as char);
-                query.push(HEX[(byte & 0xf) as usize] as char);
-            }
-        }
+        // https://url.spec.whatwg.org/#percent-encode
+        query.push_str(
+            &percent_encoding::percent_encode(
+                &buffer[..written],
+                &percent_encoding::AsciiSet::EMPTY,
+            )
+            .to_string(),
+        );
         remaining = &remaining[read..];
         match result {
             EncoderResult::InputEmpty => break,
@@ -229,8 +227,6 @@ pub(super) fn encoding_parse_url(
     url.set_query(Some(&query));
     Some(url)
 }
-
-const HEX: &[u8; 16] = b"0123456789ABCDEF";
 
 // https://url.spec.whatwg.org/#concept-url-host
 fn host(url: &url::Url) -> String {
