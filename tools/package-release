@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# Stage one release binary with its licenses and pack it beside `dist/`.
+#
+# usage: tools/package-release <version> <target> <binary> [<packaged-name>]
+#
+# `binary` is the file under `target/<target>/release/`; `packaged-name`
+# renames it inside the archive (the wasm component ships as tinybrowser.wasm).
+# Windows binaries go into a .zip and every other target into a .tar.gz, so the
+# GitHub Release can attach the same shapes it always has. Prints the artifact
+# name and appends it to $GITHUB_OUTPUT when set.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+
+version="${1:?usage: tools/package-release <version> <target> <binary> [<packaged-name>]}"
+target="${2:?missing target}"
+binary="${3:?missing binary}"
+packaged="${4:-$binary}"
+
+name="tinybrowser-$version-$target"
+stage="dist/$name"
+rm -rf "$stage"
+mkdir -p "$stage"
+cp "target/$target/release/$binary" "$stage/$packaged"
+cp LICENSE NOTICE CREDITS.md "$stage/"
+
+if [[ "$binary" == *.exe ]]; then
+  ( cd dist && 7z a -tzip "$name.zip" "$name" >/dev/null )
+  artifact="dist/$name.zip"
+else
+  owner=()
+  if [[ "$(uname -s)" == Linux ]]; then
+    # GNU tar only; bsdtar (macOS) rejects --owner/--group.
+    owner=(--owner=0 --group=0)
+  fi
+  tar "${owner[@]}" -C dist -czf "dist/$name.tar.gz" "$name"
+  artifact="dist/$name.tar.gz"
+fi
+ls -lh "$artifact"
+
+if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
+  echo "name=$name" >> "$GITHUB_OUTPUT"
+fi
