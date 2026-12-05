@@ -159,7 +159,7 @@ export default function App() {
               aria-label={`Mark ${todo.text} as ${todo.done ? "active" : "completed"}`}
               onClick={() => toggleTodo(todo.id)}
             >
-              {todo.done ? "✓" : "○"}
+              {todo.done ? "Undo" : "Done"}
             </button>
 
             {editingId === todo.id ? (
