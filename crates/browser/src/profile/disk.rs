@@ -54,14 +54,8 @@ impl ProfileStore {
             .join("tinybrowser")
             .join("profiles")
             .join(profile.name().as_str());
-        fs::create_dir_all(&root)?;
-        restrict(&root, 0o700)?;
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(root.join("lock"))?;
+        create_private_dir(&root)?;
+        let lock = private_options().create(true).open(root.join("lock"))?;
         lock.try_lock().map_err(io::Error::from)?;
         Ok(Self {
             root,
@@ -97,29 +91,10 @@ impl ProfileStore {
     }
 
     pub(crate) fn save_cookies(&self, cookies: &CookieStore) -> io::Result<()> {
-        let dir = &self.root;
         let _disk = self.lock_disk();
-        fs::create_dir_all(dir)?;
-        restrict(dir, 0o700)?;
-        let path = dir.join("cookies");
-        let seq = COOKIE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = dir.join(format!("cookies.{}.{seq}.tmp", std::process::id()));
         let encoded = encode_cookies(&cookies.export());
-        let write_result = (|| {
-            let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-            restrict(&tmp, 0o600)?;
-            file.write_all(encoded.as_bytes())?;
-            file.sync_all()?;
-            fs::rename(&tmp, &path)?;
-            restrict(&path, 0o600)?;
-            File::open(dir)?.sync_all()?;
-            Ok(())
-        })();
-        if let Err(error) = write_result {
-            let _remove_result = fs::remove_file(&tmp);
-            return Err(error);
-        }
-        Ok(())
+        let seq = COOKIE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        write_atomically(&self.root, "cookies", seq, &encoded)
     }
 
     fn lock_disk(&self) -> std::sync::MutexGuard<'_, ()> {
@@ -171,31 +146,13 @@ impl ProfileStore {
     }
 
     fn save_areas(&self, file: &str, version: &str, storage: &StorageAreas) -> io::Result<()> {
-        let dir = &self.root;
         let _disk = self.lock_disk();
         if !storage.is_dirty() {
             return Ok(());
         }
-        fs::create_dir_all(dir)?;
-        restrict(dir, 0o700)?;
-        let path = dir.join(file);
-        let seq = COOKIE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = dir.join(format!("{file}.{}.{seq}.tmp", std::process::id()));
         let encoded = encode_areas(&storage.export(), version);
-        let write_result = (|| {
-            let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-            restrict(&tmp, 0o600)?;
-            file.write_all(encoded.as_bytes())?;
-            file.sync_all()?;
-            fs::rename(&tmp, &path)?;
-            restrict(&path, 0o600)?;
-            File::open(dir)?.sync_all()?;
-            Ok(())
-        })();
-        if let Err(error) = write_result {
-            let _remove_result = fs::remove_file(&tmp);
-            return Err(error);
-        }
+        let seq = COOKIE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        write_atomically(&self.root, file, seq, &encoded)?;
         storage.mark_clean();
         Ok(())
     }
@@ -205,18 +162,43 @@ impl ProfileStore {
     }
 }
 
-#[cfg(unix)]
-fn restrict(path: &Path, mode: u32) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(mode))
+fn create_private_dir(path: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder.create(path)
 }
 
-#[cfg(not(unix))]
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "matches fallible unix restrict signature"
-)]
-fn restrict(_path: &Path, _mode: u32) -> io::Result<()> {
+fn private_options() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    options.write(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    options
+}
+
+fn write_atomically(dir: &Path, name: &str, seq: u64, body: &str) -> io::Result<()> {
+    create_private_dir(dir)?;
+    let path = dir.join(name);
+    let tmp = dir.join(format!("{name}.{}.{seq}.tmp", std::process::id()));
+    let write_result = (|| {
+        let mut file = private_options().create_new(true).open(&tmp)?;
+        file.write_all(body.as_bytes())?;
+        file.sync_all()?;
+        fs::rename(&tmp, &path)?;
+        File::open(dir)?.sync_all()
+    })();
+    if let Err(error) = write_result {
+        let _remove_result = fs::remove_file(&tmp);
+        return Err(error);
+    }
     Ok(())
 }
 
@@ -461,4 +443,57 @@ fn parse_areas(text: &str, version: &str) -> io::Result<Vec<(String, String, Str
         rows.push((origin, key, value));
     }
     Ok(rows)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use super::*;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "tinybrowser-{prefix}-{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+            ));
+            fs::create_dir_all(&dir).expect("temp dir");
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn mode(path: &Path) -> u32 {
+        fs::metadata(path).expect("metadata").permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn saved_profile_files_and_directories_are_private() {
+        let temp = TempDir::new("profile-private");
+        let root = temp.path().join("profile");
+        write_atomically(&root, "cookies", 0, "body").expect("cookies");
+        assert_eq!(mode(&root), 0o700, "profile directory mode");
+        assert_eq!(mode(&root.join("cookies")), 0o600, "saved file mode");
+        let lock = private_options()
+            .create(true)
+            .open(root.join("lock"))
+            .expect("lock");
+        drop(lock);
+        assert_eq!(mode(&root.join("lock")), 0o600, "lock file mode");
+    }
 }
