@@ -394,6 +394,7 @@ dependencies = [
  "http",
  "logging",
  "net",
+ "rt",
  "serde",
  "serde_json",
  "server",

@@ -1,6 +1,5 @@
-use std::io;
-use std::path::Path;
-use std::time::{Duration, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -13,7 +12,8 @@ use browser::{
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
-use crate::params::{CallArgument, RawParams};
+use crate::core::params::{CallArgument, RawParams};
+use crate::core::{FileReadError, FileReader};
 
 const MAX_SCREENSHOT_DIM: f64 = 4096.0;
 
@@ -810,7 +810,7 @@ pub(crate) fn accept(reason: Accepted, params: RawParams<'_>) -> Result<Value, D
 fn premise_holds(reason: Accepted, params: RawParams<'_>) -> Result<bool, DispatchError> {
     match reason {
         Accepted::DefaultEmulatedMedia => {
-            let params: crate::params::SetEmulatedMedia = params.parse()?;
+            let params: crate::core::params::SetEmulatedMedia = params.parse()?;
             Ok(emulated_media_is_default(&params))
         }
         Accepted::WaitingForDebugger
@@ -827,6 +827,7 @@ pub(crate) async fn run_script(
     params: RawParams<'_>,
     tab: &TabHandle,
     world: Option<&str>,
+    files: Arc<dyn FileReader>,
 ) -> Result<Value, DispatchError> {
     match method {
         ScriptMethod::GetFrameTree => frame_tree(tab, false).await,
@@ -869,7 +870,7 @@ pub(crate) async fn run_script(
         ScriptMethod::DomSetAttributeValue => dom_set_attribute_value(tab, params).await,
         ScriptMethod::DomRemoveAttribute => dom_remove_attribute(tab, params).await,
         ScriptMethod::DomRemoveNode => dom_remove_node(tab, params).await,
-        ScriptMethod::DomSetFileInputFiles => dom_set_file_input_files(tab, params).await,
+        ScriptMethod::DomSetFileInputFiles => dom_set_file_input_files(tab, params, files).await,
         ScriptMethod::InputMouseEvent => input_mouse_event(tab, params).await,
         ScriptMethod::InputKeyEvent => input_key_event(tab, params).await,
         ScriptMethod::InputInsertText => input_insert_text(tab, params).await,
@@ -1024,7 +1025,7 @@ async fn navigation_history(tab: &TabHandle) -> Result<Value, DispatchError> {
     Ok(json!({"currentIndex": history.current_index(), "entries": entries}))
 }
 
-fn get_properties_script(params: &crate::params::GetProperties) -> String {
+fn get_properties_script(params: &crate::core::params::GetProperties) -> String {
     let arguments = json!({
         "objectId": params.object_id,
         "objectGroup": "",
@@ -1047,7 +1048,7 @@ async fn runtime_get_properties(
     tab: &TabHandle,
     params: RawParams<'_>,
 ) -> Result<Value, DispatchError> {
-    let params: crate::params::GetProperties = params.parse()?;
+    let params: crate::core::params::GetProperties = params.parse()?;
     if params.object_id.is_empty() {
         return Err(DispatchError::InvalidParams("objectId".to_owned()));
     }
@@ -1072,7 +1073,7 @@ pub(crate) async fn runtime_release_object(
     tab: &TabHandle,
     params: RawParams<'_>,
 ) -> Result<Value, DispatchError> {
-    let params: crate::params::ReleaseObject = params.parse()?;
+    let params: crate::core::params::ReleaseObject = params.parse()?;
     let script = RUNTIME_RELEASE.replace(
         "__ARGS__",
         &json!({"objectId": params.object_id}).to_string(),
@@ -1098,7 +1099,7 @@ pub(crate) async fn runtime_release_object_group(
     tab: &TabHandle,
     params: RawParams<'_>,
 ) -> Result<Value, DispatchError> {
-    let params: crate::params::ReleaseObjectGroup = params.parse()?;
+    let params: crate::core::params::ReleaseObjectGroup = params.parse()?;
     let script = RUNTIME_RELEASE.replace(
         "__ARGS__",
         &json!({"objectGroup": params.object_group}).to_string(),
@@ -1135,7 +1136,7 @@ async fn execute_json_in(
     serde_json::from_str(&text).map_err(|error| DispatchError::Failed(error.to_string()))
 }
 
-fn emulated_media_is_default(params: &crate::params::SetEmulatedMedia) -> bool {
+fn emulated_media_is_default(params: &crate::core::params::SetEmulatedMedia) -> bool {
     if params
         .media
         .as_deref()
@@ -1161,7 +1162,7 @@ fn emulated_media_is_default(params: &crate::params::SetEmulatedMedia) -> bool {
 }
 
 async fn add_init_script(params: RawParams<'_>, tab: &TabHandle) -> Result<Value, DispatchError> {
-    let params: crate::params::AddInitScript = params.parse()?;
+    let params: crate::core::params::AddInitScript = params.parse()?;
     let id = tab
         .add_init_script(params.source, params.run_immediately.unwrap_or(false))
         .await
@@ -1173,7 +1174,7 @@ async fn remove_init_script(
     params: RawParams<'_>,
     tab: &TabHandle,
 ) -> Result<Value, DispatchError> {
-    let params: crate::params::RemoveInitScript = params.parse()?;
+    let params: crate::core::params::RemoveInitScript = params.parse()?;
     let id = params
         .identifier
         .parse::<u64>()
@@ -1189,7 +1190,7 @@ pub(crate) async fn add_binding(
     params: RawParams<'_>,
     tab: &TabHandle,
 ) -> Result<Value, DispatchError> {
-    let params: crate::params::AddBinding = params.parse()?;
+    let params: crate::core::params::AddBinding = params.parse()?;
     tab.add_binding(&params.name, true)
         .await
         .map_err(|error| DispatchError::Failed(error.to_string()))?;
@@ -1201,7 +1202,7 @@ async fn set_device_metrics(
     params: RawParams<'_>,
     tab: &TabHandle,
 ) -> Result<Value, DispatchError> {
-    let params: crate::params::SetDeviceMetrics = params.parse()?;
+    let params: crate::core::params::SetDeviceMetrics = params.parse()?;
     let width = narrow_metric(params.width, "width")?;
     let height = narrow_metric(params.height, "height")?;
     if width == 0 || height == 0 {
@@ -1235,7 +1236,7 @@ async fn set_user_agent_override(
     params: RawParams<'_>,
     tab: &TabHandle,
 ) -> Result<Value, DispatchError> {
-    let params: crate::params::UserAgentOverride = params.parse()?;
+    let params: crate::core::params::UserAgentOverride = params.parse()?;
     let override_identity = if params.user_agent.is_empty() {
         None
     } else {
@@ -1314,7 +1315,7 @@ async fn set_timezone_override(
     params: RawParams<'_>,
     tab: &TabHandle,
 ) -> Result<Value, DispatchError> {
-    let params: crate::params::SetTimezoneOverride = params.parse()?;
+    let params: crate::core::params::SetTimezoneOverride = params.parse()?;
     tab.set_time_zone(params.timezone_id)
         .await
         .map_err(|error| DispatchError::Failed(error.to_string()))?;
@@ -1323,14 +1324,14 @@ async fn set_timezone_override(
 
 // https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setLocaleOverride
 fn set_locale_override(params: RawParams<'_>) -> Result<Value, DispatchError> {
-    let params: crate::params::SetLocaleOverride = params.parse()?;
+    let params: crate::core::params::SetLocaleOverride = params.parse()?;
     let _ = params.locale;
     Ok(json!({}))
 }
 
 // https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setGeolocationOverride
 fn set_geolocation_override(params: RawParams<'_>) -> Result<Value, DispatchError> {
-    let params: crate::params::SetGeolocationOverride = params.parse()?;
+    let params: crate::core::params::SetGeolocationOverride = params.parse()?;
     if let Some(lat) = params.latitude
         && !(-90.0..=90.0).contains(&lat)
     {
@@ -1396,7 +1397,7 @@ pub(crate) async fn input_mouse_event(
     tab: &TabHandle,
     params: RawParams<'_>,
 ) -> Result<Value, DispatchError> {
-    let params: crate::params::MouseEvent = params.parse()?;
+    let params: crate::core::params::MouseEvent = params.parse()?;
     let kind = params.kind.as_str();
     let button = match params.button.as_deref().unwrap_or("left") {
         "middle" => 1,
@@ -1479,7 +1480,7 @@ pub(crate) async fn input_key_event(
     tab: &TabHandle,
     params: RawParams<'_>,
 ) -> Result<Value, DispatchError> {
-    let params: crate::params::KeyEvent = params.parse()?;
+    let params: crate::core::params::KeyEvent = params.parse()?;
     let kind = params.kind.as_str();
     let key = params.key.as_deref().unwrap_or("");
     let text = params.text.as_deref().unwrap_or("");
@@ -1500,7 +1501,7 @@ pub(crate) async fn input_insert_text(
     tab: &TabHandle,
     params: RawParams<'_>,
 ) -> Result<Value, DispatchError> {
-    let params: crate::params::InsertText = params.parse()?;
+    let params: crate::core::params::InsertText = params.parse()?;
     if params.text.is_empty() {
         return Ok(json!({}));
     }
@@ -1514,7 +1515,7 @@ pub(crate) async fn input_touch_event(
     tab: &TabHandle,
     params: RawParams<'_>,
 ) -> Result<Value, DispatchError> {
-    let params: crate::params::TouchEvent = params.parse()?;
+    let params: crate::core::params::TouchEvent = params.parse()?;
     let kind = params.kind.as_str();
     let Some(point) = params.touch_points.first() else {
         return Ok(json!({}));
@@ -1538,7 +1539,7 @@ pub(crate) async fn input_emulate_touch_from_mouse(
     tab: &TabHandle,
     params: RawParams<'_>,
 ) -> Result<Value, DispatchError> {
-    let params: crate::params::EmulateTouchFromMouse = params.parse()?;
+    let params: crate::core::params::EmulateTouchFromMouse = params.parse()?;
     let kind = params.kind.as_str();
     let mut items =
         vec![json!({"type": "pointerMove", "origin": "viewport", "x": params.x, "y": params.y})];
@@ -1578,13 +1579,13 @@ enum TargetNode {
     Missing,
 }
 
-fn has_node_identifier(node: &crate::params::NodeTarget) -> bool {
+fn has_node_identifier(node: &crate::core::params::NodeTarget) -> bool {
     node.object.is_some() || node.backend.is_some() || node.node.is_some()
 }
 
 async fn target_node(
     tab: &TabHandle,
-    node: &crate::params::NodeTarget,
+    node: &crate::core::params::NodeTarget,
 ) -> Result<TargetNode, DispatchError> {
     if let Some(object_id) = &node.object {
         let reply = dom_request(
@@ -1662,7 +1663,7 @@ pub(crate) async fn dom_query_selector(
     tab: &TabHandle,
     params: RawParams<'_>,
 ) -> Result<Value, DispatchError> {
-    let params: crate::params::QuerySelector = params.parse()?;
+    let params: crate::core::params::QuerySelector = params.parse()?;
     let reply = dom_request(
         tab,
         DomRequest::QuerySelector {
@@ -1681,7 +1682,7 @@ pub(crate) async fn dom_query_selector_all(
     tab: &TabHandle,
     params: RawParams<'_>,
 ) -> Result<Value, DispatchError> {
-    let params: crate::params::QuerySelector = params.parse()?;
+    let params: crate::core::params::QuerySelector = params.parse()?;
     let reply = dom_request(
         tab,
         DomRequest::QuerySelectorAll {
@@ -1700,7 +1701,7 @@ pub(crate) async fn dom_describe_node(
     tab: &TabHandle,
     params: RawParams<'_>,
 ) -> Result<Value, DispatchError> {
-    let target: crate::params::NodeTarget = params.parse()?;
+    let target: crate::core::params::NodeTarget = params.parse()?;
     let node = match target_node(tab, &target).await? {
         TargetNode::Default => 0,
         TargetNode::Node(id) => id,
@@ -1719,7 +1720,7 @@ pub(crate) async fn dom_outer_html(
     tab: &TabHandle,
     params: RawParams<'_>,
 ) -> Result<Value, DispatchError> {
-    let target: crate::params::NodeTarget = params.parse()?;
+    let target: crate::core::params::NodeTarget = params.parse()?;
     if !has_node_identifier(&target) {
         return Err(DispatchError::InvalidParams(
             "nodeId, backendNodeId, or objectId".to_owned(),
@@ -1740,7 +1741,7 @@ pub(crate) async fn dom_attributes(
     tab: &TabHandle,
     params: RawParams<'_>,
 ) -> Result<Value, DispatchError> {
-    let target: crate::params::NodeTarget = params.parse()?;
+    let target: crate::core::params::NodeTarget = params.parse()?;
     if !has_node_identifier(&target) {
         return Err(DispatchError::InvalidParams(
             "nodeId, backendNodeId, or objectId".to_owned(),
@@ -1762,7 +1763,7 @@ pub(crate) async fn dom_resolve_node(
     params: RawParams<'_>,
     world: Option<&str>,
 ) -> Result<Value, DispatchError> {
-    let target: crate::params::NodeTarget = params.parse()?;
+    let target: crate::core::params::NodeTarget = params.parse()?;
     let node = match target_node(tab, &target).await? {
         TargetNode::Default => 0,
         TargetNode::Node(id) => id,
@@ -1797,7 +1798,7 @@ pub(crate) async fn dom_node_for_location(
     tab: &TabHandle,
     params: RawParams<'_>,
 ) -> Result<Value, DispatchError> {
-    let params: crate::params::NodeForLocation = params.parse()?;
+    let params: crate::core::params::NodeForLocation = params.parse()?;
     let reply = dom_request(
         tab,
         DomRequest::GetNodeForLocation {
@@ -1816,7 +1817,7 @@ pub(crate) async fn dom_box_model(
     tab: &TabHandle,
     params: RawParams<'_>,
 ) -> Result<Value, DispatchError> {
-    let target: crate::params::NodeTarget = params.parse()?;
+    let target: crate::core::params::NodeTarget = params.parse()?;
     let node = match target_node(tab, &target).await? {
         TargetNode::Default => 0,
         TargetNode::Node(id) => id,
@@ -1847,7 +1848,7 @@ pub(crate) async fn dom_content_quads(
     tab: &TabHandle,
     params: RawParams<'_>,
 ) -> Result<Value, DispatchError> {
-    let target: crate::params::NodeTarget = params.parse()?;
+    let target: crate::core::params::NodeTarget = params.parse()?;
     let node = match target_node(tab, &target).await? {
         TargetNode::Default => 0,
         TargetNode::Node(id) => id,
@@ -1865,7 +1866,7 @@ pub(crate) async fn dom_scroll_into_view_if_needed(
     tab: &TabHandle,
     params: RawParams<'_>,
 ) -> Result<Value, DispatchError> {
-    let target: crate::params::NodeTarget = params.parse()?;
+    let target: crate::core::params::NodeTarget = params.parse()?;
     let node = match target_node(tab, &target).await? {
         TargetNode::Default => 0,
         TargetNode::Node(id) => id,
@@ -1880,7 +1881,7 @@ pub(crate) async fn dom_scroll_into_view_if_needed(
 
 async fn resolve_target_object_id(
     tab: &TabHandle,
-    target: &crate::params::NodeTarget,
+    target: &crate::core::params::NodeTarget,
 ) -> Result<String, DispatchError> {
     if let Some(object_id) = &target.object {
         return Ok(object_id.clone());
@@ -1898,7 +1899,7 @@ async fn resolve_target_object_id(
 
 async fn run_dom_mutation(
     tab: &TabHandle,
-    target: &crate::params::NodeTarget,
+    target: &crate::core::params::NodeTarget,
     action: &str,
 ) -> Result<Value, DispatchError> {
     let owned = target.object.is_none();
@@ -1924,7 +1925,7 @@ async fn run_dom_mutation(
 
 // https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-focus
 async fn dom_focus(tab: &TabHandle, params: RawParams<'_>) -> Result<Value, DispatchError> {
-    let target: crate::params::NodeTarget = params.parse()?;
+    let target: crate::core::params::NodeTarget = params.parse()?;
     if !has_node_identifier(&target) {
         return Err(DispatchError::InvalidParams(
             "nodeId, backendNodeId, or objectId".to_owned(),
@@ -1943,8 +1944,8 @@ async fn dom_set_attribute_value(
     tab: &TabHandle,
     params: RawParams<'_>,
 ) -> Result<Value, DispatchError> {
-    let params: crate::params::DomSetAttributeValue = params.parse()?;
-    let target = crate::params::NodeTarget {
+    let params: crate::core::params::DomSetAttributeValue = params.parse()?;
+    let target = crate::core::params::NodeTarget {
         node: Some(params.node_id),
         backend: None,
         object: None,
@@ -1962,8 +1963,8 @@ async fn dom_remove_attribute(
     tab: &TabHandle,
     params: RawParams<'_>,
 ) -> Result<Value, DispatchError> {
-    let params: crate::params::DomRemoveAttribute = params.parse()?;
-    let target = crate::params::NodeTarget {
+    let params: crate::core::params::DomRemoveAttribute = params.parse()?;
+    let target = crate::core::params::NodeTarget {
         node: Some(params.node_id),
         backend: None,
         object: None,
@@ -1977,8 +1978,8 @@ async fn dom_remove_attribute(
 
 // https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-removeNode
 async fn dom_remove_node(tab: &TabHandle, params: RawParams<'_>) -> Result<Value, DispatchError> {
-    let params: crate::params::DomRemoveNode = params.parse()?;
-    let target = crate::params::NodeTarget {
+    let params: crate::core::params::DomRemoveNode = params.parse()?;
+    let target = crate::core::params::NodeTarget {
         node: Some(params.node_id),
         backend: None,
         object: None,
@@ -1995,56 +1996,21 @@ async fn dom_remove_node(tab: &TabHandle, params: RawParams<'_>) -> Result<Value
 async fn dom_set_file_input_files(
     tab: &TabHandle,
     params: RawParams<'_>,
+    files: Arc<dyn FileReader>,
 ) -> Result<Value, DispatchError> {
-    const MAX_UPLOAD_BYTES: u64 = 64 * 1024 * 1024;
-    let params: crate::params::DomSetFileInputFiles = params.parse()?;
+    let params: crate::core::params::DomSetFileInputFiles = params.parse()?;
     if !has_node_identifier(&params.target) {
         return Err(DispatchError::InvalidParams(
             "nodeId, backendNodeId, or objectId".to_owned(),
         ));
     }
-    let raw_paths = params.files;
-    let files = tokio::task::spawn_blocking(move || -> Result<Vec<Value>, String> {
-        use std::io::Read as _;
-        let mut out = Vec::with_capacity(raw_paths.len());
-        for raw in raw_paths {
-            let metadata = std::fs::metadata(&raw).map_err(|_| format!("file not found: {raw}"))?;
-            if !metadata.is_file() {
-                return Err(format!("path is not a file: {raw}"));
-            }
-            let file =
-                std::fs::File::open(&raw).map_err(|_| format!("file cannot be read: {raw}"))?;
-            let mut bytes = Vec::new();
-            file.take(MAX_UPLOAD_BYTES + 1)
-                .read_to_end(&mut bytes)
-                .map_err(|_| format!("file cannot be read: {raw}"))?;
-            if bytes.len() as u64 > MAX_UPLOAD_BYTES {
-                return Err(format!("file exceeds maximum upload size: {raw}"));
-            }
-            let name = Path::new(&raw)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or(&raw)
-                .to_owned();
-            let last_modified = metadata
-                .modified()
-                .ok()
-                .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-                .map_or(0, |duration| {
-                    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
-                });
-            out.push(json!({
-                "name": name,
-                "data": BASE64_STANDARD.encode(&bytes),
-                "type": "",
-                "lastModified": last_modified,
-            }));
-        }
-        Ok(out)
-    })
-    .await
-    .map_err(|error| DispatchError::Failed(format!("upload reader failed: {error}")))?
-    .map_err(DispatchError::InvalidParams)?;
+    let files = files
+        .read_files(params.files)
+        .await
+        .map_err(|error| match error {
+            FileReadError::Failed(message) => DispatchError::Failed(message),
+            FileReadError::Invalid(message) => DispatchError::InvalidParams(message),
+        })?;
     let files_json = serde_json::to_string(&Value::Array(files)).unwrap_or_else(|_| "[]".into());
     let action = format!(
         "if (!el || el.nodeType !== 1 || el.tagName !== 'INPUT' || el.type !== 'file') return false; \
@@ -2083,7 +2049,7 @@ pub(crate) fn cdp_cookie_json(record: &CookieRecord) -> Value {
 }
 
 pub(crate) fn cookie_param_to_direct(
-    param: &crate::params::CookieParam,
+    param: &crate::core::params::CookieParam,
     fallback_url: Option<&str>,
 ) -> Result<DirectCookie, DispatchError> {
     let parsed_url = param
@@ -2143,7 +2109,7 @@ pub(crate) fn cookie_param_to_direct(
 pub(crate) fn set_cdp_cookies(
     browser: &BrowserHandle,
     user_context: &UserContextId,
-    cookies: &[crate::params::CookieParam],
+    cookies: &[crate::core::params::CookieParam],
     fallback_url: Option<&str>,
 ) -> Result<bool, DispatchError> {
     let mut all_ok = true;
@@ -2160,7 +2126,7 @@ pub(crate) fn set_cdp_cookies(
 pub(crate) fn delete_cdp_cookies(
     browser: &BrowserHandle,
     user_context: &UserContextId,
-    params: &crate::params::DeleteCookies,
+    params: &crate::core::params::DeleteCookies,
 ) -> Result<(), DispatchError> {
     let parsed_url = params.url.as_deref().and_then(|u| url::Url::parse(u).ok());
     let domain = params.domain.clone().or_else(|| {
@@ -2210,7 +2176,7 @@ pub(crate) async fn css_computed_style(
     tab: &TabHandle,
     params: RawParams<'_>,
 ) -> Result<Value, DispatchError> {
-    let params: crate::params::ComputedStyleForNode = params.parse()?;
+    let params: crate::core::params::ComputedStyleForNode = params.parse()?;
     let reply = dom_request(
         tab,
         DomRequest::GetComputedStyle {
@@ -2314,7 +2280,7 @@ pub(crate) async fn capture_screenshot(
     params: RawParams<'_>,
     omit_background: bool,
 ) -> Result<Value, DispatchError> {
-    let params: crate::params::CaptureScreenshot = params.parse()?;
+    let params: crate::core::params::CaptureScreenshot = params.parse()?;
     let format = match params.format.as_deref().unwrap_or("png") {
         s if s.eq_ignore_ascii_case("png") => ScreenshotFormat::Png,
         s if s.eq_ignore_ascii_case("jpeg") => ScreenshotFormat::Jpeg {
@@ -2385,7 +2351,8 @@ pub(crate) async fn wait_for_navigation(
     mut events: mpsc::Receiver<TabEvent>,
     duration: Duration,
 ) -> Result<(), &'static str> {
-    let result = tokio::time::timeout(duration, async {
+    let deadline = Instant::now() + duration;
+    let navigation = async {
         loop {
             match events.recv().await {
                 Some(TabEvent::Navigated) => return Ok(()),
@@ -2405,11 +2372,11 @@ pub(crate) async fn wait_for_navigation(
                 None => return Err("net::ERR_ABORTED"),
             }
         }
-    })
-    .await;
-    match result {
-        Ok(outcome) => outcome,
-        Err(_) => Err("net::ERR_TIMED_OUT"),
+    };
+    tokio::select! {
+        biased;
+        result = navigation => result,
+        () = rt::sleep_until(deadline) => Err("net::ERR_TIMED_OUT"),
     }
 }
 
@@ -2704,18 +2671,10 @@ pub(crate) fn attach_session(reply: &mut Value, session: Option<&str>) {
     }
 }
 
-pub(crate) fn ws_io(err: tungstenite::Error) -> io::Error {
-    io::Error::other(err)
-}
-
-pub(crate) fn json_io(err: serde_json::Error) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, err)
-}
-
 #[cfg(test)]
 mod tests {
     use super::{ROUTES, arguments_expression, capture_side, get_properties_script};
-    use crate::params::{CallArgument, GetProperties, RawParams, SetDeviceMetrics};
+    use crate::core::params::{CallArgument, GetProperties, RawParams, SetDeviceMetrics};
     use serde_json::json;
 
     #[test]

@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 
 use browser::ScreenshotClip;
 
-use crate::dispatch::DispatchError;
+use crate::core::dispatch::DispatchError;
 
 #[derive(Clone, Copy)]
 pub(crate) struct RawParams<'a>(&'a Value);
