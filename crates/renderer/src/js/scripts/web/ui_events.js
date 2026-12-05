@@ -510,7 +510,8 @@ __tbExposeEvent('AnimationEvent', __tbEventConstructor, host.slots('tinybrowser.
   () => ({ animationName: '', elapsedTime: 0, pseudoElement: '' }),
   init => ({
     animationName: __tbEventString(init.animationName),
-    elapsedTime: init.elapsedTime === undefined ? 0 : __tbNumberCtor(init.elapsedTime),
+    // https://webidl.spec.whatwg.org/#es-double
+    elapsedTime: init.elapsedTime === undefined ? 0 : __tbIDLRestrictedDouble(init.elapsedTime),
     pseudoElement: __tbEventString(init.pseudoElement),
   }),
   ['animationName', 'elapsedTime', 'pseudoElement']);
@@ -518,7 +519,8 @@ __tbExposeEvent('TransitionEvent', __tbEventConstructor, host.slots('tinybrowser
   () => ({ propertyName: '', elapsedTime: 0, pseudoElement: '' }),
   init => ({
     propertyName: __tbEventString(init.propertyName),
-    elapsedTime: init.elapsedTime === undefined ? 0 : __tbNumberCtor(init.elapsedTime),
+    // https://webidl.spec.whatwg.org/#es-double
+    elapsedTime: init.elapsedTime === undefined ? 0 : __tbIDLRestrictedDouble(init.elapsedTime),
     pseudoElement: __tbEventString(init.pseudoElement),
   }),
   ['propertyName', 'elapsedTime', 'pseudoElement']);

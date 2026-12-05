@@ -53,6 +53,7 @@
     "__tbHeadersLookupRaw": "readonly",
     "__tbIDLDescriptor": "readonly",
     "__tbIDLFromCharCode": "readonly",
+    "__tbIDLRestrictedDouble": "readonly",
     "__tbIDLString": "readonly",
     "__tbIDLTypedArrayBuffer": "readonly",
     "__tbIDLTypedArrayByteLength": "readonly",

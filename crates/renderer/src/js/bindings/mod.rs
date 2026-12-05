@@ -3059,6 +3059,57 @@ mod realm_tests {
         drop(shared);
     }
 
+    // https://webidl.spec.whatwg.org/#es-double
+    #[test]
+    fn animation_and_transition_events_reject_non_finite_elapsed_time() {
+        let services: Arc<dyn BrowserServices> = Arc::new(NullServices::default());
+        let shared = SharedJsRuntime::default();
+        let stop = Arc::new(Stop::new());
+        let documents = Rc::new(RefCell::new(crate::documents::DocumentStore::default()));
+        let registry = Rc::new(RefCell::new(crate::js::RealmRegistry::default()));
+        let world = world_with_document(
+            &shared,
+            &services,
+            &documents,
+            &registry,
+            "https://a.test/",
+            "<!doctype html><p></p>",
+        );
+        let realm = JsRealm::new(&shared.handle(), world, stop).expect("realm");
+        let eval = |source: &str| realm.eval(source).expect("eval");
+        for constructor in ["AnimationEvent", "TransitionEvent"] {
+            for value in [
+                "NaN",
+                "Infinity",
+                "-Infinity",
+                "'sample'",
+                "[0.5, 1.0]",
+                "{}",
+            ] {
+                let source = format!(
+                    "(function() {{ try {{ new {constructor}('test', {{ elapsedTime: {value} }}); }} catch (error) {{ return error.name; }} return 'accepted'; }})()"
+                );
+                assert_eq!(
+                    eval(&source),
+                    "TypeError",
+                    "{constructor} rejects elapsedTime {value}"
+                );
+            }
+        }
+        assert_eq!(
+            eval("new AnimationEvent('test', { elapsedTime: '0.5' }).elapsedTime"),
+            "0.5",
+            "a numeric string converts to a finite double"
+        );
+        assert_eq!(
+            eval("new TransitionEvent('test', { elapsedTime: [0.5] }).elapsedTime"),
+            "0.5",
+            "a single-element array converts to a finite double"
+        );
+        drop(realm);
+        drop(shared);
+    }
+
     #[test]
     fn the_cookie_url_ignores_the_document_base() {
         let services: Arc<dyn BrowserServices> = Arc::new(NullServices::default());
