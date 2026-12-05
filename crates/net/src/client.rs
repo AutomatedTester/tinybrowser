@@ -423,7 +423,7 @@ impl Agent {
             .to_str()
             .map_err(|_| NetError::RejectedRequest)?;
         let key = crate::cors::PreflightKey::new(
-            dial.partition_key.unwrap_or_default(),
+            dial.partition_key,
             origin,
             wire.as_str(),
             settings.credentials.includes(),
@@ -1249,7 +1249,7 @@ fn cors_gate(
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .clear(&crate::cors::PreflightKey::new(
-            dial.partition_key.unwrap_or_default(),
+            dial.partition_key,
             &origin,
             response.final_url().as_str(),
             dial.credentials_include(),

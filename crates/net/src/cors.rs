@@ -493,7 +493,7 @@ impl PreflightGrant {
 // https://fetch.spec.whatwg.org/#concept-cache
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub struct PreflightKey {
-    partition: String,
+    partition: Option<String>,
     origin: String,
     url: String,
     credentials: bool,
@@ -502,9 +502,9 @@ pub struct PreflightKey {
 impl PreflightKey {
     // https://fetch.spec.whatwg.org/#concept-cache
     #[must_use]
-    pub fn new(partition: &str, origin: &str, url: &str, credentials: bool) -> Self {
+    pub fn new(partition: Option<&str>, origin: &str, url: &str, credentials: bool) -> Self {
         Self {
-            partition: partition.to_owned(),
+            partition: partition.map(str::to_owned),
             origin: origin.to_owned(),
             url: url.to_owned(),
             credentials,
@@ -698,7 +698,7 @@ mod tests {
         now: Instant,
     ) -> bool {
         cache.allows(
-            &PreflightKey::new("", origin, url, credentials),
+            &PreflightKey::new(None, origin, url, credentials),
             method,
             unsafe_names,
             now,
@@ -715,7 +715,7 @@ mod tests {
     ) {
         let grant = PreflightGrant::parse(200, response, origin, credentials)
             .expect("a successful preflight");
-        cache.store(PreflightKey::new("", origin, url, credentials), grant, now);
+        cache.store(PreflightKey::new(None, origin, url, credentials), grant, now);
     }
 
     fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
@@ -1314,7 +1314,7 @@ mod tests {
             .expect("a successful preflight");
         cache.store(
             PreflightKey::new(
-                "https://top.test",
+                Some("https://top.test"),
                 "https://a.test",
                 "https://b.test/api",
                 false,
@@ -1324,7 +1324,7 @@ mod tests {
         );
         assert!(cache.allows(
             &PreflightKey::new(
-                "https://top.test",
+                Some("https://top.test"),
                 "https://a.test",
                 "https://b.test/api",
                 false
@@ -1336,7 +1336,7 @@ mod tests {
         assert!(
             !cache.allows(
                 &PreflightKey::new(
-                    "https://other.test",
+                    Some("https://other.test"),
                     "https://a.test",
                     "https://b.test/api",
                     false
@@ -1367,21 +1367,21 @@ mod tests {
         ]);
         let url = "https://b.test/api";
         cache.store(
-            PreflightKey::new("", "https://a.test", url, false),
+            PreflightKey::new(None, "https://a.test", url, false),
             PreflightGrant::parse(200, &open, "https://a.test", false).expect("preflight"),
             now,
         );
         cache.store(
-            PreflightKey::new("", "https://a.test", url, true),
+            PreflightKey::new(None, "https://a.test", url, true),
             PreflightGrant::parse(200, &credentialed, "https://a.test", true).expect("preflight"),
             now,
         );
         cache.store(
-            PreflightKey::new("", "https://a.test", "https://b.test/other", false),
+            PreflightKey::new(None, "https://a.test", "https://b.test/other", false),
             PreflightGrant::parse(200, &open, "https://a.test", false).expect("preflight"),
             now,
         );
-        cache.clear(&PreflightKey::new("", "https://a.test", url, false));
+        cache.clear(&PreflightKey::new(None, "https://a.test", url, false));
         assert!(!allows(
             &mut cache,
             "https://a.test",
