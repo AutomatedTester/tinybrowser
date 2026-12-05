@@ -836,6 +836,8 @@ impl JsRealm {
                             if error.is_resolving() {
                                 kind.set(modules::DynamicImportError::Fetch);
                             }
+                            // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-single-module-script
+                            let _ = ctx.catch();
                             Err(error.into())
                         }
                     })

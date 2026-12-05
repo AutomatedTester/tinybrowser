@@ -4903,4 +4903,36 @@ mod tests {
             .expect("eval meta charset");
         assert_eq!(meta_charset, "EUC-JP");
     }
+
+    #[test]
+    fn a_module_script_parse_error_does_not_poison_later_module_declarations() {
+        let mut engine = Engine::new(
+            Arc::new(NullServices::default()),
+            Arc::new(crate::js::Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+        );
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &Mount {
+                    head: ResponseHead::local(
+                        "https://example.test/modules".parse().expect("URL"),
+                        Some("text/html".into()),
+                        None,
+                    ),
+                    tab: TabState::default(),
+                    body: b"<!doctype html>\
+                            <script type=\"module\" src=\"data:text/javascript,(\"></script>\
+                            <script type=\"module\" src=\"data:text/javascript,window.__ok = 1\"></script>"
+                        .to_vec(),
+                },
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        let ok = engine
+            .eval_in(FrameId::MAIN, "window.__ok")
+            .expect("eval later module");
+        assert_eq!(ok, "1");
+    }
 }
