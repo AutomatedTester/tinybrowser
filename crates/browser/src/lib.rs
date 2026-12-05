@@ -14,6 +14,7 @@ mod intercept;
 mod link;
 mod manager;
 mod network;
+pub mod private_fs;
 mod profile;
 mod prompt;
 mod renderer_session;

@@ -9,6 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use browser::{
+    private_fs,
     AgentOptions, Browser, BrowserError, BrowserHandle, BrowserOpenError, BrowserOptions,
     ProcessCarrier, Profile, ProfileName, ProfilePersistence, RendererSandbox, RendererState,
     TabError,
@@ -345,7 +346,7 @@ async fn serve_inner(
     handshake: &mut Option<HandshakeChannel>,
 ) -> Result<(), DaemonError> {
     let runtime = profile_runtime_dir(profile.name(), data_home);
-    create_private_dir(&runtime)?;
+    private_fs::create_dir(&runtime)?;
     let Some(_lock) = acquire_lock(&runtime)? else {
         let existing = wait_for_endpoint(&runtime, ENDPOINT_WAIT_TIMEOUT)?;
         check_port_conflict(profile.name(), port, &existing)?;
@@ -435,7 +436,7 @@ pub(crate) fn start(
     serve_args: &[OsString],
 ) -> Result<(), DaemonError> {
     let runtime = profile_runtime_dir(profile.name(), data_home);
-    create_private_dir(&runtime)?;
+    private_fs::create_dir(&runtime)?;
     let _start = acquire_start_lock(&runtime)?;
     match daemon_state(&runtime, data_home, profile.name())? {
         DaemonState::Running(existing) => {
@@ -1051,7 +1052,7 @@ fn env_runtime_dir() -> Option<PathBuf> {
 }
 
 fn acquire_lock(runtime: &Path) -> io::Result<Option<File>> {
-    let file = private_options().create(true).open(runtime.join("lock"))?;
+    let file = private_fs::file_options().create(true).open(runtime.join("lock"))?;
     match file.try_lock() {
         Ok(()) => Ok(Some(file)),
         Err(TryLockError::WouldBlock) => Ok(None),
@@ -1060,7 +1061,7 @@ fn acquire_lock(runtime: &Path) -> io::Result<Option<File>> {
 }
 
 fn acquire_start_lock(runtime: &Path) -> io::Result<File> {
-    let file = private_options()
+    let file = private_fs::file_options()
         .create(true)
         .open(runtime.join("start.lock"))?;
     let deadline = Instant::now() + START_LOCK_TIMEOUT;
@@ -1105,44 +1106,9 @@ fn remove_endpoint(runtime: &Path) {
     let _ = fs::remove_file(runtime.join("daemon.json"));
 }
 
-fn create_private_dir(path: &Path) -> io::Result<()> {
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt as _;
-        builder.mode(0o700);
-    }
-    builder.create(path)
-}
-
-fn private_options() -> OpenOptions {
-    let mut options = OpenOptions::new();
-    options.write(true).truncate(false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    options
-}
-
 fn write_endpoint(runtime: &Path, endpoint: &DaemonEndpoint) -> io::Result<()> {
-    let path = runtime.join("daemon.json");
-    let tmp = runtime.join(format!("daemon.{}.tmp", endpoint.pid));
     let body = serde_json::to_string(endpoint).map_err(io::Error::other)?;
-    let write_result = (|| -> io::Result<()> {
-        let mut file = private_options().create_new(true).open(&tmp)?;
-        file.write_all(body.as_bytes())?;
-        file.sync_all()?;
-        fs::rename(&tmp, &path)?;
-        File::open(runtime)?.sync_all()
-    })();
-    if let Err(error) = write_result {
-        let _removed = fs::remove_file(&tmp);
-        return Err(error);
-    }
-    Ok(())
+    private_fs::write_atomically(runtime, "daemon.json", 0, &body)
 }
 
 #[cfg(test)]
@@ -1187,7 +1153,7 @@ mod tests {
     fn profile_lock_is_exclusive() {
         let dir = TempDir::new("daemon-lock");
         let runtime = dir.path().join("run");
-        create_private_dir(&runtime).expect("runtime");
+        private_fs::create_dir(&runtime).expect("runtime");
         let first = acquire_lock(&runtime).expect("lock").expect("first lock");
         assert!(
             acquire_lock(&runtime).expect("second lock").is_none(),
@@ -1205,12 +1171,12 @@ mod tests {
         let dir = TempDir::new("daemon-crashed");
         let runtime = dir.path().join("run");
         let data = dir.path().join("data");
-        create_private_dir(&runtime).expect("runtime");
-        create_private_dir(&data).expect("data");
+        private_fs::create_dir(&runtime).expect("runtime");
+        private_fs::create_dir(&data).expect("data");
         write_endpoint(&runtime, &endpoint()).expect("endpoint");
         let name = Profile::default_named().name().clone();
         let log = profile_log_file(&name, &data);
-        create_private_dir(log.parent().expect("log parent")).expect("log dir");
+        private_fs::create_dir(log.parent().expect("log parent")).expect("log dir");
         std::fs::write(&log, "crash\n").expect("log");
         match daemon_state(&runtime, &data, &name).expect("state") {
             DaemonState::Crashed {
@@ -1229,8 +1195,8 @@ mod tests {
         let dir = TempDir::new("daemon-running");
         let runtime = dir.path().join("run");
         let data = dir.path().join("data");
-        create_private_dir(&runtime).expect("runtime");
-        create_private_dir(&data).expect("data");
+        private_fs::create_dir(&runtime).expect("runtime");
+        private_fs::create_dir(&data).expect("data");
         let lock = acquire_lock(&runtime).expect("lock").expect("held");
         write_endpoint(&runtime, &endpoint()).expect("endpoint");
         let name = Profile::default_named().name().clone();
@@ -1246,8 +1212,8 @@ mod tests {
         let dir = TempDir::new("daemon-starting");
         let runtime = dir.path().join("run");
         let data = dir.path().join("data");
-        create_private_dir(&runtime).expect("runtime");
-        create_private_dir(&data).expect("data");
+        private_fs::create_dir(&runtime).expect("runtime");
+        private_fs::create_dir(&data).expect("data");
         let lock = acquire_lock(&runtime).expect("lock").expect("held");
         let name = Profile::default_named().name().clone();
         match daemon_state(&runtime, &data, &name).expect("state") {
@@ -1272,7 +1238,7 @@ mod tests {
 
         let dir = TempDir::new("daemon-private");
         let runtime = dir.path().join("run");
-        create_private_dir(&runtime).expect("runtime");
+        private_fs::create_dir(&runtime).expect("runtime");
         write_endpoint(&runtime, &endpoint()).expect("endpoint");
 
         let dir_mode = std::fs::metadata(&runtime)

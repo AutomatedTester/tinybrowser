@@ -1,5 +1,5 @@
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::fs::{self, File};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -9,6 +9,7 @@ use net::{CookieRecord, CookieSameSite};
 
 use super::Profile;
 use super::store::ProfileStorage;
+use crate::private_fs;
 use crate::storage::{CookieStore, StorageAreas};
 
 const COOKIES_VERSION: &str = "tinybrowser-cookies-v1";
@@ -54,8 +55,8 @@ impl ProfileStore {
             .join("tinybrowser")
             .join("profiles")
             .join(profile.name().as_str());
-        create_private_dir(&root)?;
-        let lock = private_options().create(true).open(root.join("lock"))?;
+        private_fs::create_dir(&root)?;
+        let lock = private_fs::file_options().create(true).open(root.join("lock"))?;
         lock.try_lock().map_err(io::Error::from)?;
         Ok(Self {
             root,
@@ -94,7 +95,7 @@ impl ProfileStore {
         let _disk = self.lock_disk();
         let encoded = encode_cookies(&cookies.export());
         let seq = COOKIE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        write_atomically(&self.root, "cookies", seq, &encoded)
+        private_fs::write_atomically(&self.root, "cookies", seq, &encoded)
     }
 
     fn lock_disk(&self) -> std::sync::MutexGuard<'_, ()> {
@@ -152,7 +153,7 @@ impl ProfileStore {
         }
         let encoded = encode_areas(&storage.export(), version);
         let seq = COOKIE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        write_atomically(&self.root, file, seq, &encoded)?;
+        private_fs::write_atomically(&self.root, file, seq, &encoded)?;
         storage.mark_clean();
         Ok(())
     }
@@ -160,46 +161,6 @@ impl ProfileStore {
     fn cookies_path(&self) -> PathBuf {
         self.root.join("cookies")
     }
-}
-
-fn create_private_dir(path: &Path) -> io::Result<()> {
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt as _;
-        builder.mode(0o700);
-    }
-    builder.create(path)
-}
-
-fn private_options() -> OpenOptions {
-    let mut options = OpenOptions::new();
-    options.write(true).truncate(false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    options
-}
-
-fn write_atomically(dir: &Path, name: &str, seq: u64, body: &str) -> io::Result<()> {
-    create_private_dir(dir)?;
-    let path = dir.join(name);
-    let tmp = dir.join(format!("{name}.{}.{seq}.tmp", std::process::id()));
-    let write_result = (|| {
-        let mut file = private_options().create_new(true).open(&tmp)?;
-        file.write_all(body.as_bytes())?;
-        file.sync_all()?;
-        fs::rename(&tmp, &path)?;
-        File::open(dir)?.sync_all()
-    })();
-    if let Err(error) = write_result {
-        let _remove_result = fs::remove_file(&tmp);
-        return Err(error);
-    }
-    Ok(())
 }
 
 fn encode_cookies(records: &[CookieRecord]) -> String {
@@ -486,10 +447,10 @@ mod tests {
     fn saved_profile_files_and_directories_are_private() {
         let temp = TempDir::new("profile-private");
         let root = temp.path().join("profile");
-        write_atomically(&root, "cookies", 0, "body").expect("cookies");
+        private_fs::write_atomically(&root, "cookies", 0, "body").expect("cookies");
         assert_eq!(mode(&root), 0o700, "profile directory mode");
         assert_eq!(mode(&root.join("cookies")), 0o600, "saved file mode");
-        let lock = private_options()
+        let lock = private_fs::file_options()
             .create(true)
             .open(root.join("lock"))
             .expect("lock");
