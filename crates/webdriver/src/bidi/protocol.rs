@@ -473,12 +473,11 @@ const __tbBidi = (() => {
         const maxObjDepth = opts.maxObjectDepth === undefined ? null : opts.maxObjectDepth;
         const maxDomDepth = opts.maxDomDepth === undefined ? 0 : opts.maxDomDepth;
         const own = cfg.ownership || 'none';
-        const effectiveRealm = realmId || ('realm-' + contextId);
         return function(data) {
           const payload = JSON.stringify({
             channel: channelName,
             data: serialize(data, maxObjDepth, maxDomDepth, contextId, own),
-            realm: effectiveRealm,
+            realm: realmId,
             context: contextId,
           });
           if (typeof globalThis.__tbBidiChannelEmit === 'function') {

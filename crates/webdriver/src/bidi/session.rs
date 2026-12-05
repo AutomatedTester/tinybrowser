@@ -70,12 +70,20 @@ pub(crate) async fn subscribe(state: &Arc<BidiState>, params: &Value) -> BidiRes
     let subscribes_log = crate::bidi::expand_events(&events)
         .iter()
         .any(|e| e == "log.entryAdded");
+    let realm_tabs_before = realm_created_tabs(state).await;
     state.subscriptions.lock().await.subscribe(
         subscription_id.clone(),
         &events,
         contexts.as_deref(),
         user_contexts.as_deref(),
     );
+    // https://w3c.github.io/webdriver-bidi/#event-script-realmCreated
+    let newly_enabled: Vec<TabId> = realm_created_tabs(state)
+        .await
+        .into_iter()
+        .filter(|tab| !realm_tabs_before.contains(tab))
+        .collect();
+    crate::bidi::realm::emit_existing(state, &newly_enabled).await;
     state.attach_all_existing_tabs();
     if subscribes_log {
         let mut buf = state.log_buffer.lock().await;
@@ -100,6 +108,22 @@ pub(crate) async fn subscribe(state: &Arc<BidiState>, params: &Value) -> BidiRes
         *buf = remaining;
     }
     Ok(json!({ "subscription": subscription_id }))
+}
+
+// https://w3c.github.io/webdriver-bidi/#set-of-top-level-traversables-for-which-an-event-is-enabled
+async fn realm_created_tabs(state: &Arc<BidiState>) -> Vec<TabId> {
+    let tabs = state.browser.tabs().unwrap_or_default();
+    let subscriptions = state.subscriptions.lock().await;
+    tabs.into_iter()
+        .filter(|&tab| {
+            let user_context = state
+                .browser
+                .tab(tab)
+                .ok()
+                .map(|h| h.user_context().clone());
+            subscriptions.matches("script.realmCreated", Some(tab), user_context.as_ref())
+        })
+        .collect()
 }
 
 // https://w3c.github.io/webdriver-bidi/#command-session-unsubscribe
