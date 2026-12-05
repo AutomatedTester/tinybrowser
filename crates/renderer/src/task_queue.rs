@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
+use crate::dom::ToggleState;
 use crate::dom::tree::NodeId;
 
 // https://tc39.es/ecma262/#sec-code-realms
@@ -54,8 +55,8 @@ pub(crate) enum RealmTask {
     // https://html.spec.whatwg.org/multipage/interactive-elements.html#queue-a-dialog-toggle-event-task
     ToggleEvent {
         id: NodeId,
-        old_state: String,
-        new_state: String,
+        old_state: ToggleState,
+        new_state: ToggleState,
     },
     // https://html.spec.whatwg.org/multipage/interactive-elements.html#the-dialog-element:close-event
     DialogClose(NodeId),
@@ -168,10 +169,15 @@ impl TaskSink {
 // https://html.spec.whatwg.org/multipage/interactive-elements.html#queue-a-details-toggle-event-task
 // https://html.spec.whatwg.org/multipage/interactive-elements.html#queue-a-dialog-toggle-event-task
 #[derive(Clone, Default)]
-pub(crate) struct ToggleCoalescer(Rc<RefCell<Vec<(NodeId, String, String)>>>);
+pub(crate) struct ToggleCoalescer(Rc<RefCell<Vec<(NodeId, ToggleState, ToggleState)>>>);
 
 impl ToggleCoalescer {
-    pub(crate) fn push(&self, node: NodeId, old_state: String, new_state: String) -> bool {
+    pub(crate) fn push(
+        &self,
+        node: NodeId,
+        old_state: ToggleState,
+        new_state: ToggleState,
+    ) -> bool {
         let mut toggles = self.0.borrow_mut();
         if let Some(pending) = toggles.iter_mut().find(|(id, _, _)| *id == node) {
             pending.2 = new_state;
@@ -181,7 +187,7 @@ impl ToggleCoalescer {
         true
     }
 
-    pub(crate) fn take(&self, node: NodeId) -> Option<(String, String)> {
+    pub(crate) fn take(&self, node: NodeId) -> Option<(ToggleState, ToggleState)> {
         let mut toggles = self.0.borrow_mut();
         let index = toggles.iter().position(|(id, _, _)| *id == node)?;
         let (_, old_state, new_state) = toggles.remove(index);
@@ -196,6 +202,7 @@ impl ToggleCoalescer {
 #[cfg(test)]
 mod tests {
     use super::{RealmId, TaskQueue, TaskSource, ToggleCoalescer};
+    use crate::dom::ToggleState;
     use crate::dom::tree::{BlitzId, NodeId};
 
     #[test]
@@ -239,11 +246,11 @@ mod tests {
             document: 1,
             node: BlitzId::from_u64(7),
         };
-        assert!(coalescer.push(node, "closed".to_owned(), "open".to_owned()));
-        assert!(!coalescer.push(node, "open".to_owned(), "closed".to_owned()));
+        assert!(coalescer.push(node, ToggleState::Closed, ToggleState::Open));
+        assert!(!coalescer.push(node, ToggleState::Open, ToggleState::Closed));
         assert_eq!(
             coalescer.take(node),
-            Some(("closed".to_owned(), "closed".to_owned()))
+            Some((ToggleState::Closed, ToggleState::Closed))
         );
         assert_eq!(coalescer.take(node), None);
     }

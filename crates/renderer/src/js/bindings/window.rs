@@ -609,8 +609,8 @@ pub(crate) fn fire_selection_changed(ctx: &Ctx<'_>, id: NodeId) -> Result<()> {
 pub(crate) fn fire_toggle_task(
     ctx: &Ctx<'_>,
     id: NodeId,
-    old_state: &str,
-    new_state: &str,
+    old_state: crate::dom::ToggleState,
+    new_state: crate::dom::ToggleState,
 ) -> Result<()> {
     events::fire_toggle(ctx, EventTargetKey::Node(id), old_state, new_state)
 }

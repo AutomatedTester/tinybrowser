@@ -876,30 +876,35 @@ fn frame_viewport_scroll(ctx: Ctx<'_>, frame: f64) -> Vec<f64> {
 }
 
 // https://drafts.csswg.org/cssom-view/#dom-window-scrollto
-fn frame_scroll_viewport(ctx: Ctx<'_>, frame: f64, x: f64, y: f64, behavior: String) {
+fn frame_scroll_viewport<'js>(
+    ctx: Ctx<'js>,
+    frame: f64,
+    x: f64,
+    y: f64,
+    behavior: Value<'js>,
+) -> Result<()> {
+    let behavior =
+        super::node::element::element_generated::ScrollBehavior::from_value(&ctx, behavior)?;
+    let behavior = blitz_dom::ScrollBehavior::from(behavior);
     let Ok(Some(target)) = same_origin_frame(&ctx, frame) else {
-        return;
-    };
-    let behavior = match behavior.as_str() {
-        "instant" => blitz_dom::ScrollBehavior::Instant,
-        "smooth" => blitz_dom::ScrollBehavior::Smooth,
-        _ => blitz_dom::ScrollBehavior::Auto,
+        return Ok(());
     };
     let world = target.borrow();
     let Some(document) = world.main_document_id() else {
-        return;
+        return Ok(());
     };
     let Some(mut parsed) = world.document_mut_by_id(document) else {
-        return;
+        return Ok(());
     };
     parsed
         .document
         .base
         .resolve_if_needed(world.runtime.animation_seconds());
     let Some(root) = super::node::scrolling::root_element(&parsed) else {
-        return;
+        return Ok(());
     };
     parsed.document.base.scroll_to(root.node, x, y, behavior);
+    Ok(())
 }
 
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#the-location-interface
@@ -1252,4 +1257,4 @@ crate::js::host_fn::host_fn!(wrap_frame_dispatch_event = frame_dispatch_event(ct
 crate::js::host_fn::host_fn!(wrap_frame_element = frame_element(ctx, ) -> try Value<'_>);
 crate::js::host_fn::host_fn!(wrap_frame_viewport_size = frame_viewport_size(ctx, frame: f64) -> Vec<f64>);
 crate::js::host_fn::host_fn!(wrap_frame_viewport_scroll = frame_viewport_scroll(ctx, frame: f64) -> Vec<f64>);
-crate::js::host_fn::host_fn!(wrap_frame_scroll_viewport = frame_scroll_viewport(ctx, frame: f64, x: f64, y: f64, behavior: String) -> ());
+crate::js::host_fn::host_fn!(wrap_frame_scroll_viewport = frame_scroll_viewport(ctx, frame: f64, x: f64, y: f64, behavior: Value<'js>) -> try ());

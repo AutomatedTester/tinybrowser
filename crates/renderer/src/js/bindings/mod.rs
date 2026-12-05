@@ -3059,6 +3059,80 @@ mod realm_tests {
         drop(shared);
     }
 
+    // https://html.spec.whatwg.org/multipage/interactive-elements.html#the-dialog-element:dom-dialog-show
+    // https://html.spec.whatwg.org/multipage/interactive-elements.html#the-dialog-element:dom-dialog-close
+    #[test]
+    fn beforetoggle_is_cancelable_only_while_opening() {
+        let services: Arc<dyn BrowserServices> = Arc::new(NullServices::default());
+        let shared = SharedJsRuntime::default();
+        let stop = Arc::new(Stop::new());
+        let documents = Rc::new(RefCell::new(crate::documents::DocumentStore::default()));
+        let registry = Rc::new(RefCell::new(crate::js::RealmRegistry::default()));
+        let world = world_with_document(
+            &shared,
+            &services,
+            &documents,
+            &registry,
+            "https://a.test/",
+            "<!doctype html><p></p>",
+        );
+        let realm = JsRealm::new(&shared.handle(), world, stop).expect("realm");
+        let eval = |source: &str| realm.eval(source).expect("eval");
+        eval("window.events = []");
+        eval("window.dialog = document.createElement('dialog'); document.body.appendChild(dialog)");
+        eval(
+            "dialog.addEventListener('beforetoggle', event => events.push(\
+             event.oldState + '>' + event.newState + ':' + event.cancelable))",
+        );
+        eval("dialog.show()");
+        eval("dialog.close()");
+        assert_eq!(
+            eval("events.join(',')"),
+            "closed>open:true,open>closed:false",
+            "only the show step makes beforetoggle cancelable"
+        );
+        drop(realm);
+        drop(shared);
+    }
+
+    // https://webidl.spec.whatwg.org/#es-enumeration
+    #[test]
+    fn an_invalid_scroll_behavior_rejects_with_a_type_error() {
+        let services: Arc<dyn BrowserServices> = Arc::new(NullServices::default());
+        let shared = SharedJsRuntime::default();
+        let stop = Arc::new(Stop::new());
+        let documents = Rc::new(RefCell::new(crate::documents::DocumentStore::default()));
+        let registry = Rc::new(RefCell::new(crate::js::RealmRegistry::default()));
+        let world = world_with_document(
+            &shared,
+            &services,
+            &documents,
+            &registry,
+            "https://a.test/",
+            "<!doctype html><p></p>",
+        );
+        let realm = JsRealm::new(&shared.handle(), world, stop).expect("realm");
+        let eval = |source: &str| realm.eval(source).expect("eval");
+        eval("window.outcome = 'pending'");
+        eval(
+            "document.body.scroll({ behavior: 'nope' }).then(\
+             () => { outcome = 'resolved'; }, error => { outcome = error.name; })",
+        );
+        assert_eq!(
+            eval("outcome"),
+            "TypeError",
+            "an unknown ScrollBehavior keyword is not a fallback to auto"
+        );
+        eval("outcome = 'pending'");
+        eval(
+            "document.body.scroll({ behavior: 'smooth' }).then(\
+             () => { outcome = 'resolved'; }, error => { outcome = error.name; })",
+        );
+        assert_eq!(eval("outcome"), "resolved");
+        drop(realm);
+        drop(shared);
+    }
+
     // https://webidl.spec.whatwg.org/#es-double
     #[test]
     fn animation_and_transition_events_reject_non_finite_elapsed_time() {
