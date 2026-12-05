@@ -280,8 +280,19 @@ fn scroll_behavior<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> Result<blitz_dom::
     Ok(super::element::element_generated::ScrollBehavior::from_value(ctx, value)?.into())
 }
 
+// https://drafts.csswg.org/cssom-view/#dictdef-scrolloptions
+fn convert_scroll_behavior<'js>(ctx: Ctx<'js>, value: Value<'js>) -> Result<&'static str> {
+    Ok(super::element::element_generated::ScrollBehavior::from_value(&ctx, value)?.as_str())
+}
+
+crate::js::host_fn::host_fn!(wrap_convert_scroll_behavior = convert_scroll_behavior(ctx, value: Value<'js>) -> try &'static str);
+
 pub(crate) fn install(ctx: &Ctx<'_>) -> Result<()> {
     let bridge = crate::js::bridge::object(ctx)?;
+    bridge.set(
+        "__tb_scroll_behavior",
+        crate::js::host_fn::function(bridge.ctx(), 1, wrap_convert_scroll_behavior)?,
+    )?;
     bridge.set(
         "__tb_viewport_scroll",
         crate::js::host_fn::function(bridge.ctx(), 0, wrap_viewport_scroll_offset)?,

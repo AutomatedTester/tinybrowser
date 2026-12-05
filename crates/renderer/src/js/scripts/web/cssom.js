@@ -73,11 +73,14 @@
     if (typeof value !== 'object' && typeof value !== 'function') {
       throw new TypeError('ScrollToOptions must be an object');
     }
+    const behavior = value.behavior;
     const options = {
-      behavior: value.behavior === undefined ? 'auto' : value.behavior,
+      behavior: behavior === undefined ? 'auto' : host.__tb_scroll_behavior(behavior),
     };
-    if (value.left !== undefined) options.left = __tbUnrestrictedDouble(value.left);
-    if (value.top !== undefined) options.top = __tbUnrestrictedDouble(value.top);
+    const left = value.left;
+    if (left !== undefined) options.left = __tbUnrestrictedDouble(left);
+    const top = value.top;
+    if (top !== undefined) options.top = __tbUnrestrictedDouble(top);
     return options;
   };
 

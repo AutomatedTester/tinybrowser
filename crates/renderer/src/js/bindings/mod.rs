@@ -3122,6 +3122,32 @@ mod realm_tests {
              () => { outcome = 'resolved'; }, error => { outcome = error.name; })",
         );
         assert_eq!(eval("outcome"), "resolved");
+        eval("window.reads = []; outcome = 'pending'");
+        eval(
+            "document.body.scroll({\
+               get left() { reads.push('left'); return 0; },\
+               get behavior() { reads.push('behavior'); return 'nope'; },\
+               get top() { reads.push('top'); return 0; },\
+             }).then(() => { outcome = 'resolved'; }, error => { outcome = error.name; })",
+        );
+        assert_eq!(
+            eval("outcome + ':' + reads.join()"),
+            "TypeError:behavior",
+            "the inherited ScrollOptions member converts before ScrollToOptions reads left"
+        );
+        eval("reads = []");
+        eval(
+            "document.body.scroll({\
+               get top() { reads.push('top'); return 0; },\
+               get behavior() { reads.push('behavior'); return 'smooth'; },\
+               get left() { reads.push('left'); return 0; },\
+             })",
+        );
+        assert_eq!(
+            eval("reads.join()"),
+            "behavior,left,top",
+            "each member is read once, inherited members first, then in lexicographic order"
+        );
         drop(realm);
         drop(shared);
     }
