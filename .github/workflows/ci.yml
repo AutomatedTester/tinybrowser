@@ -38,11 +38,11 @@ on:
         type: string
         default: "6"
       test-types:
-        description: Space-separated wptrunner test types; stays last (nargs).
+        description: Space-separated wptrunner test types for the WebDriver lane; stays last (nargs).
         type: string
         default: "testharness crashtest reftest wdspec"
       exclude:
-        description: Space-separated upstream --exclude values.
+        description: Space-separated upstream --exclude values for the WebDriver lane.
         type: string
         default: "worker"
 
@@ -173,40 +173,13 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v7
-      - name: System libraries
-        run: >
-          sudo apt-get update -qq &&
-          sudo apt-get install -y -qq --no-install-recommends
-          libssl-dev pkg-config
-      - name: Toolchain
-        run: |
-          rustup toolchain install --profile minimal \
-            --component rust-src --component clippy --component rustfmt
-          # The browser component is a second target of the same workspace, and
-          # it is the one that rots silently: a `net` change that reaches for a
-          # socket still compiles for the host.
-          rustup target add wasm32-wasip2
-          cargo --version
-      - name: Submodules (build inputs and the Python check, shallow)
-        run: |
-          git submodule update --init --depth 1 --jobs 4 \
-            third_party/blitz third_party/rquickjs third_party/html5ever \
-            third_party/wpt
-          git -C third_party/rquickjs submodule update --init --depth 1 sys/quickjs
+      - uses: ./.github/actions/build-env
+        with:
+          apt: libssl-dev pkg-config
+          components: rust-src clippy rustfmt
+          targets: wasm32-wasip2
+          submodules: wpt
       - uses: astral-sh/setup-uv@v10.3.3
-      - name: Cargo cache
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-
-      - name: sccache
-        uses: mozilla-actions/sccache-action@v0.0.11
-        with:
-          version: "v0.18.0"
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -262,34 +235,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v7
-      - name: System libraries
-        run: >
-          sudo apt-get update -qq &&
-          sudo apt-get install -y -qq --no-install-recommends
-          libssl-dev pkg-config
-      - name: Toolchain
-        run: |
-          rustup toolchain install --profile minimal --component rust-src
-          rustup target add wasm32-wasip2
-          cargo --version
-      - name: Submodules (build inputs, shallow)
-        run: |
-          git submodule update --init --depth 1 --jobs 4 \
-            third_party/blitz third_party/rquickjs third_party/html5ever
-          git -C third_party/rquickjs submodule update --init --depth 1 sys/quickjs
-      - name: Cargo cache
-        uses: actions/cache@v6
+      - uses: ./.github/actions/build-env
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-
-      - name: sccache
-        uses: mozilla-actions/sccache-action@v0.0.11
-        with:
-          version: "v0.18.0"
+          apt: libssl-dev pkg-config
+          targets: wasm32-wasip2
       - name: Manager and automation cores for wasm
         env:
           SCCACHE_GHA_ENABLED: "true"
@@ -303,32 +252,12 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
     steps:
-      - uses: actions/checkout@v7
-      - name: System libraries
-        run: >
-          sudo apt-get update -qq &&
-          sudo apt-get install -y -qq --no-install-recommends
-          libssl-dev pkg-config libfontconfig1-dev libfreetype-dev
-      - name: Toolchain
-        run: |
-          rustup toolchain install --profile minimal --component rust-src
-          cargo --version
-      - name: Submodules
-        run: |
-          git submodule update --init --depth 1 --jobs 4 \
-            third_party/blitz third_party/html5ever
-      - name: Cargo cache
-        uses: actions/cache@v6
+      - uses: ./.github/actions/build-env
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: cargo-blitz-${{ runner.os }}-${{ hashFiles('third_party/blitz/Cargo.lock') }}
-          restore-keys: cargo-blitz-${{ runner.os }}-
-      - name: sccache
-        uses: mozilla-actions/sccache-action@v0.0.11
-        with:
-          version: "v0.18.0"
+          apt: libssl-dev pkg-config libfontconfig1-dev libfreetype-dev
+          submodules: blitz
+          cache: blitz
+          lockfile: third_party/blitz/Cargo.lock
       - name: Test the engine fork's crates
         env:
           SCCACHE_GHA_ENABLED: "true"
@@ -349,27 +278,10 @@ jobs:
     env:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
-      - uses: actions/checkout@v7
-      - name: Toolchain
-        shell: bash
-        run: |
-          rustup toolchain install --profile minimal \
-            --component rust-src --component clippy
-          cargo --version
-      - name: Submodules (build inputs only, shallow)
-        shell: bash
-        run: |
-          git submodule update --init --depth 1 --jobs 4 \
-            third_party/blitz third_party/rquickjs third_party/html5ever
-          git -C third_party/rquickjs submodule update --init --depth 1 sys/quickjs
-      - name: Cargo cache
-        uses: actions/cache@v6
+      - uses: ./.github/actions/build-env
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-
+          components: rust-src clippy
+          sccache: "false"
       - name: Clippy and sandbox tests
         shell: bash
         run: |
@@ -386,33 +298,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v7
-      - name: System libraries
-        run: >
-          sudo apt-get update -qq &&
-          sudo apt-get install -y -qq --no-install-recommends
-          libssl-dev pkg-config
-      - name: Toolchain
-        run: |
-          rustup toolchain install --profile minimal --component rust-src
-          cargo --version
-      - name: Submodules
-        run: |
-          git submodule update --init --depth 1 --jobs 4 \
-            third_party/blitz third_party/rquickjs third_party/html5ever
-          git -C third_party/rquickjs submodule update --init --depth 1 sys/quickjs
-      - name: Cargo cache
-        uses: actions/cache@v6
+      - uses: ./.github/actions/build-env
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-
-      - name: sccache
-        uses: mozilla-actions/sccache-action@v0.0.11
-        with:
-          version: "v0.18.0"
+          apt: libssl-dev pkg-config
       - name: Build tinybrowser
         env:
           SCCACHE_GHA_ENABLED: "true"
@@ -493,33 +381,9 @@ jobs:
             output: wpt-report
             artifact: wpt-report-bin
     steps:
-      - uses: actions/checkout@v7
-      - name: System libraries
-        run: >
-          sudo apt-get update -qq &&
-          sudo apt-get install -y -qq --no-install-recommends
-          libfontconfig1-dev libssl-dev pkg-config
-      - name: Toolchain
-        run: |
-          rustup toolchain install --profile minimal --component rust-src
-          cargo --version
-      - name: Submodules (build inputs only, shallow)
-        run: |
-          git submodule update --init --depth 1 --jobs 4 \
-            third_party/blitz third_party/rquickjs third_party/html5ever
-          git -C third_party/rquickjs submodule update --init --depth 1 sys/quickjs
-      - name: Cargo cache
-        uses: actions/cache@v6
+      - uses: ./.github/actions/build-env
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-
-      - name: sccache
-        uses: mozilla-actions/sccache-action@v0.0.11
-        with:
-          version: "v0.18.0"
+          apt: libfontconfig1-dev libssl-dev pkg-config
       - name: Build
         env:
           SCCACHE_GHA_ENABLED: "true"
@@ -795,8 +659,8 @@ jobs:
         if: ${{ !cancelled() && hashFiles('summary.txt') != '' }}
         run: |
           {
-            printf '## WPT — %s (harness %s + webdriver %s chunks, exclude: %s)\n' \
-              "$WPT_TEST_TYPES" "$WPT_HARNESS_CHUNKS" "$WPT_WEBDRIVER_CHUNKS" "${WPT_EXCLUDE:-none}"
+            printf '## WPT — harness %s + webdriver %s chunks (webdriver test types: %s, exclude: %s)\n' \
+              "$WPT_HARNESS_CHUNKS" "$WPT_WEBDRIVER_CHUNKS" "$WPT_TEST_TYPES" "${WPT_EXCLUDE:-none}"
             echo
             echo '```'
             cat summary.txt
