@@ -513,17 +513,26 @@ fn mixin_implementations_install_on_includers() {
         .filter(|c| !matches!(c, ' ' | '\n' | '\t'))
         .collect();
     for target in ["Element", "Document"] {
+        let descriptor = target.to_uppercase();
         assert!(
-            source.contains(&format!("host::install_interface(ctx,\"{target}\"")),
+            source.contains(&format!(
+                "staticINSTALL_{descriptor}:host::InterfaceDesc=host::InterfaceDesc{{name:\"{target}\""
+            )),
+            "missing install descriptor for {target}"
+        );
+        assert!(
+            source.contains(&format!(
+                "host::install_interface(ctx,&INSTALL_{descriptor})"
+            )),
             "missing install target {target}"
         );
     }
     assert!(
-        !source.contains("host::install_interface(ctx,\"Nodes\""),
+        !source.contains("INSTALL_Nodes"),
         "mixin must not install on itself"
     );
     assert!(
-        !source.contains("host::install_interface(ctx,\"Ghost\""),
+        !source.contains("INSTALL_Ghost"),
         "mixin must not install on unimplemented includers"
     );
 }

@@ -761,17 +761,27 @@ fn definition(
                     .map(String::as_str)
                     .collect()
             };
+            let descriptors = targets.iter().map(|target| {
+                let descriptor = format_ident!("INSTALL_{}", target.to_uppercase());
+                quote! {
+                    static #descriptor: host::InterfaceDesc = host::InterfaceDesc {
+                        name: #target,
+                        table: &TABLE,
+                        unscopables: UNSCOPABLES,
+                        dispatch: #dispatcher,
+                    };
+                }
+            });
+            let installs = targets.iter().map(|target| {
+                let descriptor = format_ident!("INSTALL_{}", target.to_uppercase());
+                quote! {
+                    host::install_interface(ctx, &#descriptor)?;
+                }
+            });
             quote! {
                 pub(crate) fn install(ctx: &Ctx<'_>) -> Result<()> {
-                    #(
-                        host::install_interface(
-                            ctx,
-                            #targets,
-                            &TABLE,
-                            UNSCOPABLES,
-                            #dispatcher,
-                        )?;
-                    )*
+                    #(#descriptors)*
+                    #(#installs)*
                     Ok(())
                 }
             }
