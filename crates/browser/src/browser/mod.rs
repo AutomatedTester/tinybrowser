@@ -26,6 +26,7 @@ use crate::profile::disk::ProfileStore;
 use crate::profile::store::{MemoryProfileStorage, ProfileStorage};
 use crate::profile::{Profile, ProfilePersistence};
 use crate::prompt::PromptBroker;
+#[cfg(not(target_family = "wasm"))]
 use crate::sandbox::RendererSandbox;
 
 const BROWSER_COMMAND_CAPACITY: usize = 256;
@@ -44,15 +45,30 @@ pub enum BrowserLifecycleEvent {
     },
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct BrowserOptions {
     pub data_home: Option<PathBuf>,
     pub profile: Profile,
     pub persistence: ProfilePersistence,
     pub network: net::AgentOptions,
-    pub sandbox: RendererSandbox,
-    pub transport: Option<Arc<dyn net::Transport>>,
-    pub carrier: Option<Arc<dyn RendererCarrier>>,
+    pub transport: TransportFactory,
+    pub carrier: Arc<dyn RendererCarrier>,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl Default for BrowserOptions {
+    fn default() -> Self {
+        Self {
+            data_home: None,
+            profile: Profile::default(),
+            persistence: ProfilePersistence::default(),
+            network: net::AgentOptions::default(),
+            transport: Arc::new(net::native_transport),
+            carrier: Arc::new(crate::link::process::ProcessCarrier::new(
+                RendererSandbox::Enabled,
+            )),
+        }
+    }
 }
 
 impl fmt::Debug for BrowserOptions {
@@ -63,10 +79,7 @@ impl fmt::Debug for BrowserOptions {
             .field("profile", &self.profile)
             .field("persistence", &self.persistence)
             .field("network", &self.network)
-            .field("sandbox", &self.sandbox)
-            .field("has_transport", &self.transport.is_some())
-            .field("has_carrier", &self.carrier.is_some())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -159,23 +172,8 @@ impl Browser {
             return Err(BrowserOpenError::RuntimeUnavailable);
         }
         let store = open_profile_storage(&options)?;
-        let transport: TransportFactory = match &options.transport {
-            Some(transport) => {
-                let transport = Arc::clone(transport);
-                Arc::new(move |_| Arc::clone(&transport))
-            }
-            #[cfg(not(target_family = "wasm"))]
-            None => Arc::new(net::native_transport),
-            #[cfg(target_family = "wasm")]
-            None => return Err(BrowserOpenError::TransportUnavailable),
-        };
-        let carrier: Arc<dyn RendererCarrier> = match &options.carrier {
-            Some(carrier) => Arc::clone(carrier),
-            #[cfg(not(target_family = "wasm"))]
-            None => Arc::new(crate::link::process::ProcessCarrier::new(options.sandbox)),
-            #[cfg(target_family = "wasm")]
-            None => return Err(BrowserOpenError::CarrierUnavailable),
-        };
+        let transport = Arc::clone(&options.transport);
+        let carrier = Arc::clone(&options.carrier);
         let network_broker = Arc::new(NetworkBroker::new());
         let prompt_broker = Arc::new(PromptBroker::new());
         let context = Arc::new(
@@ -513,8 +511,6 @@ fn stopped() -> io::Error {
 pub enum BrowserOpenError {
     Profile(io::Error),
     RuntimeUnavailable,
-    TransportUnavailable,
-    CarrierUnavailable,
 }
 
 impl fmt::Display for BrowserOpenError {
@@ -522,8 +518,6 @@ impl fmt::Display for BrowserOpenError {
         match self {
             Self::Profile(error) => write!(formatter, "profile failed: {error}"),
             Self::RuntimeUnavailable => formatter.write_str("browser runtime unavailable"),
-            Self::TransportUnavailable => formatter.write_str("network transport unavailable"),
-            Self::CarrierUnavailable => formatter.write_str("renderer carrier unavailable"),
         }
     }
 }
@@ -532,9 +526,7 @@ impl std::error::Error for BrowserOpenError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Profile(error) => Some(error),
-            Self::RuntimeUnavailable | Self::TransportUnavailable | Self::CarrierUnavailable => {
-                None
-            }
+            Self::RuntimeUnavailable => None,
         }
     }
 }
@@ -546,8 +538,6 @@ impl From<BrowserOpenError> for io::Error {
                 Self::new(error.kind(), format!("profile failed: {error}"))
             }
             BrowserOpenError::RuntimeUnavailable => Self::other("browser runtime unavailable"),
-            BrowserOpenError::TransportUnavailable => Self::other("network transport unavailable"),
-            BrowserOpenError::CarrierUnavailable => Self::other("renderer carrier unavailable"),
         }
     }
 }

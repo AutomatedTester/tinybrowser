@@ -21,7 +21,7 @@ use tokio::sync::Notify;
 use url::Url;
 
 use crate::exchange::{self, BlockingClient, Frame, RequestId};
-use crate::wire::channel::{FrameKind, decode_control, read_frame, write_frame};
+use crate::link::process::channel::{FrameKind, decode_control, read_frame, write_frame};
 use crate::wire::{
     BodyChunk, BrowserCall, BrowsingContextCall, FromRenderer, HostNotice, MessagingCall,
     NetworkCall, RendererAssignmentId, RendererNotice, RendererReply, ServiceCall, ServiceReply,
@@ -69,7 +69,7 @@ fn send_startup_failed(output: &mut Box<dyn Write + Send>, message: &str) {
     let notice: FromRenderer = Frame::Notify(RendererNotice::StartupFailed {
         message: message.to_owned(),
     });
-    let _ = crate::wire::channel::write_control(output, &notice);
+    let _ = crate::link::process::channel::write_control(output, &notice);
     let _ = output.flush();
 }
 
@@ -244,7 +244,7 @@ fn write_messages(
             Frame::ResponseChunk { id, bytes } => {
                 write_frame(&mut output, FrameKind::ResponseChunk, id.get(), &bytes)?;
             }
-            _ => crate::wire::channel::write_control(&mut output, &message)?,
+            _ => crate::link::process::channel::write_control(&mut output, &message)?,
         }
     }
     Ok(())

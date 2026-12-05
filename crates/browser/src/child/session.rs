@@ -10,7 +10,7 @@ use tokio::sync::Notify;
 
 use super::{HostServices, ServiceClient};
 use crate::exchange::{self, Frame, RequestId};
-use crate::wire::channel::MAX_BODY_CHUNK_BYTES;
+use crate::wire::MAX_BODY_CHUNK_BYTES;
 use crate::wire::{
     Command, FromRenderer, HostNotice, RendererAssignmentId, RendererCall, RendererNotice,
     RendererReply, Reply, ResponseStart, ToRenderer,

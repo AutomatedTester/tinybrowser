@@ -129,7 +129,7 @@ impl<T> Sender<T> {
         *self.closed.borrow() || self.control.is_closed()
     }
 
-    async fn send(&self, value: T) -> Result<(), Error>
+    pub(crate) async fn send(&self, value: T) -> Result<(), Error>
     where
         T: Lane,
     {

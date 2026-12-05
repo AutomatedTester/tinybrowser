@@ -4,20 +4,26 @@ use std::pin::Pin;
 use std::process::Stdio;
 
 use tokio::io::AsyncBufReadExt;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::process::{Child, Command};
 use tokio::sync::watch;
 
-use crate::carrier::{RendererCarrier, RendererLink};
-use crate::child::RendererSandbox;
+use crate::carrier::{FRAME_CAPACITY, RendererCarrier, RendererLink};
+use crate::exchange::{self, Frame, RequestId};
+use crate::sandbox::RendererSandbox;
+use crate::wire::{FromRenderer, ToRenderer};
+
+pub(crate) mod channel;
 
 const MAX_STDERR_LINE_BYTES: usize = 16 * 1024;
 
-pub(crate) struct ProcessCarrier {
+pub struct ProcessCarrier {
     sandbox: RendererSandbox,
 }
 
 impl ProcessCarrier {
-    pub(crate) fn new(sandbox: RendererSandbox) -> Self {
+    #[must_use]
+    pub fn new(sandbox: RendererSandbox) -> Self {
         if sandbox == RendererSandbox::Disabled {
             logging::warn!(
                 target: "browser::sandbox",
@@ -50,19 +56,122 @@ impl RendererCarrier for ProcessCarrier {
                 let _ = child.start_kill();
                 return Err(io::Error::other("renderer stderr missing"));
             };
-            let stderr_task = tokio::spawn(forward_stderr(stderr));
-            let _reaper = tokio::spawn(child_task(
-                child,
-                kill,
-                #[cfg(windows)]
-                job,
-            ));
+            let (to_renderer, to_renderer_rx) = exchange::pair(FRAME_CAPACITY, FRAME_CAPACITY);
+            let (from_renderer_tx, from_renderer) = exchange::pair(FRAME_CAPACITY, FRAME_CAPACITY);
+            let (broken, broken_rx) = watch::channel(false);
+            let tasks = vec![
+                rt::spawn(forward_stderr(stderr)),
+                rt::spawn(write_frames(
+                    to_renderer_rx,
+                    writer,
+                    kill.clone(),
+                    broken.clone(),
+                )),
+                rt::spawn(read_frames(reader, from_renderer_tx, broken.clone())),
+                rt::spawn(child_task(
+                    child,
+                    kill,
+                    broken,
+                    #[cfg(windows)]
+                    job,
+                )),
+            ];
             Ok(RendererLink {
-                reader,
-                writer,
-                tasks: vec![stderr_task],
+                to_renderer,
+                from_renderer,
+                broken: broken_rx,
+                tasks,
             })
         })
+    }
+}
+
+async fn write_frames(
+    mut frames: exchange::Receiver<ToRenderer>,
+    mut writer: Box<dyn AsyncWrite + Send + Unpin>,
+    mut kill: watch::Receiver<bool>,
+    broken: watch::Sender<bool>,
+) {
+    loop {
+        let message = tokio::select! {
+            biased;
+            message = frames.recv() => match message {
+                Some(message) => message,
+                None => return,
+            },
+            () = wait_signal(&mut kill) => return,
+        };
+        if write_to_renderer(&mut *writer, &message).await.is_err() {
+            let _ = broken.send(true);
+            return;
+        }
+    }
+}
+
+async fn write_to_renderer<W>(writer: &mut W, message: &ToRenderer) -> io::Result<()>
+where
+    W: AsyncWrite + Unpin + ?Sized,
+{
+    match message {
+        Frame::RequestChunk { id, bytes } => {
+            channel::write_frame_async(writer, channel::FrameKind::RequestChunk, id.get(), bytes)
+                .await
+        }
+        Frame::ResponseChunk { id, bytes } => {
+            channel::write_frame_async(writer, channel::FrameKind::ResponseChunk, id.get(), bytes)
+                .await
+        }
+        _ => channel::write_control_async(writer, message).await,
+    }
+}
+
+async fn read_frames(
+    mut reader: Box<dyn AsyncRead + Send + Unpin>,
+    frames: exchange::Sender<FromRenderer>,
+    broken: watch::Sender<bool>,
+) {
+    let mut buffer = Vec::new();
+    loop {
+        let frame = match channel::read_frame_async(&mut *reader, &mut buffer).await {
+            Ok(Some(frame)) => frame,
+            Ok(None) => break,
+            Err(error) => {
+                logging::error!(target: "browser::link", "bad renderer message: {error}");
+                break;
+            }
+        };
+        let message = match frame.kind {
+            channel::FrameKind::Control => match channel::decode_control::<FromRenderer>(&buffer) {
+                Ok(message) => message,
+                Err(error) => {
+                    logging::error!(target: "browser::link", "bad renderer message: {error}");
+                    break;
+                }
+            },
+            channel::FrameKind::RequestChunk => Frame::RequestChunk {
+                id: RequestId::new(frame.request),
+                bytes: std::mem::take(&mut buffer),
+            },
+            channel::FrameKind::ResponseChunk => Frame::ResponseChunk {
+                id: RequestId::new(frame.request),
+                bytes: std::mem::take(&mut buffer),
+            },
+        };
+        if frames.send(message).await.is_err() {
+            break;
+        }
+    }
+    let _ = broken.send(true);
+}
+
+async fn wait_signal(signal: &mut watch::Receiver<bool>) {
+    loop {
+        if *signal.borrow_and_update() {
+            return;
+        }
+        if signal.changed().await.is_err() {
+            return;
+        }
     }
 }
 
@@ -109,8 +218,8 @@ async fn forward_stderr(stderr: tokio::process::ChildStderr) {
 
 struct SpawnedRenderer {
     child: Child,
-    reader: Box<dyn tokio::io::AsyncRead + Send + Unpin>,
-    writer: Box<dyn tokio::io::AsyncWrite + Send + Unpin>,
+    reader: Box<dyn AsyncRead + Send + Unpin>,
+    writer: Box<dyn AsyncWrite + Send + Unpin>,
     #[cfg(windows)]
     job: Option<crate::child::sandbox::ProcessJob>,
 }
@@ -218,28 +327,30 @@ fn renderer_command(sandbox: RendererSandbox) -> io::Result<Command> {
 async fn child_task(
     mut child: Child,
     mut kill: watch::Receiver<bool>,
+    broken: watch::Sender<bool>,
     #[cfg(windows)] _job: Option<crate::child::sandbox::ProcessJob>,
 ) {
-    if *kill.borrow() {
-        let _ = child.start_kill();
-        let _ = child.wait().await;
-        return;
-    }
-    tokio::select! {
-        _ = kill.changed() => {
+    let mut broken_rx = broken.subscribe();
+    let status = tokio::select! {
+        biased;
+        () = wait_signal(&mut kill) => None,
+        () = wait_signal(&mut broken_rx) => None,
+        status = child.wait() => Some(status),
+    };
+    match status {
+        None => {
             let _ = child.start_kill();
             let _ = child.wait().await;
         }
-        status = child.wait() => match status {
-            Ok(status) if status.success() => {}
-            Ok(status) => {
-                logging::error!(target: "browser::link", "renderer exited: {status}");
-            }
-            Err(error) => {
-                logging::error!(target: "browser::link", "renderer wait failed: {error}");
-            }
-        },
+        Some(Ok(status)) if status.success() => {}
+        Some(Ok(status)) => {
+            logging::error!(target: "browser::link", "renderer exited: {status}");
+        }
+        Some(Err(error)) => {
+            logging::error!(target: "browser::link", "renderer wait failed: {error}");
+        }
     }
+    let _ = broken.send(true);
 }
 
 fn renderer_process_limit() -> usize {

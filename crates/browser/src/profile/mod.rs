@@ -1,6 +1,5 @@
 #[cfg(not(target_family = "wasm"))]
 pub(crate) mod disk;
-#[cfg(not(target_family = "wasm"))]
 pub(crate) mod save;
 pub(crate) mod store;
 

@@ -2,14 +2,19 @@ use std::future::Future;
 use std::io;
 use std::pin::Pin;
 
-use tokio::io::{AsyncRead, AsyncWrite};
+use rt::JoinHandle;
 use tokio::sync::watch;
-use tokio::task::JoinHandle;
+
+use crate::exchange::{Receiver, Sender};
+use crate::wire::{FromRenderer, ToRenderer};
+
+pub(crate) const FRAME_CAPACITY: usize = 256;
 
 pub struct RendererLink {
-    pub reader: Box<dyn AsyncRead + Send + Unpin>,
-    pub writer: Box<dyn AsyncWrite + Send + Unpin>,
-    pub tasks: Vec<JoinHandle<()>>,
+    pub(crate) to_renderer: Sender<ToRenderer>,
+    pub(crate) from_renderer: Receiver<FromRenderer>,
+    pub(crate) broken: watch::Receiver<bool>,
+    pub(crate) tasks: Vec<JoinHandle<()>>,
 }
 
 pub trait RendererCarrier: Send + Sync + 'static {

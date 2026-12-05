@@ -37,6 +37,8 @@ pub use intercept::{
     InterceptScope, NetworkBroker, NetworkEvent, NetworkRequestId, UrlPattern, now_millis,
     wildcard_matches,
 };
+#[cfg(not(target_family = "wasm"))]
+pub use link::process::ProcessCarrier;
 pub use manager::{RendererState, SpawnError};
 pub use net::{
     Agent, AgentOptions, Brand, CookieFilter, CookieRecord, CookieSameSite, DirectCookie, Identity,
@@ -44,7 +46,7 @@ pub use net::{
 };
 #[cfg(not(target_family = "wasm"))]
 pub use net::{InvalidCa, InvalidProxy, InvalidResolveRule, Proxy, ResolveRule, TrustedCa};
-pub use network::mime_from_headers;
+pub use network::{TransportFactory, mime_from_headers};
 pub use profile::{Profile, ProfileError, ProfileName, ProfilePersistence, default_data_home};
 pub use prompt::{ActivePromptInfo, PromptBehavior, PromptBehaviorMap, PromptBroker, PromptEvent};
 pub use renderer::{

@@ -163,7 +163,7 @@ pub(crate) struct NavOutcome {
     _permit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
-pub(crate) type TransportFactory = Arc<dyn Fn(&AgentOptions) -> Arc<dyn Transport> + Send + Sync>;
+pub type TransportFactory = Arc<dyn Fn(&AgentOptions) -> Arc<dyn Transport> + Send + Sync>;
 
 pub(crate) struct NetworkContext {
     agent: Agent,

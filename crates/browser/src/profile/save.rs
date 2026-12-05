@@ -10,11 +10,26 @@ pub(crate) async fn persist(
     local_storage: Arc<StorageAreas>,
     indexed_db: Arc<StorageAreas>,
 ) -> io::Result<()> {
-    tokio::task::spawn_blocking(move || {
-        store.save_cookies(&cookies)?;
-        store.save_local_storage(&local_storage)?;
-        store.save_indexed_db(&indexed_db)
-    })
-    .await
-    .map_err(io::Error::other)?
+    #[cfg(not(target_family = "wasm"))]
+    {
+        tokio::task::spawn_blocking(move || save(&*store, &cookies, &local_storage, &indexed_db))
+            .await
+            .map_err(io::Error::other)??;
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        save(&*store, &cookies, &local_storage, &indexed_db)?;
+    }
+    Ok(())
+}
+
+fn save(
+    store: &dyn ProfileStorage,
+    cookies: &CookieStore,
+    local_storage: &StorageAreas,
+    indexed_db: &StorageAreas,
+) -> io::Result<()> {
+    store.save_cookies(cookies)?;
+    store.save_local_storage(local_storage)?;
+    store.save_indexed_db(indexed_db)
 }

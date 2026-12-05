@@ -4,12 +4,13 @@ use std::io::{self, BufRead as _, Read as _, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use browser::{
-    AgentOptions, Browser, BrowserHandle, BrowserOptions, Profile, ProfileName, RendererSandbox,
-    RendererState,
+    AgentOptions, Browser, BrowserHandle, BrowserOptions, ProcessCarrier, Profile, ProfileName,
+    RendererSandbox, RendererState,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -223,7 +224,7 @@ async fn serve_inner(
         data_home: Some(data_home.to_path_buf()),
         profile: profile.clone(),
         network,
-        sandbox,
+        carrier: Arc::new(ProcessCarrier::new(sandbox)),
         ..BrowserOptions::default()
     })
     .map_err(io::Error::from)?;

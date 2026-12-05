@@ -8,7 +8,7 @@ use crate::actor::TabId;
 use crate::assignment::{Assignment, AssignmentRegistry};
 use crate::broadcast::{BroadcastMessage, ContextEvent, StorageBroadcast};
 use crate::browser::TabRegistry;
-use crate::carrier::RendererCarrier;
+use crate::carrier::{FRAME_CAPACITY, RendererCarrier};
 use crate::context::{PartitionServices, UserContextId};
 use crate::exchange::{self, Frame, RequestId, ServerInput};
 use crate::manager::RendererId;
@@ -17,13 +17,12 @@ use crate::storage::SessionStorage;
 use crate::wire::{
     BodyChunk, BrowserCall, BrowsingContextCall, Command as RendererCommand, FromRenderer,
     HostNotice, MessagingCall, NetworkCall, RendererAssignmentId, RendererCall, RendererNotice,
-    RendererReply, Reply, ResponseStart, ServiceCall, ServiceReply, StorageCall, ToRenderer,
+    RendererReply, Reply, ResponseStart, ServiceCall, ServiceReply, StorageCall,
 };
 use renderer::{BrowserEvent, FrameId, Mount, StorageChange, StorageKey, StorageKind, TabError};
+use rt::JoinHandle;
 use rt::timeout;
-use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{oneshot, watch};
-use tokio::task::JoinHandle;
 use url::Url;
 
 #[cfg(not(target_family = "wasm"))]
@@ -43,8 +42,6 @@ const MAX_RENDERER_STREAM_BYTES: usize = 64 * 1024 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
-
-const COMMAND_CAPACITY: usize = 256;
 
 type RendererClient =
     exchange::Client<RendererCall, ServiceReply, HostNotice, RendererReply, RendererNotice>;
@@ -79,10 +76,10 @@ pub(crate) struct ResponseWriter {
 
 impl ResponseWriter {
     pub(crate) async fn write(&self, payload: Vec<u8>) -> Result<(), TabError> {
-        if payload.len() <= crate::wire::channel::MAX_BODY_CHUNK_BYTES {
+        if payload.len() <= crate::wire::MAX_BODY_CHUNK_BYTES {
             return self.send(payload).await;
         }
-        for chunk in payload.chunks(crate::wire::channel::MAX_BODY_CHUNK_BYTES) {
+        for chunk in payload.chunks(crate::wire::MAX_BODY_CHUNK_BYTES) {
             self.send(chunk.to_vec()).await?;
         }
         Ok(())
@@ -366,103 +363,21 @@ struct ServiceContext {
     dials: Arc<Mutex<HashMap<RequestId, ActiveDial>>>,
 }
 
-async fn writer_task(
-    mut rx: exchange::Receiver<ToRenderer>,
-    mut writer: Box<dyn AsyncWrite + Send + Unpin>,
-    failure: LinkFailure,
-    mut kill_rx: watch::Receiver<bool>,
-) {
-    if *kill_rx.borrow() {
-        return;
-    }
-    loop {
-        let message = tokio::select! {
-            biased;
-            message = rx.recv() => match message {
-                Some(message) => message,
-                None => return,
-            },
-            _ = kill_rx.changed() => return,
-        };
-        let result = write_to_renderer(&mut *writer, &message).await;
-        if result.is_err() {
-            failure.trigger();
-            return;
-        }
-    }
-}
-
-async fn write_to_renderer<W>(writer: &mut W, message: &ToRenderer) -> io::Result<()>
-where
-    W: AsyncWrite + Unpin + ?Sized,
-{
-    match message {
-        Frame::RequestChunk { id, bytes } => {
-            crate::wire::channel::write_frame_async(
-                writer,
-                crate::wire::channel::FrameKind::RequestChunk,
-                id.get(),
-                bytes,
-            )
-            .await
-        }
-        Frame::ResponseChunk { id, bytes } => {
-            crate::wire::channel::write_frame_async(
-                writer,
-                crate::wire::channel::FrameKind::ResponseChunk,
-                id.get(),
-                bytes,
-            )
-            .await
-        }
-        _ => crate::wire::channel::write_control_async(writer, message).await,
-    }
-}
-
-// https://html.spec.whatwg.org/multipage/browsers.html#processes
-fn report_reader_error(failure: &LinkFailure, error: &std::io::Error) {
-    let killed = *failure.kill.borrow();
-    if killed {
-        logging::debug!(target: "browser::link", "renderer channel closed: {error}");
-    } else {
-        logging::error!(target: "browser::link", "bad renderer message: {error}");
-    }
-}
-
 async fn reader_task(
-    mut reader: Box<dyn AsyncRead + Send + Unpin>,
+    mut from_renderer: exchange::Receiver<FromRenderer>,
+    mut broken: watch::Receiver<bool>,
     failure: LinkFailure,
     ready: Option<oneshot::Sender<Result<(), String>>>,
 ) {
     let mut ready = ready;
-    let mut buffer = Vec::new();
     loop {
-        let frame = match crate::wire::channel::read_frame_async(&mut *reader, &mut buffer).await {
-            Ok(Some(frame)) => frame,
-            Ok(None) => break,
-            Err(error) => {
-                report_reader_error(&failure, &error);
-                break;
-            }
-        };
-        let message = match frame.kind {
-            crate::wire::channel::FrameKind::Control => {
-                match crate::wire::channel::decode_control::<FromRenderer>(&buffer) {
-                    Ok(message) => message,
-                    Err(error) => {
-                        report_reader_error(&failure, &error);
-                        break;
-                    }
-                }
-            }
-            crate::wire::channel::FrameKind::RequestChunk => Frame::RequestChunk {
-                id: RequestId::new(frame.request),
-                bytes: std::mem::take(&mut buffer),
+        let message = tokio::select! {
+            biased;
+            message = from_renderer.recv() => match message {
+                Some(message) => message,
+                None => break,
             },
-            crate::wire::channel::FrameKind::ResponseChunk => Frame::ResponseChunk {
-                id: RequestId::new(frame.request),
-                bytes: std::mem::take(&mut buffer),
-            },
+            _ = broken.changed() => break,
         };
         if let Some(ready_tx) = ready.take() {
             match message {
@@ -1814,12 +1729,12 @@ pub(crate) async fn spawn_process(
     } = services;
     let (kill, kill_rx) = watch::channel(false);
     let crate::carrier::RendererLink {
-        reader,
-        writer,
+        to_renderer,
+        from_renderer,
+        broken,
         tasks: carrier_tasks,
-    } = carrier.spawn(kill_rx.clone()).await?;
-    let (tx, rx) = exchange::pair(COMMAND_CAPACITY, COMMAND_CAPACITY);
-    let (client, server, router) = exchange::endpoint(tx, COMMAND_CAPACITY);
+    } = carrier.spawn(kill_rx).await?;
+    let (client, server, router) = exchange::endpoint(to_renderer, FRAME_CAPACITY);
     let lock = match bound {
         Some((lock, partition)) => {
             subscribe_renderer_events(
@@ -1843,7 +1758,6 @@ pub(crate) async fn spawn_process(
         renderer: id,
         registry: Arc::clone(&registry),
     };
-    let writer_task = tokio::spawn(writer_task(rx, writer, failure.clone(), kill_rx.clone()));
     let lock = Arc::new(Mutex::new(lock));
     let service_context = ServiceContext {
         responder: server.responder(),
@@ -1855,9 +1769,9 @@ pub(crate) async fn spawn_process(
         browser,
         dials: Arc::new(Mutex::new(HashMap::new())),
     };
-    let reader_task = tokio::spawn(reader_task(reader, failure, Some(ready_tx)));
-    let service_task = tokio::spawn(service_task(server, service_context));
-    let mut tasks = vec![writer_task, reader_task, service_task];
+    let reader_task = rt::spawn(reader_task(from_renderer, broken, failure, Some(ready_tx)));
+    let service_task = rt::spawn(service_task(server, service_context));
+    let mut tasks = vec![reader_task, service_task];
     tasks.extend(carrier_tasks);
     if let Err(error) = complete_handshake(&client, identity, ready_rx).await {
         let _ = kill.send(true);

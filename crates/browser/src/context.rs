@@ -244,7 +244,6 @@ impl BrowserContext {
         self.sessions.remove_namespace(tab);
     }
 
-    #[cfg(not(target_family = "wasm"))]
     pub(crate) async fn persist(&self) -> io::Result<()> {
         let store = Arc::clone(&self.store);
         let cookies = Arc::clone(&self.default_partition.services.cookies);

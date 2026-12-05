@@ -1,4 +1,4 @@
-pub mod channel;
+pub const MAX_BODY_CHUNK_BYTES: usize = 256 * 1024;
 
 use serde::{Deserialize, Serialize};
 use url::Url;
