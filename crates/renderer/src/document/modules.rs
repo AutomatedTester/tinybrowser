@@ -679,6 +679,10 @@ impl Document {
     }
 
     pub(super) fn maybe_finish_document_end(&mut self) {
+        if self.parser_end_waiting {
+            self.finish_deferred_document_end();
+            return;
+        }
         if self.pending_document_end
             || self.world.borrow().doc().parser_active
             || self.running_scripts > 0
