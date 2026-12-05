@@ -1,0 +1,82 @@
+name: build environment
+description: >-
+  The toolchain, submodules and Cargo cache every Rust job starts
+  with, after actions/checkout (a local action loads from the checkout).
+
+inputs:
+  apt:
+    description: Space-separated apt packages; empty skips the step.
+    default: ""
+  components:
+    description: Space-separated rustup components.
+    default: rust-src
+  targets:
+    description: >-
+      Space-separated rustup targets. A target the workspace has a component
+      for rots silently on the host if no job compiles it.
+    default: ""
+  submodules:
+    description: >-
+      `build` (engine crates), `blitz` (the fork's crates), or `wpt` (build
+      inputs plus the pinned corpus).
+    default: build
+  cache:
+    description: Cargo-cache key suffix; also the restore prefix.
+    default: default
+  lockfile:
+    description: Lockfile hashed into the cache key.
+    default: Cargo.lock
+  sccache:
+    description: Install and select sccache.
+    default: "true"
+
+runs:
+  using: composite
+  steps:
+    - name: System libraries
+      if: ${{ inputs.apt != '' }}
+      shell: bash
+      run: >
+        sudo apt-get update -qq &&
+        sudo apt-get install -y -qq --no-install-recommends ${{ inputs.apt }}
+    - name: Toolchain
+      shell: bash
+      run: |
+        set -euo pipefail
+        components=()
+        for value in ${{ inputs.components }}; do
+          components+=(--component "$value")
+        done
+        rustup toolchain install --profile minimal "${components[@]}"
+        for value in ${{ inputs.targets }}; do
+          rustup target add "$value"
+        done
+        cargo --version
+    - name: Submodules (shallow)
+      shell: bash
+      run: |
+        set -euo pipefail
+        list=(third_party/blitz third_party/rquickjs third_party/html5ever)
+        case "${{ inputs.submodules }}" in
+          build) ;;
+          blitz) list=(third_party/blitz third_party/html5ever) ;;
+          wpt) list+=(third_party/wpt) ;;
+          *) echo "::error::unknown submodule set ${{ inputs.submodules }}"; exit 1 ;;
+        esac
+        git submodule update --init --depth 1 --jobs 4 "${list[@]}"
+        if [[ "${{ inputs.submodules }}" != blitz ]]; then
+          git -C third_party/rquickjs submodule update --init --depth 1 sys/quickjs
+        fi
+    - name: Cargo cache
+      uses: actions/cache@v6
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+        key: cargo-${{ runner.os }}-${{ inputs.cache }}-${{ hashFiles(inputs.lockfile) }}
+        restore-keys: cargo-${{ runner.os }}-${{ inputs.cache }}-
+    - name: sccache
+      if: ${{ inputs.sccache == 'true' }}
+      uses: mozilla-actions/sccache-action@v0.0.11
+      with:
+        version: "v0.18.0"
