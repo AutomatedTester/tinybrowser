@@ -803,7 +803,7 @@ where
 {
     let closed = tx.closed.clone();
     let (client, server, router) = endpoint(tx, capacity);
-    tokio::spawn(async move {
+    rt::spawn(async move {
         loop {
             let Some(frame) = rx.recv().await else {
                 break;
@@ -1002,7 +1002,7 @@ mod tests {
     #[tokio::test]
     async fn recv_waits_when_both_lanes_are_empty() {
         let (_tx, mut rx) = pair::<Frame<u8, u8, u8>>(1, 1);
-        let result = tokio::time::timeout(std::time::Duration::from_millis(20), rx.recv()).await;
+        let result = rt::timeout(std::time::Duration::from_millis(20), rx.recv()).await;
         assert!(result.is_err(), "empty recv should wait, got {result:?}");
     }
 
@@ -1010,8 +1010,7 @@ mod tests {
     async fn wait_closed_on_subscribe_does_not_fire_on_false() {
         let (tx, _orig) = watch::channel(false);
         let mut rx = tx.subscribe();
-        let result =
-            tokio::time::timeout(std::time::Duration::from_millis(20), wait_closed(&mut rx)).await;
+        let result = rt::timeout(std::time::Duration::from_millis(20), wait_closed(&mut rx)).await;
         assert!(result.is_err(), "subscribe wait_closed should time out");
         drop(tx);
     }
@@ -1019,8 +1018,7 @@ mod tests {
     #[tokio::test]
     async fn wait_closed_does_not_fire_on_false() {
         let (tx, mut rx) = watch::channel(false);
-        let result =
-            tokio::time::timeout(std::time::Duration::from_millis(20), wait_closed(&mut rx)).await;
+        let result = rt::timeout(std::time::Duration::from_millis(20), wait_closed(&mut rx)).await;
         assert!(result.is_err(), "wait_closed should time out");
         drop(tx);
     }
@@ -1028,8 +1026,8 @@ mod tests {
     #[tokio::test]
     async fn local_call_routes_one_typed_reply() {
         let (client, mut server) = local::<u8, u16, Infallible, Infallible>(2);
-        let pending = tokio::spawn(async move { client.call(4).await });
-        let received = tokio::time::timeout(std::time::Duration::from_secs(1), server.recv())
+        let pending = rt::spawn(async move { client.call(4).await });
+        let received = rt::timeout(std::time::Duration::from_secs(1), server.recv())
             .await
             .expect("server recv timed out");
         let Some(ServerInput::Call { id, body }) = received else {
@@ -1048,7 +1046,7 @@ mod tests {
             from_peer_rx,
             2,
         );
-        let pending = tokio::spawn(async move { client.call_download(4, 3).await });
+        let pending = rt::spawn(async move { client.call_download(4, 3).await });
         let Some(Frame::Call { id, body }) = peer_rx.recv().await else {
             panic!("peer expected call");
         };
@@ -1079,7 +1077,7 @@ mod tests {
             2,
         );
         let client = client.clone();
-        let pending = tokio::spawn({
+        let pending = rt::spawn({
             let client = client.clone();
             async move { client.call_download(4, 8).await }
         });
@@ -1096,8 +1094,8 @@ mod tests {
             .send(Frame::ResponseChunk { id, bytes: vec![1] })
             .await
             .expect("leftover chunk");
-        let pending = tokio::spawn(async move { client.call(9).await });
-        let received = tokio::time::timeout(std::time::Duration::from_secs(1), peer_rx.recv())
+        let pending = rt::spawn(async move { client.call(9).await });
+        let received = rt::timeout(std::time::Duration::from_secs(1), peer_rx.recv())
             .await
             .expect("second call timed out");
         let Some(Frame::Call { body, .. }) = received else {
@@ -1232,7 +1230,7 @@ mod tests {
     async fn wait_closed_returns_when_the_flag_is_true() {
         let (tx, mut rx) = watch::channel(false);
         tx.send(true).expect("set closed");
-        tokio::time::timeout(std::time::Duration::from_millis(20), wait_closed(&mut rx))
+        rt::timeout(std::time::Duration::from_millis(20), wait_closed(&mut rx))
             .await
             .expect("wait_closed should return");
     }

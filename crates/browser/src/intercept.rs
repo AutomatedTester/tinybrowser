@@ -983,7 +983,7 @@ mod tests {
 
         let broker_task = std::sync::Arc::clone(&broker);
         let request = meta(2, TabId::new(1), uc_a, "http://example.test/a");
-        let pending = tokio::spawn(async move { broker_task.before_request_sent(&request).await });
+        let pending = rt::spawn(async move { broker_task.before_request_sent(&request).await });
 
         tokio::task::yield_now().await;
         assert_eq!(
@@ -1025,7 +1025,7 @@ mod tests {
 
         let broker_task = std::sync::Arc::clone(&broker);
         let request = meta(10, tab, uc, "http://example.test/ok");
-        let pending = tokio::spawn(async move { broker_task.before_request_sent(&request).await });
+        let pending = rt::spawn(async move { broker_task.before_request_sent(&request).await });
         tokio::task::yield_now().await;
 
         broker.clear_owner(owner);

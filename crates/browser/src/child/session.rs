@@ -604,7 +604,7 @@ fn stream_error(message: &str) -> TabError {
 
 async fn wait_for_deadline(deadline: Option<std::time::Instant>) {
     match deadline {
-        Some(deadline) => tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await,
+        Some(deadline) => rt::sleep_until(deadline).await,
         None => std::future::pending().await,
     }
 }

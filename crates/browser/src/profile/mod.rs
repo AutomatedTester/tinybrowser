@@ -1,3 +1,5 @@
+#[cfg(not(target_family = "wasm"))]
+pub(crate) mod save;
 pub(crate) mod store;
 
 use std::env;

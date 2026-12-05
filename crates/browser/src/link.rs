@@ -21,11 +21,11 @@ use crate::wire::{
     RendererReply, Reply, ResponseStart, ServiceCall, ServiceReply, StorageCall, ToRenderer,
 };
 use renderer::{BrowserEvent, FrameId, Mount, StorageChange, StorageKey, StorageKind, TabError};
+use rt::timeout;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite};
 use tokio::process::Command;
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
-use tokio::time::timeout;
 use url::Url;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
@@ -172,16 +172,13 @@ impl RendererHandle {
 
     pub(crate) fn try_notify_release(&self, assignment: RendererAssignmentId) {
         let notice = HostNotice::Release { assignment };
-        match tokio::runtime::Handle::try_current() {
-            Ok(runtime) => {
-                let client = self.client.clone();
-                runtime.spawn(async move {
-                    let _ = client.notify(notice).await;
-                });
-            }
-            Err(_) => {
-                let _ = self.client.try_notify_lossy(notice);
-            }
+        if rt::available() {
+            let client = self.client.clone();
+            rt::spawn(async move {
+                let _ = client.notify(notice).await;
+            });
+        } else {
+            let _ = self.client.try_notify_lossy(notice);
         }
     }
 
@@ -700,7 +697,7 @@ fn route_dial_call(
     let registry = context.registry.clone();
     let tabs = context.tabs.clone();
     let tab_id = assignment.tab;
-    tokio::spawn(async move {
+    rt::spawn(async move {
         let mut outcome = race_dial(
             &worker_network,
             &request,
@@ -779,7 +776,7 @@ fn spawn_window_close(
     caller: TabId,
     target: TabId,
 ) {
-    tokio::spawn(async move {
+    rt::spawn(async move {
         if target != caller && tabs.opener(target) != Some(caller) {
             return;
         }
@@ -1062,7 +1059,7 @@ impl WindowRouter<'_> {
             } else {
                 let initiator = window_initiator(&context.tabs, assignment, source, opener)?;
                 if let Ok(handle) = context.browser.tab(target) {
-                    tokio::spawn(async move {
+                    rt::spawn(async move {
                         let _result = handle.goto_from(url.as_str(), initiator).await;
                     });
                 }
@@ -1196,7 +1193,7 @@ async fn route_navigate_top_level(
             renderer::OpenerPolicy::Keep,
         )?;
         if let Ok(handle) = context.browser.tab(assignment.tab) {
-            tokio::spawn(async move {
+            rt::spawn(async move {
                 let _result = handle.goto_from(url.as_str(), initiator).await;
             });
         }
@@ -1217,7 +1214,7 @@ fn spawn_user_prompt(
     let broker = Arc::clone(context.browser.prompt_broker());
     let responder = context.responder.clone();
     let kill = context.kill.clone();
-    tokio::spawn(async move {
+    rt::spawn(async move {
         let outcome = broker
             .open_prompt(tab, frame, kind, message, default_value)
             .await;

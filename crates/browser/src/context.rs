@@ -242,18 +242,13 @@ impl BrowserContext {
         self.sessions.remove_namespace(tab);
     }
 
+    #[cfg(not(target_family = "wasm"))]
     pub(crate) async fn persist(&self) -> io::Result<()> {
         let store = Arc::clone(&self.store);
         let cookies = Arc::clone(&self.default_partition.services.cookies);
         let local_storage = Arc::clone(&self.default_partition.services.local_storage);
         let indexed_db = Arc::clone(&self.default_partition.services.indexed_db);
-        tokio::task::spawn_blocking(move || {
-            store.save_cookies(&cookies)?;
-            store.save_local_storage(&local_storage)?;
-            store.save_indexed_db(&indexed_db)
-        })
-        .await
-        .map_err(io::Error::other)?
+        crate::profile::save::persist(store, cookies, local_storage, indexed_db).await
     }
 
     #[must_use]

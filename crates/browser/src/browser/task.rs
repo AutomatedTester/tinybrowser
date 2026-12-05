@@ -618,7 +618,7 @@ impl BrowserTask {
         };
         self.prompt_broker.dismiss_tab(id);
         self.network_broker.clear_tab(id);
-        tokio::spawn(async move { task.shutdown().await });
+        rt::spawn(async move { task.shutdown().await });
         self.context.close_tab(id);
         let _ = self.lifecycle.send(BrowserLifecycleEvent::TabClosed {
             tab: id,
@@ -689,7 +689,7 @@ impl BrowserTask {
             && url.as_str() != "about:blank"
         {
             let handle = handle.clone();
-            tokio::spawn(async move {
+            rt::spawn(async move {
                 let _result = handle.goto_from(url.as_str(), initiator).await;
             });
         }

@@ -21,6 +21,7 @@ it (#239).
 | Enumerated attributes | `enumerated!` (`crates/enumerated`) | generated `parse`/`Deserialize` |
 | Secure context | `net::secure_context` | the computed bit |
 | Wall/monotonic time | `net::Clock`/`ClockSource` | an injected clock (`NetworkHost::clock()`) |
+| Task spawning and timers for manager and automation code | `crates/rt` | `spawn`, `JoinHandle`, `sleep`/`sleep_until`/`timeout`; `run_ready`/`next_deadline` drive the wasm executor |
 | Timer queues | `crates/renderer/src/timers.rs` (`TimerQueue`) | schedule/cancel/drain against `runtime.now()` |
 | Blocking network dials | `NetworkHost::dial_blocking` | one `start_dial` + timeout wait helper |
 | Fetch policy | `net::Agent` with `net::Transport` | the transport only feeds bytes (#233) |

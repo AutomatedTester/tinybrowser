@@ -113,8 +113,9 @@ pub(super) enum Command {
 
 impl Browser {
     pub fn new(options: BrowserOptions) -> Result<Self, BrowserOpenError> {
-        let runtime = tokio::runtime::Handle::try_current()
-            .map_err(|_| BrowserOpenError::RuntimeUnavailable)?;
+        if !rt::available() {
+            return Err(BrowserOpenError::RuntimeUnavailable);
+        }
         let data_home = match options.data_home {
             Some(data_home) => data_home,
             None => default_data_home().map_err(BrowserOpenError::Profile)?,
@@ -167,7 +168,7 @@ impl Browser {
             network_broker,
             prompt_broker,
         );
-        runtime.spawn(task.run());
+        rt::spawn(task.run());
         Ok(Self { handle })
     }
 

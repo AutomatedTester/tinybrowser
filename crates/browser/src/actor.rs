@@ -2,16 +2,15 @@ use std::convert::Infallible;
 use std::fmt;
 use std::future::pending;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::wire::{Command as RendererCommand, Reply};
 use renderer::{
     BrowserEvent, ConsoleLevel, DialFailure, FrameId, MAX_RESPONSE_BODY_BYTES, Mount, RemoteValue,
     ResourceLimit, ResponseHead, TabError,
 };
+use rt::{JoinHandle, sleep_until, timeout};
 use tokio::sync::{mpsc, oneshot, watch};
-use tokio::task::JoinHandle;
-use tokio::time::{Instant, sleep_until, timeout};
 use url::Url;
 
 use crate::assignment::{Assignment, RendererWake};
@@ -692,7 +691,7 @@ impl TabTask {
             tab,
         );
         let (deliveries, delivery_rx) = mpsc::channel(DELIVERY_CAPACITY);
-        let join = tokio::spawn(coordinator_loop(server, tab, delivery_rx));
+        let join = rt::spawn(coordinator_loop(server, tab, delivery_rx));
         Self {
             handle,
             deliveries,

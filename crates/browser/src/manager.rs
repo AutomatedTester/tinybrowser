@@ -5,8 +5,8 @@ use std::sync::Weak;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError};
 
+use rt::JoinHandle;
 use tokio::sync::{Semaphore, mpsc, watch};
-use tokio::task::JoinHandle;
 
 use crate::actor::TabId;
 use crate::assignment::{Assignment, AssignmentRegistry};
@@ -130,7 +130,7 @@ impl RendererProcessManager {
             spare_task: tokio::sync::Mutex::new(None),
             spare_gen,
         });
-        tokio::spawn(release_loop(Arc::downgrade(&inner), release_rx));
+        rt::spawn(release_loop(Arc::downgrade(&inner), release_rx));
         Self { inner }
     }
 
@@ -421,7 +421,7 @@ fn notify_spare(inner: &ManagerInner) {
 
 fn fill_spare(inner: &Arc<ManagerInner>) {
     let inner_clone = Arc::clone(inner);
-    let handle = tokio::spawn(async move {
+    let handle = rt::spawn(async move {
         {
             let mut state = inner_clone.state.lock().await;
             match &state.spare {
@@ -456,7 +456,7 @@ fn fill_spare(inner: &Arc<ManagerInner>) {
         }
     });
     let track = Arc::clone(inner);
-    tokio::spawn(async move {
+    rt::spawn(async move {
         let mut slot = track.spare_task.lock().await;
         if let Some(previous) = slot.replace(handle)
             && previous.is_finished()

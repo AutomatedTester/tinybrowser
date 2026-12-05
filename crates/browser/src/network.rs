@@ -136,7 +136,7 @@ const STREAM_CHUNK_DEPTH: usize = 16;
 struct StreamEntry {
     owner: RendererAssignmentId,
     rx: Arc<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<StreamMessage>>>,
-    task: tokio::task::JoinHandle<()>,
+    task: rt::JoinHandle<()>,
 }
 
 type StreamMap = Arc<Mutex<HashMap<StreamId, StreamEntry>>>;
@@ -316,9 +316,9 @@ impl TabNetworkHandle {
         initiator: Option<NavigationInitiator>,
         reply: UnboundedSender<(u64, Result<NavOutcome, DialFailure>)>,
         mut cancel: tokio::sync::watch::Receiver<bool>,
-    ) -> tokio::task::JoinHandle<()> {
+    ) -> rt::JoinHandle<()> {
         let network = self.clone();
-        tokio::spawn(async move {
+        rt::spawn(async move {
             let result = tokio::select! {
                 biased;
                 _ = cancel.changed() => Err(DialFailure::Cancelled),
@@ -1012,11 +1012,7 @@ impl TabNetworkHandle {
         semaphore: &Arc<Semaphore>,
         deadline: Instant,
     ) -> Result<tokio::sync::OwnedSemaphorePermit, DialFailure> {
-        let permit = tokio::time::timeout_at(
-            tokio::time::Instant::from_std(deadline),
-            Arc::clone(semaphore).acquire_owned(),
-        )
-        .await;
+        let permit = rt::timeout_at(deadline, Arc::clone(semaphore).acquire_owned()).await;
         match permit {
             Ok(Ok(permit)) => Ok(permit),
             Ok(Err(_)) => Err(DialFailure::Cancelled),
@@ -1044,7 +1040,7 @@ struct StreamJob {
     tx: tokio::sync::mpsc::Sender<StreamMessage>,
 }
 
-fn spawn_stream_body(job: StreamJob) -> tokio::task::JoinHandle<()> {
+fn spawn_stream_body(job: StreamJob) -> rt::JoinHandle<()> {
     let StreamJob {
         response,
         integrity,
@@ -1054,7 +1050,7 @@ fn spawn_stream_body(job: StreamJob) -> tokio::task::JoinHandle<()> {
         url,
         tx,
     } = job;
-    tokio::spawn(async move {
+    rt::spawn(async move {
         let _permits = permits;
         let collect = store.is_some() || integrity.is_some();
         let mut reader = BodyReader::new(response, integrity, collect).await;
@@ -1520,10 +1516,10 @@ mod tests {
             .expect("bind");
         let address = listener.local_addr().expect("address");
         let origin = format!("http://{address}");
-        let server = tokio::spawn(async move {
+        let server = rt::spawn(async move {
             for index in 0..2 {
                 let (mut socket, _) = listener.accept().await.expect("accept");
-                tokio::spawn(async move {
+                rt::spawn(async move {
                     let mut buffer = [0u8; 1024];
                     let _ = socket.read(&mut buffer).await;
                     if index == 0 {
@@ -1531,7 +1527,7 @@ mod tests {
                             .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1024\r\n\r\npartial")
                             .await
                             .expect("stalled head");
-                        tokio::time::sleep(Duration::from_secs(30)).await;
+                        rt::sleep(Duration::from_secs(30)).await;
                     } else {
                         socket
                             .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
@@ -1563,7 +1559,7 @@ mod tests {
             "the body task holds the permits"
         );
         handle.cancel_stream(owner, stream);
-        tokio::time::timeout(Duration::from_secs(1), async {
+        rt::timeout(Duration::from_secs(1), async {
             while handle.permits.global.available_permits() == 0 {
                 tokio::task::yield_now().await;
             }
@@ -1576,9 +1572,9 @@ mod tests {
         next_request.referrer = renderer::ReferrerRequest::Client {
             url: initiator.clone(),
         };
-        let next = tokio::time::timeout(
+        let next = rt::timeout(
             Duration::from_secs(1),
-            handle.dial_request(&next_request, &initiator.origin(), owner),
+            Box::pin(handle.dial_request(&next_request, &initiator.origin(), owner)),
         )
         .await
         .expect("the next dial gets the released permit")
@@ -1600,9 +1596,9 @@ mod tests {
             .await
             .expect("bind");
         let address = listener.local_addr().expect("address");
-        let server = tokio::spawn(async move {
+        let server = rt::spawn(async move {
             let (mut socket, _) = listener.accept().await.expect("accept");
-            tokio::spawn(async move {
+            rt::spawn(async move {
                 let mut buffer = [0u8; 1024];
                 let _ = socket.read(&mut buffer).await;
                 let head = format!(
@@ -1656,10 +1652,10 @@ mod tests {
             .await
             .expect("bind");
         let address = listener.local_addr().expect("address");
-        let server = tokio::spawn(async move {
+        let server = rt::spawn(async move {
             for _ in 0..2 {
                 let (mut socket, _) = listener.accept().await.expect("accept");
-                tokio::spawn(async move {
+                rt::spawn(async move {
                     let mut buffer = [0u8; 1024];
                     let _ = socket.read(&mut buffer).await;
                     socket
@@ -1747,7 +1743,7 @@ mod tests {
         let address = listener.local_addr().expect("address");
         let origin = format!("http://{address}");
         let (replayed_tx, replayed_rx) = tokio::sync::oneshot::channel();
-        let server = tokio::spawn(async move {
+        let server = rt::spawn(async move {
             let mut replayed_tx = Some(replayed_tx);
             for index in 0..2 {
                 let (mut socket, _) = listener.accept().await.expect("accept");
