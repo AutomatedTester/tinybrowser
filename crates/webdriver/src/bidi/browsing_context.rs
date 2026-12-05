@@ -3,8 +3,6 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64;
 use browser::{
     FrameId, FrameInfo, RemoteValue, ScreenshotClip, ScreenshotFormat, ScreenshotRequest, TabError,
     TabEvent, TabHandle, TabId, UserContextId,
@@ -814,7 +812,7 @@ pub(crate) async fn capture_screenshot(state: &Arc<BidiState>, params: &Value) -
         )
         .await
         .map_err(|err| BidiError::unable_to_capture_screen(err.to_string()))?;
-    Ok(json!({ "data": BASE64.encode(&bytes) }))
+    Ok(json!({ "data": crate::session::encode_base64(&bytes) }))
 }
 
 fn build_locate_nodes_script(

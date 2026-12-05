@@ -3,8 +3,6 @@
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64;
 use browser::{
     CookieRecord, CookieSameSite, FrameId, PromptBehavior, PromptEvent, PromptKind, RemoteValue,
     ScreenshotClip, ScreenshotFormat, ScreenshotRequest, ScriptFailure, TabError, TabEvent,
@@ -646,7 +644,7 @@ async fn take_screenshot(sessions: &Mutex<Sessions>, session: &str) -> (u16, Val
         omit_background: false,
     };
     match snapshot.tab.screenshot(request).await {
-        Ok(png) => ok(json!(BASE64.encode(&png))),
+        Ok(png) => ok(json!(crate::session::encode_base64(&png))),
         Err(err) => error(500, "unable to capture screen", &err.to_string()),
     }
 }
@@ -712,7 +710,7 @@ async fn take_element_screenshot(
         omit_background: false,
     };
     match snapshot.tab.screenshot_frame(snapshot.frame, request).await {
-        Ok(png) => ok(json!(BASE64.encode(&png))),
+        Ok(png) => ok(json!(crate::session::encode_base64(&png))),
         Err(err) => error(500, "unable to capture screen", &err.to_string()),
     }
 }

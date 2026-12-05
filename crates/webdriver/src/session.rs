@@ -5,6 +5,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use browser::{
     AutomationSession, BrowserHandle, FrameId, PromptBehavior, PromptBehaviorMap, TabHandle, TabId,
     UserContextId,
@@ -19,6 +21,11 @@ pub(crate) const MAX_SAFE_INT: u64 = 9_007_199_254_740_991;
 
 pub(crate) fn is_safe_i64(n: i64) -> bool {
     n.unsigned_abs() <= MAX_SAFE_INT
+}
+
+#[must_use]
+pub(crate) fn encode_base64(bytes: &[u8]) -> String {
+    BASE64_STANDARD.encode(bytes)
 }
 
 // https://w3c.github.io/webdriver/#dfn-page-load-strategy
