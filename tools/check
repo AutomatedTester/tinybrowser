@@ -167,12 +167,26 @@ run_runtime_guard() {
   return "$status"
 }
 
+run_webdriver_core_guard() {
+  local status=0 file
+  while IFS= read -r -d '' file; do
+    if grep -nE '\btokio::(spawn|time)\b|\bspawn_blocking\b|\bJoinSet\b|\bserver::|\bstd::net\b|\bfutures_util\b|\bhttp::' "$file"; then
+      status=1
+    fi
+  done < <(find crates/webdriver/src -name '*.rs' ! -name 'native.rs' -print0)
+  if [[ "$status" -ne 0 ]]; then
+    echo "runtime: the webdriver core is transport-free; native.rs owns tokio tasks, timers, sockets, the HTTP server and file uploads" >&2
+  fi
+  return "$status"
+}
+
 case "${1:-clippy}" in
   clippy)
     tools/webidl/import --check
     run_crate_boundaries
     run_buffer_source_guard
     run_runtime_guard
+    run_webdriver_core_guard
     run_comments
     run_rust
     run_js
