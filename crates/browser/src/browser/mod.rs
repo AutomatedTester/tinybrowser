@@ -4,7 +4,6 @@ pub(crate) use self::task::{TabNames, TabRegistry};
 
 use std::fmt;
 use std::io;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -47,7 +46,6 @@ pub enum BrowserLifecycleEvent {
 
 #[derive(Clone)]
 pub struct BrowserOptions {
-    pub data_home: Option<PathBuf>,
     pub profile: Profile,
     pub persistence: ProfilePersistence,
     pub network: net::AgentOptions,
@@ -59,7 +57,6 @@ pub struct BrowserOptions {
 impl Default for BrowserOptions {
     fn default() -> Self {
         Self {
-            data_home: None,
             profile: Profile::default(),
             persistence: ProfilePersistence::default(),
             network: net::AgentOptions::default(),
@@ -75,7 +72,6 @@ impl fmt::Debug for BrowserOptions {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("BrowserOptions")
-            .field("data_home", &self.data_home)
             .field("profile", &self.profile)
             .field("persistence", &self.persistence)
             .field("network", &self.network)
@@ -86,10 +82,10 @@ impl fmt::Debug for BrowserOptions {
 fn open_profile_storage(
     options: &BrowserOptions,
 ) -> Result<Arc<dyn ProfileStorage>, BrowserOpenError> {
-    match options.persistence {
+    match &options.persistence {
         #[cfg(not(target_family = "wasm"))]
-        ProfilePersistence::File => {
-            let data_home = match &options.data_home {
+        ProfilePersistence::File { data_home } => {
+            let data_home = match data_home {
                 Some(data_home) => data_home.clone(),
                 None => default_data_home().map_err(BrowserOpenError::Profile)?,
             };

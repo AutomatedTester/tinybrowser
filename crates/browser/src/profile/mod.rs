@@ -81,13 +81,27 @@ impl fmt::Display for ProfileName {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProfilePersistence {
     #[cfg(not(target_family = "wasm"))]
-    #[cfg_attr(not(target_family = "wasm"), default)]
-    File,
-    #[cfg_attr(target_family = "wasm", default)]
+    File {
+        data_home: Option<PathBuf>,
+    },
     Memory,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl Default for ProfilePersistence {
+    fn default() -> Self {
+        Self::File { data_home: None }
+    }
+}
+
+#[cfg(target_family = "wasm")]
+impl Default for ProfilePersistence {
+    fn default() -> Self {
+        Self::Memory
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

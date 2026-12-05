@@ -3473,7 +3473,7 @@ fn format_runtime_result(parsed: &Value, return_by_value: bool) -> Value {
 mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use browser::{Browser, BrowserOptions};
+    use browser::{Browser, BrowserOptions, ProfilePersistence};
 
     use super::*;
     use crate::core::files::FileReadError;
@@ -3498,7 +3498,9 @@ mod tests {
             TEST_DIR.fetch_add(1, Ordering::Relaxed)
         ));
         let browser = Browser::new(BrowserOptions {
-            data_home: Some(data_home.clone()),
+            persistence: ProfilePersistence::File {
+                data_home: Some(data_home.clone()),
+            },
             ..BrowserOptions::default()
         })
         .expect("test browser");

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use browser::{
     AgentOptions, Browser, BrowserHandle, BrowserOptions, ProcessCarrier, Profile, ProfileName,
-    RendererSandbox, RendererState,
+    ProfilePersistence, RendererSandbox, RendererState,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -221,7 +221,9 @@ async fn serve_inner(
         addr.port()
     );
     let browser = Browser::new(BrowserOptions {
-        data_home: Some(data_home.to_path_buf()),
+        persistence: ProfilePersistence::File {
+            data_home: Some(data_home.to_path_buf()),
+        },
         profile: profile.clone(),
         network,
         carrier: Arc::new(ProcessCarrier::new(sandbox)),
