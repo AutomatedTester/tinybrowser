@@ -623,7 +623,15 @@ impl Connection {
     }
 
     pub async fn wait(&mut self) {
-        std::future::poll_fn(|context| self.poll(context)).await;
+        std::future::poll_fn(|context| {
+            let _ = self.poll(context);
+            if self.outbound.is_empty() && !self.state.flow.shutdown_requested() {
+                Poll::Pending
+            } else {
+                Poll::Ready(())
+            }
+        })
+        .await;
     }
 
     pub async fn close(mut self) {

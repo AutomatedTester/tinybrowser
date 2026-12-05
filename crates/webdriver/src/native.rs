@@ -212,6 +212,11 @@ async fn serve_request(request: Request, core: Arc<Core>, shutdown: Shutdown) ->
     with_no_cache(server::json(status, &value))
 }
 
+enum Wake {
+    Shutdown,
+    Connection,
+}
+
 async fn serve_websocket(
     socket: WebSocket,
     core: Arc<Core>,
@@ -221,33 +226,38 @@ async fn serve_websocket(
     let mut connection = core.connection(initial_session).await;
     let (mut sink, mut stream) = socket.split();
     loop {
-        for message in connection.take_outbound() {
-            if sink.send(WsMessage::Text(message.into())).await.is_err() {
-                connection.close().await;
-                return;
+        let wake = tokio::select! {
+            biased;
+            () = shutdown.wait() => Wake::Shutdown,
+            () = connection.wait() => Wake::Connection,
+            next = stream.next() => {
+                let Some(Ok(message)) = next else {
+                    break;
+                };
+                match message {
+                    WsMessage::Text(text) => {
+                        connection.handle(&text);
+                        continue;
+                    }
+                    WsMessage::Close(_) => break,
+                    WsMessage::Ping(_)
+                    | WsMessage::Pong(_)
+                    | WsMessage::Binary(_)
+                    | WsMessage::Frame(_) => continue,
+                }
+            }
+        };
+        let shutdown_requested = core.shutdown_requested();
+        if matches!(wake, Wake::Connection) {
+            for message in connection.take_outbound() {
+                if sink.send(WsMessage::Text(message.into())).await.is_err() {
+                    connection.close().await;
+                    return;
+                }
             }
         }
-        let incoming = tokio::select! {
-            biased;
-            () = shutdown.wait() => break,
-            () = connection.wait() => break,
-            next = stream.next() => next,
-        };
-        let Some(Ok(message)) = incoming else {
+        if shutdown_requested || matches!(wake, Wake::Shutdown) {
             break;
-        };
-        match message {
-            WsMessage::Text(text) => connection.handle(&text),
-            WsMessage::Close(_) => break,
-            WsMessage::Ping(_)
-            | WsMessage::Pong(_)
-            | WsMessage::Binary(_)
-            | WsMessage::Frame(_) => {}
-        }
-    }
-    if core.shutdown_requested() {
-        for message in connection.take_outbound() {
-            let _ = sink.send(WsMessage::Text(message.into())).await;
         }
     }
     connection.close().await;
