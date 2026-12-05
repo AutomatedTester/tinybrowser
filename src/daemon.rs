@@ -626,59 +626,33 @@ fn wait_for_endpoint_while_locked(
 }
 
 #[cfg(unix)]
-#[expect(
-    unsafe_code,
-    reason = "std exposes no process signal API; libc::kill takes only a pid and a signal number"
-)]
 fn terminate_process(pid: u32, signal: TerminateSignal) -> io::Result<()> {
-    let pid = libc::pid_t::try_from(pid)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
+    let pid = i32::try_from(pid)
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid pid"))?;
     let signal = match signal {
-        TerminateSignal::Graceful => libc::SIGTERM,
-        TerminateSignal::Force => libc::SIGKILL,
+        TerminateSignal::Graceful => rustix::process::Signal::TERM,
+        TerminateSignal::Force => rustix::process::Signal::KILL,
     };
-    // SAFETY: the caller only terminates the pid published by the daemon whose profile lock it holds, and `kill` with a positive pid has no memory-safety contract.
-    let result = unsafe { libc::kill(pid, signal) };
-    if result == 0 {
-        return Ok(());
+    match rustix::process::kill_process(pid, signal) {
+        Ok(()) | Err(rustix::io::Errno::SRCH) => Ok(()),
+        Err(error) => Err(error.into()),
     }
-    let error = io::Error::last_os_error();
-    if error.raw_os_error() == Some(libc::ESRCH) {
-        return Ok(());
-    }
-    Err(error)
 }
 
 #[cfg(windows)]
-#[expect(
-    unsafe_code,
-    reason = "std exposes no process termination API; every Win32 handle is opened, used, and closed in this function"
-)]
 fn terminate_process(pid: u32, _signal: TerminateSignal) -> io::Result<()> {
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
-
-    // SAFETY: `OpenProcess` on a pid published by the live daemon returns an owned handle or null.
-    let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
-    if handle.is_null() {
-        return Err(io::Error::last_os_error());
+    const PROCESS_NOT_FOUND: i32 = 128;
+    let status = Command::new("taskkill")
+        .args(["/PID", &pid.to_string(), "/F"])
+        .status()?;
+    if status.success() || status.code() == Some(PROCESS_NOT_FOUND) {
+        return Ok(());
     }
-    // SAFETY: `handle` was opened with PROCESS_TERMINATE and is closed exactly once below.
-    let terminated = unsafe { TerminateProcess(handle, 1) };
-    // SAFETY: `handle` is owned by this function and not used after this call.
-    unsafe { CloseHandle(handle) };
-    if terminated == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-#[cfg(not(any(unix, windows)))]
-fn terminate_process(_pid: u32, _signal: TerminateSignal) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "process termination is not supported on this platform",
-    ))
+    Err(io::Error::other(format!(
+        "taskkill failed for pid {pid}: {status}"
+    )))
 }
 
 #[cfg(unix)]

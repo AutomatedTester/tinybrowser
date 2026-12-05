@@ -3662,10 +3662,10 @@ dependencies = [
  "browser",
  "cdp",
  "futures-util",
- "libc",
  "logging",
  "native-tls",
  "net",
+ "rustix",
  "serde",
  "serde_json",
  "server",
@@ -3673,7 +3673,6 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "webdriver",
- "windows-sys",
 ]
 
 [[package]]
