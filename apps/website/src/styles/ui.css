@@ -1393,3 +1393,13 @@ button:disabled {
   font-size: var(--text-xs);
   font-weight: 600;
 }
+
+.sponsor-link {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.sponsor-link .icon {
+  color: var(--fg-1);
+}

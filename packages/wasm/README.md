@@ -1,5 +1,7 @@
 # @tinybrowser/wasm
 
+[![Sponsor](https://img.shields.io/github/sponsors/ericc-ch?label=Sponsor&logo=GitHub)](https://github.com/sponsors/ericc-ch) [![Ko-fi](https://img.shields.io/badge/Ko--fi-Sponsor-ff5e5b?logo=kofi&logoColor=white)](https://ko-fi.com/ericc_ch)
+
 An explicit JavaScript driver for the `tinybrowser:browser@0.9.0` WebAssembly
 component. The driver fetches, compiles, and instantiates nothing until you ask
 for it, and it takes every input as a value you pass in.

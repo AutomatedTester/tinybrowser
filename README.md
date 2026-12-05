@@ -1,5 +1,7 @@
 # tinybrowser
 
+[![Sponsor](https://img.shields.io/github/sponsors/ericc-ch?label=Sponsor&logo=GitHub)](https://github.com/sponsors/ericc-ch) [![Ko-fi](https://img.shields.io/badge/Ko--fi-Sponsor-ff5e5b?logo=kofi&logoColor=white)](https://ko-fi.com/ericc_ch)
+
 A pretty tiny browser you can embed anywhere.
 
 It speaks the Chrome DevTools Protocol and W3C WebDriver (Classic and BiDi), so

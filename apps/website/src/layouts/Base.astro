@@ -2,7 +2,7 @@
 import "@fontsource-variable/plus-jakarta-sans/wght.css"
 import "@fontsource-variable/jetbrains-mono/wght.css"
 import sans from "@fontsource-variable/plus-jakarta-sans/files/plus-jakarta-sans-latin-wght-normal.woff2"
-import { Moon, Sun } from "lucide-static"
+import { Heart, Moon, Sun } from "lucide-static"
 import "@/styles/main.css"
 import { binarySizeMb } from "@/lib/release"
 
@@ -76,6 +76,10 @@ const pathname = Astro.url.pathname
         </a>
         <a href="/wpt" aria-current={pathname.startsWith("/wpt") ? "page" : undefined}>WPT</a>
         <a href="https://github.com/tinybrowser-dev/tinybrowser" rel="noreferrer">GitHub</a>
+        <a class="sponsor-link" href="https://github.com/sponsors/ericc-ch" rel="noreferrer">
+          <span class="icon" aria-hidden="true" set:html={Heart} />
+          <span>Sponsor</span>
+        </a>
         <button id="theme-toggle" type="button" aria-label="Toggle theme">
           <span class="icon" data-icon="sun" aria-hidden="true" hidden set:html={Sun} />
           <span class="icon" data-icon="moon" aria-hidden="true" hidden set:html={Moon} />

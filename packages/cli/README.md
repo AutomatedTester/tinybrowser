@@ -1,5 +1,7 @@
 # tinybrowser
 
+[![Sponsor](https://img.shields.io/github/sponsors/ericc-ch?label=Sponsor&logo=GitHub)](https://github.com/sponsors/ericc-ch) [![Ko-fi](https://img.shields.io/badge/Ko--fi-Sponsor-ff5e5b?logo=kofi&logoColor=white)](https://ko-fi.com/ericc_ch)
+
 The npm launcher for the native [tinybrowser](https://tinybrowser.ericc.ch)
 binary. npm installs the matching `@tinybrowser/cli-<platform>` optional
 dependency for your operating system and CPU, so the binary is ready to run

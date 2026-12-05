@@ -3,6 +3,16 @@
   "version": "0.0.16",
   "description": "A tiny web browser as a WebAssembly component. Embed it in Workers, Node, Bun, or a web page.",
   "license": "MIT",
+  "funding": [
+    {
+      "type": "github",
+      "url": "https://github.com/sponsors/ericc-ch"
+    },
+    {
+      "type": "ko-fi",
+      "url": "https://ko-fi.com/ericc_ch"
+    }
+  ],
   "publishConfig": {
     "access": "public"
   },
