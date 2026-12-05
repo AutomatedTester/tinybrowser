@@ -243,8 +243,6 @@ export const test = base.extend<Fixtures>({
           response.end(`<!doctype html><title>echo</title><pre id="result">${text}</pre>`);
         });
       } else if (path === "/styles.css") {
-        // Delay the sheet so the load-delay spec discriminates: a browser
-        // that fires load without waiting would screenshot white.
         setTimeout(() => {
           response.writeHead(200, { "content-type": "text/css" });
           response.end(STYLES);
@@ -263,8 +261,6 @@ export const test = base.extend<Fixtures>({
     await new Promise<void>((resolve) => httpServer.listen(0, "::", resolve));
     const httpPort = (httpServer.address() as AddressInfo).port;
 
-    // Detached so cleanup can kill the daemon and its renderer children as one
-    // process group.
     const daemon = spawn(binary, ["daemon", "serve", "--profile=default"], {
       env: { ...process.env, XDG_RUNTIME_DIR: runtime, XDG_DATA_HOME: data },
       stdio: "ignore",
@@ -301,7 +297,6 @@ export const test = base.extend<Fixtures>({
     try {
       process.kill(-daemon.pid, "SIGKILL");
     } catch {
-      // Already gone.
     }
     await new Promise<void>((resolve) => httpServer.close(() => resolve()));
     rmSync(root, { recursive: true, force: true });

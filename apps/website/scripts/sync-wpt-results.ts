@@ -16,9 +16,6 @@ import { WPT_PUBLIC_DATA_DIR, WPT_RESULTS_DIR, WPT_RESULTS_RAW_BASE } from "../s
 
 const JSON_FILES = ["index.json", "latest.json", "regressions.json"]
 
-// The failure list and README are shipped when copying a local checkout so the
-// served `/wpt/data/*` directory is complete, but skipped on the remote dev
-// fallback so `bun run dev` doesn't download the multi-megabyte gzip sidecar.
 const EXTRA_FILES = ["failures.jsonl.gz", "README.md"]
 
 rmSync(WPT_PUBLIC_DATA_DIR, { recursive: true, force: true })
@@ -44,7 +41,6 @@ if (copied > 0) {
       writeFileSync(join(WPT_PUBLIC_DATA_DIR, name), bytes)
       fetched += 1
     } catch {
-      // Offline or unreachable: leave missing so the dashboard renders its empty state.
     }
   }
   if (fetched > 0) {

@@ -52,9 +52,6 @@ function errorResult(input, error) {
   if (/timed out/.test(normalized.message)) {
     return { id: input.id, message: normalized.message, status: "TIMEOUT" };
   }
-  // CommandError and control-script exceptions mean tinybrowser did not
-  // produce Chromium's behavior; runner-internal faults are reported as
-  // HARNESS_FAILURE by the top-level handler instead.
   return { id: input.id, message: normalized.stack ?? normalized.message, status: "PROTOCOL_FAILURE" };
 }
 

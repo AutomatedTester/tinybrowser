@@ -16,9 +16,6 @@ const CONTENT_TYPES = new Map([
   [".xml", "application/xml"],
 ]);
 
-// Chromium's WebTest servers expose the inspector-protocol trees at
-// `/inspector-protocol/`. One worker serves exactly one tree, so that prefix
-// maps to the tree root and everything else resolves relative to it.
 const MOUNT = "/inspector-protocol/";
 
 export async function startFixtureServer(root) {

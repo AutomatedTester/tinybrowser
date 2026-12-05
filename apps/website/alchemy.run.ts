@@ -6,12 +6,6 @@ import * as State from "alchemy/State"
 import * as Effect from "effect/Effect"
 import * as Layer from "effect/Layer"
 
-// The site is an Astro project deployed as a Cloudflare Worker with static
-// assets (`Cloudflare.Website.Astro`): pages opt into build-time prerendering
-// and `/api/*` endpoints execute inside the Worker. Deploys only target
-// production (using the Cloudflare state store); `alchemy dev` uses local state
-// under `.alchemy/state` and runs Astro's dev server with SSR/API endpoints in
-// workerd on localhost:4321.
 export default Alchemy.Stack(
   "tinybrowser",
   {

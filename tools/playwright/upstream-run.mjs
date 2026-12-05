@@ -110,7 +110,6 @@ async function startDaemon(binary) {
         info = JSON.parse(readFileSync(daemonJson, "utf8"));
         break;
       } catch {
-        // File write in progress.
       }
     }
     await new Promise((r) => setTimeout(r, 50));
@@ -141,10 +140,6 @@ function escapeRegExp(text) {
   return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-// Expectations recorded as SKIP mean the outcome cannot be gated: Playwright
-// itself skips the test, or the harness excludes it before the run so a timing
-// race never turns into a pass. Excluded tests are reported as skipped and
-// therefore never counted as passes.
 function skippedTests(spec, expectations) {
   const prefix = `${spec}::`;
   return Object.entries(expectations)
@@ -152,7 +147,6 @@ function skippedTests(spec, expectations) {
     .map(([id]) => id.slice(prefix.length));
 }
 
-// Playwright's grep title joins the suite path with spaces, not " › ".
 function grepPattern(title) {
   return escapeRegExp(title.split(" › ").join(" "));
 }
@@ -239,8 +233,6 @@ async function runOneSpec(binary, spec, timeout, traceRoot, portBase, skipped) {
   return { spec, results, reasons, missingReport: false };
 }
 
-// Reads the per-test CDP traces the fixture dumped and ranks where failed
-// tests spent their wall time, so the next missing feature is obvious.
 function aggregateCdpTrace(traceRoot) {
   if (!existsSync(traceRoot)) {
     return;
@@ -344,8 +336,6 @@ async function main() {  const opts = parseArgs(process.argv.slice(2));
     Array.from({ length: workerCount }, async () => {
       while (index < specs.length) {
         const spec = specs[index++];
-        // 400 ports per run: worker restarts bump workerIndex past 0, so the
-        // slot must absorb them without drifting into another run's range.
         const portBase = 10000 + (index % 56) * 400;
         const skipped = skippedTests(spec, existing);
         const outcome = await runOneSpec(

@@ -1,6 +1,3 @@
-// Minimal PNG reader for screenshot assertions. Handles the 8-bit RGB/RGBA
-// files the renderer emits; Node has no built-in image decoder and the test
-// suite intentionally has no image dependencies.
 import { inflateSync } from "node:zlib";
 
 export interface DecodedPng {
