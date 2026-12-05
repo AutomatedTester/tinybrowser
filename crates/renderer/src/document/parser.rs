@@ -25,7 +25,9 @@ pub(crate) enum WriteError {
 // https://html.spec.whatwg.org/multipage/parsing.html#creating-and-inserting-nodes
 pub(crate) fn start(world: &Rc<RefCell<World>>, document: u32) {
     let store = Rc::clone(&world.borrow().runtime.documents);
-    let parser = HtmlParser::new(DocumentHandle::new(store, document));
+    // https://html.spec.whatwg.org/multipage/scripting.html#the-noscript-element
+    let scripting_enabled = !world.borrow().doc().sandbox.scripts_disabled();
+    let parser = HtmlParser::new(DocumentHandle::new(store, document), scripting_enabled);
     world
         .borrow()
         .doc_mut()
@@ -37,7 +39,10 @@ pub(crate) fn start(world: &Rc<RefCell<World>>, document: u32) {
 // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#script-created-parser
 fn start_script_created(world: &Rc<RefCell<World>>, document: u32) {
     let store = Rc::clone(&world.borrow().runtime.documents);
-    let parser = HtmlParser::script_created(DocumentHandle::new(store, document));
+    // https://html.spec.whatwg.org/multipage/scripting.html#the-noscript-element
+    let scripting_enabled = !world.borrow().doc().sandbox.scripts_disabled();
+    let parser =
+        HtmlParser::script_created(DocumentHandle::new(store, document), scripting_enabled);
     world
         .borrow()
         .doc_mut()

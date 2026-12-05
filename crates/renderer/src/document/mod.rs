@@ -449,6 +449,8 @@ type SubresourceKey = (Url, Option<blitz_traits::net::CorsSetting>);
 
 const SUBRESOURCE_CACHE_CAPACITY: usize = 4 * 1024 * 1024;
 const SUBRESOURCE_ENTRY_MAX: usize = 2 * 1024 * 1024;
+// https://html.spec.whatwg.org/multipage/rendering.html#the-noscript-element — scripting is enabled, so the element is not rendered; the namespace guard keeps an SVG `noscript` visible.
+const NOSCRIPT_HIDDEN_CSS: &str = "@namespace html url(http://www.w3.org/1999/xhtml);\nhtml|noscript { display: none !important; }";
 
 // https://html.spec.whatwg.org/multipage/links.html#link-type-stylesheet
 #[derive(Default)]
@@ -2621,7 +2623,15 @@ impl Document {
     fn blitz_config(&self) -> blitz_dom::DocumentConfig {
         // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#document-base-url
         let base_url = self.base_url();
+        // https://html.spec.whatwg.org/multipage/scripting.html#the-noscript-element
+        let scripting_enabled = !self.world.borrow().doc().sandbox.scripts_disabled();
+        let mut ua_stylesheets = vec![blitz_dom::UserAgentStylesheet::default_sheet()];
+        if scripting_enabled {
+            ua_stylesheets.push(blitz_dom::UserAgentStylesheet::parse(NOSCRIPT_HIDDEN_CSS));
+        }
         blitz_dom::DocumentConfig {
+            ua_stylesheets,
+            scripting_enabled,
             net_provider: Some(std::sync::Arc::clone(&self.net_provider)
                 as std::sync::Arc<dyn blitz_traits::net::NetProvider>),
             navigation_provider: Some(std::sync::Arc::new(
@@ -5131,6 +5141,91 @@ mod tests {
     fn eval(engine: &mut Engine, source: &str) -> String {
         engine.eval_in(FrameId::MAIN, source).expect("evaluate")
     }
+
+    // https://html.spec.whatwg.org/multipage/rendering.html#the-noscript-element
+    #[test]
+    fn noscript_is_not_rendered_when_scripting_is_enabled() {
+        let mut engine = Engine::new(
+            Arc::new(NullServices::default()),
+            Arc::new(crate::js::Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+        );
+        let head = ResponseHead::local(
+            "https://example.test/page".parse().expect("URL"),
+            Some("text/html; charset=utf-8".to_owned()),
+            None,
+        );
+        engine
+            .open_body(FrameId::MAIN, &head, &TabState::default())
+            .expect("open body");
+        engine
+            .write_body(
+                FrameId::MAIN,
+                b"<!doctype html><noscript><p id=\"inside\">shown</p></noscript>",
+            )
+            .expect("body");
+        engine.end_body(FrameId::MAIN).expect("end body");
+        let _ = engine.drain_ready();
+        assert_eq!(
+            eval(
+                &mut engine,
+                "getComputedStyle(document.querySelector('noscript')).display"
+            ),
+            "none"
+        );
+        assert_eq!(
+            eval(&mut engine, "document.getElementById('inside') === null"),
+            "true",
+            "scripting is enabled, so the contents are raw text and the element must not paint"
+        );
+    }
+
+    // https://html.spec.whatwg.org/multipage/scripting.html#the-noscript-element
+    #[test]
+    fn noscript_contents_are_markup_when_scripting_is_disabled() {
+        let mut engine = Engine::new(
+            Arc::new(NullServices::default()),
+            Arc::new(crate::js::Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+        );
+        let tab = TabState {
+            popup_sandbox: crate::protocol::SandboxFlags::parse(Some("")),
+            ..TabState::default()
+        };
+        let head = ResponseHead::local(
+            "https://example.test/page".parse().expect("URL"),
+            Some("text/html; charset=utf-8".to_owned()),
+            None,
+        );
+        engine
+            .open_body(FrameId::MAIN, &head, &tab)
+            .expect("open body");
+        engine
+            .write_body(
+                FrameId::MAIN,
+                b"<!doctype html><noscript><p id=\"inside\">shown</p></noscript>\
+                  <script>window.__ran = true;</script>",
+            )
+            .expect("body");
+        engine.end_body(FrameId::MAIN).expect("end body");
+        let _ = engine.drain_ready();
+        assert_eq!(
+            eval(&mut engine, "document.getElementById('inside') !== null"),
+            "true",
+            "scripting is disabled, so the contents are ordinary markup"
+        );
+        assert_eq!(
+            eval(
+                &mut engine,
+                "getComputedStyle(document.querySelector('noscript')).display !== 'none'"
+            ),
+            "true"
+        );
+        assert_eq!(eval(&mut engine, "window.__ran ?? 'no'"), "no");
+    }
+
 
     // https://html.spec.whatwg.org/multipage/scripting.html#list-of-scripts-that-will-execute-when-the-document-has-finished-parsing
     #[test]

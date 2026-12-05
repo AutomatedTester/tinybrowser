@@ -112,24 +112,24 @@ pub struct HtmlParser {
 // https://html.spec.whatwg.org/multipage/parsing.html#the-input-stream
 impl HtmlParser {
     #[must_use]
-    pub fn new(handle: DocumentHandle) -> Self {
-        Self::with_kind(handle, false)
+    pub fn new(handle: DocumentHandle, scripting_enabled: bool) -> Self {
+        Self::with_kind(handle, false, scripting_enabled)
     }
 
     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#script-created-parser
     #[must_use]
-    pub fn script_created(handle: DocumentHandle) -> Self {
-        Self::with_kind(handle, true)
+    pub fn script_created(handle: DocumentHandle, scripting_enabled: bool) -> Self {
+        Self::with_kind(handle, true, scripting_enabled)
     }
 
     #[must_use]
-    fn with_kind(handle: DocumentHandle, script_created: bool) -> Self {
+    fn with_kind(handle: DocumentHandle, script_created: bool, scripting_enabled: bool) -> Self {
         let opts = ParseOpts {
             tokenizer: TokenizerOpts::default(),
             tree_builder: TreeBuilderOpts {
                 exact_errors: false,
-                // https://html.spec.whatwg.org/multipage/scripting.html#the-noscript-element — scripting is enabled, so `<noscript>` is text.
-                scripting_enabled: true,
+                // https://html.spec.whatwg.org/multipage/scripting.html#the-noscript-element
+                scripting_enabled,
                 iframe_srcdoc: false,
                 drop_doctype: false,
                 quirks_mode: QuirksMode::NoQuirks,
