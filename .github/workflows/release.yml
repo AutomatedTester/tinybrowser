@@ -90,268 +90,98 @@ jobs:
           echo "tag=v$workspace_version" >> "$GITHUB_OUTPUT"
           echo "releasing v$workspace_version"
 
-  linux-x86_64:
-    name: linux-x86_64 (static musl)
+  build:
+    name: ${{ matrix.name }}
     needs: verify
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ matrix.timeout }}
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64 (static musl)
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            cache: musl
+            timeout: 120
+            package: tinybrowser
+            binary: tinybrowser
+            packaged: tinybrowser
+            apt: musl-tools perl make lld
+            rustup_target: x86_64-unknown-linux-musl
+            sccache: true
+            features: vendored-tls
+            deployment_target: ""
+          - name: macos-aarch64
+            runner: macos-15
+            target: aarch64-apple-darwin
+            cache: aarch64
+            timeout: 120
+            package: tinybrowser
+            binary: tinybrowser
+            packaged: tinybrowser
+            apt: ""
+            rustup_target: ""
+            sccache: true
+            features: ""
+            deployment_target: "11.0"
+          - name: windows-x86_64
+            runner: windows-2022
+            target: x86_64-pc-windows-msvc
+            cache: x86_64
+            timeout: 120
+            package: tinybrowser
+            binary: tinybrowser.exe
+            packaged: tinybrowser.exe
+            apt: ""
+            rustup_target: ""
+            sccache: false
+            features: ""
+            deployment_target: ""
+          - name: android-aarch64 (Termux)
+            runner: ubuntu-24.04
+            target: aarch64-linux-android
+            cache: android-aarch64
+            timeout: 120
+            package: tinybrowser
+            binary: tinybrowser
+            packaged: tinybrowser
+            apt: ""
+            rustup_target: aarch64-linux-android
+            sccache: true
+            features: vendored-tls
+            deployment_target: ""
+          - name: wasm32-wasip2
+            runner: ubuntu-24.04
+            target: wasm32-wasip2
+            cache: wasm
+            timeout: 60
+            package: tinybrowser-wasm
+            binary: tinybrowser_wasm.wasm
+            packaged: tinybrowser.wasm
+            apt: ""
+            rustup_target: wasm32-wasip2
+            sccache: true
+            features: ""
+            deployment_target: ""
+    env:
+      MACOSX_DEPLOYMENT_TARGET: ${{ matrix.deployment_target }}
     steps:
       - uses: actions/checkout@v7
       - name: System libraries
+        if: ${{ matrix.apt != '' }}
         run: >
           sudo apt-get update -qq &&
-          sudo apt-get install -y -qq --no-install-recommends
-          musl-tools perl make lld
+          sudo apt-get install -y -qq --no-install-recommends ${{ matrix.apt }}
       - name: Toolchain
         run: |
           rustup toolchain install --profile minimal --component rust-src
-          rustup target add x86_64-unknown-linux-musl
-          cargo --version
-      - name: Submodules (build inputs only, shallow)
-        run: |
-          git submodule update --init --depth 1 --jobs 4 \
-            third_party/blitz third_party/rquickjs third_party/html5ever
-          git -C third_party/rquickjs submodule update --init --depth 1 sys/quickjs
-      - name: Cargo cache
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: cargo-${{ runner.os }}-musl-${{ hashFiles('Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-musl-
-      - name: sccache
-        uses: mozilla-actions/sccache-action@v0.0.11
-        with:
-          version: "v0.18.0"
-      - name: Build
-        env:
-          OPENSSL_NO_VENDOR: "0"
-          CC_x86_64_unknown_linux_musl: "musl-gcc"
-          SCCACHE_GHA_ENABLED: "true"
-          RUSTC_WRAPPER: "sccache"
-        run: |
-          cargo build --release --locked -p tinybrowser --features vendored-tls --target x86_64-unknown-linux-musl
-          ls -lh target/x86_64-unknown-linux-musl/release/tinybrowser
-          file target/x86_64-unknown-linux-musl/release/tinybrowser
-          file target/x86_64-unknown-linux-musl/release/tinybrowser | grep -qE "static(-pie)? linked"
-      - name: Package
-        id: package
-        run: |
-          set -euo pipefail
-          version="${{ needs.verify.outputs.version }}"
-          target=x86_64-unknown-linux-musl
-          name="tinybrowser-$version-$target"
-          mkdir -p "dist/$name"
-          cp "target/$target/release/tinybrowser" "dist/$name/"
-          cp LICENSE NOTICE CREDITS.md "dist/$name/"
-          tar --owner=0 --group=0 -C dist -czf "dist/$name.tar.gz" "$name"
-          echo "name=$name" >> "$GITHUB_OUTPUT"
-          ls -lh "dist/$name.tar.gz"
-      - name: Upload the release assets
-        uses: actions/upload-artifact@v7
-        with:
-          name: ${{ steps.package.outputs.name }}
-          path: dist/${{ steps.package.outputs.name }}.tar.gz
-          retention-days: 7
-
-  macos-aarch64:
-    name: macos-aarch64
-    needs: verify
-    runs-on: macos-15
-    timeout-minutes: 120
-    env:
-      MACOSX_DEPLOYMENT_TARGET: "11.0"
-    steps:
-      - uses: actions/checkout@v7
-      - name: Toolchain
-        run: |
-          rustup toolchain install --profile minimal --component rust-src
-          cargo --version
-      - name: Submodules (build inputs only, shallow)
-        run: |
-          git submodule update --init --depth 1 --jobs 4 \
-            third_party/blitz third_party/rquickjs third_party/html5ever
-          git -C third_party/rquickjs submodule update --init --depth 1 sys/quickjs
-      - name: Cargo cache
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: cargo-${{ runner.os }}-aarch64-${{ hashFiles('Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-aarch64-
-      - name: sccache
-        uses: mozilla-actions/sccache-action@v0.0.11
-        with:
-          version: "v0.18.0"
-      - name: Build
-        env:
-          SCCACHE_GHA_ENABLED: "true"
-          RUSTC_WRAPPER: "sccache"
-        run: |
-          cargo build --release --locked -p tinybrowser --target aarch64-apple-darwin
-          ls -lh target/aarch64-apple-darwin/release/tinybrowser
-          ./target/aarch64-apple-darwin/release/tinybrowser --version
-      - name: Package
-        id: package
-        run: |
-          set -euo pipefail
-          version="${{ needs.verify.outputs.version }}"
-          target=aarch64-apple-darwin
-          name="tinybrowser-$version-$target"
-          mkdir -p "dist/$name"
-          cp "target/$target/release/tinybrowser" "dist/$name/"
-          cp LICENSE NOTICE CREDITS.md "dist/$name/"
-          tar -C dist -czf "dist/$name.tar.gz" "$name"
-          echo "name=$name" >> "$GITHUB_OUTPUT"
-          ls -lh "dist/$name.tar.gz"
-      - name: Upload the release assets
-        uses: actions/upload-artifact@v7
-        with:
-          name: ${{ steps.package.outputs.name }}
-          path: dist/${{ steps.package.outputs.name }}.tar.gz
-          retention-days: 7
-
-  windows-x86_64:
-    name: windows-x86_64
-    needs: verify
-    runs-on: windows-2022
-    timeout-minutes: 120
-    steps:
-      - uses: actions/checkout@v7
-      - name: Toolchain
-        shell: bash
-        run: |
-          rustup toolchain install --profile minimal --component rust-src
-          cargo --version
-      - name: Submodules (build inputs only, shallow)
-        shell: bash
-        run: |
-          git submodule update --init --depth 1 --jobs 4 \
-            third_party/blitz third_party/rquickjs third_party/html5ever
-          git -C third_party/rquickjs submodule update --init --depth 1 sys/quickjs
-      - name: Cargo cache
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: cargo-${{ runner.os }}-x86_64-${{ hashFiles('Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-x86_64-
-      - name: Build
-        shell: bash
-        env:
-          # Override .cargo/config.toml's GCC/Clang CFLAGS for MSVC cl.exe.
-          CFLAGS: ""
-        run: |
-          cargo build --release --locked -p tinybrowser --target x86_64-pc-windows-msvc --config 'profile.release.rustflags=[]'
-          ls -lh target/x86_64-pc-windows-msvc/release/tinybrowser.exe
-          ./target/x86_64-pc-windows-msvc/release/tinybrowser.exe --version
-      - name: Package
-        id: package
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $version = "${{ needs.verify.outputs.version }}"
-          $target = "x86_64-pc-windows-msvc"
-          $name = "tinybrowser-$version-$target"
-          $stage = "dist\$name"
-          New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item "target\$target\release\tinybrowser.exe" "$stage\"
-          Copy-Item LICENSE, NOTICE, CREDITS.md "$stage\"
-          Compress-Archive -Path $stage -DestinationPath "dist\$name.zip" -Force
-          "name=$name" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          Get-Item "dist\$name.zip" | Select-Object Name, Length
-      - name: Upload the release assets
-        uses: actions/upload-artifact@v7
-        with:
-          name: ${{ steps.package.outputs.name }}
-          path: dist/${{ steps.package.outputs.name }}.zip
-          retention-days: 7
-
-  android-aarch64:
-    name: android-aarch64 (Termux)
-    needs: verify
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    steps:
-      - uses: actions/checkout@v7
-      - name: Toolchain
-        run: |
-          rustup toolchain install --profile minimal --component rust-src
-          rustup target add aarch64-linux-android
-          cargo --version
-      - name: Submodules (build inputs only, shallow)
-        run: |
-          git submodule update --init --depth 1 --jobs 4 \
-            third_party/blitz third_party/rquickjs third_party/html5ever
-          git -C third_party/rquickjs submodule update --init --depth 1 sys/quickjs
-      - name: Cargo cache
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: cargo-${{ runner.os }}-android-aarch64-${{ hashFiles('Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-android-aarch64-
-      - name: sccache
-        uses: mozilla-actions/sccache-action@v0.0.11
-        with:
-          version: "v0.18.0"
-      - name: Build
-        env:
-          OPENSSL_NO_VENDOR: "0"
-          SCCACHE_GHA_ENABLED: "true"
-          RUSTC_WRAPPER: "sccache"
-        run: |
-          set -euo pipefail
-          ndk_root="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-}}"
-          if [[ -z "$ndk_root" ]]; then
-            echo "::error::Android NDK not found on runner"
-            exit 1
+          if [[ -n "${{ matrix.rustup_target }}" ]]; then
+            rustup target add "${{ matrix.rustup_target }}"
           fi
-          toolchain="$ndk_root/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          export PATH="$toolchain:$PATH"
-          export CC_aarch64_linux_android="$toolchain/aarch64-linux-android24-clang"
-          export CXX_aarch64_linux_android="$toolchain/aarch64-linux-android24-clang++"
-          export AR_aarch64_linux_android="$toolchain/llvm-ar"
-          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$toolchain/aarch64-linux-android24-clang"
-          export ANDROID_NDK_ROOT="$ndk_root"
-          cargo build --release --locked -p tinybrowser --features vendored-tls --target aarch64-linux-android
-          ls -lh target/aarch64-linux-android/release/tinybrowser
-          file target/aarch64-linux-android/release/tinybrowser
-      - name: Package
-        id: package
-        run: |
-          set -euo pipefail
-          version="${{ needs.verify.outputs.version }}"
-          target=aarch64-linux-android
-          name="tinybrowser-$version-$target"
-          mkdir -p "dist/$name"
-          cp "target/$target/release/tinybrowser" "dist/$name/"
-          cp LICENSE NOTICE CREDITS.md "dist/$name/"
-          tar --owner=0 --group=0 -C dist -czf "dist/$name.tar.gz" "$name"
-          echo "name=$name" >> "$GITHUB_OUTPUT"
-          ls -lh "dist/$name.tar.gz"
-      - name: Upload the release assets
-        uses: actions/upload-artifact@v7
-        with:
-          name: ${{ steps.package.outputs.name }}
-          path: dist/${{ steps.package.outputs.name }}.tar.gz
-          retention-days: 7
-
-  wasm32-wasip2:
-    name: wasm32-wasip2
-    needs: verify
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v7
-      - name: Toolchain
-        run: |
-          rustup toolchain install --profile minimal --component rust-src
-          rustup target add wasm32-wasip2
           cargo --version
       - name: Submodules (build inputs only, shallow)
         run: |
@@ -364,45 +194,93 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-          key: cargo-${{ runner.os }}-wasm-${{ hashFiles('Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-wasm-
+          key: cargo-${{ runner.os }}-${{ matrix.cache }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-${{ matrix.cache }}-
       - name: sccache
+        if: ${{ matrix.sccache }}
         uses: mozilla-actions/sccache-action@v0.0.11
         with:
           version: "v0.18.0"
       - name: Build
         env:
           SCCACHE_GHA_ENABLED: "true"
-          RUSTC_WRAPPER: "sccache"
-        run: |
-          cargo build --release --locked -p tinybrowser-wasm --target wasm32-wasip2
-          component=target/wasm32-wasip2/release/tinybrowser_wasm.wasm
-          size=$(stat -c %s "$component")
-          echo "component: $size bytes" >> "$GITHUB_STEP_SUMMARY"
-          ls -lh "$component"
-      - name: Package
-        id: package
+          RUSTC_WRAPPER: ${{ matrix.sccache && 'sccache' || '' }}
         run: |
           set -euo pipefail
-          version="${{ needs.verify.outputs.version }}"
-          target=wasm32-wasip2
-          name="tinybrowser-$version-$target"
-          mkdir -p "dist/$name"
-          cp target/wasm32-wasip2/release/tinybrowser_wasm.wasm "dist/$name/tinybrowser.wasm"
-          cp LICENSE NOTICE CREDITS.md "dist/$name/"
-          tar --owner=0 --group=0 -C dist -czf "dist/$name.tar.gz" "$name"
-          echo "name=$name" >> "$GITHUB_OUTPUT"
-          ls -lh "dist/$name.tar.gz"
+          args=()
+          case "${{ matrix.target }}" in
+            x86_64-unknown-linux-musl)
+              # The static musl binary vendors OpenSSL, so compile it.
+              export OPENSSL_NO_VENDOR=0
+              export CC_x86_64_unknown_linux_musl=musl-gcc
+              ;;
+            aarch64-linux-android)
+              export OPENSSL_NO_VENDOR=0
+              ndk_root="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-}}"
+              if [[ -z "$ndk_root" ]]; then
+                echo "::error::Android NDK not found on runner"
+                exit 1
+              fi
+              toolchain="$ndk_root/toolchains/llvm/prebuilt/linux-x86_64/bin"
+              export PATH="$toolchain:$PATH"
+              export CC_aarch64_linux_android="$toolchain/aarch64-linux-android24-clang"
+              export CXX_aarch64_linux_android="$toolchain/aarch64-linux-android24-clang++"
+              export AR_aarch64_linux_android="$toolchain/llvm-ar"
+              export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$toolchain/aarch64-linux-android24-clang"
+              export ANDROID_NDK_ROOT="$ndk_root"
+              ;;
+            x86_64-pc-windows-msvc)
+              # GCC/Clang CFLAGS from .cargo/config.toml do not reach cl.exe.
+              export CFLAGS=""
+              # `force-unwind-tables=no` is an ELF/COFF codegen flag the MSVC
+              # toolchain rejects; the release profile keeps the rest.
+              args=(--config 'profile.release.rustflags=[]')
+              ;;
+          esac
+          features=()
+          if [[ -n "${{ matrix.features }}" ]]; then
+            features=(--features "${{ matrix.features }}")
+          fi
+          cargo build --release --locked -p "${{ matrix.package }}" \
+            --target "${{ matrix.target }}" "${features[@]}" "${args[@]}"
+      - name: Verify the binary
+        run: |
+          set -euo pipefail
+          binary="target/${{ matrix.target }}/release/${{ matrix.binary }}"
+          ls -lh "$binary"
+          case "${{ matrix.target }}" in
+            x86_64-unknown-linux-musl)
+              file "$binary" | grep -qE "static(-pie)? linked"
+              ;;
+            aarch64-linux-android)
+              file "$binary"
+              ;;
+            wasm32-wasip2)
+              size=$(stat -c %s "$binary")
+              echo "component: $size bytes" >> "$GITHUB_STEP_SUMMARY"
+              ;;
+            *)
+              "$binary" --version
+              ;;
+          esac
+      - name: Package
+        id: package
+        run: >
+          tools/package-release
+          "${{ needs.verify.outputs.version }}"
+          "${{ matrix.target }}"
+          "${{ matrix.binary }}"
+          "${{ matrix.packaged }}"
       - name: Upload the release assets
         uses: actions/upload-artifact@v7
         with:
           name: ${{ steps.package.outputs.name }}
-          path: dist/${{ steps.package.outputs.name }}.tar.gz
+          path: dist/${{ steps.package.outputs.name }}.*
           retention-days: 7
 
   npm-packages:
     name: npm packages
-    needs: [verify, linux-x86_64, macos-aarch64, windows-x86_64, android-aarch64, wasm32-wasip2]
+    needs: [verify, build]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -707,7 +585,7 @@ jobs:
 
   smoke:
     name: smoke the release binary
-    needs: [verify, linux-x86_64]
+    needs: [verify, build]
     # The build runner's glibc is the floor; the smoke runs on the current LTS
     # whose Python the WPT venv supports.
     runs-on: ubuntu-24.04
@@ -742,7 +620,7 @@ jobs:
 
   publish-github:
     name: publish github
-    needs: [verify, linux-x86_64, macos-aarch64, windows-x86_64, android-aarch64, wasm32-wasip2, smoke]
+    needs: [verify, build, smoke]
     # A tag *push* publishes; workflow_dispatch stays a dry run even when it
     # was dispatched on a tag ref.
     if: github.event_name == 'push' && github.ref_type == 'tag'
