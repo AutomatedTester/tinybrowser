@@ -11,41 +11,63 @@ use crate::bidi::protocol::{
     BIDI_RUNTIME_JS, BidiError, BidiResult, optional_bool, optional_str, require_object,
     require_str,
 };
-use crate::bidi::{BIDI_CHANNEL_BINDING, BidiState};
+use crate::bidi::{BIDI_CHANNEL_BINDING, BidiState, realm};
 use crate::session::{PreloadScriptEntry, format_context_id, random_id};
 
-fn format_realm_id(ctx_id: &str, sandbox: Option<&str>) -> String {
-    match sandbox {
-        Some(sb) if !sb.is_empty() => format!("realm-{ctx_id}/{sb}"),
-        _ => format!("realm-{ctx_id}"),
-    }
+struct ResolvedTarget {
+    tab: TabHandle,
+    frame: FrameId,
+    context: String,
+    sandbox: Option<String>,
+    realm: String,
 }
 
+// https://w3c.github.io/webdriver-bidi/#get-a-realm-from-a-target
 async fn resolve_target(
     state: &Arc<BidiState>,
     target: &Value,
-) -> Result<(TabHandle, FrameId, String, Option<String>), BidiError> {
+) -> Result<ResolvedTarget, BidiError> {
     let obj = require_object(target, "target")?;
     if let Some(realm) = optional_str(obj, "realm")? {
-        if let Some(rest) = realm.strip_prefix("realm-") {
-            let (ctx, sandbox) = match rest.split_once('/') {
-                Some((ctx, sb)) if !sb.is_empty() => (ctx, Some(sb.to_owned())),
-                _ => (rest, None),
-            };
-            let (tab, frame) = resolve_context(state, ctx).await?;
-            return Ok((tab, frame, ctx.to_owned(), sandbox));
-        }
-        return Err(BidiError::new(
-            "no such frame",
-            format!("unknown realm: {realm}"),
-        ));
+        let found = state.realms.lock().await.resolve(realm);
+        let Some(found) = found else {
+            return Err(BidiError::no_such_frame(format!("unknown realm: {realm}")));
+        };
+        let tab = state
+            .browser
+            .tab(found.tab)
+            .map_err(|_| BidiError::no_such_frame(format!("unknown realm: {realm}")))?;
+        return Ok(ResolvedTarget {
+            tab,
+            frame: found.frame,
+            context: format_context_id(found.tab, found.frame),
+            sandbox: found.sandbox,
+            realm: realm.to_owned(),
+        });
     }
     let ctx = require_str(obj, "context")?;
     let sandbox = optional_str(obj, "sandbox")?
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
     let (tab, frame) = resolve_context(state, ctx).await?;
-    Ok((tab, frame, ctx.to_owned(), sandbox))
+    // https://w3c.github.io/webdriver-bidi/#get-or-create-a-sandbox-realm
+    let (realm, created) = {
+        let mut realms = state.realms.lock().await;
+        match sandbox.as_deref() {
+            Some(name) => realms.sandbox(tab.id(), frame, name),
+            None => realms.window(tab.id(), frame),
+        }
+    };
+    if created {
+        realm::emit_created(state, &tab, frame, &realm, sandbox.as_deref()).await;
+    }
+    Ok(ResolvedTarget {
+        tab,
+        frame,
+        context: ctx.to_owned(),
+        sandbox,
+        realm,
+    })
 }
 
 fn validate_ownership(map: &serde_json::Map<String, Value>) -> Result<&'static str, BidiError> {
@@ -113,23 +135,19 @@ pub(crate) async fn evaluate(state: &Arc<BidiState>, params: &Value) -> BidiResu
     let ownership = validate_ownership(map)?;
     let (max_obj_depth, max_dom_depth, include_shadow) = validate_serialization_options(map)?;
     let _user_activation = optional_bool(map, "userActivation")?;
-    let (tab, frame, ctx_id, sandbox) = resolve_target(state, target).await?;
+    let ResolvedTarget {
+        tab,
+        frame,
+        context: ctx_id,
+        sandbox,
+        realm: realm_id,
+    } = resolve_target(state, target).await?;
     let _ = tab.add_binding(BIDI_CHANNEL_BINDING, true).await;
 
     let slot_id = {
         let mut guard = state.sessions.lock().await;
         guard.next_call_slot()
     };
-    if let Some(ref sb) = sandbox {
-        state
-            .sandboxes
-            .lock()
-            .await
-            .entry((tab.id(), frame))
-            .or_default()
-            .insert(sb.clone());
-    }
-    let realm_id = format_realm_id(&ctx_id, sandbox.as_deref());
     let run_script = format!(
         "(() => {{ {BIDI_RUNTIME_JS}\n\
          if (!host.__tbBidiSlots) host.__tbBidiSlots = Object.create(null);\n\
@@ -200,23 +218,19 @@ pub(crate) async fn call_function(state: &Arc<BidiState>, params: &Value) -> Bid
         Some(_) => return Err(BidiError::invalid_argument("arguments must be an array")),
     };
     let this_arg = map.get("this").cloned().unwrap_or(Value::Null);
-    let (tab, frame, ctx_id, sandbox) = resolve_target(state, target).await?;
+    let ResolvedTarget {
+        tab,
+        frame,
+        context: ctx_id,
+        sandbox,
+        realm: realm_id,
+    } = resolve_target(state, target).await?;
     let _ = tab.add_binding(BIDI_CHANNEL_BINDING, true).await;
 
     let slot_id = {
         let mut guard = state.sessions.lock().await;
         guard.next_call_slot()
     };
-    if let Some(ref sb) = sandbox {
-        state
-            .sandboxes
-            .lock()
-            .await
-            .entry((tab.id(), frame))
-            .or_default()
-            .insert(sb.clone());
-    }
-    let realm_id = format_realm_id(&ctx_id, sandbox.as_deref());
     let wrapped_fn = format!("({fn_decl})");
     let run_script = format!(
         "(() => {{ {BIDI_RUNTIME_JS}\n\
@@ -569,7 +583,12 @@ pub(crate) async fn disown(state: &Arc<BidiState>, params: &Value) -> BidiResult
             "handles must be an array of strings",
         ));
     }
-    let (tab, frame, _ctx_id, sandbox) = resolve_target(state, target).await?;
+    let ResolvedTarget {
+        tab,
+        frame,
+        sandbox,
+        ..
+    } = resolve_target(state, target).await?;
     let script = format!(
         "(() => {{\n\
            if (host.__tbBidiState && host.__tbBidiState.handles) {{\n\
@@ -621,59 +640,15 @@ pub(crate) async fn get_realms(state: &Arc<BidiState>, params: &Value) -> BidiRe
         return Ok(json!({ "realms": [] }));
     }
     let mut realms = Vec::new();
-    let sandboxes = state.sandboxes.lock().await;
     if let Some(ctx) = filter_ctx {
         let (tab, frame) = resolve_context(state, ctx).await?;
-        let url = tab.document_url_in(frame).await.unwrap_or_default();
-        let origin = url::Url::parse(&url)
-            .map_or_else(|_| "null".to_owned(), |u| u.origin().ascii_serialization());
-        realms.push(json!({
-            "realm": format_realm_id(ctx, None),
-            "origin": origin,
-            "type": "window",
-            "context": ctx,
-        }));
-        if let Some(set) = sandboxes.get(&(tab.id(), frame)) {
-            for sb in set {
-                realms.push(json!({
-                    "realm": format_realm_id(ctx, Some(sb)),
-                    "origin": origin,
-                    "type": "window",
-                    "context": ctx,
-                    "sandbox": sb,
-                }));
-            }
-        }
+        realms.extend(realm::tab_realms(state, &tab, Some(frame)).await);
     } else if let Ok(ids) = state.browser.tabs() {
         for id in ids {
-            if let Ok(tab) = state.browser.tab(id)
-                && let Ok(frames) = tab.frames().await
-            {
-                for frame in frames {
-                    let ctx = format_context_id(id, frame.id);
-                    let origin = url::Url::parse(&frame.url)
-                        .map_or_else(|_| "null".to_owned(), |u| u.origin().ascii_serialization());
-                    realms.push(json!({
-                        "realm": format_realm_id(&ctx, None),
-                        "origin": origin,
-                        "type": "window",
-                        "context": ctx,
-                    }));
-                    if let Some(set) = sandboxes.get(&(id, frame.id)) {
-                        for sb in set {
-                            realms.push(json!({
-                                "realm": format_realm_id(&ctx, Some(sb)),
-                                "origin": origin,
-                                "type": "window",
-                                "context": ctx,
-                                "sandbox": sb,
-                            }));
-                        }
-                    }
-                }
+            if let Ok(tab) = state.browser.tab(id) {
+                realms.extend(realm::tab_realms(state, &tab, None).await);
             }
         }
     }
-    drop(sandboxes);
     Ok(json!({ "realms": realms }))
 }

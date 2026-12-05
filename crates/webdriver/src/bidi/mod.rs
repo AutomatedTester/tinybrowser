@@ -6,6 +6,7 @@ pub(crate) mod emulation;
 pub(crate) mod input;
 pub(crate) mod network;
 pub(crate) mod protocol;
+pub(crate) mod realm;
 pub(crate) mod script;
 pub(crate) mod session;
 pub(crate) mod storage;
@@ -296,8 +297,6 @@ pub(crate) struct BufferedLogEntry {
     pub(crate) params: Value,
 }
 
-pub(crate) type SandboxMap = HashMap<(TabId, FrameId), HashSet<String>>;
-
 pub(crate) struct BidiState {
     pub(crate) sessions: Arc<Mutex<Sessions>>,
     pub(crate) browser: BrowserHandle,
@@ -310,7 +309,7 @@ pub(crate) struct BidiState {
     pub(crate) attaching_tabs: SyncMutex<HashSet<TabId>>,
     pub(crate) pending_tasks: SyncMutex<Vec<Task>>,
     pub(crate) active_navigations: Arc<Mutex<HashMap<(TabId, FrameId), String>>>,
-    pub(crate) sandboxes: Arc<Mutex<SandboxMap>>,
+    pub(crate) realms: Arc<Mutex<realm::RealmRegistry>>,
     pub(crate) log_buffer: Arc<Mutex<VecDeque<BufferedLogEntry>>>,
     pub(crate) data_collectors: Arc<Mutex<HashMap<String, DataCollector>>>,
 }
@@ -469,8 +468,10 @@ fn lifecycle_task(
                             info,
                         )
                         .await;
+                    realm::on_tab_created(&state, tab).await;
                 }
                 BrowserLifecycleEvent::TabClosed { tab, user_context } => {
+                    realm::on_tab_closed(&state, tab, &user_context).await;
                     let info = json!({
                         "context": format_context_id(tab, FrameId::MAIN),
                         "url": "about:blank",
@@ -567,7 +568,7 @@ impl Connection {
             attaching_tabs: SyncMutex::new(HashSet::new()),
             pending_tasks: SyncMutex::new(Vec::new()),
             active_navigations: Arc::new(Mutex::new(HashMap::new())),
-            sandboxes: Arc::new(Mutex::new(HashMap::new())),
+            realms: Arc::new(Mutex::new(realm::RealmRegistry::default())),
             log_buffer: Arc::new(Mutex::new(VecDeque::new())),
             data_collectors: Arc::new(Mutex::new(HashMap::new())),
         });
@@ -837,7 +838,7 @@ async fn forward_console_event(
                 "type": "console",
                 "level": bidi_level,
                 "source": {
-                    "realm": format!("realm-{main_ctx}"),
+                    "realm": state.realms.lock().await.window(tab_id, FrameId::MAIN).0,
                     "context": main_ctx,
                     "userContext": uc.as_str(),
                 },
@@ -945,7 +946,7 @@ async fn forward_exception_event(
                 "type": "javascript",
                 "level": "error",
                 "source": {
-                    "realm": format!("realm-{ctx}"),
+                    "realm": state.realms.lock().await.window(tab_id, frame).0,
                     "context": ctx,
                     "userContext": uc.as_str(),
                 },
@@ -1065,6 +1066,11 @@ async fn forward_tab_event(
         | TabEvent::FrameNavigated { .. }
         | TabEvent::FrameDomContentLoaded { .. }
         | TabEvent::FrameLoad { .. }) => {
+            if let TabEvent::Navigated = event {
+                realm::on_document_committed(state, tab, FrameId::MAIN).await;
+            } else if let TabEvent::FrameNavigated { frame, .. } = event {
+                realm::on_document_committed(state, tab, frame).await;
+            }
             forward_nav_tab_event(state, tab_id, tab, event, ts).await;
         }
         TabEvent::FrameAttached { frame, parent, url } => {
@@ -1081,9 +1087,10 @@ async fn forward_tab_event(
                 },
             )
             .await;
+            realm::on_frame_attached(state, tab, frame).await;
         }
         TabEvent::FrameDetached { frame, parent, url } => {
-            state.sandboxes.lock().await.remove(&(tab_id, frame));
+            realm::on_frame_detached(state, tab, frame).await;
             emit_frame_lifecycle(
                 state,
                 FrameLifecycle {
