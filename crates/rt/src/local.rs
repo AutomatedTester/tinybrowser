@@ -1,0 +1,590 @@
+use std::cell::RefCell;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, VecDeque};
+use std::error::Error;
+use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::task::{Context, Poll, Wake, Waker};
+use std::time::{Duration, Instant};
+
+struct Executor {
+    next_task: u64,
+    ready: VecDeque<u64>,
+    tasks: HashMap<u64, Task>,
+    timers: BinaryHeap<Reverse<Timer>>,
+}
+
+struct Task {
+    future: Pin<Box<dyn Future<Output = ()> + Send>>,
+    queued: Arc<AtomicBool>,
+    abort: Arc<AtomicBool>,
+}
+
+struct Timer {
+    deadline: Instant,
+    waker: Waker,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl PartialEq for Timer {
+    fn eq(&self, other: &Self) -> bool {
+        self.deadline == other.deadline
+    }
+}
+
+impl Eq for Timer {}
+
+impl PartialOrd for Timer {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Timer {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.deadline.cmp(&other.deadline)
+    }
+}
+
+struct TaskWaker {
+    executor: Weak<Mutex<Executor>>,
+    id: u64,
+    queued: Arc<AtomicBool>,
+}
+
+impl Wake for TaskWaker {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        if self.queued.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let Some(executor) = self.executor.upgrade() else {
+            self.queued.store(false, Ordering::SeqCst);
+            return;
+        };
+        lock(&executor).ready.push_back(self.id);
+    }
+}
+
+struct Slot<T> {
+    abort: Arc<AtomicBool>,
+    state: Mutex<SlotState<T>>,
+}
+
+struct SlotState<T> {
+    result: Option<Result<T, JoinError>>,
+    waker: Option<Waker>,
+}
+
+impl<T> Slot<T> {
+    fn complete(&self, result: Result<T, JoinError>) {
+        if self.abort.load(Ordering::SeqCst) {
+            return;
+        }
+        self.store(result);
+    }
+
+    fn cancel(&self) {
+        self.store(Err(JoinError));
+    }
+
+    fn store(&self, result: Result<T, JoinError>) {
+        let waker = {
+            let mut state = lock(&self.state);
+            if state.result.is_some() {
+                return;
+            }
+            state.result = Some(result);
+            state.waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    fn poll(&self, context: &mut Context<'_>) -> Poll<Result<T, JoinError>> {
+        let mut state = lock(&self.state);
+        if let Some(result) = state.result.take() {
+            return Poll::Ready(result);
+        }
+        state.waker = Some(context.waker().clone());
+        Poll::Pending
+    }
+
+    fn is_finished(&self) -> bool {
+        lock(&self.state).result.is_some()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JoinError;
+
+impl JoinError {
+    #[must_use]
+    pub const fn is_cancelled(&self) -> bool {
+        true
+    }
+}
+
+impl fmt::Display for JoinError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("task was cancelled")
+    }
+}
+
+impl Error for JoinError {}
+
+pub struct JoinHandle<T> {
+    executor: Weak<Mutex<Executor>>,
+    id: u64,
+    slot: Arc<Slot<T>>,
+}
+
+impl<T> JoinHandle<T> {
+    pub fn abort(&self) {
+        self.slot.abort.store(true, Ordering::SeqCst);
+        self.slot.cancel();
+        let Some(executor) = self.executor.upgrade() else {
+            return;
+        };
+        lock(&executor).tasks.remove(&self.id);
+    }
+
+    #[must_use]
+    pub fn is_finished(&self) -> bool {
+        self.slot.is_finished()
+    }
+}
+
+impl<T> Future for JoinHandle<T> {
+    type Output = Result<T, JoinError>;
+
+    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+        self.get_mut().slot.poll(context)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Elapsed;
+
+impl fmt::Display for Elapsed {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("deadline has elapsed")
+    }
+}
+
+impl Error for Elapsed {}
+
+pub struct Sleep {
+    deadline: Instant,
+    executor: Weak<Mutex<Executor>>,
+    registration: Option<Arc<AtomicBool>>,
+}
+
+impl Sleep {
+    fn new(deadline: Instant) -> Self {
+        Self {
+            deadline,
+            executor: Arc::downgrade(&current_executor()),
+            registration: None,
+        }
+    }
+}
+
+impl Future for Sleep {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<()> {
+        let this = self.get_mut();
+        if Instant::now() >= this.deadline {
+            return Poll::Ready(());
+        }
+        if this.registration.is_none() {
+            let cancelled = Arc::new(AtomicBool::new(false));
+            if let Some(executor) = this.executor.upgrade() {
+                lock(&executor).timers.push(Reverse(Timer {
+                    deadline: this.deadline,
+                    waker: context.waker().clone(),
+                    cancelled: Arc::clone(&cancelled),
+                }));
+            }
+            this.registration = Some(cancelled);
+        }
+        Poll::Pending
+    }
+}
+
+impl Drop for Sleep {
+    fn drop(&mut self) {
+        if let Some(registration) = &self.registration {
+            registration.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+thread_local! {
+    static EXECUTOR: RefCell<Option<Arc<Mutex<Executor>>>> = const { RefCell::new(None) };
+}
+
+fn current_executor() -> Arc<Mutex<Executor>> {
+    EXECUTOR.with(|slot| {
+        slot.borrow_mut()
+            .get_or_insert_with(|| {
+                Arc::new(Mutex::new(Executor {
+                    next_task: 0,
+                    ready: VecDeque::new(),
+                    tasks: HashMap::new(),
+                    timers: BinaryHeap::new(),
+                }))
+            })
+            .clone()
+    })
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[must_use]
+pub const fn available() -> bool {
+    true
+}
+
+pub fn spawn<F>(future: F) -> JoinHandle<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    let executor = current_executor();
+    let id = {
+        let mut state = lock(&executor);
+        let id = state.next_task;
+        state.next_task += 1;
+        id
+    };
+    let slot = Arc::new(Slot {
+        abort: Arc::new(AtomicBool::new(false)),
+        state: Mutex::new(SlotState {
+            result: None,
+            waker: None,
+        }),
+    });
+    let queued = Arc::new(AtomicBool::new(false));
+    let completion = Arc::clone(&slot);
+    let future: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(async move {
+        let output = future.await;
+        completion.complete(Ok(output));
+    });
+    {
+        let mut state = lock(&executor);
+        state.tasks.insert(
+            id,
+            Task {
+                future,
+                queued: Arc::clone(&queued),
+                abort: Arc::clone(&slot.abort),
+            },
+        );
+        queued.store(true, Ordering::SeqCst);
+        state.ready.push_back(id);
+    }
+    JoinHandle {
+        executor: Arc::downgrade(&executor),
+        id,
+        slot,
+    }
+}
+
+#[must_use]
+pub fn sleep_until(deadline: Instant) -> Sleep {
+    Sleep::new(deadline)
+}
+
+#[must_use]
+pub fn sleep(duration: Duration) -> Sleep {
+    Sleep::new(Instant::now() + duration)
+}
+
+pub async fn timeout<F>(duration: Duration, future: F) -> Result<F::Output, Elapsed>
+where
+    F: Future,
+{
+    timeout_at(Instant::now() + duration, future).await
+}
+
+pub async fn timeout_at<F>(deadline: Instant, future: F) -> Result<F::Output, Elapsed>
+where
+    F: Future,
+{
+    let mut future = std::pin::pin!(future);
+    let mut sleep = std::pin::pin!(Sleep::new(deadline));
+    std::future::poll_fn(move |context| {
+        if let Poll::Ready(output) = future.as_mut().poll(context) {
+            return Poll::Ready(Ok(output));
+        }
+        match sleep.as_mut().poll(context) {
+            Poll::Ready(()) => Poll::Ready(Err(Elapsed)),
+            Poll::Pending => Poll::Pending,
+        }
+    })
+    .await
+}
+
+#[must_use]
+pub fn run_ready(budget: Duration) -> bool {
+    let executor = current_executor();
+    let started = Instant::now();
+    let mut ran = false;
+    loop {
+        ran |= poll_ready(&executor);
+        ran |= fire_timers(&executor);
+        let pending = !lock(&executor).ready.is_empty();
+        if !pending || started.elapsed() >= budget {
+            return ran;
+        }
+    }
+}
+
+#[must_use]
+pub fn next_deadline() -> Option<Instant> {
+    let executor = current_executor();
+    let mut state = lock(&executor);
+    loop {
+        let cancelled = match state.timers.peek() {
+            Some(Reverse(timer)) => timer.cancelled.load(Ordering::SeqCst),
+            None => return None,
+        };
+        if cancelled {
+            state.timers.pop();
+            continue;
+        }
+        return state.timers.peek().map(|Reverse(timer)| timer.deadline);
+    }
+}
+
+fn poll_ready(executor: &Arc<Mutex<Executor>>) -> bool {
+    let ids: Vec<u64> = lock(executor).ready.drain(..).collect();
+    let mut polled = false;
+    for id in ids {
+        let task = lock(executor).tasks.remove(&id);
+        let Some(mut task) = task else {
+            continue;
+        };
+        task.queued.store(false, Ordering::SeqCst);
+        if task.abort.load(Ordering::SeqCst) {
+            continue;
+        }
+        polled = true;
+        let waker = Waker::from(Arc::new(TaskWaker {
+            executor: Arc::downgrade(executor),
+            id,
+            queued: Arc::clone(&task.queued),
+        }));
+        let mut context = Context::from_waker(&waker);
+        if task.future.as_mut().poll(&mut context).is_pending()
+            && !task.abort.load(Ordering::SeqCst)
+        {
+            lock(executor).tasks.insert(id, task);
+        }
+    }
+    polled
+}
+
+fn fire_timers(executor: &Arc<Mutex<Executor>>) -> bool {
+    let mut fired = false;
+    while let Some(timer) = pop_due_timer(executor) {
+        if timer.cancelled.load(Ordering::SeqCst) {
+            continue;
+        }
+        timer.waker.wake();
+        fired = true;
+    }
+    fired
+}
+
+fn pop_due_timer(executor: &Arc<Mutex<Executor>>) -> Option<Timer> {
+    let now = Instant::now();
+    let mut state = lock(executor);
+    match state.timers.peek() {
+        Some(Reverse(timer)) if timer.deadline <= now => {
+            state.timers.pop().map(|Reverse(timer)| timer)
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::{Future, pending, poll_fn};
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+    use std::task::{Context, Poll, Waker};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    fn reset() {
+        super::EXECUTOR.with(|slot| {
+            if let Some(executor) = slot.borrow_mut().take() {
+                let mut state = super::lock(&executor);
+                state.ready.clear();
+                state.tasks.clear();
+                state.timers.clear();
+            }
+        });
+    }
+
+    fn block_on<F>(future: F) -> F::Output
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        let handle = super::spawn(future);
+        let mut handle = std::pin::pin!(handle);
+        let mut context = Context::from_waker(Waker::noop());
+        loop {
+            if let Poll::Ready(output) = handle.as_mut().poll(&mut context) {
+                return output.expect("task finished");
+            }
+            let _ = super::run_ready(Duration::from_millis(20));
+        }
+    }
+
+    fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+        mutex.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    struct WakeTwice {
+        polls: Arc<AtomicU64>,
+    }
+
+    impl Future for WakeTwice {
+        type Output = ();
+
+        fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<()> {
+            if self.polls.fetch_add(1, Ordering::SeqCst) < 2 {
+                context.waker().wake_by_ref();
+                Poll::Pending
+            } else {
+                Poll::Ready(())
+            }
+        }
+    }
+
+    #[test]
+    fn ready_tasks_run_in_spawn_order() {
+        reset();
+        let order = Arc::new(Mutex::new(Vec::new()));
+        for id in 0..3 {
+            let order = Arc::clone(&order);
+            let _handle = super::spawn(async move {
+                lock(&order).push(id);
+            });
+        }
+        assert!(super::run_ready(Duration::from_millis(50)));
+        assert_eq!(*lock(&order), [0, 1, 2]);
+    }
+
+    #[test]
+    fn abort_before_the_first_poll_drops_the_future() {
+        reset();
+        let ran = Arc::new(AtomicBool::new(false));
+        let handle = {
+            let ran = Arc::clone(&ran);
+            super::spawn(async move {
+                ran.store(true, Ordering::SeqCst);
+            })
+        };
+        handle.abort();
+        assert!(handle.is_finished());
+        assert!(!super::run_ready(Duration::from_millis(20)));
+        assert!(!ran.load(Ordering::SeqCst));
+        assert!(block_on(handle).is_err());
+    }
+
+    #[test]
+    fn abort_after_the_first_poll_stops_further_polls() {
+        reset();
+        let polls = Arc::new(AtomicU64::new(0));
+        let handle = {
+            let polls = Arc::clone(&polls);
+            super::spawn(WakeTwice { polls })
+        };
+        assert!(super::run_ready(Duration::ZERO));
+        assert_eq!(polls.load(Ordering::SeqCst), 1);
+        handle.abort();
+        assert!(!super::run_ready(Duration::from_millis(20)));
+        assert_eq!(polls.load(Ordering::SeqCst), 1);
+        assert!(block_on(handle).is_err());
+    }
+
+    #[test]
+    fn timers_wake_in_deadline_order() {
+        reset();
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let base = Instant::now();
+        for (id, delay) in [(0, 300), (1, 100), (2, 200)] {
+            let order = Arc::clone(&order);
+            let _handle = super::spawn(async move {
+                super::sleep_until(base + Duration::from_millis(delay)).await;
+                lock(&order).push(id);
+            });
+        }
+        let _started = super::run_ready(Duration::ZERO);
+        assert_eq!(
+            super::next_deadline(),
+            Some(base + Duration::from_millis(100))
+        );
+        thread::sleep(Duration::from_millis(350));
+        assert!(super::run_ready(Duration::from_millis(100)));
+        assert_eq!(*lock(&order), [1, 2, 0]);
+    }
+
+    #[test]
+    fn next_deadline_tracks_and_prunes_timers() {
+        reset();
+        assert_eq!(super::next_deadline(), None);
+        let deadline = Instant::now() + Duration::from_millis(100);
+        let handle = super::spawn(async move {
+            super::sleep_until(deadline).await;
+        });
+        let _started = super::run_ready(Duration::ZERO);
+        assert_eq!(super::next_deadline(), Some(deadline));
+        handle.abort();
+        assert_eq!(super::next_deadline(), None);
+    }
+
+    #[test]
+    fn timeout_reports_elapsed_or_ready() {
+        reset();
+        let elapsed = block_on(super::timeout(Duration::from_millis(20), pending::<()>()));
+        assert!(elapsed.is_err());
+        let ready = block_on(super::timeout(Duration::from_secs(30), async { 7 }));
+        assert_eq!(ready.ok(), Some(7));
+    }
+
+    #[test]
+    fn a_task_that_wakes_itself_is_polled_again() {
+        reset();
+        let polls = Arc::new(AtomicU64::new(0));
+        let _handle = {
+            let polls = Arc::clone(&polls);
+            super::spawn(poll_fn(move |context| {
+                if polls.fetch_add(1, Ordering::SeqCst) < 2 {
+                    context.waker().wake_by_ref();
+                    Poll::Pending
+                } else {
+                    Poll::Ready(())
+                }
+            }))
+        };
+        assert!(super::run_ready(Duration::from_millis(100)));
+        assert_eq!(polls.load(Ordering::SeqCst), 3);
+    }
+}

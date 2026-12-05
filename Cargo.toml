@@ -16,6 +16,7 @@ members = [
     "crates/logging",
     "crates/net",
     "crates/renderer",
+    "crates/rt",
     "crates/secure-context",
     "crates/server",
     "crates/webstorage",
@@ -47,6 +48,7 @@ logging = { path = "crates/logging" }
 # host with sockets enables it, so the core alone builds for wasm.
 net = { path = "crates/net", default-features = false }
 renderer = { path = "crates/renderer" }
+rt = { path = "crates/rt" }
 wpt-report = { path = "tools/wpt-report" }
 secure-context = { path = "crates/secure-context" }
 server = { path = "crates/server" }
