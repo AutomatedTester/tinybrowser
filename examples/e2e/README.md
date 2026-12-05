@@ -2,9 +2,10 @@
 
 Stock [`@playwright/test`](https://playwright.dev/) drives
 [`@tinybrowser/wasm`](../../packages/wasm/README.md) over the Chrome DevTools
-Protocol (CDP). Everything runs in Node, including StackBlitz's in-browser
-Node (WebContainer). The test runner, the browser under test, and the app
-under test all run in a single Node process tree, with no Chromium download.
+Protocol (CDP). The app under test is a small React todo app. Everything runs
+in Node, including StackBlitz's in-browser Node (WebContainer). The test
+runner, the browser under test, and the app under test all run in a single
+Node process tree, with no Chromium download.
 
 [Open in StackBlitz](https://stackblitz.com/github/tinybrowser-dev/tinybrowser/tree/main/examples/e2e)
 
@@ -24,6 +25,26 @@ Run the tests with `npm test`, not `npx playwright test`. The `test` script
 preloads [`webcontainer-shim.js`](webcontainer-shim.js); see
 [WebContainer workarounds](#webcontainer-workarounds).
 
+## The app
+
+- [`app/src/App.jsx`](app/src/App.jsx) is the React todo app. It adds, edits,
+  toggles, deletes, filters and clears todos, counts the remaining items, and
+  keeps its state in `localStorage`.
+- [`app/index.html`](app/index.html) holds the document markup and styles.
+- [`app/app.js`](app/app.js) is the committed esbuild bundle that
+  [`servers.mjs`](servers.mjs) serves at `/app.js`.
+- [`build.mjs`](build.mjs) rebuilds the bundle.
+
+The bundle is committed because WebContainer cannot execute esbuild's native
+binary, and StackBlitz runs `npm test` without a build step. After changing
+`app/src`, rebuild the bundle and commit it with the source:
+
+```sh
+npm run build
+```
+
+The build downloads esbuild through `npx` on the first run.
+
 ## How it works
 
 - [`servers.mjs`](servers.mjs) starts two servers:
@@ -35,7 +56,10 @@ preloads [`webcontainer-shim.js`](webcontainer-shim.js); see
 - [`tests/fixtures.js`](tests/fixtures.js) replaces Playwright's `browser`
   fixture with `chromium.connectOverCDP("http://localhost:9222")`. Playwright's
   own `context` and `page` fixtures then work unchanged against tinybrowser.
-- [`tests/todo.spec.js`](tests/todo.spec.js) is an ordinary Playwright test.
+- [`tests/todo.spec.js`](tests/todo.spec.js) is an ordinary Playwright test
+  suite. It covers the empty state, adding, trimming, ordering, toggling,
+  filters, inline editing, cancellation, deletion, clearing completed todos,
+  and persistence across a reload.
 - [`.stackblitzrc`](.stackblitzrc) tells StackBlitz to install the
   dependencies and run `npm test`.
 

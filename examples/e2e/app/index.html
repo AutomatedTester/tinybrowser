@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Todos</title>
+<style>
+  :root {
+    color-scheme: light;
+    font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+    color: #1f2933;
+    background: #f5f7fa;
+  }
+
+  body {
+    margin: 0;
+    min-height: 100vh;
+  }
+
+  .app {
+    max-width: 34rem;
+    margin: 0 auto;
+    padding: 2rem 1rem 3rem;
+  }
+
+  header {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+  }
+
+  h1 {
+    margin: 0;
+    font-size: 2.5rem;
+    letter-spacing: -0.03em;
+  }
+
+  .remaining {
+    margin: 0;
+    color: #52606d;
+    font-size: 0.9rem;
+  }
+
+  .new-todo {
+    box-sizing: border-box;
+    width: 100%;
+    margin-top: 1.5rem;
+    padding: 0.75rem 1rem;
+    border: 1px solid #cbd2d9;
+    border-radius: 0.5rem;
+    font: inherit;
+    background: #ffffff;
+  }
+
+  .new-todo:focus {
+    outline: 2px solid #3e7bfa;
+    outline-offset: 1px;
+  }
+
+  .filters {
+    display: flex;
+    gap: 0.5rem;
+    margin: 1rem 0 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .filters button {
+    padding: 0.35rem 0.8rem;
+    border: 1px solid transparent;
+    border-radius: 999px;
+    font: inherit;
+    font-size: 0.85rem;
+    color: #3e4c59;
+    background: transparent;
+    cursor: pointer;
+  }
+
+  .filters button[aria-pressed="true"] {
+    border-color: #3e7bfa;
+    color: #1d4ed8;
+    background: #e8efff;
+  }
+
+  .todo-list {
+    margin: 1rem 0 0;
+    padding: 0;
+    list-style: none;
+    border: 1px solid #e4e7eb;
+    border-radius: 0.5rem;
+    background: #ffffff;
+  }
+
+  .todo {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    padding: 0.65rem 0.75rem;
+    border-bottom: 1px solid #e4e7eb;
+  }
+
+  .todo:last-child {
+    border-bottom: 0;
+  }
+
+  .todo-text {
+    flex: 1;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .todo[data-done="true"] .todo-text {
+    color: #9aa5b1;
+    text-decoration: line-through;
+  }
+
+  .todo button {
+    border: 0;
+    border-radius: 0.35rem;
+    padding: 0.25rem 0.45rem;
+    font: inherit;
+    line-height: 1;
+    color: #52606d;
+    background: transparent;
+    cursor: pointer;
+  }
+
+  .todo button:hover {
+    background: #eef1f5;
+  }
+
+  .todo .toggle {
+    font-size: 1rem;
+    color: #3e7bfa;
+  }
+
+  .editing {
+    flex: 1;
+    display: flex;
+    gap: 0.4rem;
+    min-width: 0;
+  }
+
+  .edit-input {
+    flex: 1;
+    min-width: 0;
+    padding: 0.3rem 0.5rem;
+    border: 1px solid #9aa5b1;
+    border-radius: 0.35rem;
+    font: inherit;
+  }
+
+  .editing button {
+    border: 1px solid #cbd2d9;
+    background: #ffffff;
+    font-size: 0.8rem;
+  }
+
+  .empty {
+    margin: 1rem 0 0;
+    padding: 1.5rem 1rem;
+    border: 1px dashed #cbd2d9;
+    border-radius: 0.5rem;
+    color: #7b8794;
+    text-align: center;
+  }
+
+  footer {
+    display: flex;
+    justify-content: flex-end;
+    margin-top: 1rem;
+  }
+
+  .clear-completed {
+    border: 0;
+    padding: 0.4rem 0.6rem;
+    border-radius: 0.35rem;
+    font: inherit;
+    font-size: 0.85rem;
+    color: #52606d;
+    background: transparent;
+    cursor: pointer;
+  }
+
+  .clear-completed:enabled:hover {
+    background: #eef1f5;
+  }
+
+  .clear-completed:disabled {
+    color: #cbd2d9;
+    cursor: default;
+  }
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script src="/app.js"></script>
+</body>
+</html>

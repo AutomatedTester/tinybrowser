@@ -2,6 +2,7 @@
   "name": "tinybrowser-e2e-example",
   "private": true,
   "scripts": {
+    "build": "node build.mjs",
     "test": "node --require ./webcontainer-shim.js node_modules/@playwright/test/cli.js test"
   },
   "dependencies": {
@@ -10,5 +11,9 @@
   },
   "engines": {
     "node": ">=22"
+  },
+  "devDependencies": {
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
   }
 }

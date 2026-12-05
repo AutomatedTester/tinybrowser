@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 
 import { createTinyBrowser } from "@tinybrowser/wasm";
@@ -12,40 +13,28 @@ import {
 export const APP_PORT = 5173;
 export const CDP_PORT = 9222;
 
-const PAGE = `<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<title>Todos</title>
-</head>
-<body>
-<h1>Todos</h1>
-<input placeholder="What needs to be done?" autofocus>
-<ul></ul>
-<script>
-  const input = document.querySelector("input");
-  const list = document.querySelector("ul");
-  input.addEventListener("keydown", (event) => {
-    const text = input.value.trim();
-    if (event.key !== "Enter" || text === "") return;
-    const item = document.createElement("li");
-    item.dataset.testid = "todo";
-    item.textContent = text;
-    list.append(item);
-    input.value = "";
-  });
-</script>
-</body>
-</html>`;
+const INDEX_HTML = readFileSync(
+  new URL("./app/index.html", import.meta.url),
+  "utf8",
+);
+const APP_JS = readFileSync(new URL("./app/app.js", import.meta.url), "utf8");
+
+const ROUTES = new Map([
+  ["/", ["text/html; charset=utf-8", INDEX_HTML]],
+  ["/index.html", ["text/html; charset=utf-8", INDEX_HTML]],
+  ["/app.js", ["text/javascript; charset=utf-8", APP_JS]],
+]);
 
 export function startApp() {
   const server = createServer((request, response) => {
-    if (request.url !== "/") {
+    const route = ROUTES.get(request.url ?? "");
+    if (route === undefined) {
       response.writeHead(404).end("not found");
       return;
     }
-    response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
-    response.end(PAGE);
+    const [contentType, body] = route;
+    response.writeHead(200, { "content-type": contentType });
+    response.end(body);
   });
   return new Promise((resolve) => {
     server.listen(APP_PORT, () => {
