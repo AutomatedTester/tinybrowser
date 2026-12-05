@@ -85,6 +85,16 @@ where
     }
 }
 
+pub fn spawn_local<F>(future: F) -> JoinHandle<F::Output>
+where
+    F: Future + 'static,
+    F::Output: 'static,
+{
+    JoinHandle {
+        inner: tokio::task::spawn_local(future),
+    }
+}
+
 pub fn sleep_until(deadline: Instant) -> Sleep {
     tokio::time::sleep_until(tokio::time::Instant::from_std(deadline))
 }

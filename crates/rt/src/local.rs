@@ -13,12 +13,11 @@ use std::time::{Duration, Instant};
 struct Executor {
     next_task: u64,
     ready: VecDeque<u64>,
-    tasks: HashMap<u64, Task>,
     timers: BinaryHeap<Reverse<Timer>>,
 }
 
 struct Task {
-    future: Pin<Box<dyn Future<Output = ()> + Send>>,
+    future: Pin<Box<dyn Future<Output = ()>>>,
     queued: Arc<AtomicBool>,
     abort: Arc<AtomicBool>,
 }
@@ -141,7 +140,6 @@ impl fmt::Display for JoinError {
 impl Error for JoinError {}
 
 pub struct JoinHandle<T> {
-    executor: Weak<Mutex<Executor>>,
     id: u64,
     slot: Arc<Slot<T>>,
 }
@@ -150,10 +148,9 @@ impl<T> JoinHandle<T> {
     pub fn abort(&self) {
         self.slot.abort.store(true, Ordering::SeqCst);
         self.slot.cancel();
-        let Some(executor) = self.executor.upgrade() else {
-            return;
-        };
-        lock(&executor).tasks.remove(&self.id);
+        TASKS.with(|tasks| {
+            tasks.borrow_mut().remove(&self.id);
+        });
     }
 
     #[must_use]
@@ -230,6 +227,7 @@ impl Drop for Sleep {
 
 thread_local! {
     static EXECUTOR: RefCell<Option<Arc<Mutex<Executor>>>> = const { RefCell::new(None) };
+    static TASKS: RefCell<HashMap<u64, Task>> = RefCell::new(HashMap::new());
 }
 
 fn current_executor() -> Arc<Mutex<Executor>> {
@@ -239,7 +237,6 @@ fn current_executor() -> Arc<Mutex<Executor>> {
                 Arc::new(Mutex::new(Executor {
                     next_task: 0,
                     ready: VecDeque::new(),
-                    tasks: HashMap::new(),
                     timers: BinaryHeap::new(),
                 }))
             })
@@ -258,8 +255,8 @@ pub const fn available() -> bool {
 
 pub fn spawn<F>(future: F) -> JoinHandle<F::Output>
 where
-    F: Future + Send + 'static,
-    F::Output: Send + 'static,
+    F: Future + 'static,
+    F::Output: 'static,
 {
     let executor = current_executor();
     let id = {
@@ -277,13 +274,12 @@ where
     });
     let queued = Arc::new(AtomicBool::new(false));
     let completion = Arc::clone(&slot);
-    let future: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(async move {
+    let future: Pin<Box<dyn Future<Output = ()>>> = Box::pin(async move {
         let output = future.await;
         completion.complete(Ok(output));
     });
-    {
-        let mut state = lock(&executor);
-        state.tasks.insert(
+    TASKS.with(|tasks| {
+        tasks.borrow_mut().insert(
             id,
             Task {
                 future,
@@ -291,14 +287,18 @@ where
                 abort: Arc::clone(&slot.abort),
             },
         );
-        queued.store(true, Ordering::SeqCst);
-        state.ready.push_back(id);
-    }
-    JoinHandle {
-        executor: Arc::downgrade(&executor),
-        id,
-        slot,
-    }
+    });
+    queued.store(true, Ordering::SeqCst);
+    lock(&executor).ready.push_back(id);
+    JoinHandle { id, slot }
+}
+
+pub fn spawn_local<F>(future: F) -> JoinHandle<F::Output>
+where
+    F: Future + 'static,
+    F::Output: 'static,
+{
+    spawn(future)
 }
 
 #[must_use]
@@ -372,7 +372,7 @@ fn poll_ready(executor: &Arc<Mutex<Executor>>) -> bool {
     let ids: Vec<u64> = lock(executor).ready.drain(..).collect();
     let mut polled = false;
     for id in ids {
-        let task = lock(executor).tasks.remove(&id);
+        let task = TASKS.with(|tasks| tasks.borrow_mut().remove(&id));
         let Some(mut task) = task else {
             continue;
         };
@@ -390,7 +390,7 @@ fn poll_ready(executor: &Arc<Mutex<Executor>>) -> bool {
         if task.future.as_mut().poll(&mut context).is_pending()
             && !task.abort.load(Ordering::SeqCst)
         {
-            lock(executor).tasks.insert(id, task);
+            TASKS.with(|tasks| tasks.borrow_mut().insert(id, task));
         }
     }
     polled
@@ -434,10 +434,10 @@ mod tests {
             if let Some(executor) = slot.borrow_mut().take() {
                 let mut state = super::lock(&executor);
                 state.ready.clear();
-                state.tasks.clear();
                 state.timers.clear();
             }
         });
+        super::TASKS.with(|tasks| tasks.borrow_mut().clear());
     }
 
     fn block_on<F>(future: F) -> F::Output
