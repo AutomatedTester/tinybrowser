@@ -590,9 +590,9 @@ impl Document {
                     return;
                 }
                 let external = self.module_script_from_external_file(element);
-                match self
-                    .with_neutralized_document(|this| this.eval_module_script(element, &job.name))
-                {
+                match self.with_neutralized_document(element, |this| {
+                    this.eval_module_script(element, &job.name)
+                }) {
                     // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-the-descendants-of-and-link-a-module-script
                     Err(crate::js::ModuleEvalError::Link) => {
                         self.record_event(crate::protocol::RendererEvent::ScriptFailed);

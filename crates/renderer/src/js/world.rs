@@ -1440,7 +1440,7 @@ pub(crate) struct DocumentState {
     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#ignore-opens-during-unload-counter
     pub(crate) ignore_opens_during_unload: usize,
     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#ignore-destructive-writes-counter
-    pub(crate) ignore_destructive_writes: usize,
+    pub(crate) ignore_destructive_writes: HashMap<u32, std::num::NonZeroUsize>,
     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#active-parser-was-aborted
     pub(crate) active_parser_aborted: bool,
     // https://html.spec.whatwg.org/multipage/scripting.html#pending-parsing-blocking-script
@@ -1510,7 +1510,7 @@ impl DocumentState {
         self.script_nesting_level = 0;
         self.throw_on_dynamic_markup_insertion = 0;
         self.ignore_opens_during_unload = 0;
-        self.ignore_destructive_writes = 0;
+        self.ignore_destructive_writes.clear();
         self.active_parser_aborted = false;
         self.pending_blocking_script = None;
         self.deferred_parser_scripts.clear();

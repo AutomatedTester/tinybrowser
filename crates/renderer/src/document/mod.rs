@@ -3498,7 +3498,7 @@ impl Document {
                 {
                     let source = String::from_utf8_lossy(body);
                     let filename = outcome.final_url.to_string();
-                    self.with_neutralized_document(|this| {
+                    self.with_neutralized_document(element, |this| {
                         this.eval_classic(&source, Some(element), 1, &filename);
                     });
                     self.fire_js(|js| js.fire_node_load(element));
@@ -4073,18 +4073,37 @@ impl Document {
 
     // https://html.spec.whatwg.org/multipage/scripting.html#execute-the-script-block
     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#ignore-destructive-writes-counter
-    pub(super) fn with_neutralized_document<R>(&mut self, body: impl FnOnce(&mut Self) -> R) -> R {
-        self.world
-            .borrow()
-            .doc_mut()
-            .state
-            .ignore_destructive_writes += 1;
+    pub(super) fn with_neutralized_document<R>(
+        &mut self,
+        element: crate::dom::tree::NodeId,
+        body: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        {
+            let world = self.world.borrow();
+            let mut doc = world.doc_mut();
+            let count = doc
+                .state
+                .ignore_destructive_writes
+                .entry(element.document)
+                .or_insert(std::num::NonZeroUsize::MIN);
+            *count = count.saturating_add(1);
+        }
         let result = body(self);
-        self.world
-            .borrow()
-            .doc_mut()
-            .state
-            .ignore_destructive_writes -= 1;
+        {
+            let world = self.world.borrow();
+            let mut doc = world.doc_mut();
+            let counters = &mut doc.state.ignore_destructive_writes;
+            if let Some(count) = counters.get(&element.document).copied() {
+                match std::num::NonZeroUsize::new(count.get() - 1) {
+                    Some(rest) => {
+                        counters.insert(element.document, rest);
+                    }
+                    None => {
+                        counters.remove(&element.document);
+                    }
+                }
+            }
+        }
         result
     }
 
@@ -4230,7 +4249,8 @@ impl Document {
     // https://html.spec.whatwg.org/multipage/webappapis.html#run-a-module-script
     fn eval_deferred_module(&mut self, element: crate::dom::tree::NodeId, name: &Url) {
         let external = self.module_script_from_external_file(element);
-        match self.with_neutralized_document(|this| this.eval_module_script(element, name)) {
+        match self.with_neutralized_document(element, |this| this.eval_module_script(element, name))
+        {
             // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-the-descendants-of-and-link-a-module-script
             Err(crate::js::ModuleEvalError::Link) => {
                 self.record_event(RendererEvent::ScriptFailed);

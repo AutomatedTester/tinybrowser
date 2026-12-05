@@ -103,7 +103,8 @@ pub(crate) fn write(
         let suppressed = {
             let world_ref = world.borrow();
             let doc = world_ref.doc();
-            doc.state.ignore_opens_during_unload > 0 || doc.state.ignore_destructive_writes > 0
+            doc.state.ignore_opens_during_unload > 0
+                || doc.state.ignore_destructive_writes.contains_key(&document)
         };
         if suppressed {
             return Ok(());
