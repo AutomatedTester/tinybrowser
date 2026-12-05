@@ -50,7 +50,10 @@ pub use net::{
 pub use net::{InvalidCa, InvalidProxy, InvalidResolveRule, Proxy, ResolveRule, TrustedCa};
 pub use network::{TransportFactory, mime_from_headers};
 pub use profile::{Profile, ProfileError, ProfileName, ProfilePersistence, default_data_home};
-pub use prompt::{ActivePromptInfo, PromptBehavior, PromptBehaviorMap, PromptBroker, PromptEvent};
+pub use prompt::{
+    ActivePromptInfo, PromptBehavior, PromptBehaviorMap, PromptBroker, PromptEvent, PromptHandler,
+    PromptRequest,
+};
 pub use renderer::{
     AxNode, AxProperty, AxPropertyValue, AxTreeOptions, ConsoleLevel, ContextName,
     DEFAULT_VIEWPORT, DeviceScaleFactor, DomBoxModel, DomNode, DomNodeState, DomRect,
@@ -60,3 +63,4 @@ pub use renderer::{
 };
 pub use sandbox::RendererSandbox;
 pub use storage::{OriginStorage, StorageState};
+pub use wire::RgbaFrame;
