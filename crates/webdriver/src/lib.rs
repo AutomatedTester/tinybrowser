@@ -4,6 +4,7 @@
 mod bidi;
 mod classic;
 mod core;
+mod navigation;
 mod session;
 
 #[cfg(feature = "native")]

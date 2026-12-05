@@ -14,6 +14,7 @@ use crate::bidi::protocol::{
     BIDI_RUNTIME_JS, BidiError, BidiResult, optional_bool, optional_str, require_object,
     require_str,
 };
+use crate::navigation::{self, ReadinessError};
 use crate::session::{format_context_id, parse_context_id, random_id};
 
 pub(crate) async fn resolve_context(
@@ -315,6 +316,13 @@ pub(crate) async fn navigate(state: &Arc<BidiState>, params: &Value) -> BidiResu
     }))
 }
 
+fn readiness_error(error: ReadinessError) -> BidiError {
+    match error {
+        ReadinessError::TimedOut => BidiError::unknown_error("navigation timed out"),
+        ReadinessError::Failed => BidiError::unknown_error("navigation failed"),
+    }
+}
+
 async fn wait_readiness(
     tab: &TabHandle,
     frame: FrameId,
@@ -324,53 +332,27 @@ async fn wait_readiness(
     match wait {
         "interactive" => {
             if let Some(rx) = events.as_mut() {
-                let deadline = std::time::Instant::now() + Duration::from_secs(30);
-                loop {
-                    match rt::timeout_at(deadline, rx.recv()).await {
-                        Ok(Some(TabEvent::DomContentLoaded | TabEvent::Load))
-                            if frame == FrameId::MAIN =>
-                        {
-                            return Ok(());
-                        }
-                        Ok(Some(
-                            TabEvent::FrameDomContentLoaded { frame: f, .. }
-                            | TabEvent::FrameLoad { frame: f, .. },
-                        )) if f == frame => return Ok(()),
-                        Ok(Some(TabEvent::NavigationFailed(_))) if frame == FrameId::MAIN => {
-                            return Err(BidiError::unknown_error("navigation failed"));
-                        }
-                        Ok(Some(_)) => {}
-                        Ok(None) => return Ok(()),
-                        Err(_) => return Err(BidiError::unknown_error("navigation timed out")),
-                    }
-                }
+                navigation::wait_interactive(frame, rx, Duration::from_secs(30))
+                    .await
+                    .map_err(readiness_error)?;
             }
             Ok(())
         }
         "complete" => {
             if frame == FrameId::MAIN {
-                let loaded = tab
-                    .run_until_load_timeout(Duration::from_secs(30))
+                let loaded = navigation::wait_complete(tab, Duration::from_secs(30))
                     .await
                     .map_err(|err| BidiError::unknown_error(err.to_string()))?;
-                if !loaded {
+                if loaded.timed_out {
                     return Err(BidiError::unknown_error("navigation timed out"));
                 }
-                if tab.last_navigation_failed().await.unwrap_or(false) {
+                if loaded.navigation_failed.unwrap_or(false) {
                     return Err(BidiError::unknown_error("navigation failed"));
                 }
             } else if let Some(rx) = events.as_mut() {
-                let deadline = std::time::Instant::now() + Duration::from_secs(30);
-                loop {
-                    match rt::timeout_at(deadline, rx.recv()).await {
-                        Ok(Some(TabEvent::FrameLoad { frame: f, .. })) if f == frame => {
-                            return Ok(());
-                        }
-                        Ok(Some(_)) => {}
-                        Ok(None) => return Ok(()),
-                        Err(_) => return Err(BidiError::unknown_error("navigation timed out")),
-                    }
-                }
+                navigation::wait_frame_load(frame, rx, Duration::from_secs(30))
+                    .await
+                    .map_err(readiness_error)?;
             }
             Ok(())
         }

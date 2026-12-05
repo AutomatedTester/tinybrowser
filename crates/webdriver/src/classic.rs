@@ -12,6 +12,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::Mutex;
 use unicode_segmentation::UnicodeSegmentation;
 
+use crate::navigation::{self, ReadinessError};
 use crate::session::{
     CapabilityError, PageLoadStrategy, Sessions, Window, WindowSnapshot, duration_millis,
     parse_timeouts_object, process_capabilities, tab_handle_id,
@@ -482,18 +483,11 @@ async fn wait_for_navigation_strategy(
         PageLoadStrategy::None => ok(Value::Null),
         PageLoadStrategy::Eager => {
             if let Some(rx) = events.as_mut() {
-                let deadline = Instant::now() + budget;
-                loop {
-                    match rt::timeout_at(deadline, rx.recv()).await {
-                        Ok(Some(TabEvent::DomContentLoaded | TabEvent::Load) | None) => break,
-                        Ok(Some(TabEvent::NavigationFailed(_))) => {
-                            return error(500, "unknown error", "navigation failed");
-                        }
-                        Ok(Some(_)) => {}
-                        Err(_) => return error(500, "timeout", "navigation timed out"),
-                    }
+                match navigation::wait_interactive(FrameId::MAIN, rx, budget).await {
+                    Ok(()) => ok(Value::Null),
+                    Err(ReadinessError::TimedOut) => error(500, "timeout", "navigation timed out"),
+                    Err(ReadinessError::Failed) => error(500, "unknown error", "navigation failed"),
                 }
-                ok(Value::Null)
             } else {
                 wait_for_normal_load(tab, budget).await
             }
@@ -503,15 +497,14 @@ async fn wait_for_navigation_strategy(
 }
 
 async fn wait_for_normal_load(tab: &TabHandle, timeout: Duration) -> (u16, Value) {
-    match tab.run_until_load_timeout(timeout).await {
-        Ok(false) => return error(500, "timeout", "navigation timed out"),
-        Ok(true) => {}
-        Err(err) => return error(500, "unknown error", &err.to_string()),
-    }
-    match tab.last_navigation_failed().await {
-        Ok(true) => error(500, "unknown error", "navigation failed"),
-        Ok(false) => ok(Value::Null),
+    match navigation::wait_complete(tab, timeout).await {
         Err(err) => error(500, "unknown error", &err.to_string()),
+        Ok(wait) if wait.timed_out => error(500, "timeout", "navigation timed out"),
+        Ok(wait) => match wait.navigation_failed {
+            Ok(true) => error(500, "unknown error", "navigation failed"),
+            Ok(false) => ok(Value::Null),
+            Err(err) => error(500, "unknown error", &err.to_string()),
+        },
     }
 }
 
