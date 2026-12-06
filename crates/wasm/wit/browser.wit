@@ -83,6 +83,9 @@ interface engine {
         start-group,
         start-group-collapsed,
         end-group,
+        clear,
+        count,
+        time-end,
     }
 
     record exception {

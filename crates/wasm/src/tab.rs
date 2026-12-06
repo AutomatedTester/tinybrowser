@@ -141,7 +141,9 @@ fn map_event(event: TabEvent, url: Option<String>) -> Option<FrameEvent> {
         TabEvent::NavigationFailed(failure) => Event::NavigationFailed(format!("{failure:?}")),
         TabEvent::DocumentOpened => Event::DocumentOpened,
         TabEvent::Binding { name, payload } => Event::Binding((name, payload)),
-        TabEvent::Console { level, args } => Event::Console((crate::console_level(level), args)),
+        TabEvent::Console { level, args, .. } => {
+            Event::Console((crate::console_level(level), args))
+        }
         TabEvent::FrameAttached { frame, url, .. } => {
             if frame == FrameId::MAIN {
                 return None;

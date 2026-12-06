@@ -290,6 +290,10 @@ pub enum BrowserEvent {
     Console {
         level: ConsoleLevel,
         args: String,
+        // https://w3c.github.io/webdriver-bidi/#type-script-StackTrace
+        stack: String,
+        // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-createIsolatedWorld
+        world: Option<String>,
     },
     // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-exceptionThrown
     // https://w3c.github.io/webdriver-bidi/#type-log-JavascriptLogEntry
@@ -298,6 +302,8 @@ pub enum BrowserEvent {
         filename: String,
         line: u32,
         column: u32,
+        // https://w3c.github.io/webdriver-bidi/#type-script-StackTrace
+        stack: String,
     },
 }
 
@@ -317,6 +323,9 @@ pub enum ConsoleLevel {
     StartGroup,
     StartGroupCollapsed,
     EndGroup,
+    Clear,
+    Count,
+    TimeEnd,
 }
 
 impl ConsoleLevel {
@@ -336,6 +345,9 @@ impl ConsoleLevel {
             Self::StartGroup => "startGroup",
             Self::StartGroupCollapsed => "startGroupCollapsed",
             Self::EndGroup => "endGroup",
+            Self::Clear => "clear",
+            Self::Count => "count",
+            Self::TimeEnd => "timeEnd",
         }
     }
 
@@ -354,6 +366,9 @@ impl ConsoleLevel {
             "startGroup" => Some(Self::StartGroup),
             "startGroupCollapsed" => Some(Self::StartGroupCollapsed),
             "endGroup" => Some(Self::EndGroup),
+            "clear" => Some(Self::Clear),
+            "count" => Some(Self::Count),
+            "timeEnd" => Some(Self::TimeEnd),
             _ => None,
         }
     }

@@ -2594,7 +2594,12 @@ impl Document {
         });
         // https://html.spec.whatwg.org/multipage/webappapis.html#script-fetch-options
         let eval_name = match element {
-            Some(element) if inline => format!("{filename}#inline-script-{element:?}"),
+            Some(element) if inline => crate::js::stack_trace::inline_script_name(
+                &self.world.borrow(),
+                filename,
+                element,
+                base_line,
+            ),
             _ => filename.to_owned(),
         };
         if let Some(element) = element {

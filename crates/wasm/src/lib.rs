@@ -199,5 +199,8 @@ fn console_level(level: ConsoleLevel) -> WitConsoleLevel {
         ConsoleLevel::StartGroup => WitConsoleLevel::StartGroup,
         ConsoleLevel::StartGroupCollapsed => WitConsoleLevel::StartGroupCollapsed,
         ConsoleLevel::EndGroup => WitConsoleLevel::EndGroup,
+        ConsoleLevel::Clear => WitConsoleLevel::Clear,
+        ConsoleLevel::Count => WitConsoleLevel::Count,
+        ConsoleLevel::TimeEnd => WitConsoleLevel::TimeEnd,
     }
 }
