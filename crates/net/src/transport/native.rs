@@ -18,7 +18,7 @@ use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::Connect;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::connect::dns::{GaiResolver, Name};
-use hyper_util::client::legacy::connect::proxy::Tunnel;
+use hyper_util::client::legacy::connect::proxy::{SocksV4, SocksV5, Tunnel};
 use hyper_util::rt::{TokioExecutor, TokioTimer};
 use percent_encoding::percent_decode_str;
 use tower_service::Service;
@@ -276,10 +276,186 @@ impl fmt::Debug for Proxy {
     }
 }
 
+// https://www.rfc-editor.org/rfc/rfc1928
+// https://www.openssh.com/txt/socks4.protocol
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SocksVersion {
+    V4,
+    V5,
+}
+
+#[derive(Clone, Debug)]
+pub struct SocksProxy {
+    destination: hyper::Uri,
+    version: SocksVersion,
+}
+
+impl SocksProxy {
+    // https://w3c.github.io/webdriver/#dfn-socksproxy
+    pub fn new(authority: &str, version: SocksVersion) -> Result<Self, InvalidProxy> {
+        let url = Url::parse(&format!("http://{authority}")).map_err(|_| InvalidProxy)?;
+        if url.path() != "/" || url.query().is_some() || !url.username().is_empty() {
+            return Err(InvalidProxy);
+        }
+        let host = url.host_str().ok_or(InvalidProxy)?;
+        let port = url.port().unwrap_or(SOCKS_DEFAULT_PORT);
+        let destination = hyper::Uri::builder()
+            .scheme("http")
+            .authority(format!("{host}:{port}"))
+            .path_and_query("/")
+            .build()
+            .map_err(|_| InvalidProxy)?;
+        Ok(Self {
+            destination,
+            version,
+        })
+    }
+}
+
+const SOCKS_DEFAULT_PORT: u16 = 1080;
+
+// https://w3c.github.io/webdriver/#proxy
+#[derive(Clone, Debug, Default)]
+pub struct ProxyRules {
+    pub http: Option<Proxy>,
+    pub https: Option<Proxy>,
+    pub socks: Option<SocksProxy>,
+    pub bypass: Vec<String>,
+}
+
+impl ProxyRules {
+    #[must_use]
+    pub fn all(proxy: Proxy) -> Self {
+        Self {
+            http: Some(proxy.clone()),
+            https: Some(proxy),
+            socks: None,
+            bypass: Vec::new(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.http.is_none() && self.https.is_none() && self.socks.is_none()
+    }
+
+    // https://w3c.github.io/webdriver/#dfn-noproxy
+    fn bypasses(&self, host: &str) -> bool {
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        let host = host
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+            .unwrap_or(&host);
+        self.bypass.iter().any(|entry| {
+            let entry = entry.trim().to_ascii_lowercase();
+            let entry = entry
+                .strip_prefix('[')
+                .and_then(|rest| rest.strip_suffix(']'))
+                .unwrap_or(&entry);
+            if entry == "*" {
+                return true;
+            }
+            let suffix = entry.strip_prefix('*').unwrap_or(entry);
+            match suffix.strip_prefix('.') {
+                Some(domain) => host == domain || host.ends_with(suffix),
+                None => host == suffix,
+            }
+        })
+    }
+}
+
+#[derive(Clone)]
+struct DefaultPort<C>(C);
+
+impl<C: Service<hyper::Uri>> Service<hyper::Uri> for DefaultPort<C> {
+    type Response = C::Response;
+    type Error = C::Error;
+    type Future = C::Future;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.0.poll_ready(cx)
+    }
+
+    // https://www.rfc-editor.org/rfc/rfc9110#section-4.2
+    fn call(&mut self, dst: hyper::Uri) -> Self::Future {
+        self.0.call(with_default_port(dst))
+    }
+}
+
+fn with_default_port(dst: hyper::Uri) -> hyper::Uri {
+    if dst.port().is_some() {
+        return dst;
+    }
+    let Some(host) = dst.host() else {
+        return dst;
+    };
+    let port = if dst.scheme_str() == Some("http") {
+        80
+    } else {
+        443
+    };
+    let mut parts = dst.clone().into_parts();
+    let Ok(authority) = format!("{host}:{port}").parse() else {
+        return dst;
+    };
+    parts.authority = Some(authority);
+    hyper::Uri::from_parts(parts).unwrap_or(dst)
+}
+
+type TunnelClient = Client<HttpsConnector<Tunnel<HttpConnector<HostResolver>>>, RequestBody>;
+type Socks4Client =
+    Client<HttpsConnector<DefaultPort<SocksV4<HttpConnector<HostResolver>>>>, RequestBody>;
+type Socks5Client =
+    Client<HttpsConnector<DefaultPort<SocksV5<HttpConnector<HostResolver>>>>, RequestBody>;
+
+#[derive(Clone)]
+enum ProxiedClient {
+    Tunnel(TunnelClient),
+    Socks4(Socks4Client),
+    Socks5(Socks5Client),
+}
+
+impl ProxiedClient {
+    async fn request(
+        &self,
+        request: hyper::Request<RequestBody>,
+    ) -> Result<hyper::Response<hyper::body::Incoming>, hyper_util::client::legacy::Error> {
+        match self {
+            Self::Tunnel(client) => client.request(request).await,
+            Self::Socks4(client) => client.request(request).await,
+            Self::Socks5(client) => client.request(request).await,
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct ProxyRoutes {
+    http: Option<ProxiedClient>,
+    https: Option<ProxiedClient>,
+    socks: Option<ProxiedClient>,
+    bypass: ProxyRules,
+}
+
+impl ProxyRoutes {
+    fn is_active(&self) -> bool {
+        self.http.is_some() || self.https.is_some() || self.socks.is_some()
+    }
+
+    fn route(&self, url: &Url) -> Option<&ProxiedClient> {
+        if !self.is_active() || self.bypass.bypasses(url.host_str().unwrap_or_default()) {
+            return None;
+        }
+        let scheme_proxy = match url.scheme() {
+            "http" | "ws" => self.http.as_ref(),
+            _ => self.https.as_ref(),
+        };
+        scheme_proxy.or(self.socks.as_ref())
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct HttpEngine {
     clients: PnaClients,
-    proxied: Option<ProxiedClient>,
+    proxied: ProxyRoutes,
     dial_gates: Arc<Mutex<BoundedHostMap<Arc<DialGate>>>>,
 }
 
@@ -302,8 +478,6 @@ impl PnaClients {
         }
     }
 }
-
-type ProxiedClient = Client<HttpsConnector<Tunnel<HttpConnector<HostResolver>>>, RequestBody>;
 
 const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 
@@ -393,7 +567,7 @@ impl fmt::Debug for HttpEngine {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("HttpEngine")
-            .field("has_proxy", &self.proxied.is_some())
+            .field("has_proxy", &self.proxied.is_active())
             .finish_non_exhaustive()
     }
 }
@@ -409,23 +583,33 @@ impl TrustedCa {
     }
 }
 
-fn tls_connector(cas: &[TrustedCa]) -> tokio_native_tls::TlsConnector {
+fn tls_connector(cas: &[TrustedCa], accept_invalid_certs: bool) -> tokio_native_tls::TlsConnector {
     static DEFAULT_TLS: OnceLock<tokio_native_tls::TlsConnector> = OnceLock::new();
-    if cas.is_empty() {
-        return DEFAULT_TLS.get_or_init(|| build_tls_connector(&[])).clone();
+    if cas.is_empty() && !accept_invalid_certs {
+        return DEFAULT_TLS
+            .get_or_init(|| build_tls_connector(&[], false))
+            .clone();
     }
-    build_tls_connector(cas)
+    build_tls_connector(cas, accept_invalid_certs)
 }
 
 #[cfg(test)]
 static TLS_BUILDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-fn build_tls_connector(cas: &[TrustedCa]) -> tokio_native_tls::TlsConnector {
+fn build_tls_connector(
+    cas: &[TrustedCa],
+    accept_invalid_certs: bool,
+) -> tokio_native_tls::TlsConnector {
     #[cfg(test)]
     TLS_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut tls = native_tls::TlsConnector::builder();
     for ca in cas {
         tls.add_root_certificate(ca.0.clone());
+    }
+    // https://w3c.github.io/webdriver/#dfn-insecure-tls-certificates
+    if accept_invalid_certs {
+        tls.danger_accept_invalid_certs(true)
+            .danger_accept_invalid_hostnames(true);
     }
     let tls = tls
         .request_alpns(&["h2", "http/1.1"])
@@ -475,30 +659,60 @@ fn pna_client(
 }
 
 impl HttpEngine {
-    pub(crate) fn new(proxy: Option<Proxy>, host_map: HostMap, tls_cas: &[TrustedCa]) -> Self {
+    pub(crate) fn new(
+        proxy: ProxyRules,
+        host_map: HostMap,
+        tls_cas: &[TrustedCa],
+        accept_invalid_certs: bool,
+    ) -> Self {
         let system = GaiResolver::new();
-        let tls = tls_connector(tls_cas);
+        let tls = tls_connector(tls_cas, accept_invalid_certs);
         let clients = PnaClients {
             public: pna_client(AddressSpace::Public, &host_map, &system, &tls),
             private: pna_client(AddressSpace::Private, &host_map, &system, &tls),
             local: pna_client(AddressSpace::Local, &host_map, &system, &tls),
         };
-        let proxied = proxy.map(|proxy| {
-            let resolver = HostResolver {
-                host_map,
-                system,
-                initiator: AddressSpace::Local,
-            };
-            let mut http = HttpConnector::new_with_resolver(resolver);
-            http.enforce_http(false);
-            http.set_nodelay(true);
-            let mut tunnel = Tunnel::new(proxy.destination.clone(), http);
+        let proxy_resolver = HostResolver {
+            host_map,
+            system,
+            initiator: AddressSpace::Local,
+        };
+        let mut http = HttpConnector::new_with_resolver(proxy_resolver);
+        http.enforce_http(false);
+        http.set_nodelay(true);
+        let tunnel = |proxy: &Proxy| {
+            let mut tunnel = Tunnel::new(proxy.destination.clone(), http.clone());
             if let Some(auth) = &proxy.auth {
                 tunnel = tunnel.with_auth(auth.clone());
             }
-            let connector = HttpsConnector::from((tunnel, tls));
-            http_client(connector)
-        });
+            ProxiedClient::Tunnel(http_client(HttpsConnector::from((tunnel, tls.clone()))))
+        };
+        let socks = |proxy: &SocksProxy| match proxy.version {
+            SocksVersion::V4 => {
+                let socks = SocksV4::new(proxy.destination.clone(), http.clone());
+                ProxiedClient::Socks4(http_client(HttpsConnector::from((
+                    DefaultPort(socks),
+                    tls.clone(),
+                ))))
+            }
+            SocksVersion::V5 => {
+                let socks = SocksV5::new(proxy.destination.clone(), http.clone());
+                ProxiedClient::Socks5(http_client(HttpsConnector::from((
+                    DefaultPort(socks),
+                    tls.clone(),
+                ))))
+            }
+        };
+        let proxied = if proxy.is_empty() {
+            ProxyRoutes::default()
+        } else {
+            ProxyRoutes {
+                http: proxy.http.as_ref().map(tunnel),
+                https: proxy.https.as_ref().map(tunnel),
+                socks: proxy.socks.as_ref().map(socks),
+                bypass: proxy,
+            }
+        };
         Self {
             clients,
             proxied,
@@ -540,8 +754,9 @@ impl Transport for HttpEngine {
                 return Err(timed_out(budget.timeout_kind(TimeoutKind::Global)));
             }
             let host = wire_url.host_str().unwrap_or_default().to_owned();
+            let proxied = self.proxied.route(&wire_url);
             // https://wicg.github.io/private-network-access/#integration-with-fetch
-            let required = if self.proxied.is_some() || destination.is_top_level_navigation() {
+            let required = if proxied.is_some() || destination.is_top_level_navigation() {
                 AddressSpace::Local
             } else {
                 initiator_space
@@ -581,7 +796,7 @@ impl Transport for HttpEngine {
             // https://www.rfc-editor.org/rfc/rfc9113#section-3.3 — one h2 connection carries every concurrent request to an origin
             let attempt = async {
                 let _permit = gate.enter().await;
-                let result = match &self.proxied {
+                let result = match proxied {
                     Some(proxied) => proxied.request(request).await,
                     None => self.clients.for_space(required).request(request).await,
                 };
@@ -601,7 +816,7 @@ impl Transport for HttpEngine {
                 .get::<hyper_util::client::legacy::connect::HttpInfo>()
                 .map(hyper_util::client::legacy::connect::HttpInfo::remote_addr);
             let address_space = remote.map_or(AddressSpace::Public, |addr| classify_ip(addr.ip()));
-            if self.proxied.is_none()
+            if proxied.is_none()
                 && (!required.permits(address_space)
                     || remote.is_some_and(|addr| is_cloud_metadata(addr.ip())))
             {
@@ -729,6 +944,43 @@ mod tests {
         AddressSpace, GaiResolver, HostResolver, Name, Service, classify_ip, is_cloud_metadata,
     };
     use crate::resolve::{HostMap, ResolveRule};
+    #[test]
+    fn no_proxy_entries_match_hosts_and_domains() {
+        let rules = super::ProxyRules {
+            bypass: vec![
+                "127.0.0.1".into(),
+                ".example.com".into(),
+                "*.test".into(),
+                "[::1]".into(),
+            ],
+            ..super::ProxyRules::default()
+        };
+        assert!(rules.bypasses("127.0.0.1"));
+        assert!(rules.bypasses("example.com"));
+        assert!(rules.bypasses("www.EXAMPLE.com"));
+        assert!(rules.bypasses("a.b.test"));
+        assert!(rules.bypasses("[::1]"));
+        assert!(!rules.bypasses("notexample.com"));
+        assert!(!rules.bypasses("127.0.0.2"));
+    }
+
+    #[test]
+    fn socks_destinations_default_to_port_1080() {
+        let proxy = super::SocksProxy::new("127.0.0.1", super::SocksVersion::V5).expect("socks");
+        assert_eq!(proxy.destination.port_u16(), Some(1080));
+        assert!(super::SocksProxy::new("user@host:1", super::SocksVersion::V5).is_err());
+    }
+
+    #[test]
+    fn default_port_fills_in_the_scheme_port() {
+        let http: hyper::Uri = "http://example.com".parse().expect("uri");
+        assert_eq!(super::with_default_port(http).port_u16(), Some(80));
+        let https: hyper::Uri = "https://example.com".parse().expect("uri");
+        assert_eq!(super::with_default_port(https).port_u16(), Some(443));
+        let explicit: hyper::Uri = "https://example.com:8443".parse().expect("uri");
+        assert_eq!(super::with_default_port(explicit).port_u16(), Some(8443));
+    }
+
     use std::net::IpAddr;
     use std::str::FromStr;
 
@@ -737,8 +989,8 @@ mod tests {
         use std::sync::atomic::Ordering;
 
         let before = super::TLS_BUILDS.load(Ordering::Relaxed);
-        super::tls_connector(&[]);
-        super::tls_connector(&[]);
+        super::tls_connector(&[], false);
+        super::tls_connector(&[], false);
         assert!(
             super::TLS_BUILDS.load(Ordering::Relaxed) - before <= 1,
             "two default connectors share one SSL_CTX"

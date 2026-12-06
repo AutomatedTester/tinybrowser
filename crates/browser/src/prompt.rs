@@ -10,6 +10,7 @@ use tokio::sync::{broadcast, oneshot};
 
 use crate::actor::TabId;
 use crate::automation::AutomationSessionId;
+use crate::context::UserContextId;
 
 const PROMPT_EVENT_CAPACITY: usize = 256;
 
@@ -43,34 +44,90 @@ impl PromptBehavior {
     }
 }
 
+// https://w3c.github.io/webdriver/#dfn-valid-prompt-types
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PromptType {
+    Alert,
+    BeforeUnload,
+    Confirm,
+    File,
+    Prompt,
+}
+
+impl From<PromptKind> for PromptType {
+    fn from(kind: PromptKind) -> Self {
+        match kind {
+            PromptKind::Alert => Self::Alert,
+            PromptKind::Confirm => Self::Confirm,
+            PromptKind::Prompt => Self::Prompt,
+        }
+    }
+}
+
 // https://w3c.github.io/webdriver-bidi/#type-session-UserPromptHandler
+// https://w3c.github.io/webdriver/#dfn-user-prompt-handler
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PromptBehaviorMap {
     pub alert: Option<PromptBehavior>,
+    pub before_unload: Option<PromptBehavior>,
     pub confirm: Option<PromptBehavior>,
+    pub file: Option<PromptBehavior>,
     pub prompt: Option<PromptBehavior>,
     pub default: Option<PromptBehavior>,
+    pub fallback_default: Option<PromptBehavior>,
 }
 
 impl PromptBehaviorMap {
+    // https://w3c.github.io/webdriver/#dfn-deserialize-as-an-unhandled-prompt-behavior
     #[must_use]
     pub const fn uniform(behavior: PromptBehavior) -> Self {
         Self {
             alert: None,
+            before_unload: None,
             confirm: None,
+            file: None,
             prompt: None,
-            default: Some(behavior),
+            default: None,
+            fallback_default: Some(behavior),
+        }
+    }
+
+    const fn specific(self, kind: PromptType) -> Option<PromptBehavior> {
+        match kind {
+            PromptType::Alert => self.alert,
+            PromptType::BeforeUnload => self.before_unload,
+            PromptType::Confirm => self.confirm,
+            PromptType::File => self.file,
+            PromptType::Prompt => self.prompt,
+        }
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#get-navigables-user-prompt-handler
+    #[must_use]
+    pub fn override_for(self, kind: PromptType) -> Option<PromptBehavior> {
+        self.specific(kind).or(self.default)
+    }
+
+    // https://w3c.github.io/webdriver/#dfn-get-the-prompt-handler
+    #[must_use]
+    pub fn resolve_type(self, kind: PromptType) -> PromptBehavior {
+        if let Some(behavior) = self.override_for(kind) {
+            return behavior;
+        }
+        match kind {
+            PromptType::BeforeUnload => PromptBehavior::Accept,
+            // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-file-dialog-opened
+            // Unlike other prompts, a file dialog stays open unless a handler says otherwise.
+            PromptType::File => self.fallback_default.unwrap_or(PromptBehavior::Ignore),
+            _ => self
+                .fallback_default
+                .unwrap_or(PromptBehavior::DismissAndNotify),
         }
     }
 
     #[must_use]
     pub fn resolve(self, kind: PromptKind) -> Option<PromptBehavior> {
-        let specific = match kind {
-            PromptKind::Alert => self.alert,
-            PromptKind::Confirm => self.confirm,
-            PromptKind::Prompt => self.prompt,
-        };
-        specific.or(self.default)
+        Some(self.resolve_type(kind.into()))
     }
 }
 
@@ -118,18 +175,29 @@ struct PendingPrompt {
 struct PromptState {
     session_defaults: HashMap<AutomationSessionId, (PromptBehaviorMap, bool)>,
     tab_behaviors: HashMap<(AutomationSessionId, TabId), PromptBehaviorMap>,
+    // https://w3c.github.io/webdriver-bidi/#unhandled-prompt-behavior-overrides-map
+    user_context_behaviors: HashMap<UserContextId, PromptBehaviorMap>,
     active: HashMap<TabId, PendingPrompt>,
 }
 
 impl PromptState {
-    fn resolve_for(&self, tab: TabId, kind: PromptKind) -> Option<(PromptBehavior, bool)> {
+    fn newest_default(&self) -> Option<(PromptBehaviorMap, bool)> {
+        self.session_defaults
+            .iter()
+            .max_by_key(|(owner, _)| **owner)
+            .map(|(_, entry)| *entry)
+    }
+
+    fn resolve_for(
+        &self,
+        tab: TabId,
+        user_context: &UserContextId,
+        kind: PromptType,
+    ) -> Option<(PromptBehavior, bool)> {
         let mut best_tab: Option<(AutomationSessionId, PromptBehavior)> = None;
         for ((owner, behavior_tab), map) in &self.tab_behaviors {
-            if *behavior_tab == tab
-                && let Some(behavior) = map.resolve(kind)
-                && best_tab.is_none_or(|(best_owner, _)| *owner > best_owner)
-            {
-                best_tab = Some((*owner, behavior));
+            if *behavior_tab == tab && best_tab.is_none_or(|(best_owner, _)| *owner > best_owner) {
+                best_tab = Some((*owner, map.resolve_type(kind)));
             }
         }
         if let Some((owner, behavior)) = best_tab {
@@ -139,19 +207,21 @@ impl PromptState {
                 .is_some_and(|(_, hold)| *hold);
             return Some((behavior, hold));
         }
-        let mut best_default: Option<(AutomationSessionId, PromptBehavior, bool)> = None;
-        for (owner, (map, hold)) in &self.session_defaults {
-            if let Some(behavior) = map.resolve(kind)
-                && best_default.is_none_or(|(best_owner, _, _)| *owner > best_owner)
-            {
-                best_default = Some((*owner, behavior, *hold));
-            }
+        let session = self.newest_default();
+        // https://w3c.github.io/webdriver-bidi/#get-navigables-user-prompt-handler
+        if let Some(behavior) = self
+            .user_context_behaviors
+            .get(user_context)
+            .and_then(|map| map.override_for(kind))
+        {
+            return Some((behavior, session.is_some_and(|(_, hold)| hold)));
         }
-        best_default.map(|(_, behavior, hold)| (behavior, hold))
+        session.map(|(map, hold)| (map.resolve_type(kind), hold))
     }
 
     fn tab_has_policy(&self, tab: TabId) -> bool {
         !self.session_defaults.is_empty()
+            || !self.user_context_behaviors.is_empty()
             || self
                 .tab_behaviors
                 .keys()
@@ -219,6 +289,40 @@ impl PromptBroker {
                 state.tab_behaviors.remove(&(owner, tab));
             }
         }
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-browser-createUserContext
+    pub fn set_user_context_behavior(
+        &self,
+        user_context: &UserContextId,
+        behavior: Option<PromptBehaviorMap>,
+    ) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        match behavior {
+            Some(map) => {
+                state
+                    .user_context_behaviors
+                    .insert(user_context.clone(), map);
+            }
+            None => {
+                state.user_context_behaviors.remove(user_context);
+            }
+        }
+    }
+
+    // https://html.spec.whatwg.org/multipage/input.html#show-the-picker,-if-applicable
+    // https://w3c.github.io/webdriver-bidi/#get-navigables-user-prompt-handler
+    #[must_use]
+    pub fn file_dialog_behavior(
+        &self,
+        tab: TabId,
+        user_context: &UserContextId,
+    ) -> Option<PromptBehavior> {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .resolve_for(tab, user_context, PromptType::File)
+            .map(|(behavior, _)| behavior)
     }
 
     pub fn clear_owner_tab(&self, owner: AutomationSessionId, tab: TabId) {
@@ -323,6 +427,7 @@ impl PromptBroker {
     pub async fn open_prompt(
         &self,
         tab: TabId,
+        user_context: &UserContextId,
         frame: FrameId,
         kind: PromptKind,
         message: String,
@@ -337,7 +442,7 @@ impl PromptBroker {
         };
         let (behavior, hold) = {
             let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            match state.resolve_for(tab, kind) {
+            match state.resolve_for(tab, user_context, kind.into()) {
                 Some((behavior, hold)) => (behavior, hold),
                 None if self.events.receiver_count() > 0 => (PromptBehavior::Ignore, false),
                 None => return PromptOutcome::Dismissed,
@@ -363,12 +468,11 @@ impl PromptBroker {
             });
             return rx.await.unwrap_or(PromptOutcome::Dismissed);
         }
-        if behavior.notifies() {
-            let _ = self.events.send(PromptEvent::Opened {
-                info,
-                handler: behavior,
-            });
-        }
+        // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-user-prompt-opened
+        let _ = self.events.send(PromptEvent::Opened {
+            info,
+            handler: behavior,
+        });
         let accepted = matches!(
             behavior,
             PromptBehavior::Accept | PromptBehavior::AcceptAndNotify
@@ -386,5 +490,106 @@ impl PromptBroker {
         } else {
             PromptOutcome::Dismissed
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn user_context(raw: &str) -> UserContextId {
+        UserContextId::parse(raw).expect("user context id")
+    }
+
+    #[test]
+    fn get_the_prompt_handler_follows_the_spec_fallbacks() {
+        let string = PromptBehaviorMap::uniform(PromptBehavior::Ignore);
+        assert_eq!(
+            string.resolve_type(PromptType::Alert),
+            PromptBehavior::Ignore
+        );
+        assert_eq!(
+            string.resolve_type(PromptType::File),
+            PromptBehavior::Ignore
+        );
+        assert_eq!(
+            string.resolve_type(PromptType::BeforeUnload),
+            PromptBehavior::Accept,
+            "fallbackDefault does not apply to beforeUnload"
+        );
+        let map = PromptBehaviorMap {
+            default: Some(PromptBehavior::Dismiss),
+            ..PromptBehaviorMap::default()
+        };
+        assert_eq!(
+            map.resolve_type(PromptType::BeforeUnload),
+            PromptBehavior::Dismiss,
+            "default applies to beforeUnload"
+        );
+        assert_eq!(
+            PromptBehaviorMap::default().resolve_type(PromptType::Confirm),
+            PromptBehavior::DismissAndNotify
+        );
+    }
+
+    #[test]
+    fn a_user_context_override_beats_the_session_handler() {
+        let broker = PromptBroker::new();
+        let owner = AutomationSessionId::new(1);
+        let tab = TabId::new(7);
+        let custom = user_context("user-context-1");
+        broker.set_default_behavior(
+            owner,
+            Some(PromptBehaviorMap::uniform(PromptBehavior::Accept)),
+            false,
+        );
+        broker.set_user_context_behavior(
+            &custom,
+            Some(PromptBehaviorMap {
+                file: Some(PromptBehavior::Ignore),
+                ..PromptBehaviorMap::default()
+            }),
+        );
+        assert_eq!(
+            broker.file_dialog_behavior(tab, &custom),
+            Some(PromptBehavior::Ignore)
+        );
+        assert_eq!(
+            broker.file_dialog_behavior(tab, &UserContextId::default_context()),
+            Some(PromptBehavior::Accept)
+        );
+        let state = broker.state.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(
+            state.resolve_for(tab, &custom, PromptType::Alert),
+            Some((PromptBehavior::Accept, false)),
+            "a type the override leaves unset uses the session handler"
+        );
+        drop(state);
+        broker.set_user_context_behavior(&custom, None);
+        assert_eq!(
+            broker.file_dialog_behavior(tab, &custom),
+            Some(PromptBehavior::Accept)
+        );
+    }
+
+    #[test]
+    fn a_session_without_a_file_handler_leaves_file_dialogs_open() {
+        assert_eq!(
+            PromptBehaviorMap::default().resolve_type(PromptType::File),
+            PromptBehavior::Ignore
+        );
+        assert_eq!(
+            PromptBehaviorMap::uniform(PromptBehavior::Accept).resolve_type(PromptType::File),
+            PromptBehavior::Accept
+        );
+    }
+
+    #[test]
+    fn no_session_means_no_file_dialog_policy() {
+        let broker = PromptBroker::new();
+        assert_eq!(
+            broker.file_dialog_behavior(TabId::new(1), &UserContextId::default_context()),
+            None
+        );
     }
 }

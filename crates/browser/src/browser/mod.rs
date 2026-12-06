@@ -756,6 +756,11 @@ fn resolve_user_context_options(
     Ok(ResolvedUserContextOptions {
         identity: options.identity,
         time_zone,
+        #[cfg(not(target_family = "wasm"))]
+        accept_insecure_certs: options.accept_insecure_certs,
+        #[cfg(not(target_family = "wasm"))]
+        proxy: options.proxy,
+        prompt_behavior: options.prompt_behavior,
     })
 }
 
@@ -1143,6 +1148,7 @@ mod tests {
             .create_user_context_with(UserContextOptions {
                 identity: Some(custom.clone()),
                 time_zone: None,
+                ..UserContextOptions::default()
             })
             .await
             .expect("user context");
@@ -1172,6 +1178,7 @@ mod tests {
             .create_user_context_with(UserContextOptions {
                 identity: None,
                 time_zone: Some("Mars/Olympus".to_owned()),
+                ..UserContextOptions::default()
             })
             .await;
 

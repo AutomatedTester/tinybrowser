@@ -12,7 +12,7 @@ use crate::referrer::{Referrer, ReferrerPolicy, determine_referrer};
 #[cfg(feature = "native")]
 use crate::resolve::ResolveRule;
 #[cfg(feature = "native")]
-use crate::transport::native::{HttpEngine, Proxy, TrustedCa};
+use crate::transport::native::{HttpEngine, Proxy, ProxyRules, TrustedCa};
 use crate::transport::{CallBudget, HopBudget, Transport, WireBody, WireRequest, WireResponse};
 use async_compression::tokio::bufread::{BrotliDecoder, DeflateDecoder, GzipDecoder, ZlibDecoder};
 use bytes::Bytes;
@@ -63,6 +63,10 @@ impl Default for AgentOptions {
 #[derive(Clone, Default)]
 pub struct NativeOptions {
     pub proxy: Option<Proxy>,
+    // https://w3c.github.io/webdriver-bidi/#user-context-to-proxy-configuration-map
+    pub proxy_rules: Option<Box<ProxyRules>>,
+    // https://w3c.github.io/webdriver-bidi/#user-context-to-accept-insecure-certificates-override-map
+    pub accept_invalid_certs: bool,
     pub resolve: Vec<ResolveRule>,
     pub tls_cas: Vec<TrustedCa>,
 }
@@ -72,6 +76,8 @@ impl std::fmt::Debug for NativeOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("NativeOptions")
             .field("has_proxy", &self.proxy.is_some())
+            .field("has_proxy_rules", &self.proxy_rules.is_some())
+            .field("accept_invalid_certs", &self.accept_invalid_certs)
             .field("has_resolve", &!self.resolve.is_empty())
             .field("extra_tls_cas", &self.tls_cas.len())
             .finish_non_exhaustive()
@@ -127,10 +133,16 @@ impl std::fmt::Debug for Agent {
 #[cfg(feature = "native")]
 #[must_use]
 pub fn native_transport(options: &NativeOptions) -> Arc<dyn Transport> {
+    let rules = match (&options.proxy_rules, &options.proxy) {
+        (Some(rules), _) => ProxyRules::clone(rules),
+        (None, Some(proxy)) => ProxyRules::all(proxy.clone()),
+        (None, None) => ProxyRules::default(),
+    };
     Arc::new(HttpEngine::new(
-        options.proxy.clone(),
+        rules,
         options.resolve.clone().into(),
         &options.tls_cas,
+        options.accept_invalid_certs,
     ))
 }
 

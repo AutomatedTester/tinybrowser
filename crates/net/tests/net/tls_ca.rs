@@ -92,3 +92,24 @@ fn agent(tls_cas: Vec<TrustedCa>) -> Agent {
         },
     )
 }
+
+// https://w3c.github.io/webdriver-bidi/#user-context-to-accept-insecure-certificates-override-map
+#[tokio::test]
+async fn accept_invalid_certs_skips_certificate_validation() {
+    let (url, server) = https_server(1);
+    let response = Agent::new(
+        AgentOptions {
+            timeout_global: Some(Duration::from_secs(10)),
+            ..AgentOptions::default()
+        },
+        &NativeOptions {
+            accept_invalid_certs: true,
+            ..NativeOptions::default()
+        },
+    )
+    .send(navigation(&url))
+    .await
+    .expect("an insecure-certs agent accepts an unknown certificate");
+    assert_eq!(response.status(), 200);
+    server.join().expect("server");
+}

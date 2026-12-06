@@ -68,16 +68,26 @@ impl fmt::Display for UserContextId {
     }
 }
 
+// https://w3c.github.io/webdriver-bidi/#command-browser-createUserContext
 #[derive(Clone, Debug, Default)]
 pub struct UserContextOptions {
     pub identity: Option<net::ValidIdentity>,
     pub time_zone: Option<String>,
+    pub accept_insecure_certs: Option<bool>,
+    #[cfg(not(target_family = "wasm"))]
+    pub proxy: Option<net::ProxyRules>,
+    pub prompt_behavior: Option<crate::prompt::PromptBehaviorMap>,
 }
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ResolvedUserContextOptions {
     pub(crate) identity: Option<net::ValidIdentity>,
     pub(crate) time_zone: Option<renderer::TimeZone>,
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) accept_insecure_certs: Option<bool>,
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) proxy: Option<net::ProxyRules>,
+    pub(crate) prompt_behavior: Option<crate::prompt::PromptBehaviorMap>,
 }
 
 // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-addScriptToEvaluateOnNewDocument
@@ -292,6 +302,12 @@ impl BrowserContext {
         let mut agent_options = self.base_network.clone();
         agent_options.identity = identity.clone();
         agent_options.cookie_jar = Some(cookies.jar());
+        #[cfg(not(target_family = "wasm"))]
+        let transport = self
+            .transport
+            .for_user_context(options.accept_insecure_certs, options.proxy)
+            .build();
+        #[cfg(target_family = "wasm")]
         let transport = self.transport.build();
         let emulation = Arc::new(ContextEmulation::new(options.time_zone));
         let network = NetworkContext::new(
@@ -588,6 +604,7 @@ mod tests {
         let user_context = context.create_user_context(ResolvedUserContextOptions {
             identity: Some(custom.clone()),
             time_zone: None,
+            ..ResolvedUserContextOptions::default()
         });
 
         assert_eq!(
@@ -617,6 +634,7 @@ mod tests {
         let user_context = context.create_user_context(ResolvedUserContextOptions {
             identity: None,
             time_zone: Some(zone.clone()),
+            ..ResolvedUserContextOptions::default()
         });
 
         assert_eq!(emulation(&context, &user_context).time_zone(), Some(zone));
@@ -636,6 +654,7 @@ mod tests {
         let user_context = context.create_user_context(ResolvedUserContextOptions {
             identity: None,
             time_zone: Some(default.clone()),
+            ..ResolvedUserContextOptions::default()
         });
         let other = context.create_user_context(ResolvedUserContextOptions::default());
 
