@@ -369,10 +369,7 @@ async fn serve_inner(
         profile.name().as_str(),
         addr.port()
     );
-    #[cfg(unix)]
-    let terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    #[cfg(not(unix))]
-    let terminate = ();
+    let terminate = TerminateStream::register()?;
     let browser = Browser::new(BrowserOptions {
         persistence: ProfilePersistence::File {
             data_home: Some(data_home.to_path_buf()),
@@ -895,31 +892,37 @@ async fn serve_http(
     server::serve(listener, shutdown, router, serve_request).await
 }
 
-#[cfg(unix)]
-type TerminateStream = tokio::signal::unix::Signal;
-#[cfg(not(unix))]
-type TerminateStream = ();
+struct TerminateStream {
+    #[cfg(unix)]
+    signal: tokio::signal::unix::Signal,
+}
 
-fn spawn_signal_watcher(shutdown: Shutdown, terminate: TerminateStream) {
-    tokio::spawn(async move {
+impl TerminateStream {
+    fn register() -> io::Result<Self> {
+        Ok(Self {
+            #[cfg(unix)]
+            signal: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?,
+        })
+    }
+
+    async fn recv(&mut self) {
         #[cfg(unix)]
         {
-            let mut terminate = terminate;
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => shutdown.request(),
-                () = async {
-                    let _ = terminate.recv().await;
-                } => shutdown.request(),
-                () = shutdown.wait() => {}
-            }
+            let _ = self.signal.recv().await;
         }
         #[cfg(not(unix))]
         {
-            drop(terminate);
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => shutdown.request(),
-                () = shutdown.wait() => {}
-            }
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+fn spawn_signal_watcher(shutdown: Shutdown, mut terminate: TerminateStream) {
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => shutdown.request(),
+            () = terminate.recv() => shutdown.request(),
+            () = shutdown.wait() => {}
         }
     });
 }
