@@ -65,9 +65,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use net::{
-    Destination, DialFailure, DialKind, DialOutcome, DialRequest, Navigation,
-    ReferrerRequest, Request, RequestCache, ResponseBody, integrity_verifies, isomorphic_decode,
-    isomorphic_encode,
+    Destination, DialFailure, DialKind, DialOutcome, DialRequest, Navigation, ReferrerRequest,
+    Request, RequestCache, ResponseBody, integrity_verifies, isomorphic_decode, isomorphic_encode,
 };
 use url::Url;
 

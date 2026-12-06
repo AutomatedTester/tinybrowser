@@ -3391,7 +3391,7 @@ pub(super) fn json_module_mime(typ: Option<&str>) -> bool {
     let Some(mime) = typ.and_then(crate::sniff::extract_mime_type) else {
         return false;
     };
-    let essence = mime.split(';').next().unwrap_or(&mime);
+    let essence = mime.essence();
     if essence == "application/json" || essence == "text/json" {
         return true;
     }

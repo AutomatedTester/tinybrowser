@@ -509,6 +509,7 @@ mod tests {
                         headers,
                         body: buffered_body(Bytes::from_static(b"body{}")),
                         http2: false,
+                        address_space: net::AddressSpace::Public,
                     })
                 } else {
                     headers.insert("cache-control", "max-age=60").unwrap();
@@ -518,6 +519,7 @@ mod tests {
                         headers,
                         body: buffered_body(Bytes::new()),
                         http2: false,
+                        address_space: net::AddressSpace::Public,
                     })
                 }
             })
@@ -535,6 +537,10 @@ mod tests {
         let agent = Agent::with_transport(options, Arc::clone(&transport) as Arc<dyn Transport>);
         let dialer = Dialer::new(agent, cache);
         let origin = Url::parse("https://page.test/").unwrap().origin();
+        let initiator = Initiator {
+            origin: &origin,
+            space: net::AddressSpace::Public,
+        };
         let request = test_request(
             "https://page.test/data",
             RequestPolicy::Fetch(CorsRequest {
@@ -549,7 +555,7 @@ mod tests {
         let first = dialer
             .dial(
                 &request,
-                &origin,
+                initiator,
                 1,
                 net::RequestOverrides::default(),
                 &Unlimited,
@@ -561,7 +567,7 @@ mod tests {
         let revalidated = dialer
             .dial(
                 &request,
-                &origin,
+                initiator,
                 1,
                 net::RequestOverrides::default(),
                 &Unlimited,
@@ -590,7 +596,7 @@ mod tests {
         let cached = dialer
             .dial(
                 &request,
-                &origin,
+                initiator,
                 1,
                 net::RequestOverrides::default(),
                 &Unlimited,
@@ -727,7 +733,7 @@ mod tests {
         navigation.destination = net::Destination::Document {
             user_activated: true,
         };
-        navigation.partition_key = net::site(&idp);
+        navigation.partition_key = net::site(&idp).map(|site| site.to_string());
         let outbound = crate::outbound_request(
             &navigation,
             Initiator {
@@ -751,7 +757,7 @@ mod tests {
 
         let mut nested = DialRequest::new(RequestPolicy::FrameLoad, &idp, &rp_origin);
         nested.frame = Some(net::FrameId::new(2));
-        nested.partition_key = net::site(&rp);
+        nested.partition_key = net::site(&rp).map(|site| site.to_string());
         let outbound = crate::outbound_request(
             &nested,
             Initiator {

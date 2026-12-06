@@ -679,10 +679,6 @@ let __tbCssomRuleAddress;
   }
   // https://webidl.spec.whatwg.org/#interface-prototype-object
   const __tbRuleEntry = Symbol('CSSRule entry');
-  function __tbCssomRuleAddress(rule) {
-    const entry = rule[__tbRuleEntry];
-    if (entry === undefined || entry.detached) return null;
-    return { sheetId: entry.sheet.__tbId, path: entry.path.slice() };
   __tbCssomRuleAddress = rule => {
     const entry = rule[__tbRuleEntry];
     if (entry === undefined || entry.detached) return null;

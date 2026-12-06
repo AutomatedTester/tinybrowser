@@ -3,9 +3,7 @@ use std::net::TcpListener;
 use std::time::Duration;
 
 use native_tls::{Identity, TlsAcceptor};
-use net::{
-    Agent, AgentOptions, Method, NativeOptions, NetError, TransportError, TrustedCa,
-};
+use net::{Agent, AgentOptions, Method, NativeOptions, NetError, TransportError, TrustedCa};
 
 use super::common::loopback_request;
 
