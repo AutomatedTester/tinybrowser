@@ -1359,6 +1359,11 @@ pub(crate) enum RealmRequest {
         line: u32,
         column: u32,
     },
+    // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-file-dialog-opened
+    FileDialogOpened {
+        picker: u64,
+        multiple: bool,
+    },
 }
 
 pub(crate) type Outbox = Rc<RefCell<VecDeque<RealmRequest>>>;

@@ -134,7 +134,7 @@ pub(crate) async fn evaluate(state: &Arc<BidiState>, params: &Value) -> BidiResu
         .ok_or_else(|| BidiError::invalid_argument("awaitPromise is required"))?;
     let ownership = validate_ownership(map)?;
     let (max_obj_depth, max_dom_depth, include_shadow) = validate_serialization_options(map)?;
-    let _user_activation = optional_bool(map, "userActivation")?;
+    let user_activation = optional_bool(map, "userActivation")?.unwrap_or(false);
     let ResolvedTarget {
         tab,
         frame,
@@ -153,6 +153,8 @@ pub(crate) async fn evaluate(state: &Arc<BidiState>, params: &Value) -> BidiResu
          if (!host.__tbBidiSlots) host.__tbBidiSlots = Object.create(null);\n\
          const slot = {{ done: false, result: null }};\n\
          host.__tbBidiSlots[{slot_id}] = slot;\n\
+         // https://w3c.github.io/webdriver-bidi/#command-script-evaluate\n\
+         if ({user_activation}) host.__tbWebDriverActivateUser();\n\
          const contextId = {};\n\
          const realmId = {};\n\
          const ownership = {};\n\
@@ -211,7 +213,7 @@ pub(crate) async fn call_function(state: &Arc<BidiState>, params: &Value) -> Bid
         .ok_or_else(|| BidiError::invalid_argument("awaitPromise is required"))?;
     let ownership = validate_ownership(map)?;
     let (max_obj_depth, max_dom_depth, include_shadow) = validate_serialization_options(map)?;
-    let _user_activation = optional_bool(map, "userActivation")?;
+    let user_activation = optional_bool(map, "userActivation")?.unwrap_or(false);
     let arguments = match map.get("arguments") {
         None => Value::Array(Vec::new()),
         Some(Value::Array(arr)) => Value::Array(arr.clone()),
@@ -237,6 +239,8 @@ pub(crate) async fn call_function(state: &Arc<BidiState>, params: &Value) -> Bid
          if (!host.__tbBidiSlots) host.__tbBidiSlots = Object.create(null);\n\
          const slot = {{ done: false, result: null }};\n\
          host.__tbBidiSlots[{slot_id}] = slot;\n\
+         // https://w3c.github.io/webdriver-bidi/#command-script-evaluate\n\
+         if ({user_activation}) host.__tbWebDriverActivateUser();\n\
          const contextId = {};\n\
          const realmId = {};\n\
          const ownership = {};\n\

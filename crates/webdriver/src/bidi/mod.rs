@@ -1021,6 +1021,7 @@ async fn forward_nav_tab_event(
         | TabEvent::Console { .. }
         | TabEvent::ExceptionThrown { .. }
         | TabEvent::Binding { .. }
+        | TabEvent::FileDialogOpened { .. }
         | TabEvent::NavigationResponded { .. }
         | TabEvent::NavigationStarted { .. }
         | TabEvent::HistoryUpdated { .. }
@@ -1113,6 +1114,29 @@ async fn forward_tab_event(
         }
         TabEvent::Binding { name, payload } if name == BIDI_CHANNEL_BINDING => {
             forward_channel_binding(state, tab_id, &main_ctx, &payload).await;
+        }
+        // https://w3c.github.io/webdriver-bidi/#event-input-fileDialogOpened — resolving the
+        // element runs a script in the tab, so it runs off the tab's event loop.
+        TabEvent::FileDialogOpened {
+            frame,
+            picker,
+            multiple,
+        } => {
+            let task_state = Arc::clone(state);
+            let tab = tab.clone();
+            lock(&state.pending_tasks).push(Box::pin(async move {
+                input::emit_file_dialog_opened(
+                    &task_state,
+                    &tab,
+                    input::FileDialog {
+                        tab_id,
+                        frame,
+                        picker,
+                        multiple,
+                    },
+                )
+                .await;
+            }));
         }
         TabEvent::NavigationResponded { .. }
         | TabEvent::NavigationStarted { .. }
