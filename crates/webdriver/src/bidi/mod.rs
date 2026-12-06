@@ -4,6 +4,7 @@ pub(crate) mod browser_mod;
 pub(crate) mod browsing_context;
 pub(crate) mod emulation;
 pub(crate) mod input;
+pub(crate) mod log;
 pub(crate) mod network;
 pub(crate) mod protocol;
 pub(crate) mod realm;
@@ -967,48 +968,6 @@ async fn emit_nav_event(state: &Arc<BidiState>, ev: NavEvent<'_>) {
         .await;
 }
 
-async fn forward_console_event(
-    state: &Arc<BidiState>,
-    tab_id: TabId,
-    tab: &browser::TabHandle,
-    main_ctx: &str,
-    level: browser::ConsoleLevel,
-    args: &str,
-    ts: u64,
-) {
-    let (bidi_level, method) = console_level_mapping(level);
-    let parsed_args: Vec<Value> = serde_json::from_str::<Vec<Value>>(args)
-        .unwrap_or_default()
-        .iter()
-        .map(cdp_remote_to_bidi_remote)
-        .collect();
-    let text = parsed_args
-        .iter()
-        .map(bidi_remote_text)
-        .collect::<Vec<_>>()
-        .join(" ");
-    let uc = tab.user_context().clone();
-    state
-        .emit_or_buffer_log(
-            tab_id,
-            uc.clone(),
-            json!({
-                "type": "console",
-                "level": bidi_level,
-                "source": {
-                    "realm": state.realms.lock().await.window(tab_id, FrameId::MAIN).0,
-                    "context": main_ctx,
-                    "userContext": uc.as_str(),
-                },
-                "text": text,
-                "timestamp": ts,
-                "method": method,
-                "args": parsed_args,
-            }),
-        )
-        .await;
-}
-
 async fn forward_channel_binding(
     state: &Arc<BidiState>,
     tab_id: TabId,
@@ -1082,53 +1041,6 @@ async fn emit_frame_lifecycle(state: &Arc<BidiState>, info: FrameLifecycle<'_>) 
         0,
     );
     state.emit(info.method, Some(info.tab_id), payload).await;
-}
-
-async fn forward_exception_event(
-    state: &Arc<BidiState>,
-    tab_id: TabId,
-    tab: &browser::TabHandle,
-    event: TabEvent,
-    ts: u64,
-) {
-    let TabEvent::ExceptionThrown {
-        frame,
-        text,
-        filename,
-        line,
-        column,
-    } = event
-    else {
-        return;
-    };
-    let ctx = format_context_id(tab_id, frame);
-    let clean_text = text.strip_prefix("Uncaught ").unwrap_or(&text);
-    let uc = tab.user_context().clone();
-    state
-        .emit_or_buffer_log(
-            tab_id,
-            uc.clone(),
-            json!({
-                "type": "javascript",
-                "level": "error",
-                "source": {
-                    "realm": state.realms.lock().await.window(tab_id, frame).0,
-                    "context": ctx,
-                    "userContext": uc.as_str(),
-                },
-                "text": clean_text,
-                "timestamp": ts,
-                "stackTrace": {
-                    "callFrames": [{
-                        "functionName": "",
-                        "url": filename,
-                        "lineNumber": line,
-                        "columnNumber": column,
-                    }]
-                }
-            }),
-        )
-        .await;
 }
 
 async fn forward_nav_tab_event(
@@ -1286,11 +1198,51 @@ async fn forward_tab_event(
             )
             .await;
         }
-        TabEvent::Console { level, args } => {
-            forward_console_event(state, tab_id, tab, &main_ctx, level, &args, ts).await;
+        TabEvent::Console {
+            frame,
+            level,
+            args,
+            stack,
+            world,
+        } => {
+            log::forward_console_call(
+                state,
+                tab_id,
+                tab,
+                log::ConsoleCall {
+                    frame,
+                    level,
+                    args,
+                    stack,
+                    world,
+                },
+                ts,
+            )
+            .await;
         }
-        event @ TabEvent::ExceptionThrown { .. } => {
-            forward_exception_event(state, tab_id, tab, event, ts).await;
+        TabEvent::ExceptionThrown {
+            frame,
+            text,
+            filename,
+            line,
+            column,
+            stack,
+        } => {
+            log::forward_reported_error(
+                state,
+                tab_id,
+                tab,
+                log::ReportedError {
+                    frame,
+                    text,
+                    filename,
+                    line,
+                    column,
+                    stack,
+                },
+                ts,
+            )
+            .await;
         }
         TabEvent::Binding { name, payload } if name == BIDI_CHANNEL_BINDING => {
             forward_channel_binding(state, tab_id, tab, &main_ctx, &payload).await;
@@ -1624,82 +1576,6 @@ fn empty_timings(timestamp_ms: u64) -> Value {
         "responseStart": 0,
         "responseEnd": 0,
     })
-}
-
-fn console_level_mapping(level: browser::ConsoleLevel) -> (&'static str, &'static str) {
-    match level {
-        browser::ConsoleLevel::Log => ("info", "log"),
-        browser::ConsoleLevel::Debug => ("debug", "debug"),
-        browser::ConsoleLevel::Info => ("info", "info"),
-        browser::ConsoleLevel::Warning => ("warn", "warn"),
-        browser::ConsoleLevel::Error => ("error", "error"),
-        browser::ConsoleLevel::Assert => ("error", "assert"),
-        browser::ConsoleLevel::Trace => ("debug", "trace"),
-        browser::ConsoleLevel::Dir => ("info", "dir"),
-        browser::ConsoleLevel::Table => ("info", "table"),
-        browser::ConsoleLevel::StartGroup => ("info", "group"),
-        browser::ConsoleLevel::StartGroupCollapsed => ("info", "groupCollapsed"),
-        browser::ConsoleLevel::EndGroup => ("info", "groupEnd"),
-    }
-}
-
-fn cdp_remote_to_bidi_remote(val: &Value) -> Value {
-    let typ = val
-        .get("type")
-        .and_then(Value::as_str)
-        .unwrap_or("undefined");
-    match typ {
-        "boolean" => {
-            json!({"type": "boolean", "value": val.get("value").cloned().unwrap_or(json!(false))})
-        }
-        "number" => {
-            if let Some(unser) = val.get("unserializableValue").and_then(Value::as_str) {
-                json!({"type": "number", "value": unser})
-            } else {
-                json!({"type": "number", "value": val.get("value").cloned().unwrap_or(json!(0))})
-            }
-        }
-        "string" => {
-            json!({"type": "string", "value": val.get("value").cloned().unwrap_or(json!("")) })
-        }
-        "bigint" => {
-            let s = val
-                .get("unserializableValue")
-                .and_then(Value::as_str)
-                .unwrap_or("0")
-                .trim_end_matches('n');
-            json!({"type": "bigint", "value": s})
-        }
-        "symbol" => json!({"type": "symbol"}),
-        "function" => json!({"type": "function"}),
-        "object" => {
-            if val.get("subtype").and_then(Value::as_str) == Some("null") {
-                json!({"type": "null"})
-            } else if val.get("subtype").and_then(Value::as_str) == Some("array") {
-                json!({"type": "array"})
-            } else {
-                json!({"type": "object"})
-            }
-        }
-        _ => json!({"type": "undefined"}),
-    }
-}
-
-fn bidi_remote_text(val: &Value) -> String {
-    match val.get("type").and_then(Value::as_str) {
-        Some("string") => val
-            .get("value")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned(),
-        Some("number" | "boolean" | "bigint") => val.get("value").map_or_default(|v| match v {
-            Value::String(s) => s.clone(),
-            other => other.to_string(),
-        }),
-        Some("null") => "null".to_owned(),
-        Some("undefined") => "undefined".to_owned(),
-        _ => val.to_string(),
-    }
 }
 
 #[cfg(test)]

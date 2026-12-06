@@ -95,6 +95,8 @@ host.remoteObject = (value, options) => {
   const kind = typeof value;
   if (kind === 'undefined') return { __proto__: null, type: 'undefined' };
   if (kind === 'number') {
+    // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#type-UnserializableValue
+    if (value === 0 && 1 / value < 0) return { __proto__: null, type: 'number', unserializableValue: '-0' };
     if (__tbNumberIsFinite(value)) return { __proto__: null, type: 'number', value: value };
     return { __proto__: null, type: 'number', unserializableValue: __tbNumberIsNaN(value) ? 'NaN' : (value > 0 ? 'Infinity' : '-Infinity') };
   }

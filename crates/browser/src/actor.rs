@@ -118,8 +118,13 @@ pub enum TabEvent {
     },
     // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-consoleAPICalled
     Console {
+        frame: FrameId,
         level: ConsoleLevel,
         args: String,
+        // https://w3c.github.io/webdriver-bidi/#type-script-StackTrace
+        stack: String,
+        // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-createIsolatedWorld
+        world: Option<String>,
     },
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-frameAttached
     FrameAttached {
@@ -158,6 +163,8 @@ pub enum TabEvent {
         filename: String,
         line: u32,
         column: u32,
+        // https://w3c.github.io/webdriver-bidi/#type-script-StackTrace
+        stack: String,
     },
     // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#dom-settimeout
     Timer(u64),
@@ -2242,10 +2249,18 @@ impl Tab {
                 .await;
             }
             // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-consoleAPICalled
-            BrowserEvent::Console { level, args } => {
+            BrowserEvent::Console {
+                level,
+                args,
+                stack,
+                world,
+            } => {
                 self.record_event(TabEvent::Console {
+                    frame,
                     level: *level,
                     args: args.clone(),
+                    stack: stack.clone(),
+                    world: world.clone(),
                 })
                 .await;
             }
@@ -2255,6 +2270,7 @@ impl Tab {
                 filename,
                 line,
                 column,
+                stack,
             } => {
                 self.record_event(TabEvent::ExceptionThrown {
                     frame,
@@ -2262,6 +2278,7 @@ impl Tab {
                     filename: filename.clone(),
                     line: *line,
                     column: *column,
+                    stack: stack.clone(),
                 })
                 .await;
             }

@@ -105,7 +105,10 @@ export type ConsoleLevel =
   | "table"
   | "start-group"
   | "start-group-collapsed"
-  | "end-group";
+  | "end-group"
+  | "clear"
+  | "count"
+  | "time-end";
 
 export interface ScriptException {
   text: string;
