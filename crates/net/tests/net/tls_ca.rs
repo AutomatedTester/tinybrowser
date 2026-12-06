@@ -3,7 +3,9 @@ use std::net::TcpListener;
 use std::time::Duration;
 
 use native_tls::{Identity, TlsAcceptor};
-use net::{Agent, AgentOptions, Method, NetError, TransportError, TrustedCa};
+use net::{
+    Agent, AgentOptions, Method, NativeOptions, NetError, TransportError, TrustedCa,
+};
 
 use super::common::loopback_request;
 
@@ -81,9 +83,14 @@ async fn a_configured_ca_is_what_makes_an_unknown_loopback_certificate_trustwort
 }
 
 fn agent(tls_cas: Vec<TrustedCa>) -> Agent {
-    Agent::new(AgentOptions {
-        tls_cas,
-        timeout_global: Some(Duration::from_secs(10)),
-        ..AgentOptions::default()
-    })
+    Agent::new(
+        AgentOptions {
+            timeout_global: Some(Duration::from_secs(10)),
+            ..AgentOptions::default()
+        },
+        &NativeOptions {
+            tls_cas,
+            ..NativeOptions::default()
+        },
+    )
 }

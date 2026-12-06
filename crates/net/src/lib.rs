@@ -16,11 +16,11 @@ mod transport;
 mod wildcard;
 pub mod wire_bytes;
 
-#[cfg(feature = "native")]
-pub use client::native_transport;
 pub use client::{
     Agent, AgentOptions, Body, Clock, ClockSource, Request, RequestOverrides, Response,
 };
+#[cfg(feature = "native")]
+pub use client::{NativeOptions, native_transport};
 pub use cookies::{
     Cookie, CookieDomain, CookieFilter, CookieJar, CookieKey, CookieOp, CookieState, DirectCookie,
     InitiatorKind, RetrievalKind, SameSite, SameSiteCookiePolicy, ScriptCookieWrite,

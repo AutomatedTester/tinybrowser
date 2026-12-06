@@ -6,7 +6,8 @@ use std::path::PathBuf;
 
 use browser::{
     AgentOptions, IdentitySpec, InvalidCa, InvalidIdentity, InvalidProxy, InvalidResolveRule,
-    Profile, ProfileError, Proxy, RendererSandbox, TrustedCa, UserAgent, ValidIdentity,
+    NativeOptions, Profile, ProfileError, Proxy, RendererSandbox, TrustedCa, UserAgent,
+    ValidIdentity,
 };
 use logging::Level;
 
@@ -14,6 +15,7 @@ pub(crate) struct ServeConfig {
     pub(crate) profile: Profile,
     pub(crate) port: Option<u16>,
     pub(crate) network: AgentOptions,
+    pub(crate) native: NativeOptions,
     pub(crate) sandbox: RendererSandbox,
     pub(crate) log: LogConfig,
 }
@@ -474,6 +476,7 @@ struct Scanner<I: Iterator<Item = OsString>> {
     identity: Option<IdentitySpec>,
     identity_flag: Option<&'static str>,
     network: AgentOptions,
+    native: NativeOptions,
     tls_ca: Vec<PathBuf>,
     first_flag: Option<&'static str>,
     first_daemon_run_flag: Option<&'static str>,
@@ -555,6 +558,7 @@ impl<I: Iterator<Item = OsString>> Scanner<I> {
             identity: None,
             identity_flag: None,
             network: AgentOptions::default(),
+            native: NativeOptions::default(),
             tls_ca: Vec::new(),
             first_flag: None,
             first_daemon_run_flag: None,
@@ -773,7 +777,7 @@ impl<I: Iterator<Item = OsString>> Scanner<I> {
             "resolve" => {
                 let raw = self.value("resolve", "<PATTERN=ADDR>", inline)?;
                 let rule = raw.parse()?;
-                self.network.resolve.push(rule);
+                self.native.resolve.push(rule);
                 "resolve"
             }
             "tls-ca" => {
@@ -784,12 +788,12 @@ impl<I: Iterator<Item = OsString>> Scanner<I> {
             "proxy" => {
                 let raw = self.value("proxy", "<URI>", inline)?;
                 let proxy = raw.parse::<Proxy>()?;
-                if self.network.proxy.is_some() {
+                if self.native.proxy.is_some() {
                     return Err(CliError::Repeated {
                         spelling: "--proxy <URI>",
                     });
                 }
-                self.network.proxy = Some(proxy);
+                self.native.proxy = Some(proxy);
                 "proxy"
             }
             "identity" => {
@@ -930,13 +934,14 @@ impl<I: Iterator<Item = OsString>> Scanner<I> {
             self.network.identity = ValidIdentity::try_from(identity)?;
         }
         for path in &self.tls_ca {
-            self.network.tls_cas.push(read_ca(path)?);
+            self.native.tls_cas.push(read_ca(path)?);
         }
         let log = self.log_config();
         Ok(ServeConfig {
             profile: self.profile.unwrap_or_default(),
             port: self.port,
             network: self.network,
+            native: self.native,
             sandbox: self.sandbox.unwrap_or(RendererSandbox::Enabled),
             log,
         })
@@ -1026,14 +1031,14 @@ mod tests {
         assert_eq!(from_start.sandbox, from_serve.sandbox);
         assert_eq!(from_start.log, from_serve.log);
         assert_eq!(from_start.network.identity, from_serve.network.identity);
-        assert_eq!(from_start.network.resolve, from_serve.network.resolve);
+        assert_eq!(from_start.native.resolve, from_serve.native.resolve);
         assert_eq!(
-            from_start.network.proxy.is_some(),
-            from_serve.network.proxy.is_some()
+            from_start.native.proxy.is_some(),
+            from_serve.native.proxy.is_some()
         );
         assert_eq!(
-            from_start.network.tls_cas.len(),
-            from_serve.network.tls_cas.len()
+            from_start.native.tls_cas.len(),
+            from_serve.native.tls_cas.len()
         );
     }
 
