@@ -258,6 +258,9 @@ fn timeout_failure(renderer: &mut EmbeddedRenderer) -> Failure {
     }
 }
 
+// https://html.spec.whatwg.org/multipage/webappapis.html#rendering-opportunity — UA-defined: the virtual-time advances a crashtest makes before a continuous animation no longer keeps its budget alive.
+const CRASHTEST_ADVANCES: u32 = 3;
+
 fn run_crashtest(
     session: &mut Session,
     case: &TestCase,
@@ -268,6 +271,7 @@ fn run_crashtest(
     let deadline = started + limit;
     session.mount(case, deadline)?;
     let renderer = &mut session.renderer;
+    let mut advances_left = CRASHTEST_ADVANCES;
     loop {
         let _yielded = renderer.drain_until(deadline);
         if started.elapsed() > limit {
@@ -277,8 +281,14 @@ fn run_crashtest(
             std::thread::sleep(Duration::from_micros(200));
             continue;
         }
-        match renderer.time_until_deadline() {
+        let next = if advances_left > 0 {
+            renderer.time_until_deadline()
+        } else {
+            renderer.time_until_deadline_without_frames()
+        };
+        match next {
             Some(delay) if !delay.is_zero() => {
+                advances_left = advances_left.saturating_sub(1);
                 if virtual_time {
                     session.services.advance_clock(delay);
                 } else {

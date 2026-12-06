@@ -1735,6 +1735,20 @@ impl Engine {
 
     #[must_use]
     pub fn next_deadline(&self) -> Option<Instant> {
+        self.next_task_deadline()
+            .into_iter()
+            .chain(self.frame_deadline())
+            .min()
+    }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#rendering-opportunity — UA-defined: a harness that fast-forwards virtual time does not play a continuous animation to completion, so it advances timers on this deadline instead.
+    #[must_use]
+    pub fn next_deadline_without_frames(&self) -> Option<Instant> {
+        self.next_task_deadline()
+    }
+
+    #[must_use]
+    fn next_task_deadline(&self) -> Option<Instant> {
         let epoch = self.runtime.animation_epoch;
         self.frames
             .values()
@@ -1745,7 +1759,6 @@ impl Engine {
                     .filter_map(|worker| worker.next_deadline(epoch))
                     .min()
             }))
-            .chain(self.frame_deadline())
             .min()
     }
 
