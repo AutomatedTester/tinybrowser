@@ -30,21 +30,33 @@ struct FrameEntry {
     space: Option<net::AddressSpace>,
 }
 
+// https://html.spec.whatwg.org/multipage/browsers.html#determining-the-origin
+// https://wicg.github.io/private-network-access/#integration-with-html
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct MainDocument {
+    origin: Option<url::Origin>,
+    space: net::AddressSpace,
+}
+
+impl MainDocument {
+    pub(crate) fn space(&self) -> net::AddressSpace {
+        self.space
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct FrameTree {
     popup_sandbox: SandboxFlags,
     main_csp: SandboxFlags,
-    main_origin: Option<url::Origin>,
     main_url: String,
-    // https://wicg.github.io/private-network-access/#integration-with-html
-    main_space: net::AddressSpace,
+    main: MainDocument,
     next_order: u64,
     children: HashMap<FrameId, FrameEntry>,
 }
 
 impl FrameTree {
     pub(crate) fn set_main_origin(&mut self, origin: url::Origin) {
-        self.main_origin = Some(origin);
+        self.main.origin = Some(origin);
     }
 
     pub(crate) fn set_main_url(&mut self, url: String) {
@@ -53,7 +65,24 @@ impl FrameTree {
 
     // https://wicg.github.io/private-network-access/#integration-with-html
     pub(crate) fn set_main_address_space(&mut self, space: net::AddressSpace) {
-        self.main_space = space;
+        self.main.space = space;
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-origin
+    // https://wicg.github.io/private-network-access/#integration-with-html
+    pub(crate) fn commit_main_document(&mut self, url: &Url, space: net::AddressSpace) {
+        if url.scheme() != "about" {
+            self.main.origin = Some(url.origin());
+        }
+        self.main.space = space;
+    }
+
+    pub(crate) fn main_document(&self) -> MainDocument {
+        self.main.clone()
+    }
+
+    pub(crate) fn restore_main_document(&mut self, main: MainDocument) {
+        self.main = main;
     }
 
     // https://wicg.github.io/private-network-access/#integration-with-html
@@ -61,7 +90,7 @@ impl FrameTree {
         let mut current = frame;
         for _ in 0..=self.children.len() {
             if current == FrameId::MAIN {
-                return Some(self.main_space);
+                return Some(self.main.space);
             }
             let entry = self.children.get(&current)?;
             if let Some(space) = entry.space {
@@ -75,8 +104,8 @@ impl FrameTree {
     // https://wicg.github.io/private-network-access/#integration-with-fetch
     pub(crate) fn address_space_for(&self, initiator: &url::Origin) -> net::AddressSpace {
         let mut spaces = Vec::new();
-        if !initiator.is_tuple() || self.main_origin.as_ref() == Some(initiator) {
-            spaces.push(self.main_space);
+        if !initiator.is_tuple() || self.main.origin.as_ref() == Some(initiator) {
+            spaces.push(self.main.space);
         }
         for (&frame, entry) in &self.children {
             let matches = !initiator.is_tuple() || entry.origin.as_ref() == Some(initiator);
@@ -153,7 +182,7 @@ impl FrameTree {
             }
             steps += 1;
             if parent == FrameId::MAIN {
-                if let Some(origin) = &self.main_origin {
+                if let Some(origin) = &self.main.origin {
                     ancestors.push(origin.clone());
                 }
                 break;

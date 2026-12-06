@@ -258,6 +258,44 @@ impl TabRegistry {
             .set_main_address_space(space);
     }
 
+    #[cfg(test)]
+    pub(crate) fn address_space(
+        &self,
+        tab: TabId,
+        frame: renderer::FrameId,
+    ) -> Option<net::AddressSpace> {
+        self.lock()
+            .get(&tab)
+            .and_then(|record| record.frames.address_space(frame))
+    }
+
+    pub(crate) fn commit_main_document(
+        &self,
+        tab: TabId,
+        url: &url::Url,
+        space: net::AddressSpace,
+    ) {
+        self.lock()
+            .entry(tab)
+            .or_default()
+            .frames
+            .commit_main_document(url, space);
+    }
+
+    pub(crate) fn main_document(&self, tab: TabId) -> crate::frames::MainDocument {
+        self.lock()
+            .get(&tab)
+            .map_or_default(|record| record.frames.main_document())
+    }
+
+    pub(crate) fn restore_main_document(&self, tab: TabId, main: crate::frames::MainDocument) {
+        self.lock()
+            .entry(tab)
+            .or_default()
+            .frames
+            .restore_main_document(main);
+    }
+
     // https://wicg.github.io/private-network-access/#integration-with-fetch
     pub(crate) fn address_space_for(
         &self,
@@ -269,17 +307,6 @@ impl TabRegistry {
             .map_or(net::AddressSpace::Public, |record| {
                 record.frames.address_space_for(initiator)
             })
-    }
-
-    // https://wicg.github.io/private-network-access/#integration-with-html
-    pub(crate) fn address_space(
-        &self,
-        tab: TabId,
-        frame: renderer::FrameId,
-    ) -> Option<net::AddressSpace> {
-        self.lock()
-            .get(&tab)
-            .and_then(|record| record.frames.address_space(frame))
     }
 
     pub(crate) fn set_child_frame_url(&self, tab: TabId, frame: renderer::FrameId, url: String) {
@@ -634,12 +661,10 @@ impl BrowserTask {
         self.tabs.insert_name(id, tab.name.as_ref());
         self.tabs.set_sandbox(id, tab.popup_sandbox);
         self.tabs.set_time_zone(id, tab.time_zone.clone());
+        // https://wicg.github.io/private-network-access/#integration-with-html
+        self.tabs.set_main_address_space(id, tab.initial_space);
         if let (Some(opener), Some(frame)) = (tab.opener, tab.opener_frame) {
             self.tabs.set_opener(id, opener, frame);
-            // https://wicg.github.io/private-network-access/#integration-with-html
-            if let Some(space) = self.tabs.address_space(opener, frame) {
-                self.tabs.set_main_address_space(id, space);
-            }
         }
         let task = TabTask::spawn(
             id,
@@ -711,6 +736,10 @@ impl BrowserTask {
         });
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#resetBCName
         let opener_tab = source.filter(|_| opener == renderer::OpenerPolicy::Keep);
+        // https://wicg.github.io/private-network-access/#integration-with-html
+        let initial_space = source.map_or(net::AddressSpace::Public, |tab| {
+            self.tabs.address_space_for(tab, &initiator.origin)
+        });
         let handle = self.create_tab(NewTab {
             user_context: user_context.clone(),
             name: target.new_context_name().cloned(),
@@ -722,6 +751,7 @@ impl BrowserTask {
             // https://html.spec.whatwg.org/multipage/webappapis.html#secure-contexts
             creator_secure_context: Some(initiator.secure_context),
             time_zone: source.and_then(|tab| self.tabs.time_zone(tab)),
+            initial_space,
         })?;
         let id = handle.id();
         self.tabs.mark_script_created(id);
@@ -1126,6 +1156,38 @@ mod tests {
             crate::link::dial_initiator_space(&tabs, tab, &page.origin()),
             net::AddressSpace::Local,
             "the space the browser committed is the one the dial is stamped with"
+        );
+    }
+
+    // https://wicg.github.io/private-network-access/#integration-with-html
+    #[tokio::test]
+    async fn an_aborted_commit_restores_the_previous_main_document() {
+        let tabs = TabRegistry::new();
+        let tab = TabId::new(1);
+        tabs.add_fixture(tab);
+        let previous = url::Url::parse("http://intranet.test/").expect("url");
+        tabs.set_main_origin(tab, previous.origin());
+        tabs.set_main_address_space(tab, net::AddressSpace::Local);
+        let committed = tabs.main_document(tab);
+
+        let rejected = url::Url::parse("https://public.example/").expect("url");
+        tabs.set_main_origin(tab, rejected.origin());
+        tabs.set_main_address_space(tab, net::AddressSpace::Public);
+        assert_eq!(
+            crate::link::dial_initiator_space(&tabs, tab, &rejected.origin()),
+            net::AddressSpace::Public
+        );
+
+        tabs.restore_main_document(tab, committed.clone());
+        assert_eq!(
+            tabs.main_document(tab),
+            committed,
+            "an aborted commit restores the origin and the space together"
+        );
+        assert_eq!(
+            crate::link::dial_initiator_space(&tabs, tab, &previous.origin()),
+            net::AddressSpace::Local,
+            "the document that was never replaced keeps dialing as local"
         );
     }
 
