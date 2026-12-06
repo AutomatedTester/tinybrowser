@@ -2559,10 +2559,11 @@ async fn send_alert_text(sessions: &Mutex<Sessions>, session: &str, body: &str) 
     ok(Value::Null)
 }
 
+// https://w3c.github.io/webdriver/#dfn-associated-cookies
 async fn context_url(snapshot: &WindowSnapshot) -> Result<url::Url, (u16, Value)> {
     let spec = snapshot
         .tab
-        .document_url()
+        .document_url_in(snapshot.frame)
         .await
         .map_err(|err| error(500, "unknown error", &err.to_string()))?;
     url::Url::parse(&spec).map_err(|err| error(500, "unknown error", &err.to_string()))
