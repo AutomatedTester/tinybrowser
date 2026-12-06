@@ -2060,11 +2060,7 @@ impl Document {
             .content_type
             .as_deref()
             .and_then(crate::sniff::extract_mime_type)
-            .is_some_and(|mime| {
-                mime.split(';')
-                    .next()
-                    .is_some_and(|essence| essence.trim_ascii().eq_ignore_ascii_case("text/html"))
-            })
+            .is_some_and(|mime| mime.essence() == "text/html")
             // https://mimesniff.spec.whatwg.org/#xml-mime-type
             && self
                 .response
@@ -2931,11 +2927,7 @@ impl Document {
                 .content_type
                 .as_deref()
                 .and_then(crate::sniff::extract_mime_type)
-                .is_some_and(|mime| {
-                    mime.split(';').next().is_some_and(|essence| {
-                        essence.trim_ascii().eq_ignore_ascii_case("text/plain")
-                    })
-                });
+                .is_some_and(|mime| mime.essence() == "text/plain");
             let markup = if plain {
                 let escaped = buffer
                     .replace('&', "&amp;")
