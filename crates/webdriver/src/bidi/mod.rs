@@ -1513,6 +1513,39 @@ fn queue_file_dialog_opened(
     }));
 }
 
+// https://w3c.github.io/webdriver-bidi/#get-the-request-data
+// The cookies in the store that the request's `Cookie` header carries.
+fn request_cookies(
+    state: &Arc<BidiState>,
+    tab: Option<TabId>,
+    url: &str,
+    headers: &[(String, String)],
+) -> Vec<Value> {
+    let names: Vec<&str> = headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("cookie"))
+        .flat_map(|(_, value)| value.split(';'))
+        .filter_map(|pair| pair.split_once('=').map(|(name, _)| name.trim()))
+        .collect();
+    if names.is_empty() {
+        return Vec::new();
+    }
+    let Ok(url) = url::Url::parse(url) else {
+        return Vec::new();
+    };
+    let user_context = tab
+        .and_then(|t| state.browser.tab(t).ok().map(|h| h.user_context().clone()))
+        .unwrap_or_else(UserContextId::default_context);
+    state
+        .browser
+        .cookie_records_in(&user_context, &url)
+        .unwrap_or_default()
+        .iter()
+        .filter(|record| names.contains(&record.name.as_str()))
+        .map(storage::bidi_cookie_json)
+        .collect()
+}
+
 fn bidi_request_data(
     request_id: NetworkRequestId,
     url: &str,
@@ -1520,13 +1553,14 @@ fn bidi_request_data(
     headers: &[(String, String)],
     is_navigation: bool,
     timestamp_ms: u64,
+    cookies: &[Value],
 ) -> Value {
     json!({
         "request": request_id.to_string(),
         "url": url,
         "method": method,
         "headers": headers_to_bidi(headers),
-        "cookies": [],
+        "cookies": cookies,
         "headersSize": headers_byte_size(headers),
         "bodySize": 0,
         "destination": if is_navigation { "document" } else { "" },
@@ -1626,7 +1660,7 @@ async fn forward_before_request_sent(state: &Arc<BidiState>, event: NetworkEvent
         "isBlocked": is_blocked,
         "navigation": nav_value(state, is_navigation, tab, frame).await,
         "redirectCount": 0,
-        "request": bidi_request_data(request_id, &url, &method, &headers, is_navigation, timestamp_ms),
+        "request": bidi_request_data(request_id, &url, &method, &headers, is_navigation, timestamp_ms, &request_cookies(state, tab, &url, &headers)),
         "timestamp": timestamp_ms,
         "initiator": { "type": "other" },
     });
@@ -1663,7 +1697,7 @@ async fn forward_auth_required(state: &Arc<BidiState>, event: NetworkEvent) {
         "isBlocked": is_blocked,
         "navigation": nav_value(state, is_navigation, tab, frame).await,
         "redirectCount": 0,
-        "request": bidi_request_data(request_id, &url, &method, &request_headers, is_navigation, timestamp_ms),
+        "request": bidi_request_data(request_id, &url, &method, &request_headers, is_navigation, timestamp_ms, &request_cookies(state, tab, &url, &request_headers)),
         "response": bidi_response_data(&url, status, &status_text, false, &headers, &mime_type, 0),
         "timestamp": timestamp_ms,
     });
@@ -1699,7 +1733,7 @@ async fn forward_network_event(state: &Arc<BidiState>, event: NetworkEvent) {
                 "isBlocked": is_blocked,
                 "navigation": nav_value(state, is_navigation, tab, frame).await,
                 "redirectCount": 0,
-                "request": bidi_request_data(request_id, &url, &method, &request_headers, is_navigation, timestamp_ms),
+                "request": bidi_request_data(request_id, &url, &method, &request_headers, is_navigation, timestamp_ms, &request_cookies(state, tab, &url, &request_headers)),
                 "response": bidi_response_data(&url, status, &status_text, from_cache, &headers, &mime_type, 0),
                 "timestamp": timestamp_ms,
             });
@@ -1733,7 +1767,7 @@ async fn forward_network_event(state: &Arc<BidiState>, event: NetworkEvent) {
                 "isBlocked": false,
                 "navigation": nav_value(state, is_navigation, tab, frame).await,
                 "redirectCount": 0,
-                "request": bidi_request_data(request_id, &url, &method, &request_headers, is_navigation, timestamp_ms),
+                "request": bidi_request_data(request_id, &url, &method, &request_headers, is_navigation, timestamp_ms, &request_cookies(state, tab, &url, &request_headers)),
                 "response": bidi_response_data(&url, status, &status_text, from_cache, &headers, &mime_type, encoded_data_length),
                 "timestamp": timestamp_ms,
             });
@@ -1758,7 +1792,7 @@ async fn forward_network_event(state: &Arc<BidiState>, event: NetworkEvent) {
                 "isBlocked": false,
                 "navigation": nav_value(state, is_navigation, tab, frame).await,
                 "redirectCount": 0,
-                "request": bidi_request_data(request_id, &url, &method, &request_headers, is_navigation, timestamp_ms),
+                "request": bidi_request_data(request_id, &url, &method, &request_headers, is_navigation, timestamp_ms, &request_cookies(state, tab, &url, &request_headers)),
                 "timestamp": timestamp_ms,
                 "errorText": error_text,
             });

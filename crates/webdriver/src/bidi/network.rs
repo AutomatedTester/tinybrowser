@@ -373,6 +373,98 @@ fn map_resolve_error(err: InterceptResolveError) -> BidiError {
     }
 }
 
+fn cookie_list(val: &Value) -> Result<&Vec<Value>, BidiError> {
+    val.as_array()
+        .ok_or_else(|| BidiError::invalid_argument("cookies must be an array"))
+}
+
+// https://w3c.github.io/webdriver-bidi/#type-network-CookieHeader
+fn parse_cookie_name_value(
+    item: &Value,
+) -> Result<(&serde_json::Map<String, Value>, String), BidiError> {
+    let obj = require_object(item, "cookie")?;
+    let name = require_str(obj, "name")?;
+    let val_obj = obj
+        .get("value")
+        .ok_or_else(|| BidiError::invalid_argument("cookie.value is required"))?;
+    let value = String::from_utf8(decode_bytes_value(val_obj)?)
+        .map_err(|_| BidiError::invalid_argument("cookie value must be UTF-8"))?;
+    Ok((obj, format!("{name}={value}")))
+}
+
+// https://w3c.github.io/webdriver-bidi/#command-network-continueRequest
+// Serializes `cookies` into one `Cookie` header value.
+fn parse_cookie_headers(val: &Value) -> Result<String, BidiError> {
+    let mut header = String::new();
+    for item in cookie_list(val)? {
+        let (_, pair) = parse_cookie_name_value(item)?;
+        if !header.is_empty() {
+            header.push(';');
+        }
+        header.push_str(&pair);
+    }
+    Ok(header)
+}
+
+// https://w3c.github.io/webdriver-bidi/#type-network-SetCookieHeader
+// https://w3c.github.io/webdriver-bidi/#serialize-set-cookie-header
+fn parse_set_cookie_headers(val: &Value) -> Result<Vec<String>, BidiError> {
+    let mut out = Vec::new();
+    for item in cookie_list(val)? {
+        let (obj, mut header) = parse_cookie_name_value(item)?;
+        let domain = optional_str(obj, "domain")?;
+        let http_only = optional_bool(obj, "httpOnly")?;
+        let expiry = optional_str(obj, "expiry")?;
+        let max_age = match obj.get("maxAge") {
+            None => None,
+            Some(v) => Some(
+                v.as_i64()
+                    .filter(|n| n.unsigned_abs() <= crate::session::MAX_SAFE_INT)
+                    .ok_or_else(|| BidiError::invalid_argument("maxAge must be an integer"))?,
+            ),
+        };
+        let path = optional_str(obj, "path")?;
+        let same_site = match optional_str(obj, "sameSite")? {
+            None => None,
+            Some(v @ ("strict" | "lax" | "none" | "default")) => Some(v),
+            Some(other) => {
+                return Err(BidiError::invalid_argument(format!(
+                    "invalid sameSite: {other}"
+                )));
+            }
+        };
+        let secure = optional_bool(obj, "secure")?;
+        if let Some(expiry) = expiry {
+            header.push_str(";Expires=");
+            header.push_str(expiry);
+        }
+        if let Some(max_age) = max_age {
+            header.push_str(";Max-Age=");
+            header.push_str(&max_age.to_string());
+        }
+        if let Some(domain) = domain {
+            header.push_str(";Domain=");
+            header.push_str(domain);
+        }
+        if let Some(path) = path {
+            header.push_str(";Path=");
+            header.push_str(path);
+        }
+        if secure == Some(true) {
+            header.push_str(";Secure");
+        }
+        if http_only == Some(true) {
+            header.push_str(";HttpOnly");
+        }
+        if let Some(same_site) = same_site {
+            header.push_str(";SameSite=");
+            header.push_str(same_site);
+        }
+        out.push(header);
+    }
+    Ok(out)
+}
+
 // https://w3c.github.io/webdriver-bidi/#command-network-continueRequest
 pub(crate) fn continue_request(state: &Arc<BidiState>, params: &Value) -> BidiResult {
     let map = require_object(params, "params")?;
@@ -392,6 +484,16 @@ pub(crate) fn continue_request(state: &Arc<BidiState>, params: &Value) -> BidiRe
         None => None,
         Some(v) => Some(decode_bytes_value(v)?),
     };
+    // A new header list replaces the request's `Cookie` header too, and
+    // `cookies` then replaces whatever `Cookie` header is left.
+    let cookie_header = match map.get("cookies") {
+        Some(v) => Some(parse_cookie_headers(v)?),
+        None => headers.as_ref().map(|list| {
+            list.iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("cookie"))
+                .map_or_else(String::new, |(_, value)| value.clone())
+        }),
+    };
     state
         .automation
         .resolve_intercept(
@@ -401,6 +503,7 @@ pub(crate) fn continue_request(state: &Arc<BidiState>, params: &Value) -> BidiRe
                 method,
                 headers,
                 body,
+                cookie_header,
             },
         )
         .map_err(map_resolve_error)?;
@@ -426,6 +529,10 @@ pub(crate) fn continue_response(state: &Arc<BidiState>, params: &Value) -> BidiR
         None => None,
         Some(v) => Some(parse_bidi_headers(v)?),
     };
+    let cookies = match map.get("cookies") {
+        None => None,
+        Some(v) => Some(parse_set_cookie_headers(v)?),
+    };
     let credentials = match map.get("credentials") {
         None => None,
         Some(v) => Some(parse_auth_credentials(v)?),
@@ -438,6 +545,7 @@ pub(crate) fn continue_response(state: &Arc<BidiState>, params: &Value) -> BidiR
                 status,
                 reason_phrase,
                 headers,
+                cookies,
                 credentials,
             },
         )
@@ -499,10 +607,18 @@ pub(crate) fn provide_response(state: &Arc<BidiState>, params: &Value) -> BidiRe
     let reason_phrase = optional_str(map, "reasonPhrase")?
         .unwrap_or("OK")
         .to_owned();
-    let headers = match map.get("headers") {
+    let mut headers = match map.get("headers") {
         None => Vec::new(),
         Some(v) => parse_bidi_headers(v)?,
     };
+    // https://w3c.github.io/webdriver-bidi/#update-the-response
+    if let Some(v) = map.get("cookies") {
+        headers.extend(
+            parse_set_cookie_headers(v)?
+                .into_iter()
+                .map(|value| ("Set-Cookie".to_owned(), value)),
+        );
+    }
     let body = match map.get("body") {
         None => Vec::new(),
         Some(v) => decode_bytes_value(v)?,
@@ -1058,6 +1174,39 @@ mod tests {
     }
 
     #[test]
+    fn cookie_headers_serialize_into_one_cookie_header() {
+        let cookies = json!([
+            { "name": "a", "value": { "type": "string", "value": "1" } },
+            { "name": "b", "value": { "type": "base64", "value": "Mg==" } },
+        ]);
+        assert_eq!(parse_cookie_headers(&cookies).expect("cookies"), "a=1;b=2");
+        assert_eq!(parse_cookie_headers(&json!([])).expect("empty"), "");
+    }
+
+    #[test]
+    fn set_cookie_headers_serialize_attributes_in_spec_order() {
+        let cookies = json!([{
+            "name": "foo",
+            "value": { "type": "string", "value": "bar" },
+            "sameSite": "lax",
+            "httpOnly": true,
+            "secure": true,
+            "path": "/p",
+            "domain": "example.test",
+            "maxAge": 60,
+            "expiry": "Tue, 01 Jan 2030 00:00:00 GMT",
+        }]);
+        assert_eq!(
+            parse_set_cookie_headers(&cookies).expect("cookies"),
+            vec![
+                "foo=bar;Expires=Tue, 01 Jan 2030 00:00:00 GMT;Max-Age=60;\
+                 Domain=example.test;Path=/p;Secure;HttpOnly;SameSite=lax"
+                    .to_owned()
+            ]
+        );
+    }
+
+    #[test]
     fn pattern_keeps_only_given_components() {
         assert_eq!(
             parse(&json!({"type": "pattern", "hostname": "example.com", "port": "8080"})).ok(),
@@ -1108,5 +1257,24 @@ mod tests {
             assert!(parse(&val).is_err(), "{val} should be rejected");
         }
         assert!(parse(&json!({"type": "pattern", "hostname": "[::1]"})).is_ok());
+    }
+
+    #[test]
+    fn set_cookie_headers_reject_invalid_fields() {
+        let base = json!({ "name": "a", "value": { "type": "string", "value": "1" } });
+        for (key, bad) in [
+            ("sameSite", json!("foo")),
+            ("sameSite", json!("")),
+            ("maxAge", json!(4.3)),
+            ("maxAge", json!("1")),
+            ("httpOnly", json!(42)),
+            ("domain", json!(false)),
+        ] {
+            let mut cookie = base.clone();
+            cookie[key] = bad;
+            assert!(parse_set_cookie_headers(&json!([cookie])).is_err(), "{key}");
+        }
+        assert!(parse_set_cookie_headers(&json!({})).is_err());
+        assert!(parse_cookie_headers(&json!([{ "name": "a" }])).is_err());
     }
 }

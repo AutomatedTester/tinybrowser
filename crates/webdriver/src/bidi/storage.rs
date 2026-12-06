@@ -159,7 +159,7 @@ fn parse_cookie_filter(val: Option<&Value>) -> Result<CookieFilter, BidiError> {
     })
 }
 
-fn bidi_cookie_json(record: &Cookie) -> Value {
+pub(crate) fn bidi_cookie_json(record: &Cookie) -> Value {
     let mut map = Map::new();
     map.insert("name".into(), json!(record.name));
     map.insert(
@@ -169,7 +169,13 @@ fn bidi_cookie_json(record: &Cookie) -> Value {
             "value": record.value,
         }),
     );
-    map.insert("domain".into(), json!(record.domain.host()));
+    // A cookie set with a Domain attribute matches subdomains too, which
+    // other user agents show with a leading dot.
+    if record.domain.is_host_only() {
+        map.insert("domain".into(), json!(record.domain.host()));
+    } else {
+        map.insert("domain".into(), json!(format!(".{}", record.domain.host())));
+    }
     map.insert("path".into(), json!(record.path));
     map.insert("size".into(), json!(record.name.len() + record.value.len()));
     map.insert("httpOnly".into(), json!(record.http_only));

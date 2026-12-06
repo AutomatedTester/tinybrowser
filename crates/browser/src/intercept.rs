@@ -420,11 +420,15 @@ pub enum InterceptDecision {
         method: Option<String>,
         headers: Option<Vec<(String, String)>>,
         body: Option<Vec<u8>>,
+        // The `Cookie` header value to send instead of the cookie store's.
+        cookie_header: Option<String>,
     },
     ContinueResponse {
         status: Option<u16>,
         reason_phrase: Option<String>,
         headers: Option<Vec<(String, String)>>,
+        // Serialized `Set-Cookie` header values.
+        cookies: Option<Vec<String>>,
         credentials: Option<AuthCredentials>,
     },
     ProvideResponse {
@@ -495,6 +499,30 @@ impl AuthPromptEligibility {
     }
 }
 
+// https://w3c.github.io/webdriver-bidi/#update-the-response
+fn with_set_cookies(
+    headers: Option<Vec<(String, String)>>,
+    cookies: Option<Vec<String>>,
+    original: &[(String, String)],
+) -> Option<Vec<(String, String)>> {
+    let Some(cookies) = cookies else {
+        return headers;
+    };
+    let mut list = headers.unwrap_or_else(|| {
+        original
+            .iter()
+            .filter(|(name, _)| !name.eq_ignore_ascii_case("set-cookie"))
+            .cloned()
+            .collect()
+    });
+    list.extend(
+        cookies
+            .into_iter()
+            .map(|value| ("Set-Cookie".to_owned(), value)),
+    );
+    Some(list)
+}
+
 pub(crate) enum BeforeRequestAction {
     Proceed,
     Continue {
@@ -502,6 +530,7 @@ pub(crate) enum BeforeRequestAction {
         method: Option<String>,
         headers: Option<Vec<(String, String)>>,
         body: Option<Vec<u8>>,
+        cookie_header: Option<String>,
     },
     ProvideResponse {
         status: u16,
@@ -601,6 +630,7 @@ fn continue_unblocked(unblocked: Vec<PendingIntercept>) {
                     method: None,
                     headers: None,
                     body: None,
+                    cookie_header: None,
                 })
             }
             InterceptPhase::ResponseStarted => {
@@ -608,6 +638,7 @@ fn continue_unblocked(unblocked: Vec<PendingIntercept>) {
                     status: None,
                     reason_phrase: None,
                     headers: None,
+                    cookies: None,
                     credentials: None,
                 })
             }
@@ -936,11 +967,13 @@ impl NetworkBroker {
                 method,
                 headers,
                 body,
+                cookie_header,
             })) => BeforeRequestAction::Continue {
                 url,
                 method,
                 headers,
                 body,
+                cookie_header,
             },
             Ok(PendingDecision::Resolved(InterceptDecision::ProvideResponse {
                 status,
@@ -1057,11 +1090,12 @@ impl NetworkBroker {
                 status,
                 reason_phrase,
                 headers,
+                cookies,
                 ..
             })) => ResponseAction::Modify {
                 status,
                 reason_phrase,
-                headers,
+                headers: with_set_cookies(headers, cookies, &resp.headers),
             },
             Ok(PendingDecision::Resolved(InterceptDecision::ProvideResponse {
                 status,
@@ -1306,6 +1340,31 @@ mod tests {
         };
         assert!(port_80.matches(&Url::parse("https://example.test:80/").expect("url")));
         assert!(!port_80.matches(&Url::parse("https://example.test:443/").expect("url")));
+    }
+
+    #[test]
+    fn set_cookies_replace_received_set_cookie_headers_unless_headers_given() {
+        let received = vec![
+            ("Content-Type".to_owned(), "text/html".to_owned()),
+            ("Set-Cookie".to_owned(), "old=1".to_owned()),
+        ];
+        let cookie = || Some(vec!["new=2;Path=/".to_owned()]);
+        assert_eq!(
+            with_set_cookies(None, cookie(), &received),
+            Some(vec![
+                ("Content-Type".to_owned(), "text/html".to_owned()),
+                ("Set-Cookie".to_owned(), "new=2;Path=/".to_owned()),
+            ])
+        );
+        let given = vec![("Set-Cookie".to_owned(), "kept=3".to_owned())];
+        assert_eq!(
+            with_set_cookies(Some(given), cookie(), &received),
+            Some(vec![
+                ("Set-Cookie".to_owned(), "kept=3".to_owned()),
+                ("Set-Cookie".to_owned(), "new=2;Path=/".to_owned()),
+            ])
+        );
+        assert_eq!(with_set_cookies(None, None, &received), None);
     }
 
     #[tokio::test]

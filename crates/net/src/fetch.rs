@@ -479,6 +479,9 @@ pub struct DialRequest {
     pub partition_key: Option<String>,
     // https://fetch.spec.whatwg.org/#concept-request-destination
     pub destination: Destination,
+    // https://w3c.github.io/webdriver-bidi/#command-network-continueRequest
+    #[serde(default)]
+    pub cookie_header: Option<String>,
 }
 
 impl DialRequest {
@@ -520,6 +523,7 @@ impl DialRequest {
             cookie_policy: crate::SameSiteCookiePolicy::All,
             partition_key: None,
             destination,
+            cookie_header: None,
         }
     }
 }
