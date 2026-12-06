@@ -60,6 +60,12 @@ impl RealmRegistry {
         (id, true)
     }
 
+    pub(crate) fn register_documents(&mut self, tab: TabId, frames: &[FrameId]) {
+        for &frame in frames {
+            let _ = self.window(tab, frame);
+        }
+    }
+
     // https://w3c.github.io/webdriver-bidi/#get-or-create-a-sandbox-realm
     pub(crate) fn sandbox(&mut self, tab: TabId, frame: FrameId, name: &str) -> (String, bool) {
         let _ = self.window(tab, frame);
@@ -204,6 +210,22 @@ pub(crate) async fn on_tab_created(state: &Arc<BidiState>, tab_id: TabId) {
     }
 }
 
+// https://w3c.github.io/webdriver-bidi/#event-script-realmDestroyed
+pub(crate) async fn register_existing(state: &Arc<BidiState>, tab: &TabHandle) {
+    let mut frames = tab.frames().await.map_or_else(
+        |_| Vec::new(),
+        |frames| frames.into_iter().map(|f| f.id).collect::<Vec<_>>(),
+    );
+    if !frames.contains(&FrameId::MAIN) {
+        frames.insert(0, FrameId::MAIN);
+    }
+    state
+        .realms
+        .lock()
+        .await
+        .register_documents(tab.id(), &frames);
+}
+
 pub(crate) async fn on_tab_closed(
     state: &Arc<BidiState>,
     tab_id: TabId,
@@ -340,6 +362,20 @@ mod tests {
             })
         );
         assert!(reg.resolve("realm-unknown").is_none());
+    }
+
+    #[test]
+    fn registered_documents_are_destroyed_with_their_tab() {
+        let tab = TabId::new(6);
+        let child = FrameId::new(2);
+        let mut reg = RealmRegistry::default();
+        reg.register_documents(tab, &[FrameId::MAIN, child]);
+        let (top, created) = reg.window(tab, FrameId::MAIN);
+        assert!(!created);
+        let (inner, created) = reg.window(tab, child);
+        assert!(!created);
+        reg.register_documents(tab, &[FrameId::MAIN, child]);
+        assert_eq!(reg.remove_tab(tab), vec![inner, top]);
     }
 
     #[test]
