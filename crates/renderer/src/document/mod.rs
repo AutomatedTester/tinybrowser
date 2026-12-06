@@ -3951,8 +3951,7 @@ impl Document {
         }
         #[cfg(not(test))]
         let _ = passes;
-        // https://drafts.csswg.org/web-animations-1/#update-animations-and-send-events — this resolve advances the animations for the document load, so the events it queues are dispatched before the load steps continue instead of waiting for the next rendering update.
-        self.send_animation_events();
+        // https://drafts.csswg.org/web-animations-1/#update-animations-and-send-events — this resolve only queues the events it creates; `update_animations_and_send_events` is the one dispatcher.
         self.note_linked_stylesheets();
         self.drain_image_settlements();
         let settled: Vec<(u64, Vec<usize>, bool)> = {
