@@ -2745,6 +2745,61 @@ impl World {
         doc.refresh_first_party();
     }
 
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-to-a-fragment
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#update-the-document-for-history-step-application
+    pub(crate) fn apply_fragment_url(
+        &mut self,
+        url: &Url,
+        force_replace: bool,
+    ) -> (String, crate::protocol::HistoryHandling) {
+        let (old_url, origin, domain, replace) = {
+            let doc = self.doc.borrow();
+            (
+                doc.document_url.as_str().to_owned(),
+                doc.origin.clone(),
+                Rc::clone(&doc.domain),
+                force_replace || doc.document_url == *url,
+            )
+        };
+        self.set_url_with_origin(url.clone(), origin);
+        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#url-and-history-update-steps
+        let handling = if replace {
+            crate::protocol::HistoryHandling::Replace
+        } else {
+            crate::protocol::HistoryHandling::Push
+        };
+        {
+            let mut doc = self.doc.borrow_mut();
+            // https://html.spec.whatwg.org/multipage/browsers.html#relaxing-the-same-origin-restriction
+            doc.domain = domain;
+            doc.history.apply(None, handling);
+        }
+        self.apply_fragment_target(url);
+        (old_url, handling)
+    }
+
+    // https://drafts.csswg.org/selectors-4/#the-target-pseudo
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#scroll-to-fragid
+    pub(crate) fn apply_fragment_target(&self, url: &Url) {
+        let Some(mut parsed) = self.main_document_mut() else {
+            return;
+        };
+        let target = url.fragment().map(|fragment| {
+            percent_encoding::percent_decode_str(fragment)
+                .decode_utf8_lossy()
+                .into_owned()
+        });
+        parsed.document.base.set_url_target(target.as_deref());
+        let Some(fragment) = url.fragment() else {
+            return;
+        };
+        parsed
+            .document
+            .base
+            .resolve_if_needed(self.runtime.animation_seconds());
+        parsed.document.base.scroll_to_fragment(fragment);
+    }
+
     // https://html.spec.whatwg.org/multipage/browsers.html#concept-origin-effective-domain
     pub(crate) fn effective_domain(&self) -> Option<String> {
         let doc = self.doc.borrow();

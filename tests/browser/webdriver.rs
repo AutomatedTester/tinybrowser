@@ -425,6 +425,37 @@ fn navigate_returns_after_load_not_after_timers() {
     assert_eq!(late["value"], json!("undefined"));
 }
 
+// https://w3c.github.io/webdriver/#navigation
+#[test]
+fn navigating_to_a_fragment_applies_before_the_command_returns() {
+    let server = spawn_page("<!doctype html><div id=target>target</div>");
+    let origin = format!("http://{}", server.address());
+    let (addr, _fixture) = start(Vec::new());
+    let id = create_session(&addr);
+    navigate(&addr, &id, &format!("{origin}/"));
+
+    let target = format!("{origin}/#target");
+    navigate(&addr, &id, &target);
+
+    let probe = request(
+        &addr,
+        "POST",
+        &format!("/session/{id}/execute/sync"),
+        Some(
+            &json!({
+                "script": "return JSON.stringify({href: location.href, target: document.querySelector(':target')?.id ?? null})",
+                "args": [],
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(
+        probe["value"],
+        json!(format!(r#"{{"href":"{target}","target":"target"}}"#)),
+        "the fragment URL and :target apply by the time navigate replies: {probe}"
+    );
+}
+
 #[test]
 fn image_load_capture_stops_at_the_document() {
     let server = TestServer::start(

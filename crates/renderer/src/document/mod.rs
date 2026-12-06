@@ -147,6 +147,11 @@ enum Task {
     DialogClose(crate::dom::tree::NodeId),
     // https://html.spec.whatwg.org/multipage/webappapis.html#notify-about-rejected-promises
     RejectionTasks(crate::task_queue::RealmId),
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#fire-a-hashchange-event
+    FragmentHashChange {
+        old_url: String,
+        url: String,
+    },
     // https://html.spec.whatwg.org/multipage/parsing.html#the-end
     DocumentEnd,
 }
@@ -1546,48 +1551,44 @@ impl Document {
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-to-a-fragment
-    pub(crate) fn queue_fragment_navigation(&self, url: Url) {
-        let world = self.world.borrow();
-        let (old_url, handling) = {
-            let mut doc = world.doc_mut();
-            let old_url = doc.document_url.as_str().to_owned();
-            // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-to-a-fragment
-            let handling = if doc.document_url == url {
-                crate::protocol::HistoryHandling::Replace
-            } else {
-                crate::protocol::HistoryHandling::Push
-            };
-            doc.document_url = url.clone();
-            // https://html.spec.whatwg.org/multipage/browsing-the-web.html#url-and-history-update-steps
-            doc.history.apply(None, handling);
-            (old_url, handling)
-        };
-        world
-            .outbox
-            .borrow_mut()
-            .push_back(crate::js::world::RealmRequest::FragmentNavigation {
-                old_url,
-                url,
-                handling,
-            });
+    pub(crate) fn navigate_fragment(&mut self, url: &Url) {
+        let (old_url, handling) = self.world.borrow_mut().apply_fragment_url(url, false);
+        self.finish_fragment_navigation(old_url, url, handling);
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#url-and-history-update-steps
+    pub(crate) fn finish_fragment_navigation(
+        &mut self,
+        old_url: String,
+        url: &Url,
+        handling: crate::protocol::HistoryHandling,
+    ) {
+        self.url = url.clone();
+        let url = url.to_string();
+        self.history_updates.push(HistoryUpdate {
+            url: url.clone(),
+            state: None,
+            handling,
+        });
+        // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-history-length
+        let length = self.world.borrow().doc().history.length;
+        self.fire_js(|js| js.restore_history(None, length).map(|_| ()));
+        self.record_event(RendererEvent::Browser(BrowserEvent::HistoryUpdated {
+            url: url.clone(),
+            state: None,
+            handling,
+        }));
+        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#fire-a-hashchange-event
+        self.tasks.push(
+            crate::task_queue::TaskSource::DomManipulation,
+            Task::FragmentHashChange { old_url, url },
+        );
     }
 
     // https://drafts.csswg.org/selectors-4/#the-target-pseudo
-    fn update_url_target(&mut self) {
-        let fragment = self.url.fragment().map(|fragment| {
-            percent_encoding::percent_decode_str(fragment)
-                .decode_utf8_lossy()
-                .into_owned()
-        });
-        let fragment = fragment.as_deref();
-        let world = self.world.borrow();
-        let Some(id) = self.document_node() else {
-            return;
-        };
-        let Some(mut parsed) = world.document_mut(id) else {
-            return;
-        };
-        parsed.document.base.set_url_target(fragment);
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#scroll-to-fragid
+    fn update_url_target(&self) {
+        self.world.borrow().apply_fragment_target(&self.url);
     }
 
     fn apply_document_url_same_origin(&mut self, url: &str) {

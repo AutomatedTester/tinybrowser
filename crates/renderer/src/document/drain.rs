@@ -210,11 +210,10 @@ impl Document {
                     self.fail_dial(fail);
                 }
             }
-            Task::DocumentEnd => {
-                self.pending_document_end = false;
-                self.fire_document_end();
-                let _ = self.check_load();
+            Task::FragmentHashChange { old_url, url } => {
+                self.fire_fragment_hash_change(&old_url, &url);
             }
+            Task::DocumentEnd => self.finish_document(),
             Task::WindowMessage(message) => self.deliver_window_message(&message),
             Task::StorageEvent(event) => self.deliver_storage_event(&event),
             Task::RemoteMessage(message) => self.deliver_remote_message(&message),
@@ -287,6 +286,19 @@ impl Document {
         self.adopt_js_work();
     }
 
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#fire-a-hashchange-event
+    fn fire_fragment_hash_change(&mut self, old_url: &str, url: &str) {
+        self.fire_js(|js| js.fire_hash_change(old_url, url));
+        self.adopt_js_work();
+    }
+
+    // https://html.spec.whatwg.org/multipage/parsing.html#the-end
+    fn finish_document(&mut self) {
+        self.pending_document_end = false;
+        self.fire_document_end();
+        let _ = self.check_load();
+    }
+
     pub(crate) fn adopt_js_work(&mut self) {
         for _ in 0..MAX_REALM_REQUESTS_PER_TURN {
             let Some(request) = self.world.borrow().pop_outbox() else {
@@ -340,7 +352,7 @@ impl Document {
                 old_url,
                 url,
                 handling,
-            } => self.apply_fragment_navigation(&old_url, &url, handling),
+            } => self.apply_fragment_navigation(old_url, &url, handling),
             RealmRequest::HistoryTraverse { delta } => {
                 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#traverse-the-history-by-a-delta
                 self.frame_traversals.push(delta);
@@ -408,30 +420,11 @@ impl Document {
 
     fn apply_fragment_navigation(
         &mut self,
-        old_url: &str,
+        old_url: String,
         url: &url::Url,
         handling: crate::protocol::HistoryHandling,
     ) {
-        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-to-a-fragment
-        self.apply_document_url_same_origin(url.as_str());
-        // https://drafts.csswg.org/selectors-4/#the-target-pseudo
-        self.update_url_target();
-        let url = url.to_string();
-        self.history_updates.push(crate::document::HistoryUpdate {
-            url: url.clone(),
-            state: None,
-            handling,
-        });
-        let length = self.world.borrow().doc().history.length;
-        self.fire_js(|js| {
-            js.restore_history(None, length)?;
-            js.fire_hash_change(old_url, &url)
-        });
-        self.record_event(RendererEvent::Browser(BrowserEvent::HistoryUpdated {
-            url,
-            state: None,
-            handling,
-        }));
+        self.finish_fragment_navigation(old_url, url, handling);
     }
 
     // https://html.spec.whatwg.org/multipage/scripting.html#execute-the-script-element

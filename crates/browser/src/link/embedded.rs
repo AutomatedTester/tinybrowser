@@ -771,13 +771,11 @@ mod tests {
                         .expect("reload load"),
                     "reload on a hashed URL loads a new document"
                 );
-                assert!(
-                    tab.document_generation(FrameId::MAIN)
-                        .await
-                        .expect("reload generation")
-                        > first,
-                    "reload remounts the document"
-                );
+                let reloaded = tab
+                    .document_generation(FrameId::MAIN)
+                    .await
+                    .expect("reload generation");
+                assert!(reloaded > first, "reload remounts the document");
                 assert_eq!(
                     tab.document_url().await.expect("reload url"),
                     "https://example.test/a#first",
@@ -810,11 +808,11 @@ mod tests {
                     tab.document_url().await.expect("fragment url"),
                     "https://example.test/a#second"
                 );
-                assert!(
+                assert_eq!(
                     tab.document_generation(FrameId::MAIN)
                         .await
-                        .expect("fragment generation")
-                        > first,
+                        .expect("fragment generation"),
+                    reloaded,
                     "a fragment navigation keeps the reloaded document"
                 );
                 browser.close().await.expect("browser closes");

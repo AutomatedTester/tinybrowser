@@ -278,20 +278,7 @@ fn navigate_to_fragment(
     url: &url::Url,
     force_replace: bool,
 ) {
-    let (old_url, handling) = {
-        let world = owner.borrow();
-        let mut doc = world.doc_mut();
-        let old_url = doc.document_url.as_str().to_owned();
-        let handling = if force_replace || doc.document_url == *url {
-            crate::protocol::HistoryHandling::Replace
-        } else {
-            crate::protocol::HistoryHandling::Push
-        };
-        doc.document_url = url.clone();
-        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#url-and-history-update-steps
-        doc.history.apply(None, handling);
-        (old_url, handling)
-    };
+    let (old_url, handling) = owner.borrow_mut().apply_fragment_url(url, force_replace);
     sync_fragment_state(ctx, caller, owner);
     owner.borrow_mut().outbox.borrow_mut().push_back(
         crate::js::world::RealmRequest::FragmentNavigation {
