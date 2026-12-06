@@ -1003,6 +1003,15 @@ fn receive_cookie(
     {
         return None;
     }
+    if !cookie_prefixes_ok(
+        &parsed.name,
+        &parsed.value,
+        secure,
+        domain.is_host_only(),
+        parsed.path.as_deref(),
+    ) {
+        return None;
+    }
     let identity = CookieKey {
         name: parsed.name.clone(),
         domain: domain.clone(),
@@ -1153,11 +1162,17 @@ fn valid_cookie(cookie: &Cookie) -> bool {
         &cookie.value,
         cookie.secure,
         cookie.domain.is_host_only(),
-        &cookie.path,
+        Some(&cookie.path),
     )
 }
 
-fn cookie_prefixes_ok(name: &str, value: &str, secure: bool, host_only: bool, path: &str) -> bool {
+fn cookie_prefixes_ok(
+    name: &str,
+    value: &str,
+    secure: bool,
+    host_only: bool,
+    path_attr: Option<&str>,
+) -> bool {
     // https://httpwg.org/http-extensions/draft-ietf-httpbis-rfc6265bis.html#name-storage-model
     if name.is_empty() {
         let lvalue = value.to_ascii_lowercase();
@@ -1167,7 +1182,7 @@ fn cookie_prefixes_ok(name: &str, value: &str, secure: bool, host_only: bool, pa
     if prefix.starts_with("__secure-") && !secure {
         return false;
     }
-    if prefix.starts_with("__host-") && !(secure && host_only && path == "/") {
+    if prefix.starts_with("__host-") && !(secure && host_only && path_attr == Some("/")) {
         return false;
     }
     true
@@ -2753,5 +2768,17 @@ mod tests {
             jar.matching_records(&CookieFilter::default(), at(NOW)),
             Vec::new()
         );
+    }
+
+    // https://httpwg.org/http-extensions/draft-ietf-httpbis-rfc6265bis.html#name-the-__host-prefix
+    #[test]
+    fn host_prefix_requires_an_explicit_root_path_attribute() {
+        let mut jar = CookieJar::default();
+        let root = url("https://example.com/");
+        let op = http(&root, at(NOW));
+        assert!(!jar.store("__Host-a=1; Secure", &op));
+        assert!(!jar.store("__Host-a=1; Secure; Path=", &op));
+        assert!(!jar.store("__Host-a=1; Secure; Path", &op));
+        assert!(jar.store("__Host-a=1; Secure; Path=/", &op));
     }
 }
