@@ -20,6 +20,8 @@ pub(crate) struct SharedRuntime {
     pub(crate) services: Arc<dyn BrowserServices>,
     pub(crate) clock: net::Clock,
     pub(crate) animation_epoch: Instant,
+    // https://drafts.csswg.org/web-animations-1/#timeline-current-time
+    animation_time: AtomicU64,
     // https://wicg.github.io/ua-client-hints/#http-ua-hints
     pub(crate) initial_identity: net::ValidIdentity,
     pub(crate) wake: Arc<Notify>,
@@ -49,6 +51,7 @@ impl SharedRuntime {
             services,
             clock,
             animation_epoch,
+            animation_time: AtomicU64::new(0.0_f64.to_bits()),
             initial_identity,
             wake,
             stop,
@@ -73,11 +76,20 @@ impl SharedRuntime {
     }
 
     // https://drafts.csswg.org/cssom-view/#scroll-an-element
+    // https://drafts.csswg.org/web-animations-1/#timeline-current-time
     pub(crate) fn animation_seconds(&self) -> f64 {
-        self.clock
+        f64::from_bits(self.animation_time.load(Ordering::Acquire))
+    }
+
+    // https://drafts.csswg.org/web-animations-1/#update-animations-and-send-events — advanced once per event loop step, since the engine has no separate rendering opportunity.
+    pub(crate) fn advance_animation_time(&self) {
+        let seconds = self
+            .clock
             .monotonic()
             .saturating_duration_since(self.animation_epoch)
-            .as_secs_f64()
+            .as_secs_f64();
+        self.animation_time
+            .store(seconds.to_bits(), Ordering::Release);
     }
 
     pub(crate) fn push_worker_request_waking(&self, request: WorkerRequest) {

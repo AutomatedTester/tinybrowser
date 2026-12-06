@@ -17,6 +17,7 @@ const SCROLL_FRAME_INTERVAL: Duration = Duration::from_millis(16);
 
 impl Document {
     pub(crate) fn drain_step(&mut self) -> bool {
+        self.world.borrow().runtime.advance_animation_time();
         self.adopt_dial_completions();
         while let Some(id) = self.due_timer() {
             self.tasks.push(TaskSource::Timer, Task::Timer(id));

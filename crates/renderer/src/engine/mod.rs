@@ -1215,6 +1215,8 @@ impl Engine {
         let world = document.world();
         let (image, passes) = {
             let world = world.borrow();
+            // https://drafts.csswg.org/web-animations-1/#update-animations-and-send-events
+            world.runtime.advance_animation_time();
             let Some(mut parsed) = world.main_document_mut() else {
                 return Err(TabError::RendererUnavailable {
                     message: "no document to render".into(),
@@ -1354,6 +1356,7 @@ impl Engine {
 
     // https://drafts.csswg.org/css-animations-1/#events
     pub(crate) fn sample_animations(&mut self) {
+        self.runtime.advance_animation_time();
         for document in self.frames.values_mut() {
             document.sample_animations();
         }
@@ -3238,6 +3241,37 @@ mod messaging_tests {
             tab: crate::protocol::TabState::default(),
             body: body.as_bytes().to_vec(),
         }
+    }
+
+    // https://drafts.csswg.org/web-animations-1/#timeline-current-time
+    #[test]
+    fn a_transition_sampled_in_the_task_that_started_it_has_not_advanced() {
+        let mut engine = engine();
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &mount(
+                    "https://example.test/",
+                    "<!doctype html><div id=box style=\"width:0px\"></div>",
+                ),
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        let sampled = engine
+            .eval_in(
+                FrameId::MAIN,
+                "const box = document.getElementById('box');\
+                 getComputedStyle(box).width;\
+                 box.style.transition = 'width 1s linear -0.5s';\
+                 box.style.width = '100px';\
+                 getComputedStyle(box).width;\
+                 const start = performance.now();\
+                 while (performance.now() - start < 30) {}\
+                 box.style.color = 'red';\
+                 getComputedStyle(box).width",
+            )
+            .expect("sample");
+        assert_eq!(sampled, "50px");
     }
 
     // https://w3c.github.io/IndexedDB/#dom-windoworworkerglobalscope-indexeddb
