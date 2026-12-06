@@ -1278,7 +1278,7 @@ impl EventTargetState {
                 EventTargetKey::Standalone(_) => false,
             };
             if erase {
-                // https://dom.spec.whatwg.org/#concept-event-listener-remove — a dispatch holding this listener must skip it.
+                // https://dom.spec.whatwg.org/#concept-event-listener-inner-invoke — a dispatch holding this listener must skip it.
                 for listener in list.iter() {
                     listener.removed.set(true);
                 }
