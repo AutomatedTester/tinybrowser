@@ -604,6 +604,8 @@ pub(crate) struct Document {
     module_fetches: ModuleFetches,
     // https://html.spec.whatwg.org/multipage/parsing.html#the-end — the deferred script list is waiting on a fetch before the remaining end steps.
     parser_end_waiting: bool,
+    // https://html.spec.whatwg.org/multipage/scripting.html#list-of-scripts-that-will-execute-when-the-document-has-finished-parsing — a module that settles synchronously must not start a second drain of the list.
+    running_deferred_scripts: bool,
     stop: Arc<crate::js::Stop>,
 }
 
@@ -630,6 +632,8 @@ enum DeferredScriptStep {
     Waiting,
     Ready(Url),
     Failed,
+    // https://html.spec.whatwg.org/multipage/scripting.html#execute-the-script-element — a parser-inserted script that is not a module (an external import map).
+    Dynamic,
     Skip,
 }
 
@@ -872,6 +876,7 @@ impl Document {
             pending_module_evals: Vec::new(),
             module_fetches: ModuleFetches::default(),
             parser_end_waiting: false,
+            running_deferred_scripts: false,
             stop: Arc::clone(&runtime.stop),
         }
     }
@@ -3232,6 +3237,13 @@ impl Document {
                     }
                 }
                 Some(crate::js::Script::Module(source)) => {
+                    // https://html.spec.whatwg.org/multipage/scripting.html#list-of-scripts-that-will-execute-when-the-document-has-finished-parsing
+                    self.world
+                        .borrow()
+                        .doc_mut()
+                        .state
+                        .deferred_parser_scripts
+                        .push(id);
                     // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element
                     self.prepare_deferred_module(id, &source);
                 }
@@ -4191,16 +4203,31 @@ impl Document {
         self.adopt_pending_frames();
     }
 
-    // https://html.spec.whatwg.org/multipage/parsing.html#the-end — a deferred script fetch settled while the list was waiting.
+    // https://html.spec.whatwg.org/multipage/parsing.html#the-end — a deferred script fetch settled while the list was waiting; the end steps run in their own task.
     fn finish_deferred_document_end(&mut self) {
-        if !self.parser_end_waiting {
+        if !self.parser_end_waiting || self.pending_document_end {
             return;
         }
-        self.advance_document_end();
+        self.pending_document_end = true;
+        self.tasks.push(
+            crate::task_queue::TaskSource::DomManipulation,
+            Task::DocumentEnd,
+        );
     }
 
     // https://html.spec.whatwg.org/multipage/scripting.html#list-of-scripts-that-will-execute-when-the-document-has-finished-parsing
     fn run_parser_deferred_scripts(&mut self) -> bool {
+        if self.running_deferred_scripts {
+            return false;
+        }
+        self.running_deferred_scripts = true;
+        let finished = self.run_parser_deferred_scripts_inner();
+        self.running_deferred_scripts = false;
+        finished
+    }
+
+    // https://html.spec.whatwg.org/multipage/scripting.html#list-of-scripts-that-will-execute-when-the-document-has-finished-parsing
+    fn run_parser_deferred_scripts_inner(&mut self) -> bool {
         loop {
             let Some(element) = self
                 .world
@@ -4220,11 +4247,19 @@ impl Document {
                         self.pop_deferred_parser_script();
                         continue;
                     }
+                    DeferredScriptStep::Dynamic => {
+                        self.pop_deferred_parser_script();
+                        let run = crate::js::dynamic_script_run_mode(&self.world.borrow(), element);
+                        self.queue_dynamic_script(element, run, None);
+                        continue;
+                    }
                     DeferredScriptStep::Ready(name) => {
                         self.deferred_modules
                             .retain(|module| module.element() != element);
                         self.pop_deferred_parser_script();
-                        self.eval_deferred_module(element, &name);
+                        if self.element_in_document(element) {
+                            self.eval_deferred_module(element, &name);
+                        }
                         continue;
                     }
                     DeferredScriptStep::Failed => {
@@ -4287,7 +4322,7 @@ impl Document {
         let Some(crate::js::Script::Module(source)) =
             crate::js::script_at(&self.world.borrow(), element)
         else {
-            return DeferredScriptStep::Skip;
+            return DeferredScriptStep::Dynamic;
         };
         let started = self
             .world
@@ -5321,6 +5356,126 @@ mod tests {
             "DOMContentLoaded fires after the deferred list drains"
         );
         assert_eq!(eval(&mut engine, "window.__load"), "yes");
+    }
+
+    #[test]
+    fn a_module_that_settles_during_the_deferred_list_does_not_drain_it_twice() {
+        use crate::test_services::HeldScripts;
+        let scripts = Arc::new(HeldScripts::new(&[(
+            "https://example.test/first.js",
+            "window.__order.push('first');",
+        )]));
+        let mut engine = Engine::new(
+            Arc::new(NullServices::holding_scripts(Arc::clone(&scripts))),
+            Arc::new(crate::js::Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+        );
+        let head = ResponseHead::local(
+            "https://example.test/page".parse().expect("URL"),
+            Some("text/html; charset=utf-8".to_owned()),
+            None,
+        );
+        engine
+            .open_body(FrameId::MAIN, &head, &TabState::default())
+            .expect("open body");
+        engine
+            .write_body(
+                FrameId::MAIN,
+                b"<!doctype html><script>window.__order = [];\
+                  addEventListener('DOMContentLoaded', () => {\
+                    window.__dcl = window.__order.join(',');\
+                  });</script>\
+                  <script type=\"module\" src=\"first.js\"></script>\
+                  <script type=\"module\" src=\"data:text/javascript,window.__order.push('second')\"></script>",
+            )
+            .expect("body");
+        engine.end_body(FrameId::MAIN).expect("end body");
+        let _ = engine.drain_ready();
+        assert_eq!(
+            eval(&mut engine, "window.__order.join(',')"),
+            "",
+            "the held external module holds the whole deferred list"
+        );
+        scripts.release();
+        let _ = engine.drain_ready();
+        assert_eq!(
+            eval(&mut engine, "window.__order.join(',')"),
+            "first,second",
+            "a data module that settles inside the list must run once, in order"
+        );
+        assert_eq!(
+            eval(&mut engine, "window.__dcl"),
+            "first,second",
+            "DOMContentLoaded fires once after the list drains"
+        );
+    }
+
+    #[test]
+    fn a_parser_inserted_external_import_map_fires_an_error_event() {
+        let mut engine = Engine::new(
+            Arc::new(NullServices::default()),
+            Arc::new(crate::js::Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+        );
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &Mount {
+                    head: ResponseHead::local(
+                        "https://example.test/import-map".parse().expect("URL"),
+                        Some("text/html".into()),
+                        None,
+                    ),
+                    tab: TabState::default(),
+                    body: b"<!doctype html>\
+                            <script type=\"importmap\" src=\"data:text/javascript,{}\" \
+                                    onerror=\"window.__importMapError = true\"></script>"
+                        .to_vec(),
+                },
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        assert_eq!(
+            eval(&mut engine, "window.__importMapError ?? false"),
+            "true",
+            "a parser-inserted external import map is never fetched and fires an error event"
+        );
+    }
+
+    #[test]
+    fn a_module_script_in_an_xml_document_is_evaluated_at_the_end() {
+        let mut engine = Engine::new(
+            Arc::new(NullServices::default()),
+            Arc::new(crate::js::Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+        );
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &Mount {
+                    head: ResponseHead::local(
+                        "https://example.test/module.xhtml".parse().expect("URL"),
+                        Some("application/xhtml+xml".into()),
+                        None,
+                    ),
+                    tab: TabState::default(),
+                    body: b"<!DOCTYPE html>\
+                            <html xmlns=\"http://www.w3.org/1999/xhtml\"><body>\
+                            <script type=\"module\">window.__xmlModule = true;</script>\
+                            </body></html>"
+                        .to_vec(),
+                },
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        assert_eq!(
+            eval(&mut engine, "window.__xmlModule ?? false"),
+            "true",
+            "an XML document's module script joins the deferred list and runs at the end"
+        );
     }
 
     #[test]
