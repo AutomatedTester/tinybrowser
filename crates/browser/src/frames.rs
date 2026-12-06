@@ -26,6 +26,8 @@ struct FrameEntry {
     url: String,
     name: Option<ContextName>,
     order: u64,
+    // https://wicg.github.io/private-network-access/#integration-with-html
+    space: Option<net::AddressSpace>,
 }
 
 #[derive(Default)]
@@ -34,6 +36,8 @@ pub(crate) struct FrameTree {
     main_csp: SandboxFlags,
     main_origin: Option<url::Origin>,
     main_url: String,
+    // https://wicg.github.io/private-network-access/#integration-with-html
+    main_space: net::AddressSpace,
     next_order: u64,
     children: HashMap<FrameId, FrameEntry>,
 }
@@ -45,6 +49,45 @@ impl FrameTree {
 
     pub(crate) fn set_main_url(&mut self, url: String) {
         self.main_url = url;
+    }
+
+    // https://wicg.github.io/private-network-access/#integration-with-html
+    pub(crate) fn set_main_address_space(&mut self, space: net::AddressSpace) {
+        self.main_space = space;
+    }
+
+    // https://wicg.github.io/private-network-access/#integration-with-html
+    pub(crate) fn address_space(&self, frame: FrameId) -> Option<net::AddressSpace> {
+        let mut current = frame;
+        for _ in 0..=self.children.len() {
+            if current == FrameId::MAIN {
+                return Some(self.main_space);
+            }
+            let entry = self.children.get(&current)?;
+            if let Some(space) = entry.space {
+                return Some(space);
+            }
+            current = entry.parent;
+        }
+        None
+    }
+
+    // https://wicg.github.io/private-network-access/#integration-with-fetch
+    pub(crate) fn address_space_for(&self, initiator: &url::Origin) -> net::AddressSpace {
+        let mut spaces = Vec::new();
+        if !initiator.is_tuple() || self.main_origin.as_ref() == Some(initiator) {
+            spaces.push(self.main_space);
+        }
+        for (&frame, entry) in &self.children {
+            let matches = !initiator.is_tuple() || entry.origin.as_ref() == Some(initiator);
+            if matches && let Some(space) = self.address_space(frame) {
+                spaces.push(space);
+            }
+        }
+        spaces
+            .into_iter()
+            .max()
+            .unwrap_or(net::AddressSpace::Public)
     }
 
     pub(crate) fn set_child_url(&mut self, frame: FrameId, url: String) {
@@ -175,6 +218,7 @@ impl FrameTree {
                 url: "about:blank".to_owned(),
                 name: None,
                 order,
+                space: None,
             },
         );
         true
@@ -187,13 +231,20 @@ impl FrameTree {
         self.children.get(&frame).map(|entry| entry.active)
     }
 
-    pub(crate) fn commit_child(&mut self, frame: FrameId, url: &Url, csp: SandboxFlags) {
+    pub(crate) fn commit_child(
+        &mut self,
+        frame: FrameId,
+        url: &Url,
+        csp: SandboxFlags,
+        space: net::AddressSpace,
+    ) {
         if frame == FrameId::MAIN {
             return;
         }
         if let Some(entry) = self.children.get_mut(&frame) {
             entry.active = entry.creation.union(csp);
             entry.url = url.to_string();
+            entry.space = Some(space);
             if entry.active.origin_is_opaque() {
                 entry.origin = Some(url::Origin::new_opaque());
                 entry.site = None;

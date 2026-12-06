@@ -29,7 +29,7 @@ pub use cookies::{
 pub use csp::{RedirectGate, integrity_verifies};
 pub use error::{NetError, TimeoutKind, TransportError};
 pub use fetch::{
-    BodyDelivery, CorsMode, CorsRequest, Destination, DialFailure, DialKind,
+    AddressSpace, BodyDelivery, CorsMode, CorsRequest, Destination, DialFailure, DialKind,
     DialOutcome, DialRequest, FrameId, MAX_RESPONSE_BODY_BYTES, Navigation, ReferrerRequest,
     RequestCache, RequestPolicy, ResponseBody, SandboxFlag, SandboxFlags, SerializedOrigin,
     StreamId, cross_origin_credentials,

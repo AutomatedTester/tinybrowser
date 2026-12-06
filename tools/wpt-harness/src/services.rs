@@ -9,8 +9,8 @@ use std::time::Instant;
 use bytes::Bytes;
 use dial::cache::NO_PARTITION;
 use dial::{
-    CacheDecision, DialHead, HttpCache, dial_failure, outbound_request, refused_redirect,
-    watch_redirects,
+    CacheDecision, DialHead, HttpCache, Initiator, dial_failure, outbound_request,
+    refused_redirect, watch_redirects,
 };
 use http_body_util::BodyExt;
 use net::{NetError, TransportError, WireRequest, WireResponse};
@@ -538,6 +538,7 @@ impl net::Transport for FrameTransport {
                 headers: mapped,
                 body,
                 http2: false,
+                address_space: net::AddressSpace::Public,
             })
         })
     }
@@ -693,8 +694,15 @@ fn fetch_inner(
         .to_url()
         .map_or_else(|| net::about_blank().origin(), |url| url.origin());
     let sheets = HashMap::new();
-    let mut outbound =
-        outbound_request(request, &initiator, Instant::now() + DIAL_DEADLINE, &sheets)?;
+    let mut outbound = outbound_request(
+        request,
+        Initiator {
+            origin: &initiator,
+            space: net::AddressSpace::Local,
+        },
+        Instant::now() + DIAL_DEADLINE,
+        &sheets,
+    )?;
     // https://www.rfc-editor.org/rfc/rfc9111#section-4.1
     let sent = dial::sent_headers(&outbound);
     let (stored, validators) = match cache.read(request, &sent, &initiator, NO_PARTITION)? {

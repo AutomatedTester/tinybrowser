@@ -53,6 +53,7 @@ pub fn refused_redirect(blocked: &Mutex<Option<Url>>) -> Option<DialOutcome> {
         redirect_count: 0,
         cookies_stored: false,
         referrer: None,
+        address_space: net::AddressSpace::Public,
     })
 }
 
@@ -83,6 +84,8 @@ pub struct DialHead {
     redirect_count: u32,
     referrer: Option<Url>,
     cookies_stored: bool,
+    // https://wicg.github.io/private-network-access/#ip-address-space
+    address_space: net::AddressSpace,
     // https://fetch.spec.whatwg.org/#concept-filtered-response-opaque
     null_body: bool,
 }
@@ -102,6 +105,7 @@ impl DialHead {
             redirect_count: response.redirect_count(),
             referrer: response.referrer().cloned(),
             cookies_stored: response.cookies_stored(),
+            address_space: response.address_space(),
             null_body: false,
         }
     }
@@ -131,6 +135,7 @@ impl DialHead {
             },
             referrer: response.referrer().cloned(),
             cookies_stored: response.cookies_stored(),
+            address_space: response.address_space(),
             null_body: filtered.response_type().is_opaque(),
         }
     }
@@ -147,6 +152,12 @@ impl DialHead {
     #[must_use]
     pub fn null_body(&self) -> bool {
         self.null_body
+    }
+
+    // https://wicg.github.io/private-network-access/#ip-address-space
+    #[must_use]
+    pub fn address_space(&self) -> net::AddressSpace {
+        self.address_space
     }
 
     #[must_use]
@@ -193,13 +204,21 @@ impl DialHead {
             redirect_count: self.redirect_count,
             cookies_stored: self.cookies_stored,
             referrer: self.referrer,
+            address_space: self.address_space,
         }
     }
 }
 
+// https://wicg.github.io/private-network-access/#integration-with-fetch
+#[derive(Clone, Copy)]
+pub struct Initiator<'a> {
+    pub origin: &'a url::Origin,
+    pub space: net::AddressSpace,
+}
+
 pub fn outbound_request<S: BuildHasher>(
     request: &DialRequest,
-    initiator: &url::Origin,
+    initiator: Initiator<'_>,
     deadline: Instant,
     sheets: &HashMap<url::Origin, HashSet<Url, S>, S>,
 ) -> Result<Request, DialFailure> {
@@ -219,7 +238,7 @@ pub fn outbound_request<S: BuildHasher>(
     }
     let mut outbound = Request::new(request.method.clone(), url);
     // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks
-    outbound.cors = cors.with_origin(initiator.clone());
+    outbound.cors = cors.with_origin(initiator.origin.clone());
     if let Some(content_type) = &request.content_type {
         let content_type = isomorphic_encode(content_type).ok_or(DialFailure::Connect)?;
         // https://fetch.spec.whatwg.org/#dom-request
@@ -277,18 +296,19 @@ pub fn outbound_request<S: BuildHasher>(
         outbound.body = Some(request.body.clone());
     }
     outbound.destination = destination;
-    outbound.initiator = Some(initiator.clone());
+    outbound.initiator_space = initiator.space;
+    outbound.initiator = Some(initiator.origin.clone());
     outbound.deadline = Some(deadline);
     // https://fetch.spec.whatwg.org/#concept-request-referrer
     // https://w3c.github.io/webappsec-referrer-policy/#integration-with-css
     outbound.referrer = match &request.referrer {
-        ReferrerRequest::Client { url } if url.origin() == *initiator => {
+        ReferrerRequest::Client { url } if url.origin() == *initiator.origin => {
             net::Referrer::Client(net::ReferrerClient {
-                origin: initiator.clone(),
+                origin: initiator.origin.clone(),
                 url: url.clone(),
             })
         }
-        ReferrerRequest::Url(url) if referrer_authorized(url, initiator, sheets) => {
+        ReferrerRequest::Url(url) if referrer_authorized(url, initiator.origin, sheets) => {
             net::Referrer::Url(url.clone())
         }
         ReferrerRequest::NoReferrer | ReferrerRequest::Client { .. } | ReferrerRequest::Url(_) => {

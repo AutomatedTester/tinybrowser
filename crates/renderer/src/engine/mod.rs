@@ -3316,6 +3316,7 @@ mod messaging_tests {
                 Url::parse(url).expect("mount URL"),
                 Some("text/html".to_owned()),
                 &headers,
+                net::AddressSpace::Public,
             ),
             tab: crate::protocol::TabState::default(),
             body: body.as_bytes().to_vec(),

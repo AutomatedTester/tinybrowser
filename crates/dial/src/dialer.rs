@@ -14,7 +14,8 @@ use url::Url;
 use crate::body::{BodyEvent, BodyReader};
 use crate::cache::{CacheDecision, HttpCache, Validators};
 use crate::{
-    DialHead, dial_failure, outbound_request, refused_redirect, sent_headers, watch_redirects,
+    DialHead, Initiator, dial_failure, outbound_request, refused_redirect, sent_headers,
+    watch_redirects,
 };
 
 pub trait Admission: Send + Sync {
@@ -119,7 +120,7 @@ impl Dialer {
     pub async fn dial<A, S>(
         &self,
         request: &DialRequest,
-        initiator: &url::Origin,
+        initiator: Initiator<'_>,
         partition: u64,
         overrides: net::RequestOverrides,
         admission: &A,
@@ -138,7 +139,7 @@ impl Dialer {
     async fn dial_unfiltered<A, S>(
         &self,
         request: &DialRequest,
-        initiator: &url::Origin,
+        initiator: Initiator<'_>,
         partition: u64,
         overrides: net::RequestOverrides,
         admission: &A,
@@ -157,18 +158,12 @@ impl Dialer {
         if let Some(cookie) = self.agent.outbound_cookie_header(&outbound) {
             sent.push(("cookie".to_owned(), cookie));
         }
-        let (stored, validators) = match self.cache.read(request, &sent, initiator, partition)? {
-            CacheDecision::Hit(hit) => return Ok(hit),
-            CacheDecision::Miss {
-                stored, validators, ..
-            } => (stored, validators),
-        };
         let result = match self
-            .send_head(
+            .fetch_head(
                 request,
-                initiator,
-                stored.as_ref(),
-                &validators,
+                &sent,
+                initiator.origin,
+                partition,
                 outbound,
                 admission,
             )
@@ -176,7 +171,7 @@ impl Dialer {
         {
             HeadResult::Done(outcome) => {
                 self.cache
-                    .remember(request, &sent, initiator, partition, &outcome);
+                    .remember(request, &sent, initiator.origin, partition, &outcome);
                 Ok(*outcome)
             }
             HeadResult::Response { response, permit } => {
@@ -184,7 +179,7 @@ impl Dialer {
                     match sink.start_stream(StreamInput {
                         request,
                         sent: &sent,
-                        initiator,
+                        initiator: initiator.origin,
                         partition,
                         response,
                         permit,
@@ -193,21 +188,65 @@ impl Dialer {
                         StreamStart::Streamed(outcome) => Ok(*outcome),
                         StreamStart::Buffer { response, permit } => {
                             self.buffer_response(
-                                request, &sent, initiator, partition, *response, permit,
+                                request,
+                                &sent,
+                                initiator.origin,
+                                partition,
+                                *response,
+                                permit,
                             )
                             .await
                         }
                     }
                 } else {
-                    self.buffer_response(request, &sent, initiator, partition, *response, permit)
-                        .await
+                    self.buffer_response(
+                        request,
+                        &sent,
+                        initiator.origin,
+                        partition,
+                        *response,
+                        permit,
+                    )
+                    .await
                 }
             }
         };
         if let Ok(outcome) = &result {
-            self.remember_sheet(request, initiator, outcome.status, &outcome.final_url);
+            self.remember_sheet(
+                request,
+                initiator.origin,
+                outcome.status,
+                &outcome.final_url,
+            );
         }
         result
+    }
+
+    async fn fetch_head<A: Admission>(
+        &self,
+        request: &DialRequest,
+        sent: &[(String, String)],
+        initiator: &url::Origin,
+        partition: u64,
+        outbound: Request,
+        admission: &A,
+    ) -> Result<HeadResult<A::Permit>, DialFailure> {
+        // https://www.rfc-editor.org/rfc/rfc9111#section-4.1
+        let (stored, validators) = match self.cache.read(request, sent, initiator, partition)? {
+            CacheDecision::Hit(hit) => return Ok(HeadResult::Done(Box::new(hit))),
+            CacheDecision::Miss {
+                stored, validators, ..
+            } => (stored, validators),
+        };
+        self.send_head(
+            request,
+            initiator,
+            stored.as_ref(),
+            &validators,
+            outbound,
+            admission,
+        )
+        .await
     }
 
     async fn send_head<A: Admission>(
@@ -310,7 +349,7 @@ impl Dialer {
     fn build_outbound(
         &self,
         request: &DialRequest,
-        initiator: &url::Origin,
+        initiator: Initiator<'_>,
         deadline: Instant,
     ) -> Result<Request, DialFailure> {
         let sheets = self
@@ -415,6 +454,7 @@ mod tests {
                     headers,
                     body: buffered_body(Bytes::from_static(b"body{}")),
                     http2: false,
+                    address_space: net::AddressSpace::Public,
                 })
             })
         }
@@ -563,6 +603,10 @@ mod tests {
         let agent = Agent::with_transport(options, Arc::clone(&transport) as Arc<dyn Transport>);
         let dialer = Dialer::new(agent, cache);
         let origin = Url::parse("https://page.test/").unwrap().origin();
+        let initiator = Initiator {
+            origin: &origin,
+            space: net::AddressSpace::Public,
+        };
         let overrides = net::RequestOverrides {
             identity: None,
             extra_headers: net::RequestOverrides::parse_extra_headers(&[(
@@ -586,7 +630,7 @@ mod tests {
         let first = dialer
             .dial(
                 &fetch_req,
-                &origin,
+                initiator,
                 1,
                 overrides.clone(),
                 &Unlimited,
@@ -601,7 +645,7 @@ mod tests {
         let cached = dialer
             .dial(
                 &fetch_req,
-                &origin,
+                initiator,
                 1,
                 overrides.clone(),
                 &Unlimited,
@@ -624,7 +668,7 @@ mod tests {
         let _sheet = dialer
             .dial(
                 &sheet_req,
-                &origin,
+                initiator,
                 1,
                 overrides.clone(),
                 &Unlimited,
@@ -639,7 +683,14 @@ mod tests {
             ReferrerRequest::Url(Url::parse("https://cdn.test/style.css").unwrap()),
         );
         let _font = dialer
-            .dial(&font_req, &origin, 1, overrides, &Unlimited, &BufferedOnly)
+            .dial(
+                &font_req,
+                initiator,
+                1,
+                overrides,
+                &Unlimited,
+                &BufferedOnly,
+            )
             .await
             .expect("font dial");
         assert_eq!(
@@ -666,9 +717,16 @@ mod tests {
             user_activated: true,
         };
         navigation.partition_key = net::site(&idp);
-        let outbound =
-            crate::outbound_request(&navigation, &rp_origin, Instant::now(), &HashMap::new())
-                .expect("navigation request");
+        let outbound = crate::outbound_request(
+            &navigation,
+            Initiator {
+                origin: &rp_origin,
+                space: net::AddressSpace::Public,
+            },
+            Instant::now(),
+            &HashMap::new(),
+        )
+        .expect("navigation request");
         assert!(outbound.destination.is_top_level_navigation());
         assert!(
             outbound.headers.get("sec-fetch-user").is_some(),
@@ -683,9 +741,16 @@ mod tests {
         let mut nested = DialRequest::new(RequestPolicy::FrameLoad, &idp, &rp_origin);
         nested.frame = Some(net::FrameId::new(2));
         nested.partition_key = net::site(&rp);
-        let outbound =
-            crate::outbound_request(&nested, &rp_origin, Instant::now(), &HashMap::new())
-                .expect("iframe request");
+        let outbound = crate::outbound_request(
+            &nested,
+            Initiator {
+                origin: &rp_origin,
+                space: net::AddressSpace::Public,
+            },
+            Instant::now(),
+            &HashMap::new(),
+        )
+        .expect("iframe request");
         assert!(!outbound.destination.is_top_level_navigation());
         assert!(
             outbound.headers.get("sec-fetch-user").is_none(),

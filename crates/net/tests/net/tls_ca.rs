@@ -3,7 +3,9 @@ use std::net::TcpListener;
 use std::time::Duration;
 
 use native_tls::{Identity, TlsAcceptor};
-use net::{Agent, AgentOptions, Method, NetError, Request, TransportError, TrustedCa};
+use net::{Agent, AgentOptions, Method, NetError, TransportError, TrustedCa};
+
+use super::common::loopback_request;
 
 const TLS_CERT_PEM: &str =
     include_str!("../../../../tests/fixtures/tls/loopback-127.0.0.1.crt.pem");
@@ -43,8 +45,8 @@ fn https_server(responses: usize) -> (url::Url, std::thread::JoinHandle<()>) {
     )
 }
 
-fn navigation(url: &url::Url) -> Request {
-    let mut request = Request::new(Method::GET, url.clone());
+fn navigation(url: &url::Url) -> net::Request {
+    let mut request = loopback_request(Method::GET, url.clone());
     request.cors = net::cors::CorsSettings {
         mode: net::cors::RequestMode::Navigate,
         credentials: net::cors::CredentialsMode::Include,

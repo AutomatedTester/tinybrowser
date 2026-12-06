@@ -445,6 +445,8 @@ pub struct PolicyContainer {
     pub cross_origin_embedder_policy: CrossOriginEmbedderPolicy,
     // https://html.spec.whatwg.org/multipage/webappapis.html#concept-settings-object-cross-origin-isolated-capability
     pub cross_origin_isolated: bool,
+    // https://wicg.github.io/private-network-access/#ip-address-space
+    pub address_space: net::AddressSpace,
 }
 
 // https://drafts.csswg.org/cssom-view/#dom-window-devicepixelratio
@@ -573,6 +575,7 @@ impl ResponseSource {
             cross_origin_opener_policy: CrossOriginOpenerPolicy::UnsafeNone,
             cross_origin_embedder_policy: CrossOriginEmbedderPolicy::UnsafeNone,
             cross_origin_isolated: false,
+            address_space: net::AddressSpace::Public,
         };
         match self {
             Self::Http(head) => &head.policy,
@@ -649,6 +652,7 @@ impl ResponseHead {
         final_url: Url,
         content_type: Option<String>,
         headers: &[(String, String)],
+        address_space: net::AddressSpace,
     ) -> Self {
         Self {
             url: final_url,
@@ -682,6 +686,7 @@ impl ResponseHead {
                         cross_origin_embedder_policy: cross_origin_embedder_policy(headers),
                         // https://html.spec.whatwg.org/multipage/webappapis.html#concept-settings-object-cross-origin-isolated-capability
                         cross_origin_isolated: false,
+                        address_space,
                     }
                 },
                 reporting_endpoints: net::combined_header_in(headers, "reporting-endpoints"),
@@ -1657,6 +1662,19 @@ mod response_head_tests {
         assert_eq!(inherited.source.policy().referrer_policy, None);
     }
 
+    // https://wicg.github.io/private-network-access/#ip-address-space
+    #[test]
+    fn an_http_head_carries_the_serving_address_space() {
+        let head = ResponseHead::http(
+            200,
+            url("http://intranet.test/"),
+            Some("text/html".to_owned()),
+            &[],
+            net::AddressSpace::Local,
+        );
+        assert_eq!(head.source.policy().address_space, net::AddressSpace::Local);
+    }
+
     #[test]
     fn an_http_head_derives_its_policy_from_the_headers() {
         let headers = vec![
@@ -1673,6 +1691,7 @@ mod response_head_tests {
             url("https://example.test/"),
             Some("text/html".to_owned()),
             &headers,
+            net::AddressSpace::Public,
         );
         assert_eq!(head.source.status(), 204);
         assert!(head.source.is_http());

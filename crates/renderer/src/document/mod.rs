@@ -3755,6 +3755,7 @@ impl Document {
             url.clone(),
             outcome.content_type.clone(),
             &outcome.headers,
+            outcome.address_space,
         );
         let policy = &head.source.policy().csp;
         self.set_reporting_endpoints(head.source.reporting_endpoints());

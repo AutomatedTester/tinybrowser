@@ -8,6 +8,14 @@ use std::time::{Duration, Instant};
 
 const PEER_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
+// https://wicg.github.io/private-network-access/#ip-address-space
+#[must_use]
+pub fn loopback_request(method: net::Method, url: url::Url) -> net::Request {
+    let mut request = net::Request::new(method, url);
+    request.initiator_space = net::AddressSpace::Local;
+    request
+}
+
 #[derive(Clone, Debug)]
 pub struct RecordedRequest {
     pub method: String,

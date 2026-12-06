@@ -162,6 +162,7 @@ impl Document {
                                 redirect_count: 0,
                                 cookies_stored: false,
                                 referrer: None,
+                                address_space: net::AddressSpace::Public,
                             },
                         });
                     } else {
