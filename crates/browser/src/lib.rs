@@ -42,9 +42,9 @@ pub use context::{DEFAULT_USER_CONTEXT, InitScriptId, UserContextId, UserContext
 pub use frames::FrameInfo;
 pub use history::{EntryId, HistoryEntry, HistorySnapshot, ImportedHistoryEntry};
 pub use intercept::{
-    InterceptDecision, InterceptId, InterceptPhase, InterceptResolveError, InterceptRule,
-    InterceptScope, NetworkBroker, NetworkEvent, NetworkRequestId, UrlPattern, now_millis,
-    wildcard_matches,
+    AuthAction, AuthChallenge, AuthCredentials, InterceptDecision, InterceptId, InterceptPhase,
+    InterceptResolveError, InterceptRule, InterceptScope, NetworkBroker, NetworkEvent,
+    NetworkRequestId, UrlPattern, extract_auth_challenges, now_millis, wildcard_matches,
 };
 pub use link::embedded::EmbeddedCarrier;
 #[cfg(not(target_family = "wasm"))]
