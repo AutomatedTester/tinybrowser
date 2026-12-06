@@ -67,6 +67,11 @@ impl SharedRuntime {
         self.clock.monotonic()
     }
 
+    // https://w3c.github.io/hr-time/#dfn-time-origin
+    pub(crate) fn wall_millis(&self) -> f64 {
+        wall_millis(&self.clock)
+    }
+
     // https://drafts.csswg.org/cssom-view/#scroll-an-element
     pub(crate) fn animation_seconds(&self) -> f64 {
         self.clock
@@ -100,6 +105,23 @@ impl SharedRuntime {
     pub(crate) fn has_worker_requests(&self) -> bool {
         self.pending_worker_requests.load(Ordering::Acquire) > 0
     }
+}
+
+// https://w3c.github.io/hr-time/#dfn-time-origin
+pub(crate) fn wall_millis(clock: &net::Clock) -> f64 {
+    clock
+        .now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |elapsed| elapsed.as_secs_f64() * 1000.0)
+}
+
+// https://tc39.es/ecma262/#sec-date.now
+pub(crate) fn date_now_millis(clock: &net::Clock) -> i64 {
+    let elapsed = clock
+        .now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
 }
 
 #[derive(Clone)]

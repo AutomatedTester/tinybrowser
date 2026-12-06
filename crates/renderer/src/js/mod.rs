@@ -397,13 +397,13 @@ impl JsRuntimeHandle {
         time_zone::write_time_zone(&self.time_zone, zone);
     }
 
-    fn set_limits(&self, worker: bool) {
+    fn set_limits(&self, worker: bool, clock: &net::Clock) {
         if let Some(shared) = self.shared() {
-            shared.set_limits(worker);
+            shared.set_limits(worker, clock);
         }
     }
 
-    fn get(&self) -> Result<Runtime, JsError> {
+    fn get(&self, clock: &net::Clock) -> Result<Runtime, JsError> {
         let owner = self
             .slot
             .upgrade()
@@ -416,7 +416,7 @@ impl JsRuntimeHandle {
                 .ok_or_else(|| JsError::Engine("renderer JS runtime has been released".into()))?,
             time_zone: Arc::clone(&self.time_zone),
         }
-        .get()
+        .get(clock)
         .cloned()
     }
 }
@@ -449,7 +449,7 @@ impl SharedJsRuntime {
     }
 
     // https://tc39.es/ecma262/#sec-agents
-    pub(crate) fn set_limits(&self, worker: bool) {
+    pub(crate) fn set_limits(&self, worker: bool, clock: &net::Clock) {
         let limits = if worker {
             (MAX_WORKER_RUNTIME_MEMORY, MAX_RUNTIME_STACK)
         } else {
@@ -458,16 +458,22 @@ impl SharedJsRuntime {
         if self.limits.get() == Some(limits) {
             return;
         }
-        if let Ok(runtime) = self.get() {
+        if let Ok(runtime) = self.get(clock) {
             runtime.set_memory_limit(limits.0);
             runtime.set_max_stack_size(limits.1);
             self.limits.set(Some(limits));
         }
     }
 
-    pub(crate) fn get(&self) -> Result<&Runtime, JsError> {
+    pub(crate) fn get(&self, clock: &net::Clock) -> Result<&Runtime, JsError> {
         let slot = self.slot.get_or_init(|| {
             let runtime = Runtime::new().map_err(|err| err.to_string().into_boxed_str())?;
+            // https://tc39.es/ecma262/#sec-date.now
+            // https://w3c.github.io/hr-time/#dfn-time-origin
+            let date_clock = clock.clone();
+            runtime.set_date_now_handler(Some(Box::new(move || {
+                runtime::date_now_millis(&date_clock)
+            })));
             // https://tc39.es/ecma262/#sec-local-time-zone-adjustment
             let zone = Arc::clone(&self.time_zone);
             runtime.set_time_zone_offset_handler(Some(Box::new(move |epoch_ms| {
@@ -672,8 +678,9 @@ impl JsRealm {
         terminate: Option<Arc<AtomicBool>>,
         worker: bool,
     ) -> Result<Self, JsError> {
-        shared.set_limits(worker);
-        let runtime = shared.get()?;
+        let clock = world.borrow().runtime.clock.clone();
+        shared.set_limits(worker, &clock);
+        let runtime = shared.get(&clock)?;
         let context = Context::full(&runtime)?;
         let turn_deadline = Rc::clone(&world.borrow().runtime.turn_deadline);
         let host = Self {

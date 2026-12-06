@@ -3195,6 +3195,16 @@ mod realm_tests {
             "true",
             "constructing a Date reads the same clock"
         );
+        assert_eq!(
+            eval("Date.prototype.constructor === Date"),
+            "true",
+            "Date stays the native constructor"
+        );
+        assert_eq!(
+            eval("Date.now.name"),
+            "now",
+            "Date.now stays the native method"
+        );
         drop(realm);
         drop(shared);
     }

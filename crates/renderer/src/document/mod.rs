@@ -530,6 +530,8 @@ pub(crate) struct Document {
     // https://w3c.github.io/webappsec-referrer-policy/#integration-with-css
     style_policies: HashMap<String, net::ReferrerPolicy>,
     frame: FrameId,
+    // https://w3c.github.io/hr-time/#dfn-time-origin
+    nav_start: Option<std::time::Instant>,
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#resetBCName
     committed: bool,
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#resetBCName
@@ -824,6 +826,7 @@ impl Document {
             subresource_bytes: SubresourceBytes::default(),
             style_policies: HashMap::new(),
             frame,
+            nav_start: None,
             committed: false,
             name_resolved: false,
             viewport: crate::engine::DEFAULT_VIEWPORT,
@@ -1323,6 +1326,8 @@ impl Document {
         ancestors: Vec<Url>,
         sandbox: crate::protocol::SandboxFlags,
     ) {
+        // https://w3c.github.io/hr-time/#dfn-time-origin
+        self.begin_navigation();
         req.delivery = crate::protocol::BodyDelivery::Buffer;
         self.dials.cancel_frame_loads();
         self.initial_blank = false;
@@ -1956,6 +1961,8 @@ impl Document {
     }
 
     pub(crate) fn mount(&mut self, mount: &Mount) {
+        // https://w3c.github.io/hr-time/#dfn-time-origin
+        self.begin_navigation();
         self.set_history(&mount.head.history);
         self.set_document_referrer(None);
         self.install_tab_state(&mount.tab);
@@ -2088,6 +2095,12 @@ impl Document {
     }
 
     pub(crate) fn install_head(&mut self, head: &ResponseHead, origin: Option<url::Origin>) {
+        // https://w3c.github.io/hr-time/#dfn-time-origin
+        let time_origin = self
+            .nav_start
+            .take()
+            .unwrap_or_else(|| self.world.borrow().runtime.clock.monotonic());
+        self.world.borrow_mut().set_time_origin(time_origin);
         self.reset_js_realm();
         // https://w3c.github.io/webappsec-csp/#create-violation-for-global
         self.csp.http_status = head.source.status();
@@ -2296,6 +2309,8 @@ impl Document {
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#javascript-protocol
     pub(crate) fn load_html(&mut self, input: &str) {
+        // https://w3c.github.io/hr-time/#dfn-time-origin
+        self.reset_time_origin();
         self.reset_js_realm();
         self.response.reset_for_parse();
         self.start_buffered_parser();
@@ -2464,8 +2479,6 @@ impl Document {
     }
 
     fn reset_js_realm(&mut self) {
-        // https://w3c.github.io/hr-time/#dfn-time-origin
-        self.world.borrow_mut().reset_time_origin();
         // https://html.spec.whatwg.org/multipage/webappapis.html#concept-task-runnable
         for task in self.tasks.take_all() {
             match task {
@@ -3386,6 +3399,16 @@ impl Document {
     // https://w3c.github.io/hr-time/#dom-performance-now
     fn performance_now(&self) -> f64 {
         self.world.borrow().hr_now()
+    }
+
+    // https://w3c.github.io/hr-time/#dfn-time-origin
+    pub(crate) fn begin_navigation(&mut self) {
+        self.nav_start = Some(self.world.borrow().runtime.clock.monotonic());
+    }
+
+    // https://w3c.github.io/hr-time/#dfn-time-origin
+    pub(crate) fn reset_time_origin(&mut self) {
+        self.world.borrow_mut().reset_time_origin();
     }
 
     // https://fetch.spec.whatwg.org/#concept-tao-check
@@ -5219,6 +5242,76 @@ mod tests {
         assert!(
             second - first >= 1499.0,
             "a navigation starts a new time origin: {first} -> {second}"
+        );
+        let young: f64 = eval(&mut engine, "new Event('young').timeStamp")
+            .parse()
+            .expect("young event timestamp");
+        assert!(
+            (0.0..50.0).contains(&young),
+            "a new document's events are measured from its own time origin, not the previous one: {young}"
+        );
+    }
+
+    // https://w3c.github.io/hr-time/#dfn-time-origin
+    #[test]
+    fn a_documents_timestamps_are_relative_to_its_time_origin() {
+        let clock = Arc::new(crate::test_services::ManualClock::new());
+        let services = Arc::new(NullServices::with_clock(net::Clock::new(Arc::clone(
+            &clock,
+        ))));
+        let mut engine = Engine::new(
+            services,
+            Arc::new(crate::js::Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+        );
+        let mount = |body: &str| Mount {
+            head: ResponseHead::local(
+                "https://example.test/page".parse().expect("URL"),
+                Some("text/html".into()),
+                None,
+            ),
+            tab: TabState::default(),
+            body: body.as_bytes().to_vec(),
+        };
+        engine
+            .mount_frame(FrameId::MAIN, &mount("<!doctype html><p></p>"))
+            .expect("mount");
+        let _ = engine.drain_ready();
+        let early: f64 = eval(&mut engine, "new Event('early').timeStamp")
+            .parse()
+            .expect("early event timestamp");
+        assert!(
+            early >= 0.0,
+            "an event cannot be timestamped before its document's time origin: {early}"
+        );
+        let origin_before: f64 = eval(&mut engine, "performance.timeOrigin")
+            .parse()
+            .expect("time origin");
+        clock.advance_ms(1500);
+        let event: f64 = eval(&mut engine, "new Event('later').timeStamp")
+            .parse()
+            .expect("event timestamp");
+        assert!(
+            (event - 1500.0).abs() <= 1.0,
+            "an event timestamp advances with the virtual clock: {event}"
+        );
+        let mark: f64 = eval(
+            &mut engine,
+            "performance.mark('m'); performance.getEntriesByName('m')[0].startTime",
+        )
+        .parse()
+        .expect("mark start time");
+        assert!(
+            (mark - 1500.0).abs() <= 1.0,
+            "a performance entry is measured from the time origin, never negative: {mark}"
+        );
+        let origin_after: f64 = eval(&mut engine, "performance.timeOrigin")
+            .parse()
+            .expect("time origin");
+        assert!(
+            (origin_after - origin_before).abs() < 1.0,
+            "the time origin does not move as the clock advances: {origin_before} -> {origin_after}"
         );
     }
 

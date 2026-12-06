@@ -73,10 +73,6 @@ pub(crate) fn install(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Result<()> {
         "__tbWallNow",
         crate::js::host_fn::function(ctx, 0, wrap_wall_now)?,
     )?;
-    bridge.set(
-        "__tbClockIsManual",
-        world.borrow().runtime.clock.is_manual(),
-    )?;
     // https://cookiestore.spec.whatwg.org/#dom-cookiestore-get
     let opaque_origin = matches!(world.borrow().doc().origin, url::Origin::Opaque(_));
     bridge.set("__tbOpaqueOrigin", opaque_origin)?;
@@ -115,15 +111,7 @@ crate::js::host_fn::host_fn!(wrap_performance_now = performance_now(ctx) -> f64)
 
 // https://w3c.github.io/hr-time/#dfn-time-origin
 fn wall_now(ctx: Ctx<'_>) -> f64 {
-    world(&ctx).map_or(0.0, |world| {
-        world
-            .borrow()
-            .runtime
-            .clock
-            .now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0.0, |elapsed| elapsed.as_secs_f64() * 1000.0)
-    })
+    world(&ctx).map_or(0.0, |world| world.borrow().runtime.wall_millis())
 }
 
 crate::js::host_fn::host_fn!(wrap_wall_now = wall_now(ctx) -> f64);

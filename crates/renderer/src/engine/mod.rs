@@ -1023,6 +1023,10 @@ impl Engine {
         }
         self.remove_descendants(frame);
         let document = self.frame_mut(frame)?;
+        // https://w3c.github.io/hr-time/#dfn-time-origin
+        if frame == FrameId::MAIN {
+            document.begin_navigation();
+        }
         document.set_history(&head.history);
         // https://html.spec.whatwg.org/multipage/document-lifecycle.html#creating-and-initializing-a-document-object
         document.set_document_referrer(None);

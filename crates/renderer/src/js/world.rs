@@ -2235,6 +2235,11 @@ impl World {
     }
 
     // https://w3c.github.io/hr-time/#dfn-time-origin
+    pub(crate) fn set_time_origin(&mut self, origin: Instant) {
+        self.hr_origin = origin;
+    }
+
+    // https://w3c.github.io/hr-time/#dfn-time-origin
     pub(crate) fn reset_time_origin(&mut self) {
         self.hr_origin = self.runtime.clock.monotonic();
     }
