@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::wire::{Command as RendererCommand, Reply};
+use crate::wire::{Command as RendererCommand, Emulation, Reply};
 use renderer::{
     BrowserEvent, ConsoleLevel, DialFailure, FrameId, MAX_RESPONSE_BODY_BYTES, Mount, RemoteValue,
     RendererEvent, ResourceLimit, ResponseHead, TabError,
@@ -241,20 +241,7 @@ enum Command {
         viewport: renderer::Viewport,
         reply: ReplySender<()>,
     },
-    SetIdentity {
-        identity: Option<Box<net::ValidIdentity>>,
-        reply: ReplySender<()>,
-    },
-    SetTimeZone {
-        time_zone: Option<renderer::TimeZone>,
-        reply: ReplySender<()>,
-    },
-    SyncIdentity {
-        reply: ReplySender<()>,
-    },
-    Identity {
-        reply: ReplySender<net::ValidIdentity>,
-    },
+    Emulate(EmulationCommand),
     SetExtraHeaders {
         headers: Vec<(String, String)>,
         reply: ReplySender<()>,
@@ -302,6 +289,28 @@ enum Command {
     },
     Shutdown {
         reply: ReplySender<()>,
+    },
+}
+
+// https://w3c.github.io/webdriver-bidi/#module-emulation
+enum EmulationCommand {
+    SetIdentity {
+        identity: Option<Box<net::ValidIdentity>>,
+        reply: ReplySender<()>,
+    },
+    SetTimeZone {
+        time_zone: Option<renderer::TimeZone>,
+        reply: ReplySender<()>,
+    },
+    SetPageEmulation {
+        emulation: Box<renderer::PageEmulation>,
+        reply: ReplySender<()>,
+    },
+    SyncIdentity {
+        reply: ReplySender<()>,
+    },
+    Identity {
+        reply: ReplySender<net::ValidIdentity>,
     },
 }
 
@@ -587,9 +596,11 @@ impl TabHandle {
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setUserAgentOverride
     pub async fn set_identity(&self, identity: Option<net::ValidIdentity>) -> Result<(), TabError> {
-        self.ask(|reply| Command::SetIdentity {
-            identity: identity.map(Box::new),
-            reply,
+        self.ask(|reply| {
+            Command::Emulate(EmulationCommand::SetIdentity {
+                identity: identity.map(Box::new),
+                reply,
+            })
         })
         .await
     }
@@ -599,18 +610,35 @@ impl TabHandle {
         &self,
         time_zone: Option<renderer::TimeZone>,
     ) -> Result<(), TabError> {
-        self.ask(|reply| Command::SetTimeZone { time_zone, reply })
+        self.ask(|reply| Command::Emulate(EmulationCommand::SetTimeZone { time_zone, reply }))
             .await
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-emulation-setMediaFeaturesOverride
+    // https://w3c.github.io/webdriver-bidi/#command-emulation-setTouchOverride
+    pub async fn set_page_emulation(
+        &self,
+        emulation: renderer::PageEmulation,
+    ) -> Result<(), TabError> {
+        self.ask(|reply| {
+            Command::Emulate(EmulationCommand::SetPageEmulation {
+                emulation: Box::new(emulation),
+                reply,
+            })
+        })
+        .await
     }
 
     // https://w3c.github.io/webdriver-bidi/#command-emulation-setUserAgentOverride
     pub async fn sync_identity(&self) -> Result<(), TabError> {
-        self.ask(|reply| Command::SyncIdentity { reply }).await
+        self.ask(|reply| Command::Emulate(EmulationCommand::SyncIdentity { reply }))
+            .await
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setUserAgentOverride
     pub async fn identity(&self) -> Result<net::ValidIdentity, TabError> {
-        self.ask(|reply| Command::Identity { reply }).await
+        self.ask(|reply| Command::Emulate(EmulationCommand::Identity { reply }))
+            .await
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-setExtraHTTPHeaders
@@ -978,6 +1006,9 @@ struct Tab {
     // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-addBinding
     bindings: Vec<String>,
     next_init_script: u64,
+    // https://w3c.github.io/webdriver-bidi/#command-emulation-setMediaFeaturesOverride
+    // https://w3c.github.io/webdriver-bidi/#command-emulation-setTouchOverride
+    emulation: renderer::PageEmulation,
     history: SessionHistory,
     traversal: Option<crate::history::EntryId>,
     document_loaded: bool,
@@ -1013,6 +1044,7 @@ impl Tab {
             secure_context: tab.creator_secure_context,
             // https://w3c.github.io/webdriver-bidi/#command-emulation-setTimezoneOverride
             time_zone: tab.time_zone.or_else(|| partition.emulation.time_zone()),
+            emulation: renderer::PageEmulation::default(),
         });
         Self {
             id,
@@ -1034,6 +1066,7 @@ impl Tab {
             init_scripts: Vec::new(),
             bindings: Vec::new(),
             next_init_script: 1,
+            emulation: renderer::PageEmulation::default(),
             history: SessionHistory::new(NavigableUrl::about_blank(), initial_name),
             traversal: None,
             document_loaded: false,
@@ -1308,9 +1341,9 @@ impl Tab {
         // https://w3c.github.io/webdriver-bidi/#command-emulation-setUserAgentOverride
         if let Some(identity) = self.network.identity_override() {
             handle
-                .request(RendererCommand::SetIdentity {
+                .request(RendererCommand::Emulate(Emulation::Identity {
                     identity: Box::new(identity),
-                })
+                }))
                 .await
                 .and_then(reply_unit)?;
         }
@@ -1679,6 +1712,7 @@ impl Tab {
             popup_sandbox: self.popup_sandbox,
             secure_context: None,
             time_zone: self.time_zone(),
+            emulation: self.emulation.clone(),
         }
     }
 
@@ -2708,9 +2742,6 @@ impl Command {
             | Command::ImportHistory { reply, .. }
             | Command::RemoveInitScript { reply, .. }
             | Command::SetViewport { reply, .. }
-            | Command::SetIdentity { reply, .. }
-            | Command::SetTimeZone { reply, .. }
-            | Command::SyncIdentity { reply }
             | Command::SetExtraHeaders { reply, .. }
             | Command::AddBinding { reply, .. } => reply.is_closed(),
             Command::Goto { reply, .. } => reply.is_closed(),
@@ -2720,7 +2751,7 @@ impl Command {
             Command::AddInitScript { reply, .. } | Command::DocumentGeneration { reply, .. } => {
                 reply.is_closed()
             }
-            Command::Identity { reply } => reply.is_closed(),
+            Command::Emulate(emulate) => emulate.abandoned(),
             Command::Viewport { reply } => reply.is_closed(),
             Command::ContentSize { reply, .. } => reply.is_closed(),
             Command::Dom { reply, .. } => reply.is_closed(),
@@ -2774,14 +2805,7 @@ impl Command {
                 viewport,
                 reply,
             } => answer(reply, set_viewport(tab, frame, viewport).await),
-            Command::SetIdentity { identity, reply } => {
-                answer(reply, set_identity(tab, identity.map(|value| *value)).await);
-            }
-            Command::SetTimeZone { time_zone, reply } => {
-                answer(reply, set_time_zone(tab, time_zone).await);
-            }
-            Command::SyncIdentity { reply } => answer(reply, sync_identity(tab).await),
-            Command::Identity { reply } => answer(reply, Ok(tab.network.identity())),
+            Command::Emulate(emulate) => emulate.serve(tab).await,
             Command::SetExtraHeaders { headers, reply } => {
                 answer(reply, set_extra_headers(tab, &headers));
             }
@@ -2833,6 +2857,34 @@ impl Command {
             }
         }
         TabOutcome::Continue
+    }
+}
+
+impl EmulationCommand {
+    fn abandoned(&self) -> bool {
+        match self {
+            Self::SetIdentity { reply, .. }
+            | Self::SetTimeZone { reply, .. }
+            | Self::SetPageEmulation { reply, .. }
+            | Self::SyncIdentity { reply } => reply.is_closed(),
+            Self::Identity { reply } => reply.is_closed(),
+        }
+    }
+
+    async fn serve(self, tab: &mut Tab) {
+        match self {
+            Self::SetIdentity { identity, reply } => {
+                answer(reply, set_identity(tab, identity.map(|value| *value)).await);
+            }
+            Self::SetTimeZone { time_zone, reply } => {
+                answer(reply, set_time_zone(tab, time_zone).await);
+            }
+            Self::SetPageEmulation { emulation, reply } => {
+                answer(reply, set_page_emulation(tab, *emulation).await);
+            }
+            Self::SyncIdentity { reply } => answer(reply, sync_identity(tab).await),
+            Self::Identity { reply } => answer(reply, Ok(tab.network.identity())),
+        }
     }
 }
 
@@ -3025,9 +3077,9 @@ async fn set_identity(tab: &mut Tab, identity: Option<net::ValidIdentity>) -> Re
 async fn sync_identity(tab: &mut Tab) -> Result<(), TabError> {
     let effective = tab.network.identity();
     if tab.renderer.is_some() {
-        tab.renderer_request(RendererCommand::SetIdentity {
+        tab.renderer_request(RendererCommand::Emulate(Emulation::Identity {
             identity: Box::new(effective),
-        })
+        }))
         .await
         .and_then(reply_unit)?;
     }
@@ -3044,9 +3096,32 @@ async fn set_time_zone(
         mount.tab.time_zone.clone_from(&time_zone);
     }
     if tab.renderer.is_some() {
-        tab.renderer_request(RendererCommand::SetTimeZone { time_zone })
+        tab.renderer_request(RendererCommand::Emulate(Emulation::TimeZone { time_zone }))
             .await
             .and_then(reply_unit)?;
+    }
+    Ok(())
+}
+
+// https://w3c.github.io/webdriver-bidi/#command-emulation-setMediaFeaturesOverride
+// https://w3c.github.io/webdriver-bidi/#command-emulation-setTouchOverride
+async fn set_page_emulation(
+    tab: &mut Tab,
+    emulation: renderer::PageEmulation,
+) -> Result<(), TabError> {
+    if tab.emulation == emulation {
+        return Ok(());
+    }
+    tab.emulation = emulation;
+    if let Some(mount) = tab.pending_mount.as_mut() {
+        mount.tab.emulation.clone_from(&tab.emulation);
+    }
+    if tab.renderer.is_some() {
+        tab.renderer_request(RendererCommand::Emulate(Emulation::Overrides {
+            emulation: Box::new(tab.emulation.clone()),
+        }))
+        .await
+        .and_then(reply_unit)?;
     }
     Ok(())
 }

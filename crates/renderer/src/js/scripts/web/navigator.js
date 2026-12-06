@@ -200,7 +200,10 @@
     get languages() { return languages; }
     get onLine() { return true; }
     get hardwareConcurrency() { return 1; }
-    get maxTouchPoints() { return 0; }
+    // https://w3c.github.io/pointerevents/#dom-navigator-maxtouchpoints
+    get maxTouchPoints() {
+      return typeof host.__tbMaxTouchPoints === 'function' ? host.__tbMaxTouchPoints() : 0;
+    }
     get cookieEnabled() { return true; }
     get webdriver() { return true; }
     get userActivation() {

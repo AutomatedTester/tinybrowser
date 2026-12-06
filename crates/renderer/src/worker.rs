@@ -404,6 +404,7 @@ impl WorkerDirectory {
             common: Arc::clone(&self.runtime),
             engine_id: 0,
             identity: Rc::new(RefCell::new(self.runtime.initial_identity.clone())),
+            emulation: Rc::default(),
             js_runtime,
             documents: Rc::new(RefCell::new(crate::documents::DocumentStore::default())),
             registry: Rc::new(RefCell::new(crate::js::RealmRegistry::default())),

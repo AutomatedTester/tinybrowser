@@ -61,9 +61,9 @@ pub use prompt::{
 pub use renderer::{
     AxNode, AxProperty, AxPropertyValue, AxTreeOptions, ConsoleLevel, ContextName,
     DEFAULT_VIEWPORT, DeviceScaleFactor, DomBoxModel, DomNode, DomNodeState, DomRect,
-    DomRemoteNode, DomReply, DomRequest, DomStyleSheet, FrameId, PromptKind, PromptOutcome,
-    RemoteValue, ResourceLimit, ScreenshotClip, ScreenshotFormat, ScreenshotRequest, ScriptFailure,
-    ScriptSource, TabError, TimeZone, Viewport,
+    DomRemoteNode, DomReply, DomRequest, DomStyleSheet, FrameId, MediaFeatureValue, PageEmulation,
+    PromptKind, PromptOutcome, RemoteValue, ResourceLimit, ScreenshotClip, ScreenshotFormat,
+    ScreenshotRequest, ScriptFailure, ScriptSource, TabError, TimeZone, Viewport,
 };
 pub use sandbox::RendererSandbox;
 pub use storage::{OriginStorage, StorageState};

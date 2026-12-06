@@ -13,9 +13,9 @@ use url::Url;
 use crate::exchange::{Frame, RequestId};
 use crate::wire::MAX_BODY_CHUNK_BYTES;
 use crate::wire::{
-    BodyChunk, BrowsingContextCall, Command, FromRenderer, HostNotice, MessagingCall, NetworkCall,
-    RendererAssignmentId, RendererCall, RendererNotice, RendererReply, Reply, ResponseStart,
-    ServiceCall, ServiceReply, StorageCall, ToRenderer,
+    BodyChunk, BrowsingContextCall, Command, Emulation, FromRenderer, HostNotice, MessagingCall,
+    NetworkCall, RendererAssignmentId, RendererCall, RendererNotice, RendererReply, Reply,
+    ResponseStart, ServiceCall, ServiceReply, StorageCall, ToRenderer,
 };
 use renderer::{OpenerPolicy, WindowId};
 
@@ -703,8 +703,7 @@ impl Session {
                 | Command::AddBinding { .. }
                 | Command::RemoveInitScript { .. }
                 | Command::SetViewport { .. }
-                | Command::SetIdentity { .. }
-                | Command::SetTimeZone { .. }
+                | Command::Emulate(..)
                 | Command::ContentSize { .. }
                 | Command::WaitForJs { .. }
                 | Command::CancelWait { .. }
@@ -994,6 +993,15 @@ fn stream_error(message: &str) -> TabError {
     }
 }
 
+// https://w3c.github.io/webdriver-bidi/#module-emulation
+fn emulate(engine: &mut Engine, emulation: Emulation) {
+    match emulation {
+        Emulation::Identity { identity } => engine.set_identity(*identity),
+        Emulation::TimeZone { time_zone } => engine.set_time_zone(time_zone),
+        Emulation::Overrides { emulation } => engine.set_page_emulation(*emulation),
+    }
+}
+
 fn handle_command(engine: &mut Engine, command: Command) -> Handled {
     match command {
         Command::ExecuteScript {
@@ -1031,12 +1039,8 @@ fn handle_command(engine: &mut Engine, command: Command) -> Handled {
         Command::SetViewport { frame, viewport } => {
             Handled::Reply(Reply::Unit(engine.set_viewport(frame, viewport)))
         }
-        Command::SetIdentity { identity } => {
-            engine.set_identity(*identity);
-            Handled::Reply(Reply::Unit(Ok(())))
-        }
-        Command::SetTimeZone { time_zone } => {
-            engine.set_time_zone(time_zone);
+        Command::Emulate(emulation) => {
+            emulate(engine, emulation);
             Handled::Reply(Reply::Unit(Ok(())))
         }
         Command::ContentSize { frame } => {

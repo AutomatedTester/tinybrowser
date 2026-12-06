@@ -5,6 +5,7 @@ pub(crate) mod browsing_context;
 pub(crate) mod emulation;
 pub(crate) mod input;
 pub(crate) mod network;
+pub(crate) mod page_emulation;
 pub(crate) mod protocol;
 pub(crate) mod realm;
 pub(crate) mod script;
@@ -577,9 +578,13 @@ fn lifecycle_task(
                         )
                         .await;
                     realm::on_tab_created(&state, tab).await;
+                    if let Ok(handle) = state.browser.tab(tab) {
+                        page_emulation::apply_to_tab(&state, &handle).await;
+                    }
                 }
                 BrowserLifecycleEvent::TabClosed { tab, user_context } => {
                     realm::on_tab_closed(&state, tab, &user_context).await;
+                    page_emulation::forget_tab(&state, tab).await;
                     let info = json!({
                         "context": format_context_id(tab, FrameId::MAIN),
                         "url": "about:blank",
@@ -877,6 +882,10 @@ async fn dispatch_command(state: &Arc<BidiState>, method: &str, params: &Value) 
         "emulation.setScreenOrientationOverride" => {
             emulation::set_screen_orientation_override(state, params).await
         }
+        "emulation.setMediaFeaturesOverride" => {
+            emulation::set_media_features_override(state, params).await
+        }
+        "emulation.setTouchOverride" => emulation::set_touch_override(state, params).await,
 
         other => Err(BidiError::unknown_command(format!(
             "unknown command: {other}"

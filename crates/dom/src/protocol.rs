@@ -3,6 +3,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+pub use crate::emulation::{MediaFeatureValue, PageEmulation};
 pub use crate::time_zone::{InvalidTimeZone, TimeZone};
 
 pub use net::fetch::{
@@ -401,6 +402,9 @@ pub struct TabState {
     pub secure_context: Option<bool>,
     // https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setTimezoneOverride
     pub time_zone: Option<TimeZone>,
+    // https://w3c.github.io/webdriver-bidi/#command-emulation-setMediaFeaturesOverride
+    // https://w3c.github.io/webdriver-bidi/#command-emulation-setTouchOverride
+    pub emulation: PageEmulation,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

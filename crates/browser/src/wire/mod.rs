@@ -102,14 +102,7 @@ pub enum Command {
         frame: FrameId,
         viewport: renderer::Viewport,
     },
-    // https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setUserAgentOverride
-    SetIdentity {
-        identity: Box<net::ValidIdentity>,
-    },
-    // https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setTimezoneOverride
-    SetTimeZone {
-        time_zone: Option<renderer::TimeZone>,
-    },
+    Emulate(Emulation),
     ContentSize {
         frame: FrameId,
     },
@@ -119,6 +112,24 @@ pub enum Command {
     Dom {
         frame: FrameId,
         request: renderer::DomRequest,
+    },
+}
+
+// https://w3c.github.io/webdriver-bidi/#module-emulation
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum Emulation {
+    // https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setUserAgentOverride
+    Identity {
+        identity: Box<net::ValidIdentity>,
+    },
+    // https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setTimezoneOverride
+    TimeZone {
+        time_zone: Option<renderer::TimeZone>,
+    },
+    // https://w3c.github.io/webdriver-bidi/#command-emulation-setMediaFeaturesOverride
+    // https://w3c.github.io/webdriver-bidi/#command-emulation-setTouchOverride
+    Overrides {
+        emulation: Box<renderer::PageEmulation>,
     },
 }
 
