@@ -264,7 +264,9 @@ interface engine {
     variant event {
         navigated(string),
         navigation-started(navigation-start),
-        history-updated(tuple<string, string, history-handling>),
+        /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-history-pushstate
+        history-updated(tuple<string, option<string>, history-handling>),
+        /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-history-back
         history-traversal(s32),
         frame-added(string),
         frame-removed,
@@ -292,6 +294,12 @@ interface engine {
     enum history-handling {
         push,
         replace,
+    }
+
+    /// https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
+    enum goto-outcome {
+        cross-document,
+        fragment,
     }
 
     record frame-event {
@@ -363,7 +371,9 @@ interface engine {
     resource tab {
         constructor(url: string, html: string) -> result<tab, string>;
         mount: func(url: string, html: string) -> result<_, string>;
-        goto: func(url: string) -> result<_, string>;
+        /// https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
+        goto: func(url: string) -> result<goto-outcome, string>;
+        /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-history-back
         back: func() -> result<bool, string>;
         forward: func() -> result<bool, string>;
         reload: func() -> result<_, string>;

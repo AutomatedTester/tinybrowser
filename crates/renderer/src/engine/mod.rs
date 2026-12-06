@@ -1511,11 +1511,11 @@ impl Engine {
         let url = Url::parse(url).map_err(|_| TabError::InvalidUrl { spec: url.into() })?;
         let document = self
             .frames
-            .get(&FrameId::MAIN)
+            .get_mut(&FrameId::MAIN)
             .ok_or(TabError::UnknownFrame {
                 frame: FrameId::MAIN.get(),
             })?;
-        document.queue_fragment_navigation(url);
+        document.navigate_fragment(&url);
         Ok(())
     }
 
@@ -1580,7 +1580,7 @@ impl Engine {
     fn embedded_entry(&self, entry_id: EntryId) -> Option<(String, bool, Option<String>)> {
         let entry = self.entry_cache.get(&entry_id)?;
         if let Some(entry) = &entry.same_document {
-            return Some((entry.url.clone(), true, Some(entry.state.clone())));
+            return Some((entry.url.clone(), true, entry.state.clone()));
         }
         let url = entry
             .navigation
@@ -2048,8 +2048,9 @@ impl Engine {
         if url.fragment().is_some()
             && let Some(document) = self.frames.get(&child)
             && same_document_url(&document.world().borrow().doc().document_url, &url)
+            && let Some(document) = self.frames.get_mut(&child)
         {
-            document.queue_fragment_navigation(url);
+            document.navigate_fragment(&url);
             return NavOutcome::Fragment;
         }
         if !self.load_frame_url(child, &url, initiator, navigation) {
@@ -4798,6 +4799,78 @@ mod messaging_tests {
         assert_eq!(
             probe,
             r#"{"maximumBelowInitial":"RangeError","tooManyPages":"RangeError","negative":"TypeError","missingInitial":"TypeError","sharedWithoutMaximum":"TypeError","nonObject":"TypeError","fraction":65536,"numberForI64":"TypeError","grown":"1","i64ByteLength":131072,"tag":"[object WebAssembly.Memory]"}"#
+        );
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-to-a-fragment
+    #[test]
+    fn a_fragment_navigation_applies_its_url_target_and_history_before_it_returns() {
+        let mut engine = engine();
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &mount(
+                    "https://example.test/page",
+                    "<!doctype html><div id=target>target</div>",
+                ),
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        let before: usize = engine
+            .eval_in(
+                FrameId::MAIN,
+                "window.__hash = 0; \
+                 addEventListener('hashchange', () => window.__hash++); \
+                 String(history.length)",
+            )
+            .expect("install probe")
+            .parse()
+            .expect("history length");
+
+        engine
+            .navigate_fragment("https://example.test/page#target")
+            .expect("fragment navigation");
+
+        assert_eq!(
+            engine
+                .document_state(FrameId::MAIN)
+                .expect("document state")
+                .url,
+            "https://example.test/page#target",
+            "the URL applies synchronously"
+        );
+        assert_eq!(
+            engine
+                .eval_in(
+                    FrameId::MAIN,
+                    "document.querySelector(':target')?.id ?? 'none'"
+                )
+                .expect("target"),
+            "target",
+            "the :target pseudo-class applies synchronously"
+        );
+        assert_eq!(
+            engine
+                .eval_in(FrameId::MAIN, "String(history.length)")
+                .expect("history length"),
+            (before + 1).to_string(),
+            "the history mirror applies synchronously"
+        );
+        assert_eq!(
+            engine
+                .eval_in(FrameId::MAIN, "String(window.__hash)")
+                .expect("hashchange probe"),
+            "0",
+            "hashchange is queued, not fired inside the navigation"
+        );
+
+        let _ready = engine.drain_ready();
+        assert_eq!(
+            engine
+                .eval_in(FrameId::MAIN, "String(window.__hash)")
+                .expect("hashchange probe"),
+            "1",
+            "the queued hashchange task fires on the next task turn"
         );
     }
 }

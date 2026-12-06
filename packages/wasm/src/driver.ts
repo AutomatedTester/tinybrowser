@@ -37,6 +37,7 @@ import type {
   PromptRequest,
   RawContext,
   RawEngine,
+  RawGotoOutcome,
   RawIdentitySpec,
   RawInputEvent,
   RawOpenedTab,
@@ -886,15 +887,19 @@ export class BrowserTab {
   goto(url: string, options: NavigationOptions = {}): Promise<NavigationResult> {
     this.#assertLive();
     const startedAt = nowMs();
+    let outcome: RawGotoOutcome;
     try {
-      this.#run(() => {
+      outcome = this.#run(() => {
         this.#deliverEvents(this.raw.events());
-        this.raw.goto(url);
+        return this.raw.goto(url);
       });
     } catch (error) {
       return Promise.resolve(
         this.#failureResult(startedAt, "navigation-failed", formatError(error)),
       );
+    }
+    if (outcome === "fragment") {
+      return Promise.resolve(this.#settleFragment(options, startedAt));
     }
     return this.#pump(true, options, "load", startedAt);
   }
@@ -1293,6 +1298,36 @@ export class BrowserTab {
       idleSteps: 0,
       elapsedMs: Math.round(nowMs() - startedAt),
       error,
+    };
+  }
+
+  #settleFragment(
+    options: NavigationOptions,
+    startedAt: number,
+  ): NavigationResult {
+    const maxSteps = budgetValue(
+      options.maxSteps,
+      DEFAULT_NAVIGATION_BUDGET.maxSteps,
+      "maxSteps",
+    );
+    let steps = 0;
+    for (;;) {
+      // https://html.spec.whatwg.org/multipage/browsing-the-web.html#fire-a-hashchange-event
+      const { delayMs } = this.step();
+      steps += 1;
+      if (delayMs !== 0 || steps >= maxSteps) break;
+    }
+    return { ...this.#fragmentResult(startedAt), steps };
+  }
+
+  #fragmentResult(startedAt: number): NavigationResult {
+    return {
+      ok: true,
+      reason: "fragment",
+      url: safeTabUrl(this.raw),
+      steps: 0,
+      idleSteps: 0,
+      elapsedMs: Math.round(nowMs() - startedAt),
     };
   }
 

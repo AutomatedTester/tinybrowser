@@ -2,7 +2,7 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
-use crate::fixture::{Fixture, TestServer, evaluate, load_page, ok, renderer_children};
+use crate::fixture::{Fixture, TestServer, evaluate, load_page, ok, open_page, renderer_children};
 use serde_json::json;
 
 fn start() -> (Fixture, cdp::Client) {
@@ -1200,6 +1200,44 @@ fn base64_decode(input: &str) -> Vec<u8> {
         }
     }
     out
+}
+
+// https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-navigate
+#[test]
+fn page_navigate_to_a_fragment_replies_immediately() {
+    let server = TestServer::start(
+        vec![(
+            "/",
+            ok("text/html", b"<!doctype html><div id=target>target</div>"),
+        )],
+        None,
+    );
+    let url = format!("http://{}/", server.address());
+    let (_fixture, mut client, session) = open_page("tinybrowser-cdp-fragment", &url);
+
+    let target = format!("{url}#target");
+    let reply = client
+        .call("Page.navigate", &json!({"url": target}), Some(&session))
+        .expect("fragment navigation");
+    assert!(
+        reply["frameId"].is_string(),
+        "a fragment navigation replies with a frame id: {reply}"
+    );
+    assert!(
+        reply.get("loaderId").is_none(),
+        "a fragment navigation has no loader: {reply}"
+    );
+
+    let probe = evaluate(
+        &mut client,
+        &session,
+        "JSON.stringify({href: location.href, target: document.querySelector(':target')?.id ?? null})",
+    );
+    assert_eq!(
+        probe,
+        json!(format!(r#"{{"href":"{target}","target":"target"}}"#)),
+        "the fragment URL and :target apply by the time Page.navigate replies"
+    );
 }
 
 fn navigate_and_wait_load(client: &mut cdp::Client, session: &str, url: &str) {

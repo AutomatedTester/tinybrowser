@@ -20,6 +20,7 @@ import type {
   PromptOutcome,
   RawContext,
   RawEngine,
+  RawGotoOutcome,
   RawIdentitySpec,
   RawInputEvent,
   RawOpenedTab,
@@ -54,6 +55,7 @@ export interface MockScenario {
   stepDelay?: bigint;
   htmlText?: string;
   staleEvents?: boolean;
+  gotoFragment?: boolean;
   response?: { status: number; headers: FetchHeader[] };
   prompt?: {
     kind: PromptKind;
@@ -187,8 +189,18 @@ export class MockTab implements RawTab {
     this.#historyIndex = 0;
   }
 
-  goto(url: string): void {
+  goto(url: string): RawGotoOutcome {
     if (this.#events.length > 0) this.state.gotoSawPendingEvents = true;
+    if (this.state.scenario.gotoFragment === true) {
+      this.#url = url;
+      this.#history.push({ tag: "remote", val: url });
+      this.#historyIndex = this.#history.length - 1;
+      this.#events.push({
+        frame: 0n,
+        event: { tag: "history-updated", val: [url, undefined, "push"] },
+      });
+      return "fragment";
+    }
     this.#url = url;
     this.#text = this.state.scenario.htmlText ?? "mock document";
     this.#recordResponse(url);
@@ -200,9 +212,10 @@ export class MockTab implements RawTab {
 
     if (this.state.scenario.navigationError !== undefined) {
       this.#navigationErrorPending = this.state.scenario.navigationError;
-      return;
+      return "cross-document";
     }
     if (this.state.scenario.network === true) this.#startFetch();
+    return "cross-document";
   }
 
   back(): boolean {

@@ -132,6 +132,27 @@ describe("driver navigation", () => {
     browser.dispose();
   });
 
+  test("settles a fragment navigation and delivers its queued events", async () => {
+    const { browser } = await createBrowser({ gotoFragment: true });
+    const tab = browser
+      .createContext()
+      .openTab("http://tinybrowser.invalid/", "");
+    const tags: string[] = [];
+    tab.setEventListener((event) => {
+      tags.push(event.event.tag);
+    });
+
+    const result = await tab.goto("https://example.com/page#fragment");
+
+    expect(result.ok).toBe(true);
+    expect(result.reason).toBe("fragment");
+    expect(result.url).toBe("https://example.com/page#fragment");
+    expect(result.steps).toBeGreaterThan(0);
+    expect(tags).toContain("history-updated");
+
+    browser.dispose();
+  });
+
   test("drains stale document events before a fresh navigation", async () => {
     const { browser, module } = await createBrowser({ staleEvents: true });
     const tab = browser

@@ -13,6 +13,7 @@ mod history;
 mod intercept;
 mod link;
 mod manager;
+mod navigable;
 mod network;
 pub mod private_fs;
 mod profile;
@@ -24,7 +25,8 @@ mod storage;
 mod wire;
 
 pub use actor::{
-    ExecuteScriptOptions, NavigationFailure, RunUntilJsTrueOptions, TabEvent, TabHandle, TabId,
+    ExecuteScriptOptions, GotoOutcome, NavigationFailure, RunUntilJsTrueOptions, TabEvent,
+    TabHandle, TabId,
 };
 pub use automation::{AutomationSession, AutomationSessionId};
 pub use browser::{
@@ -43,6 +45,7 @@ pub use link::embedded::EmbeddedCarrier;
 #[cfg(not(target_family = "wasm"))]
 pub use link::process::ProcessCarrier;
 pub use manager::{RendererState, SpawnError};
+pub use navigable::NavigableUrl;
 pub use net::{
     Agent, AgentOptions, Brand, CookieFilter, CookieRecord, CookieSameSite, DirectCookie, Identity,
     IdentitySpec, InvalidIdentity, UserAgent, ValidIdentity,

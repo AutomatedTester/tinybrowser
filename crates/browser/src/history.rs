@@ -9,6 +9,8 @@ use renderer::HistorySnapshot as RendererHistorySnapshot;
 use renderer::{FrameId, HistoryHandling, MAX_HISTORY_STATE_BYTES, MAX_HISTORY_URL_BYTES};
 use url::Url;
 
+use crate::navigable::NavigableUrl;
+
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#shared-history-push/replace-state-steps — UA-defined session history limits (128 entries, 4 KiB title, 8 MiB total).
 const MAX_HISTORY_ENTRIES: usize = 128;
 const MAX_HISTORY_TITLE_BYTES: usize = 4 * 1024;
@@ -36,14 +38,14 @@ pub(crate) enum HistoryStep {
 
 pub(crate) enum Commit {
     Push {
-        url: Url,
+        url: NavigableUrl,
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#resetBCName
         name: Option<renderer::ContextName>,
     },
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#resetBCName
     Traverse {
         entry: EntryId,
-        url: Url,
+        url: NavigableUrl,
     },
 }
 
@@ -84,15 +86,15 @@ impl HistoryEntry {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ImportedHistoryEntry {
-    Remote { url: Url },
-    Local { url: Url, html: String },
+    Remote { url: NavigableUrl },
+    Local { url: NavigableUrl, html: String },
 }
 
 impl ImportedHistoryEntry {
     #[must_use]
     pub fn url(&self) -> &Url {
         match self {
-            Self::Remote { url } | Self::Local { url, .. } => url,
+            Self::Remote { url } | Self::Local { url, .. } => url.as_url(),
         }
     }
 
@@ -152,7 +154,7 @@ struct Entry {
     id: EntryId,
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#getting-all-used-history-steps
     step: u64,
-    url: Url,
+    url: NavigableUrl,
     title: String,
     state: Option<String>,
     local_html: Option<String>,
@@ -190,7 +192,7 @@ pub(crate) struct SessionHistory {
 }
 
 impl SessionHistory {
-    pub(crate) fn new(blank: Url, name: Option<renderer::ContextName>) -> Self {
+    pub(crate) fn new(blank: NavigableUrl, name: Option<renderer::ContextName>) -> Self {
         let mut history = Self {
             entries: Vec::new(),
             frames: HashMap::new(),
@@ -284,7 +286,7 @@ impl SessionHistory {
             .filter_map(|id| self.locate(*id))
             .map(|entry| HistoryEntry {
                 id: entry.id,
-                url: entry.url.clone(),
+                url: entry.url.as_url().clone(),
                 title: entry.title.clone(),
                 local_html: entry.local_html.clone(),
             })
@@ -317,7 +319,7 @@ impl SessionHistory {
     pub(crate) fn add_frame(
         &mut self,
         frame: FrameId,
-        url: Url,
+        url: NavigableUrl,
         requested: EntryId,
         name: Option<renderer::ContextName>,
     ) {
@@ -349,7 +351,7 @@ impl SessionHistory {
     pub(crate) fn begin(
         &mut self,
         frame: FrameId,
-        url: Url,
+        url: NavigableUrl,
         replace: bool,
         requested: EntryId,
         name: Option<renderer::ContextName>,
@@ -393,7 +395,7 @@ impl SessionHistory {
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation
-    pub(crate) fn commit_url(&mut self, frame: FrameId, url: Url) {
+    pub(crate) fn commit_url(&mut self, frame: FrameId, url: NavigableUrl) {
         if let Some(change) = self.pending.remove(&frame) {
             match change {
                 PendingChange::Push { id, name } => {
@@ -456,11 +458,15 @@ impl SessionHistory {
     pub(crate) fn update(
         &mut self,
         frame: FrameId,
-        url: Url,
-        state: String,
+        url: NavigableUrl,
+        state: Option<String>,
         handling: HistoryHandling,
     ) {
-        if state.len() > MAX_HISTORY_STATE_BYTES || url.as_str().len() > MAX_HISTORY_URL_BYTES {
+        if state
+            .as_ref()
+            .is_some_and(|state| state.len() > MAX_HISTORY_STATE_BYTES)
+            || url.as_str().len() > MAX_HISTORY_URL_BYTES
+        {
             return;
         }
         let Some(active) = self.active_entry(frame) else {
@@ -470,7 +476,7 @@ impl SessionHistory {
             HistoryHandling::Replace => {
                 if let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == active) {
                     entry.url = url;
-                    entry.state = Some(state);
+                    entry.state = state;
                 }
                 self.evict_excess_entries(active);
             }
@@ -486,7 +492,7 @@ impl SessionHistory {
                     .and_then(|entry| entry.local_html.clone());
                 self.truncate_forward();
                 let step = self.current_step.saturating_add(1);
-                let id = self.insert_entry(frame, step, None, url, None, Some(state));
+                let id = self.insert_entry(frame, step, None, url, None, state);
                 if let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == id) {
                     entry.document = document;
                     entry.title = title;
@@ -500,7 +506,7 @@ impl SessionHistory {
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
     pub(crate) fn mount_local(
         &mut self,
-        url: Url,
+        url: NavigableUrl,
         html: String,
         name: Option<renderer::ContextName>,
     ) -> Option<EntryId> {
@@ -546,7 +552,7 @@ impl SessionHistory {
         self.entries.len() == 1
             && self.current_step == 0
             && entry.step == 0
-            && entry.url == net::about_blank()
+            && entry.url.as_url() == &net::about_blank()
             && entry.local_html.is_none()
     }
 
@@ -698,6 +704,10 @@ impl SessionHistory {
     }
 
     pub(crate) fn entry_url(&self, entry: EntryId) -> Option<&Url> {
+        self.locate(entry).map(|entry| entry.url.as_url())
+    }
+
+    pub(crate) fn entry_navigable(&self, entry: EntryId) -> Option<&NavigableUrl> {
         self.locate(entry).map(|entry| &entry.url)
     }
 
@@ -822,7 +832,7 @@ impl SessionHistory {
         frame: FrameId,
         step: u64,
         requested: Option<EntryId>,
-        url: Url,
+        url: NavigableUrl,
         name: Option<renderer::ContextName>,
         state: Option<String>,
     ) -> EntryId {
@@ -886,7 +896,7 @@ impl SessionHistory {
         frame: FrameId,
         id: EntryId,
         requested: Option<EntryId>,
-        url: Url,
+        url: NavigableUrl,
         name: Option<renderer::ContextName>,
     ) -> EntryId {
         if url.as_str().len() > MAX_HISTORY_URL_BYTES {
@@ -947,11 +957,12 @@ impl SessionHistory {
 #[cfg(test)]
 mod tests {
     use super::{Commit, EntryId, HistoryStep, ImportedHistoryEntry, SessionHistory};
+    use crate::navigable::NavigableUrl;
     use renderer::FrameId;
     use url::Url;
 
-    fn url(text: &str) -> Url {
-        Url::parse(text).expect("valid url")
+    fn url(text: &str) -> NavigableUrl {
+        NavigableUrl::parse(text).expect("navigable url")
     }
 
     fn push(text: &str, name: Option<renderer::ContextName>) -> Commit {
@@ -1028,7 +1039,7 @@ mod tests {
         history.update(
             FrameId::MAIN,
             url("https://example.com/hash"),
-            "{}".into(),
+            Some("{}".into()),
             renderer::HistoryHandling::Push,
         );
         let pushed = history.current_entry();
@@ -1061,7 +1072,7 @@ mod tests {
         history.update(
             FrameId::MAIN,
             url("https://example.com/a#hash"),
-            "{}".into(),
+            Some("{}".into()),
             renderer::HistoryHandling::Push,
         );
         let pushed = history.current_entry();
@@ -1362,7 +1373,7 @@ mod tests {
         history.update(
             FrameId::MAIN,
             url("https://example.com/huge"),
-            oversized,
+            Some(oversized),
             super::HistoryHandling::Push,
         );
         assert_eq!(history.entries.len(), 1);
@@ -1375,7 +1386,7 @@ mod tests {
             history.update(
                 FrameId::MAIN,
                 url(&format!("https://example.com/{i}")),
-                format!("state-{i}"),
+                Some(format!("state-{i}")),
                 super::HistoryHandling::Push,
             );
         }
@@ -1392,7 +1403,7 @@ mod tests {
         history.update(
             FrameId::MAIN,
             oversized_url,
-            "ok".into(),
+            Some("ok".into()),
             super::HistoryHandling::Push,
         );
         assert_eq!(
@@ -1415,7 +1426,7 @@ mod tests {
             history.update(
                 FrameId::MAIN,
                 url(&format!("https://example.com/big/{i}")),
-                chunk.clone(),
+                Some(chunk.clone()),
                 super::HistoryHandling::Push,
             );
         }
