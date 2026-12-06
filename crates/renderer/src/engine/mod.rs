@@ -4057,6 +4057,80 @@ mod messaging_tests {
         );
     }
 
+    fn file_dialogs(engine: &mut Engine) -> Vec<(u64, bool)> {
+        let _ready = engine.drain_ready();
+        engine
+            .take_browser_events()
+            .expect("events")
+            .into_iter()
+            .filter_map(|(_, event)| match event {
+                crate::protocol::BrowserEvent::FileDialogOpened { picker, multiple } => {
+                    Some((picker, multiple))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    // https://html.spec.whatwg.org/multipage/input.html#show-the-picker,-if-applicable
+    // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-file-dialog-opened
+    #[test]
+    fn a_file_input_reports_its_picker_only_with_transient_activation() {
+        let mut engine = engine();
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &mount(
+                    "https://example.test/",
+                    "<!doctype html><input id=one type=file><input id=many type=file multiple>\
+                     <input id=off type=file disabled>",
+                ),
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        let _events = engine.take_browser_events();
+        engine.eval_in(FrameId::MAIN, "one.click()").expect("click");
+        assert!(
+            file_dialogs(&mut engine).is_empty(),
+            "no picker without transient activation"
+        );
+        let activate = |engine: &Engine| {
+            engine.frames[&FrameId::MAIN]
+                .world()
+                .borrow_mut()
+                .activate_user();
+        };
+        activate(&engine);
+        engine.eval_in(FrameId::MAIN, "off.click()").expect("click");
+        assert!(
+            file_dialogs(&mut engine).is_empty(),
+            "a disabled file input shows no picker"
+        );
+        activate(&engine);
+        engine
+            .eval_in(FrameId::MAIN, "many.click()")
+            .expect("click");
+        let opened = file_dialogs(&mut engine);
+        assert!(
+            matches!(opened.as_slice(), [(_, true)]),
+            "one multiple picker: {opened:?}"
+        );
+        engine.eval_in(FrameId::MAIN, "one.click()").expect("click");
+        assert!(
+            file_dialogs(&mut engine).is_empty(),
+            "the click consumed the activation"
+        );
+        activate(&engine);
+        engine
+            .eval_in(FrameId::MAIN, "one.showPicker()")
+            .expect("showPicker");
+        let opened = file_dialogs(&mut engine);
+        assert!(
+            matches!(opened.as_slice(), [(_, false)]),
+            "showPicker() opens a single-file picker: {opened:?}"
+        );
+    }
+
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-history-back
     #[test]
     fn a_child_push_state_precedes_the_back_it_queues() {
