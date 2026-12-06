@@ -154,6 +154,7 @@
   }, receiver => globalThis.Element.prototype.isPrototypeOf(receiver));
 
 // https://drafts.csswg.org/cssom/#the-cssstylesheet-interface
+let __tbCssomRuleAddress;
 {
   const __tbReflectGet = Reflect.get;
   const __tbReflectHas = Reflect.has;
@@ -682,17 +683,12 @@
     const entry = rule[__tbRuleEntry];
     if (entry === undefined || entry.detached) return null;
     return { sheetId: entry.sheet.__tbId, path: entry.path.slice() };
-  }
-  function __tbCssomRuleAt(sheetId, path) {
-    const sheet = __tbSheetsById.get(sheetId);
-    if (sheet === undefined) return null;
-    for (const entry of sheet.__tbRules) {
-      if (!entry.detached && __tbSamePath(entry.path, path)) return entry.rule;
-    }
-    return null;
-  }
+  __tbCssomRuleAddress = rule => {
+    const entry = rule[__tbRuleEntry];
+    if (entry === undefined || entry.detached) return null;
+    return { sheetId: entry.sheet.__tbId, path: entry.path.slice() };
+  };
   host.__tbCssomRuleAddress = __tbCssomRuleAddress;
-  host.__tbCssomRuleAt = __tbCssomRuleAt;
   function __tbRuleState(receiver) {
     const entry = receiver[__tbRuleEntry];
     if (entry === undefined) throw new TypeError('Illegal invocation');

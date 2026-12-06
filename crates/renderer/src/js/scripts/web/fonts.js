@@ -2,6 +2,10 @@
 const __tbFontFaceSlots = new WeakMap();
 const __tbFontSetSlots = new WeakMap();
 const __tbCssFontFaces = new WeakMap();
+const __tbCssFontFacesById = new Map();
+const __tbCssFontFaceRegistry = typeof FinalizationRegistry === 'function'
+  ? new FinalizationRegistry(id => { __tbCssFontFacesById.delete(id); })
+  : null;
 const __tbFontFaceSetToken = Symbol('FontFaceSet');
 const __tbFontEvent = globalThis.Event;
 const __tbFontEventTarget = globalThis.EventTarget;
@@ -325,17 +329,6 @@ function __tbFontFaceState(face) {
   const state = __tbFontFaceSlots.get(face);
   if (state === undefined) throw new TypeError('Illegal invocation');
   return state;
-}
-
-// https://drafts.csswg.org/css-font-loading/#font-face-set-ready
-function __tbFontFaceSettle(face, status, error) {
-  const state = __tbFontFaceState(face);
-  state.status = status;
-  if (status === 'loaded') {
-    state.resolveLoaded(face);
-  } else {
-    state.rejectLoaded(error);
-  }
 }
 
 function __tbFontFaceRefresh(face) {
@@ -684,14 +677,20 @@ function __tbFontFromRule(rule) {
   // https://drafts.csswg.org/css-font-loading/#dom-fontface-status
   const address = host.__tbCssomRuleAddress(rule);
   if (address !== null) {
-    const status = host.__tbFontFaceStatus(address.sheetId, address.path);
-    if (status === 'loading') {
-      state.status = 'loading';
-    } else if (status === 'loaded') {
-      __tbFontFaceSettle(face, 'loaded', null);
-    } else if (status === 'error') {
-      __tbFontFaceSettle(
-        face, 'error', __tbFontError('font source failed to load', 'NetworkError'));
+    const id = host.__tbFontFaceRuleId(address.sheetId, address.path);
+    if (id >= 1) {
+      __tbCssFontFacesById.set(id, typeof WeakRef === 'function'
+        ? new WeakRef(face)
+        : { deref: () => face });
+      if (__tbCssFontFaceRegistry !== null) __tbCssFontFaceRegistry.register(face, id);
+      const status = host.__tbFontFaceStatus(id);
+      if (status === 'loading') {
+        state.status = 'loading';
+      } else if (status === 'loaded') {
+        face._complete();
+      } else if (status === 'error') {
+        face._fail(__tbFontError('font source failed to load', 'NetworkError'));
+      }
     }
   }
   return face;
@@ -699,11 +698,13 @@ function __tbFontFromRule(rule) {
 
 // https://drafts.csswg.org/css-fonts-4/#src-desc
 // https://drafts.csswg.org/css-font-loading/#dom-fontface-status
-host.__tbFontFaceSettled = function (sheetId, path, loaded) {
-  const rule = host.__tbCssomRuleAt(sheetId, path);
-  if (rule === null) return;
-  const face = __tbCssFontFaces.get(rule);
-  if (face === undefined) return;
+host.__tbFontFaceSettled = function (id, loaded) {
+  const reference = __tbCssFontFacesById.get(id);
+  const face = reference === undefined ? undefined : reference.deref();
+  if (face === undefined) {
+    __tbCssFontFacesById.delete(id);
+    return;
+  }
   const state = __tbFontFaceState(face);
   if (state.status === 'loaded' || state.status === 'error') return;
   if (loaded) {

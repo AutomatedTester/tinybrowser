@@ -579,31 +579,18 @@ pub(crate) fn fire_node_error(ctx: &Ctx<'_>, id: NodeId) -> Result<()> {
 }
 
 // https://drafts.csswg.org/css-font-loading/#font-face-set-ready
-pub(crate) fn font_face_settled(
-    ctx: &Ctx<'_>,
-    sheet: u64,
-    path: Vec<usize>,
-    loaded: bool,
-) -> Result<()> {
+pub(crate) fn font_face_settled(ctx: &Ctx<'_>, id: u64, loaded: bool) -> Result<()> {
     let hook: Option<Function> = crate::js::bridge::object(ctx)?.get("__tbFontFaceSettled")?;
     let Some(hook) = hook else {
         return Ok(());
     };
-    let Some(sheet) = super::cssom_host::exact_f64(sheet) else {
-        return Ok(());
-    };
-    let path: Option<Vec<f64>> = path
-        .into_iter()
-        .map(|index| {
-            u64::try_from(index)
-                .ok()
-                .and_then(super::cssom_host::exact_f64)
-        })
-        .collect();
-    let Some(path) = path else {
-        return Ok(());
-    };
-    hook.call((sheet, path, loaded))
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "font face rule ids stay inside the exact integer range of f64"
+    )]
+    {
+        hook.call((id as f64, loaded))
+    }
 }
 
 // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#set-the-selection-range
