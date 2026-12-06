@@ -22,7 +22,7 @@ use browser::{
     NetworkRequestId, PromptEvent, TabEvent, TabHandle, TabId, UserContextId, now_millis,
 };
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, broadcast, mpsc};
+use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
 
 use crate::bidi::protocol::{BidiError, BidiResult, error_response, event_message, ok_response};
 use crate::core::Flow;
@@ -300,63 +300,191 @@ pub(crate) struct BufferedLogEntry {
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigation-id
 #[derive(Default)]
 pub(crate) struct Navigations {
-    requested: HashMap<(TabId, FrameId), String>,
-    started: HashMap<(TabId, FrameId), StartedNavigation>,
-    loading: HashMap<(TabId, FrameId), String>,
+    requested: HashMap<(TabId, FrameId), VecDeque<PendingNavigation>>,
+    started: HashMap<(TabId, FrameId), PendingNavigation>,
+    loading: HashMap<(TabId, FrameId), PendingNavigation>,
+    waiters: HashMap<String, oneshot::Sender<NavigationEnd>>,
 }
 
-struct StartedNavigation {
+pub(crate) struct PendingNavigation {
     id: String,
     url: String,
 }
 
+// How a navigation that has not reached its load event ends early.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NavigationEnd {
+    // https://html.spec.whatwg.org/multipage/document-lifecycle.html#abort-a-document
+    // The document was committed and its loading was aborted.
+    Aborted,
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#beginning-navigation
+    // The navigation was replaced or dropped before it committed.
+    Failed,
+}
+
+pub(crate) struct EndedNavigation {
+    frame: FrameId,
+    id: String,
+    url: String,
+    end: NavigationEnd,
+}
+
 impl Navigations {
-    pub(crate) fn request(&mut self, tab: TabId, frame: FrameId) -> String {
+    // https://w3c.github.io/webdriver-bidi/#command-browsingContext-navigate
+    pub(crate) fn request(
+        &mut self,
+        tab: TabId,
+        frame: FrameId,
+        url: &str,
+    ) -> (String, oneshot::Receiver<NavigationEnd>) {
         let id = new_navigation_id();
-        self.requested.insert((tab, frame), id.clone());
-        id
+        self.requested
+            .entry((tab, frame))
+            .or_default()
+            .push_back(PendingNavigation {
+                id: id.clone(),
+                url: url.to_owned(),
+            });
+        let (tx, rx) = oneshot::channel();
+        self.waiters.insert(id.clone(), tx);
+        (id, rx)
     }
 
+    pub(crate) fn finish_command(&mut self, id: &str) {
+        self.waiters.remove(id);
+    }
+
+    // The command failed before the navigation began, so nothing will start it.
+    pub(crate) fn forget_request(&mut self, id: &str) {
+        self.waiters.remove(id);
+        for queue in self.requested.values_mut() {
+            queue.retain(|nav| nav.id != id);
+        }
+        self.requested.retain(|_, queue| !queue.is_empty());
+    }
+
+    // A navigation that a command requested is matched by its URL, so that a
+    // later command cannot take the id of an earlier one whose start event is
+    // still on its way.
+    fn take_requested(&mut self, key: (TabId, FrameId), url: &str) -> Option<String> {
+        let queue = self.requested.get_mut(&key)?;
+        let index = queue.iter().position(|nav| nav.url == url).unwrap_or(0);
+        let nav = queue.remove(index);
+        if queue.is_empty() {
+            self.requested.remove(&key);
+        }
+        nav.map(|nav| nav.id)
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#set-the-ongoing-navigation
     // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationStarted
-    fn start(&mut self, key: (TabId, FrameId), url: &str) -> String {
+    fn start(&mut self, key: (TabId, FrameId), url: &str) -> (String, Vec<EndedNavigation>) {
         let id = self
-            .requested
-            .remove(&key)
+            .take_requested(key, url)
             .unwrap_or_else(new_navigation_id);
+        let mut aborted = Vec::new();
+        if let Some(nav) = self.started.remove(&key) {
+            aborted.push(self.end(key.1, nav, NavigationEnd::Failed));
+        }
+        if let Some(nav) = self.loading.remove(&key) {
+            aborted.push(self.end(key.1, nav, NavigationEnd::Aborted));
+        }
         self.started.insert(
             key,
-            StartedNavigation {
+            PendingNavigation {
                 id: id.clone(),
                 url: url.to_owned(),
             },
         );
-        id
+        (id, aborted)
+    }
+
+    fn end(
+        &mut self,
+        frame: FrameId,
+        nav: PendingNavigation,
+        end: NavigationEnd,
+    ) -> EndedNavigation {
+        if let Some(waiter) = self.waiters.remove(&nav.id) {
+            let _ = waiter.send(end);
+        }
+        EndedNavigation {
+            frame,
+            id: nav.id,
+            url: nav.url,
+            end,
+        }
+    }
+
+    // https://html.spec.whatwg.org/multipage/document-lifecycle.html#destroy-a-child-navigable
+    fn discard_where(
+        &mut self,
+        mut matches: impl FnMut((TabId, FrameId)) -> bool,
+    ) -> Vec<EndedNavigation> {
+        let mut pending = Vec::new();
+        for (map, end) in [
+            (&mut self.started, NavigationEnd::Failed),
+            (&mut self.loading, NavigationEnd::Aborted),
+        ] {
+            let keys: Vec<_> = map.keys().copied().filter(|key| matches(*key)).collect();
+            for key in keys {
+                if let Some(nav) = map.remove(&key) {
+                    pending.push((key.1, nav, end));
+                }
+            }
+        }
+        let keys: Vec<_> = self
+            .requested
+            .keys()
+            .copied()
+            .filter(|key| matches(*key))
+            .collect();
+        for key in keys {
+            if let Some(queue) = self.requested.remove(&key) {
+                pending.extend(
+                    queue
+                        .into_iter()
+                        .map(|nav| (key.1, nav, NavigationEnd::Failed)),
+                );
+            }
+        }
+        pending
+            .into_iter()
+            .map(|(frame, nav, end)| self.end(frame, nav, end))
+            .collect()
     }
 
     // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationCommitted
-    fn commit(&mut self, key: (TabId, FrameId)) -> Option<String> {
-        let id = self.started.remove(&key).map(|nav| nav.id);
-        match &id {
-            Some(id) => self.loading.insert(key, id.clone()),
+    fn commit(&mut self, key: (TabId, FrameId)) -> (Option<String>, Vec<EndedNavigation>) {
+        let nav = self.started.remove(&key);
+        let id = nav.as_ref().map(|nav| nav.id.clone());
+        match nav {
+            Some(nav) => self.loading.insert(key, nav),
             None => self.loading.remove(&key),
         };
-        id
+        // A new document in a top-level context destroys the child navigables of
+        // the old one, along with any navigation still running in them.
+        let aborted = if key.1 == FrameId::MAIN {
+            self.discard_where(|(tab, frame)| tab == key.0 && frame != FrameId::MAIN)
+        } else {
+            Vec::new()
+        };
+        (id, aborted)
     }
 
     // https://w3c.github.io/webdriver-bidi/#event-browsingContext-domContentLoaded
     fn loading(&self, key: (TabId, FrameId)) -> Option<String> {
-        self.loading.get(&key).cloned()
+        self.loading.get(&key).map(|nav| nav.id.clone())
     }
 
     // https://w3c.github.io/webdriver-bidi/#event-browsingContext-load
     fn loaded(&mut self, key: (TabId, FrameId)) -> Option<String> {
-        self.loading.remove(&key)
+        self.loading.remove(&key).map(|nav| nav.id)
     }
 
     // https://w3c.github.io/webdriver-bidi/#event-browsingContext-fragmentNavigated
-    fn same_document(&mut self, key: (TabId, FrameId)) -> String {
-        self.requested
-            .remove(&key)
+    fn same_document(&mut self, key: (TabId, FrameId), url: &str) -> String {
+        self.take_requested(key, url)
             .unwrap_or_else(new_navigation_id)
     }
 
@@ -365,16 +493,31 @@ impl Navigations {
         self.started
             .get(&key)
             .map(|nav| nav.id.clone())
-            .or_else(|| self.requested.get(&key).cloned())
-            .or_else(|| self.loading.get(&key).cloned())
+            .or_else(|| {
+                self.requested
+                    .get(&key)
+                    .and_then(|queue| queue.back())
+                    .map(|nav| nav.id.clone())
+            })
+            .or_else(|| self.loading.get(&key).map(|nav| nav.id.clone()))
     }
 
     // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationFailed
     fn fail(&mut self, key: (TabId, FrameId)) -> (Option<String>, Option<String>) {
-        match self.started.remove(&key) {
+        let (id, url) = match self.started.remove(&key) {
             Some(nav) => (Some(nav.id), Some(nav.url)),
-            None => (self.requested.remove(&key), None),
+            None => (
+                self.requested
+                    .get_mut(&key)
+                    .and_then(VecDeque::pop_front)
+                    .map(|nav| nav.id),
+                None,
+            ),
+        };
+        if let Some(waiter) = id.as_ref().and_then(|id| self.waiters.remove(id)) {
+            let _ = waiter.send(NavigationEnd::Failed);
         }
+        (id, url)
     }
 }
 
@@ -579,6 +722,13 @@ fn lifecycle_task(
                     realm::on_tab_created(&state, tab).await;
                 }
                 BrowserLifecycleEvent::TabClosed { tab, user_context } => {
+                    let aborted = state
+                        .navigations
+                        .lock()
+                        .await
+                        .discard_where(|(closed, _)| closed == tab);
+                    emit_navigation_ended(&state, tab, Some(&user_context), aborted, now_millis())
+                        .await;
                     realm::on_tab_closed(&state, tab, &user_context).await;
                     let info = json!({
                         "context": format_context_id(tab, FrameId::MAIN),
@@ -906,20 +1056,31 @@ struct NavEvent<'a> {
 async fn emit_nav_event(state: &Arc<BidiState>, ev: NavEvent<'_>) {
     let context = format_context_id(ev.tab_id, ev.frame);
     let key = (ev.tab_id, ev.frame);
+    let mut ended = Vec::new();
     let (navigation, url) = {
         let mut navs = state.navigations.lock().await;
         match ev.stage {
-            NavStage::Started => (Some(navs.start(key, ev.url)), ev.url.to_owned()),
-            NavStage::Committed => (navs.commit(key), ev.url.to_owned()),
+            NavStage::Started => {
+                let (id, replaced) = navs.start(key, ev.url);
+                ended = replaced;
+                (Some(id), ev.url.to_owned())
+            }
+            NavStage::Committed => {
+                let (id, destroyed) = navs.commit(key);
+                ended = destroyed;
+                (id, ev.url.to_owned())
+            }
             NavStage::DomContentLoaded => (navs.loading(key), ev.url.to_owned()),
             NavStage::Loaded => (navs.loaded(key), ev.url.to_owned()),
-            NavStage::SameDocument => (Some(navs.same_document(key)), ev.url.to_owned()),
+            NavStage::SameDocument => (Some(navs.same_document(key, ev.url)), ev.url.to_owned()),
             NavStage::Failed => {
                 let (id, url) = navs.fail(key);
                 (id, url.unwrap_or_else(|| ev.url.to_owned()))
             }
         }
     };
+    let user_context = state.user_context_of(ev.tab_id);
+    emit_navigation_ended(state, ev.tab_id, user_context.as_ref(), ended, ev.timestamp).await;
     state
         .emit_with_user_context(
             ev.method,
@@ -932,6 +1093,37 @@ async fn emit_nav_event(state: &Arc<BidiState>, ev: NavEvent<'_>) {
             }),
         )
         .await;
+}
+
+// https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationAborted
+// https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationFailed
+pub(crate) async fn emit_navigation_ended(
+    state: &BidiState,
+    tab_id: TabId,
+    user_context: Option<&UserContextId>,
+    ended: Vec<EndedNavigation>,
+    timestamp: u64,
+) {
+    for nav in ended {
+        let method = match nav.end {
+            NavigationEnd::Aborted => "browsingContext.navigationAborted",
+            NavigationEnd::Failed => "browsingContext.navigationFailed",
+        };
+        state
+            .emit_with_context(
+                method,
+                Some(tab_id),
+                user_context,
+                json!({
+                    "context": format_context_id(tab_id, nav.frame),
+                    "navigation": nav.id,
+                    "timestamp": timestamp,
+                    "url": nav.url,
+                    "userContext": user_context.map_or(Value::Null, |uc| json!(uc.as_str())),
+                }),
+            )
+            .await;
+    }
 }
 
 async fn forward_console_event(
@@ -1226,6 +1418,12 @@ async fn forward_tab_event(
             realm::on_frame_attached(state, tab, frame).await;
         }
         TabEvent::FrameDetached { frame, parent, url } => {
+            let aborted = state
+                .navigations
+                .lock()
+                .await
+                .discard_where(|key| key == (tab_id, frame));
+            emit_navigation_ended(state, tab_id, Some(tab.user_context()), aborted, ts).await;
             realm::on_frame_detached(state, tab, frame).await;
             emit_frame_lifecycle(
                 state,
@@ -1631,49 +1829,50 @@ fn bidi_remote_text(val: &Value) -> String {
 
 #[cfg(test)]
 mod tests {
-    use browser::{FrameId, TabId};
+    use super::*;
 
-    use super::Navigations;
+    const A: &str = "https://example.test/a";
+    const B: &str = "https://example.test/b";
 
     fn key(tab: u64) -> (TabId, FrameId) {
         (TabId::new(tab), FrameId::MAIN)
     }
 
     fn request(navs: &mut Navigations, tab: u64) -> String {
-        navs.request(TabId::new(tab), FrameId::MAIN)
+        navs.request(TabId::new(tab), FrameId::MAIN, A).0
     }
 
     #[test]
     fn start_reuses_the_request_id_for_the_same_frame() {
         let mut navs = Navigations::default();
         let requested = request(&mut navs, 1);
-        assert_eq!(navs.start(key(1), "https://example.test/a"), requested);
+        assert_eq!(navs.start(key(1), A).0, requested);
     }
 
     #[test]
     fn start_ignores_a_request_recorded_for_another_tab() {
         let mut navs = Navigations::default();
         let requested = request(&mut navs, 1);
-        let started = navs.start(key(2), "https://example.test/b");
+        let started = navs.start(key(2), B).0;
         assert_ne!(started, requested);
-        assert_eq!(navs.same_document(key(1)), requested);
+        assert_eq!(navs.same_document(key(1), A), requested);
     }
 
     #[test]
     fn start_ignores_a_request_recorded_for_another_frame() {
         let mut navs = Navigations::default();
         let other = (TabId::new(1), FrameId::new(1));
-        let requested = navs.request(other.0, other.1);
-        let started = navs.start(key(1), "https://example.test/b");
+        let requested = navs.request(other.0, other.1, A).0;
+        let started = navs.start(key(1), B).0;
         assert_ne!(started, requested);
-        assert_eq!(navs.same_document(other), requested);
+        assert_eq!(navs.same_document(other, A), requested);
     }
 
     #[test]
     fn commit_moves_the_started_navigation_into_the_loading_document() {
         let mut navs = Navigations::default();
-        let id = navs.start(key(1), "https://example.test/a");
-        assert_eq!(navs.commit(key(1)), Some(id.clone()));
+        let id = navs.start(key(1), A).0;
+        assert_eq!(navs.commit(key(1)).0, Some(id.clone()));
         assert_eq!(navs.loading(key(1)), Some(id.clone()));
         assert_eq!(navs.loaded(key(1)), Some(id));
         assert_eq!(navs.loading(key(1)), None);
@@ -1682,9 +1881,9 @@ mod tests {
     #[test]
     fn commit_without_a_started_navigation_clears_a_stale_loading_id() {
         let mut navs = Navigations::default();
-        let id = navs.start(key(1), "https://example.test/a");
-        assert_eq!(navs.commit(key(1)), Some(id));
-        assert_eq!(navs.commit(key(1)), None);
+        let id = navs.start(key(1), A).0;
+        assert_eq!(navs.commit(key(1)).0, Some(id));
+        assert_eq!(navs.commit(key(1)).0, None);
         assert_eq!(navs.loading(key(1)), None);
     }
 
@@ -1692,18 +1891,15 @@ mod tests {
     fn same_document_claims_the_requested_id_once() {
         let mut navs = Navigations::default();
         let requested = request(&mut navs, 1);
-        assert_eq!(navs.same_document(key(1)), requested);
-        assert_ne!(navs.same_document(key(1)), requested);
+        assert_eq!(navs.same_document(key(1), A), requested);
+        assert_ne!(navs.same_document(key(1), A), requested);
     }
 
     #[test]
     fn fail_reports_the_started_url_before_the_requested_id() {
         let mut navs = Navigations::default();
-        let id = navs.start(key(1), "https://example.test/a");
-        assert_eq!(
-            navs.fail(key(1)),
-            (Some(id), Some("https://example.test/a".to_owned()))
-        );
+        let id = navs.start(key(1), A).0;
+        assert_eq!(navs.fail(key(1)), (Some(id), Some(A.to_owned())));
         let requested = request(&mut navs, 1);
         assert_eq!(navs.fail(key(1)), (Some(requested), None));
         assert_eq!(navs.fail(key(1)), (None, None));
@@ -1712,13 +1908,13 @@ mod tests {
     #[test]
     fn request_does_not_replace_the_loading_document_id() {
         let mut navs = Navigations::default();
-        let loading = navs.start(key(1), "https://example.test/a");
-        assert_eq!(navs.commit(key(1)), Some(loading.clone()));
+        let loading = navs.start(key(1), A).0;
+        assert_eq!(navs.commit(key(1)).0, Some(loading.clone()));
         let requested = request(&mut navs, 1);
         assert_eq!(navs.loading(key(1)), Some(loading.clone()));
         assert_eq!(navs.for_request(key(1)), Some(requested));
-        let next = navs.start(key(1), "https://example.test/b");
-        assert_eq!(navs.commit(key(1)), Some(next.clone()));
+        let next = navs.start(key(1), B).0;
+        assert_eq!(navs.commit(key(1)).0, Some(next.clone()));
         assert_eq!(navs.loading(key(1)), Some(next));
         assert_ne!(navs.loading(key(1)), Some(loading));
     }
@@ -1726,13 +1922,84 @@ mod tests {
     #[test]
     fn for_request_prefers_started_then_requested_then_loading() {
         let mut navs = Navigations::default();
-        let loading = navs.start(key(1), "https://example.test/a");
+        let loading = navs.start(key(1), A).0;
         assert_eq!(navs.for_request(key(1)), Some(loading.clone()));
-        assert_eq!(navs.commit(key(1)), Some(loading.clone()));
+        assert_eq!(navs.commit(key(1)).0, Some(loading.clone()));
         assert_eq!(navs.for_request(key(1)), Some(loading));
         let requested = request(&mut navs, 1);
         assert_eq!(navs.for_request(key(1)), Some(requested));
-        let started = navs.start(key(1), "https://example.test/b");
+        let started = navs.start(key(1), B).0;
         assert_eq!(navs.for_request(key(1)), Some(started));
+    }
+
+    #[test]
+    fn navigation_replaced_before_commit_fails() {
+        let key = (TabId::new(1), FrameId::MAIN);
+        let mut navs = Navigations::default();
+        let (first, mut first_rx) = navs.request(key.0, key.1, A);
+        let (started, ended) = navs.start(key, A);
+        assert_eq!(started, first);
+        assert!(ended.is_empty());
+        let (second, _second_rx) = navs.request(key.0, key.1, B);
+        let (started, ended) = navs.start(key, B);
+        assert_eq!(started, second);
+        assert_eq!(ended.len(), 1);
+        assert_eq!(ended[0].id, first);
+        assert_eq!(ended[0].url, A);
+        assert_eq!(ended[0].end, NavigationEnd::Failed);
+        assert_eq!(first_rx.try_recv(), Ok(NavigationEnd::Failed));
+    }
+
+    #[test]
+    fn late_start_event_keeps_its_own_id() {
+        let key = (TabId::new(1), FrameId::MAIN);
+        let mut navs = Navigations::default();
+        let (first, _) = navs.request(key.0, key.1, A);
+        let (second, _) = navs.request(key.0, key.1, B);
+        assert_eq!(navs.start(key, A).0, first);
+        let (started, ended) = navs.start(key, B);
+        assert_eq!(started, second);
+        assert_eq!(ended[0].id, first);
+    }
+
+    #[test]
+    fn navigation_from_a_loading_document_aborts_it() {
+        let key = (TabId::new(1), FrameId::MAIN);
+        let mut navs = Navigations::default();
+        let (first, mut first_rx) = navs.request(key.0, key.1, A);
+        navs.start(key, A);
+        assert_eq!(navs.commit(key).0, Some(first.clone()));
+        let (_, ended) = navs.start(key, B);
+        assert_eq!(ended[0].id, first);
+        assert_eq!(ended[0].end, NavigationEnd::Aborted);
+        assert_eq!(first_rx.try_recv(), Ok(NavigationEnd::Aborted));
+        assert_eq!(navs.loaded(key), None);
+    }
+
+    #[test]
+    fn top_level_commit_ends_child_navigations() {
+        let tab = TabId::new(1);
+        let child = (tab, FrameId::new(3));
+        let main = (tab, FrameId::MAIN);
+        let mut navs = Navigations::default();
+        let (child_nav, mut child_rx) = navs.request(tab, child.1, B);
+        navs.start(child, B);
+        navs.start(main, A);
+        let (_, ended) = navs.commit(main);
+        assert_eq!(ended.len(), 1);
+        assert_eq!(ended[0].id, child_nav);
+        assert_eq!(ended[0].frame, child.1);
+        assert_eq!(child_rx.try_recv(), Ok(NavigationEnd::Failed));
+    }
+
+    #[test]
+    fn closing_a_tab_ends_requested_navigations() {
+        let tab = TabId::new(4);
+        let mut navs = Navigations::default();
+        let (id, _) = navs.request(tab, FrameId::MAIN, A);
+        let ended = navs.discard_where(|(closed, _)| closed == tab);
+        assert_eq!(ended.len(), 1);
+        assert_eq!(ended[0].id, id);
+        assert!(navs.discard_where(|_| true).is_empty());
     }
 }
