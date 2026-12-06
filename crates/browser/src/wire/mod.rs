@@ -116,6 +116,8 @@ pub enum Command {
     DocumentState {
         frame: FrameId,
     },
+    // https://html.spec.whatwg.org/multipage/webappapis.html#event-loops
+    ScheduleState,
     Dom {
         frame: FrameId,
         request: renderer::DomRequest,
@@ -132,6 +134,7 @@ pub enum Reply {
     Generation(Result<u64, TabError>),
     ContentSize(Result<(f32, f32), TabError>),
     DocumentState(Result<renderer::DocumentLoadState, TabError>),
+    ScheduleState(Result<renderer::ScheduleState, TabError>),
     Dom(Result<Box<renderer::DomReply>, TabError>),
 }
 
