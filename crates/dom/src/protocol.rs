@@ -468,6 +468,8 @@ pub struct TabState {
     pub time_zone: Option<TimeZone>,
     // https://w3c.github.io/webdriver-bidi/#module-emulation
     pub emulation: Emulation,
+    // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-csp-is-bypassed
+    pub bypass_csp: bool,
 }
 
 // https://w3c.github.io/webdriver-bidi/#get-webdriver-configuration-value
@@ -917,6 +919,25 @@ impl ResponseHead {
             bindings: Vec::new(),
             source: ResponseSource::Local { inherited },
         }
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-csp-is-bypassed
+    pub fn bypass_csp(&mut self) {
+        match &mut self.source {
+            ResponseSource::Http(head) => {
+                head.policy.csp = crate::csp::List::empty();
+                head.policy.sandbox = SandboxFlags::empty();
+            }
+            ResponseSource::Local {
+                inherited: Some(policy),
+            } => policy.csp = crate::csp::List::empty(),
+            ResponseSource::Local { inherited: None } => {}
+        }
+    }
+
+    #[must_use]
+    pub fn has_csp(&self) -> bool {
+        !self.source.policy().csp.is_empty() || !self.source.policy().sandbox.is_empty()
     }
 }
 

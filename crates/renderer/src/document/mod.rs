@@ -2000,6 +2000,8 @@ impl Document {
                 .tree
                 .set_main_auxiliary_with_opener(tab.auxiliary_with_opener);
             shared.tree.set_popup_sandbox(frame, tab.popup_sandbox);
+            // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-csp-is-bypassed
+            shared.tree.set_bypass_csp(frame, tab.bypass_csp);
         }
         self.world.borrow_mut().install_sandbox(tab.popup_sandbox);
         self.world.borrow().win_mut().own_window = tab.id;
@@ -2096,7 +2098,21 @@ impl Document {
         });
     }
 
+    // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-csp-is-bypassed
+    fn csp_bypassed(&self) -> bool {
+        self.shared.lock().tree.bypass_csp(self.frame)
+    }
+
     pub(crate) fn install_head(&mut self, head: &ResponseHead, origin: Option<url::Origin>) {
+        let bypassed;
+        let head = if head.has_csp() && self.csp_bypassed() {
+            let mut stripped = head.clone();
+            stripped.bypass_csp();
+            bypassed = stripped;
+            &bypassed
+        } else {
+            head
+        };
         // https://w3c.github.io/hr-time/#dfn-time-origin
         let time_origin = self
             .nav_start
@@ -3758,13 +3774,17 @@ impl Document {
         embedder: Option<FrameId>,
         ancestors: &[Url],
     ) {
-        let head = ResponseHead::http(
+        let mut head = ResponseHead::http(
             outcome.status,
             url.clone(),
             outcome.content_type.clone(),
             &outcome.headers,
             outcome.address_space,
         );
+        // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-csp-is-bypassed
+        if self.csp_bypassed() {
+            head.bypass_csp();
+        }
         let policy = &head.source.policy().csp;
         self.set_reporting_endpoints(head.source.reporting_endpoints());
         if embedder.is_some()

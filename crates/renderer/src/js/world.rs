@@ -1460,6 +1460,8 @@ pub(crate) struct DocumentState {
     // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-single-module-script
     // https://html.spec.whatwg.org/multipage/workers.html#worker-processing-model
     pub(crate) worker_owner_csp: Option<crate::csp::List>,
+    // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-csp-is-bypassed
+    pub(crate) bypass_csp: bool,
 
     pub(crate) custom_construction: Vec<NodeId>,
     remote_ids: HashMap<NodeId, u64>,
@@ -3430,6 +3432,11 @@ impl World {
     // https://w3c.github.io/webappsec-csp/#meta-element
     pub(crate) fn apply_meta_policy(&mut self, id: NodeId) {
         if self.doc.borrow().state.applied_csp_metas.contains(&id) {
+            return;
+        }
+        // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-csp-is-bypassed
+        if self.doc.borrow().state.bypass_csp || self.shared().lock().tree.bypass_csp(self.frame())
+        {
             return;
         }
         let content = self

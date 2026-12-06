@@ -419,6 +419,7 @@ mod tests {
                     )),
                     forced_colors: Some(renderer::ForcedColorsTheme::Dark),
                 },
+                bypass_csp: true,
             };
             let message: crate::wire::ToRenderer = crate::exchange::Frame::Call {
                 id: crate::exchange::RequestId::new(1),
