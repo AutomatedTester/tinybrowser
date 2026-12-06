@@ -105,16 +105,37 @@ impl Document {
             return false;
         };
         let base = &parsed.document.base;
-        // https://html.spec.whatwg.org/multipage/dom.html#allows-adding-render-blocking-elements
-        if parsed.content_type == "text/html" && base.find_body_node().is_none() {
+        // https://html.spec.whatwg.org/multipage/dom.html#allows-adding-render-blocking-elements — the spec's body-null test exists to let the parser add elements, so an active parser is the real condition; a script that removes the body after parsing must not re-enter the pre-body phase.
+        if parsed.content_type == "text/html"
+            && world.doc().parser_active
+            && base.find_body_node().is_none()
+        {
             return true;
         }
+        let is_stylesheet_link = |id: blitz_dom::NodeId| {
+            base.get_node(id)
+                .and_then(|node| node.data.downcast_element())
+                .is_some_and(|element| {
+                    element.name.local == markup5ever::local_name!("link")
+                        && crate::dom::tree::attr(base, id, "rel").is_some_and(|rels| {
+                            rels.split_ascii_whitespace()
+                                .any(|rel| rel.eq_ignore_ascii_case("stylesheet"))
+                        })
+                })
+        };
         let rendered = |id: blitz_dom::NodeId| {
-            crate::dom::tree::attr(base, id, "blocking").is_some_and(|tokens| {
+            let explicit = crate::dom::tree::attr(base, id, "blocking").is_some_and(|tokens| {
                 tokens
                     .split_ascii_whitespace()
                     .any(|token| token == "render")
-            })
+            });
+            // https://html.spec.whatwg.org/multipage/semantics.html#the-link-element — a parser-created style sheet link is implicitly potentially render-blocking.
+            explicit
+                || (is_stylesheet_link(id)
+                    && world.is_parser_inserted(crate::dom::tree::NodeId {
+                        document: parsed.id,
+                        node: id,
+                    }))
         };
         // https://html.spec.whatwg.org/multipage/semantics.html#the-link-element — a style sheet that is still loading blocks rendering while its link is marked render-blocking.
         if base.pending_critical_resource_nodes().any(rendered) {
@@ -176,7 +197,14 @@ impl Document {
                 return;
             }
         }
-        // https://drafts.csswg.org/resize-observer-1/#deliver-resize-error — reaching the loop limit means the document still has observations the broadcast skipped.
+        let _passes = self.settle_layout();
+        let mut skipped = self.fire_js_bool(crate::js::JsRealm::has_pending_resize_observations);
+        skipped |=
+            self.for_each_isolated_realm_bool(crate::js::JsRealm::has_pending_resize_observations);
+        if !skipped {
+            return;
+        }
+        // https://drafts.csswg.org/resize-observer-1/#deliver-resize-error
         self.fire_js(crate::js::JsRealm::fire_resize_loop_error);
         self.for_each_isolated_realm(crate::js::JsRealm::fire_resize_loop_error);
     }

@@ -531,6 +531,68 @@ struct InsertedNode {
     id: NodeId,
     handler: bool,
     kind: InsertedKind,
+    parser_blocking: bool,
+}
+
+// https://html.spec.whatwg.org/multipage/parsing.html#parser-inserted
+fn parser_blocking(base: &blitz_dom::BaseDocument, node: blitz_traits::node_id::NodeId) -> bool {
+    // https://html.spec.whatwg.org/multipage/semantics.html#the-style-element
+    // https://html.spec.whatwg.org/multipage/semantics.html#the-link-element
+    crate::dom::tree::is_html_element(base, node, "style")
+        || (crate::dom::tree::is_html_element(base, node, "link")
+            && crate::dom::tree::attr(base, node, "rel").is_some_and(|rels| {
+                rels.split_ascii_whitespace()
+                    .any(|rel| rel.eq_ignore_ascii_case("stylesheet"))
+            }))
+}
+
+// https://html.spec.whatwg.org/multipage/parsing.html#creating-and-inserting-nodes
+fn collect_inserted(
+    world: &Rc<RefCell<World>>,
+    document: u32,
+    nodes: Vec<blitz_traits::node_id::NodeId>,
+) -> Vec<InsertedNode> {
+    let world_ref = world.borrow();
+    let Some(parsed) = world_ref.document(NodeId::from_raw((document, 0))) else {
+        return Vec::new();
+    };
+    let base = &parsed.document.base;
+    let mut inserted = Vec::new();
+    for node in nodes {
+        let Some(tree) = base.get_node(node) else {
+            continue;
+        };
+        let Some(element) = tree.data.downcast_element() else {
+            continue;
+        };
+        let id = NodeId { document, node };
+        let handler = element.attrs.iter().any(|attribute| {
+            attribute.name.ns == markup5ever::ns!()
+                && crate::dom::tree::is_handler_attribute_name(attribute.name.local.as_ref())
+        });
+        let kind = if !crate::dom::tree::is_connected(base, node) {
+            InsertedKind::Other
+        } else if crate::dom::tree::is_html_element(base, node, "option") {
+            InsertedKind::Option
+        } else if crate::dom::tree::is_html_element(base, node, "input") {
+            InsertedKind::Input
+        } else if crate::dom::tree::is_html_element(base, node, "base") {
+            InsertedKind::Base
+        } else if crate::dom::tree::is_html_element(base, node, "meta") {
+            InsertedKind::Meta
+        } else if crate::dom::tree::is_child_navigable_container(base, node) {
+            InsertedKind::Iframe
+        } else {
+            InsertedKind::Other
+        };
+        inserted.push(InsertedNode {
+            id,
+            handler,
+            kind,
+            parser_blocking: parser_blocking(base, node),
+        });
+    }
+    inserted
 }
 
 // https://html.spec.whatwg.org/multipage/parsing.html#creating-and-inserting-nodes
@@ -542,44 +604,14 @@ fn process_inserted(
     if nodes.is_empty() {
         return;
     }
-    let inserted: Vec<InsertedNode> = {
-        let world_ref = world.borrow();
-        let Some(parsed) = world_ref.document(NodeId::from_raw((document, 0))) else {
-            return;
-        };
-        let base = &parsed.document.base;
-        let mut inserted = Vec::new();
-        for node in nodes {
-            let Some(tree) = base.get_node(node) else {
-                continue;
-            };
-            let Some(element) = tree.data.downcast_element() else {
-                continue;
-            };
-            let id = NodeId { document, node };
-            let handler = element.attrs.iter().any(|attribute| {
-                attribute.name.ns == markup5ever::ns!()
-                    && crate::dom::tree::is_handler_attribute_name(attribute.name.local.as_ref())
-            });
-            let kind = if !crate::dom::tree::is_connected(base, node) {
-                InsertedKind::Other
-            } else if crate::dom::tree::is_html_element(base, node, "option") {
-                InsertedKind::Option
-            } else if crate::dom::tree::is_html_element(base, node, "input") {
-                InsertedKind::Input
-            } else if crate::dom::tree::is_html_element(base, node, "base") {
-                InsertedKind::Base
-            } else if crate::dom::tree::is_html_element(base, node, "meta") {
-                InsertedKind::Meta
-            } else if crate::dom::tree::is_child_navigable_container(base, node) {
-                InsertedKind::Iframe
-            } else {
-                InsertedKind::Other
-            };
-            inserted.push(InsertedNode { id, handler, kind });
+    let inserted = collect_inserted(world, document, nodes);
+    // https://html.spec.whatwg.org/multipage/parsing.html#parser-inserted — a parser-created style sheet link or style element is implicitly potentially render-blocking.
+    {
+        let mut world_ref = world.borrow_mut();
+        for node in inserted.iter().filter(|node| node.parser_blocking) {
+            world_ref.mark_parser_inserted(node.id);
         }
-        inserted
-    };
+    }
     // https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-content-attributes
     let context = world.borrow().realm_context.clone();
     if let Some(context) = context {

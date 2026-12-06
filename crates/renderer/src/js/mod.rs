@@ -1506,13 +1506,21 @@ impl JsRealm {
         self.with_budget(None, MicrotaskCheckpoint::Perform, || {
             self.context.with(|ctx| {
                 let host = bridge::object(&ctx)?;
-                let Some(func) =
-                    host.get::<_, Option<Function>>("__tbBroadcastResizeObservations")?
-                else {
-                    return Ok(false);
-                };
+                let func = host.get::<_, Function>("__tbBroadcastResizeObservations")?;
                 let delivered = func.call::<_, bool>(())?;
                 Ok(delivered)
+            })
+        })
+    }
+
+    // https://drafts.csswg.org/resize-observer-1/#has-skipped-resize-observations
+    pub(crate) fn has_pending_resize_observations(&self) -> Result<bool, JsError> {
+        self.with_budget(None, MicrotaskCheckpoint::Perform, || {
+            self.context.with(|ctx| {
+                let host = bridge::object(&ctx)?;
+                let func = host.get::<_, Function>("__tbHasPendingResizeObservations")?;
+                let pending = func.call::<_, bool>(())?;
+                Ok(pending)
             })
         })
     }
@@ -1522,9 +1530,7 @@ impl JsRealm {
         self.with_budget(None, MicrotaskCheckpoint::Perform, || {
             self.context.with(|ctx| {
                 let host = bridge::object(&ctx)?;
-                let Some(func) = host.get::<_, Option<Function>>("__tbResizeLoopError")? else {
-                    return Ok(());
-                };
+                let func = host.get::<_, Function>("__tbResizeLoopError")?;
                 func.call::<_, ()>(())?;
                 Ok(())
             })
@@ -1536,11 +1542,7 @@ impl JsRealm {
         self.with_budget(None, MicrotaskCheckpoint::Perform, || {
             self.context.with(|ctx| {
                 let host = bridge::object(&ctx)?;
-                let Some(func) =
-                    host.get::<_, Option<Function>>("__tbUpdateIntersectionObservations")?
-                else {
-                    return Ok(());
-                };
+                let func = host.get::<_, Function>("__tbUpdateIntersectionObservations")?;
                 func.call::<_, ()>((timestamp,))?;
                 Ok(())
             })
@@ -1942,12 +1944,13 @@ impl JsRealm {
     fn install(&self) -> Result<(), JsError> {
         let world = self.world.clone();
         let isolated = world.borrow().is_isolated();
+        let observations_pending = Rc::clone(&world.borrow().observations_pending);
         bridge::prepare(&self.runtime, &world)?;
         self.context.with(|ctx| {
             bindings::install(&ctx, &world)?;
             self.install_task_host_functions(&ctx, &world)?;
             Self::install_animation_frame_host_functions(&ctx, &self.animation_frames)?;
-            install_observation_host_functions(&ctx)?;
+            install_observation_host_functions(&ctx, &observations_pending)?;
             Self::install_document_host_functions(&ctx, &world)?;
             Self::install_url_host_functions(&ctx, &world)?;
             install_storage_host_functions(&ctx, &world)?;
@@ -2754,18 +2757,16 @@ fn random_bytes(ctx: Ctx<'_>, length: usize) -> rquickjs::Result<TypedArray<'_, 
 
 // https://drafts.csswg.org/resize-observer/#html-event-loop
 // https://w3c.github.io/IntersectionObserver/#run-the-update-intersection-observations-steps
-fn observation_pending(ctx: Ctx<'_>) {
-    if let Ok(world) = bindings::world(&ctx) {
-        world.borrow().observations_pending.set(true);
-    }
-}
-
-crate::js::host_fn::host_fn!(wrap_observation_pending = observation_pending(ctx) -> ());
-
-fn install_observation_host_functions(ctx: &Ctx<'_>) -> Result<(), JsError> {
+fn install_observation_host_functions(
+    ctx: &Ctx<'_>,
+    pending: &Rc<Cell<bool>>,
+) -> Result<(), JsError> {
+    let pending = Rc::clone(pending);
     bridge::object(ctx)?.set(
         "__tbObservationPending",
-        crate::js::host_fn::function(ctx, 0, wrap_observation_pending)?,
+        Func::from(move || {
+            pending.set(true);
+        }),
     )?;
     Ok(())
 }

@@ -117,9 +117,11 @@ impl Engine {
             "every document is reachable from a document with no container"
         );
         ordered.retain(|frame| {
-            self.frames
+            !self
+                .frames
                 .get_mut(frame)
-                .is_none_or(|document| !document.is_render_blocked(now))
+                .expect("every ordered frame comes from self.frames")
+                .is_render_blocked(now)
         });
         ordered
     }
@@ -346,6 +348,96 @@ mod tests {
         );
     }
 
+    // https://html.spec.whatwg.org/multipage/dom.html#allows-adding-render-blocking-elements — only an active parser can still add a body, so removing the body after load must not re-enter the pre-body render-blocked phase.
+    #[test]
+    fn removing_the_body_after_load_does_not_render_block_the_page() {
+        let (mut engine, clock) = clocked_engine();
+        mount(&mut engine, "<!doctype html><body><p>body</p></body>");
+        let _ = engine.drain_ready();
+        eval(
+            &mut engine,
+            "window.frames = 0;\
+             requestAnimationFrame(() => { frames += 1; });\
+             document.body.remove()",
+        );
+        clock.advance_ms(20);
+        engine.update_rendering();
+        assert_eq!(
+            eval(&mut engine, "String(frames)"),
+            "1",
+            "the parser has finished, so the missing body is not a render-blocking element set"
+        );
+    }
+
+    // https://html.spec.whatwg.org/multipage/semantics.html#the-link-element — a parser-created style sheet link is implicitly potentially render-blocking, even without a `blocking=render` attribute.
+    #[test]
+    fn an_implicitly_render_blocking_stylesheet_suppresses_the_frame_until_the_timeout() {
+        let clock = Arc::new(ManualClock::new());
+        let services: Arc<dyn crate::BrowserServices> =
+            Arc::new(NullServices::hanging_dial_on_clock(
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                net::Clock::new(Arc::clone(&clock)),
+            ));
+        let mut engine = Engine::new(
+            services,
+            Arc::new(crate::js::Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+        );
+        mount(
+            &mut engine,
+            "<!doctype html><link rel=stylesheet href=https://example.test/a.css>\
+             <script>window.frames = 0; requestAnimationFrame(() => { frames += 1; })</script>",
+        );
+        let _ = engine.drain_ready();
+        clock.advance_ms(20);
+        engine.update_rendering();
+        assert_eq!(
+            eval(&mut engine, "String(frames)"),
+            "0",
+            "the parser created the style sheet link, so it blocks rendering until its UA-defined timeout"
+        );
+        clock.advance_ms(5_000);
+        engine.update_rendering();
+        assert_eq!(
+            eval(&mut engine, "String(frames)"),
+            "1",
+            "the UA-defined timeout stops a stuck implicit render-blocking resource from suppressing rendering forever"
+        );
+    }
+
+    // https://html.spec.whatwg.org/multipage/dom.html#render-blocked — a document whose render-blocking resource outlived the UA-defined timeout is no longer render-blocked, so its consumed invalidation must let the frame loop idle.
+    #[test]
+    fn a_timed_out_render_blocking_stylesheet_lets_the_frame_loop_idle() {
+        let clock = Arc::new(ManualClock::new());
+        let services: Arc<dyn crate::BrowserServices> =
+            Arc::new(NullServices::hanging_dial_on_clock(
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                net::Clock::new(Arc::clone(&clock)),
+            ));
+        let mut engine = Engine::new(
+            services,
+            Arc::new(crate::js::Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+        );
+        mount(
+            &mut engine,
+            "<!doctype html><link rel=stylesheet blocking=render href=https://example.test/a.css>\
+             <p>blocked</p>",
+        );
+        let _ = engine.drain_ready();
+        clock.advance_ms(5_000);
+        engine.update_rendering();
+        assert!(
+            !engine.rendering_needed(),
+            "a timed-out render-blocking resource must not keep the frame loop alive"
+        );
+        assert_eq!(engine.frame_deadline(), None, "the page must idle");
+    }
+
     // https://html.spec.whatwg.org/multipage/webappapis.html#update-the-rendering — "gather/broadcast active resize observations" and "run the update intersection observations steps" come after "run the animation frame callbacks".
     #[test]
     fn intersection_observations_run_after_animation_frame_callbacks() {
@@ -420,6 +512,36 @@ mod tests {
         clock.advance_ms(20);
         let _ = engine.drain_ready();
         assert_eq!(eval(&mut engine, "window.got"), "raf");
+    }
+
+    // https://drafts.csswg.org/web-animations-1/#update-animations-and-send-events — an idle drain step resolves layout after load, but only the rendering update's "update animations and send events" step dispatches the transition it creates.
+    #[test]
+    fn a_transition_started_after_load_waits_for_the_rendering_update() {
+        let (mut engine, clock) = clocked_engine();
+        mount(
+            &mut engine,
+            "<!doctype html><div id=box style='width:10px;transition:width 1s linear'></div>",
+        );
+        let _ = engine.drain_ready();
+        eval(
+            &mut engine,
+            "window.events = 0;\
+             box.addEventListener('transitionrun', () => { events += 1; });\
+             box.style.width = '100px'",
+        );
+        let _ = engine.drain_ready();
+        assert_eq!(
+            eval(&mut engine, "String(events)"),
+            "0",
+            "the idle drain step resolves layout, but dispatching the event there skips the frame interval and the rendering step's ordering"
+        );
+        clock.advance_ms(20);
+        let _ = engine.drain_ready();
+        assert_eq!(
+            eval(&mut engine, "String(events)"),
+            "1",
+            "the rendering update dispatches the queued event"
+        );
     }
 
     // https://drafts.csswg.org/web-animations-1/#update-animations-and-send-events — a transition created by the style change is reported by the next rendering update's "update animations and send events", before that update's animation frame callbacks.
@@ -508,6 +630,84 @@ mod tests {
             "10,30",
             "the loop gathers again after the callback's style change, so the new size is delivered by the same rendering update; stopping after one round reports only the first size"
         );
+    }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#update-the-rendering — the loop reports only observations the final gather skipped, so a loop that converges on its last round must not deliver the error.
+    #[test]
+    fn a_resize_observer_loop_that_converges_on_the_last_round_reports_no_error() {
+        let (mut engine, clock) = clocked_engine();
+        mount(
+            &mut engine,
+            "<!doctype html><div id=box style='width:10px;height:10px'></div>",
+        );
+        let _ = engine.drain_ready();
+        eval(
+            &mut engine,
+            "window.errors = 0;\
+             addEventListener('error', event => {\
+               if (String(event.message).includes('ResizeObserver')) { errors += 1; }\
+             });\
+             new ResizeObserver(entries => {\
+               const entry = entries[0];\
+               const width = entry.contentRect.width;\
+               if (width < 50) { entry.target.style.width = (width + 10) + 'px'; }\
+             }).observe(document.getElementById('box'))",
+        );
+        clock.advance_ms(20);
+        let _ = engine.drain_ready();
+        assert_eq!(
+            eval(&mut engine, "String(errors)"),
+            "0",
+            "the fifth round delivers the final size and the callback leaves it, so no observation was skipped"
+        );
+    }
+
+    // https://drafts.csswg.org/css-animations-1/#events — removing the document element removes every animated node, so the animation that kept the frame loop alive must stop asking for frames.
+    #[test]
+    fn removing_the_document_element_ends_a_css_animation() {
+        let (mut engine, clock) = clocked_engine();
+        mount(
+            &mut engine,
+            "<!doctype html><style>@keyframes grow { from { width: 10px } to { width: 100px } }\
+             #box { animation: grow 10s linear }</style><div id=box></div>",
+        );
+        let _ = engine.drain_ready();
+        clock.advance_ms(20);
+        let _ = engine.drain_ready();
+        assert!(
+            engine.rendering_needed(),
+            "the finite animation asks for frames"
+        );
+        eval(&mut engine, "document.documentElement.remove()");
+        clock.advance_ms(20);
+        let _ = engine.drain_ready();
+        assert!(
+            !engine.rendering_needed(),
+            "no node remains in the document, so the animation set must be dropped with the tree"
+        );
+        assert_eq!(engine.frame_deadline(), None, "the page must idle");
+    }
+
+    // https://drafts.csswg.org/css-animations-1/#events — a finished finite animation held by `forwards` is not finishing, even while an infinite animation keeps the document's animation flag set.
+    #[test]
+    fn a_finished_forwards_animation_does_not_keep_the_frame_loop_alive() {
+        let (mut engine, clock) = clocked_engine();
+        mount(
+            &mut engine,
+            "<!doctype html><style>\
+             @keyframes fade { from { opacity: 1 } to { opacity: 0 } }\
+             @keyframes grow { from { width: 10px } to { width: 20px } }\
+             #box { animation: fade 10s linear infinite, grow 100ms linear forwards }\
+             </style><div id=box></div>",
+        );
+        let _ = engine.drain_ready();
+        clock.advance_ms(200);
+        let _ = engine.drain_ready();
+        assert!(
+            !engine.rendering_needed(),
+            "the finite animation finished and the infinite one is excluded, so no style resolve is owed"
+        );
+        assert_eq!(engine.frame_deadline(), None, "the page must idle");
     }
 
     // https://html.spec.whatwg.org/multipage/webappapis.html#update-the-rendering — removing the document element leaves no tree, so the rendering step must consume its pending layout and let the frame loop idle.

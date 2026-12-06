@@ -414,7 +414,6 @@
   const entrySlots = host.slots('ResizeObserverEntry');
   const sizeSlots = host.slots('ResizeObserverSize');
   const computedStyle = globalThis.getComputedStyle;
-  const ErrorEventCtor = globalThis.ErrorEvent;
   const dispatchEvent = globalThis.EventTarget.prototype.dispatchEvent;
   const create = Object.create;
   const freeze = __tbFreeze;
@@ -572,6 +571,11 @@
   const isElement = value => value !== null && typeof value === 'object'
     && value.nodeType === 1;
 
+  const isChanged = (registration, size) =>
+    !registration.delivered
+    || size.inline !== registration.inline
+    || size.block !== registration.block;
+
   const deliverOnce = () => {
     let delivered = false;
     for (const observer of live.values()) {
@@ -581,9 +585,7 @@
       for (const registration of data.registrations) {
         const measured = measure(registration.target);
         const size = boxSize(measured, registration.box);
-        if (registration.delivered
-            && size.inline === registration.inline
-            && size.block === registration.block) {
+        if (!isChanged(registration, size)) {
           continue;
         }
         registration.delivered = true;
@@ -602,12 +604,28 @@
     }
     return delivered;
   };
+  // https://drafts.csswg.org/resize-observer-1/#has-skipped-resize-observations
+  const hasPending = () => {
+    for (const observer of live.values()) {
+      const data = observers.get(observer);
+      if (!data) continue;
+      for (const registration of data.registrations) {
+        const size = boxSize(measure(registration.target), registration.box);
+        if (isChanged(registration, size)) return true;
+      }
+    }
+    return false;
+  };
   // https://drafts.csswg.org/resize-observer-1/#broadcast-resize-notifications-h — one round of the document's resize observer loop; the host recalculates styles and layout between rounds.
   host.__tbBroadcastResizeObservations = function() {
     return deliverOnce();
   };
+  host.__tbHasPendingResizeObservations = function() {
+    return hasPending();
+  };
   // https://drafts.csswg.org/resize-observer-1/#deliver-resize-error
   host.__tbResizeLoopError = function() {
+    const ErrorEventCtor = globalThis.ErrorEvent;
     if (typeof ErrorEventCtor === 'function') {
       const event = new ErrorEventCtor('error', {
         message: 'ResizeObserver loop completed with undelivered notifications.',
