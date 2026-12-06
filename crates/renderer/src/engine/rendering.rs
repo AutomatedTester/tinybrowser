@@ -42,7 +42,8 @@ impl Engine {
         self.last_rendering = now;
         // https://drafts.csswg.org/web-animations-1/#update-animations-and-send-events
         self.runtime.advance_rendering_time(now);
-        let documents = self.rendering_documents();
+        // https://html.spec.whatwg.org/multipage/webappapis.html#update-the-rendering — "Filter non-renderable documents: Remove from docs any Document object doc for which ... doc is render-blocked."
+        let documents = self.rendering_documents(now);
         for frame in &documents {
             if let Some(document) = self.frames.get_mut(frame) {
                 document.run_resize_steps();
@@ -89,7 +90,7 @@ impl Engine {
     }
 
     // https://html.spec.whatwg.org/multipage/webappapis.html#update-the-rendering — a container document sorts before its children, and siblings sort in the shadow-including tree order of their containers. A document with no container (an auxiliary browsing context) may sort anywhere, so it starts its own tree.
-    fn rendering_documents(&self) -> Vec<FrameId> {
+    fn rendering_documents(&mut self, now: Instant) -> Vec<FrameId> {
         let tree = self.runtime.shared.lock();
         let mut ordered = Vec::with_capacity(self.frames.len());
         let mut pending: Vec<FrameId> = self
@@ -115,6 +116,11 @@ impl Engine {
             self.frames.len(),
             "every document is reachable from a document with no container"
         );
+        ordered.retain(|frame| {
+            self.frames
+                .get_mut(frame)
+                .is_none_or(|document| !document.is_render_blocked(now))
+        });
         ordered
     }
 }
@@ -299,6 +305,44 @@ mod tests {
             eval(&mut engine, "String(stamps[0] === stamps[1])"),
             "true",
             "the timestamp is sampled once per frame, so a slow first callback cannot desynchronize the second (per-callback performance.now() would)"
+        );
+    }
+
+    // https://html.spec.whatwg.org/multipage/dom.html#render-blocked — a pending render-blocking style sheet removes the document from the update, and the UA-defined timeout ends that suppression.
+    #[test]
+    fn a_render_blocking_stylesheet_suppresses_the_frame_until_the_timeout() {
+        let clock = Arc::new(ManualClock::new());
+        let services: Arc<dyn crate::BrowserServices> =
+            Arc::new(NullServices::hanging_dial_on_clock(
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                net::Clock::new(Arc::clone(&clock)),
+            ));
+        let mut engine = Engine::new(
+            services,
+            Arc::new(crate::js::Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+        );
+        mount(
+            &mut engine,
+            "<!doctype html><link rel=stylesheet blocking=render href=https://example.test/a.css>\
+             <script>window.frames = 0; requestAnimationFrame(() => { frames += 1; })</script>",
+        );
+        let _ = engine.drain_ready();
+        clock.advance_ms(20);
+        engine.update_rendering();
+        assert_eq!(
+            eval(&mut engine, "String(frames)"),
+            "0",
+            "a pending render-blocking style sheet suppresses the update"
+        );
+        clock.advance_ms(5_000);
+        engine.update_rendering();
+        assert_eq!(
+            eval(&mut engine, "String(frames)"),
+            "1",
+            "the UA-defined timeout stops a stuck render-blocking resource from suppressing rendering forever"
         );
     }
 

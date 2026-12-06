@@ -609,6 +609,8 @@ pub(crate) struct Document {
     parser_end_waiting: bool,
     // https://html.spec.whatwg.org/multipage/scripting.html#list-of-scripts-that-will-execute-when-the-document-has-finished-parsing — a module that settles synchronously must not start a second drain of the list.
     running_deferred_scripts: bool,
+    // https://html.spec.whatwg.org/multipage/dom.html#render-blocked — when the document became render-blocked, so the UA-defined timeout can expire.
+    render_blocking_started: Option<WallClock>,
     stop: Arc<crate::js::Stop>,
 }
 
@@ -883,6 +885,7 @@ impl Document {
             module_fetches: ModuleFetches::default(),
             parser_end_waiting: false,
             running_deferred_scripts: false,
+            render_blocking_started: None,
             stop: Arc::clone(&runtime.stop),
         }
     }

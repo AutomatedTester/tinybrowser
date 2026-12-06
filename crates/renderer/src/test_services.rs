@@ -161,6 +161,18 @@ impl NullServices {
         }
     }
 
+    pub(crate) fn hanging_dial_on_clock(
+        started: Arc<AtomicBool>,
+        cancelled: Arc<AtomicBool>,
+        clock: net::Clock,
+    ) -> Self {
+        Self {
+            hanging_dial: Some((started, cancelled)),
+            clock,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn holding_scripts(held: Arc<HeldScripts>) -> Self {
         Self {
             held_scripts: Some(held),
