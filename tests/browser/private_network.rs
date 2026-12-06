@@ -1,7 +1,8 @@
 use serde_json::json;
 
 use crate::fixture::{
-    Fixture, PIXEL, TestServer, attach, evaluate, ok, open_page, poll_until, server,
+    Fixture, PIXEL, TestServer, attach, evaluate, ok, open_page, poll_until, redirect,
+    renderer_children, server,
 };
 
 // https://wicg.github.io/private-network-access/#integration-with-fetch
@@ -64,6 +65,59 @@ fn a_renderer_committed_navigation_commits_the_new_documents_space() {
     );
     second.wait("/second");
     second.wait("/report?ok=1");
+}
+
+// https://fetch.spec.whatwg.org/#http-redirect-fetch
+// https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks
+#[test]
+fn a_same_site_redirect_to_loopback_hands_off_to_the_browser() {
+    let local = TestServer::start(
+        vec![
+            (
+                "/secret",
+                ok(
+                    "text/html",
+                    b"<!doctype html><title>local</title><script>fetch('/report?ok=1');</script>",
+                ),
+            ),
+            ("/report", ok("text/plain", b"ok")),
+        ],
+        None,
+    );
+    let local_url = format!("http://127.0.0.1:{}/secret", local.address().port());
+    let page = "<!doctype html><script>location.href = '/r';</script>";
+    let (listener, origin) = server();
+    TestServer::serve_on(
+        listener,
+        vec![
+            ("/", ok("text/html", page.as_bytes())),
+            ("/r", redirect(&local_url)),
+        ],
+    );
+    let (fixture, mut client, session) = open_page(
+        "tinybrowser-pna-cross-site-redirect",
+        &format!("http://localhost:{}/", origin.port()),
+    );
+    let daemon =
+        u32::try_from(fixture.wait_json()["pid"].as_u64().expect("daemon pid")).expect("pid");
+    let initial = poll_until("the first renderer", || {
+        renderer_children(daemon).first().copied()
+    });
+    let secret = local.wait("/secret");
+    assert!(
+        secret.starts_with("GET /secret"),
+        "the browser dials the redirect target as a top-level navigation: {secret}"
+    );
+    local.wait("/report?ok=1");
+    let href = poll_until("the loopback document", || {
+        let href = evaluate(&mut client, &session, "location.href");
+        (href == json!(local_url)).then_some(href)
+    });
+    assert_eq!(href, json!(local_url));
+    poll_until("a renderer swap", || {
+        let now = renderer_children(daemon);
+        now.iter().any(|pid| *pid != initial).then_some(())
+    });
 }
 
 // https://wicg.github.io/private-network-access/#integration-with-html

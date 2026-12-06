@@ -544,20 +544,118 @@ fn live_assignment(
     Ok(Some(assignment))
 }
 
-async fn race_dial(
-    network: &crate::network::TabNetworkHandle,
-    request: &renderer::DialRequest,
-    initiator: &url::Origin,
+struct DialTask {
+    network: crate::network::TabNetworkHandle,
+    request: Box<renderer::DialRequest>,
+    initiator: url::Origin,
     initiator_space: net::AddressSpace,
     assignment: RendererAssignmentId,
-    mut kill: watch::Receiver<bool>,
-    mut cancel: watch::Receiver<bool>,
-) -> Result<renderer::DialOutcome, renderer::DialFailure> {
-    tokio::select! {
-        biased;
-        _ = kill.changed() => Err(renderer::DialFailure::Cancelled),
-        _ = cancel.changed() => Err(renderer::DialFailure::Cancelled),
-        result = network.dial_request(request, initiator, initiator_space, assignment) => result,
+    redirect: Option<net::RequestRedirectGate>,
+    refused: Arc<Mutex<Option<Url>>>,
+    kill: watch::Receiver<bool>,
+    cancel: watch::Receiver<bool>,
+    registry: Arc<AssignmentRegistry>,
+    tabs: TabRegistry,
+    browser: crate::browser::BrowserHandle,
+    site: Site,
+    tab_id: TabId,
+}
+
+impl DialTask {
+    async fn race(&mut self) -> Result<renderer::DialOutcome, renderer::DialFailure> {
+        tokio::select! {
+            biased;
+            _ = self.kill.changed() => Err(renderer::DialFailure::Cancelled),
+            _ = self.cancel.changed() => Err(renderer::DialFailure::Cancelled),
+            result = self.network.dial_request(
+                &self.request,
+                &self.initiator,
+                self.initiator_space,
+                self.assignment,
+                self.redirect.as_ref(),
+            ) => result,
+        }
+    }
+
+    fn cancel_streamed(&self, outcome: &Result<renderer::DialOutcome, renderer::DialFailure>) {
+        if let Ok(head) = outcome
+            && let renderer::ResponseBody::Streamed(stream) = &head.body
+        {
+            self.network.cancel_stream(self.assignment, *stream);
+        }
+    }
+
+    // https://fetch.spec.whatwg.org/#http-redirect-fetch
+    fn refuse_cross_site(
+        &self,
+        next: Url,
+        outcome: &Result<renderer::DialOutcome, renderer::DialFailure>,
+    ) -> Result<renderer::DialOutcome, renderer::DialFailure> {
+        self.cancel_streamed(outcome);
+        if self.request.method == net::Method::GET
+            && self.request.body.is_empty()
+            && let Ok(handle) = self.browser.tab(self.tab_id)
+        {
+            let navigation = crate::actor::NavigationInitiator {
+                origin: self.initiator.clone(),
+                referrer: redirect_navigation_referrer(&self.request, &self.initiator),
+                referrer_policy: self.request.referrer_policy,
+                // https://html.spec.whatwg.org/multipage/webappapis.html#secure-contexts
+                secure_context: matches!(
+                    &self.initiator,
+                    url::Origin::Tuple(scheme, _, _) if scheme.as_str() == "https"
+                ),
+                // https://w3c.github.io/webappsec-fetch-metadata/#sec-fetch-user-header
+                user_activated: matches!(
+                    self.request.destination,
+                    net::Destination::Document {
+                        user_activated: true
+                    }
+                ),
+            };
+            rt::spawn(async move {
+                let _result = handle.goto_from(next.as_str(), navigation).await;
+            });
+        }
+        Err(renderer::DialFailure::Cancelled)
+    }
+
+    async fn run(mut self) -> Result<renderer::DialOutcome, renderer::DialFailure> {
+        let mut outcome = self.race().await;
+        // https://www.rfc-editor.org/rfc/rfc9110#section-15.5.20
+        if self.request.method.is_idempotent() && matches!(&outcome, Ok(head) if head.status == 421)
+        {
+            self.cancel_streamed(&outcome);
+            outcome = self.race().await;
+        }
+        if self.registry.resolve(self.assignment).is_none() {
+            self.cancel_streamed(&outcome);
+        }
+        let refused = self
+            .refused
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(next) = refused {
+            outcome = self.refuse_cross_site(next, &outcome);
+        }
+        if self.request.policy == renderer::RequestPolicy::FrameLoad
+            && let Some(frame) = self.request.frame
+            && let Ok(head) = &outcome
+        {
+            let mut cancel = |stream| self.network.cancel_stream(self.assignment, stream);
+            if !commit_frame_load(
+                &self.tabs,
+                &self.site,
+                self.tab_id,
+                frame,
+                head,
+                &mut cancel,
+            ) {
+                outcome = Err(renderer::DialFailure::Cancelled);
+            }
+        }
+        outcome
     }
 }
 
@@ -681,25 +779,82 @@ pub(crate) fn dial_initiator_space(
     tabs.address_space_for(tab, initiator)
 }
 
+// https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks
+// https://wicg.github.io/private-network-access/#integration-with-fetch
+fn main_frame_load_allowed(site: &Site, request: &renderer::DialRequest) -> bool {
+    request.policy != renderer::RequestPolicy::FrameLoad
+        || request.frame != Some(FrameId::MAIN)
+        || site.allows_url(&request.url)
+}
+
+// https://fetch.spec.whatwg.org/#http-redirect-fetch
+// https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks
+fn main_frame_redirect_gate(
+    site: &Site,
+    request: &renderer::DialRequest,
+    blocked: &Arc<Mutex<Option<Url>>>,
+) -> Option<net::RequestRedirectGate> {
+    if request.policy != renderer::RequestPolicy::FrameLoad || request.frame != Some(FrameId::MAIN)
+    {
+        return None;
+    }
+    let site = site.clone();
+    let blocked = Arc::clone(blocked);
+    Some(Arc::new(move |next: &Url, _redirects: u32| {
+        if site.allows_url(next) {
+            return true;
+        }
+        *blocked.lock().unwrap_or_else(PoisonError::into_inner) = Some(next.clone());
+        false
+    }))
+}
+
+// https://w3c.github.io/webappsec-referrer-policy/#determine-requests-referrer
+fn redirect_navigation_referrer(
+    request: &renderer::DialRequest,
+    initiator: &url::Origin,
+) -> Option<Url> {
+    match &request.referrer {
+        renderer::ReferrerRequest::Client { url } | renderer::ReferrerRequest::Url(url) => {
+            (url.origin() == *initiator).then(|| url.clone())
+        }
+        renderer::ReferrerRequest::NoReferrer => None,
+    }
+}
+
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#check-a-navigation-response's-adherence-to-x-frame-options
 // https://w3c.github.io/webappsec-csp/#sandbox
 // https://wicg.github.io/private-network-access/#integration-with-html
 fn commit_frame_load(
     tabs: &TabRegistry,
-    network: &crate::network::TabNetworkHandle,
-    assignment: RendererAssignmentId,
+    site: &crate::site::Site,
     tab: TabId,
     frame: FrameId,
     head: &renderer::DialOutcome,
+    cancel_stream: &mut dyn FnMut(renderer::StreamId),
 ) -> bool {
     if frame == FrameId::MAIN {
-        tabs.commit_main_document(tab, &head.final_url, head.address_space);
+        if !site.allows_url(&head.final_url) {
+            if let renderer::ResponseBody::Streamed(stream) = &head.body {
+                cancel_stream(*stream);
+            }
+            return false;
+        }
+        // https://fetch.spec.whatwg.org/#statuses
+        if matches!(head.status, 204 | 205 | 304) {
+            return true;
+        }
+        tabs.commit_main_document(
+            tab,
+            &head.final_url,
+            crate::frames::MainSpace::Set(head.address_space),
+        );
         return true;
     }
     let ancestors = tabs.ancestor_origins(tab, frame);
     if frame_blocked_by_headers(&head.headers, &head.final_url, &ancestors) {
         if let renderer::ResponseBody::Streamed(stream) = &head.body {
-            network.cancel_stream(assignment, *stream);
+            cancel_stream(*stream);
         }
         return false;
     }
@@ -728,9 +883,14 @@ fn route_dial_call(
     if !destination_matches_policy(&request) {
         return Err(RendererViolation);
     }
+    if !main_frame_load_allowed(&assignment.site, &request) {
+        return Err(RendererViolation);
+    }
     // https://wicg.github.io/private-network-access/#integration-with-fetch
     let initiator_space = dial_initiator_space(&context.tabs, assignment.tab, &initiator);
     request.partition_key = partition_key_for(&request, &assignment.site);
+    let blocked_navigation = Arc::new(Mutex::new(None));
+    let redirect = main_frame_redirect_gate(&assignment.site, &request, &blocked_navigation);
     let worker_network = assignment.network.clone();
     let responder = context.responder.clone();
     let worker_kill = context.kill.clone();
@@ -748,51 +908,24 @@ fn route_dial_call(
             },
         );
     let dials = context.dials.clone();
-    let registry = context.registry.clone();
-    let tabs = context.tabs.clone();
-    let tab_id = assignment.tab;
+    let task = DialTask {
+        network: worker_network,
+        request,
+        initiator,
+        initiator_space,
+        assignment: assignment_id,
+        redirect,
+        refused: blocked_navigation,
+        kill,
+        cancel: cancel_rx,
+        registry: context.registry.clone(),
+        tabs: context.tabs.clone(),
+        browser: context.browser.clone(),
+        site: assignment.site.clone(),
+        tab_id: assignment.tab,
+    };
     rt::spawn(async move {
-        let mut outcome = race_dial(
-            &worker_network,
-            &request,
-            &initiator,
-            initiator_space,
-            assignment_id,
-            kill.clone(),
-            cancel_rx.clone(),
-        )
-        .await;
-        // https://www.rfc-editor.org/rfc/rfc9110#section-15.5.20
-        if request.method.is_idempotent() && matches!(&outcome, Ok(head) if head.status == 421) {
-            if let Ok(head) = &outcome
-                && let renderer::ResponseBody::Streamed(stream) = &head.body
-            {
-                worker_network.cancel_stream(assignment_id, *stream);
-            }
-            outcome = race_dial(
-                &worker_network,
-                &request,
-                &initiator,
-                initiator_space,
-                assignment_id,
-                kill.clone(),
-                cancel_rx.clone(),
-            )
-            .await;
-        }
-        if let Ok(head) = &outcome
-            && let renderer::ResponseBody::Streamed(stream) = &head.body
-            && registry.resolve(assignment_id).is_none()
-        {
-            worker_network.cancel_stream(assignment_id, *stream);
-        }
-        if request.policy == renderer::RequestPolicy::FrameLoad
-            && let Some(frame) = request.frame
-            && let Ok(head) = &outcome
-            && !commit_frame_load(&tabs, &worker_network, assignment_id, tab_id, frame, head)
-        {
-            outcome = Err(renderer::DialFailure::Cancelled);
-        }
+        let outcome = task.run().await;
         dials
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -2200,7 +2333,13 @@ async fn complete_handshake(
 
 #[cfg(test)]
 mod tests {
-    use renderer::SandboxFlags;
+    use std::sync::{Arc, Mutex};
+
+    use renderer::{FrameId, SandboxFlags};
+    use url::Url;
+
+    use crate::actor::TabId;
+    use crate::browser::TabRegistry;
 
     // https://html.spec.whatwg.org/multipage/browsers.html#sandboxing
     #[test]
@@ -2410,6 +2549,195 @@ mod tests {
         assert!(
             !super::destination_matches_policy(&request),
             "a subresource cannot claim a frame navigation"
+        );
+    }
+
+    fn main_frame_request(site_url: &str, target: &str) -> renderer::DialRequest {
+        let site = Url::parse(site_url).expect("site URL");
+        let target = Url::parse(target).expect("target URL");
+        let mut request =
+            renderer::DialRequest::new(renderer::RequestPolicy::FrameLoad, &target, &site.origin());
+        request.frame = Some(FrameId::MAIN);
+        request.destination = net::Destination::Document {
+            user_activated: false,
+        };
+        request
+    }
+
+    fn outcome(
+        url: &str,
+        status: u16,
+        body: renderer::ResponseBody,
+        space: net::AddressSpace,
+    ) -> renderer::DialOutcome {
+        renderer::DialOutcome {
+            status,
+            status_text: String::new(),
+            final_url: Url::parse(url).expect("outcome URL"),
+            content_type: None,
+            headers: Vec::new(),
+            body,
+            response_type: net::cors::ResponseType::Basic,
+            crossed_origin: false,
+            redirect_count: 0,
+            cookies_stored: false,
+            referrer: None,
+            address_space: space,
+        }
+    }
+
+    // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks
+    // https://wicg.github.io/private-network-access/#integration-with-fetch
+    #[test]
+    fn a_public_renderer_cannot_dial_a_cross_site_main_frame() {
+        let site =
+            crate::site::Site::for_url(&Url::parse("https://public.example/").expect("site URL"))
+                .expect("site");
+        let request = main_frame_request("https://public.example/", "http://127.0.0.1:8080/secret");
+        assert!(
+            !super::main_frame_load_allowed(&site, &request),
+            "a cross-site main-frame FrameLoad is a renderer violation"
+        );
+
+        let same_site = main_frame_request("https://public.example/", "https://public.example/");
+        assert!(
+            super::main_frame_load_allowed(&site, &same_site),
+            "a same-site main-frame FrameLoad is the renderer's own document"
+        );
+
+        let tabs = TabRegistry::new();
+        let tab = TabId::new(1);
+        assert_eq!(
+            super::dial_initiator_space(
+                &tabs,
+                tab,
+                &Url::parse("https://public.example/").expect("url").origin()
+            ),
+            net::AddressSpace::Public,
+            "a rejected dial leaves the tab's main space alone"
+        );
+    }
+
+    // https://fetch.spec.whatwg.org/#http-redirect-fetch
+    #[test]
+    fn a_main_frame_redirect_off_the_site_is_refused_and_recorded() {
+        let site =
+            crate::site::Site::for_url(&Url::parse("https://public.example/").expect("site URL"))
+                .expect("site");
+        let request = main_frame_request("https://public.example/", "https://public.example/r");
+        let blocked = Arc::new(Mutex::new(None));
+        let gate = super::main_frame_redirect_gate(&site, &request, &blocked)
+            .expect("a main-frame dial installs a redirect gate");
+
+        assert!(
+            gate(
+                &Url::parse("https://public.example/next").expect("next URL"),
+                1
+            ),
+            "a same-site redirect is followed inside the renderer"
+        );
+        let loopback = Url::parse("http://127.0.0.1:8080/secret").expect("loopback URL");
+        assert!(
+            !gate(&loopback, 2),
+            "a cross-site redirect is refused before the dial"
+        );
+        assert_eq!(
+            blocked.lock().expect("blocked URL").as_ref(),
+            Some(&loopback),
+            "the refused hop is recorded for the browser handoff"
+        );
+
+        let child = renderer::FrameId::new(2);
+        let mut nested = main_frame_request("https://public.example/", "https://public.example/r");
+        nested.frame = Some(child);
+        assert!(
+            super::main_frame_redirect_gate(&site, &nested, &blocked).is_none(),
+            "only a main-frame renderer dial delegates a cross-site redirect"
+        );
+    }
+
+    fn commit(
+        tabs: &TabRegistry,
+        site: &crate::site::Site,
+        tab: TabId,
+        head: &renderer::DialOutcome,
+    ) -> (bool, Vec<net::StreamId>) {
+        let mut cancelled = Vec::new();
+        let allowed = {
+            let mut cancel = |stream| cancelled.push(stream);
+            super::commit_frame_load(tabs, site, tab, FrameId::MAIN, head, &mut cancel)
+        };
+        (allowed, cancelled)
+    }
+
+    // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks
+    // https://wicg.github.io/private-network-access/#integration-with-html
+    #[test]
+    fn a_cross_site_final_url_never_commits_the_main_document() {
+        let tabs = TabRegistry::new();
+        let tab = TabId::new(1);
+        let site =
+            crate::site::Site::for_url(&Url::parse("https://public.example/").expect("site URL"))
+                .expect("site");
+        let poison = outcome(
+            "http://127.0.0.1:8080/secret",
+            200,
+            renderer::ResponseBody::Streamed(net::StreamId::mint(7)),
+            net::AddressSpace::Local,
+        );
+        let (allowed, cancelled) = commit(&tabs, &site, tab, &poison);
+        assert!(!allowed, "the backstop refuses a cross-site final URL");
+        assert_eq!(
+            cancelled,
+            vec![net::StreamId::mint(7)],
+            "the rejected streamed body is cancelled"
+        );
+        assert_eq!(
+            super::dial_initiator_space(
+                &tabs,
+                tab,
+                &Url::parse("https://public.example/").expect("url").origin()
+            ),
+            net::AddressSpace::Public,
+            "the refused response does not stamp the main document"
+        );
+
+        let committed = outcome(
+            "https://public.example/",
+            200,
+            renderer::ResponseBody::Bytes(Vec::new()),
+            net::AddressSpace::Local,
+        );
+        let (allowed, _) = commit(&tabs, &site, tab, &committed);
+        assert!(allowed);
+        assert_eq!(
+            super::dial_initiator_space(
+                &tabs,
+                tab,
+                &Url::parse("https://public.example/").expect("url").origin()
+            ),
+            net::AddressSpace::Local,
+            "an accepted same-site response commits its space"
+        );
+
+        let no_content = outcome(
+            "https://public.example/",
+            204,
+            renderer::ResponseBody::Bytes(Vec::new()),
+            net::AddressSpace::Public,
+        );
+        let fresh = TabRegistry::new();
+        let fresh_tab = TabId::new(2);
+        let (allowed, _) = commit(&fresh, &site, fresh_tab, &no_content);
+        assert!(allowed);
+        assert_eq!(
+            super::dial_initiator_space(
+                &fresh,
+                fresh_tab,
+                &Url::parse("https://public.example/").expect("url").origin()
+            ),
+            net::AddressSpace::Public,
+            "a 204 never commits a main document"
         );
     }
 }

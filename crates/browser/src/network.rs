@@ -653,6 +653,7 @@ impl TabNetworkHandle {
         initiator: &url::Origin,
         initiator_space: net::AddressSpace,
         owner: RendererAssignmentId,
+        redirect: Option<&net::RequestRedirectGate>,
     ) -> Result<DialOutcome, DialFailure> {
         let started = Instant::now();
         let _keepalive = KeepaliveReservation::acquire(&self.keepalive, request)?;
@@ -707,6 +708,7 @@ impl TabNetworkHandle {
                 dial::Initiator {
                     origin: initiator,
                     space: initiator_space,
+                    redirect,
                 },
                 owner.get(),
                 self.current_overrides(),
@@ -1475,6 +1477,7 @@ mod tests {
                 dial::Initiator {
                     origin: &initiator,
                     space: net::AddressSpace::Public,
+                    redirect: None,
                 },
                 deadline,
                 &sheets,
@@ -1531,6 +1534,7 @@ mod tests {
             dial::Initiator {
                 origin: &initiator,
                 space: net::AddressSpace::Public,
+                redirect: None,
             },
             deadline,
             &sheets,
@@ -1547,6 +1551,7 @@ mod tests {
             dial::Initiator {
                 origin: &initiator,
                 space: net::AddressSpace::Public,
+                redirect: None,
             },
             deadline,
             &sheets,
@@ -1566,6 +1571,7 @@ mod tests {
             dial::Initiator {
                 origin: &initiator,
                 space: net::AddressSpace::Public,
+                redirect: None,
             },
             deadline,
             &sheets,
@@ -1626,6 +1632,7 @@ mod tests {
                 &initiator.origin(),
                 net::AddressSpace::Local,
                 owner,
+                None,
             )
             .await
             .expect("stream head");
@@ -1658,6 +1665,7 @@ mod tests {
                 &initiator.origin(),
                 net::AddressSpace::Local,
                 owner,
+                None,
             )),
         )
         .await
@@ -1708,7 +1716,7 @@ mod tests {
             &format!("http://{address}/doc"),
         );
         let outcome = handle
-            .dial_request(&image, &initiator, net::AddressSpace::Local, owner)
+            .dial_request(&image, &initiator, net::AddressSpace::Local, owner, None)
             .await
             .expect("image dial");
         assert!(
@@ -1757,7 +1765,7 @@ mod tests {
 
         let image = dial(RequestPolicy::Image { crossorigin: None }, &url);
         let outcome = handle
-            .dial_request(&image, &initiator, net::AddressSpace::Local, owner)
+            .dial_request(&image, &initiator, net::AddressSpace::Local, owner, None)
             .await
             .expect("image dial");
         assert_eq!(
@@ -1785,7 +1793,7 @@ mod tests {
 
         let page = js_fetch(renderer::CorsMode::NoCors, &url);
         let outcome = handle
-            .dial_request(&page, &initiator, net::AddressSpace::Local, owner)
+            .dial_request(&page, &initiator, net::AddressSpace::Local, owner, None)
             .await
             .expect("page dial");
         assert_eq!(
@@ -1855,6 +1863,7 @@ mod tests {
                 &initiator.origin(),
                 net::AddressSpace::Local,
                 owner,
+                None,
             )
             .await
             .expect("first dial");
@@ -1873,6 +1882,7 @@ mod tests {
                 &initiator.origin(),
                 net::AddressSpace::Local,
                 owner,
+                None,
             )
             .await
             .expect("revalidation");
