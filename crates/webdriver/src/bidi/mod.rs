@@ -733,6 +733,7 @@ async fn dispatch_command(state: &Arc<BidiState>, method: &str, params: &Value) 
         "network.removeIntercept" => network::remove_intercept(state, params),
         "network.continueRequest" => network::continue_request(state, params),
         "network.continueResponse" => network::continue_response(state, params),
+        "network.continueWithAuth" => network::continue_with_auth(state, params),
         "network.provideResponse" => network::provide_response(state, params),
         "network.failRequest" => network::fail_request(state, params),
         "network.setCacheBehavior" => network::set_cache_behavior(state, params),
@@ -1185,7 +1186,7 @@ fn bidi_response_data(
     mime_type: &str,
     body_len: usize,
 ) -> Value {
-    json!({
+    let mut data = json!({
         "url": url,
         "protocol": "http/1.1",
         "status": status,
@@ -1197,7 +1198,18 @@ fn bidi_response_data(
         "headersSize": headers_byte_size(headers),
         "bodySize": body_len,
         "content": { "size": body_len },
-    })
+    });
+    // https://w3c.github.io/webdriver-bidi/#get-the-response-data
+    if let Some(challenges) = browser::extract_auth_challenges(status, headers)
+        && let Some(obj) = data.as_object_mut()
+    {
+        let list: Vec<Value> = challenges
+            .into_iter()
+            .map(|c| json!({ "scheme": c.scheme, "realm": c.realm }))
+            .collect();
+        obj.insert("authChallenges".into(), Value::Array(list));
+    }
+    data
 }
 
 async fn forward_before_request_sent(state: &Arc<BidiState>, event: NetworkEvent) {
@@ -1228,6 +1240,41 @@ async fn forward_before_request_sent(state: &Arc<BidiState>, event: NetworkEvent
     });
     attach_intercepts(&mut params, &intercepts);
     state.emit("network.beforeRequestSent", tab, params).await;
+}
+
+// https://w3c.github.io/webdriver-bidi/#event-network-authRequired
+async fn forward_auth_required(state: &Arc<BidiState>, event: NetworkEvent) {
+    let NetworkEvent::AuthRequired {
+        request_id,
+        tab,
+        frame,
+        is_navigation,
+        url,
+        method,
+        request_headers,
+        status,
+        status_text,
+        headers,
+        mime_type,
+        timestamp_ms,
+        is_blocked,
+        intercepts,
+        ..
+    } = event
+    else {
+        return;
+    };
+    let mut params = json!({
+        "context": tab.map(|t| format_context_id(t, frame)),
+        "isBlocked": is_blocked,
+        "navigation": nav_value(is_navigation, request_id),
+        "redirectCount": 0,
+        "request": bidi_request_data(request_id, &url, &method, &request_headers, is_navigation, timestamp_ms),
+        "response": bidi_response_data(&url, status, &status_text, false, &headers, &mime_type, 0),
+        "timestamp": timestamp_ms,
+    });
+    attach_intercepts(&mut params, &intercepts);
+    state.emit("network.authRequired", tab, params).await;
 }
 
 async fn forward_network_event(state: &Arc<BidiState>, event: NetworkEvent) {
@@ -1264,6 +1311,9 @@ async fn forward_network_event(state: &Arc<BidiState>, event: NetworkEvent) {
             });
             attach_intercepts(&mut params, &intercepts);
             state.emit("network.responseStarted", tab, params).await;
+        }
+        event @ NetworkEvent::AuthRequired { .. } => {
+            forward_auth_required(state, event).await;
         }
         NetworkEvent::ResponseCompleted {
             request_id,

@@ -2507,6 +2507,7 @@ impl Session {
                     status: params.response_code,
                     reason_phrase: params.response_phrase,
                     headers,
+                    credentials: None,
                 },
             )
             .map_err(|_| DispatchError::Failed("Invalid InterceptionId.".to_owned()))?;
@@ -2692,6 +2693,8 @@ impl Session {
             NetworkEvent::ResponseCompleted { .. } => {
                 self.push_response_completed(&mut messages, event, timestamp);
             }
+            // CDP has Fetch.authRequired, which is not implemented yet.
+            NetworkEvent::AuthRequired { .. } => {}
             NetworkEvent::FetchError {
                 request_id,
                 tab,

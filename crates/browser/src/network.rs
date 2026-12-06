@@ -15,7 +15,8 @@ use url::Url;
 
 use crate::actor::{NavigationInitiator, TabId};
 use crate::intercept::{
-    BeforeRequestAction, NetworkBroker, RequestMeta, ResponseAction, ResponseMeta,
+    AuthCredentials, AuthOutcome, BeforeRequestAction, NetworkBroker, RequestMeta, ResponseAction,
+    ResponseMeta,
 };
 use crate::wire::RendererAssignmentId;
 
@@ -374,7 +375,7 @@ impl TabNetworkHandle {
             }
             return Err(DialFailure::Cancelled);
         }
-        let prepared = match self
+        let mut prepared = match self
             .intercept_before_nav(request_meta.as_mut(), url)
             .await?
         {
@@ -382,32 +383,49 @@ impl TabNetworkHandle {
             NavIntercept::Request(prepared) => prepared,
         };
         let target_url = prepared.url.clone();
-        let request = self.build_nav_request(prepared, source, deadline);
-        let response = match self.dialer.agent().send(request).await {
-            Ok(response) => response,
-            Err(error) => {
-                logging::trace!(
-                    target: "browser::net",
-                    "nav failed {redacted} in {:?}: {error:?}",
-                    started.elapsed()
-                );
-                let failure = dial_failure(&error);
-                if let Some(ref meta) = request_meta {
-                    self.broker
-                        .fetch_error(meta, &target_url, &format!("{failure:?}"));
+        let mut permits = permits;
+        loop {
+            let request = self.build_nav_request(prepared.clone(), source, deadline);
+            let response = match self.dialer.agent().send(request).await {
+                Ok(response) => response,
+                Err(error) => {
+                    logging::trace!(
+                        target: "browser::net",
+                        "nav failed {redacted} in {:?}: {error:?}",
+                        started.elapsed()
+                    );
+                    let failure = dial_failure(&error);
+                    if let Some(ref meta) = request_meta {
+                        self.broker
+                            .fetch_error(meta, &target_url, &format!("{failure:?}"));
+                    }
+                    return Err(failure);
                 }
-                return Err(failure);
+            };
+            logging::trace!(
+                target: "browser::net",
+                "nav head {redacted} -> {} {} in {:?}",
+                response.status(),
+                crate::actor::log_url(response.final_url()),
+                started.elapsed()
+            );
+            match self
+                .finish_nav_response(response, request_meta, permits)
+                .await?
+            {
+                NavStep::Done(outcome) => return Ok(*outcome),
+                NavStep::RetryWithCredentials(retry) => {
+                    let NavRetry {
+                        credentials,
+                        request_meta: meta,
+                        permits: held,
+                    } = *retry;
+                    set_authorization(prepared.headers.get_or_insert_default(), &credentials);
+                    request_meta = meta;
+                    permits = held;
+                }
             }
-        };
-        logging::trace!(
-            target: "browser::net",
-            "nav head {redacted} -> {} {} in {:?}",
-            response.status(),
-            crate::actor::log_url(response.final_url()),
-            started.elapsed()
-        );
-        self.finish_nav_response(response, request_meta, permits)
-            .await
+        }
     }
 
     async fn intercept_before_nav(
@@ -524,7 +542,7 @@ impl TabNetworkHandle {
         response: net::Response,
         request_meta: Option<RequestMeta>,
         permits: tokio::sync::OwnedSemaphorePermit,
-    ) -> Result<NavOutcome, DialFailure> {
+    ) -> Result<NavStep, DialFailure> {
         let mut status = response.status();
         // https://html.spec.whatwg.org/multipage/document-lifecycle.html#initialise-the-document-object
         let net_head = DialHead::internal(&response);
@@ -569,7 +587,7 @@ impl TabNetworkHandle {
                     headers,
                     body,
                 } => {
-                    return Ok(self.synthetic_nav_outcome(
+                    return Ok(NavStep::Done(Box::new(self.synthetic_nav_outcome(
                         meta.clone(),
                         SyntheticResponse {
                             url: final_url,
@@ -579,16 +597,37 @@ impl TabNetworkHandle {
                             body,
                             emit_started: false,
                         },
-                    ));
+                    ))));
                 }
                 ResponseAction::Fail => {
                     self.broker.fetch_error(meta, &final_url, "net::ERR_FAILED");
                     return Err(DialFailure::Connect);
                 }
             }
+            let resp_meta = ResponseMeta {
+                url: final_url.clone(),
+                status,
+                status_text: status_text.clone(),
+                headers: headers.clone(),
+                mime_type: mime_from_headers(&headers),
+                from_cache: false,
+            };
+            if let Some(step) = self.authenticate_nav_response(meta, &resp_meta).await? {
+                drop(response);
+                return Ok(match step {
+                    NavAuth::Retry(credentials) => {
+                        NavStep::RetryWithCredentials(Box::new(NavRetry {
+                            credentials,
+                            request_meta,
+                            permits,
+                        }))
+                    }
+                    NavAuth::Done(outcome) => NavStep::Done(outcome),
+                });
+            }
         }
         let body = response.into_body().await;
-        Ok(NavOutcome {
+        Ok(NavStep::Done(Box::new(NavOutcome {
             head,
             body: NavBody::Stream(body),
             status,
@@ -597,7 +636,38 @@ impl TabNetworkHandle {
             headers,
             request_meta,
             _permit: Some(permits),
-        })
+        })))
+    }
+
+    async fn authenticate_nav_response(
+        &self,
+        meta: &RequestMeta,
+        resp: &ResponseMeta,
+    ) -> Result<Option<NavAuth>, DialFailure> {
+        match self.broker.auth_required(meta, resp).await {
+            AuthOutcome::Deliver => Ok(None),
+            AuthOutcome::Retry(credentials) => Ok(Some(NavAuth::Retry(credentials))),
+            AuthOutcome::ProvideResponse {
+                status,
+                reason_phrase,
+                headers,
+                body,
+            } => Ok(Some(NavAuth::Done(Box::new(self.synthetic_nav_outcome(
+                meta.clone(),
+                SyntheticResponse {
+                    url: resp.url.clone(),
+                    status,
+                    reason_phrase,
+                    headers,
+                    body,
+                    emit_started: false,
+                },
+            ))))),
+            AuthOutcome::Fail => {
+                self.broker.fetch_error(meta, &resp.url, "net::ERR_FAILED");
+                Err(DialFailure::Connect)
+            }
+        }
     }
 
     fn synthetic_nav_outcome(&self, meta: RequestMeta, resp: SyntheticResponse) -> NavOutcome {
@@ -684,32 +754,47 @@ impl TabNetworkHandle {
             handle: self,
             owner,
         };
-        let result = self
-            .dialer
-            .dial(
-                effective,
-                initiator,
-                owner.get(),
-                self.current_overrides(),
-                &admission,
-                &sink,
-            )
-            .await;
-        let result = match result {
-            Ok(outcome) => {
-                self.intercept_dial_response(request_meta.as_ref(), owner, outcome)
-                    .await
-            }
-            Err(failure) => {
-                if let Some(ref meta) = request_meta {
-                    self.broker
-                        .fetch_error(meta, &effective.url, &format!("{failure:?}"));
+        let mut retry: Option<DialRequest> = None;
+        loop {
+            let current = retry.as_ref().unwrap_or(effective);
+            let result = self
+                .dialer
+                .dial(
+                    current,
+                    initiator,
+                    owner.get(),
+                    self.current_overrides(),
+                    &admission,
+                    &sink,
+                )
+                .await;
+            let result = match result {
+                Ok(outcome) => {
+                    match self
+                        .intercept_dial_response(request_meta.as_ref(), owner, outcome)
+                        .await
+                    {
+                        Ok(DialStep::Done(outcome)) => Ok(*outcome),
+                        Ok(DialStep::RetryWithCredentials(credentials)) => {
+                            let mut next = current.clone();
+                            set_authorization(&mut next.headers, &credentials);
+                            retry = Some(next);
+                            continue;
+                        }
+                        Err(failure) => Err(failure),
+                    }
                 }
-                Err(failure)
-            }
-        };
-        trace_dial_result(effective, started, result.as_ref());
-        result
+                Err(failure) => {
+                    if let Some(ref meta) = request_meta {
+                        self.broker
+                            .fetch_error(meta, &current.url, &format!("{failure:?}"));
+                    }
+                    Err(failure)
+                }
+            };
+            trace_dial_result(current, started, result.as_ref());
+            return result;
+        }
     }
 
     async fn intercept_before_dial(
@@ -779,9 +864,9 @@ impl TabNetworkHandle {
         request_meta: Option<&RequestMeta>,
         owner: RendererAssignmentId,
         mut outcome: DialOutcome,
-    ) -> Result<DialOutcome, DialFailure> {
+    ) -> Result<DialStep, DialFailure> {
         let Some(meta) = request_meta else {
-            return Ok(outcome);
+            return Ok(DialStep::Done(Box::new(outcome)));
         };
         let mime = mime_from_headers(&outcome.headers);
         let resp_meta = ResponseMeta {
@@ -794,8 +879,8 @@ impl TabNetworkHandle {
         };
         match self.broker.response_started(meta, &resp_meta).await {
             ResponseAction::Proceed => {
-                self.record_dial_completed(meta, &outcome, &resp_meta);
-                Ok(outcome)
+                self.authenticate_dial_response(meta, owner, outcome, resp_meta)
+                    .await
             }
             ResponseAction::Modify {
                 status,
@@ -820,8 +905,8 @@ impl TabNetworkHandle {
                     mime_type: mime_from_headers(&outcome.headers),
                     from_cache: false,
                 };
-                self.record_dial_completed(meta, &outcome, &updated);
-                Ok(outcome)
+                self.authenticate_dial_response(meta, owner, outcome, updated)
+                    .await
             }
             ResponseAction::ProvideResponse {
                 status,
@@ -832,7 +917,7 @@ impl TabNetworkHandle {
                 if let ResponseBody::Streamed(stream) = outcome.body {
                     self.cancel_stream(owner, stream);
                 }
-                Ok(self.synthetic_dial_outcome(
+                Ok(DialStep::Done(Box::new(self.synthetic_dial_outcome(
                     meta,
                     SyntheticResponse {
                         url: outcome.final_url,
@@ -842,9 +927,59 @@ impl TabNetworkHandle {
                         body,
                         emit_started: false,
                     },
-                ))
+                ))))
             }
             ResponseAction::Fail => {
+                if let ResponseBody::Streamed(stream) = outcome.body {
+                    self.cancel_stream(owner, stream);
+                }
+                self.broker
+                    .fetch_error(meta, &outcome.final_url, "net::ERR_FAILED");
+                Err(DialFailure::Connect)
+            }
+        }
+    }
+
+    async fn authenticate_dial_response(
+        &self,
+        meta: &RequestMeta,
+        owner: RendererAssignmentId,
+        outcome: DialOutcome,
+        resp: ResponseMeta,
+    ) -> Result<DialStep, DialFailure> {
+        match self.broker.auth_required(meta, &resp).await {
+            AuthOutcome::Deliver => {
+                self.record_dial_completed(meta, &outcome, &resp);
+                Ok(DialStep::Done(Box::new(outcome)))
+            }
+            AuthOutcome::Retry(credentials) => {
+                if let ResponseBody::Streamed(stream) = outcome.body {
+                    self.cancel_stream(owner, stream);
+                }
+                Ok(DialStep::RetryWithCredentials(credentials))
+            }
+            AuthOutcome::ProvideResponse {
+                status,
+                reason_phrase,
+                headers,
+                body,
+            } => {
+                if let ResponseBody::Streamed(stream) = outcome.body {
+                    self.cancel_stream(owner, stream);
+                }
+                Ok(DialStep::Done(Box::new(self.synthetic_dial_outcome(
+                    meta,
+                    SyntheticResponse {
+                        url: outcome.final_url,
+                        status,
+                        reason_phrase,
+                        headers,
+                        body,
+                        emit_started: false,
+                    },
+                ))))
+            }
+            AuthOutcome::Fail => {
                 if let ResponseBody::Streamed(stream) = outcome.body {
                     self.cancel_stream(owner, stream);
                 }
@@ -1138,6 +1273,7 @@ fn opaque_origin() -> url::Origin {
     net::about_blank().origin()
 }
 
+#[derive(Clone)]
 struct PreparedNavRequest {
     url: Url,
     method: Method,
@@ -1145,9 +1281,40 @@ struct PreparedNavRequest {
     body: Option<Vec<u8>>,
 }
 
+enum NavStep {
+    Done(Box<NavOutcome>),
+    // https://fetch.spec.whatwg.org/#http-network-or-cache-fetch (the 401 retry)
+    RetryWithCredentials(Box<NavRetry>),
+}
+
+enum NavAuth {
+    Retry(AuthCredentials),
+    Done(Box<NavOutcome>),
+}
+
+struct NavRetry {
+    credentials: AuthCredentials,
+    request_meta: Option<RequestMeta>,
+    permits: tokio::sync::OwnedSemaphorePermit,
+}
+
+// https://fetch.spec.whatwg.org/#http-network-or-cache-fetch
+fn set_authorization(headers: &mut Vec<(String, String)>, credentials: &AuthCredentials) {
+    headers.retain(|(name, _)| !name.eq_ignore_ascii_case("authorization"));
+    headers.push((
+        "Authorization".to_owned(),
+        net::basic_authorization(&credentials.username, &credentials.password),
+    ));
+}
+
 enum NavIntercept {
     Request(PreparedNavRequest),
     Synthetic(Box<NavOutcome>),
+}
+
+enum DialStep {
+    Done(Box<DialOutcome>),
+    RetryWithCredentials(AuthCredentials),
 }
 
 enum DialIntercept {

@@ -69,6 +69,129 @@ impl fmt::Display for InterceptId {
 pub enum InterceptPhase {
     BeforeRequestSent,
     ResponseStarted,
+    AuthRequired,
+}
+
+// https://w3c.github.io/webdriver-bidi/#type-network-AuthCredentials
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuthCredentials {
+    pub username: String,
+    pub password: String,
+}
+
+// https://w3c.github.io/webdriver-bidi/#command-network-continueWithAuth
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AuthAction {
+    ProvideCredentials(AuthCredentials),
+    Default,
+    Cancel,
+}
+
+// https://w3c.github.io/webdriver-bidi/#type-network-AuthChallenge
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuthChallenge {
+    pub scheme: String,
+    pub realm: String,
+}
+
+// https://w3c.github.io/webdriver-bidi/#extract-challenges
+#[must_use]
+pub fn extract_auth_challenges(
+    status: u16,
+    headers: &[(String, String)],
+) -> Option<Vec<AuthChallenge>> {
+    let header_name = match status {
+        401 => "www-authenticate",
+        407 => "proxy-authenticate",
+        _ => return None,
+    };
+    let mut challenges = Vec::new();
+    for (name, value) in headers {
+        if name.eq_ignore_ascii_case(header_name) {
+            parse_challenges(value, &mut challenges);
+        }
+    }
+    Some(challenges)
+}
+
+// https://www.rfc-editor.org/rfc/rfc9110#name-challenge-and-response
+fn parse_challenges(value: &str, out: &mut Vec<AuthChallenge>) {
+    let mut items = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for ch in value.chars() {
+        if in_quotes {
+            current.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_quotes = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => {
+                in_quotes = true;
+                current.push(ch);
+            }
+            ',' => items.push(std::mem::take(&mut current)),
+            _ => current.push(ch),
+        }
+    }
+    items.push(current);
+    for item in items {
+        let item = item.trim_matches([' ', '\t']);
+        if item.is_empty() {
+            continue;
+        }
+        let token_end = item.find([' ', '\t', '=']).unwrap_or(item.len());
+        let rest = item[token_end..].trim_start_matches([' ', '\t']);
+        let param = if rest.starts_with('=') {
+            Some(item)
+        } else {
+            out.push(AuthChallenge {
+                scheme: item[..token_end].to_owned(),
+                realm: String::new(),
+            });
+            (!rest.is_empty()).then_some(rest)
+        };
+        let Some(param) = param else {
+            continue;
+        };
+        let Some((name, raw)) = param.split_once('=') else {
+            continue;
+        };
+        if !name
+            .trim_end_matches([' ', '\t'])
+            .eq_ignore_ascii_case("realm")
+        {
+            continue;
+        }
+        if let Some(challenge) = out.last_mut() {
+            challenge.realm = unquote(raw.trim_matches([' ', '\t']));
+        }
+    }
+}
+
+fn unquote(raw: &str) -> String {
+    let Some(inner) = raw.strip_prefix('"').and_then(|r| r.strip_suffix('"')) else {
+        return raw.to_owned();
+    };
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            if let Some(next) = chars.next() {
+                out.push(next);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 // https://w3c.github.io/webdriver-bidi/#type-network-UrlPattern
@@ -263,6 +386,23 @@ pub enum NetworkEvent {
         is_blocked: bool,
         intercepts: Vec<InterceptId>,
     },
+    AuthRequired {
+        request_id: NetworkRequestId,
+        tab: Option<TabId>,
+        frame: FrameId,
+        is_navigation: bool,
+        url: String,
+        method: String,
+        request_headers: Vec<(String, String)>,
+        resource_type: String,
+        status: u16,
+        status_text: String,
+        headers: Vec<(String, String)>,
+        mime_type: String,
+        timestamp_ms: u64,
+        is_blocked: bool,
+        intercepts: Vec<InterceptId>,
+    },
     ResponseCompleted {
         request_id: NetworkRequestId,
         tab: Option<TabId>,
@@ -306,6 +446,7 @@ pub enum InterceptDecision {
         status: Option<u16>,
         reason_phrase: Option<String>,
         headers: Option<Vec<(String, String)>>,
+        credentials: Option<AuthCredentials>,
     },
     ProvideResponse {
         status: u16,
@@ -314,6 +455,34 @@ pub enum InterceptDecision {
         body: Vec<u8>,
     },
     FailRequest,
+    ContinueWithAuth(AuthAction),
+}
+
+impl InterceptDecision {
+    // https://w3c.github.io/webdriver-bidi/#update-the-response
+    // https://w3c.github.io/webdriver-bidi/#command-network-failRequest
+    // https://w3c.github.io/webdriver-bidi/#command-network-continueWithAuth
+    const fn allowed_in(&self, phase: InterceptPhase) -> bool {
+        match self {
+            Self::ContinueRequest { .. } => matches!(phase, InterceptPhase::BeforeRequestSent),
+            Self::ContinueResponse { .. } => !matches!(phase, InterceptPhase::BeforeRequestSent),
+            Self::ProvideResponse { .. } => true,
+            Self::FailRequest => !matches!(phase, InterceptPhase::AuthRequired),
+            Self::ContinueWithAuth(_) => matches!(phase, InterceptPhase::AuthRequired),
+        }
+    }
+}
+
+pub(crate) enum AuthOutcome {
+    Deliver,
+    Retry(AuthCredentials),
+    ProvideResponse {
+        status: u16,
+        reason_phrase: String,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    },
+    Fail,
 }
 
 pub(crate) enum BeforeRequestAction {
@@ -421,7 +590,11 @@ fn continue_unblocked(unblocked: Vec<PendingIntercept>) {
                 status: None,
                 reason_phrase: None,
                 headers: None,
+                credentials: None,
             },
+            InterceptPhase::AuthRequired => {
+                InterceptDecision::ContinueWithAuth(AuthAction::Default)
+            }
         };
         let _ = pending.responder.send(decision);
     }
@@ -601,22 +774,7 @@ impl NetworkBroker {
         {
             return Err(InterceptResolveError::NotOwned);
         }
-        let phase_ok = match (&pending.phase, &decision) {
-            (
-                InterceptPhase::BeforeRequestSent,
-                InterceptDecision::ContinueRequest { .. }
-                | InterceptDecision::ProvideResponse { .. }
-                | InterceptDecision::FailRequest,
-            )
-            | (
-                InterceptPhase::ResponseStarted,
-                InterceptDecision::ContinueResponse { .. }
-                | InterceptDecision::ProvideResponse { .. }
-                | InterceptDecision::FailRequest,
-            ) => true,
-            (InterceptPhase::BeforeRequestSent, InterceptDecision::ContinueResponse { .. })
-            | (InterceptPhase::ResponseStarted, InterceptDecision::ContinueRequest { .. }) => false,
-        };
+        let phase_ok = decision.allowed_in(pending.phase);
         if !phase_ok {
             return Err(InterceptResolveError::WrongPhase);
         }
@@ -772,7 +930,10 @@ impl NetworkBroker {
                 body,
             },
             Ok(InterceptDecision::FailRequest) => BeforeRequestAction::Fail,
-            Ok(InterceptDecision::ContinueResponse { .. }) | Err(_) => BeforeRequestAction::Proceed,
+            Ok(
+                InterceptDecision::ContinueResponse { .. } | InterceptDecision::ContinueWithAuth(_),
+            )
+            | Err(_) => BeforeRequestAction::Proceed,
         }
     }
 
@@ -866,6 +1027,7 @@ impl NetworkBroker {
                 status,
                 reason_phrase,
                 headers,
+                ..
             }) => ResponseAction::Modify {
                 status,
                 reason_phrase,
@@ -883,7 +1045,130 @@ impl NetworkBroker {
                 body,
             },
             Ok(InterceptDecision::FailRequest) => ResponseAction::Fail,
-            Ok(InterceptDecision::ContinueRequest { .. }) | Err(_) => ResponseAction::Proceed,
+            Ok(
+                InterceptDecision::ContinueRequest { .. } | InterceptDecision::ContinueWithAuth(_),
+            )
+            | Err(_) => ResponseAction::Proceed,
+        }
+    }
+
+    fn block_for_auth(
+        &self,
+        req: &RequestMeta,
+        url: &Url,
+    ) -> (
+        Vec<InterceptId>,
+        Option<oneshot::Receiver<InterceptDecision>>,
+    ) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let matched_rules: Vec<(InterceptId, AutomationSessionId)> = state
+            .intercepts
+            .iter()
+            .filter(|rule| {
+                rule.matches(
+                    InterceptPhase::AuthRequired,
+                    req.tab,
+                    &req.user_context,
+                    url,
+                )
+            })
+            .map(|rule| (rule.id, rule.owner))
+            .collect();
+        let matching: Vec<InterceptId> = matched_rules.iter().map(|(id, _)| *id).collect();
+        if matched_rules.is_empty() {
+            return (matching, None);
+        }
+        let (tx, rx) = oneshot::channel();
+        state.pending.insert(
+            req.request_id,
+            PendingIntercept {
+                tab: req.tab,
+                phase: InterceptPhase::AuthRequired,
+                intercepts: matched_rules,
+                responder: tx,
+            },
+        );
+        (matching, Some(rx))
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-auth-required
+    pub(crate) async fn auth_required(
+        &self,
+        req: &RequestMeta,
+        resp: &ResponseMeta,
+    ) -> AuthOutcome {
+        if resp.status != 401
+            || extract_auth_challenges(resp.status, &resp.headers).is_none_or(|c| c.is_empty())
+        {
+            return AuthOutcome::Deliver;
+        }
+        loop {
+            let (matching, rx) = self.block_for_auth(req, &resp.url);
+            let is_blocked = !matching.is_empty();
+            let _guard = rx.as_ref().map(|_| PendingGuard {
+                broker: self,
+                request_id: req.request_id,
+            });
+            let _ = self.events.send(NetworkEvent::AuthRequired {
+                request_id: req.request_id,
+                tab: req.tab,
+                frame: req.frame,
+                is_navigation: req.is_navigation,
+                url: resp.url.to_string(),
+                method: req.method.clone(),
+                request_headers: req.headers.clone(),
+                resource_type: req.resource_type.clone(),
+                status: resp.status,
+                status_text: resp.status_text.clone(),
+                headers: resp.headers.clone(),
+                mime_type: resp.mime_type.clone(),
+                timestamp_ms: now_millis(),
+                is_blocked,
+                intercepts: matching,
+            });
+            // Without an intercept, the user agent would prompt. There is no
+            // prompt, so the 401 response is delivered as is.
+            let Some(rx) = rx else {
+                return AuthOutcome::Deliver;
+            };
+            match rx.await {
+                Ok(
+                    InterceptDecision::ContinueWithAuth(AuthAction::ProvideCredentials(
+                        credentials,
+                    ))
+                    | InterceptDecision::ContinueResponse {
+                        credentials: Some(credentials),
+                        ..
+                    },
+                ) => return AuthOutcome::Retry(credentials),
+                // "default" hands the challenge back to the user agent, which
+                // asks again, so matching intercepts block it again.
+                Ok(
+                    InterceptDecision::ContinueWithAuth(AuthAction::Default)
+                    | InterceptDecision::ContinueResponse {
+                        credentials: None, ..
+                    },
+                ) => {}
+                Ok(InterceptDecision::ProvideResponse {
+                    status,
+                    reason_phrase,
+                    headers,
+                    body,
+                }) => {
+                    return AuthOutcome::ProvideResponse {
+                        status,
+                        reason_phrase,
+                        headers,
+                        body,
+                    };
+                }
+                Ok(InterceptDecision::FailRequest) => return AuthOutcome::Fail,
+                Ok(
+                    InterceptDecision::ContinueWithAuth(AuthAction::Cancel)
+                    | InterceptDecision::ContinueRequest { .. },
+                )
+                | Err(_) => return AuthOutcome::Deliver,
+            }
         }
     }
 
@@ -1032,5 +1317,149 @@ mod tests {
         assert!(!broker.is_blocked_url(Some(tab), "http://example.test/blocked"));
         let outcome = pending.await.expect("join");
         assert!(matches!(outcome, BeforeRequestAction::Continue { .. }));
+    }
+
+    fn challenge(scheme: &str, realm: &str) -> AuthChallenge {
+        AuthChallenge {
+            scheme: scheme.to_owned(),
+            realm: realm.to_owned(),
+        }
+    }
+
+    #[test]
+    fn extract_auth_challenges_parses_rfc9110_challenges() {
+        let headers = vec![
+            (
+                "WWW-Authenticate".to_owned(),
+                r#"Basic realm="a, \"b\"", charset="UTF-8", Digest realm=bar, nonce="x""#
+                    .to_owned(),
+            ),
+            ("www-authenticate".to_owned(), "Negotiate abc==".to_owned()),
+            (
+                "Proxy-Authenticate".to_owned(),
+                "Basic realm=proxy".to_owned(),
+            ),
+        ];
+        assert_eq!(
+            extract_auth_challenges(401, &headers),
+            Some(vec![
+                challenge("Basic", "a, \"b\""),
+                challenge("Digest", "bar"),
+                challenge("Negotiate", ""),
+            ])
+        );
+        assert_eq!(
+            extract_auth_challenges(407, &headers),
+            Some(vec![challenge("Basic", "proxy")])
+        );
+        assert_eq!(extract_auth_challenges(200, &headers), None);
+        assert_eq!(extract_auth_challenges(401, &[]), Some(Vec::new()));
+    }
+
+    fn unauthorized(url: &str) -> ResponseMeta {
+        ResponseMeta {
+            url: Url::parse(url).expect("url"),
+            status: 401,
+            status_text: "Unauthorized".to_owned(),
+            headers: vec![(
+                "WWW-Authenticate".to_owned(),
+                r#"Basic realm="test""#.to_owned(),
+            )],
+            mime_type: "text/plain".to_owned(),
+            from_cache: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn auth_required_blocks_until_continue_with_auth() {
+        let broker = std::sync::Arc::new(NetworkBroker::new());
+        let owner = AutomationSessionId::new(1);
+        let tab = TabId::new(1);
+        let url = "http://example.test/auth";
+        broker.add_intercept(
+            owner,
+            vec![InterceptPhase::AuthRequired],
+            InterceptScope::Global,
+            Vec::new(),
+        );
+        let mut events = broker.subscribe();
+
+        let broker_task = std::sync::Arc::clone(&broker);
+        let request = meta(5, tab, UserContextId::default_context(), url);
+        let pending = rt::spawn(async move {
+            broker_task
+                .auth_required(&request, &unauthorized(url))
+                .await
+        });
+        let Ok(NetworkEvent::AuthRequired { is_blocked, .. }) = events.recv().await else {
+            panic!("expected authRequired");
+        };
+        assert!(is_blocked);
+
+        let id = NetworkRequestId::new(5);
+        assert_eq!(
+            broker.resolve_intercept(owner, id, InterceptDecision::FailRequest),
+            Err(InterceptResolveError::WrongPhase)
+        );
+        // "default" asks again, and the intercept blocks the request again.
+        assert_eq!(
+            broker.resolve_intercept(
+                owner,
+                id,
+                InterceptDecision::ContinueWithAuth(AuthAction::Default)
+            ),
+            Ok(())
+        );
+        let Ok(NetworkEvent::AuthRequired { is_blocked, .. }) = events.recv().await else {
+            panic!("expected a second authRequired");
+        };
+        assert!(is_blocked);
+        let credentials = AuthCredentials {
+            username: "user".to_owned(),
+            password: "password".to_owned(),
+        };
+        assert_eq!(
+            broker.resolve_intercept(
+                owner,
+                id,
+                InterceptDecision::ContinueWithAuth(AuthAction::ProvideCredentials(
+                    credentials.clone()
+                )),
+            ),
+            Ok(())
+        );
+        let outcome = pending.await.expect("join");
+        assert!(matches!(outcome, AuthOutcome::Retry(c) if c == credentials));
+        assert_eq!(
+            broker.resolve_intercept(
+                owner,
+                id,
+                InterceptDecision::ContinueWithAuth(AuthAction::Cancel)
+            ),
+            Err(InterceptResolveError::NotFound)
+        );
+    }
+
+    #[tokio::test]
+    async fn auth_required_without_intercept_delivers_the_response() {
+        let broker = NetworkBroker::new();
+        let mut events = broker.subscribe();
+        let url = "http://example.test/auth";
+        let request = meta(6, TabId::new(1), UserContextId::default_context(), url);
+        let outcome = broker.auth_required(&request, &unauthorized(url)).await;
+        assert!(matches!(outcome, AuthOutcome::Deliver));
+        assert!(matches!(
+            events.try_recv(),
+            Ok(NetworkEvent::AuthRequired {
+                is_blocked: false,
+                ..
+            })
+        ));
+
+        let mut plain = unauthorized(url);
+        plain.headers.clear();
+        let outcome = broker.auth_required(&request, &plain).await;
+        assert!(matches!(outcome, AuthOutcome::Deliver));
+        assert!(events.try_recv().is_err());
     }
 }

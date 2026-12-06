@@ -213,7 +213,9 @@ impl HeaderMap {
 #[error("invalid HTTP method: {0:?}")]
 pub struct InvalidMethod(Box<str>);
 
-pub(crate) fn basic_authorization(username: &str, password: &str) -> String {
+// https://www.rfc-editor.org/rfc/rfc7617#section-2
+#[must_use]
+pub fn basic_authorization(username: &str, password: &str) -> String {
     use base64::Engine as _;
     format!(
         "Basic {}",
