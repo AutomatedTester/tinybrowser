@@ -55,6 +55,7 @@ export interface MockScenario {
   stepDelay?: bigint;
   htmlText?: string;
   staleEvents?: boolean;
+  gotoFragment?: boolean;
   response?: { status: number; headers: FetchHeader[] };
   prompt?: {
     kind: PromptKind;
@@ -190,6 +191,16 @@ export class MockTab implements RawTab {
 
   goto(url: string): RawGotoOutcome {
     if (this.#events.length > 0) this.state.gotoSawPendingEvents = true;
+    if (this.state.scenario.gotoFragment === true) {
+      this.#url = url;
+      this.#history.push({ tag: "remote", val: url });
+      this.#historyIndex = this.#history.length - 1;
+      this.#events.push({
+        frame: 0n,
+        event: { tag: "history-updated", val: [url, undefined, "push"] },
+      });
+      return "fragment";
+    }
     this.#url = url;
     this.#text = this.state.scenario.htmlText ?? "mock document";
     this.#recordResponse(url);

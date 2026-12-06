@@ -899,7 +899,7 @@ export class BrowserTab {
       );
     }
     if (outcome === "fragment") {
-      return Promise.resolve(this.#fragmentResult(startedAt));
+      return Promise.resolve(this.#settleFragment(options, startedAt));
     }
     return this.#pump(true, options, "load", startedAt);
   }
@@ -1299,6 +1299,25 @@ export class BrowserTab {
       elapsedMs: Math.round(nowMs() - startedAt),
       error,
     };
+  }
+
+  #settleFragment(
+    options: NavigationOptions,
+    startedAt: number,
+  ): NavigationResult {
+    const maxSteps = budgetValue(
+      options.maxSteps,
+      DEFAULT_NAVIGATION_BUDGET.maxSteps,
+      "maxSteps",
+    );
+    let steps = 0;
+    for (;;) {
+      // https://html.spec.whatwg.org/multipage/browsing-the-web.html#fire-a-hashchange-event
+      const { delayMs } = this.step();
+      steps += 1;
+      if (delayMs !== 0 || steps >= maxSteps) break;
+    }
+    return { ...this.#fragmentResult(startedAt), steps };
   }
 
   #fragmentResult(startedAt: number): NavigationResult {
