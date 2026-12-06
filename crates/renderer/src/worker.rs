@@ -102,6 +102,14 @@ pub(crate) struct CreatedWorker {
     pub(crate) sandbox: SandboxFlags,
     pub(crate) referrer_url: Url,
     pub(crate) local_script: Option<String>,
+    pub(crate) csp: CspEnforcement,
+}
+
+// https://w3c.github.io/webdriver-bidi/#webdriver-bidi-csp-is-bypassed
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CspEnforcement {
+    Enforced,
+    Bypassed,
 }
 
 #[derive(Clone, Copy)]
@@ -164,6 +172,11 @@ impl CreatedWorker {
             sandbox: doc.sandbox,
             referrer_url: doc.document_url.clone(),
             local_script,
+            csp: if doc.state.bypass_csp || world.shared().lock().tree.bypass_csp(world.frame()) {
+                CspEnforcement::Bypassed
+            } else {
+                CspEnforcement::Enforced
+            },
         }
     }
 }
@@ -983,7 +996,11 @@ impl Worker {
             });
             doc.policy = created.policy.clone();
             // https://html.spec.whatwg.org/multipage/workers.html#worker-processing-model
-            doc.policy.csp = response_csp;
+            doc.state.bypass_csp = created.csp == CspEnforcement::Bypassed;
+            doc.policy.csp = match created.csp {
+                CspEnforcement::Enforced => response_csp,
+                CspEnforcement::Bypassed => crate::csp::List::empty(),
+            };
             doc.state.worker_owner_csp = Some(created.policy.csp.clone());
             if let Some(compatible) = own_embedder_policy {
                 doc.policy.cross_origin_embedder_policy = compatible;
@@ -1764,6 +1781,7 @@ mod tests {
             sandbox: SandboxFlags::default(),
             referrer_url: url,
             local_script: None,
+            csp: super::CspEnforcement::Enforced,
         });
 
         let wait_started = Instant::now();

@@ -1013,6 +1013,7 @@ impl Tab {
             secure_context: tab.creator_secure_context,
             // https://w3c.github.io/webdriver-bidi/#command-emulation-setTimezoneOverride
             time_zone: tab.time_zone.or_else(|| partition.emulation.time_zone()),
+            bypass_csp: tabs.bypass_csp(id),
         });
         Self {
             id,
@@ -1679,6 +1680,7 @@ impl Tab {
             popup_sandbox: self.popup_sandbox,
             secure_context: None,
             time_zone: self.time_zone(),
+            bypass_csp: self.tabs.bypass_csp(self.id),
         }
     }
 
@@ -1940,7 +1942,11 @@ impl Tab {
         self.record_event(TabEvent::NavigationFailed(reason)).await;
     }
 
-    async fn commit_navigation(&mut self, outcome: NavOutcome) -> Option<Vec<u8>> {
+    async fn commit_navigation(&mut self, mut outcome: NavOutcome) -> Option<Vec<u8>> {
+        // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-csp-is-bypassed
+        if self.tabs.bypass_csp(self.id) {
+            outcome.head.bypass_csp();
+        }
         let final_url = outcome.head.url.clone();
         let Some(navigable) = NavigableUrl::from_url(final_url.clone()).ok() else {
             self.navigation_failed = true;

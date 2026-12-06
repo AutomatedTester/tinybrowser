@@ -87,6 +87,11 @@ impl List {
             policies: Vec::new(),
         }
     }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.policies.is_empty()
+    }
 }
 
 pub struct InlineScript<'a> {

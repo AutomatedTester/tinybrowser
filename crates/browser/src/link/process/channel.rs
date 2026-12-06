@@ -411,6 +411,7 @@ mod tests {
                 popup_sandbox: renderer::SandboxFlags::parse(Some("allow-scripts allow-popups")),
                 secure_context: Some(false),
                 time_zone: renderer::TimeZone::parse("Asia/Jakarta").ok(),
+                bypass_csp: true,
             };
             let message: crate::wire::ToRenderer = crate::exchange::Frame::Call {
                 id: crate::exchange::RequestId::new(1),

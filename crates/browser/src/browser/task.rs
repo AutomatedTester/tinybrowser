@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tokio::sync::{broadcast, mpsc, watch};
@@ -40,6 +40,8 @@ struct TabRecord {
     script_created: bool,
     // https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setTimezoneOverride
     time_zone: Option<renderer::TimeZone>,
+    // https://w3c.github.io/webdriver-bidi/#bypass-csp-configuration
+    bypass_csp: bool,
 }
 
 impl TabRecord {
@@ -51,12 +53,22 @@ impl TabRecord {
 #[derive(Clone)]
 pub(crate) struct TabRegistry {
     records: Arc<Mutex<HashMap<TabId, TabRecord>>>,
+    // https://w3c.github.io/webdriver-bidi/#bypass-csp-configuration
+    bypass_csp: Arc<Mutex<BypassCsp>>,
+}
+
+// https://w3c.github.io/webdriver-bidi/#webdriver-configuration
+#[derive(Default)]
+struct BypassCsp {
+    global: bool,
+    user_contexts: HashSet<UserContextId>,
 }
 
 impl TabRegistry {
     pub(super) fn new() -> Self {
         Self {
             records: Arc::new(Mutex::new(HashMap::new())),
+            bypass_csp: Arc::default(),
         }
     }
 
@@ -298,6 +310,56 @@ impl TabRegistry {
 
     pub(crate) fn set_time_zone(&self, tab: TabId, time_zone: Option<renderer::TimeZone>) {
         self.lock().entry(tab).or_default().time_zone = time_zone;
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-csp-is-bypassed
+    pub(crate) fn bypass_csp(&self, tab: TabId) -> bool {
+        let (own, user_context) = self.lock().get(&tab).map_or_else(
+            || (false, UserContextId::default_context()),
+            |record| (record.bypass_csp, record.user_context.clone()),
+        );
+        if own {
+            return true;
+        }
+        let config = self
+            .bypass_csp
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        config.user_contexts.contains(&user_context) || config.global
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#webdriver-configuration-store
+    pub(super) fn set_tab_bypass_csp(&self, tab: TabId, bypass: bool) -> bool {
+        match self.lock().get_mut(&tab) {
+            Some(record) if record.is_live() => {
+                record.bypass_csp = bypass;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn set_user_context_bypass_csp(&self, user_context: &UserContextId, bypass: bool) {
+        let mut config = self
+            .bypass_csp
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if bypass {
+            config.user_contexts.insert(user_context.clone());
+        } else {
+            config.user_contexts.remove(user_context);
+        }
+    }
+
+    pub(super) fn set_global_bypass_csp(&self, bypass: bool) {
+        self.bypass_csp
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .global = bypass;
+    }
+
+    pub(super) fn forget_user_context_bypass_csp(&self, user_context: &UserContextId) {
+        self.set_user_context_bypass_csp(user_context, false);
     }
 
     pub(super) fn ids_in(&self, user_context: &UserContextId) -> Vec<TabId> {
@@ -641,6 +703,7 @@ impl BrowserTask {
             let _ = self.close_tab(tab_id);
         }
         if self.context.remove_user_context(id) {
+            self.tabs.forget_user_context_bypass_csp(id);
             Ok(())
         } else {
             Err(BrowserError::UnknownUserContext)
@@ -764,6 +827,7 @@ impl BrowserTask {
 mod tests {
     use super::TabRegistry;
     use crate::actor::TabId;
+    use crate::context::UserContextId;
 
     fn name(raw: &str) -> renderer::ContextName {
         renderer::ContextName::parse(raw).expect("a test name is non-empty")
@@ -1045,5 +1109,46 @@ mod tests {
             tabs.authorize_origin(tab, &main_site, &child_claim)
                 .is_none()
         );
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#get-webdriver-configuration-value
+    #[test]
+    fn bypass_csp_falls_back_from_the_user_context_to_the_global_value() {
+        let tabs = TabRegistry::new();
+        let tab = TabId::new(1);
+        let user_context = UserContextId::parse("u1").expect("a test id is non-empty");
+        tabs.set_user_context(tab, user_context.clone());
+        assert!(
+            !tabs.bypass_csp(tab),
+            "CSP is enforced while every value is unset"
+        );
+
+        tabs.set_user_context_bypass_csp(&user_context, true);
+        assert!(tabs.bypass_csp(tab));
+        assert!(
+            !tabs.bypass_csp(TabId::new(2)),
+            "a tab in the default user context keeps CSP"
+        );
+
+        tabs.forget_user_context_bypass_csp(&user_context);
+        assert!(!tabs.bypass_csp(tab));
+
+        tabs.set_global_bypass_csp(true);
+        assert!(tabs.bypass_csp(tab));
+        assert!(tabs.bypass_csp(TabId::new(2)));
+
+        tabs.set_global_bypass_csp(false);
+        assert!(!tabs.bypass_csp(tab));
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#webdriver-configuration-store
+    #[test]
+    fn a_tab_bypass_value_needs_a_live_tab() {
+        let tabs = TabRegistry::new();
+        assert!(
+            !tabs.set_tab_bypass_csp(TabId::new(7), true),
+            "an unknown tab is not a navigable"
+        );
+        assert!(!tabs.bypass_csp(TabId::new(7)));
     }
 }

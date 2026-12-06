@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use browser::{
-    FrameId, FrameInfo, GotoOutcome, RemoteValue, ScreenshotClip, ScreenshotFormat,
-    ScreenshotRequest, TabError, TabEvent, TabHandle, TabId, UserContextId,
+    CspBypassTarget, FrameId, FrameInfo, GotoOutcome, RemoteValue, ScreenshotClip,
+    ScreenshotFormat, ScreenshotRequest, TabError, TabEvent, TabHandle, TabId, UserContextId,
 };
 use serde_json::{Map, Value, json};
 
@@ -968,21 +968,131 @@ pub(crate) async fn handle_user_prompt(state: &Arc<BidiState>, params: &Value) -
 // https://w3c.github.io/webdriver-bidi/#command-browsingContext-setBypassCSP
 pub(crate) async fn set_bypass_csp(state: &Arc<BidiState>, params: &Value) -> BidiResult {
     let map = require_object(params, "params")?;
-    match map.get("bypass") {
-        Some(Value::Bool(_) | Value::Null) => {}
+    // https://w3c.github.io/webdriver-bidi/#webdriver-configuration-unset
+    let bypass = match map.get("bypass") {
+        Some(Value::Bool(true)) => true,
+        Some(Value::Null) => false,
         _ => {
-            return Err(BidiError::invalid_argument(
-                "bypass must be a boolean or null",
-            ));
+            return Err(BidiError::invalid_argument("bypass must be true or null"));
         }
+    };
+    // https://w3c.github.io/webdriver-bidi/#store-webdriver-configuration
+    if map.contains_key("contexts") && map.contains_key("userContexts") {
+        return Err(BidiError::invalid_argument(
+            "cannot specify both contexts and userContexts",
+        ));
     }
-    if let Some(ctxs) = map.get("contexts").and_then(Value::as_array) {
-        for item in ctxs {
-            let Some(raw) = item.as_str() else {
-                return Err(BidiError::invalid_argument("context must be a string"));
-            };
-            let _ = resolve_context(state, raw).await?;
-        }
+    let targets = if let Some(value) = map.get("contexts") {
+        bypass_csp_contexts(state, value).await?
+    } else if let Some(value) = map.get("userContexts") {
+        let user_contexts = bypass_csp_user_contexts(state, value)?;
+        record_configured_user_contexts(state, &user_contexts).await;
+        user_contexts
+            .into_iter()
+            .map(CspBypassTarget::UserContext)
+            .collect()
+    } else {
+        vec![CspBypassTarget::Global]
+    };
+    for target in &targets {
+        state
+            .browser
+            .set_bypass_csp(target, bypass)
+            .map_err(|error| bypass_csp_error(error, target))?;
     }
     Ok(json!({}))
+}
+
+// https://w3c.github.io/webdriver-bidi/#get-a-navigable
+// https://w3c.github.io/webdriver-bidi/#get-valid-user-contexts
+fn bypass_csp_error(error: browser::BrowserError, target: &CspBypassTarget) -> BidiError {
+    match (error, target) {
+        (browser::BrowserError::UnknownTab, CspBypassTarget::Tab(tab)) => {
+            BidiError::no_such_frame(format!(
+                "unknown context: {}",
+                format_context_id(*tab, FrameId::MAIN)
+            ))
+        }
+        (browser::BrowserError::UnknownUserContext, CspBypassTarget::UserContext(id)) => {
+            BidiError::no_such_user_context(id.as_str())
+        }
+        (
+            browser::BrowserError::UnknownTab
+            | browser::BrowserError::UnknownUserContext
+            | browser::BrowserError::InvalidOrigin
+            | browser::BrowserError::InvalidStorageState
+            | browser::BrowserError::PersistFailed
+            | browser::BrowserError::TabIdExhausted
+            | browser::BrowserError::TooManyTabs
+            | browser::BrowserError::InvalidTimeZone
+            | browser::BrowserError::Stopped,
+            CspBypassTarget::Global | CspBypassTarget::UserContext(_) | CspBypassTarget::Tab(_),
+        ) => BidiError::unknown_error(error.to_string()),
+    }
+}
+
+// https://w3c.github.io/webdriver-bidi/#get-valid-top-level-traversables-by-ids
+async fn bypass_csp_contexts(
+    state: &Arc<BidiState>,
+    value: &Value,
+) -> Result<Vec<CspBypassTarget>, BidiError> {
+    let Some(ids) = value.as_array() else {
+        return Err(BidiError::invalid_argument("contexts must be an array"));
+    };
+    if ids.is_empty() {
+        return Err(BidiError::invalid_argument("contexts must not be empty"));
+    }
+    let mut targets = Vec::with_capacity(ids.len());
+    for id in ids {
+        let Some(raw) = id.as_str() else {
+            return Err(BidiError::invalid_argument("context must be a string"));
+        };
+        let (tab, frame) = resolve_context(state, raw).await?;
+        if frame != FrameId::MAIN {
+            return Err(BidiError::invalid_argument(
+                "context must be a top-level browsing context",
+            ));
+        }
+        targets.push(CspBypassTarget::Tab(tab.id()));
+    }
+    Ok(targets)
+}
+
+// https://w3c.github.io/webdriver-bidi/#get-valid-user-contexts
+fn bypass_csp_user_contexts(
+    state: &Arc<BidiState>,
+    value: &Value,
+) -> Result<Vec<UserContextId>, BidiError> {
+    let Some(ids) = value.as_array() else {
+        return Err(BidiError::invalid_argument("userContexts must be an array"));
+    };
+    if ids.is_empty() {
+        return Err(BidiError::invalid_argument(
+            "userContexts must not be empty",
+        ));
+    }
+    let known = state.browser.user_contexts().unwrap_or_default();
+    let mut user_contexts = Vec::with_capacity(ids.len());
+    for id in ids {
+        let Some(raw) = id.as_str() else {
+            return Err(BidiError::invalid_argument("userContext must be a string"));
+        };
+        let Some(user_context) = UserContextId::parse(raw).filter(|id| known.contains(id)) else {
+            return Err(BidiError::no_such_user_context(raw));
+        };
+        user_contexts.push(user_context);
+    }
+    Ok(user_contexts)
+}
+
+async fn record_configured_user_contexts(state: &Arc<BidiState>, user_contexts: &[UserContextId]) {
+    let Some(sid) = state.session_id.lock().await.clone() else {
+        return;
+    };
+    let mut guard = state.sessions.lock().await;
+    if let Some(session) = guard.open.get_mut(&sid) {
+        session
+            .emulated_user_contexts
+            .extend(user_contexts.iter().cloned());
+    }
 }

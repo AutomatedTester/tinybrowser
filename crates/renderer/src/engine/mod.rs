@@ -4893,6 +4893,7 @@ mod local_popup_tests {
             popup_sandbox: crate::protocol::SandboxFlags::empty(),
             secure_context: Some(false),
             time_zone: None,
+            bypass_csp: false,
         };
         let services = Arc::new(NullServices::opening_local_window(2, tab, false));
         let mut engine = Engine::in_group(
