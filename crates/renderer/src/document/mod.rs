@@ -3869,7 +3869,7 @@ impl Document {
                 self.settle_js_fetch(id, realm, None);
             }
             DialContext::ModuleScript { job, .. } => {
-                self.fail_module_job(job, crate::js::modules::DynamicImportError::Fetch);
+                self.fail_module_job(job, &crate::js::modules::ModuleError::Fetch);
             }
             DialContext::ClassicScript { element, run } => {
                 let unblocks_parser = self
@@ -5780,6 +5780,88 @@ mod tests {
             )
             .expect("a windowless document open must keep window listeners");
         assert_eq!(result, "1");
+    }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#concept-script-error-to-rethrow
+    #[test]
+    fn repeated_dynamic_import_of_a_parse_error_rejects_with_the_same_object() {
+        let mut engine = Engine::new(
+            Arc::new(NullServices::default()),
+            Arc::new(crate::js::Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+        );
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &Mount {
+                    head: ResponseHead::local(
+                        "https://example.test/modules".parse().expect("URL"),
+                        Some("text/html".into()),
+                        None,
+                    ),
+                    tab: TabState::default(),
+                    body: b"<!doctype html><script>\
+                        window.__result = 'pending';\
+                        const first = import('data:text/javascript,}').catch(e => e);\
+                        const second = import('data:text/javascript,}').catch(e => e);\
+                        Promise.all([first, second]).then(([a, b]) => {\
+                            window.__result = (a === b) + ':' + (a instanceof SyntaxError) + ':' + a.name;\
+                        });\
+                    </script>"
+                        .to_vec(),
+                },
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        assert_eq!(
+            engine
+                .eval_in(FrameId::MAIN, "window.__result")
+                .expect("result"),
+            "true:true:SyntaxError",
+            "the module map must keep the parse error object and reject every import() with it"
+        );
+    }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#concept-script-error-to-rethrow
+    #[test]
+    fn repeated_dynamic_import_of_a_bad_dependency_specifier_rejects_with_the_same_object() {
+        let mut engine = Engine::new(
+            Arc::new(NullServices::default()),
+            Arc::new(crate::js::Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+        );
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &Mount {
+                    head: ResponseHead::local(
+                        "https://example.test/modules".parse().expect("URL"),
+                        Some("text/html".into()),
+                        None,
+                    ),
+                    tab: TabState::default(),
+                    body: b"<!doctype html><script>\
+                        window.__result = 'pending';\
+                        const first = import('data:text/javascript,import%20%22x%22').catch(e => e);\
+                        const second = import('data:text/javascript,import%20%22x%22').catch(e => e);\
+                        Promise.all([first, second]).then(([a, b]) => {\
+                            window.__result = (a === b) + ':' + (a instanceof TypeError) + ':' + a.name;\
+                        });\
+                    </script>"
+                        .to_vec(),
+                },
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        assert_eq!(
+            engine
+                .eval_in(FrameId::MAIN, "window.__result")
+                .expect("result"),
+            "true:true:TypeError",
+            "a dependency specifier that cannot resolve must reject every import() with the stored resolution error"
+        );
     }
 
     #[test]
