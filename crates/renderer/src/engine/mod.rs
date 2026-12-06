@@ -2889,6 +2889,124 @@ mod navigator_tests {
 }
 
 #[cfg(test)]
+mod page_emulation_tests {
+    use super::{Engine, FrameId, Mount, ResponseHead};
+    use crate::protocol::{Emulation, MediaFeatureValue, TabState};
+    use crate::test_services::NullServices;
+    use std::sync::Arc;
+    use url::Url;
+
+    fn engine(emulation: Emulation) -> Engine {
+        let mut engine = Engine::new(
+            Arc::new(NullServices::default()),
+            Arc::new(crate::js::Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+        );
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &Mount {
+                    head: ResponseHead::local(
+                        Url::parse("https://example.test/").expect("URL"),
+                        Some("text/html".to_owned()),
+                        None,
+                    ),
+                    tab: TabState {
+                        emulation,
+                        ..TabState::default()
+                    },
+                    body: b"<!doctype html><title>emulation</title>".to_vec(),
+                },
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        engine
+    }
+
+    fn evaluate(engine: &mut Engine, source: &str) -> String {
+        engine.eval_in(FrameId::MAIN, source).expect("evaluate")
+    }
+
+    fn overrides(features: &[(&str, MediaFeatureValue)], touch: Option<u64>) -> Emulation {
+        Emulation {
+            media_features: features
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), value.clone()))
+                .collect(),
+            max_touch_points: touch,
+            ..Emulation::default()
+        }
+    }
+
+    fn keyword(value: &str) -> MediaFeatureValue {
+        MediaFeatureValue::Keyword(value.to_owned())
+    }
+
+    #[test]
+    fn a_mounted_document_reads_the_tab_overrides() {
+        let mut engine = engine(overrides(
+            &[
+                ("prefers-color-scheme", keyword("light")),
+                ("color", MediaFeatureValue::Integer(8)),
+            ],
+            Some(5),
+        ));
+        assert_eq!(evaluate(&mut engine, "navigator.maxTouchPoints"), "5");
+        assert_eq!(
+            evaluate(
+                &mut engine,
+                "matchMedia('(prefers-color-scheme: light)').matches"
+            ),
+            "true"
+        );
+        assert_eq!(
+            evaluate(
+                &mut engine,
+                "matchMedia('(prefers-color-scheme: dark)').matches"
+            ),
+            "false"
+        );
+        assert_eq!(
+            evaluate(&mut engine, "matchMedia('(min-color: 4)').matches"),
+            "true"
+        );
+        assert_eq!(
+            evaluate(&mut engine, "matchMedia('(max-color: 4)').matches"),
+            "false"
+        );
+        assert_eq!(
+            evaluate(
+                &mut engine,
+                "matchMedia('not (prefers-color-scheme: bogus)').matches"
+            ),
+            "false"
+        );
+    }
+
+    #[test]
+    fn changing_the_overrides_reports_media_query_changes() {
+        let mut engine = engine(Emulation::default());
+        assert_eq!(evaluate(&mut engine, "navigator.maxTouchPoints"), "0");
+        evaluate(
+            &mut engine,
+            "globalThis.seen = []; \
+             globalThis.list = matchMedia('(prefers-reduced-motion: reduce)'); \
+             list.addEventListener('change', e => seen.push(e.matches)); ''",
+        );
+        engine.set_emulation(overrides(
+            &[("prefers-reduced-motion", keyword("reduce"))],
+            Some(2),
+        ));
+        assert_eq!(evaluate(&mut engine, "seen.join()"), "true");
+        assert_eq!(evaluate(&mut engine, "navigator.maxTouchPoints"), "2");
+        engine.set_emulation(Emulation::default());
+        assert_eq!(evaluate(&mut engine, "seen.join()"), "true,false");
+        assert_eq!(evaluate(&mut engine, "navigator.maxTouchPoints"), "0");
+    }
+}
+
+#[cfg(test)]
 mod time_zone_tests {
     use super::{Engine, FrameId, Mount, ResponseHead};
     use crate::TimeZone;

@@ -419,6 +419,11 @@ mod tests {
                     )),
                     forced_colors: Some(renderer::ForcedColorsTheme::Dark),
                     bypass_csp: true,
+                    media_features: std::collections::BTreeMap::from([(
+                        "prefers-reduced-motion".to_owned(),
+                        renderer::MediaFeatureValue::Keyword("reduce".to_owned()),
+                    )]),
+                    max_touch_points: Some(5),
                 },
             };
             let message: crate::wire::ToRenderer = crate::exchange::Frame::Call {

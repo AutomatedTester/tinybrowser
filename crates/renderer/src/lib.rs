@@ -729,7 +729,7 @@ pub use protocol::{
     DomStyleSheet, Emulation, EntryId, FiniteF64, ForcedColorsTheme, FrameId, FrameKind,
     GeolocationCoordinates, GeolocationEmulation, HistoryHandling, HistorySnapshot,
     HistoryUpdateKind, HttpHead, LocalWindowInit, MAX_HISTORY_STATE_BYTES, MAX_HISTORY_URL_BYTES,
-    MAX_RESPONSE_BODY_BYTES, MessagingHost, Mount, NameChange, NavigationSource, NetworkHost,
+    MAX_RESPONSE_BODY_BYTES, MediaFeatureValue, MessagingHost, Mount, NameChange, NavigationSource, NetworkHost,
     OpenedWindow, OpenerPolicy, OrientationType, PolicyContainer, PostedMessage, PromptKind,
     PromptOutcome, ReferrerRequest, RendererEvent, RequestCache, RequestPolicy, ResourceLimit,
     ResponseBody, ResponseHead, ResponseSource, STORAGE_QUOTA_BYTES, SandboxFlags,

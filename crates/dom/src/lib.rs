@@ -8,6 +8,7 @@ pub mod css;
 pub mod documents;
 pub mod dom;
 pub mod dom_string;
+pub mod emulation;
 pub mod html_parse;
 pub mod names;
 pub mod protocol;

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::actor::TabId;
 use crate::context::UserContextId;
@@ -66,6 +66,9 @@ impl<T> Scoped<T> {
     }
 }
 
+// https://w3c.github.io/webdriver-bidi/#webdriver-bidi-media-feature-value
+pub type MediaFeatures = BTreeMap<String, Option<renderer::MediaFeatureValue>>;
+
 // https://w3c.github.io/webdriver-bidi/#module-emulation
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EmulationUpdate {
@@ -79,6 +82,10 @@ pub enum EmulationUpdate {
     ForcedColors(Option<renderer::ForcedColorsTheme>),
     // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-csp-is-bypassed
     BypassCsp(Option<bool>),
+    // https://w3c.github.io/webdriver-bidi/#command-emulation-setMediaFeaturesOverride
+    MediaFeatures(Option<MediaFeatures>),
+    // https://w3c.github.io/webdriver-bidi/#command-emulation-setTouchOverride
+    MaxTouchPoints(Option<u64>),
 }
 
 // https://w3c.github.io/webdriver-bidi/#webdriver-configuration
@@ -96,6 +103,10 @@ pub struct EmulationConfig {
     locale: Scoped<net::LanguageTag>,
     // https://w3c.github.io/webdriver-bidi/#bypass-csp-configuration
     bypass_csp: Scoped<bool>,
+    // https://w3c.github.io/webdriver-bidi/#media-features-override-configuration
+    media_features: Scoped<MediaFeatures>,
+    // https://w3c.github.io/webdriver-bidi/#session-emulated-maxtouchpoints
+    max_touch_points: Scoped<u64>,
 }
 
 impl EmulationConfig {
@@ -113,6 +124,12 @@ impl EmulationConfig {
             }
             EmulationUpdate::ForcedColors(theme) => self.forced_colors.store(target, theme),
             EmulationUpdate::BypassCsp(bypass) => self.bypass_csp.store(target, bypass),
+            EmulationUpdate::MediaFeatures(features) => {
+                self.media_features.store(target, features);
+            }
+            EmulationUpdate::MaxTouchPoints(points) => {
+                self.max_touch_points.store(target, points);
+            }
         }
     }
 
@@ -134,6 +151,17 @@ impl EmulationConfig {
             .resolve(tab, user_context)
             .copied()
             .unwrap_or(false);
+        // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-media-feature-value
+        let media_features = self
+            .media_features
+            .resolve(tab, user_context)
+            .map(|features| {
+                features
+                    .iter()
+                    .filter_map(|(name, value)| Some((name.clone(), value.clone()?)))
+                    .collect()
+            })
+            .unwrap_or_default();
         renderer::Emulation {
             scripting_disabled,
             geolocation: self.geolocation.resolve(tab, user_context).cloned(),
@@ -144,6 +172,8 @@ impl EmulationConfig {
                 .resolve(tab, user_context)
                 .copied()
                 .unwrap_or(false),
+            media_features,
+            max_touch_points: self.max_touch_points.resolve(tab, user_context).copied(),
         }
     }
 
@@ -164,6 +194,8 @@ impl EmulationConfig {
         self.forced_colors.forget_tab(tab);
         self.locale.forget_tab(tab);
         self.bypass_csp.forget_tab(tab);
+        self.media_features.forget_tab(tab);
+        self.max_touch_points.forget_tab(tab);
     }
 
     pub(crate) fn forget_user_context(&mut self, user_context: &UserContextId) {
@@ -173,6 +205,8 @@ impl EmulationConfig {
         self.forced_colors.forget_user_context(user_context);
         self.locale.forget_user_context(user_context);
         self.bypass_csp.forget_user_context(user_context);
+        self.media_features.forget_user_context(user_context);
+        self.max_touch_points.forget_user_context(user_context);
     }
 }
 

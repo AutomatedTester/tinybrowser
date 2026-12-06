@@ -931,6 +931,14 @@ fn install_host_functions(ctx: &Ctx<'_>) -> Result<()> {
         crate::js::host_fn::function(ctx, 0, wrap_emulation)?,
     )?;
     bridge.set(
+        "__tbMediaFeatureOverride",
+        crate::js::host_fn::function(ctx, 1, wrap_media_feature_override)?,
+    )?;
+    bridge.set(
+        "__tbMaxTouchPoints",
+        crate::js::host_fn::function(ctx, 0, wrap_max_touch_points)?,
+    )?;
+    bridge.set(
         "__tb_deliver_mutations",
         crate::js::host_fn::function(ctx, 0, wrap_deliver_mutations)?,
     )?;
@@ -1145,6 +1153,52 @@ fn device_pixel_ratio(ctx: Ctx<'_>) -> f64 {
             world.borrow().win().viewport.get().device_scale_factor
         })
         .get()
+}
+
+// https://w3c.github.io/webdriver-bidi/#webdriver-bidi-media-feature-value
+fn media_feature_override(ctx: Ctx<'_>, name: String) -> Result<Value<'_>> {
+    let value = world(&ctx)?
+        .borrow()
+        .runtime
+        .emulation
+        .borrow()
+        .media_features
+        .get(&name)
+        .cloned();
+    Ok(match value {
+        Some(crate::protocol::MediaFeatureValue::Keyword(keyword)) => {
+            rquickjs::String::from_str(ctx.clone(), &keyword)?.into_value()
+        }
+        Some(crate::protocol::MediaFeatureValue::Integer(number)) => {
+            Value::new_number(ctx.clone(), js_uint(number))
+        }
+        None => Value::new_undefined(ctx.clone()),
+    })
+}
+
+// https://w3c.github.io/pointerevents/#dom-navigator-maxtouchpoints
+// https://w3c.github.io/webdriver-bidi/#webdriver-bidi-emulated-max-touch-points
+fn max_touch_points(ctx: Ctx<'_>) -> f64 {
+    world(&ctx).ok().map_or(0.0, |world| {
+        js_uint(
+            world
+                .borrow()
+                .runtime
+                .emulation
+                .borrow()
+                .max_touch_points
+                .unwrap_or(0),
+        )
+    })
+}
+
+// https://w3c.github.io/webdriver-bidi/#cddl-type-js-uint
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a js-uint is at most 2^53 - 1, exactly representable"
+)]
+fn js_uint(number: u64) -> f64 {
+    number as f64
 }
 
 // https://wicg.github.io/ua-client-hints/#http-ua-hints
@@ -5181,6 +5235,8 @@ crate::js::host_fn::host_fn!(wrap_identity = identity(ctx) -> try Object<'js>);
 crate::js::host_fn::host_fn!(wrap_languages = languages(ctx) -> try Vec<String>);
 crate::js::host_fn::host_fn!(wrap_emulation = emulation(ctx) -> try Object<'js>);
 crate::js::host_fn::host_fn!(wrap_fully_active = fully_active(ctx) -> try bool);
+crate::js::host_fn::host_fn!(wrap_media_feature_override = media_feature_override(ctx, name: String) -> try Value<'js>);
+crate::js::host_fn::host_fn!(wrap_max_touch_points = max_touch_points(ctx) -> f64);
 crate::js::host_fn::host_fn!(wrap_viewport_size = viewport_size(ctx) -> Vec<f64>);
 crate::js::host_fn::host_fn!(wrap_device_pixel_ratio = device_pixel_ratio(ctx) -> f64);
 crate::js::host_fn::host_fn!(wrap_resolved_style = resolved_style(ctx, element: Value<'js>, property: rquickjs::String<'js>, pseudo: i32) -> String);

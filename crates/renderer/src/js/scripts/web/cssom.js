@@ -1641,12 +1641,74 @@ let __tbCssomRuleAddress;
     if (value.endsWith('dpcm')) return number / 2.54;
     return Number.NaN;
   };
+  // https://w3c.github.io/webdriver-bidi/#command-emulation-setMediaFeaturesOverride
+  // https://drafts.csswg.org/mediaqueries-5/#media-descriptor-table
+  const __tbDiscreteMediaFeatures = {
+    'any-hover': ['none', 'hover'],
+    'any-pointer': ['none', 'coarse', 'fine'],
+    'color-gamut': ['srgb', 'p3', 'rec2020'],
+    'display-mode': ['fullscreen', 'standalone', 'minimal-ui', 'browser', 'picture-in-picture'],
+    'dynamic-range': ['standard', 'high'],
+    'environment-blending': ['opaque', 'additive', 'subtractive'],
+    'forced-colors': ['none', 'active'],
+    'hover': ['none', 'hover'],
+    'inverted-colors': ['none', 'inverted'],
+    'nav-controls': ['none', 'back'],
+    'overflow-block': ['none', 'scroll', 'optional-paged', 'paged'],
+    'overflow-inline': ['none', 'scroll'],
+    'pointer': ['none', 'coarse', 'fine'],
+    'prefers-color-scheme': ['light', 'dark'],
+    'prefers-contrast': ['no-preference', 'more', 'less', 'custom'],
+    'prefers-reduced-data': ['no-preference', 'reduce'],
+    'prefers-reduced-motion': ['no-preference', 'reduce'],
+    'prefers-reduced-transparency': ['no-preference', 'reduce'],
+    'scan': ['interlace', 'progressive'],
+    'scripting': ['none', 'initial-only', 'enabled'],
+    'update': ['none', 'slow', 'fast'],
+    'video-color-gamut': ['srgb', 'p3', 'rec2020'],
+    'video-dynamic-range': ['standard', 'high'],
+  };
+  const __tbRangeMediaFeatures = [
+    'color', 'color-index', 'monochrome',
+    'horizontal-viewport-segments', 'vertical-viewport-segments',
+  ];
+  // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-media-feature-value
+  const __tbOverriddenFeature = (name, value) => {
+    if (typeof host.__tbMediaFeatureOverride !== 'function') return undefined;
+    let base = name;
+    let prefix = '';
+    if (name.startsWith('min-') || name.startsWith('max-')) {
+      prefix = name.slice(0, 4);
+      base = name.slice(4);
+      if (!__tbRangeMediaFeatures.includes(base)) return undefined;
+    }
+    const forced = host.__tbMediaFeatureOverride(base);
+    if (forced === undefined || forced === null) return undefined;
+    if (typeof forced === 'number') {
+      // https://drafts.csswg.org/mediaqueries-5/#mq-boolean-context
+      if (value === '') return prefix ? 'unknown' : forced !== 0;
+      if (!/^[0-9]+$/.test(value)) return 'unknown';
+      const asked = Number(value);
+      if (base === 'grid' && asked > 1) return 'unknown';
+      if (prefix === 'min-') return forced >= asked;
+      if (prefix === 'max-') return forced <= asked;
+      return forced === asked;
+    }
+    if (prefix) return 'unknown';
+    // https://drafts.csswg.org/mediaqueries-5/#mq-boolean-context
+    if (value === '') return forced !== 'none' && forced !== 'no-preference';
+    const allowed = __tbDiscreteMediaFeatures[base];
+    if (allowed && !allowed.includes(value)) return 'unknown';
+    return value === forced;
+  };
   const __tbFeature = (raw) => {
     const inner = raw.trim().replace(/^\(/, '').replace(/\)$/, '').trim();
     if (!inner) return 'unknown';
     const colon = inner.indexOf(':');
     const name = (colon < 0 ? inner : inner.slice(0, colon)).trim().toLowerCase();
     const value = colon < 0 ? '' : inner.slice(colon + 1).trim().toLowerCase();
+    const overridden = __tbOverriddenFeature(name, value);
+    if (overridden !== undefined) return overridden;
     // https://w3c.github.io/webdriver-bidi/#update-emulated-forced-colors-theme
     const forcedColors = host.__tbEmulation().forcedColors;
     if (name === 'prefers-color-scheme') {
