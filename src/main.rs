@@ -52,12 +52,13 @@ fn serve(config: ServeConfig, mut handshake: Option<daemon::HandshakeChannel>) -
         profile,
         port,
         network,
+        native,
         sandbox,
         ..
     } = config;
     let code = run_browser_process(handshake, |handshake| async move {
         let home = browser::default_data_home()?;
-        daemon::serve(&profile, &home, port, network, sandbox, handshake).await
+        daemon::serve(&profile, &home, port, network, native, sandbox, handshake).await
     });
     flush_logs();
     code
