@@ -428,11 +428,11 @@ async fn redirect_gate_can_refuse_the_next_hop() {
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut request = loopback_request(Method::GET, server.url("/start"));
     let seen_gate = Arc::clone(&seen);
-    request.on_redirect = Some(Arc::new(move |next, redirects| {
+    request.on_redirect = Some(Arc::new(move |next, redirects, hop_status| {
         seen_gate
             .lock()
             .expect("gate log")
-            .push((next.path().to_owned(), redirects));
+            .push((next.path().to_owned(), redirects, hop_status));
         false
     }));
     let error = default_agent()
@@ -442,7 +442,7 @@ async fn redirect_gate_can_refuse_the_next_hop() {
     assert!(matches!(error, NetError::RejectedRequest));
     assert_eq!(
         seen.lock().expect("gate log").as_slice(),
-        &[("/landed".to_owned(), 1)]
+        &[("/landed".to_owned(), 1, 302)]
     );
     assert_eq!(server.requests().len(), 1);
     server.assert_clean();

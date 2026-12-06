@@ -19,7 +19,7 @@ pub mod wire_bytes;
 pub use client::native_transport;
 pub use client::{
     Agent, AgentOptions, Body, Clock, ClockSource, RedirectGate as RequestRedirectGate, Request,
-    RequestOverrides, Response,
+    RequestOverrides, Response, redirect_to_bodyless_get,
 };
 pub use cookies::{
     CookieFilter, CookieJar, CookieOp, CookieRecord, CookieSameSite, DirectCookie, RetrievalKind,

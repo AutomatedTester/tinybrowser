@@ -551,7 +551,7 @@ struct DialTask {
     initiator_space: net::AddressSpace,
     assignment: RendererAssignmentId,
     redirect: Option<net::RequestRedirectGate>,
-    refused: Arc<Mutex<Option<Url>>>,
+    refused: Arc<Mutex<Option<(Url, u16)>>>,
     kill: watch::Receiver<bool>,
     cancel: watch::Receiver<bool>,
     registry: Arc<AssignmentRegistry>,
@@ -589,11 +589,11 @@ impl DialTask {
     fn refuse_cross_site(
         &self,
         next: Url,
+        hop_status: u16,
         outcome: &Result<renderer::DialOutcome, renderer::DialFailure>,
     ) -> Result<renderer::DialOutcome, renderer::DialFailure> {
         self.cancel_streamed(outcome);
-        if self.request.method == net::Method::GET
-            && self.request.body.is_empty()
+        if redirect_is_bodyless_get(&self.request, hop_status)
             && let Ok(handle) = self.browser.tab(self.tab_id)
         {
             let navigation = crate::actor::NavigationInitiator {
@@ -628,7 +628,8 @@ impl DialTask {
             self.cancel_streamed(&outcome);
             outcome = self.race().await;
         }
-        if self.registry.resolve(self.assignment).is_none() {
+        let released = self.registry.resolve(self.assignment).is_none();
+        if released {
             self.cancel_streamed(&outcome);
         }
         let refused = self
@@ -636,8 +637,12 @@ impl DialTask {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
-        if let Some(next) = refused {
-            outcome = self.refuse_cross_site(next, &outcome);
+        if let Some((next, hop_status)) = refused {
+            if released || *self.cancel.borrow() || *self.kill.borrow() {
+                self.cancel_streamed(&outcome);
+                return Err(renderer::DialFailure::Cancelled);
+            }
+            outcome = self.refuse_cross_site(next, hop_status, &outcome);
         }
         if self.request.policy == renderer::RequestPolicy::FrameLoad
             && let Some(frame) = self.request.frame
@@ -792,7 +797,7 @@ fn main_frame_load_allowed(site: &Site, request: &renderer::DialRequest) -> bool
 fn main_frame_redirect_gate(
     site: &Site,
     request: &renderer::DialRequest,
-    blocked: &Arc<Mutex<Option<Url>>>,
+    blocked: &Arc<Mutex<Option<(Url, u16)>>>,
 ) -> Option<net::RequestRedirectGate> {
     if request.policy != renderer::RequestPolicy::FrameLoad || request.frame != Some(FrameId::MAIN)
     {
@@ -800,13 +805,22 @@ fn main_frame_redirect_gate(
     }
     let site = site.clone();
     let blocked = Arc::clone(blocked);
-    Some(Arc::new(move |next: &Url, _redirects: u32| {
-        if site.allows_url(next) {
-            return true;
-        }
-        *blocked.lock().unwrap_or_else(PoisonError::into_inner) = Some(next.clone());
-        false
-    }))
+    Some(Arc::new(
+        move |next: &Url, _redirects: u32, hop_status: u16| {
+            if site.allows_url(next) {
+                return true;
+            }
+            *blocked.lock().unwrap_or_else(PoisonError::into_inner) =
+                Some((next.clone(), hop_status));
+            false
+        },
+    ))
+}
+
+// https://fetch.spec.whatwg.org/#http-redirect-fetch
+fn redirect_is_bodyless_get(request: &renderer::DialRequest, hop_status: u16) -> bool {
+    net::redirect_to_bodyless_get(hop_status, &request.method)
+        || (request.method == net::Method::GET && request.body.is_empty())
 }
 
 // https://w3c.github.io/webappsec-referrer-policy/#determine-requests-referrer
@@ -2632,19 +2646,20 @@ mod tests {
         assert!(
             gate(
                 &Url::parse("https://public.example/next").expect("next URL"),
-                1
+                1,
+                302
             ),
             "a same-site redirect is followed inside the renderer"
         );
         let loopback = Url::parse("http://127.0.0.1:8080/secret").expect("loopback URL");
         assert!(
-            !gate(&loopback, 2),
+            !gate(&loopback, 2, 302),
             "a cross-site redirect is refused before the dial"
         );
         assert_eq!(
-            blocked.lock().expect("blocked URL").as_ref(),
-            Some(&loopback),
-            "the refused hop is recorded for the browser handoff"
+            blocked.lock().expect("blocked hop").as_ref(),
+            Some(&(loopback, 302)),
+            "the refused hop and its status are recorded for the browser handoff"
         );
 
         let child = renderer::FrameId::new(2);
@@ -2654,6 +2669,44 @@ mod tests {
             super::main_frame_redirect_gate(&site, &nested, &blocked).is_none(),
             "only a main-frame renderer dial delegates a cross-site redirect"
         );
+    }
+
+    // https://fetch.spec.whatwg.org/#http-redirect-fetch
+    #[test]
+    fn a_refused_hop_hands_off_only_a_bodyless_get() {
+        let mut form =
+            main_frame_request("https://public.example/", "https://public.example/login");
+        form.method = net::Method::POST;
+        form.body = b"user=t".to_vec();
+        assert!(super::redirect_is_bodyless_get(&form, 301));
+        assert!(super::redirect_is_bodyless_get(&form, 302));
+        assert!(
+            super::redirect_is_bodyless_get(&form, 303),
+            "303 rewrites any non-GET/HEAD into a bodyless GET"
+        );
+        assert!(
+            !super::redirect_is_bodyless_get(&form, 307),
+            "307 replays the POST body, so the cross-site hop fails closed"
+        );
+        assert!(!super::redirect_is_bodyless_get(&form, 308));
+
+        let mut get = main_frame_request("https://public.example/", "https://public.example/");
+        assert!(super::redirect_is_bodyless_get(&get, 302));
+        assert!(super::redirect_is_bodyless_get(&get, 307));
+        get.body = b"payload".to_vec();
+        assert!(
+            !super::redirect_is_bodyless_get(&get, 302),
+            "a GET with a body is not a bodyless GET"
+        );
+
+        let mut put = main_frame_request("https://public.example/", "https://public.example/");
+        put.method = net::Method::PUT;
+        put.body = b"payload".to_vec();
+        assert!(
+            !super::redirect_is_bodyless_get(&put, 301),
+            "301 and 302 rewrite only POST"
+        );
+        assert!(super::redirect_is_bodyless_get(&put, 303));
     }
 
     fn commit(

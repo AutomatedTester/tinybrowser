@@ -106,13 +106,17 @@ pub(crate) fn ok(content_type: &str, body: &[u8]) -> Response {
     }
 }
 
-pub(crate) fn redirect(location: &str) -> Response {
+pub(crate) fn redirect_status(status: u16, reason: &'static str, location: &str) -> Response {
     Response {
-        status: 302,
-        reason: "Found",
+        status,
+        reason,
         headers: vec![("Location".to_owned(), location.to_owned())],
         body: Vec::new(),
     }
+}
+
+pub(crate) fn redirect(location: &str) -> Response {
+    redirect_status(302, "Found", location)
 }
 
 pub(crate) const PIXEL: &[u8] = &[
