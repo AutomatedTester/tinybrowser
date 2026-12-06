@@ -681,6 +681,33 @@ pub(crate) fn dial_initiator_space(
     tabs.address_space_for(tab, initiator)
 }
 
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#check-a-navigation-response's-adherence-to-x-frame-options
+// https://w3c.github.io/webappsec-csp/#sandbox
+// https://wicg.github.io/private-network-access/#integration-with-html
+fn commit_frame_load(
+    tabs: &TabRegistry,
+    network: &crate::network::TabNetworkHandle,
+    assignment: RendererAssignmentId,
+    tab: TabId,
+    frame: FrameId,
+    head: &renderer::DialOutcome,
+) -> bool {
+    if frame == FrameId::MAIN {
+        tabs.commit_main_document(tab, &head.final_url, head.address_space);
+        return true;
+    }
+    let ancestors = tabs.ancestor_origins(tab, frame);
+    if frame_blocked_by_headers(&head.headers, &head.final_url, &ancestors) {
+        if let renderer::ResponseBody::Streamed(stream) = &head.body {
+            network.cancel_stream(assignment, *stream);
+        }
+        return false;
+    }
+    let csp = renderer::SandboxFlags::from_csp_headers(&head.headers);
+    tabs.commit_child_frame(tab, frame, &head.final_url, csp, head.address_space);
+    true
+}
+
 fn route_dial_call(
     context: &ServiceContext,
     id: RequestId,
@@ -759,23 +786,12 @@ fn route_dial_call(
         {
             worker_network.cancel_stream(assignment_id, *stream);
         }
-        // https://w3c.github.io/webappsec-csp/#sandbox
-        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#check-a-navigation-response's-adherence-to-x-frame-options
         if request.policy == renderer::RequestPolicy::FrameLoad
             && let Some(frame) = request.frame
-            && frame != FrameId::MAIN
             && let Ok(head) = &outcome
+            && !commit_frame_load(&tabs, &worker_network, assignment_id, tab_id, frame, head)
         {
-            let ancestors = tabs.ancestor_origins(tab_id, frame);
-            if frame_blocked_by_headers(&head.headers, &head.final_url, &ancestors) {
-                if let renderer::ResponseBody::Streamed(stream) = &head.body {
-                    worker_network.cancel_stream(assignment_id, *stream);
-                }
-                outcome = Err(renderer::DialFailure::Cancelled);
-            } else {
-                let csp = renderer::SandboxFlags::from_csp_headers(&head.headers);
-                tabs.commit_child_frame(tab_id, frame, &head.final_url, csp, head.address_space);
-            }
+            outcome = Err(renderer::DialFailure::Cancelled);
         }
         dials
             .lock()
