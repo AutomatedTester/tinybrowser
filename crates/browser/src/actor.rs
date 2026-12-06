@@ -2137,14 +2137,8 @@ impl Tab {
                 stack,
                 world,
             } => {
-                self.record_event(TabEvent::Console {
-                    frame,
-                    level: *level,
-                    args: args.clone(),
-                    stack: stack.clone(),
-                    world: world.clone(),
-                })
-                .await;
+                self.record_console(frame, *level, args, stack, world.as_deref())
+                    .await;
             }
             // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-exceptionThrown
             BrowserEvent::ExceptionThrown {
@@ -2154,17 +2148,49 @@ impl Tab {
                 column,
                 stack,
             } => {
-                self.record_event(TabEvent::ExceptionThrown {
-                    frame,
-                    text: text.clone(),
-                    filename: filename.clone(),
-                    line: *line,
-                    column: *column,
-                    stack: stack.clone(),
-                })
-                .await;
+                self.record_exception(frame, text, filename, (*line, *column), stack)
+                    .await;
             }
         }
+    }
+
+    // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-consoleAPICalled
+    async fn record_console(
+        &mut self,
+        frame: FrameId,
+        level: ConsoleLevel,
+        args: &str,
+        stack: &str,
+        world: Option<&str>,
+    ) {
+        self.record_event(TabEvent::Console {
+            frame,
+            level,
+            args: args.to_owned(),
+            stack: stack.to_owned(),
+            world: world.map(str::to_owned),
+        })
+        .await;
+    }
+
+    // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-exceptionThrown
+    async fn record_exception(
+        &mut self,
+        frame: FrameId,
+        text: &str,
+        filename: &str,
+        (line, column): (u32, u32),
+        stack: &str,
+    ) {
+        self.record_event(TabEvent::ExceptionThrown {
+            frame,
+            text: text.to_owned(),
+            filename: filename.to_owned(),
+            line,
+            column,
+            stack: stack.to_owned(),
+        })
+        .await;
     }
 
     async fn handle_dom_content_loaded(&mut self, frame: FrameId) {
