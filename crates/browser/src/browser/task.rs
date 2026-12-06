@@ -612,6 +612,7 @@ impl BrowserTask {
             partition,
             Arc::clone(&self.renderers),
             self.tabs.clone(),
+            Arc::clone(&self.prompt_broker),
             tab,
         );
         let handle = task.handle.clone();
