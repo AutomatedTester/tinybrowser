@@ -4542,8 +4542,8 @@ dependencies = [
 name = "wpt-harness"
 version = "0.0.17"
 dependencies = [
+ "browser",
  "bytes",
- "dial",
  "http-body-util",
  "net",
  "percent-encoding",
@@ -4553,7 +4553,6 @@ dependencies = [
  "tokio",
  "url",
  "uuid",
- "webstorage",
  "wpt-report",
 ]
 
