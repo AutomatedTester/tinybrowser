@@ -387,6 +387,9 @@ pub struct DialRequest {
     pub cookie_policy: CookiePolicy,
     // https://github.com/privacycg/CHIPS#computing-the-cookie-partition-key
     pub partition_key: Option<String>,
+    // https://w3c.github.io/webdriver-bidi/#command-network-continueRequest
+    #[serde(default)]
+    pub cookie_header: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -428,6 +431,7 @@ impl DialRequest {
             referrer_policy: crate::ReferrerPolicy::default(),
             cookie_policy: CookiePolicy::All,
             partition_key: None,
+            cookie_header: None,
         }
     }
 }

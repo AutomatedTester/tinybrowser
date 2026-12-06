@@ -1185,3 +1185,33 @@ async fn a_trustworthy_hop_carries_the_identity_and_its_hints() {
     );
     server.assert_clean();
 }
+
+// https://w3c.github.io/webdriver-bidi/#command-network-continueRequest
+#[tokio::test]
+async fn cookie_header_override_replaces_the_store_cookies_on_the_first_hop() {
+    let server = scripted([
+        canned_ok(&[], b""),
+        canned_ok(&[], b""),
+        canned_redirect(302, "/landed"),
+        canned_ok(&[], b""),
+    ]);
+    let agent = default_agent();
+    let url = server.url("/");
+    agent.set_cookie("stored=1; Path=/", &url);
+
+    let mut request = Request::new(Method::GET, url.clone());
+    request.cookie_header = Some("sent=2".to_owned());
+    let _ = agent.send(request).await.expect("override");
+    let mut request = Request::new(Method::GET, url.clone());
+    request.cookie_header = Some(String::new());
+    let _ = agent.send(request).await.expect("empty override");
+    let mut request = Request::new(Method::GET, server.url("/redirect"));
+    request.cookie_header = Some("sent=2".to_owned());
+    let _ = agent.send(request).await.expect("redirected override");
+
+    let requests = server.requests();
+    assert_eq!(requests[0].header("cookie"), Some("sent=2"));
+    assert_eq!(requests[1].header("cookie"), None);
+    assert_eq!(requests[2].header("cookie"), Some("sent=2"));
+    assert_eq!(requests[3].header("cookie"), Some("stored=1"));
+}

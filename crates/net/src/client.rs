@@ -574,6 +574,7 @@ impl Agent {
             origin_tainted: false,
             crossed_origin: false,
             referrer_policy: request.referrer_policy,
+            cookie_override: request.cookie_header,
         };
         // https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-setExtraHTTPHeaders
         for (name, value) in request.overrides.extra_headers {
@@ -723,6 +724,15 @@ impl Agent {
         self.apply_cors_request(dial, hop, &wire, &mut hop_headers, budget.clone())
             .await?;
         self.prepare_outbound(dial.identity, &mut hop_headers, operation)?;
+        // https://w3c.github.io/webdriver-bidi/#command-network-continueRequest
+        if let Some(cookie) = hop.cookie_override.take() {
+            hop_headers.remove("cookie");
+            if !cookie.is_empty() {
+                let value =
+                    HeaderValue::from_str(&cookie).map_err(|_| NetError::RejectedRequest)?;
+                hop_headers.set(header::COOKIE, value);
+            }
+        }
         prepare_credentials(dial, url, cross_origin, &mut hop_headers)?;
         let send_credentials =
             crate::cors::credentials_admitted(dial.cors.credentials, cross_origin);
@@ -831,6 +841,9 @@ pub struct Request {
     pub partition_key: Option<String>,
     pub overrides: RequestOverrides,
     pub owner: Option<u64>,
+    // https://w3c.github.io/webdriver-bidi/#command-network-continueRequest
+    // Replaces the cookie store's `Cookie` header on the first hop; empty sends none.
+    pub cookie_header: Option<String>,
 }
 
 impl std::fmt::Debug for Request {
@@ -852,6 +865,7 @@ impl std::fmt::Debug for Request {
             .field("partition_key", &self.partition_key)
             .field("overrides", &self.overrides)
             .field("owner", &self.owner)
+            .field("cookie_header", &self.cookie_header)
             .finish()
     }
 }
@@ -881,6 +895,7 @@ impl Request {
             partition_key: None,
             overrides: RequestOverrides::default(),
             owner: None,
+            cookie_header: None,
         }
     }
 }
@@ -1099,6 +1114,8 @@ struct Hop {
     // https://fetch.spec.whatwg.org/#append-a-request-origin-header — step 3 keeps Origin on a same-origin cors POST after 307/308; Chrome and Firefox fail the same WPT subtests
     // https://w3c.github.io/webappsec-referrer-policy/#set-requests-referrer-policy-on-redirect
     referrer_policy: ReferrerPolicy,
+    // https://w3c.github.io/webdriver-bidi/#command-network-continueRequest
+    cookie_override: Option<String>,
 }
 
 impl Hop {
@@ -1623,6 +1640,7 @@ mod redirect_policy_tests {
             origin_tainted: false,
             crossed_origin: false,
             referrer_policy: ReferrerPolicy::default(),
+            cookie_override: None,
         }
     }
 
@@ -1638,6 +1656,7 @@ mod redirect_policy_tests {
             origin_tainted: false,
             crossed_origin: false,
             referrer_policy: policy,
+            cookie_override: None,
         };
         let settings = crate::cors::CorsSettings {
             mode: crate::cors::RequestMode::NoCors,

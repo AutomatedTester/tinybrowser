@@ -298,6 +298,7 @@ pub fn outbound_request<S: BuildHasher>(
         CookiePolicy::NoneOnly => net::SameSiteCookiePolicy::NoneOnly,
     };
     outbound.partition_key.clone_from(&request.partition_key);
+    outbound.cookie_header.clone_from(&request.cookie_header);
     Ok(outbound)
 }
 

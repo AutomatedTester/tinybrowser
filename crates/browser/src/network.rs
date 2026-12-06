@@ -367,6 +367,23 @@ impl TabNetworkHandle {
             headers: Vec::new(),
             resource_type: "Document".to_owned(),
         });
+        // https://w3c.github.io/webdriver-bidi/#get-the-request-data
+        if let Some(meta) = request_meta.as_mut() {
+            let probe = self.build_nav_request(
+                PreparedNavRequest {
+                    url: url.clone(),
+                    method: Method::GET,
+                    headers: None,
+                    body: None,
+                    cookie_header: None,
+                },
+                source,
+                deadline,
+            );
+            if let Some(cookie) = self.dialer.agent().outbound_cookie_header(&probe) {
+                set_cookie_header(&mut meta.headers, &cookie);
+            }
+        }
         if self.broker.is_blocked_url(tab, url.as_str()) {
             if let Some(ref meta) = request_meta {
                 self.broker.emit_before_request_unblocked(meta);
@@ -438,6 +455,7 @@ impl TabNetworkHandle {
             method: Method::GET,
             headers: None,
             body: None,
+            cookie_header: None,
         };
         let Some(meta) = request_meta else {
             return Ok(NavIntercept::Request(prepared));
@@ -449,6 +467,7 @@ impl TabNetworkHandle {
                 method: next_method,
                 headers,
                 body,
+                cookie_header,
             } => {
                 if let Some(spec) = next_url
                     && let Ok(parsed) = Url::parse(&spec)
@@ -467,6 +486,10 @@ impl TabNetworkHandle {
                 }
                 prepared.headers = headers;
                 prepared.body = body;
+                if let Some(ref cookie) = cookie_header {
+                    set_cookie_header(&mut meta.headers, cookie);
+                }
+                prepared.cookie_header = cookie_header;
                 Ok(NavIntercept::Request(prepared))
             }
             BeforeRequestAction::ProvideResponse {
@@ -513,6 +536,7 @@ impl TabNetworkHandle {
         if let Some(body) = prepared.body {
             request.body = Some(body);
         }
+        request.cookie_header = prepared.cookie_header;
         request.initiator_kind = InitiatorKind::Navigation;
         // https://w3c.github.io/webappsec-fetch-metadata/#abstract-opdef-set-site
         request.initiator = source.map(|source| source.origin.clone());
@@ -576,6 +600,7 @@ impl TabNetworkHandle {
                         status_text = phrase;
                     }
                     if let Some(hdrs) = new_headers {
+                        self.store_intercepted_cookies(&final_url, &headers, &hdrs);
                         headers = hdrs;
                     }
                     let ct = net::combined_header_in(&headers, "content-type");
@@ -671,6 +696,7 @@ impl TabNetworkHandle {
     }
 
     fn synthetic_nav_outcome(&self, meta: RequestMeta, resp: SyntheticResponse) -> NavOutcome {
+        self.store_intercepted_cookies(&resp.url, &[], &resp.headers);
         let ct = net::combined_header_in(&resp.headers, "content-type");
         let mime = mime_from_headers(&resp.headers);
         let head = renderer::ResponseHead::http(resp.status, resp.url.clone(), ct, &resp.headers);
@@ -730,6 +756,18 @@ impl TabNetworkHandle {
             headers: request.headers.clone(),
             resource_type: resource_type_for(request.policy.kind()).to_owned(),
         });
+        // https://w3c.github.io/webdriver-bidi/#get-the-request-data
+        if let Some(meta) = request_meta.as_mut()
+            && let Ok(probe) = dial::outbound_request(
+                request,
+                initiator,
+                started + dial::PAGE_FETCH_TIMEOUT,
+                &HashMap::new(),
+            )
+            && let Some(cookie) = self.dialer.agent().outbound_cookie_header(&probe)
+        {
+            set_cookie_header(&mut meta.headers, &cookie);
+        }
         if self.broker.is_blocked_url(tab, request.url.as_str()) {
             if let Some(ref meta) = request_meta {
                 self.broker.emit_before_request_unblocked(meta);
@@ -812,6 +850,7 @@ impl TabNetworkHandle {
                 method,
                 headers,
                 body,
+                cookie_header,
             } => {
                 let mut next = request.clone();
                 if let Some(spec) = url
@@ -833,6 +872,10 @@ impl TabNetworkHandle {
                 if let Some(bytes) = body {
                     next.body = bytes;
                 }
+                if let Some(ref cookie) = cookie_header {
+                    set_cookie_header(&mut meta.headers, cookie);
+                }
+                next.cookie_header = cookie_header;
                 Ok(DialIntercept::Continue(Some(next)))
             }
             BeforeRequestAction::ProvideResponse {
@@ -894,6 +937,9 @@ impl TabNetworkHandle {
                     outcome.status_text = phrase;
                 }
                 if let Some(hdrs) = headers {
+                    if self.store_intercepted_cookies(&outcome.final_url, &outcome.headers, &hdrs) {
+                        outcome.cookies_stored = true;
+                    }
                     outcome.content_type = net::combined_header_in(&hdrs, "content-type");
                     outcome.headers = hdrs;
                 }
@@ -1007,6 +1053,7 @@ impl TabNetworkHandle {
     }
 
     fn synthetic_dial_outcome(&self, meta: &RequestMeta, resp: SyntheticResponse) -> DialOutcome {
+        let cookies_stored = self.store_intercepted_cookies(&resp.url, &[], &resp.headers);
         let content_type = net::combined_header_in(&resp.headers, "content-type");
         let mime = mime_from_headers(&resp.headers);
         let resp_meta = ResponseMeta {
@@ -1035,9 +1082,37 @@ impl TabNetworkHandle {
             response_type: net::cors::ResponseType::Basic,
             crossed_origin: false,
             redirect_count: 0,
-            cookies_stored: false,
+            cookies_stored,
             referrer: None,
         }
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#update-the-response
+    // The network layer stored the cookies of the response it received, so
+    // only `Set-Cookie` headers an intercept added are stored here.
+    fn store_intercepted_cookies(
+        &self,
+        url: &Url,
+        received: &[(String, String)],
+        delivered: &[(String, String)],
+    ) -> bool {
+        let mut already: Vec<&str> = received
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("set-cookie"))
+            .map(|(_, value)| value.as_str())
+            .collect();
+        let mut stored = false;
+        for (name, value) in delivered {
+            if !name.eq_ignore_ascii_case("set-cookie") {
+                continue;
+            }
+            if let Some(pos) = already.iter().position(|seen| *seen == value) {
+                already.swap_remove(pos);
+                continue;
+            }
+            stored |= self.dialer.agent().store_cookie_http(value, url);
+        }
+        stored
     }
 
     fn start_stream(
@@ -1273,12 +1348,30 @@ fn opaque_origin() -> url::Origin {
     net::about_blank().origin()
 }
 
+// https://w3c.github.io/webdriver-bidi/#command-network-continueRequest
+// Sets the request's `Cookie` header, or removes it when `value` is empty.
+fn set_cookie_header(headers: &mut Vec<(String, String)>, value: &str) {
+    if let Some(pos) = headers
+        .iter()
+        .position(|(name, _)| name.eq_ignore_ascii_case("cookie"))
+    {
+        if value.is_empty() {
+            headers.remove(pos);
+        } else {
+            value.clone_into(&mut headers[pos].1);
+        }
+    } else if !value.is_empty() {
+        headers.push(("Cookie".to_owned(), value.to_owned()));
+    }
+}
+
 #[derive(Clone)]
 struct PreparedNavRequest {
     url: Url,
     method: Method,
     headers: Option<Vec<(String, String)>>,
     body: Option<Vec<u8>>,
+    cookie_header: Option<String>,
 }
 
 enum NavStep {
