@@ -1741,12 +1741,7 @@ impl Engine {
             .min()
     }
 
-    // https://html.spec.whatwg.org/multipage/webappapis.html#rendering-opportunity — UA-defined: a harness that fast-forwards virtual time does not play a continuous animation to completion, so it advances timers on this deadline instead.
-    #[must_use]
-    pub fn next_deadline_without_frames(&self) -> Option<Instant> {
-        self.next_task_deadline()
-    }
-
+    // https://html.spec.whatwg.org/multipage/webappapis.html#rendering-opportunity — the next timer or worker deadline, independent of the next frame.
     #[must_use]
     fn next_task_deadline(&self) -> Option<Instant> {
         let epoch = self.runtime.animation_epoch;

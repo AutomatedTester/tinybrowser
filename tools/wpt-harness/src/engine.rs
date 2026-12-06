@@ -258,9 +258,7 @@ fn timeout_failure(renderer: &mut EmbeddedRenderer) -> Failure {
     }
 }
 
-// https://html.spec.whatwg.org/multipage/webappapis.html#rendering-opportunity — UA-defined: the virtual-time advances a crashtest makes before a continuous animation no longer keeps its budget alive.
-const CRASHTEST_ADVANCES: u32 = 3;
-
+// https://web-platform-tests.org/writing-tests/crashtest.html — a crashtest completes once the load event has fired and the root element no longer carries `test-wait`; the executor then plays one rendering update. third_party/wpt/tools/wptrunner/wptrunner/executors/test-wait.js is the reference.
 fn run_crashtest(
     session: &mut Session,
     case: &TestCase,
@@ -270,45 +268,84 @@ fn run_crashtest(
     let limit = session.budgets.for_case(case);
     let deadline = started + limit;
     session.mount(case, deadline)?;
-    let renderer = &mut session.renderer;
-    let mut advances_left = CRASHTEST_ADVANCES;
+    let mut rendered = false;
+    let mut settled = false;
     loop {
-        let _yielded = renderer.drain_until(deadline);
+        let _yielded = session.renderer.drain_until(deadline);
         if started.elapsed() > limit {
             return Err(Failure::Timeout);
         }
-        if renderer.has_pending_dials() || renderer.has_active_workers() {
+        if session.renderer.has_pending_dials() || session.renderer.has_active_workers() {
             std::thread::sleep(Duration::from_micros(200));
             continue;
         }
-        let next = if advances_left > 0 {
-            renderer.time_until_deadline()
-        } else {
-            renderer.time_until_deadline_without_frames()
-        };
-        match next {
+        let loaded = matches!(
+            session
+                .renderer
+                .eval("String(document.readyState === 'complete')"),
+            Ok(state) if state == "true"
+        );
+        if !loaded {
+            advance_crashtest_deadline(session, virtual_time)?;
+            continue;
+        }
+        if root_is_waiting(&mut session.renderer) {
+            if !rendered {
+                let _ = session.renderer.eval(
+                    "document.documentElement.dispatchEvent(new Event('TestRendered', {bubbles: true}))",
+                );
+                rendered = true;
+                continue;
+            }
+            advance_crashtest_deadline(session, virtual_time)?;
+            continue;
+        }
+        if settled {
+            return Ok(crashtest_passed());
+        }
+        match session.renderer.time_until_frame() {
             Some(delay) if !delay.is_zero() => {
-                advances_left = advances_left.saturating_sub(1);
-                if virtual_time {
-                    session.services.advance_clock(delay);
-                } else {
-                    std::thread::sleep(delay.min(Duration::from_millis(50)));
-                }
+                settled = true;
+                advance(session, virtual_time, delay);
             }
-            Some(_) => {}
-            None => {
-                return Ok(Completed {
-                    status: Status::Pass,
-                    message: None,
-                    subtests: vec![Subtest {
-                        name: "Crashtest".into(),
-                        status: SubtestStatus::Pass,
-                        message: None,
-                    }],
-                });
-            }
+            Some(_) => settled = true,
+            None => return Ok(crashtest_passed()),
         }
     }
+}
+
+// https://web-platform-tests.org/writing-tests/crashtest.html — while the test is not complete, a frame or timer deadline is progress; no deadline means the page is stuck.
+fn advance_crashtest_deadline(session: &Session, virtual_time: bool) -> Result<(), Failure> {
+    match session.renderer.time_until_deadline() {
+        Some(delay) if !delay.is_zero() => advance(session, virtual_time, delay),
+        Some(_) => {}
+        None => return Err(Failure::Timeout),
+    }
+    Ok(())
+}
+
+fn crashtest_passed() -> Completed {
+    Completed {
+        status: Status::Pass,
+        message: None,
+        subtests: vec![Subtest {
+            name: "Crashtest".into(),
+            status: SubtestStatus::Pass,
+            message: None,
+        }],
+    }
+}
+
+// https://web-platform-tests.org/writing-tests/reftests.html#reftest-wait — the root element is the one owner of the "not finished yet" class.
+fn root_is_waiting(renderer: &mut EmbeddedRenderer) -> bool {
+    ["test-wait", "reftest-wait"].into_iter().any(|class| {
+        matches!(
+            renderer.eval(&format!(
+                "String(document.documentElement.classList.contains({class:?}))"
+            )),
+            Ok(value) if value == "true"
+        )
+    })
 }
 
 fn run_reftest(
@@ -416,11 +453,8 @@ fn settle_reftest(
             rendered = true;
             continue;
         }
-        let waiting = session
-            .renderer
-            .eval("String(document.documentElement.classList.contains('reftest-wait'))")
-            .unwrap_or_default();
-        if waiting != "true" {
+        let waiting = root_is_waiting(&mut session.renderer);
+        if !waiting {
             if frames_left > 0 && has_pending_frame_callbacks(session) {
                 frames_left -= 1;
                 if let Some(delay) = session.renderer.time_until_deadline() {

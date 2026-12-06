@@ -236,14 +236,14 @@ impl EmbeddedRenderer {
             .map(|deadline| deadline.saturating_duration_since(self.engine.now()))
     }
 
-    // https://html.spec.whatwg.org/multipage/webappapis.html#rendering-opportunity — UA-defined: the deadline a harness that fast-forwards virtual time uses after it has played its fixed frames, so a continuous animation does not consume the budget.
+    // https://html.spec.whatwg.org/multipage/webappapis.html#rendering-opportunity — the next rendering opportunity only, so a settled page does not wait on a future timer or a continuous animation.
     #[must_use]
-    pub fn time_until_deadline_without_frames(&self) -> Option<Duration> {
+    pub fn time_until_frame(&self) -> Option<Duration> {
         if self.ready_queued || self.engine.has_ready_work() {
             return Some(Duration::ZERO);
         }
         self.engine
-            .next_deadline_without_frames()
+            .frame_deadline()
             .map(|deadline| deadline.saturating_duration_since(self.engine.now()))
     }
 
