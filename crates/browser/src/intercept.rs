@@ -111,14 +111,12 @@ impl UrlPattern {
                     }
                 }
                 if let Some(port_pattern) = port {
-                    let actual = url
-                        .port_or_known_default()
-                        .map_or_default(|p| p.to_string());
-                    if port_pattern.is_empty() {
-                        if url.port().is_some() {
-                            return false;
-                        }
-                    } else if actual != *port_pattern {
+                    let actual = match url.port() {
+                        Some(p) => Some(p.to_string()),
+                        None if url.port_or_known_default().is_some() => Some(String::new()),
+                        None => None,
+                    };
+                    if actual.as_deref() != Some(port_pattern.as_str()) {
                         return false;
                     }
                 }
@@ -959,6 +957,20 @@ mod tests {
             headers: Vec::new(),
             resource_type: "Fetch".to_owned(),
         }
+    }
+
+    #[test]
+    fn empty_port_pattern_matches_only_the_default_port() {
+        let any_default = UrlPattern::Pattern {
+            protocol: None,
+            hostname: None,
+            port: Some(String::new()),
+            pathname: None,
+            search: None,
+        };
+        assert!(any_default.matches(&Url::parse("https://example.test:443/").expect("url")));
+        assert!(!any_default.matches(&Url::parse("https://example.test:8443/").expect("url")));
+        assert!(!any_default.matches(&Url::parse("foo://example.test/").expect("url")));
     }
 
     #[tokio::test]

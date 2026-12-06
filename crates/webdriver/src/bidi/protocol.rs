@@ -473,10 +473,11 @@ const __tbBidi = (() => {
         const maxObjDepth = opts.maxObjectDepth === undefined ? null : opts.maxObjectDepth;
         const maxDomDepth = opts.maxDomDepth === undefined ? 0 : opts.maxDomDepth;
         const own = cfg.ownership || 'none';
+        const includeShadow = opts.includeShadowTree || 'none';
         return function(data) {
           const payload = JSON.stringify({
             channel: channelName,
-            data: serialize(data, maxObjDepth, maxDomDepth, contextId, own),
+            data: serialize(data, maxObjDepth, maxDomDepth, contextId, own, undefined, undefined, includeShadow),
             realm: realmId,
             context: contextId,
           });

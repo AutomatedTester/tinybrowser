@@ -238,10 +238,17 @@ pub(crate) async fn set_locale_override(state: &Arc<BidiState>, params: &Value) 
     let map = require_object(params, "params")?;
     match map.get("locale") {
         Some(Value::Null) => {}
-        Some(Value::String(s)) if !s.is_empty() => {}
+        Some(Value::String(tag)) => {
+            // https://tc39.es/ecma402/#sec-isstructurallyvalidlanguagetag
+            if tag.parse::<icu_locale_core::Locale>().is_err() {
+                return Err(BidiError::invalid_argument(format!(
+                    "locale is not a structurally valid language tag: {tag}"
+                )));
+            }
+        }
         _ => {
             return Err(BidiError::invalid_argument(
-                "locale must be a non-empty string or null",
+                "locale must be a string or null",
             ));
         }
     }
@@ -432,9 +439,10 @@ pub(crate) async fn set_screen_orientation_override(
     params: &Value,
 ) -> BidiResult {
     let map = require_object(params, "params")?;
-    if let Some(orient) = map.get("screenOrientation")
-        && !orient.is_null()
-    {
+    let orient = map
+        .get("screenOrientation")
+        .ok_or_else(|| BidiError::invalid_argument("screenOrientation is required"))?;
+    if !orient.is_null() {
         let obj = require_object(orient, "screenOrientation")?;
         let natural = obj
             .get("natural")
