@@ -57,6 +57,7 @@ pub(crate) struct TinyNetProvider {
     tx: std::sync::mpsc::Sender<(BlitzFetch, CountingHandler)>,
     settle_tx: std::sync::mpsc::Sender<blitz_dom::ImageSettlement>,
     in_flight: std::sync::Arc<AtomicUsize>,
+    queued: std::sync::Arc<AtomicUsize>,
 }
 
 impl TinyNetProvider {
@@ -68,11 +69,25 @@ impl TinyNetProvider {
             tx,
             settle_tx,
             in_flight: std::sync::Arc::new(AtomicUsize::new(0)),
+            queued: std::sync::Arc::new(AtomicUsize::new(0)),
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn in_flight(&self) -> usize {
         self.in_flight.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn has_queued(&self) -> bool {
+        self.queued.load(Ordering::SeqCst) > 0
+    }
+
+    pub(crate) fn take_queued(&self) {
+        let _ = self
+            .queued
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |queued| {
+                queued.checked_sub(1)
+            });
     }
 }
 
@@ -90,7 +105,10 @@ impl blitz_traits::net::NetProvider for TinyNetProvider {
         handler: Box<dyn blitz_traits::net::NetHandler>,
     ) {
         let (counting, fetch) = CountingHandler::file(&self.in_flight, request, handler);
-        let _ = self.tx.send((fetch, counting));
+        self.queued.fetch_add(1, Ordering::SeqCst);
+        if self.tx.send((fetch, counting)).is_err() {
+            self.take_queued();
+        }
     }
 }
 
@@ -143,7 +161,10 @@ mod tests {
             Box::new(VecHandler { tx: reply_tx }),
         );
         assert_eq!(provider.in_flight(), 1);
+        assert!(provider.has_queued());
         let (fetch, handler) = rx.try_recv().expect("enqueued");
+        provider.take_queued();
+        assert!(!provider.has_queued());
         assert_eq!(fetch.request.url.as_str(), "http://127.0.0.1/a.css");
         Box::new(handler).bytes(
             fetch.request.url.as_str().to_owned(),

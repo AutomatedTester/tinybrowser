@@ -53,7 +53,7 @@ impl Document {
     }
 
     pub(crate) fn has_ready_work(&self) -> bool {
-        if self.net_provider.in_flight() > 0 && !self.dials.has_pending() {
+        if self.net_provider.has_queued() {
             return true;
         }
         if self.blitz_response_pending {

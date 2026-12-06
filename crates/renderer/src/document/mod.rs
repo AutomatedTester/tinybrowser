@@ -4456,6 +4456,7 @@ impl Document {
 
     fn drain_blitz_fetches(&mut self) {
         while let Ok((fetch, handler)) = self.blitz_fetch_rx.try_recv() {
+            self.net_provider.take_queued();
             let incoming = fetch.request;
             let key = blitz_dom::ImageKey {
                 url: incoming.url.clone(),
