@@ -53,7 +53,7 @@ impl Document {
     }
 
     pub(crate) fn has_ready_work(&self) -> bool {
-        if self.net_provider.has_queued() {
+        if !self.blitz_fetch_rx.is_empty() {
             return true;
         }
         if self.blitz_response_pending {
