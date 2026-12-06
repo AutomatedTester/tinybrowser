@@ -166,7 +166,7 @@ impl Document {
                         });
                     } else {
                         drop(delay);
-                        self.fail_dial(dial.context);
+                        self.fail_dial(&dial.context);
                     }
                     continue;
                 }
@@ -207,7 +207,7 @@ impl Document {
             }
             Task::DialFailed(id, fail) => {
                 if self.dials.settle(id) {
-                    self.fail_dial(fail);
+                    self.fail_dial(&fail);
                 }
             }
             Task::DocumentEnd => {
@@ -661,7 +661,10 @@ impl Document {
                         inputs,
                         ModuleContinuation::DynamicScript { element },
                         Some(element),
-                        ModuleRoot::External(url),
+                        ModuleRoot::External(crate::js::modules::ModuleKey::new(
+                            url,
+                            crate::js::modules::ModuleType::JavaScript,
+                        )),
                         true,
                     );
                 }
@@ -676,12 +679,13 @@ impl Document {
     pub(super) fn eval_module_script(
         &mut self,
         element: crate::dom::tree::NodeId,
-        name: &Url,
+        key: &crate::js::modules::ModuleKey,
     ) -> Result<(), crate::js::ModuleEvalError> {
+        let name = key.name();
         self.with_module_root(Some(element), |this| {
             this.js
                 .as_ref()
-                .map_or(Ok(()), |js| js.eval_cached_module(name.as_str()))
+                .map_or(Ok(()), |js| js.eval_cached_module(&name))
         })
     }
 
