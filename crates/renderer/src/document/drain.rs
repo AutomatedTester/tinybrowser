@@ -431,6 +431,7 @@ impl Document {
             url,
             state,
             handling,
+            fragment: false,
         }));
     }
 
@@ -459,6 +460,7 @@ impl Document {
             url,
             state: "null".to_owned(),
             handling,
+            fragment: true,
         }));
     }
 

@@ -624,6 +624,33 @@ pub(crate) struct JsRealm {
 // https://html.spec.whatwg.org/multipage/webappapis.html#perform-a-microtask-checkpoint
 thread_local! {
     static JS_TURN_DEPTH: Cell<usize> = const { Cell::new(0) };
+    // https://html.spec.whatwg.org/multipage/webappapis.html#entry
+    static ENTRY_WORLDS: RefCell<Vec<Weak<RefCell<World>>>> = const { RefCell::new(Vec::new()) };
+}
+
+// https://html.spec.whatwg.org/multipage/webappapis.html#entry-realm
+// The world of the realm whose script or callback the host most recently started running.
+pub(crate) fn entry_world() -> Option<Rc<RefCell<World>>> {
+    ENTRY_WORLDS.with(|worlds| worlds.borrow().last().and_then(Weak::upgrade))
+}
+
+// https://html.spec.whatwg.org/multipage/webappapis.html#prepare-to-run-script
+struct EntryWorld;
+
+impl EntryWorld {
+    fn push(world: &Rc<RefCell<World>>) -> Self {
+        ENTRY_WORLDS.with(|worlds| worlds.borrow_mut().push(Rc::downgrade(world)));
+        Self
+    }
+}
+
+// https://html.spec.whatwg.org/multipage/webappapis.html#clean-up-after-running-script
+impl Drop for EntryWorld {
+    fn drop(&mut self) {
+        ENTRY_WORLDS.with(|worlds| {
+            worlds.borrow_mut().pop();
+        });
+    }
 }
 
 struct JsTurn {
@@ -1667,6 +1694,7 @@ impl JsRealm {
         checkpoint: MicrotaskCheckpoint,
         operation: impl FnOnce() -> Result<T, JsError>,
     ) -> Result<T, JsError> {
+        let _entry = EntryWorld::push(&self.world);
         if self.budget_depth.get() > 0 {
             return operation();
         }
