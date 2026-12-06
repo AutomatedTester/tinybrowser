@@ -46,6 +46,29 @@ pub(crate) async fn wait_interactive(
     }
 }
 
+// https://w3c.github.io/webdriver-bidi/#command-browsingContext-navigate
+// https://w3c.github.io/webdriver-bidi/#event-browsingContext-fragmentNavigated
+pub(crate) async fn wait_fragment(
+    frame: FrameId,
+    rx: &mut mpsc::Receiver<TabEvent>,
+    timeout: Duration,
+) -> Result<String, ReadinessError> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match rt::timeout_at(deadline, rx.recv()).await {
+            Ok(Some(TabEvent::SameDocumentNavigation { frame: ready, url })) if ready == frame => {
+                return Ok(url);
+            }
+            Ok(Some(TabEvent::NavigationFailed(_))) if frame == FrameId::MAIN => {
+                return Err(ReadinessError::Failed);
+            }
+            Ok(Some(_)) => {}
+            Ok(None) => return Err(ReadinessError::Failed),
+            Err(_) => return Err(ReadinessError::TimedOut),
+        }
+    }
+}
+
 pub(crate) async fn wait_complete(
     tab: &TabHandle,
     timeout: Duration,

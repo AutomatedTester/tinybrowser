@@ -298,15 +298,26 @@ pub(crate) async fn navigate(state: &Arc<BidiState>, params: &Value) -> BidiResu
         false
     };
 
-    if !fragment {
-        wait_readiness(&tab, frame, wait, events).await?;
-    }
-    let final_url = if fragment || wait == "none" {
-        resolved.to_string()
+    let final_url = if fragment {
+        if wait == "none" {
+            resolved.to_string()
+        } else {
+            // https://w3c.github.io/webdriver-bidi/#event-browsingContext-fragmentNavigated
+            let mut events = events
+                .ok_or_else(|| BidiError::unknown_error("the navigation events are unavailable"))?;
+            navigation::wait_fragment(frame, &mut events, Duration::from_secs(30))
+                .await
+                .map_err(readiness_error)?
+        }
     } else {
-        tab.document_url_in(frame)
-            .await
-            .unwrap_or_else(|_| resolved.to_string())
+        wait_readiness(&tab, frame, wait, events).await?;
+        if wait == "none" {
+            resolved.to_string()
+        } else {
+            tab.document_url_in(frame)
+                .await
+                .unwrap_or_else(|_| resolved.to_string())
+        }
     };
     Ok(json!({
         "navigation": nav_id,
