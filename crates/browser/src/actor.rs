@@ -43,7 +43,7 @@ pub(crate) fn log_url(url: &Url) -> String {
     logged.to_string()
 }
 
-#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord)]
 pub struct TabId(u64);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,6 +120,8 @@ pub enum TabEvent {
         frame: FrameId,
         parent: FrameId,
         url: String,
+        // Destroyed descendants of `frame`, in creation order.
+        descendants: Vec<crate::FrameInfo>,
     },
     // https://w3c.github.io/webdriver-bidi/#event-browsingContext-domContentLoaded
     FrameDomContentLoaded {
@@ -903,6 +905,8 @@ pub(crate) struct NewTab {
     pub(crate) opener: Option<TabId>,
     // https://html.spec.whatwg.org/multipage/browsers.html#sandboxed-navigation-browsing-context-flag
     pub(crate) opener_frame: Option<renderer::FrameId>,
+    // https://w3c.github.io/webdriver-bidi/#original-opener
+    pub(crate) original_opener: Option<(TabId, renderer::FrameId)>,
     // https://html.spec.whatwg.org/multipage/browsers.html#popup-sandboxing-flag-set
     pub(crate) popup_sandbox: renderer::SandboxFlags,
     // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-origin
@@ -920,6 +924,7 @@ impl NewTab {
             name: None,
             opener: None,
             opener_frame: None,
+            original_opener: None,
             popup_sandbox: renderer::SandboxFlags::empty(),
             document_origin: url::Origin::new_opaque(),
             creator_secure_context: None,
@@ -1966,20 +1971,7 @@ impl Tab {
             BrowserEvent::FrameAdded { url, entry } => {
                 self.handle_frame_added(frame, url, *entry).await;
             }
-            BrowserEvent::FrameRemoved => {
-                let parent = self
-                    .tabs
-                    .frame_parent(self.id, frame)
-                    .unwrap_or(FrameId::MAIN);
-                let url = self
-                    .tabs
-                    .frame_url(self.id, frame)
-                    .unwrap_or_else(|| "about:blank".to_owned());
-                self.history.remove_frame(frame);
-                self.sync_histories().await;
-                self.record_event(TabEvent::FrameDetached { frame, parent, url })
-                    .await;
-            }
+            BrowserEvent::FrameRemoved => self.handle_frame_removed(frame).await,
             BrowserEvent::HistoryUpdated {
                 url,
                 state,
@@ -2115,6 +2107,30 @@ impl Tab {
         }
         self.document_loaded = true;
         self.record_event(TabEvent::Load).await;
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#event-browsingContext-contextDestroyed
+    async fn handle_frame_removed(&mut self, frame: FrameId) {
+        let mut detached = self.tabs.take_detached_frame(self.id, frame);
+        let root = (!detached.is_empty()).then(|| detached.remove(0));
+        let parent = root
+            .as_ref()
+            .and_then(|info| info.parent)
+            .or_else(|| self.tabs.frame_parent(self.id, frame))
+            .unwrap_or(FrameId::MAIN);
+        let url = root
+            .map(|info| info.url)
+            .or_else(|| self.tabs.frame_url(self.id, frame))
+            .unwrap_or_else(|| "about:blank".to_owned());
+        self.history.remove_frame(frame);
+        self.sync_histories().await;
+        self.record_event(TabEvent::FrameDetached {
+            frame,
+            parent,
+            url,
+            descendants: detached,
+        })
+        .await;
     }
 
     async fn handle_frame_added(&mut self, frame: FrameId, url: &str, entry: EntryId) {

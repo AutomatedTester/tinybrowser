@@ -35,6 +35,8 @@ struct TabRecord {
     user_context: UserContextId,
     opener: Option<TabId>,
     opener_frame: Option<renderer::FrameId>,
+    // https://w3c.github.io/webdriver-bidi/#original-opener
+    original_opener: Option<(TabId, renderer::FrameId)>,
     names: TabNames,
     frames: crate::frames::FrameTree,
     script_created: bool,
@@ -301,11 +303,14 @@ impl TabRegistry {
     }
 
     pub(super) fn ids_in(&self, user_context: &UserContextId) -> Vec<TabId> {
-        self.lock()
+        let mut ids: Vec<TabId> = self
+            .lock()
             .iter()
             .filter(|(_, record)| record.is_live() && &record.user_context == user_context)
             .map(|(id, _)| *id)
-            .collect()
+            .collect();
+        ids.sort_unstable();
+        ids
     }
 
     pub(crate) fn ancestor_origins(
@@ -402,6 +407,16 @@ impl TabRegistry {
         true
     }
 
+    pub(crate) fn take_detached_frame(
+        &self,
+        tab: TabId,
+        frame: renderer::FrameId,
+    ) -> Vec<FrameInfo> {
+        self.lock()
+            .get_mut(&tab)
+            .map_or_default(|record| record.frames.take_detached(frame))
+    }
+
     pub(crate) fn clear_frames(&self, tab: TabId) {
         if let Some(record) = self.lock().get_mut(&tab) {
             record.frames.clear();
@@ -436,12 +451,16 @@ impl TabRegistry {
         }
     }
 
+    // Tab ids grow with each new tab, so sorting keeps creation order.
     pub(super) fn ids(&self) -> Vec<TabId> {
-        self.lock()
+        let mut ids: Vec<TabId> = self
+            .lock()
             .iter()
             .filter(|(_, record)| record.is_live())
             .map(|(id, _)| *id)
-            .collect()
+            .collect();
+        ids.sort_unstable();
+        ids
     }
 
     fn insert(&self, id: TabId, task: TabTask) {
@@ -464,6 +483,17 @@ impl TabRegistry {
         let record = records.entry(id).or_default();
         record.opener = Some(opener);
         record.opener_frame = Some(frame);
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#original-opener
+    fn set_original_opener(&self, id: TabId, opener: TabId, frame: renderer::FrameId) {
+        self.lock().entry(id).or_default().original_opener = Some((opener, frame));
+    }
+
+    pub(crate) fn original_opener(&self, id: TabId) -> Option<(TabId, renderer::FrameId)> {
+        self.lock()
+            .get(&id)
+            .and_then(|record| record.original_opener)
     }
 
     pub(crate) fn opener_frame(&self, id: TabId) -> Option<renderer::FrameId> {
@@ -591,6 +621,7 @@ impl BrowserTask {
         self.next_tab = raw.checked_add(1);
         let id = TabId::new(raw);
         let opener = tab.opener;
+        let original_opener = tab.original_opener;
         self.context.create_tab(id);
         self.tabs.set_user_context(id, user_context.clone());
         self.tabs.insert_name(id, tab.name.as_ref());
@@ -598,6 +629,9 @@ impl BrowserTask {
         self.tabs.set_time_zone(id, tab.time_zone.clone());
         if let (Some(opener), Some(frame)) = (tab.opener, tab.opener_frame) {
             self.tabs.set_opener(id, opener, frame);
+        }
+        if let Some((opener, frame)) = original_opener {
+            self.tabs.set_original_opener(id, opener, frame);
         }
         let task = TabTask::spawn(
             id,
@@ -613,12 +647,15 @@ impl BrowserTask {
             tab: id,
             user_context,
             opener,
+            original_opener,
         });
         Ok(handle)
     }
 
     fn close_tab(&mut self, id: TabId) -> Result<(), BrowserError> {
         let user_context = self.tabs.user_context(id);
+        let original_opener = self.tabs.original_opener(id);
+        let frames = self.tabs.frame_snapshot(id);
         let Some(mut task) = self.tabs.remove(id) else {
             return Err(BrowserError::UnknownTab);
         };
@@ -629,6 +666,8 @@ impl BrowserTask {
         let _ = self.lifecycle.send(BrowserLifecycleEvent::TabClosed {
             tab: id,
             user_context,
+            original_opener,
+            frames,
         });
         Ok(())
     }
@@ -674,6 +713,9 @@ impl BrowserTask {
             name: target.new_context_name().cloned(),
             opener: opener_tab,
             opener_frame: opener_tab.map(|_| source_frame),
+            // https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-top-level-traversable
+            // openerNavigableForWebDriver is the source navigable even with noopener.
+            original_opener: source.map(|tab| (tab, source_frame)),
             popup_sandbox,
             // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-origin
             document_origin: initiator.origin.clone(),
@@ -1045,5 +1087,61 @@ mod tests {
             tabs.authorize_origin(tab, &main_site, &child_claim)
                 .is_none()
         );
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#event-browsingContext-contextDestroyed
+    #[tokio::test]
+    async fn a_destroyed_frame_keeps_its_url_parent_and_descendants() {
+        let tabs = TabRegistry::new();
+        let tab = TabId::new(43);
+        tabs.add_fixture(tab);
+        let main = renderer::FrameId::MAIN;
+        let child = renderer::FrameId::new(2);
+        let grandchild = renderer::FrameId::new(3);
+        for (frame, parent, url) in [
+            (child, main, "https://child.example/"),
+            (grandchild, child, "https://grandchild.example/"),
+        ] {
+            assert!(tabs.register_frame(
+                tab,
+                frame,
+                parent,
+                renderer::FrameKind::Child,
+                renderer::SandboxFlags::empty(),
+            ));
+            tabs.commit_child_frame(
+                tab,
+                frame,
+                &url::Url::parse(url).expect("url"),
+                renderer::SandboxFlags::empty(),
+            );
+        }
+        assert!(tabs.remove_frame(tab, child));
+        let detached = tabs.take_detached_frame(tab, child);
+        let summary: Vec<_> = detached
+            .iter()
+            .map(|info| (info.id, info.parent, info.url.as_str()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (child, Some(main), "https://child.example/"),
+                (grandchild, Some(child), "https://grandchild.example/"),
+            ]
+        );
+        assert_eq!(tabs.take_detached_frame(tab, child), Vec::new());
+        let grandchild_alone = tabs.take_detached_frame(tab, grandchild);
+        assert_eq!(grandchild_alone.len(), 1);
+        assert_eq!(grandchild_alone[0].parent, Some(child));
+    }
+
+    #[tokio::test]
+    async fn tab_ids_are_listed_in_creation_order() {
+        let tabs = TabRegistry::new();
+        for raw in [9, 3, 27, 1, 14] {
+            tabs.add_fixture(TabId::new(raw));
+        }
+        let ids: Vec<u64> = tabs.ids().into_iter().map(TabId::get).collect();
+        assert_eq!(ids, vec![1, 3, 9, 14, 27]);
     }
 }

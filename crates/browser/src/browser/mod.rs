@@ -43,10 +43,16 @@ pub enum BrowserLifecycleEvent {
         tab: TabId,
         user_context: UserContextId,
         opener: Option<TabId>,
+        // https://w3c.github.io/webdriver-bidi/#original-opener
+        original_opener: Option<(TabId, renderer::FrameId)>,
     },
     TabClosed {
         tab: TabId,
         user_context: UserContextId,
+        // https://w3c.github.io/webdriver-bidi/#original-opener
+        original_opener: Option<(TabId, renderer::FrameId)>,
+        // The tab's frame tree as it was just before the tab closed.
+        frames: Vec<crate::FrameInfo>,
     },
 }
 
@@ -325,6 +331,12 @@ impl BrowserHandle {
     pub fn tabs_in(&self, user_context: &UserContextId) -> Result<Vec<TabId>, BrowserError> {
         self.ensure_open()?;
         Ok(self.tabs.ids_in(user_context))
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#original-opener
+    #[must_use]
+    pub fn original_opener(&self, id: TabId) -> Option<(TabId, renderer::FrameId)> {
+        self.tabs.original_opener(id)
     }
 
     pub fn tab(&self, id: TabId) -> Result<TabHandle, BrowserError> {

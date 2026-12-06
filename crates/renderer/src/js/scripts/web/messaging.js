@@ -1608,6 +1608,7 @@ Object.defineProperty(globalThis, 'name', {
 // https://html.spec.whatwg.org/multipage/window-object.html#dom-open
 (function() {
   const remoteWindows = new __tbPrivateMap();
+  const remoteWindowTabs = new __tbPrivateMap();
   const remoteSessions = new __tbPrivateMap();
   const closedTabs = new __tbPrivateSet();
   const __tbReflectGetOwnPropertyDescriptor = Reflect.getOwnPropertyDescriptor;
@@ -1709,8 +1710,12 @@ Object.defineProperty(globalThis, 'name', {
     };
     const proxy = new Proxy({}, handler);
     remoteWindows.set(tab, proxy);
+    remoteWindowTabs.set(proxy, tab);
     return proxy;
   }
+
+  // https://w3c.github.io/webdriver-bidi/#get-the-navigable
+  host.__tbRemoteWindowTab = value => remoteWindowTabs.get(value);
 
   function remoteSession(tab) {
     const existing = remoteSessions.get(tab);

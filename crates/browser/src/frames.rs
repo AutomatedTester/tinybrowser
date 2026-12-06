@@ -36,6 +36,9 @@ pub(crate) struct FrameTree {
     main_url: String,
     next_order: u64,
     children: HashMap<FrameId, FrameEntry>,
+    // Frames the renderer has destroyed whose `FrameRemoved` has not been handled yet,
+    // so the destroyed event can still report their URL, parent and children.
+    detached: HashMap<FrameId, (u64, FrameInfo)>,
 }
 
 impl FrameTree {
@@ -210,7 +213,7 @@ impl FrameTree {
         }
         let mut stack = vec![frame];
         while let Some(target) = stack.pop() {
-            self.children.remove(&target);
+            self.detach(target);
             let children: Vec<FrameId> = self
                 .children
                 .iter()
@@ -222,7 +225,45 @@ impl FrameTree {
     }
 
     pub(crate) fn clear(&mut self) {
-        self.children.clear();
+        let ids: Vec<FrameId> = self.children.keys().copied().collect();
+        for id in ids {
+            self.detach(id);
+        }
+    }
+
+    fn detach(&mut self, frame: FrameId) {
+        if let Some(entry) = self.children.remove(&frame) {
+            let info = FrameInfo {
+                id: frame,
+                parent: Some(entry.parent),
+                url: entry.url,
+                name: entry.name,
+            };
+            self.detached.insert(frame, (entry.order, info));
+        }
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#event-browsingContext-contextDestroyed
+    // The destroyed frame first, then its destroyed descendants in creation order.
+    pub(crate) fn take_detached(&mut self, frame: FrameId) -> Vec<FrameInfo> {
+        let Some((_, root)) = self.detached.remove(&frame) else {
+            return Vec::new();
+        };
+        let mut descendants: Vec<(u64, FrameInfo)> = Vec::new();
+        let mut stack = vec![frame];
+        while let Some(target) = stack.pop() {
+            for (order, info) in self.detached.values() {
+                if info.parent == Some(target) {
+                    stack.push(info.id);
+                    descendants.push((*order, info.clone()));
+                }
+            }
+        }
+        descendants.sort_by_key(|(order, _)| *order);
+        let mut out = Vec::with_capacity(descendants.len() + 1);
+        out.push(root);
+        out.extend(descendants.into_iter().map(|(_, info)| info));
+        out
     }
 
     pub(crate) fn authorize_origin(

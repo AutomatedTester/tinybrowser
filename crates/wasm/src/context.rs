@@ -34,6 +34,7 @@ impl Context {
                     tab,
                     user_context,
                     opener,
+                    ..
                 }) => {
                     if user_context != self.id {
                         continue;
@@ -45,7 +46,9 @@ impl Context {
                         self.pending_opened.borrow_mut().push((tab, opener, handle));
                     }
                 }
-                Ok(BrowserLifecycleEvent::TabClosed { tab, user_context }) => {
+                Ok(BrowserLifecycleEvent::TabClosed {
+                    tab, user_context, ..
+                }) => {
                     if user_context == self.id {
                         self.known_tabs.borrow_mut().remove(&tab.get());
                         self.pending_closed.borrow_mut().push(tab.get());

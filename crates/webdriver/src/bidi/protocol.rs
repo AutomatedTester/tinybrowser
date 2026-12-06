@@ -276,6 +276,13 @@ const __tbBidi = (() => {
       return dup;
     }
     const handle = ownership === 'root' ? allocHandle(value) : undefined;
+    // https://w3c.github.io/webdriver-bidi/#serialize-as-a-remote-value (WindowProxy)
+    const remoteTab = typeof host.__tbRemoteWindowTab === 'function' ? host.__tbRemoteWindowTab(value) : undefined;
+    if (remoteTab !== undefined && remoteTab !== null) {
+      const out = { type: 'window', value: { context: 't' + remoteTab } };
+      if (handle) out.handle = handle;
+      return out;
+    }
     if (value === globalThis || (value && value.window === value && typeof value.document === 'object')) {
       const out = { type: 'window', value: { context: contextId } };
       if (handle) out.handle = handle;
