@@ -160,9 +160,9 @@ pub(crate) async fn get_tree(state: &Arc<BidiState>, params: &Value) -> BidiResu
     let max_depth = match map.get("maxDepth") {
         None => None,
         Some(v) => {
-            let Some(n) = v.as_u64() else {
+            let Some(n) = v.as_u64().filter(|&n| n <= crate::session::MAX_SAFE_INT) else {
                 return Err(BidiError::invalid_argument(
-                    "maxDepth must be a non-negative integer",
+                    "maxDepth must be an integer between 0 and 2^53 - 1",
                 ));
             };
             Some(usize::try_from(n).unwrap_or(usize::MAX))
@@ -556,14 +556,10 @@ pub(crate) async fn set_viewport(state: &Arc<BidiState>, params: &Value) -> Bidi
                 }
             }
         }
-    } else if (viewport.is_some() || device_scale_factor.is_some())
-        && let Ok(tabs) = state.browser.tabs()
-    {
-        for id in tabs {
-            if let Ok(tab) = state.browser.tab(id) {
-                let _ = apply_viewport(&tab, viewport, device_scale_factor).await;
-            }
-        }
+    } else {
+        return Err(BidiError::invalid_argument(
+            "either context or userContexts is required",
+        ));
     }
     Ok(json!({}))
 }
@@ -812,6 +808,7 @@ fn build_locate_nodes_script(
     start_nodes: &Value,
     max_node_count: Option<u64>,
     ser_opts: &Value,
+    container_index: Option<usize>,
 ) -> String {
     let runtime = runtime_js();
     format!(
@@ -821,6 +818,7 @@ fn build_locate_nodes_script(
          const startNodes = {};\n\
          const maxCount = {};\n\
          const serOpts = {};\n\
+         const containerIndex = {};\n\
          let roots = [document];\n\
          if (Array.isArray(startNodes)) {{\n\
            roots = [];\n\
@@ -828,12 +826,25 @@ fn build_locate_nodes_script(
              if (!s || typeof s.sharedId !== 'string') return JSON.stringify({{error:'invalid argument',message:'startNode requires sharedId'}});\n\
              const n = __tbBidi.st.sharedById[s.sharedId];\n\
              if (!n) return JSON.stringify({{error:'no such node',message:'unknown start node'}});\n\
+             if (n.nodeType !== 1 && n.nodeType !== 9 && n.nodeType !== 11) return JSON.stringify({{error:'invalid argument',message:'start node must be an element, document or document fragment'}});\n\
              roots.push(n);\n\
            }}\n\
          }}\n\
          const found = [];\n\
          const seen = new Set();\n\
          const pushNode = n => {{ if (n && !seen.has(n)) {{ seen.add(n); found.push(n); }} }};\n\
+         if (locator.type === 'context') {{\n\
+           const containers = [];\n\
+           const walk = node => {{\n\
+             for (const el of node.querySelectorAll('*')) {{\n\
+               if (el.localName === 'iframe' || el.localName === 'frame') containers.push(el);\n\
+               if (el.shadowRoot) walk(el.shadowRoot);\n\
+             }}\n\
+           }};\n\
+           walk(document);\n\
+           pushNode(containers[containerIndex]);\n\
+           roots = [];\n\
+         }}\n\
          for (const root of roots) {{\n\
            if (locator.type === 'css') {{\n\
              if (typeof locator.value !== 'string') return JSON.stringify({{error:'invalid argument',message:'css value must be string'}});\n\
@@ -844,9 +855,9 @@ fn build_locate_nodes_script(
              try {{\n\
                const snap = document.evaluate(locator.value, root, null, 7, null);\n\
                for (let i = 0; i < snap.snapshotLength; i++) pushNode(snap.snapshotItem(i));\n\
-             }} catch (e) {{ return JSON.stringify({{error:'invalid selector',message:String(e)}}); }}\n\
+             }} catch (e) {{ return JSON.stringify({{error:e && e.name === 'SyntaxError' ? 'invalid selector' : 'unknown error',message:String(e)}}); }}\n\
            }} else if (locator.type === 'innerText') {{\n\
-             if (typeof locator.value !== 'string' || locator.value === '') return JSON.stringify({{error:'invalid argument',message:'innerText value must be non-empty string'}});\n\
+             if (locator.value === '') return JSON.stringify({{error:'invalid selector',message:'innerText value must not be empty'}});\n\
              const ignoreCase = Boolean(locator.ignoreCase);\n\
              const matchType = locator.matchType || 'full';\n\
              const target = ignoreCase ? locator.value.toLowerCase() : locator.value;\n\
@@ -858,7 +869,8 @@ fn build_locate_nodes_script(
                if (matched) pushNode(el);\n\
              }}\n\
            }} else if (locator.type === 'accessibility') {{\n\
-             const val = locator.value || {{}};\n\
+             const val = locator.value;\n\
+             if (val.role === undefined && val.name === undefined) return JSON.stringify({{error:'invalid selector',message:'accessibility locator needs a name or role'}});\n\
              const all = root.querySelectorAll ? root.querySelectorAll('*') : [];\n\
              for (const el of all) {{\n\
                const role = el.getAttribute('role') || '';\n\
@@ -870,9 +882,9 @@ fn build_locate_nodes_script(
            }}\n\
          }}\n\
          const limited = maxCount !== null ? found.slice(0, maxCount) : found;\n\
-         const maxDomDepth = serOpts.maxDomDepth === undefined ? 0 : serOpts.maxDomDepth;\n\
-         const maxObjDepth = serOpts.maxObjectDepth === undefined ? null : serOpts.maxObjectDepth;\n\
-         const includeShadow = serOpts.includeShadowTree || 'none';\n\
+         const maxDomDepth = serOpts.maxDomDepth;\n\
+         const maxObjDepth = serOpts.maxObjectDepth;\n\
+         const includeShadow = serOpts.includeShadowTree;\n\
          const nodes = limited.map(n => __tbBidi.serialize(n, maxObjDepth, maxDomDepth, contextId, 'none', undefined, undefined, includeShadow));\n\
          return JSON.stringify({{nodes}});\n\
          }})()",
@@ -880,27 +892,107 @@ fn build_locate_nodes_script(
         locator,
         start_nodes,
         json!(max_node_count),
-        ser_opts
+        ser_opts,
+        json!(container_index)
     )
 }
 
 // https://w3c.github.io/webdriver-bidi/#command-browsingContext-locateNodes
+// https://w3c.github.io/webdriver-bidi/#type-browsingContext-Locator
+async fn validate_locator(
+    state: &Arc<BidiState>,
+    tab: &TabHandle,
+    frame: FrameId,
+    ctx: &str,
+    locator_obj: &Map<String, Value>,
+    start_nodes: &Value,
+) -> Result<Option<usize>, BidiError> {
+    let loc_type = require_str(locator_obj, "type")?;
+    let loc_value = locator_obj
+        .get("value")
+        .ok_or_else(|| BidiError::invalid_argument("locator value is required"))?;
+    match loc_type {
+        "css" | "xpath" => {
+            if !loc_value.is_string() {
+                return Err(BidiError::invalid_argument(format!(
+                    "{loc_type} locator value must be a string"
+                )));
+            }
+            Ok(None)
+        }
+        "innerText" => {
+            if !loc_value.is_string() {
+                return Err(BidiError::invalid_argument(
+                    "innerText locator value must be a string",
+                ));
+            }
+            let _ignore_case = optional_bool(locator_obj, "ignoreCase")?;
+            if let Some(match_type) = optional_str(locator_obj, "matchType")?
+                && !matches!(match_type, "full" | "partial")
+            {
+                return Err(BidiError::invalid_argument(format!(
+                    "invalid matchType: {match_type}"
+                )));
+            }
+            if let Some(depth) = locator_obj.get("maxDepth")
+                && depth
+                    .as_u64()
+                    .is_none_or(|n| n > crate::session::MAX_SAFE_INT)
+            {
+                return Err(BidiError::invalid_argument(
+                    "maxDepth must be a non-negative integer",
+                ));
+            }
+            Ok(None)
+        }
+        "accessibility" => {
+            let value_obj = require_object(loc_value, "accessibility locator value")?;
+            let _name = optional_str(value_obj, "name")?;
+            let _role = optional_str(value_obj, "role")?;
+            Ok(None)
+        }
+        "context" => {
+            let value_obj = require_object(loc_value, "context locator value")?;
+            let child_id = require_str(value_obj, "context")?;
+            if !start_nodes.is_null() {
+                return Err(BidiError::invalid_argument(
+                    "startNodes cannot be used with a context locator",
+                ));
+            }
+            let (child_tab, child_frame) = resolve_context(state, child_id).await?;
+            let frames = if child_tab.id() == tab.id() {
+                tab.frames()
+                    .await
+                    .map_err(|err| BidiError::unknown_error(err.to_string()))?
+            } else {
+                Vec::new()
+            };
+            let siblings: Vec<FrameId> = frames
+                .iter()
+                .filter(|f| f.parent == Some(frame))
+                .map(|f| f.id)
+                .collect();
+            let Some(index) = siblings.iter().position(|&id| id == child_frame) else {
+                return Err(BidiError::invalid_argument(format!(
+                    "{child_id} is not a child of {ctx}"
+                )));
+            };
+            Ok(Some(index))
+        }
+        other => Err(BidiError::invalid_argument(format!(
+            "unsupported locator type: {other}"
+        ))),
+    }
+}
+
 pub(crate) async fn locate_nodes(state: &Arc<BidiState>, params: &Value) -> BidiResult {
     let map = require_object(params, "params")?;
     let ctx = require_str(map, "context")?;
+    let (tab, frame) = resolve_context(state, ctx).await?;
     let locator = map
         .get("locator")
         .ok_or_else(|| BidiError::invalid_argument("locator is required"))?;
     let locator_obj = require_object(locator, "locator")?;
-    let loc_type = require_str(locator_obj, "type")?;
-    if !matches!(
-        loc_type,
-        "css" | "xpath" | "innerText" | "context" | "accessibility"
-    ) {
-        return Err(BidiError::invalid_argument(format!(
-            "unsupported locator type: {loc_type}"
-        )));
-    }
     let max_node_count = match map.get("maxNodeCount") {
         None => None,
         Some(v) => {
@@ -909,21 +1001,45 @@ pub(crate) async fn locate_nodes(state: &Arc<BidiState>, params: &Value) -> Bidi
                     "maxNodeCount must be a positive integer",
                 ));
             };
-            if n == 0 {
+            if n == 0 || n > crate::session::MAX_SAFE_INT {
                 return Err(BidiError::invalid_argument(
-                    "maxNodeCount must be at least 1",
+                    "maxNodeCount must be between 1 and 2^53 - 1",
                 ));
             }
             Some(n)
         }
     };
-    let start_nodes = map.get("startNodes").cloned().unwrap_or(Value::Null);
-    let ser_opts = map
-        .get("serializationOptions")
-        .cloned()
-        .unwrap_or_else(|| json!({}));
-    let (tab, frame) = resolve_context(state, ctx).await?;
-    let script = build_locate_nodes_script(ctx, locator, &start_nodes, max_node_count, &ser_opts);
+    let start_nodes = match map.get("startNodes") {
+        None => Value::Null,
+        Some(Value::Array(arr)) if !arr.is_empty() => {
+            for item in arr {
+                require_object(item, "startNode")?;
+            }
+            Value::Array(arr.clone())
+        }
+        Some(_) => {
+            return Err(BidiError::invalid_argument(
+                "startNodes must be a non-empty array",
+            ));
+        }
+    };
+    let (max_obj_depth, max_dom_depth, include_shadow) =
+        crate::bidi::script::validate_serialization_options(map)?;
+    let container_index =
+        validate_locator(state, &tab, frame, ctx, locator_obj, &start_nodes).await?;
+    let ser_opts = json!({
+        "maxObjectDepth": max_obj_depth,
+        "maxDomDepth": max_dom_depth,
+        "includeShadowTree": include_shadow,
+    });
+    let script = build_locate_nodes_script(
+        ctx,
+        locator,
+        &start_nodes,
+        max_node_count,
+        &ser_opts,
+        container_index,
+    );
     match tab
         .execute_script(browser::ExecuteScriptOptions {
             frame,
@@ -943,6 +1059,7 @@ pub(crate) async fn locate_nodes(state: &Arc<BidiState>, params: &Value) -> Bidi
                 let static_code = match code {
                     "invalid selector" => "invalid selector",
                     "no such node" => "no such node",
+                    "unknown error" => "unknown error",
                     _ => "invalid argument",
                 };
                 return Err(BidiError::new(static_code, msg));

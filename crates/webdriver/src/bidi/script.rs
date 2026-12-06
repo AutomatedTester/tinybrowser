@@ -79,7 +79,7 @@ fn validate_ownership(map: &serde_json::Map<String, Value>) -> Result<&'static s
     }
 }
 
-fn validate_serialization_options(
+pub(crate) fn validate_serialization_options(
     map: &serde_json::Map<String, Value>,
 ) -> Result<(Value, Value, &'static str), BidiError> {
     let Some(val) = map.get("serializationOptions") else {
@@ -89,7 +89,7 @@ fn validate_serialization_options(
     let max_obj = match obj.get("maxObjectDepth") {
         None | Some(Value::Null) => Value::Null,
         Some(v) => {
-            if v.as_u64().is_none() {
+            if v.as_u64().is_none_or(|n| n > crate::session::MAX_SAFE_INT) {
                 return Err(BidiError::invalid_argument(
                     "maxObjectDepth must be a non-negative integer or null",
                 ));
@@ -101,7 +101,7 @@ fn validate_serialization_options(
         None => json!(0),
         Some(Value::Null) => Value::Null,
         Some(v) => {
-            if v.as_u64().is_none() {
+            if v.as_u64().is_none_or(|n| n > crate::session::MAX_SAFE_INT) {
                 return Err(BidiError::invalid_argument(
                     "maxDomDepth must be a non-negative integer or null",
                 ));
@@ -214,12 +214,7 @@ pub(crate) async fn call_function(state: &Arc<BidiState>, params: &Value) -> Bid
     let ownership = validate_ownership(map)?;
     let (max_obj_depth, max_dom_depth, include_shadow) = validate_serialization_options(map)?;
     let user_activation = optional_bool(map, "userActivation")?.unwrap_or(false);
-    let arguments = match map.get("arguments") {
-        None => Value::Array(Vec::new()),
-        Some(Value::Array(arr)) => Value::Array(arr.clone()),
-        Some(_) => return Err(BidiError::invalid_argument("arguments must be an array")),
-    };
-    let this_arg = map.get("this").cloned().unwrap_or(Value::Null);
+    let (arguments, this_arg) = parse_call_arguments(map)?;
     let ResolvedTarget {
         tab,
         frame,
@@ -424,21 +419,79 @@ fn validate_preload_arguments(map: &serde_json::Map<String, Value>) -> Result<()
                 "preload script arguments must be channel values",
             ));
         }
-        let val = arg_obj
-            .get("value")
-            .ok_or_else(|| BidiError::invalid_argument("channel value is required"))?;
-        let val_obj = require_object(val, "channel.value")?;
-        let _channel = require_str(val_obj, "channel")?;
-        let _ = validate_serialization_options(val_obj)?;
-        if let Some(own) = optional_str(val_obj, "ownership")?
-            && !matches!(own, "none" | "root")
-        {
-            return Err(BidiError::invalid_argument(format!(
-                "invalid ownership: {own}"
-            )));
-        }
+        validate_channel_value(arg_obj)?;
     }
     Ok(())
+}
+
+// https://w3c.github.io/webdriver-bidi/#command-script-callFunction
+fn parse_call_arguments(map: &serde_json::Map<String, Value>) -> Result<(Value, Value), BidiError> {
+    let arguments = match map.get("arguments") {
+        None => Value::Array(Vec::new()),
+        Some(Value::Array(arr)) => {
+            for arg in arr {
+                validate_local_value_channels(arg)?;
+            }
+            Value::Array(arr.clone())
+        }
+        Some(_) => return Err(BidiError::invalid_argument("arguments must be an array")),
+    };
+    let this_arg = map.get("this").cloned().unwrap_or(Value::Null);
+    validate_local_value_channels(&this_arg)?;
+    Ok((arguments, this_arg))
+}
+
+// https://w3c.github.io/webdriver-bidi/#type-script-ChannelValue
+fn validate_channel_value(channel: &serde_json::Map<String, Value>) -> Result<(), BidiError> {
+    let val = channel
+        .get("value")
+        .ok_or_else(|| BidiError::invalid_argument("channel value is required"))?;
+    let val_obj = require_object(val, "channel.value")?;
+    let _channel = require_str(val_obj, "channel")?;
+    let _ = validate_serialization_options(val_obj)?;
+    if let Some(own) = optional_str(val_obj, "ownership")?
+        && !matches!(own, "none" | "root")
+    {
+        return Err(BidiError::invalid_argument(format!(
+            "invalid ownership: {own}"
+        )));
+    }
+    Ok(())
+}
+
+// https://w3c.github.io/webdriver-bidi/#type-script-LocalValue
+fn validate_local_value_channels(local: &Value) -> Result<(), BidiError> {
+    let Some(obj) = local.as_object() else {
+        return Ok(());
+    };
+    match obj.get("type").and_then(Value::as_str) {
+        Some("channel") => validate_channel_value(obj),
+        Some("array" | "set") => {
+            for item in obj
+                .get("value")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                validate_local_value_channels(item)?;
+            }
+            Ok(())
+        }
+        Some("map" | "object") => {
+            for pair in obj
+                .get("value")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                for part in pair.as_array().into_iter().flatten() {
+                    validate_local_value_channels(part)?;
+                }
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
 }
 
 async fn parse_preload_contexts(

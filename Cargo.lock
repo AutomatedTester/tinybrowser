@@ -4259,6 +4259,7 @@ dependencies = [
  "futures-util",
  "getrandom",
  "http",
+ "icu_locale_core",
  "logging",
  "rt",
  "serde_json",
