@@ -485,6 +485,8 @@ impl Agent {
             &preflight_headers,
             origin,
             settings.credentials.includes(),
+            method,
+            &unsafe_names,
         ) else {
             // https://fetch.spec.whatwg.org/#main-fetch
             self.preflight_cache
@@ -2048,6 +2050,78 @@ mod transport_port_tests {
         let seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
         assert_eq!(seen[0].0, "OPTIONS", "the preflight goes first");
         assert_eq!(seen[1].0, "PUT", "then the actual request");
+    }
+
+    // https://fetch.spec.whatwg.org/#cors-preflight-fetch
+    #[tokio::test]
+    async fn a_preflight_that_refuses_the_method_rejects_the_request() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let agent = Agent::with_transport(
+            AgentOptions::default(),
+            Arc::new(ScriptedTransport {
+                script: Mutex::new(std::collections::VecDeque::from([(
+                    204,
+                    vec![
+                        ("access-control-allow-origin", "http://a.test"),
+                        ("access-control-allow-methods", "GET"),
+                    ],
+                )])),
+                seen: Arc::clone(&seen),
+            }),
+        );
+        let mut request = cross_origin_request();
+        request.method = Method::PUT;
+        let error = agent
+            .send(request)
+            .await
+            .expect_err("the preflight does not list PUT");
+        assert!(matches!(error, NetError::RejectedRequest));
+        let seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(
+            seen.iter()
+                .map(|entry| entry.0.as_str())
+                .collect::<Vec<_>>(),
+            vec!["OPTIONS"],
+            "the refused request never reaches the network"
+        );
+    }
+
+    // https://fetch.spec.whatwg.org/#cors-preflight-fetch
+    #[tokio::test]
+    async fn a_preflight_that_refuses_a_header_rejects_the_request() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let agent = Agent::with_transport(
+            AgentOptions::default(),
+            Arc::new(ScriptedTransport {
+                script: Mutex::new(std::collections::VecDeque::from([(
+                    204,
+                    vec![
+                        ("access-control-allow-origin", "http://a.test"),
+                        ("access-control-allow-methods", "GET"),
+                        ("access-control-allow-headers", "x-other"),
+                    ],
+                )])),
+                seen: Arc::clone(&seen),
+            }),
+        );
+        let mut request = cross_origin_request();
+        request
+            .headers
+            .insert("x-custom", "1")
+            .expect("a test header");
+        let error = agent
+            .send(request)
+            .await
+            .expect_err("the preflight does not list x-custom");
+        assert!(matches!(error, NetError::RejectedRequest));
+        let seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(
+            seen.iter()
+                .map(|entry| entry.0.as_str())
+                .collect::<Vec<_>>(),
+            vec!["OPTIONS"],
+            "the refused request never reaches the network"
+        );
     }
 
     // https://fetch.spec.whatwg.org/#cors-preflight-cache
