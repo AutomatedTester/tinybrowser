@@ -258,6 +258,7 @@ fn timeout_failure(renderer: &mut EmbeddedRenderer) -> Failure {
     }
 }
 
+// https://web-platform-tests.org/writing-tests/crashtest.html — a crashtest completes once the load event has fired and the root element no longer carries `test-wait`; the executor then plays one rendering update. third_party/wpt/tools/wptrunner/wptrunner/executors/test-wait.js is the reference.
 fn run_crashtest(
     session: &mut Session,
     case: &TestCase,
@@ -267,38 +268,84 @@ fn run_crashtest(
     let limit = session.budgets.for_case(case);
     let deadline = started + limit;
     session.mount(case, deadline)?;
-    let renderer = &mut session.renderer;
+    let mut rendered = false;
+    let mut settled = false;
     loop {
-        let _yielded = renderer.drain_until(deadline);
+        let _yielded = session.renderer.drain_until(deadline);
         if started.elapsed() > limit {
             return Err(Failure::Timeout);
         }
-        if renderer.has_pending_dials() || renderer.has_active_workers() {
+        if session.renderer.has_pending_dials() || session.renderer.has_active_workers() {
             std::thread::sleep(Duration::from_micros(200));
             continue;
         }
-        match renderer.time_until_deadline() {
+        let loaded = matches!(
+            session
+                .renderer
+                .eval("String(document.readyState === 'complete')"),
+            Ok(state) if state == "true"
+        );
+        if !loaded {
+            advance_crashtest_deadline(session, virtual_time)?;
+            continue;
+        }
+        if root_is_waiting(&mut session.renderer) {
+            if !rendered {
+                let _ = session.renderer.eval(
+                    "document.documentElement.dispatchEvent(new Event('TestRendered', {bubbles: true}))",
+                );
+                rendered = true;
+                continue;
+            }
+            advance_crashtest_deadline(session, virtual_time)?;
+            continue;
+        }
+        if settled {
+            return Ok(crashtest_passed());
+        }
+        match session.renderer.time_until_frame() {
             Some(delay) if !delay.is_zero() => {
-                if virtual_time {
-                    session.services.advance_clock(delay);
-                } else {
-                    std::thread::sleep(delay.min(Duration::from_millis(50)));
-                }
+                settled = true;
+                advance(session, virtual_time, delay);
             }
-            Some(_) => {}
-            None => {
-                return Ok(Completed {
-                    status: Status::Pass,
-                    message: None,
-                    subtests: vec![Subtest {
-                        name: "Crashtest".into(),
-                        status: SubtestStatus::Pass,
-                        message: None,
-                    }],
-                });
-            }
+            Some(_) => settled = true,
+            None => return Ok(crashtest_passed()),
         }
     }
+}
+
+// https://web-platform-tests.org/writing-tests/crashtest.html — while the test is not complete, a frame or timer deadline is progress; no deadline means the page is stuck.
+fn advance_crashtest_deadline(session: &Session, virtual_time: bool) -> Result<(), Failure> {
+    match session.renderer.time_until_deadline() {
+        Some(delay) if !delay.is_zero() => advance(session, virtual_time, delay),
+        Some(_) => {}
+        None => return Err(Failure::Timeout),
+    }
+    Ok(())
+}
+
+fn crashtest_passed() -> Completed {
+    Completed {
+        status: Status::Pass,
+        message: None,
+        subtests: vec![Subtest {
+            name: "Crashtest".into(),
+            status: SubtestStatus::Pass,
+            message: None,
+        }],
+    }
+}
+
+// https://web-platform-tests.org/writing-tests/reftests.html#reftest-wait — the root element is the one owner of the "not finished yet" class.
+fn root_is_waiting(renderer: &mut EmbeddedRenderer) -> bool {
+    ["test-wait", "reftest-wait"].into_iter().any(|class| {
+        matches!(
+            renderer.eval(&format!(
+                "String(document.documentElement.classList.contains({class:?}))"
+            )),
+            Ok(value) if value == "true"
+        )
+    })
 }
 
 fn run_reftest(
@@ -312,10 +359,7 @@ fn run_reftest(
     session.mount(case, deadline)?;
     settle_reftest(session, deadline, virtual_time, true)?;
     let request = screenshot_request();
-    let test = session
-        .renderer
-        .render(&request)
-        .map_err(|error| render_failure(&error))?;
+    let test = render_settled(session, &request, deadline, virtual_time)?;
     let mut differing = Vec::new();
     for reference in &case.refs {
         let path = session.root.join(&reference.source);
@@ -334,10 +378,7 @@ fn run_reftest(
             deadline,
         )?;
         settle_reftest(session, deadline, virtual_time, false)?;
-        let image = session
-            .renderer
-            .render(&request)
-            .map_err(|error| render_failure(&error))?;
+        let image = render_settled(session, &request, deadline, virtual_time)?;
         let diff = compare_reftest(&test, &image, case.fuzzy.as_ref(), reference.relation);
         if !diff.matches {
             differing.push(format!(
@@ -412,11 +453,8 @@ fn settle_reftest(
             rendered = true;
             continue;
         }
-        let waiting = session
-            .renderer
-            .eval("String(document.documentElement.classList.contains('reftest-wait'))")
-            .unwrap_or_default();
-        if waiting != "true" {
+        let waiting = root_is_waiting(&mut session.renderer);
+        if !waiting {
             if frames_left > 0 && has_pending_frame_callbacks(session) {
                 frames_left -= 1;
                 if let Some(delay) = session.renderer.time_until_deadline() {
@@ -436,6 +474,26 @@ fn settle_reftest(
             advance(session, virtual_time, delay);
         }
     }
+}
+
+fn render_settled(
+    session: &mut Session,
+    request: &renderer::ScreenshotRequest,
+    deadline: Instant,
+    virtual_time: bool,
+) -> Result<renderer::RgbaImage, Failure> {
+    let mut image = session
+        .renderer
+        .render(request)
+        .map_err(|error| render_failure(&error))?;
+    while session.renderer.has_pending_images() {
+        settle_reftest(session, deadline, virtual_time, false)?;
+        image = session
+            .renderer
+            .render(request)
+            .map_err(|error| render_failure(&error))?;
+    }
+    Ok(image)
 }
 
 fn screenshot_request() -> renderer::ScreenshotRequest {

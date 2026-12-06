@@ -169,6 +169,20 @@ run_protocol_core_guard() {
   return "$status"
 }
 
+run_animation_frame_guard() {
+  local status=0 file
+  while IFS= read -r -d '' file; do
+    [[ "$file" == "crates/renderer/src/js/scripts/web/animation_frames.js" ]] && continue
+    if grep -nE "globalThis\.(requestAnimationFrame|cancelAnimationFrame)[[:space:]]*=" "$file"; then
+      status=1
+    fi
+  done < <(find crates/renderer/src/js -name '*.js' -print0)
+  if [[ "$status" -ne 0 ]]; then
+    echo "animation frames: the native AnimationFrames provider is the only requestAnimationFrame/cancelAnimationFrame implementation (crates/renderer/src/js/scripts/web/animation_frames.js)" >&2
+  fi
+  return "$status"
+}
+
 case "${1:-clippy}" in
   clippy)
     tools/webidl/import --check
@@ -176,6 +190,7 @@ case "${1:-clippy}" in
     run_buffer_source_guard
     run_runtime_guard
     run_protocol_core_guard
+    run_animation_frame_guard
     run_comments
     run_rust
     run_js

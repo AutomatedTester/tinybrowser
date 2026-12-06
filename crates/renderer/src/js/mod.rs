@@ -3,6 +3,7 @@
     reason = "the rquickjs native-function ABI passes Ctx and JS arguments by value"
 )]
 
+mod animation_frames;
 mod bindings;
 mod blob;
 mod bridge;
@@ -619,6 +620,8 @@ pub(crate) struct JsRealm {
     terminate: Option<Arc<AtomicBool>>,
     budget_depth: Cell<usize>,
     turn_deadline: Rc<Cell<Option<Instant>>>,
+    // https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#animation-frames
+    animation_frames: Rc<RefCell<animation_frames::AnimationFrames>>,
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#perform-a-microtask-checkpoint
@@ -691,6 +694,7 @@ impl JsRealm {
             terminate,
             budget_depth: Cell::new(0),
             turn_deadline,
+            animation_frames: Rc::new(RefCell::new(animation_frames::AnimationFrames::default())),
         };
         if worker {
             if let Err(error) = host.install_worker() {
@@ -1457,6 +1461,16 @@ impl JsRealm {
         })
     }
 
+    // https://drafts.csswg.org/cssom-view/#run-the-resize-steps
+    pub(crate) fn fire_resize(&self) -> Result<(), JsError> {
+        self.with_budget(None, MicrotaskCheckpoint::Perform, || {
+            self.context.with(|ctx| {
+                events::fire_trusted(&ctx, world::EventTargetKey::Window, "resize", false, false)?;
+                Ok(())
+            })
+        })
+    }
+
     // https://drafts.csswg.org/cssom-view/#run-the-scroll-steps
     pub(crate) fn fire_scroll_events(
         &self,
@@ -1482,6 +1496,54 @@ impl JsRealm {
                 for event in events {
                     bindings::fire_animation_event(&ctx, event)?;
                 }
+                Ok(())
+            })
+        })
+    }
+
+    // https://drafts.csswg.org/resize-observer-1/#broadcast-resize-notifications-h
+    pub(crate) fn broadcast_resize_observations(&self) -> Result<bool, JsError> {
+        self.with_budget(None, MicrotaskCheckpoint::Perform, || {
+            self.context.with(|ctx| {
+                let host = bridge::object(&ctx)?;
+                let func = host.get::<_, Function>("__tbBroadcastResizeObservations")?;
+                let delivered = func.call::<_, bool>(())?;
+                Ok(delivered)
+            })
+        })
+    }
+
+    // https://drafts.csswg.org/resize-observer-1/#has-skipped-resize-observations
+    pub(crate) fn has_pending_resize_observations(&self) -> Result<bool, JsError> {
+        self.with_budget(None, MicrotaskCheckpoint::Perform, || {
+            self.context.with(|ctx| {
+                let host = bridge::object(&ctx)?;
+                let func = host.get::<_, Function>("__tbHasPendingResizeObservations")?;
+                let pending = func.call::<_, bool>(())?;
+                Ok(pending)
+            })
+        })
+    }
+
+    // https://drafts.csswg.org/resize-observer-1/#deliver-resize-error
+    pub(crate) fn fire_resize_loop_error(&self) -> Result<(), JsError> {
+        self.with_budget(None, MicrotaskCheckpoint::Perform, || {
+            self.context.with(|ctx| {
+                let host = bridge::object(&ctx)?;
+                let func = host.get::<_, Function>("__tbResizeLoopError")?;
+                func.call::<_, ()>(())?;
+                Ok(())
+            })
+        })
+    }
+
+    // https://w3c.github.io/IntersectionObserver/#run-the-update-intersection-observations-steps
+    pub(crate) fn update_intersection_observations(&self, timestamp: f64) -> Result<(), JsError> {
+        self.with_budget(None, MicrotaskCheckpoint::Perform, || {
+            self.context.with(|ctx| {
+                let host = bridge::object(&ctx)?;
+                let func = host.get::<_, Function>("__tbUpdateIntersectionObservations")?;
+                func.call::<_, ()>((timestamp,))?;
                 Ok(())
             })
         })
@@ -1882,10 +1944,13 @@ impl JsRealm {
     fn install(&self) -> Result<(), JsError> {
         let world = self.world.clone();
         let isolated = world.borrow().is_isolated();
+        let observations_pending = Rc::clone(&world.borrow().observations_pending);
         bridge::prepare(&self.runtime, &world)?;
         self.context.with(|ctx| {
             bindings::install(&ctx, &world)?;
             self.install_task_host_functions(&ctx, &world)?;
+            Self::install_animation_frame_host_functions(&ctx, &self.animation_frames)?;
+            install_observation_host_functions(&ctx, &observations_pending)?;
             Self::install_document_host_functions(&ctx, &world)?;
             Self::install_url_host_functions(&ctx, &world)?;
             install_storage_host_functions(&ctx, &world)?;
@@ -2688,6 +2753,22 @@ fn random_bytes(ctx: Ctx<'_>, length: usize) -> rquickjs::Result<TypedArray<'_, 
     getrandom::fill(&mut bytes)
         .map_err(|error| Exception::throw_internal(&ctx, &error.to_string()))?;
     TypedArray::new(ctx, bytes)
+}
+
+// https://drafts.csswg.org/resize-observer/#html-event-loop
+// https://w3c.github.io/IntersectionObserver/#run-the-update-intersection-observations-steps
+fn install_observation_host_functions(
+    ctx: &Ctx<'_>,
+    pending: &Rc<Cell<bool>>,
+) -> Result<(), JsError> {
+    let pending = Rc::clone(pending);
+    bridge::object(ctx)?.set(
+        "__tbObservationPending",
+        Func::from(move || {
+            pending.set(true);
+        }),
+    )?;
+    Ok(())
 }
 
 fn install_window_host_functions(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Result<(), JsError> {

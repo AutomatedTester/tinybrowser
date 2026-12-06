@@ -2,7 +2,6 @@
 {
   const observers = host.slots('IntersectionObserver');
   const entrySlots = host.slots('IntersectionObserverEntry');
-  const requestFrame = globalThis.requestAnimationFrame;
   const computedStyle = globalThis.getComputedStyle;
   const DOMExceptionCtor = globalThis.DOMException;
   const create = Object.create;
@@ -17,10 +16,8 @@
   const setTimer = globalThis.setTimeout;
   const toString = String;
   const toObject = Object;
-  const clock = () => (globalThis.performance ? globalThis.performance.now() : Date.now());
 
   const liveObservers = PrivateSet();
-  let frameHandle = null;
 
   const lengthPx = value => {
     const number = parseFloatValue(value);
@@ -302,15 +299,12 @@
     return entries;
   };
 
-  const tick = () => {
-    frameHandle = null;
-    const time = clock();
-    let pending = false;
+  // https://w3c.github.io/IntersectionObserver/#run-the-update-intersection-observations-steps
+  host.__tbUpdateIntersectionObservations = function(timestamp) {
     for (const observer of liveObservers.values()) {
       const data = observers.get(observer);
       if (!data || data.registrations.length === 0) continue;
-      pending = true;
-      const entries = update(observer, data, time);
+      const entries = update(observer, data, timestamp);
       if (entries.length === 0) continue;
       try {
         apply(data.callback, observer, [entries, observer]);
@@ -319,10 +313,6 @@
         setTimer(() => { throw error; }, 0);
       }
     }
-    if (pending) frameHandle = requestFrame(tick);
-  };
-  const ensureFrame = () => {
-    if (frameHandle === null) frameHandle = requestFrame(tick);
   };
 
   function IntersectionObserver(callback, options) {
@@ -376,7 +366,8 @@
         previousIsVisible: false,
         lastUpdateTime: -Infinity,
       });
-      ensureFrame();
+      // https://w3c.github.io/IntersectionObserver/#observe
+      host.__tbObservationPending();
     },
     writable: true, enumerable: true, configurable: true,
   });
@@ -422,9 +413,7 @@
   const observers = host.slots('ResizeObserver');
   const entrySlots = host.slots('ResizeObserverEntry');
   const sizeSlots = host.slots('ResizeObserverSize');
-  const requestFrame = globalThis.requestAnimationFrame;
   const computedStyle = globalThis.getComputedStyle;
-  const ErrorEventCtor = globalThis.ErrorEvent;
   const dispatchEvent = globalThis.EventTarget.prototype.dispatchEvent;
   const create = Object.create;
   const freeze = __tbFreeze;
@@ -435,11 +424,6 @@
   const max = Math.max;
 
   const live = PrivateSet();
-  let frameHandle = null;
-  const IDLE_FRAMES = 20;
-  let idleFrames = 0;
-  // https://drafts.csswg.org/resize-observer/#calculate-depth-for-node
-  const MAX_DEPTH = 5;
 
   const lengthPx = value => {
     const number = parseFloatValue(value);
@@ -587,6 +571,11 @@
   const isElement = value => value !== null && typeof value === 'object'
     && value.nodeType === 1;
 
+  const isChanged = (registration, size) =>
+    !registration.delivered
+    || size.inline !== registration.inline
+    || size.block !== registration.block;
+
   const deliverOnce = () => {
     let delivered = false;
     for (const observer of live.values()) {
@@ -596,9 +585,7 @@
       for (const registration of data.registrations) {
         const measured = measure(registration.target);
         const size = boxSize(measured, registration.box);
-        if (registration.delivered
-            && size.inline === registration.inline
-            && size.block === registration.block) {
+        if (!isChanged(registration, size)) {
           continue;
         }
         registration.delivered = true;
@@ -617,49 +604,34 @@
     }
     return delivered;
   };
+  // https://drafts.csswg.org/resize-observer-1/#has-skipped-resize-observations
   const hasPending = () => {
     for (const observer of live.values()) {
       const data = observers.get(observer);
       if (!data) continue;
       for (const registration of data.registrations) {
-        if (!registration.delivered) return true;
         const size = boxSize(measure(registration.target), registration.box);
-        if (size.inline !== registration.inline || size.block !== registration.block) {
-          return true;
-        }
+        if (isChanged(registration, size)) return true;
       }
     }
     return false;
   };
-  const tick = () => {
-    frameHandle = null;
-    let any = false;
-    for (let depth = 0; depth < MAX_DEPTH; depth++) {
-      if (!deliverOnce()) break;
-      any = true;
-    }
-    idleFrames = any ? 0 : idleFrames + 1;
-    if (any && hasPending()) {
-      // https://drafts.csswg.org/resize-observer/#deliver-resize-loop-error
-      if (typeof ErrorEventCtor === 'function') {
-        const event = new ErrorEventCtor('error', {
-          message: 'ResizeObserver loop completed with undelivered notifications.',
-        });
-        apply(dispatchEvent, globalThis, [event]);
-      }
-    }
-    if (idleFrames < IDLE_FRAMES) {
-      for (const observer of live.values()) {
-        const data = observers.get(observer);
-        if (data && data.registrations.length > 0) {
-          frameHandle = requestFrame(tick);
-          return;
-        }
-      }
-    }
+  // https://drafts.csswg.org/resize-observer-1/#broadcast-resize-notifications-h — one round of the document's resize observer loop; the host recalculates styles and layout between rounds.
+  host.__tbBroadcastResizeObservations = function() {
+    return deliverOnce();
   };
-  const ensureFrame = () => {
-    if (frameHandle === null) frameHandle = requestFrame(tick);
+  host.__tbHasPendingResizeObservations = function() {
+    return hasPending();
+  };
+  // https://drafts.csswg.org/resize-observer-1/#deliver-resize-error
+  host.__tbResizeLoopError = function() {
+    const ErrorEventCtor = globalThis.ErrorEvent;
+    if (typeof ErrorEventCtor === 'function') {
+      const event = new ErrorEventCtor('error', {
+        message: 'ResizeObserver loop completed with undelivered notifications.',
+      });
+      apply(dispatchEvent, globalThis, [event]);
+    }
   };
 
   function ResizeObserver(callback) {
@@ -691,8 +663,8 @@
       data.registrations.push({
         target, box, delivered: false, inline: 0, block: 0,
       });
-      idleFrames = 0;
-      ensureFrame();
+      // https://drafts.csswg.org/resize-observer/#observe
+      host.__tbObservationPending();
     },
     writable: true, enumerable: true, configurable: true,
   });
