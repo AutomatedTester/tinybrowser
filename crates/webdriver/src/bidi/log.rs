@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use browser::{ConsoleLevel, FrameId, RemoteValue, TabHandle, TabId};
+use browser::{ConsoleLevel, FrameId, RemoteValue, TabEvent, TabHandle, TabId};
 use serde_json::{Value, json};
 
 use crate::bidi::BidiState;
@@ -11,29 +11,30 @@ use crate::bidi::protocol::BIDI_RUNTIME_JS;
 use crate::session::format_context_id;
 
 // https://w3c.github.io/webdriver-bidi/#console-steps
-pub(crate) struct ConsoleCall {
-    pub(crate) frame: FrameId,
-    pub(crate) level: ConsoleLevel,
-    pub(crate) args: String,
-    pub(crate) stack: String,
-    pub(crate) world: Option<String>,
-}
-
-// https://w3c.github.io/webdriver-bidi/#console-steps
 pub(crate) async fn forward_console_call(
     state: &Arc<BidiState>,
     tab_id: TabId,
     tab: &TabHandle,
-    call: ConsoleCall,
+    event: TabEvent,
     timestamp: u64,
 ) {
-    let Some((level, method)) = level_and_method(call.level) else {
+    let TabEvent::Console {
+        frame,
+        level,
+        args,
+        stack,
+        world,
+    } = event
+    else {
         return;
     };
-    let context = format_context_id(tab_id, call.frame);
-    let raw_args: Vec<Value> = serde_json::from_str(&call.args).unwrap_or_default();
-    let args = serialize_args(tab, call.frame, call.world.as_deref(), &context, &raw_args).await;
-    let realm = source_realm(state, tab_id, call.frame, call.world.as_deref()).await;
+    let Some((level, method)) = level_and_method(level) else {
+        return;
+    };
+    let context = format_context_id(tab_id, frame);
+    let raw_args: Vec<Value> = serde_json::from_str(&args).unwrap_or_default();
+    let args = serialize_args(tab, frame, world.as_deref(), &context, &raw_args).await;
+    let realm = source_realm(state, tab_id, frame, world.as_deref()).await;
     let user_context = tab.user_context().clone();
     state
         .emit_or_buffer_log(
@@ -49,7 +50,7 @@ pub(crate) async fn forward_console_call(
                 },
                 "text": console_text(&args),
                 "timestamp": timestamp,
-                "stackTrace": { "callFrames": stack_frames(&call.stack) },
+                "stackTrace": { "callFrames": stack_frames(&stack) },
                 "method": method,
                 "args": args,
             }),
@@ -58,35 +59,36 @@ pub(crate) async fn forward_console_call(
 }
 
 // https://w3c.github.io/webdriver-bidi/#error-reporting-steps
-pub(crate) struct ReportedError {
-    pub(crate) frame: FrameId,
-    pub(crate) text: String,
-    pub(crate) filename: String,
-    pub(crate) line: u32,
-    pub(crate) column: u32,
-    pub(crate) stack: String,
-}
-
-// https://w3c.github.io/webdriver-bidi/#error-reporting-steps
 pub(crate) async fn forward_reported_error(
     state: &Arc<BidiState>,
     tab_id: TabId,
     tab: &TabHandle,
-    error: ReportedError,
+    event: TabEvent,
     timestamp: u64,
 ) {
-    let context = format_context_id(tab_id, error.frame);
-    let text = error.text.strip_prefix("Uncaught ").unwrap_or(&error.text);
-    let mut frames = stack_frames(&error.stack);
-    if frames.is_empty() && !error.filename.is_empty() {
+    let TabEvent::ExceptionThrown {
+        frame,
+        text,
+        filename,
+        line,
+        column,
+        stack,
+    } = event
+    else {
+        return;
+    };
+    let context = format_context_id(tab_id, frame);
+    let text = text.strip_prefix("Uncaught ").unwrap_or(&text);
+    let mut frames = stack_frames(&stack);
+    if frames.is_empty() && !filename.is_empty() {
         frames.push(json!({
             "functionName": "",
-            "url": error.filename,
-            "lineNumber": error.line.saturating_sub(1),
-            "columnNumber": error.column.saturating_sub(1),
+            "url": filename,
+            "lineNumber": line.saturating_sub(1),
+            "columnNumber": column.saturating_sub(1),
         }));
     }
-    let realm = source_realm(state, tab_id, error.frame, None).await;
+    let realm = source_realm(state, tab_id, frame, None).await;
     let user_context = tab.user_context().clone();
     state
         .emit_or_buffer_log(
@@ -338,18 +340,14 @@ fn arg_text(val: &Value) -> String {
         .unwrap_or("undefined");
     let value = val.get("value");
     match typ {
-        "string" => value.and_then(Value::as_str).unwrap_or_default().to_owned(),
+        "string" | "bigint" => value.and_then(Value::as_str).unwrap_or_default().to_owned(),
         "number" => match value {
             Some(Value::String(s)) if s == "-0" => "0".to_owned(),
             Some(Value::String(s)) => s.clone(),
-            Some(Value::Number(n)) => match n.as_f64() {
-                Some(f) if f.fract() == 0.0 && f.abs() < 1e21 => format!("{}", f as i64),
-                _ => n.to_string(),
-            },
+            Some(Value::Number(n)) => n.to_string(),
             _ => String::new(),
         },
         "boolean" => value.map_or_else(String::new, ToString::to_string),
-        "bigint" => value.and_then(Value::as_str).unwrap_or_default().to_owned(),
         "null" | "undefined" => typ.to_owned(),
         "array" => sized("Array", value),
         "object" => sized("Object", value),

@@ -1198,51 +1198,11 @@ async fn forward_tab_event(
             )
             .await;
         }
-        TabEvent::Console {
-            frame,
-            level,
-            args,
-            stack,
-            world,
-        } => {
-            log::forward_console_call(
-                state,
-                tab_id,
-                tab,
-                log::ConsoleCall {
-                    frame,
-                    level,
-                    args,
-                    stack,
-                    world,
-                },
-                ts,
-            )
-            .await;
+        event @ TabEvent::Console { .. } => {
+            log::forward_console_call(state, tab_id, tab, event, ts).await;
         }
-        TabEvent::ExceptionThrown {
-            frame,
-            text,
-            filename,
-            line,
-            column,
-            stack,
-        } => {
-            log::forward_reported_error(
-                state,
-                tab_id,
-                tab,
-                log::ReportedError {
-                    frame,
-                    text,
-                    filename,
-                    line,
-                    column,
-                    stack,
-                },
-                ts,
-            )
-            .await;
+        event @ TabEvent::ExceptionThrown { .. } => {
+            log::forward_reported_error(state, tab_id, tab, event, ts).await;
         }
         TabEvent::Binding { name, payload } if name == BIDI_CHANNEL_BINDING => {
             forward_channel_binding(state, tab_id, tab, &main_ctx, &payload).await;
