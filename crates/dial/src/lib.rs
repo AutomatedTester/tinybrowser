@@ -27,7 +27,7 @@ pub fn watch_redirects(
     }
     let document_url = document_url(initiator);
     let csp_blocked = Arc::clone(&blocked);
-    outbound.on_redirect = Some(Arc::new(move |next, redirects| {
+    outbound.on_redirect = Some(Arc::new(move |next, redirects, hop_status| {
         if let Some(csp) = &csp
             && !csp.allows(&document_url, next, redirects)
         {
@@ -37,7 +37,7 @@ pub fn watch_redirects(
             return false;
         }
         match redirect.as_ref() {
-            Some(gate) => Arc::as_ref(gate)(next, redirects),
+            Some(gate) => Arc::as_ref(gate)(next, redirects, hop_status),
             None => true,
         }
     }));

@@ -2,7 +2,7 @@ use serde_json::json;
 
 use crate::fixture::{
     Fixture, PIXEL, TestServer, attach, evaluate, ok, open_page, poll_until, redirect,
-    renderer_children, server,
+    redirect_status, renderer_children, server,
 };
 
 // https://wicg.github.io/private-network-access/#integration-with-fetch
@@ -118,6 +118,89 @@ fn a_same_site_redirect_to_loopback_hands_off_to_the_browser() {
         let now = renderer_children(daemon);
         now.iter().any(|pid| *pid != initial).then_some(())
     });
+}
+
+// https://fetch.spec.whatwg.org/#http-redirect-fetch
+#[test]
+fn a_form_post_see_other_hands_off_a_cross_site_redirect() {
+    let local = TestServer::start(
+        vec![(
+            "/secret",
+            ok("text/html", b"<!doctype html><title>local</title>"),
+        )],
+        None,
+    );
+    let local_url = format!("http://127.0.0.1:{}/secret", local.address().port());
+    let page = "<!doctype html><form method=post action=/login><input name=user value=t></form><script>document.forms[0].submit()</script>";
+    let (listener, origin) = server();
+    let site = TestServer::serve_on(
+        listener,
+        vec![
+            ("/", ok("text/html", page.as_bytes())),
+            ("/login", redirect_status(303, "See Other", &local_url)),
+        ],
+    );
+    let (_fixture, mut client, session) = open_page(
+        "tinybrowser-pna-form-see-other",
+        &format!("http://localhost:{}/", origin.port()),
+    );
+    let login = site.wait("/login");
+    assert!(
+        login.starts_with("POST /login"),
+        "the form reaches the server as a POST: {login}"
+    );
+    let secret = local.wait("/secret");
+    assert!(
+        secret.starts_with("GET /secret"),
+        "the 303 hands the cross-site hop off as a bodyless GET: {secret}"
+    );
+    let href = poll_until("the loopback document", || {
+        let href = evaluate(&mut client, &session, "location.href");
+        (href == json!(local_url)).then_some(href)
+    });
+    assert_eq!(href, json!(local_url));
+}
+
+// https://fetch.spec.whatwg.org/#http-redirect-fetch
+#[test]
+fn a_form_post_temporary_redirect_to_loopback_fails_closed() {
+    let local = TestServer::start(
+        vec![(
+            "/secret",
+            ok("text/html", b"<!doctype html><title>local</title>"),
+        )],
+        None,
+    );
+    let local_url = format!("http://127.0.0.1:{}/secret", local.address().port());
+    let page = "<!doctype html><form method=post action=/login><input name=user value=t></form><script>document.forms[0].submit()</script>";
+    let (listener, origin) = server();
+    let site = TestServer::serve_on(
+        listener,
+        vec![
+            ("/", ok("text/html", page.as_bytes())),
+            (
+                "/login",
+                redirect_status(307, "Temporary Redirect", &local_url),
+            ),
+        ],
+    );
+    let page_url = format!("http://localhost:{}/", origin.port());
+    let (_fixture, mut client, session) = open_page("tinybrowser-pna-form-307", &page_url);
+    let login = site.wait("/login");
+    assert!(
+        login.starts_with("POST /login"),
+        "the form reaches the server as a POST: {login}"
+    );
+    std::thread::sleep(std::time::Duration::from_millis(750));
+    assert!(
+        !local.requested("/secret"),
+        "a 307 replays the POST body, so the cross-site hop is never dialled"
+    );
+    assert_eq!(
+        evaluate(&mut client, &session, "location.href"),
+        json!(page_url),
+        "the refused navigation leaves the document in place"
+    );
 }
 
 // https://wicg.github.io/private-network-access/#integration-with-html

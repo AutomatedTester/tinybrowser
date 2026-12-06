@@ -668,7 +668,7 @@ impl Agent {
                 return Err(NetError::RedirectLimit);
             }
             if let Some(gate) = dial.on_redirect
-                && !gate(&next, followed + 1)
+                && !gate(&next, followed + 1, hop_status)
             {
                 return Err(NetError::RejectedRequest);
             }
@@ -806,7 +806,7 @@ impl Agent {
     }
 }
 
-pub type RedirectGate = Arc<dyn Fn(&Url, u32) -> bool + Send + Sync>;
+pub type RedirectGate = Arc<dyn Fn(&Url, u32, u16) -> bool + Send + Sync>;
 
 // https://fetch.spec.whatwg.org/#concept-request-response-tainting
 // https://fetch.spec.whatwg.org/#concept-request-tainted-origin
@@ -943,10 +943,15 @@ fn resolve_location(current: &Url, location: &[u8]) -> Result<Url, NetError> {
 }
 
 // https://fetch.spec.whatwg.org/#http-redirect-fetch
+#[must_use]
+pub fn redirect_to_bodyless_get(status: u16, method: &Method) -> bool {
+    (matches!(status, 301 | 302) && method == &Method::POST)
+        || (status == 303 && method != &Method::GET && method != &Method::HEAD)
+}
+
+// https://fetch.spec.whatwg.org/#http-redirect-fetch
 fn apply_redirect_policy(status: u16, current: &Url, next: &Url, hop: &mut Hop) {
-    let post_to_get = matches!(status, 301 | 302) && hop.method == Method::POST;
-    let see_other = status == 303 && hop.method != Method::GET && hop.method != Method::HEAD;
-    if post_to_get || see_other {
+    if redirect_to_bodyless_get(status, &hop.method) {
         hop.method = Method::GET;
         hop.body = None;
         hop.headers.remove("content-encoding");
