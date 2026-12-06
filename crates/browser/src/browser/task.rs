@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tokio::sync::{broadcast, mpsc, watch};
@@ -54,7 +54,7 @@ pub(crate) struct TabRegistry {
 }
 
 impl TabRegistry {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             records: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -237,16 +237,59 @@ impl TabRegistry {
         }
     }
 
-    pub(crate) fn set_main_origin(&self, tab: TabId, origin: url::Origin) {
+    pub(crate) fn set_main_url(&self, tab: TabId, url: String) {
+        self.lock().entry(tab).or_default().frames.set_main_url(url);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn address_space(
+        &self,
+        tab: TabId,
+        frame: renderer::FrameId,
+    ) -> Option<net::AddressSpace> {
+        self.lock()
+            .get(&tab)
+            .and_then(|record| record.frames.address_space(frame))
+    }
+
+    pub(crate) fn commit_main_document(
+        &self,
+        tab: TabId,
+        url: &url::Url,
+        space: crate::frames::MainSpace,
+    ) {
         self.lock()
             .entry(tab)
             .or_default()
             .frames
-            .set_main_origin(origin);
+            .commit_main_document(url, space);
     }
 
-    pub(crate) fn set_main_url(&self, tab: TabId, url: String) {
-        self.lock().entry(tab).or_default().frames.set_main_url(url);
+    pub(crate) fn main_document(&self, tab: TabId) -> crate::frames::MainDocument {
+        self.lock()
+            .get(&tab)
+            .map_or_default(|record| record.frames.main_document())
+    }
+
+    pub(crate) fn restore_main_document(&self, tab: TabId, main: crate::frames::MainDocument) {
+        self.lock()
+            .entry(tab)
+            .or_default()
+            .frames
+            .restore_main_document(main);
+    }
+
+    // https://wicg.github.io/private-network-access/#integration-with-fetch
+    pub(crate) fn address_space_for(
+        &self,
+        tab: TabId,
+        initiator: &url::Origin,
+    ) -> net::AddressSpace {
+        self.lock()
+            .get(&tab)
+            .map_or(net::AddressSpace::Public, |record| {
+                record.frames.address_space_for(initiator)
+            })
     }
 
     pub(crate) fn set_child_frame_url(&self, tab: TabId, frame: renderer::FrameId, url: String) {
@@ -333,9 +376,10 @@ impl TabRegistry {
         frame: renderer::FrameId,
         url: &url::Url,
         csp: renderer::SandboxFlags,
+        space: net::AddressSpace,
     ) {
         if let Some(record) = self.lock().get_mut(&tab) {
-            record.frames.commit_child(frame, url, csp);
+            record.frames.commit_child(frame, url, csp, space);
         }
     }
 
@@ -352,23 +396,27 @@ impl TabRegistry {
         }
     }
 
-    pub(crate) fn allows_origin(
-        &self,
-        tab: TabId,
-        main: &crate::site::Site,
-        origin: &url::Origin,
-    ) -> bool {
-        match self.lock().get(&tab) {
-            Some(record) => record.frames.allows_origin(main, origin),
-            None => main.allows_origin(origin),
-        }
-    }
-
     pub(crate) fn allows_url(&self, tab: TabId, main: &crate::site::Site, url: &url::Url) -> bool {
         match self.lock().get(&tab) {
             Some(record) => record.frames.allows_url(main, url),
             None => main.allows_url(url),
         }
+    }
+
+    // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks
+    pub(crate) fn granted_sites(
+        &self,
+        tab: TabId,
+        main: &crate::site::Site,
+    ) -> HashSet<crate::site::Site> {
+        let mut sites = HashSet::new();
+        if matches!(main, crate::site::Site::Tuple(_)) {
+            sites.insert(main.clone());
+        }
+        if let Some(record) = self.lock().get(&tab) {
+            sites.extend(record.frames.hosted_sites().cloned());
+        }
+        sites
     }
 
     pub(crate) fn storage_key(
@@ -596,6 +644,12 @@ impl BrowserTask {
         self.tabs.insert_name(id, tab.name.as_ref());
         self.tabs.set_sandbox(id, tab.popup_sandbox);
         self.tabs.set_time_zone(id, tab.time_zone.clone());
+        // https://wicg.github.io/private-network-access/#integration-with-html
+        self.tabs.commit_main_document(
+            id,
+            &net::about_blank(),
+            crate::frames::MainSpace::Set(tab.initial_space),
+        );
         if let (Some(opener), Some(frame)) = (tab.opener, tab.opener_frame) {
             self.tabs.set_opener(id, opener, frame);
         }
@@ -669,6 +723,10 @@ impl BrowserTask {
         });
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#resetBCName
         let opener_tab = source.filter(|_| opener == renderer::OpenerPolicy::Keep);
+        // https://wicg.github.io/private-network-access/#integration-with-html
+        let initial_space = source.map_or(net::AddressSpace::Public, |tab| {
+            self.tabs.address_space_for(tab, &initiator.origin)
+        });
         let handle = self.create_tab(NewTab {
             user_context: user_context.clone(),
             name: target.new_context_name().cloned(),
@@ -680,6 +738,7 @@ impl BrowserTask {
             // https://html.spec.whatwg.org/multipage/webappapis.html#secure-contexts
             creator_secure_context: Some(initiator.secure_context),
             time_zone: source.and_then(|tab| self.tabs.time_zone(tab)),
+            initial_space,
         })?;
         let id = handle.id();
         self.tabs.mark_script_created(id);
@@ -957,6 +1016,7 @@ mod tests {
             grandchild,
             &url::Url::parse("https://child.example/").expect("url"),
             renderer::SandboxFlags::parse(Some("allow-scripts allow-popups")),
+            net::AddressSpace::Public,
         );
         let active = tabs.frame_sandbox(tab, grandchild).expect("grandchild");
         assert!(active.blocks_navigation(), "the parent flag survives");
@@ -1002,6 +1062,9 @@ mod tests {
         let main_site =
             crate::site::Site::for_url(&url::Url::parse("https://main.example/").expect("url"))
                 .expect("site");
+        let child_site =
+            crate::site::Site::for_url(&url::Url::parse("https://child.example/").expect("url"))
+                .expect("site");
         let child_claim =
             renderer::SerializedOrigin::parse("https://child.example").expect("origin");
 
@@ -1024,6 +1087,7 @@ mod tests {
             grandchild,
             &url::Url::parse("https://child.example/").expect("url"),
             renderer::SandboxFlags::empty(),
+            net::AddressSpace::Public,
         );
         assert!(
             tabs.authorize_origin(tab, &main_site, &child_claim)
@@ -1034,16 +1098,162 @@ mod tests {
             child,
             &url::Url::parse("https://child.example/").expect("url"),
             renderer::SandboxFlags::empty(),
+            net::AddressSpace::Public,
         );
         assert!(
             tabs.authorize_origin(tab, &main_site, &child_claim)
                 .is_some()
+        );
+        assert_eq!(
+            tabs.granted_sites(tab, &main_site),
+            std::collections::HashSet::from([main_site.clone(), child_site]),
+            "the event filter sees the committed child site"
         );
         assert!(tabs.remove_frame(tab, child));
         assert!(tabs.frame_sandbox(tab, grandchild).is_none());
         assert!(
             tabs.authorize_origin(tab, &main_site, &child_claim)
                 .is_none()
+        );
+        assert_eq!(
+            tabs.granted_sites(tab, &main_site),
+            std::collections::HashSet::from([main_site.clone()]),
+            "removing the subtree revokes the child site"
+        );
+    }
+
+    // https://wicg.github.io/private-network-access/#integration-with-fetch
+    #[tokio::test]
+    async fn a_public_document_dials_as_public_whatever_the_renderer_sends() {
+        let tabs = TabRegistry::new();
+        let tab = TabId::new(1);
+        tabs.add_fixture(tab);
+        let page = url::Url::parse("https://public.example/").expect("url");
+        tabs.commit_main_document(
+            tab,
+            &page,
+            crate::frames::MainSpace::Set(net::AddressSpace::Public),
+        );
+
+        assert_eq!(
+            crate::link::dial_initiator_space(&tabs, tab, &page.origin()),
+            net::AddressSpace::Public,
+            "a public document cannot be dialed as local, whatever the request claims"
+        );
+
+        tabs.commit_main_document(
+            tab,
+            &page,
+            crate::frames::MainSpace::Set(net::AddressSpace::Local),
+        );
+        assert_eq!(
+            crate::link::dial_initiator_space(&tabs, tab, &page.origin()),
+            net::AddressSpace::Local,
+            "the space the browser committed is the one the dial is stamped with"
+        );
+    }
+
+    // https://wicg.github.io/private-network-access/#integration-with-html
+    #[tokio::test]
+    async fn an_aborted_commit_restores_the_previous_main_document() {
+        let tabs = TabRegistry::new();
+        let tab = TabId::new(1);
+        tabs.add_fixture(tab);
+        let previous = url::Url::parse("http://intranet.test/").expect("url");
+        tabs.commit_main_document(
+            tab,
+            &previous,
+            crate::frames::MainSpace::Set(net::AddressSpace::Local),
+        );
+        let committed = tabs.main_document(tab);
+
+        let rejected = url::Url::parse("https://public.example/").expect("url");
+        tabs.commit_main_document(
+            tab,
+            &rejected,
+            crate::frames::MainSpace::Set(net::AddressSpace::Public),
+        );
+        assert_eq!(
+            crate::link::dial_initiator_space(&tabs, tab, &rejected.origin()),
+            net::AddressSpace::Public
+        );
+
+        tabs.restore_main_document(tab, committed.clone());
+        assert_eq!(
+            tabs.main_document(tab),
+            committed,
+            "an aborted commit restores the origin and the space together"
+        );
+        assert_eq!(
+            crate::link::dial_initiator_space(&tabs, tab, &previous.origin()),
+            net::AddressSpace::Local,
+            "the document that was never replaced keeps dialing as local"
+        );
+    }
+
+    // https://wicg.github.io/private-network-access/#integration-with-html
+    #[tokio::test]
+    async fn a_local_documents_space_is_inherited_and_a_commit_replaces_it() {
+        let tabs = TabRegistry::new();
+        let tab = TabId::new(1);
+        tabs.add_fixture(tab);
+        let local = url::Url::parse("http://intranet.test/").expect("url");
+        tabs.commit_main_document(
+            tab,
+            &local,
+            crate::frames::MainSpace::Set(net::AddressSpace::Local),
+        );
+
+        let frame = renderer::FrameId::new(2);
+        assert!(tabs.register_frame(
+            tab,
+            frame,
+            renderer::FrameId::MAIN,
+            renderer::FrameKind::Child,
+            renderer::SandboxFlags::empty(),
+        ));
+        assert_eq!(
+            tabs.address_space(tab, frame),
+            Some(net::AddressSpace::Local),
+            "an about:blank or srcdoc child inherits the space of the document that created it"
+        );
+
+        let public = url::Url::parse("https://public.example/").expect("url");
+        tabs.commit_child_frame(
+            tab,
+            frame,
+            &public,
+            renderer::SandboxFlags::empty(),
+            net::AddressSpace::Public,
+        );
+        assert_eq!(
+            tabs.address_space(tab, frame),
+            Some(net::AddressSpace::Public),
+            "a committed response replaces the inherited space"
+        );
+        assert_eq!(
+            crate::link::dial_initiator_space(&tabs, tab, &public.origin()),
+            net::AddressSpace::Public,
+            "the public child dials as public"
+        );
+        assert_eq!(
+            crate::link::dial_initiator_space(&tabs, tab, &local.origin()),
+            net::AddressSpace::Local,
+            "the document that loaded the child keeps its own space"
+        );
+
+        let grandchild = renderer::FrameId::new(3);
+        assert!(tabs.register_frame(
+            tab,
+            grandchild,
+            frame,
+            renderer::FrameKind::Child,
+            renderer::SandboxFlags::empty(),
+        ));
+        assert_eq!(
+            tabs.address_space(tab, grandchild),
+            Some(net::AddressSpace::Public),
+            "a local child inherits its parent, not the tab's main document"
         );
     }
 }

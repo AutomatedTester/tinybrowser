@@ -7,7 +7,6 @@ use std::time::Instant as WallClock;
 
 use tokio::sync::Notify;
 
-use blitz_traits::net::NetHandler;
 use net::cors::CrossOrigin;
 use url::Url;
 
@@ -172,7 +171,7 @@ pub(crate) struct HistoryUpdate {
     pub(crate) handling: crate::protocol::HistoryHandling,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) enum DialContext {
     JsFetch {
         id: JsFetchId,
@@ -182,6 +181,7 @@ pub(crate) enum DialContext {
     // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-single-module-script
     ModuleScript {
         job: ModuleJobId,
+        key: crate::js::modules::ModuleKey,
         delays_load: bool,
     },
     ClassicScript {
@@ -226,6 +226,13 @@ impl QueuedDial {
             ancestors: Vec::new(),
             integrity: None,
         }
+    }
+}
+
+// https://github.com/privacycg/CHIPS#computing-the-cookie-partition-key
+fn default_partition_key(request: &mut DialRequest, current: Option<String>) {
+    if request.partition_key.is_none() {
+        request.partition_key = current;
     }
 }
 
@@ -497,7 +504,7 @@ impl SubresourceBytes {
 
 // https://fetch.spec.whatwg.org/#concept-request-client
 struct BlitzRequest {
-    handler: crate::render::CountingHandler,
+    handler: crate::render::BlitzHandler,
     key: blitz_dom::ImageKey,
     referrer_policy: Option<blitz_traits::net::ReferrerPolicy>,
     node: Option<crate::dom::tree::NodeId>,
@@ -520,8 +527,10 @@ pub(crate) struct Document {
     #[cfg(test)]
     blitz_resolve_passes: u64,
     image_settle_rx: std::sync::mpsc::Receiver<blitz_dom::ImageSettlement>,
-    blitz_fetch_rx:
-        std::sync::mpsc::Receiver<(crate::render::BlitzFetch, crate::render::CountingHandler)>,
+    blitz_fetch_rx: tokio::sync::mpsc::UnboundedReceiver<(
+        crate::render::BlitzFetch,
+        crate::render::BlitzHandler,
+    )>,
     blitz_requests: HashMap<u64, BlitzRequest>,
     // https://drafts.csswg.org/css-fonts-4/#font-face-loading
     // https://html.spec.whatwg.org/multipage/semantics.html#the-link-element
@@ -621,9 +630,7 @@ pub(crate) struct Document {
 
 struct PendingModuleEval {
     element: crate::dom::tree::NodeId,
-    name: Url,
-    // https://html.spec.whatwg.org/multipage/scripting.html#execute-the-script-block
-    load_fired: bool,
+    key: crate::js::modules::ModuleKey,
 }
 
 enum DeferredModule {
@@ -632,7 +639,12 @@ enum DeferredModule {
     },
     Ready {
         element: crate::dom::tree::NodeId,
-        name: Url,
+        key: crate::js::modules::ModuleKey,
+    },
+    // https://html.spec.whatwg.org/multipage/webappapis.html#run-a-module-script
+    ErrorToRethrow {
+        element: crate::dom::tree::NodeId,
+        key: crate::js::modules::ModuleKey,
     },
     Blocked(crate::dom::tree::NodeId),
     Failed(crate::dom::tree::NodeId),
@@ -640,7 +652,9 @@ enum DeferredModule {
 
 enum DeferredScriptStep {
     Waiting,
-    Ready(Url),
+    Ready(crate::js::modules::ModuleKey),
+    // https://html.spec.whatwg.org/multipage/webappapis.html#concept-script-error-to-rethrow
+    ErrorToRethrow(crate::js::modules::ModuleKey),
     Failed,
     // https://html.spec.whatwg.org/multipage/scripting.html#execute-the-script-element — a parser-inserted script that is not a module (an external import map).
     Dynamic,
@@ -652,6 +666,7 @@ impl DeferredModule {
         match self {
             Self::Waiting { element }
             | Self::Ready { element, .. }
+            | Self::ErrorToRethrow { element, .. }
             | Self::Blocked(element)
             | Self::Failed(element) => *element,
         }
@@ -814,7 +829,7 @@ impl Document {
             .set_task_sink(document_task_sink(tasks.clone(), toggles.clone()));
         let new_frames: Rc<RefCell<Vec<CreatedFrame>>> = Rc::new(RefCell::new(Vec::new()));
         world.borrow_mut().set_frame_host(frame_host(&new_frames));
-        let (blitz_tx, blitz_rx) = std::sync::mpsc::channel();
+        let (blitz_tx, blitz_rx) = tokio::sync::mpsc::unbounded_channel();
         let (settle_tx, settle_rx) = std::sync::mpsc::channel();
         let observations_pending = Rc::clone(&world.borrow().observations_pending);
         let net_provider =
@@ -1278,7 +1293,8 @@ impl Document {
     // https://w3c.github.io/webappsec-upgrade-insecure-requests/#upgrade-request
     fn queue_dial(&mut self, mut dial: QueuedDial) {
         // https://github.com/privacycg/CHIPS#computing-the-cookie-partition-key
-        dial.req.partition_key = self.world.borrow().partition_key();
+        let current = self.world.borrow().partition_key();
+        default_partition_key(&mut dial.req, current);
         if self
             .world
             .borrow()
@@ -2062,11 +2078,7 @@ impl Document {
             .content_type
             .as_deref()
             .and_then(crate::sniff::extract_mime_type)
-            .is_some_and(|mime| {
-                mime.split(';')
-                    .next()
-                    .is_some_and(|essence| essence.trim_ascii().eq_ignore_ascii_case("text/html"))
-            })
+            .is_some_and(|mime| mime.essence() == "text/html")
             // https://mimesniff.spec.whatwg.org/#xml-mime-type
             && self
                 .response
@@ -2079,7 +2091,7 @@ impl Document {
     // https://html.spec.whatwg.org/multipage/parsing.html#creating-and-inserting-nodes
     fn start_streaming_parser(&mut self) {
         let mut parsed = Parsed::empty_html(self.blitz_config());
-        parsed.character_set = "UTF-8";
+        parsed.character_set = encoding_rs::UTF_8;
         if let Some(header) = self.response.content_type.as_deref() {
             parsed.content_type = crate::xml::document_content_type(header);
         }
@@ -2186,7 +2198,7 @@ impl Document {
         self.csp.set_reporting_endpoints(endpoints);
     }
 
-    fn set_character_set(&mut self, encoding: &'static str) {
+    fn set_character_set(&mut self, encoding: &'static encoding_rs::Encoding) {
         self.response.character_set = encoding;
         let world = self.world.borrow();
         if let Some(mut parsed) = world.main_document_mut() {
@@ -2200,7 +2212,7 @@ impl Document {
             return;
         };
         let text = decoder.push(bytes);
-        if let Some(encoding) = decoder.encoding_name() {
+        if let Some(encoding) = decoder.encoding() {
             self.set_character_set(encoding);
         }
         self.write_text(&text);
@@ -2549,7 +2561,8 @@ impl Document {
         }
         self.pending_frame_loads.clear();
         for (_, request) in self.blitz_requests.drain() {
-            Box::new(request.handler)
+            request
+                .handler
                 .bytes(String::new(), blitz_traits::net::Bytes::from(Vec::new()));
         }
         while self.blitz_fetch_rx.try_recv().is_ok() {}
@@ -2933,11 +2946,7 @@ impl Document {
                 .content_type
                 .as_deref()
                 .and_then(crate::sniff::extract_mime_type)
-                .is_some_and(|mime| {
-                    mime.split(';').next().is_some_and(|essence| {
-                        essence.trim_ascii().eq_ignore_ascii_case("text/plain")
-                    })
-                });
+                .is_some_and(|mime| mime.essence() == "text/plain");
             let markup = if plain {
                 let escaped = buffer
                     .replace('&', "&amp;")
@@ -3586,8 +3595,8 @@ impl Document {
             DialContext::JsFetch { id, realm } => {
                 self.finish_js_fetch_dial(id, realm, redirected, &req.url, outcome);
             }
-            DialContext::ModuleScript { job, .. } => {
-                self.finish_module_fetch(job, &req.url, outcome, integrity.as_deref());
+            DialContext::ModuleScript { job, key, .. } => {
+                self.finish_module_fetch(job, &key, outcome, integrity.as_deref());
             }
             DialContext::ClassicScript { element, run } => {
                 self.finish_classic_script_dial(
@@ -3747,6 +3756,7 @@ impl Document {
             url.clone(),
             outcome.content_type.clone(),
             &outcome.headers,
+            outcome.address_space,
         );
         let policy = &head.source.policy().csp;
         self.set_reporting_endpoints(head.source.reporting_endpoints());
@@ -3846,21 +3856,21 @@ impl Document {
             return;
         }
         self.blitz_response_pending = true;
-        Box::new(request.handler).response(
+        request.handler.response(
             outcome.final_url.to_string(),
             blitz_traits::net::Bytes::from(body.unwrap_or_default().to_vec()),
             blitz_traits::net::ResponseInfo { origin_clean },
         );
     }
 
-    pub(in crate::document) fn fail_dial(&mut self, fail: DialContext) {
+    pub(in crate::document) fn fail_dial(&mut self, fail: &DialContext) {
         self.record_event(RendererEvent::FetchFailed);
         match fail {
             DialContext::JsFetch { id, realm } => {
-                self.settle_js_fetch(id, realm, None);
+                self.settle_js_fetch(*id, *realm, None);
             }
             DialContext::ModuleScript { job, .. } => {
-                self.fail_module_job(job, crate::js::modules::DynamicImportError::Fetch);
+                self.fail_module_job(*job, &crate::js::modules::ModuleError::Fetch);
             }
             DialContext::ClassicScript { element, run } => {
                 let unblocks_parser = self
@@ -3869,7 +3879,7 @@ impl Document {
                     .doc()
                     .state
                     .pending_blocking_script
-                    .is_none_or(|waiting| waiting == element);
+                    .is_none_or(|waiting| waiting == *element);
                 if unblocks_parser {
                     self.world.borrow().doc_mut().state.pending_blocking_script = None;
                 }
@@ -3880,7 +3890,7 @@ impl Document {
                             .doc_mut()
                             .state
                             .classic_script_results
-                            .insert(element, crate::js::world::ClassicScriptResult::Failed);
+                            .insert(*element, crate::js::world::ClassicScriptResult::Failed);
                         self.finish_deferred_document_end();
                     }
                     crate::js::world::ScriptRunMode::InOrder => {
@@ -3889,11 +3899,11 @@ impl Document {
                             .doc_mut()
                             .state
                             .classic_script_results
-                            .insert(element, crate::js::world::ClassicScriptResult::Failed);
+                            .insert(*element, crate::js::world::ClassicScriptResult::Failed);
                         self.run_in_order_scripts();
                     }
                     crate::js::world::ScriptRunMode::WhenReady => {
-                        self.fire_js(|js| js.fire_node_error(element));
+                        self.fire_js(|js| js.fire_node_error(*element));
                         if unblocks_parser {
                             self.resume_unblocked_parser();
                         }
@@ -3902,7 +3912,7 @@ impl Document {
             }
             DialContext::FrameLoad { .. } | DialContext::CspReport => {}
             DialContext::BlitzResource { id, .. } => {
-                if let Some(request) = self.blitz_requests.remove(&id) {
+                if let Some(request) = self.blitz_requests.remove(id) {
                     self.fail_blitz_request(request);
                 }
             }
@@ -3956,7 +3966,7 @@ impl Document {
         // https://drafts.csswg.org/web-animations-1/#update-animations-and-send-events — this resolve only queues the events it creates; `update_animations_and_send_events` is the one dispatcher.
         self.note_linked_stylesheets();
         self.drain_image_settlements();
-        let settled: Vec<(u64, Vec<usize>, bool)> = {
+        let settled: Vec<(u64, bool)> = {
             let world = self.world.borrow();
             let Some(mut parsed) = world.main_document_mut() else {
                 return;
@@ -3971,14 +3981,14 @@ impl Document {
                         event.status,
                         blitz_dom::font_face_events::FontFaceLoadStatus::Loaded
                     );
-                    (event.sheet, event.path, loaded)
+                    (event.id.0, loaded)
                 })
                 .collect()
         };
         if !settled.is_empty() {
             let apply = |js: &crate::js::JsRealm| {
-                for (sheet, path, loaded) in &settled {
-                    js.font_face_settled(*sheet, path.clone(), *loaded)?;
+                for (id, loaded) in &settled {
+                    js.font_face_settled(*id, *loaded)?;
                 }
                 Ok(())
             };
@@ -4100,7 +4110,10 @@ impl Document {
                 inputs,
                 crate::document::modules::ModuleContinuation::Preload { element },
                 Some(element),
-                crate::document::modules::ModuleRoot::External(url),
+                crate::document::modules::ModuleRoot::External(crate::js::modules::ModuleKey::new(
+                    url,
+                    crate::js::modules::ModuleType::JavaScript,
+                )),
                 false,
             );
         }
@@ -4209,10 +4222,11 @@ impl Document {
         self.dom_content_loaded_fired = true;
         // https://html.spec.whatwg.org/multipage/parsing.html#the-end
         self.fire_js(crate::js::JsRealm::fire_dom_content_loaded);
+        // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-open-steps — apply the open reset before deciding whether this run still owns the document; otherwise the reset lands after the reopened document's end steps and readiness stays "loading" forever.
+        self.adopt_js_work();
         if self.world.borrow().main_ready_state() != ReadyState::Interactive {
             return;
         }
-        self.adopt_js_work();
         self.record_event(RendererEvent::Browser(BrowserEvent::DomContentLoaded));
         // https://html.spec.whatwg.org/multipage/parsing.html#delay-the-load-event
         self.adopt_pending_frames();
@@ -4268,13 +4282,31 @@ impl Document {
                         self.queue_dynamic_script(element, run, None);
                         continue;
                     }
-                    DeferredScriptStep::Ready(name) => {
+                    DeferredScriptStep::Ready(key) => {
                         self.deferred_modules
                             .retain(|module| module.element() != element);
                         self.pop_deferred_parser_script();
                         if self.element_in_document(element) {
-                            self.eval_deferred_module(element, &name);
+                            self.eval_deferred_module(element, &key);
                         }
+                        continue;
+                    }
+                    DeferredScriptStep::ErrorToRethrow(key) => {
+                        self.deferred_modules
+                            .retain(|module| module.element() != element);
+                        self.pop_deferred_parser_script();
+                        if self.element_in_document(element) {
+                            self.record_event(RendererEvent::ScriptFailed);
+                            self.report_module_error(&key);
+                            // https://html.spec.whatwg.org/multipage/scripting.html#execute-the-script-block
+                            if self.module_script_from_external_file(element) {
+                                self.tasks.push(
+                                    crate::task_queue::TaskSource::DomManipulation,
+                                    crate::document::Task::NodeLoad(element),
+                                );
+                            }
+                        }
+                        self.adopt_js_work();
                         continue;
                     }
                     DeferredScriptStep::Failed => {
@@ -4359,7 +4391,10 @@ impl Document {
         {
             None => DeferredScriptStep::Skip,
             Some(DeferredModule::Waiting { .. }) => DeferredScriptStep::Waiting,
-            Some(DeferredModule::Ready { name, .. }) => DeferredScriptStep::Ready(name.clone()),
+            Some(DeferredModule::Ready { key, .. }) => DeferredScriptStep::Ready(key.clone()),
+            Some(DeferredModule::ErrorToRethrow { key, .. }) => {
+                DeferredScriptStep::ErrorToRethrow(key.clone())
+            }
             Some(DeferredModule::Blocked(_) | DeferredModule::Failed(_)) => {
                 DeferredScriptStep::Failed
             }
@@ -4567,7 +4602,10 @@ impl Document {
                         inputs,
                         ModuleContinuation::Deferred { element },
                         Some(element),
-                        ModuleRoot::External(url),
+                        ModuleRoot::External(crate::js::modules::ModuleKey::new(
+                            url,
+                            crate::js::modules::ModuleType::JavaScript,
+                        )),
                         true,
                     );
                 }
@@ -4576,18 +4614,30 @@ impl Document {
         }
     }
 
+    // https://html.spec.whatwg.org/multipage/webappapis.html#report-an-exception
+    fn report_module_error(&mut self, key: &crate::js::modules::ModuleKey) {
+        let realm = self.world.borrow().realm_id();
+        if let Some(js) = self.realm_js(realm) {
+            js.report_module_error(key);
+        }
+    }
+
     // https://html.spec.whatwg.org/multipage/webappapis.html#run-a-module-script
-    fn eval_deferred_module(&mut self, element: crate::dom::tree::NodeId, name: &Url) {
+    fn eval_deferred_module(
+        &mut self,
+        element: crate::dom::tree::NodeId,
+        key: &crate::js::modules::ModuleKey,
+    ) {
         let external = self.module_script_from_external_file(element);
-        match self.with_neutralized_document(element, |this| this.eval_module_script(element, name))
+        match self.with_neutralized_document(element, |this| this.eval_module_script(element, key))
         {
             // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-the-descendants-of-and-link-a-module-script
             Err(crate::js::ModuleEvalError::Link) => {
                 self.record_event(RendererEvent::ScriptFailed);
-                self.tasks.push(
-                    crate::task_queue::TaskSource::DomManipulation,
-                    crate::document::Task::NodeError(element),
-                );
+                // https://html.spec.whatwg.org/multipage/scripting.html#execute-the-script-block
+                if external {
+                    self.fire_js(|js| js.fire_node_load(element));
+                }
             }
             Err(crate::js::ModuleEvalError::Runtime) => {
                 self.record_event(RendererEvent::ScriptFailed);
@@ -4609,8 +4659,7 @@ impl Document {
                 }
                 self.pending_module_evals.push(PendingModuleEval {
                     element,
-                    name: name.clone(),
-                    load_fired: external,
+                    key: key.clone(),
                 });
             }
         }
@@ -4624,18 +4673,9 @@ impl Document {
         }
         let pending = std::mem::take(&mut self.pending_module_evals);
         for eval in pending {
-            match self.eval_module_script(eval.element, &eval.name) {
-                Err(crate::js::ModuleEvalError::Link) => {
-                    self.record_event(RendererEvent::ScriptFailed);
-                    if !eval.load_fired {
-                        self.tasks.push(
-                            crate::task_queue::TaskSource::DomManipulation,
-                            crate::document::Task::NodeError(eval.element),
-                        );
-                    }
-                }
+            match self.eval_module_script(eval.element, &eval.key) {
                 // https://html.spec.whatwg.org/multipage/scripting.html#execute-the-script-block — the load event already fired when evaluation started.
-                Err(crate::js::ModuleEvalError::Runtime) => {
+                Err(crate::js::ModuleEvalError::Link | crate::js::ModuleEvalError::Runtime) => {
                     self.record_event(RendererEvent::ScriptFailed);
                 }
                 Ok(()) => {}
@@ -4808,7 +4848,7 @@ impl Document {
                     .map(<[u8]>::to_vec)
             {
                 self.blitz_response_pending = true;
-                Box::new(handler).bytes(
+                handler.bytes(
                     incoming.url.to_string(),
                     blitz_traits::net::Bytes::from(cached),
                 );
@@ -4884,7 +4924,7 @@ impl Document {
             ..
         } = request;
         self.blitz_response_pending = true;
-        Box::new(handler).bytes(String::new(), blitz_traits::net::Bytes::new());
+        handler.bytes(String::new(), blitz_traits::net::Bytes::new());
         if !destination.is_some_and(crate::csp::Destination::is_image)
             && let Some(node) = node
         {
@@ -5150,6 +5190,40 @@ mod tests {
     use crate::protocol::{FrameId, Mount, ResponseHead, TabState};
     use crate::test_services::NullServices;
     use std::sync::Arc;
+    use url::Url;
+
+    // https://github.com/privacycg/CHIPS#computing-the-cookie-partition-key
+    #[test]
+    fn a_precomputed_partition_key_survives_the_dial_queue() {
+        let url = Url::parse("https://target.example/").expect("url");
+        let origin = Url::parse("https://outgoing.example/")
+            .expect("url")
+            .origin();
+        let mut request = crate::protocol::DialRequest::new(
+            crate::protocol::RequestPolicy::FrameLoad,
+            &url,
+            &origin,
+        );
+        request.partition_key = Some("https://target.example".to_owned());
+        super::default_partition_key(&mut request, Some("https://outgoing.example".to_owned()));
+        assert_eq!(
+            request.partition_key.as_deref(),
+            Some("https://target.example"),
+            "the engine's top-level key is not overwritten by the outgoing document"
+        );
+
+        let mut nested = crate::protocol::DialRequest::new(
+            crate::protocol::RequestPolicy::FrameLoad,
+            &url,
+            &origin,
+        );
+        super::default_partition_key(&mut nested, Some("https://outgoing.example".to_owned()));
+        assert_eq!(
+            nested.partition_key.as_deref(),
+            Some("https://outgoing.example"),
+            "a request without a key inherits the document's partition"
+        );
+    }
 
     #[test]
     fn a_console_flood_past_the_event_cap_keeps_the_load_event() {
@@ -5606,6 +5680,220 @@ mod tests {
         );
     }
 
+    // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-open-steps
+    #[test]
+    fn document_open_in_dom_content_loaded_completes_the_reopened_document() {
+        let mut engine = Engine::new(
+            Arc::new(NullServices::default()),
+            Arc::new(crate::js::Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+        );
+        let body = "<!doctype html><script>\
+             window.__runs = 0;\
+             addEventListener('DOMContentLoaded', function () {\
+                 window.__runs += 1;\
+                 if (window.__runs === 1) {\
+                     document.open();\
+                     document.close();\
+                 }\
+             });\
+             </script><p>body</p>";
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &Mount {
+                    head: ResponseHead::local(
+                        "https://example.test/open".parse().expect("URL"),
+                        Some("text/html".into()),
+                        None,
+                    ),
+                    tab: TabState::default(),
+                    body: body.as_bytes().to_vec(),
+                },
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        assert_eq!(
+            engine
+                .eval_in(FrameId::MAIN, "window.__runs")
+                .expect("runs"),
+            "1",
+            "document.open() must erase the window listener, so the reopened document's DOMContentLoaded does not re-run it"
+        );
+        assert_eq!(
+            engine
+                .eval_in(FrameId::MAIN, "document.readyState")
+                .expect("readyState"),
+            "complete",
+            "the reopened document must run its end steps instead of staying at loading"
+        );
+        let events = engine.take_browser_events().expect("events");
+        assert!(
+            events.iter().any(|(_, event)| *event == BrowserEvent::Load),
+            "the reopened document must fire load: {events:?}"
+        );
+    }
+
+    // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-open-steps
+    #[test]
+    fn document_open_erases_the_associated_window_listeners_and_handlers() {
+        let mut engine = Engine::new(
+            Arc::new(NullServices::default()),
+            Arc::new(crate::js::Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+        );
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &Mount {
+                    head: ResponseHead::local(
+                        "https://example.test/listeners".parse().expect("URL"),
+                        Some("text/html".into()),
+                        None,
+                    ),
+                    tab: TabState::default(),
+                    body: b"<!doctype html><body>body</body>".to_vec(),
+                },
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        let result = engine
+            .eval_in(
+                FrameId::MAIN,
+                "window.__hits = 0;\
+                 window.addEventListener('focus', function () { window.__hits += 1; });\
+                 window.onunload = function () { window.__hits += 10; };\
+                 document.open();\
+                 window.dispatchEvent(new Event('focus'));\
+                 document.close();\
+                 String(window.__hits) + ':' + String(window.onunload)",
+            )
+            .expect("open erases window targets");
+        assert_eq!(result, "0:null");
+    }
+
+    // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-open-steps
+    #[test]
+    fn document_open_keeps_window_listeners_for_a_windowless_document() {
+        let mut engine = Engine::new(
+            Arc::new(NullServices::default()),
+            Arc::new(crate::js::Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+        );
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &Mount {
+                    head: ResponseHead::local(
+                        "https://example.test/windowless".parse().expect("URL"),
+                        Some("text/html".into()),
+                        None,
+                    ),
+                    tab: TabState::default(),
+                    body: b"<!doctype html><body>body</body>".to_vec(),
+                },
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        let result = engine
+            .eval_in(
+                FrameId::MAIN,
+                "window.__hits = 0;\
+                 window.addEventListener('focus', function () { window.__hits += 1; });\
+                 const other = document.implementation.createHTMLDocument('');\
+                 other.open();\
+                 window.dispatchEvent(new Event('focus'));\
+                 String(window.__hits)",
+            )
+            .expect("a windowless document open must keep window listeners");
+        assert_eq!(result, "1");
+    }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#concept-script-error-to-rethrow
+    #[test]
+    fn repeated_dynamic_import_of_a_parse_error_rejects_with_the_same_object() {
+        let mut engine = Engine::new(
+            Arc::new(NullServices::default()),
+            Arc::new(crate::js::Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+        );
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &Mount {
+                    head: ResponseHead::local(
+                        "https://example.test/modules".parse().expect("URL"),
+                        Some("text/html".into()),
+                        None,
+                    ),
+                    tab: TabState::default(),
+                    body: b"<!doctype html><script>\
+                        window.__result = 'pending';\
+                        const first = import('data:text/javascript,}').catch(e => e);\
+                        const second = import('data:text/javascript,}').catch(e => e);\
+                        Promise.all([first, second]).then(([a, b]) => {\
+                            window.__result = (a === b) + ':' + (a instanceof SyntaxError) + ':' + a.name;\
+                        });\
+                    </script>"
+                        .to_vec(),
+                },
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        assert_eq!(
+            engine
+                .eval_in(FrameId::MAIN, "window.__result")
+                .expect("result"),
+            "true:true:SyntaxError",
+            "the module map must keep the parse error object and reject every import() with it"
+        );
+    }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#concept-script-error-to-rethrow
+    #[test]
+    fn repeated_dynamic_import_of_a_bad_dependency_specifier_rejects_with_the_same_object() {
+        let mut engine = Engine::new(
+            Arc::new(NullServices::default()),
+            Arc::new(crate::js::Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+        );
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &Mount {
+                    head: ResponseHead::local(
+                        "https://example.test/modules".parse().expect("URL"),
+                        Some("text/html".into()),
+                        None,
+                    ),
+                    tab: TabState::default(),
+                    body: b"<!doctype html><script>\
+                        window.__result = 'pending';\
+                        const first = import('data:text/javascript,import%20%22x%22').catch(e => e);\
+                        const second = import('data:text/javascript,import%20%22x%22').catch(e => e);\
+                        Promise.all([first, second]).then(([a, b]) => {\
+                            window.__result = (a === b) + ':' + (a instanceof TypeError) + ':' + a.name;\
+                        });\
+                    </script>"
+                        .to_vec(),
+                },
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        assert_eq!(
+            engine
+                .eval_in(FrameId::MAIN, "window.__result")
+                .expect("result"),
+            "true:true:TypeError",
+            "a dependency specifier that cannot resolve must reject every import() with the stored resolution error"
+        );
+    }
+
     #[test]
     fn streaming_inline_script_sees_decoded_character_set() {
         let mut engine = Engine::new(
@@ -5687,5 +5975,486 @@ mod tests {
             .eval_in(FrameId::MAIN, "window.__ok")
             .expect("eval later module");
         assert_eq!(ok, "1");
+    }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#concept-script-error-to-rethrow
+    #[test]
+    fn module_script_parse_errors_report_to_window_and_fire_load() {
+        let mut engine = Engine::new(
+            Arc::new(NullServices::default()),
+            Arc::new(crate::js::Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+        );
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &Mount {
+                    head: ResponseHead::local(
+                        "https://example.test/modules".parse().expect("URL"),
+                        Some("text/html".into()),
+                        None,
+                    ),
+                    tab: TabState::default(),
+                    body: br#"<!doctype html>
+                        <script>
+                        window.__errors = [];
+                        window.__elementErrors = 0;
+                        window.__loads = 0;
+                        window.addEventListener('error', event => __errors.push(event.error));
+                        </script>
+                        <script type="module" src="data:text/javascript,(" onerror="__elementErrors++" onload="__loads++"></script>
+                        <script type="module" src="data:text/javascript,(" onerror="__elementErrors++" onload="__loads++"></script>"#
+                        .to_vec(),
+                },
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        let result = engine
+            .eval_in(
+                FrameId::MAIN,
+                "[__errors.length, __errors[0] === __errors[1], __errors[0] instanceof SyntaxError, __elementErrors, __loads].join(':')",
+            )
+            .expect("module parse error report");
+        assert_eq!(
+            result, "2:true:true:0:2",
+            "a parse error must reject with the stored error and report it to the global, not fire the element error"
+        );
+    }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#concept-script-error-to-rethrow
+    #[test]
+    fn dynamic_module_script_parse_error_reports_to_window_and_fires_load() {
+        let mut engine = Engine::new(
+            Arc::new(NullServices::default()),
+            Arc::new(crate::js::Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+        );
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &Mount {
+                    head: ResponseHead::local(
+                        "https://example.test/modules".parse().expect("URL"),
+                        Some("text/html".into()),
+                        None,
+                    ),
+                    tab: TabState::default(),
+                    body: br"<!doctype html>
+                        <script>
+                        window.__errors = [];
+                        window.__elementErrors = 0;
+                        window.__loads = 0;
+                        window.addEventListener('error', event => __errors.push(event.error));
+                        const script = document.createElement('script');
+                        script.type = 'module';
+                        script.src = 'data:text/javascript,(';
+                        script.onerror = () => __elementErrors++;
+                        script.onload = () => __loads++;
+                        document.head.appendChild(script);
+                        </script>"
+                        .to_vec(),
+                },
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        let result = engine
+            .eval_in(
+                FrameId::MAIN,
+                "[__errors.length, __errors[0] instanceof SyntaxError, __elementErrors, __loads].join(':')",
+            )
+            .expect("async module parse error report");
+        assert_eq!(
+            result, "1:true:0:1",
+            "an async module script parse error must report to the global and fire load, not fire the element error"
+        );
+    }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#report-an-exception
+    #[test]
+    fn module_link_errors_report_to_window_and_fire_load() {
+        let mut engine = Engine::new(
+            Arc::new(NullServices::default()),
+            Arc::new(crate::js::Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+        );
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &Mount {
+                    head: ResponseHead::local(
+                        "https://example.test/modules".parse().expect("URL"),
+                        Some("text/html".into()),
+                        None,
+                    ),
+                    tab: TabState::default(),
+                    body: br#"<!doctype html>
+                        <script>
+                        window.__errors = [];
+                        window.__elementErrors = 0;
+                        window.__loads = 0;
+                        window.addEventListener('error', event => __errors.push(event.error));
+                        </script>
+                        <script type="module" src="data:text/javascript,import%20%7Bmissing%7D%20from%20%22data:text/javascript,export%20const%20x%3D1%22" onerror="__elementErrors++" onload="__loads++"></script>"#
+                        .to_vec(),
+                },
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        let result = engine
+            .eval_in(
+                FrameId::MAIN,
+                "[__errors.length, __errors[0] instanceof SyntaxError, __elementErrors, __loads].join(':')",
+            )
+            .expect("module link error report");
+        assert_eq!(
+            result, "1:true:0:1",
+            "a link error must report to the global and fire load, not fire the element error"
+        );
+    }
+
+    // https://w3c.github.io/webappsec-csp/#should-block-request
+    #[test]
+    fn csp_blocks_a_data_module_import() {
+        let mut engine = Engine::new(
+            Arc::new(NullServices::default()),
+            Arc::new(crate::js::Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+        );
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &Mount {
+                    head: ResponseHead::local(
+                        "https://example.test/csp".parse().expect("URL"),
+                        Some("text/html".into()),
+                        None,
+                    ),
+                    tab: TabState::default(),
+                    body: br#"<!doctype html>
+                        <meta http-equiv="content-security-policy" content="script-src 'unsafe-inline'">
+                        <script>
+                        window.__outcome = 'pending';
+                        import('data:text/javascript,window.__loaded = 1').then(
+                            () => { __outcome = 'loaded'; },
+                            error => { __outcome = error.name; });
+                        </script>"#
+                        .to_vec(),
+                },
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        let result = engine
+            .eval_in(
+                FrameId::MAIN,
+                "[__outcome, typeof window.__loaded].join(':')",
+            )
+            .expect("csp module import");
+        assert_eq!(
+            result, "TypeError:undefined",
+            "a data: module import must pass the same CSP check as an http module import"
+        );
+    }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#creating-a-json-module-script
+    #[test]
+    fn json_module_import_exposes_the_parsed_default_export() {
+        let mut engine = Engine::new(
+            Arc::new(NullServices::default()),
+            Arc::new(crate::js::Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+        );
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &Mount {
+                    head: ResponseHead::local(
+                        "https://example.test/modules".parse().expect("URL"),
+                        Some("text/html".into()),
+                        None,
+                    ),
+                    tab: TabState::default(),
+                    body: b"<!doctype html><script>\
+                        window.__result = 'pending';\
+                        import('data:application/json,%7B%22a%22%3A%5B1%2C2%5D%7D', { with: { type: 'json' } })\
+                            .then(module => { window.__result = module.default.a.join(','); },\
+                                  error => { window.__result = error.name; });\
+                    </script>"
+                        .to_vec(),
+                },
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        assert_eq!(
+            engine
+                .eval_in(FrameId::MAIN, "window.__result")
+                .expect("result"),
+            "1,2",
+            "a JSON module's default export is the parsed JSON value"
+        );
+    }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#creating-a-json-module-script
+    #[test]
+    fn json_modules_are_utf8_decoded_and_strip_a_utf8_bom() {
+        let mut engine = Engine::new(
+            Arc::new(NullServices::default()),
+            Arc::new(crate::js::Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+        );
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &Mount {
+                    head: ResponseHead::local(
+                        "https://example.test/modules".parse().expect("URL"),
+                        Some("text/html".into()),
+                        None,
+                    ),
+                    tab: TabState::default(),
+                    body: b"<!doctype html><script>\
+                        window.__result = 'pending';\
+                        (async () => {\
+                            let bom = 'pending';\
+                            let utf16 = 'pending';\
+                            try {\
+                                bom = (await import('data:application/json;charset=utf-8,%EF%BB%BF%7B%22a%22%3A1%7D', { with: { type: 'json' } })).default.a;\
+                            } catch (error) { bom = error.name; }\
+                            try {\
+                                await import('data:application/json,%FF%FE%7B%7D', { with: { type: 'json' } });\
+                                utf16 = 'resolved';\
+                            } catch (error) { utf16 = error.name; }\
+                            window.__result = bom + ':' + utf16;\
+                        })();\
+                    </script>"
+                        .to_vec(),
+                },
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        assert_eq!(
+            engine
+                .eval_in(FrameId::MAIN, "window.__result")
+                .expect("result"),
+            "1:SyntaxError",
+            "a JSON module decodes as UTF-8 regardless of the charset parameter and strips a UTF-8 BOM; UTF-16 is a parse error"
+        );
+    }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-single-module-script
+    #[test]
+    fn a_module_script_element_rejects_a_non_javascript_mime_type() {
+        let mut engine = Engine::new(
+            Arc::new(NullServices::default()),
+            Arc::new(crate::js::Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+        );
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &Mount {
+                    head: ResponseHead::local(
+                        "https://example.test/modules".parse().expect("URL"),
+                        Some("text/html".into()),
+                        None,
+                    ),
+                    tab: TabState::default(),
+                    body: br#"<!doctype html>
+                        <script>window.__events = [];</script>
+                        <script type="module" src="data:application/json,%7B%7D"
+                                onload="__events.push('load')" onerror="__events.push('error')"></script>"#
+                        .to_vec(),
+                },
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        assert_eq!(
+            engine
+                .eval_in(FrameId::MAIN, "window.__events.join(',')")
+                .expect("events"),
+            "error",
+            "a module script element whose response is not a JavaScript MIME type must fire error, not load"
+        );
+    }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#module-type-from-module-request
+    #[test]
+    fn static_json_module_import_uses_the_type_attribute() {
+        let mut engine = Engine::new(
+            Arc::new(NullServices::default()),
+            Arc::new(crate::js::Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+        );
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &Mount {
+                    head: ResponseHead::local(
+                        "https://example.test/modules".parse().expect("URL"),
+                        Some("text/html".into()),
+                        None,
+                    ),
+                    tab: TabState::default(),
+                    body: br#"<!doctype html>
+                        <script type="module">
+                        import data from 'data:application/json,%7B%22a%22%3A3%7D' with { type: 'json' };
+                        window.__result = data.a;
+                        </script>"#
+                        .to_vec(),
+                },
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        assert_eq!(
+            engine
+                .eval_in(FrameId::MAIN, "window.__result")
+                .expect("result"),
+            "3",
+            "a static import with a type attribute must fetch the dependency as a JSON module"
+        );
+    }
+
+    // https://w3c.github.io/webappsec-csp/#effective-directive-for-a-request
+    fn static_json_module_import_under(csp: &str) -> String {
+        let mut engine = Engine::new(
+            Arc::new(NullServices::default()),
+            Arc::new(crate::js::Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+        );
+        let body = format!(
+            "<!doctype html>\
+             <meta http-equiv=\"content-security-policy\" content=\"{csp}\">\
+             <script type=\"module\">\
+             import data from 'data:application/json,%7B%22a%22%3A3%7D' with {{ type: 'json' }};\
+             window.__result = data.a;\
+             </script>"
+        );
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &Mount {
+                    head: ResponseHead::local(
+                        "https://example.test/modules".parse().expect("URL"),
+                        Some("text/html".into()),
+                        None,
+                    ),
+                    tab: TabState::default(),
+                    body: body.into_bytes(),
+                },
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        engine
+            .eval_in(FrameId::MAIN, "window.__result ?? 'blocked'")
+            .expect("result")
+    }
+
+    // https://w3c.github.io/webappsec-csp/#effective-directive-for-a-request
+    #[test]
+    fn a_static_json_module_import_is_governed_by_connect_src() {
+        assert_eq!(
+            static_json_module_import_under("script-src 'unsafe-inline'; connect-src data:"),
+            "3",
+            "connect-src must allow a static JSON module fetch"
+        );
+        assert_eq!(
+            static_json_module_import_under("script-src 'unsafe-inline' data:; connect-src 'none'"),
+            "blocked",
+            "a static JSON module fetch is connect-src's, so a data: script-src-elem must not allow it"
+        );
+    }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#module-map
+    #[test]
+    fn the_same_url_is_a_distinct_module_for_each_type() {
+        let mut engine = Engine::new(
+            Arc::new(NullServices::default()),
+            Arc::new(crate::js::Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+        );
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &Mount {
+                    head: ResponseHead::local(
+                        "https://example.test/modules".parse().expect("URL"),
+                        Some("text/html".into()),
+                        None,
+                    ),
+                    tab: TabState::default(),
+                    body: b"<!doctype html><script>\
+                        window.__result = 'pending';\
+                        (async () => {\
+                            const json = await import('data:application/json,0', { with: { type: 'json' } });\
+                            try {\
+                                await import('data:application/json,0');\
+                                window.__result = json.default + ':resolved';\
+                            } catch (error) {\
+                                window.__result = json.default + ':' + error.name;\
+                            }\
+                        })();\
+                    </script>"
+                        .to_vec(),
+                },
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        assert_eq!(
+            engine
+                .eval_in(FrameId::MAIN, "window.__result")
+                .expect("result"),
+            "0:TypeError",
+            "the module map is keyed by URL and type, so the same URL fetched as JSON must not stand in for the JavaScript module"
+        );
+    }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#concept-script-error-to-rethrow
+    #[test]
+    fn json_module_parse_errors_reject_every_import_with_the_stored_error() {
+        let mut engine = Engine::new(
+            Arc::new(NullServices::default()),
+            Arc::new(crate::js::Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+        );
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &Mount {
+                    head: ResponseHead::local(
+                        "https://example.test/modules".parse().expect("URL"),
+                        Some("text/html".into()),
+                        None,
+                    ),
+                    tab: TabState::default(),
+                    body: b"<!doctype html><script>\
+                        window.__result = 'pending';\
+                        const first = import('data:application/json,%7B', { with: { type: 'json' } }).catch(e => e);\
+                        const second = import('data:application/json,%7B', { with: { type: 'json' } }).catch(e => e);\
+                        Promise.all([first, second]).then(([a, b]) => {\
+                            window.__result = (a === b) + ':' + (a instanceof SyntaxError);\
+                        });\
+                    </script>"
+                        .to_vec(),
+                },
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        assert_eq!(
+            engine
+                .eval_in(FrameId::MAIN, "window.__result")
+                .expect("result"),
+            "true:true",
+            "a JSON parse failure is the module script's error to rethrow, stored once for repeated imports"
+        );
     }
 }

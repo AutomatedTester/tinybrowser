@@ -12,25 +12,35 @@ fn document_url(origin: &url::Origin) -> Url {
 }
 
 // https://w3c.github.io/webappsec-csp/#should-request-be-blocked-by-content-security-policy
+// https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks
 pub fn watch_redirects(
     request: &DialRequest,
     initiator: &url::Origin,
     outbound: &mut Request,
+    redirect: Option<&net::RequestRedirectGate>,
 ) -> Arc<Mutex<Option<Url>>> {
     let blocked = Arc::new(Mutex::new(None));
-    if let Some(csp) = request.csp.clone() {
-        let document_url = document_url(initiator);
-        let blocked = Arc::clone(&blocked);
-        outbound.on_redirect = Some(Arc::new(move |next, redirects| {
-            if csp.allows(&document_url, next, redirects) {
-                return true;
-            }
-            *blocked
+    let csp = request.csp.clone();
+    let redirect = redirect.cloned();
+    if csp.is_none() && redirect.is_none() {
+        return blocked;
+    }
+    let document_url = document_url(initiator);
+    let csp_blocked = Arc::clone(&blocked);
+    outbound.on_redirect = Some(Arc::new(move |next, redirects, hop_status| {
+        if let Some(csp) = &csp
+            && !csp.allows(&document_url, next, redirects)
+        {
+            *csp_blocked
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(next.clone());
-            false
-        }));
-    }
+            return false;
+        }
+        match redirect.as_ref() {
+            Some(gate) => Arc::as_ref(gate)(next, redirects, hop_status),
+            None => true,
+        }
+    }));
     blocked
 }
 
@@ -53,6 +63,7 @@ pub fn refused_redirect(blocked: &Mutex<Option<Url>>) -> Option<DialOutcome> {
         redirect_count: 0,
         cookies_stored: false,
         referrer: None,
+        address_space: net::AddressSpace::Public,
     })
 }
 
@@ -64,9 +75,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use net::{
-    CookiePolicy, DialFailure, DialKind, DialOutcome, DialRequest, FrameId, InitiatorKind,
-    ReferrerRequest, Request, RequestCache, ResponseBody, integrity_verifies, isomorphic_decode,
-    isomorphic_encode,
+    Destination, DialFailure, DialKind, DialOutcome, DialRequest, Navigation, ReferrerRequest,
+    Request, RequestCache, ResponseBody, integrity_verifies, isomorphic_decode, isomorphic_encode,
 };
 use url::Url;
 
@@ -83,6 +93,8 @@ pub struct DialHead {
     redirect_count: u32,
     referrer: Option<Url>,
     cookies_stored: bool,
+    // https://wicg.github.io/private-network-access/#ip-address-space
+    address_space: net::AddressSpace,
     // https://fetch.spec.whatwg.org/#concept-filtered-response-opaque
     null_body: bool,
 }
@@ -102,6 +114,7 @@ impl DialHead {
             redirect_count: response.redirect_count(),
             referrer: response.referrer().cloned(),
             cookies_stored: response.cookies_stored(),
+            address_space: response.address_space(),
             null_body: false,
         }
     }
@@ -131,6 +144,7 @@ impl DialHead {
             },
             referrer: response.referrer().cloned(),
             cookies_stored: response.cookies_stored(),
+            address_space: response.address_space(),
             null_body: filtered.response_type().is_opaque(),
         }
     }
@@ -147,6 +161,12 @@ impl DialHead {
     #[must_use]
     pub fn null_body(&self) -> bool {
         self.null_body
+    }
+
+    // https://wicg.github.io/private-network-access/#ip-address-space
+    #[must_use]
+    pub fn address_space(&self) -> net::AddressSpace {
+        self.address_space
     }
 
     #[must_use]
@@ -193,13 +213,23 @@ impl DialHead {
             redirect_count: self.redirect_count,
             cookies_stored: self.cookies_stored,
             referrer: self.referrer,
+            address_space: self.address_space,
         }
     }
 }
 
+// https://wicg.github.io/private-network-access/#integration-with-fetch
+#[derive(Clone, Copy)]
+pub struct Initiator<'a> {
+    pub origin: &'a url::Origin,
+    pub space: net::AddressSpace,
+    // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks
+    pub redirect: Option<&'a net::RequestRedirectGate>,
+}
+
 pub fn outbound_request<S: BuildHasher>(
     request: &DialRequest,
-    initiator: &url::Origin,
+    initiator: Initiator<'_>,
     deadline: Instant,
     sheets: &HashMap<url::Origin, HashSet<Url, S>, S>,
 ) -> Result<Request, DialFailure> {
@@ -219,7 +249,7 @@ pub fn outbound_request<S: BuildHasher>(
     }
     let mut outbound = Request::new(request.method.clone(), url);
     // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks
-    outbound.cors = cors.with_origin(initiator.clone());
+    outbound.cors = cors.with_origin(initiator.origin.clone());
     if let Some(content_type) = &request.content_type {
         let content_type = isomorphic_encode(content_type).ok_or(DialFailure::Connect)?;
         // https://fetch.spec.whatwg.org/#dom-request
@@ -248,44 +278,48 @@ pub fn outbound_request<S: BuildHasher>(
     }
     // https://fetch.spec.whatwg.org/#http-network-or-cache-fetch
     cache_mode_headers(request, &mut outbound);
-    let top_level_document = kind == DialKind::FrameLoad && request.frame == Some(FrameId::MAIN);
+    let destination = request.destination;
     // https://w3c.github.io/webappsec-fetch-metadata/#sec-fetch-dest-header
-    let destination = match kind {
-        DialKind::JsFetch => "empty",
-        DialKind::ClassicScript | DialKind::ModuleScript => "script",
-        DialKind::Stylesheet => "style",
-        DialKind::Image => "image",
-        DialKind::Font => "font",
-        DialKind::FrameLoad if top_level_document => "document",
-        DialKind::FrameLoad => "iframe",
-        DialKind::CspReport => "report",
+    let sec_fetch_dest = match destination {
+        Destination::Document { .. } => "document",
+        Destination::Iframe => "iframe",
+        Destination::Subresource => match kind {
+            DialKind::JsFetch => "empty",
+            DialKind::ClassicScript | DialKind::ModuleScript => "script",
+            DialKind::Stylesheet => "style",
+            DialKind::Image => "image",
+            DialKind::Font => "font",
+            DialKind::FrameLoad => "iframe",
+            DialKind::CspReport => "report",
+        },
     };
     if kind == DialKind::FrameLoad {
         // https://fetch.spec.whatwg.org/#concept-main-fetch
         static_header(&mut outbound, "Accept", NAVIGATION_ACCEPT);
     }
-    if top_level_document {
+    if destination.user_activated() {
         // https://w3c.github.io/webappsec-fetch-metadata/#sec-fetch-user-header
         static_header(&mut outbound, "Sec-Fetch-User", "?1");
     }
-    static_header(&mut outbound, "Sec-Fetch-Dest", destination);
+    static_header(&mut outbound, "Sec-Fetch-Dest", sec_fetch_dest);
     static_header(&mut outbound, "Sec-Fetch-Mode", cors.mode.as_str());
     if !request.body.is_empty() {
         outbound.body = Some(request.body.clone());
     }
-    outbound.initiator_kind = InitiatorKind::Fetch;
-    outbound.initiator = Some(initiator.clone());
+    outbound.destination = destination;
+    outbound.initiator_space = initiator.space;
+    outbound.initiator = Some(initiator.origin.clone());
     outbound.deadline = Some(deadline);
     // https://fetch.spec.whatwg.org/#concept-request-referrer
     // https://w3c.github.io/webappsec-referrer-policy/#integration-with-css
     outbound.referrer = match &request.referrer {
-        ReferrerRequest::Client { url } if url.origin() == *initiator => {
+        ReferrerRequest::Client { url } if url.origin() == *initiator.origin => {
             net::Referrer::Client(net::ReferrerClient {
-                origin: initiator.clone(),
+                origin: initiator.origin.clone(),
                 url: url.clone(),
             })
         }
-        ReferrerRequest::Url(url) if referrer_authorized(url, initiator, sheets) => {
+        ReferrerRequest::Url(url) if referrer_authorized(url, initiator.origin, sheets) => {
             net::Referrer::Url(url.clone())
         }
         ReferrerRequest::NoReferrer | ReferrerRequest::Client { .. } | ReferrerRequest::Url(_) => {
@@ -293,10 +327,7 @@ pub fn outbound_request<S: BuildHasher>(
         }
     };
     outbound.referrer_policy = request.referrer_policy;
-    outbound.same_site_cookie_policy = match request.cookie_policy {
-        CookiePolicy::All => net::SameSiteCookiePolicy::All,
-        CookiePolicy::NoneOnly => net::SameSiteCookiePolicy::NoneOnly,
-    };
+    outbound.same_site_cookie_policy = request.cookie_policy;
     outbound.partition_key.clone_from(&request.partition_key);
     Ok(outbound)
 }
@@ -375,19 +406,39 @@ const NAVIGATION_ACCEPT: &str = "text/html,application/xhtml+xml,application/xml
 // https://w3c.github.io/webappsec-fetch-metadata/
 // https://wicg.github.io/ua-client-hints/#sec-ch-ua
 // https://w3c.github.io/webappsec-secure-contexts/#is-url-trustworthy
-pub fn apply_navigation_headers(request: &mut Request, url: &Url) {
-    static_header(request, "Upgrade-Insecure-Requests", "1");
-    static_header(request, "Accept", NAVIGATION_ACCEPT);
-    static_header(request, "Sec-Fetch-Mode", "navigate");
-    static_header(request, "Sec-Fetch-User", "?1");
-    static_header(request, "Sec-Fetch-Dest", "document");
+#[must_use]
+pub fn navigation_request(
+    url: &Url,
+    initiator: Option<&url::Origin>,
+    deadline: Instant,
+    navigation: Navigation,
+) -> Request {
+    let mut request = Request::new(net::Method::GET, url.clone());
+    request.destination = navigation.destination();
+    request.initiator = initiator.cloned();
+    request.cors = net::cors::CorsSettings {
+        mode: net::cors::RequestMode::Navigate,
+        credentials: net::cors::CredentialsMode::Include,
+        redirect: net::cors::RedirectMode::Follow,
+        origin: initiator.cloned().unwrap_or_else(url::Origin::new_opaque),
+    };
+    request.deadline = Some(deadline);
+    static_header(&mut request, "Upgrade-Insecure-Requests", "1");
+    static_header(&mut request, "Accept", NAVIGATION_ACCEPT);
+    static_header(&mut request, "Sec-Fetch-Mode", "navigate");
+    static_header(&mut request, "Sec-Fetch-Dest", navigation.sec_fetch_dest());
+    if navigation.user_activated() {
+        // https://w3c.github.io/webappsec-fetch-metadata/#sec-fetch-user-header
+        static_header(&mut request, "Sec-Fetch-User", "?1");
+    }
     if secure_context::is_potentially_trustworthy(url) {
         static_header(
-            request,
+            &mut request,
             "Sec-CH-Prefers-Color-Scheme",
             SEC_CH_PREFERS_COLOR_SCHEME,
         );
     }
+    request
 }
 
 // https://fetch.spec.whatwg.org/#concept-main-fetch

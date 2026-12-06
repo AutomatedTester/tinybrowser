@@ -18,7 +18,7 @@ use crate::assignment::{Assignment, RendererWake};
 use crate::browser::{TabNames, TabRegistry};
 use crate::context::{PartitionServices, UserContextId};
 use crate::exchange::{self, RequestId, ServerInput};
-use crate::frames::FrameInfo;
+use crate::frames::{FrameInfo, MainSpace};
 use crate::history::{
     Commit, EntryId, HistorySnapshot, HistoryStep, ImportedHistoryEntry, SessionHistory,
 };
@@ -456,6 +456,7 @@ impl TabHandle {
                 referrer: Some(referrer_url),
                 referrer_policy: net::ReferrerPolicy::UnsafeUrl,
                 secure_context: true,
+                user_activated: true,
             });
         self.ask(|reply| Command::Goto {
             request: GotoRequest {
@@ -904,6 +905,8 @@ pub(crate) struct NavigationInitiator {
     pub(crate) referrer_policy: net::ReferrerPolicy,
     // https://html.spec.whatwg.org/multipage/webappapis.html#secure-contexts
     pub(crate) secure_context: bool,
+    // https://w3c.github.io/webappsec-fetch-metadata/#sec-fetch-user-header
+    pub(crate) user_activated: bool,
 }
 
 struct ActiveNavigation {
@@ -929,6 +932,8 @@ pub(crate) struct NewTab {
     pub(crate) creator_secure_context: Option<bool>,
     // https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setTimezoneOverride
     pub(crate) time_zone: Option<renderer::TimeZone>,
+    // https://wicg.github.io/private-network-access/#integration-with-html
+    pub(crate) initial_space: net::AddressSpace,
 }
 
 impl NewTab {
@@ -942,6 +947,8 @@ impl NewTab {
             document_origin: url::Origin::new_opaque(),
             creator_secure_context: None,
             time_zone: None,
+            // https://wicg.github.io/private-network-access/#integration-with-html
+            initial_space: net::AddressSpace::Public,
         }
     }
 }
@@ -949,6 +956,14 @@ impl NewTab {
 struct TabEvents {
     notifier: TabNotifier,
     subscribers: exchange::SubscriberProbe<TabEvent>,
+}
+
+// https://html.spec.whatwg.org/multipage/document-lifecycle.html#creating-and-initializing-a-document-object
+// https://wicg.github.io/private-network-access/#integration-with-html
+struct PendingMount {
+    mount: Mount,
+    url: Url,
+    space: MainSpace,
 }
 
 struct Tab {
@@ -959,7 +974,7 @@ struct Tab {
     network: TabNetworkHandle,
     renderer: Option<Arc<Assignment>>,
     crashed: bool,
-    pending_mount: Option<Mount>,
+    pending_mount: Option<PendingMount>,
     // https://html.spec.whatwg.org/multipage/document-sequences.html#the-rules-for-choosing-a-navigable
     tabs: TabRegistry,
     // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-origin
@@ -1005,15 +1020,19 @@ impl Tab {
     ) -> Self {
         let (dial_tx, dial_rx) = mpsc::unbounded_channel();
         let initial_name = tabs.name(id);
-        let pending_mount = blank_mount(renderer::TabState {
-            id: Some(renderer::WindowId::new(id.get())),
-            name: initial_name.clone(),
-            auxiliary_with_opener: tabs.opener(id).is_some(),
-            popup_sandbox: tab.popup_sandbox,
-            secure_context: tab.creator_secure_context,
-            // https://w3c.github.io/webdriver-bidi/#command-emulation-setTimezoneOverride
-            time_zone: tab.time_zone.or_else(|| partition.emulation.time_zone()),
-        });
+        let pending_mount = PendingMount {
+            mount: blank_mount(renderer::TabState {
+                id: Some(renderer::WindowId::new(id.get())),
+                name: initial_name.clone(),
+                auxiliary_with_opener: tabs.opener(id).is_some(),
+                popup_sandbox: tab.popup_sandbox,
+                secure_context: tab.creator_secure_context,
+                // https://w3c.github.io/webdriver-bidi/#command-emulation-setTimezoneOverride
+                time_zone: tab.time_zone.or_else(|| partition.emulation.time_zone()),
+            }),
+            url: net::about_blank(),
+            space: MainSpace::Inherit,
+        };
         Self {
             id,
             user_context: tab.user_context,
@@ -1075,14 +1094,25 @@ impl Tab {
             body: html.as_bytes().to_vec(),
         };
         if self.renderer.is_none() && self.document_url.scheme() == "about" {
-            self.pending_mount = Some(mount);
+            self.pending_mount = Some(PendingMount {
+                mount,
+                url,
+                space: MainSpace::Set(net::AddressSpace::Local),
+            });
             self.document_loaded = true;
             self.record_event(TabEvent::DomContentLoaded).await;
             self.record_event(TabEvent::Load).await;
             self.history.set_current_title(String::new());
             return Ok(());
         }
-        self.mount(&site, mount).await?;
+        let previous_main = self.tabs.main_document(self.id);
+        if let Err(error) = self
+            .mount(&site, &url, MainSpace::Set(net::AddressSpace::Local), mount)
+            .await
+        {
+            self.tabs.restore_main_document(self.id, previous_main);
+            return Err(error);
+        }
         let title = self.document_title().await;
         self.history.set_current_title(title);
         Ok(())
@@ -1192,7 +1222,14 @@ impl Tab {
             Some(history) => self.local_mount(history, url.as_url(), &html, tab),
             None => self.local_mount(&self.history, url.as_url(), &html, tab),
         };
-        self.mount(&site, mount).await?;
+        let previous_main = self.tabs.main_document(self.id);
+        if let Err(error) = self
+            .mount(&site, &url, MainSpace::Set(net::AddressSpace::Local), mount)
+            .await
+        {
+            self.tabs.restore_main_document(self.id, previous_main);
+            return Err(error);
+        }
         if let Some(history) = history {
             self.history = history;
         }
@@ -1331,7 +1368,7 @@ impl Tab {
         if self.renderer.is_some() {
             return None;
         }
-        let mount = self.pending_mount.take()?;
+        let pending = self.pending_mount.take()?;
         self.site = Some(assignment.site.clone());
         self.events_rx = Some(assignment.subscribe());
         self.renderer = Some(assignment);
@@ -1340,15 +1377,34 @@ impl Tab {
         if navigates {
             self.document_loaded = false;
         }
-        Some(mount.tab)
+        Some(pending.mount.tab)
     }
 
-    async fn mount(&mut self, site: &Site, mount: Mount) -> Result<(), TabError> {
+    // https://wicg.github.io/private-network-access/#integration-with-html
+    fn inherited_main_space(&self) -> net::AddressSpace {
+        let committed = self.tabs.main_document(self.id).space();
+        self.pending_mount
+            .as_ref()
+            .map_or(committed, |pending| pending.space.resolve(committed))
+    }
+
+    async fn mount(
+        &mut self,
+        site: &Site,
+        url: &Url,
+        space: MainSpace,
+        mount: Mount,
+    ) -> Result<(), TabError> {
+        let inherited = self.inherited_main_space();
         self.ensure_renderer(site).await?;
+        // https://html.spec.whatwg.org/multipage/document-lifecycle.html#creating-and-initializing-a-document-object
+        self.tabs.clear_frames(self.id);
         self.pending_mount = None;
         self.document_loaded = false;
         self.mount_generation = self.mount_generation.saturating_add(1);
         let generation = self.mount_generation;
+        self.tabs
+            .commit_main_document(self.id, url, MainSpace::Set(space.resolve(inherited)));
         let result = self
             .renderer
             .as_ref()
@@ -1365,6 +1421,8 @@ impl Tab {
     async fn mount_stream(
         &mut self,
         site: &Site,
+        url: &Url,
+        space: MainSpace,
         mount: Mount,
         body: NavBody,
     ) -> Result<Vec<u8>, TabError> {
@@ -1373,6 +1431,8 @@ impl Tab {
                 let captured = bytes.clone();
                 self.mount(
                     site,
+                    url,
+                    space,
                     Mount {
                         body: bytes,
                         ..mount
@@ -1382,15 +1442,30 @@ impl Tab {
                 Ok(captured)
             }
             NavBody::Stream(mut body) => {
+                let inherited = self.inherited_main_space();
                 self.ensure_renderer(site).await?;
+                // https://html.spec.whatwg.org/multipage/document-lifecycle.html#creating-and-initializing-a-document-object
+                self.tabs.clear_frames(self.id);
                 self.pending_mount = None;
                 self.document_loaded = false;
                 self.mount_generation = self.mount_generation.saturating_add(1);
                 let generation = self.mount_generation;
+                self.tabs.commit_main_document(
+                    self.id,
+                    url,
+                    MainSpace::Set(space.resolve(inherited)),
+                );
                 let renderer = self.renderer.as_ref().ok_or(TabError::ActorStopped)?;
-                let stream = renderer
+                let stream = match renderer
                     .start_response(FrameId::MAIN, generation, &mount)
-                    .await?;
+                    .await
+                {
+                    Ok(stream) => stream,
+                    Err(error) => {
+                        self.drop_renderer();
+                        return Err(error);
+                    }
+                };
                 let mut received = 0usize;
                 let capture_body =
                     self.network.broker().is_active() || self.subscribers.has_subscribers();
@@ -1548,17 +1623,22 @@ impl Tab {
     }
 
     async fn mount_virtual(&mut self) -> Result<(), TabError> {
-        let mut mount = self
-            .pending_mount
-            .take()
-            .unwrap_or_else(|| blank_mount(self.current_tab_state()));
+        let pending = self.pending_mount.take();
+        let (mut mount, url, space) = match pending {
+            Some(pending) => (pending.mount, pending.url, pending.space),
+            None => (
+                blank_mount(self.current_tab_state()),
+                self.document_url.clone(),
+                MainSpace::Inherit,
+            ),
+        };
         mount.head.viewport = Some(self.viewport);
         mount.head.init_scripts = self.init_scripts_for_mount();
         mount.head.bindings = self.bindings.clone();
-        let site = Site::for_url(&self.document_url)
+        let site = Site::for_url(&url)
             .or_else(|| self.site.clone())
             .unwrap_or_else(|| Site::opaque(self.id));
-        self.mount(&site, mount).await
+        self.mount(&site, &url, space, mount).await
     }
 
     // https://fetch.spec.whatwg.org/#data-url-processor
@@ -1634,6 +1714,7 @@ impl Tab {
             return false;
         }
         let previous_names = self.begin_commit(&state);
+        let previous_main = self.tabs.main_document(self.id);
         let mount = Mount {
             head: ResponseHead {
                 history: history.renderer_snapshot(),
@@ -1645,8 +1726,9 @@ impl Tab {
             tab: state,
             body,
         };
-        if let Err(error) = self.mount(&site, mount).await {
+        if let Err(error) = self.mount(&site, &url, MainSpace::Inherit, mount).await {
             self.abort_commit(previous_names);
+            self.tabs.restore_main_document(self.id, previous_main);
             self.tabs.reset_main_sandbox(self.id, previous_csp);
             logging::error!(
                 target: "browser::tab",
@@ -1720,9 +1802,9 @@ impl Tab {
     fn advance_document_url(&mut self, url: Url) {
         if url.scheme() != "about" {
             self.document_origin = url.origin();
-            self.tabs
-                .set_main_origin(self.id, self.document_origin.clone());
         }
+        self.tabs
+            .commit_main_document(self.id, &url, MainSpace::Inherit);
         self.tabs.set_main_url(self.id, url.to_string());
         self.document_url = url;
     }
@@ -1946,6 +2028,8 @@ impl Tab {
             self.navigation_failed = true;
             return None;
         };
+        // https://wicg.github.io/private-network-access/#integration-with-html
+        let address_space = outcome.head.source.policy().address_space;
         let site = Site::for_url(&final_url).unwrap_or_else(|| Site::opaque(self.id));
         // https://w3c.github.io/webappsec-csp/#sandbox
         let csp = outcome.head.source.policy().sandbox;
@@ -1973,9 +2057,12 @@ impl Tab {
             ..outcome.head
         };
         let previous_names = self.begin_commit(&state);
+        let previous_main = self.tabs.main_document(self.id);
         let body = match self
             .mount_stream(
                 &site,
+                &final_url,
+                MainSpace::Set(address_space),
                 Mount {
                     head,
                     tab: state,
@@ -1988,6 +2075,7 @@ impl Tab {
             Ok(body) => body,
             Err(error) => {
                 self.abort_commit(previous_names);
+                self.tabs.restore_main_document(self.id, previous_main);
                 self.tabs.reset_main_sandbox(self.id, previous_csp);
                 logging::error!(
                     target: "browser::tab",
@@ -3040,8 +3128,8 @@ async fn set_time_zone(
 ) -> Result<(), TabError> {
     tab.tabs.set_time_zone(tab.id, time_zone);
     let time_zone = tab.time_zone();
-    if let Some(mount) = tab.pending_mount.as_mut() {
-        mount.tab.time_zone.clone_from(&time_zone);
+    if let Some(pending) = tab.pending_mount.as_mut() {
+        pending.mount.tab.time_zone.clone_from(&time_zone);
     }
     if tab.renderer.is_some() {
         tab.renderer_request(RendererCommand::SetTimeZone { time_zone })

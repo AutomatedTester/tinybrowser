@@ -143,6 +143,7 @@ impl HostTransport {
                 headers: mapped,
                 body: buffered_body(Bytes::from(body)),
                 http2,
+                address_space: net::AddressSpace::Public,
             })
         })
     }
@@ -250,13 +251,6 @@ mod tests {
             HostTransport::map_error(FetchError::QueueFull, "a.test", TimeoutKind::PerCall),
             NetError::Transport(TransportError::Capacity)
         ));
-    }
-
-    #[test]
-    fn non_ascii_header_bytes_survive_isomorphic_round_trip() {
-        let raw = b"caf\xE9";
-        let decoded = isomorphic_decode(raw);
-        assert_eq!(isomorphic_encode(&decoded).as_deref(), Some(raw.as_slice()));
     }
 
     #[test]

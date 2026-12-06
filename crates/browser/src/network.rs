@@ -5,9 +5,9 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use dial::body::{BodyEvent, BodyReader};
+use dial::body::{BodyEvent, BodyMode, BodyReader};
 use dial::{Admission, BodySink, DialHead, Dialer, HttpCache, StreamInput, StreamStart};
-use net::{Agent, AgentOptions, InitiatorKind, Method, Request, Transport};
+use net::{Agent, AgentOptions, Method, Request, Transport};
 use renderer::{DialFailure, DialKind, DialOutcome, DialRequest, ResponseBody, StreamId};
 use tokio::sync::Semaphore;
 use tokio::sync::mpsc::UnboundedSender;
@@ -163,7 +163,24 @@ pub(crate) struct NavOutcome {
     _permit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
-pub type TransportFactory = Arc<dyn Fn(&AgentOptions) -> Arc<dyn Transport> + Send + Sync>;
+pub type TransportFactory = Arc<dyn Fn() -> Arc<dyn Transport> + Send + Sync>;
+
+#[derive(Clone)]
+pub enum TransportConfig {
+    #[cfg(not(target_family = "wasm"))]
+    Native(net::NativeOptions),
+    Custom(TransportFactory),
+}
+
+impl TransportConfig {
+    pub(crate) fn build(&self) -> Arc<dyn Transport> {
+        match self {
+            #[cfg(not(target_family = "wasm"))]
+            Self::Native(native) => net::native_transport(native),
+            Self::Custom(factory) => factory(),
+        }
+    }
+}
 
 pub(crate) struct NetworkContext {
     agent: Agent,
@@ -483,10 +500,17 @@ impl TabNetworkHandle {
         source: Option<&NavigationInitiator>,
         deadline: Instant,
     ) -> Request {
-        let mut request = Request::new(prepared.method, prepared.url.clone());
+        let navigation =
+            net::Navigation::document(source.is_none_or(|source| source.user_activated));
+        let mut request = dial::navigation_request(
+            &prepared.url,
+            source.map(|source| &source.origin),
+            deadline,
+            navigation,
+        );
+        request.method = prepared.method;
         request.overrides = self.current_overrides();
         request.owner = self.tab_id().map(TabId::get);
-        dial::apply_navigation_headers(&mut request, &prepared.url);
         if let Some(headers) = prepared.headers {
             for (name, value) in headers {
                 let _ = request.headers.insert(&name, value);
@@ -495,16 +519,6 @@ impl TabNetworkHandle {
         if let Some(body) = prepared.body {
             request.body = Some(body);
         }
-        request.initiator_kind = InitiatorKind::Navigation;
-        // https://w3c.github.io/webappsec-fetch-metadata/#abstract-opdef-set-site
-        request.initiator = source.map(|source| source.origin.clone());
-        request.cors = net::cors::CorsSettings {
-            mode: net::cors::RequestMode::Navigate,
-            credentials: net::cors::CredentialsMode::Include,
-            redirect: net::cors::RedirectMode::Follow,
-            origin: source.map_or_else(opaque_origin, |source| source.origin.clone()),
-        };
-        request.deadline = Some(deadline);
         if let Some(source) = source {
             // https://w3c.github.io/webappsec-referrer-policy/#determine-requests-referrer
             request.referrer = match &source.referrer {
@@ -531,9 +545,15 @@ impl TabNetworkHandle {
         let final_url = net_head.final_url().clone();
         let mut status_text = net_head.status_text().to_owned();
         let mut headers = net_head.headers().to_vec();
+        let address_space = net_head.address_space();
         let (head_status, head_url, head_content_type, head_headers) = net_head.into_http_parts();
-        let mut head =
-            renderer::ResponseHead::http(head_status, head_url, head_content_type, &head_headers);
+        let mut head = renderer::ResponseHead::http(
+            head_status,
+            head_url,
+            head_content_type,
+            &head_headers,
+            address_space,
+        );
         let mime_type = mime_from_headers(&headers);
         if let Some(ref meta) = request_meta {
             let resp_meta = ResponseMeta {
@@ -561,7 +581,13 @@ impl TabNetworkHandle {
                         headers = hdrs;
                     }
                     let ct = net::combined_header_in(&headers, "content-type");
-                    head = renderer::ResponseHead::http(status, final_url.clone(), ct, &headers);
+                    head = renderer::ResponseHead::http(
+                        status,
+                        final_url.clone(),
+                        ct,
+                        &headers,
+                        address_space,
+                    );
                 }
                 ResponseAction::ProvideResponse {
                     status,
@@ -603,7 +629,13 @@ impl TabNetworkHandle {
     fn synthetic_nav_outcome(&self, meta: RequestMeta, resp: SyntheticResponse) -> NavOutcome {
         let ct = net::combined_header_in(&resp.headers, "content-type");
         let mime = mime_from_headers(&resp.headers);
-        let head = renderer::ResponseHead::http(resp.status, resp.url.clone(), ct, &resp.headers);
+        let head = renderer::ResponseHead::http(
+            resp.status,
+            resp.url.clone(),
+            ct,
+            &resp.headers,
+            net::AddressSpace::Public,
+        );
         let resp_meta = ResponseMeta {
             url: resp.url.clone(),
             status: resp.status,
@@ -636,7 +668,9 @@ impl TabNetworkHandle {
         &self,
         request: &DialRequest,
         initiator: &url::Origin,
+        initiator_space: net::AddressSpace,
         owner: RendererAssignmentId,
+        redirect: Option<&net::RequestRedirectGate>,
     ) -> Result<DialOutcome, DialFailure> {
         let started = Instant::now();
         let _keepalive = KeepaliveReservation::acquire(&self.keepalive, request)?;
@@ -688,7 +722,11 @@ impl TabNetworkHandle {
             .dialer
             .dial(
                 effective,
-                initiator,
+                dial::Initiator {
+                    origin: initiator,
+                    space: initiator_space,
+                    redirect,
+                },
                 owner.get(),
                 self.current_overrides(),
                 &admission,
@@ -902,6 +940,7 @@ impl TabNetworkHandle {
             redirect_count: 0,
             cookies_stored: false,
             referrer: None,
+            address_space: net::AddressSpace::Public,
         }
     }
 
@@ -1070,7 +1109,12 @@ fn spawn_stream_body(job: StreamJob) -> rt::JoinHandle<()> {
     rt::spawn(async move {
         let _permits = permits;
         let collect = store.is_some() || integrity.is_some();
-        let mut reader = BodyReader::new(response, integrity, collect).await;
+        let mode = if collect {
+            BodyMode::Buffer { integrity }
+        } else {
+            BodyMode::Stream
+        };
+        let mut reader = BodyReader::new(response, mode).await;
         loop {
             match reader.next().await {
                 BodyEvent::Chunk(chunk) => {
@@ -1132,10 +1176,6 @@ fn trace_dial_result(
             started.elapsed()
         ),
     }
-}
-
-fn opaque_origin() -> url::Origin {
-    net::about_blank().origin()
 }
 
 struct PreparedNavRequest {
@@ -1201,7 +1241,7 @@ mod tests {
 
     fn context() -> NetworkContext {
         let options = AgentOptions::default();
-        let transport = net::native_transport(&options);
+        let transport = net::native_transport(&net::NativeOptions::default());
         NetworkContext::new(
             options,
             transport,
@@ -1261,6 +1301,7 @@ mod tests {
                 redirect_count: 0,
                 cookies_stored: false,
                 referrer: None,
+                address_space: net::AddressSpace::Public,
             }
         }
 
@@ -1453,8 +1494,17 @@ mod tests {
         let sheets = HashMap::new();
         for (policy, mode, credentials, redirect, fetch_mode, destination) in wire_table() {
             let request = dial(policy, "http://b.test/x");
-            let outbound = outbound_request(&request, &initiator, deadline, &sheets)
-                .expect("outbound request");
+            let outbound = outbound_request(
+                &request,
+                dial::Initiator {
+                    origin: &initiator,
+                    space: net::AddressSpace::Public,
+                    redirect: None,
+                },
+                deadline,
+                &sheets,
+            )
+            .expect("outbound request");
             assert_eq!(outbound.cors.mode, mode, "{:?}", policy.kind());
             assert_eq!(
                 outbound.cors.credentials,
@@ -1501,16 +1551,34 @@ mod tests {
         );
         request.method = net::Method::POST;
         request.content_type = Some("application/json".to_owned());
-        let outbound =
-            outbound_request(&request, &initiator, deadline, &sheets).expect("outbound request");
+        let outbound = outbound_request(
+            &request,
+            dial::Initiator {
+                origin: &initiator,
+                space: net::AddressSpace::Public,
+                redirect: None,
+            },
+            deadline,
+            &sheets,
+        )
+        .expect("outbound request");
         assert!(
             outbound.headers.get("content-type").is_none(),
             "a JSON type would have needed a preflight"
         );
 
         request.content_type = Some("text/plain;charset=UTF-8".to_owned());
-        let outbound =
-            outbound_request(&request, &initiator, deadline, &sheets).expect("outbound request");
+        let outbound = outbound_request(
+            &request,
+            dial::Initiator {
+                origin: &initiator,
+                space: net::AddressSpace::Public,
+                redirect: None,
+            },
+            deadline,
+            &sheets,
+        )
+        .expect("outbound request");
         assert_eq!(
             outbound.headers.get("content-type"),
             Some(b"text/plain;charset=UTF-8".as_slice()),
@@ -1520,8 +1588,17 @@ mod tests {
         let mut report = dial(RequestPolicy::CspReportUri, "http://b.test/report");
         report.method = net::Method::POST;
         report.content_type = Some("application/csp-report".to_owned());
-        let outbound =
-            outbound_request(&report, &initiator, deadline, &sheets).expect("outbound report");
+        let outbound = outbound_request(
+            &report,
+            dial::Initiator {
+                origin: &initiator,
+                space: net::AddressSpace::Public,
+                redirect: None,
+            },
+            deadline,
+            &sheets,
+        )
+        .expect("outbound report");
         assert_eq!(
             outbound.headers.get("content-type"),
             Some(b"application/csp-report".as_slice()),
@@ -1572,7 +1649,13 @@ mod tests {
         };
         stream_request.delivery = BodyDelivery::Stream;
         let outcome = handle
-            .dial_request(&stream_request, &initiator.origin(), owner)
+            .dial_request(
+                &stream_request,
+                &initiator.origin(),
+                net::AddressSpace::Local,
+                owner,
+                None,
+            )
             .await
             .expect("stream head");
         let ResponseBody::Streamed(stream) = outcome.body else {
@@ -1599,7 +1682,13 @@ mod tests {
         };
         let next = rt::timeout(
             Duration::from_secs(1),
-            Box::pin(handle.dial_request(&next_request, &initiator.origin(), owner)),
+            Box::pin(handle.dial_request(
+                &next_request,
+                &initiator.origin(),
+                net::AddressSpace::Local,
+                owner,
+                None,
+            )),
         )
         .await
         .expect("the next dial gets the released permit")
@@ -1649,7 +1738,7 @@ mod tests {
             &format!("http://{address}/doc"),
         );
         let outcome = handle
-            .dial_request(&image, &initiator, owner)
+            .dial_request(&image, &initiator, net::AddressSpace::Local, owner, None)
             .await
             .expect("image dial");
         assert!(
@@ -1698,7 +1787,7 @@ mod tests {
 
         let image = dial(RequestPolicy::Image { crossorigin: None }, &url);
         let outcome = handle
-            .dial_request(&image, &initiator, owner)
+            .dial_request(&image, &initiator, net::AddressSpace::Local, owner, None)
             .await
             .expect("image dial");
         assert_eq!(
@@ -1726,7 +1815,7 @@ mod tests {
 
         let page = js_fetch(renderer::CorsMode::NoCors, &url);
         let outcome = handle
-            .dial_request(&page, &initiator, owner)
+            .dial_request(&page, &initiator, net::AddressSpace::Local, owner, None)
             .await
             .expect("page dial");
         assert_eq!(
@@ -1791,7 +1880,13 @@ mod tests {
             url: initiator.clone(),
         };
         let first = handle
-            .dial_request(&request, &initiator.origin(), owner)
+            .dial_request(
+                &request,
+                &initiator.origin(),
+                net::AddressSpace::Local,
+                owner,
+                None,
+            )
             .await
             .expect("first dial");
         assert_eq!(first.status, 200);
@@ -1804,7 +1899,13 @@ mod tests {
         );
 
         let revalidated = handle
-            .dial_request(&request, &initiator.origin(), owner)
+            .dial_request(
+                &request,
+                &initiator.origin(),
+                net::AddressSpace::Local,
+                owner,
+                None,
+            )
             .await
             .expect("revalidation");
         assert_eq!(revalidated.status, 200, "a 304 merges into the stored head");
@@ -1861,8 +1962,12 @@ mod tests {
     #[test]
     fn chrome_navigation_headers_are_limited_to_trustworthy_urls() {
         let secure = Url::parse("https://example.com/").expect("https url");
-        let mut secure_request = net::Request::new(net::Method::GET, secure.clone());
-        dial::apply_navigation_headers(&mut secure_request, &secure);
+        let secure_request = dial::navigation_request(
+            &secure,
+            None,
+            Instant::now(),
+            net::Navigation::document(true),
+        );
         assert!(
             secure_request
                 .headers
@@ -1872,8 +1977,12 @@ mod tests {
         );
 
         let insecure = Url::parse("http://example.com/").expect("http url");
-        let mut insecure_request = net::Request::new(net::Method::GET, insecure.clone());
-        dial::apply_navigation_headers(&mut insecure_request, &insecure);
+        let insecure_request = dial::navigation_request(
+            &insecure,
+            None,
+            Instant::now(),
+            net::Navigation::document(true),
+        );
         assert!(
             insecure_request
                 .headers

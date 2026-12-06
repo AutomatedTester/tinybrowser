@@ -6,9 +6,9 @@ use url::Url;
 pub use crate::time_zone::{InvalidTimeZone, TimeZone};
 
 pub use net::fetch::{
-    BodyDelivery, CookiePolicy, CorsMode, CorsRequest, DialFailure, DialKind, DialOutcome,
-    DialRequest, FrameId, MAX_RESPONSE_BODY_BYTES, ReferrerRequest, RequestCache, RequestPolicy,
-    ResponseBody, SandboxFlag, SandboxFlags, SerializedOrigin, StreamId, cross_origin_credentials,
+    BodyDelivery, CorsMode, CorsRequest, DialFailure, DialKind, DialOutcome, DialRequest, FrameId,
+    MAX_RESPONSE_BODY_BYTES, ReferrerRequest, RequestCache, RequestPolicy, ResponseBody,
+    SandboxFlag, SandboxFlags, SerializedOrigin, StreamId, cross_origin_credentials,
 };
 pub use webstorage::{
     BlobRecord, STORAGE_QUOTA_BYTES, StorageChange, StorageError, StorageKey, StorageKind,
@@ -367,19 +367,15 @@ impl ConsoleLevel {
 // https://cookiestore.spec.whatwg.org/#cookie-list-item
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScriptCookie {
-    pub name: String,
-    pub value: String,
-    pub slot: String,
-    pub state: String,
+    pub key: net::CookieKey,
+    pub state: net::CookieState,
 }
 
 impl ScriptCookie {
     #[must_use]
-    pub fn from_record(record: &net::CookieRecord) -> Self {
+    pub fn from_record(record: &net::Cookie) -> Self {
         Self {
-            name: record.name.clone(),
-            value: record.value.clone(),
-            slot: record.slot(),
+            key: record.key(),
             state: record.state(),
         }
     }
@@ -449,6 +445,8 @@ pub struct PolicyContainer {
     pub cross_origin_embedder_policy: CrossOriginEmbedderPolicy,
     // https://html.spec.whatwg.org/multipage/webappapis.html#concept-settings-object-cross-origin-isolated-capability
     pub cross_origin_isolated: bool,
+    // https://wicg.github.io/private-network-access/#ip-address-space
+    pub address_space: net::AddressSpace,
 }
 
 // https://drafts.csswg.org/cssom-view/#dom-window-devicepixelratio
@@ -577,6 +575,7 @@ impl ResponseSource {
             cross_origin_opener_policy: CrossOriginOpenerPolicy::UnsafeNone,
             cross_origin_embedder_policy: CrossOriginEmbedderPolicy::UnsafeNone,
             cross_origin_isolated: false,
+            address_space: net::AddressSpace::Public,
         };
         match self {
             Self::Http(head) => &head.policy,
@@ -653,6 +652,7 @@ impl ResponseHead {
         final_url: Url,
         content_type: Option<String>,
         headers: &[(String, String)],
+        address_space: net::AddressSpace,
     ) -> Self {
         Self {
             url: final_url,
@@ -686,6 +686,7 @@ impl ResponseHead {
                         cross_origin_embedder_policy: cross_origin_embedder_policy(headers),
                         // https://html.spec.whatwg.org/multipage/webappapis.html#concept-settings-object-cross-origin-isolated-capability
                         cross_origin_isolated: false,
+                        address_space,
                     }
                 },
                 reporting_endpoints: net::combined_header_in(headers, "reporting-endpoints"),
@@ -1268,6 +1269,8 @@ pub struct NavigationSource {
     pub frame: FrameId,
     // https://html.spec.whatwg.org/multipage/webappapis.html#secure-contexts
     pub secure_context: bool,
+    // https://w3c.github.io/webappsec-fetch-metadata/#sec-fetch-user-header
+    pub user_activated: bool,
 }
 
 // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#simple-dialogs
@@ -1659,6 +1662,19 @@ mod response_head_tests {
         assert_eq!(inherited.source.policy().referrer_policy, None);
     }
 
+    // https://wicg.github.io/private-network-access/#ip-address-space
+    #[test]
+    fn an_http_head_carries_the_serving_address_space() {
+        let head = ResponseHead::http(
+            200,
+            url("http://intranet.test/"),
+            Some("text/html".to_owned()),
+            &[],
+            net::AddressSpace::Local,
+        );
+        assert_eq!(head.source.policy().address_space, net::AddressSpace::Local);
+    }
+
     #[test]
     fn an_http_head_derives_its_policy_from_the_headers() {
         let headers = vec![
@@ -1675,6 +1691,7 @@ mod response_head_tests {
             url("https://example.test/"),
             Some("text/html".to_owned()),
             &headers,
+            net::AddressSpace::Public,
         );
         assert_eq!(head.source.status(), 204);
         assert!(head.source.is_http());

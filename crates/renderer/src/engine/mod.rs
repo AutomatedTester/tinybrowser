@@ -2295,6 +2295,22 @@ impl Engine {
         }
     }
 
+    // https://github.com/privacycg/CHIPS#computing-the-cookie-partition-key
+    fn navigation_partition_key(
+        &self,
+        initiator: FrameId,
+        url: &Url,
+        top_level: bool,
+    ) -> Option<String> {
+        if top_level {
+            net::site_for_origin(&url.origin()).map(|site| site.to_string())
+        } else {
+            self.frames
+                .get(&initiator)
+                .and_then(|document| document.world().borrow().partition_key())
+        }
+    }
+
     // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#process-the-iframe-attributes
     fn load_frame_url(
         &mut self,
@@ -2374,13 +2390,8 @@ impl Engine {
                     .frames
                     .get(&initiator)
                     .map(|document| document.world().borrow().doc().policy.cross_origin_isolated);
-                let partition_key = if top_level_navigation {
-                    net::site_for_origin(&url.origin())
-                } else {
-                    self.frames
-                        .get(&initiator)
-                        .and_then(|document| document.world().borrow().partition_key())
-                };
+                let partition_key =
+                    self.navigation_partition_key(initiator, url, top_level_navigation);
                 if let Some(document) = self.frames.get_mut(&child) {
                     document.set_creator_secure_context(creator_secure);
                     document.set_creator_cross_origin_isolated(creator_isolated);
@@ -2391,6 +2402,11 @@ impl Engine {
                     );
                     request.frame = Some(child);
                     request.partition_key = partition_key;
+                    if top_level_navigation {
+                        request.destination = net::Destination::Document {
+                            user_activated: navigation.user_activated,
+                        };
+                    }
                     request.referrer = referrer;
                     request.method.clone_from(&navigation.method);
                     request.body.clone_from(&navigation.body);
@@ -2434,6 +2450,7 @@ impl Engine {
         };
         let world = document.world();
         let world = world.borrow();
+        let user_activated = world.user_activation_active();
         let doc = world.doc();
         let source = crate::protocol::NavigationSource {
             origin: crate::protocol::SerializedOrigin::from(&doc.origin),
@@ -2441,6 +2458,7 @@ impl Engine {
             referrer_policy,
             frame: initiator,
             secure_context: doc.policy.secure_context,
+            user_activated,
         };
         self.runtime.services.navigate_top_level(url, &source)
     }
@@ -3298,6 +3316,7 @@ mod messaging_tests {
                 Url::parse(url).expect("mount URL"),
                 Some("text/html".to_owned()),
                 &headers,
+                net::AddressSpace::Public,
             ),
             tab: crate::protocol::TabState::default(),
             body: body.as_bytes().to_vec(),
@@ -3880,6 +3899,39 @@ mod messaging_tests {
         );
     }
 
+    // https://html.spec.whatwg.org/multipage/semantics.html#fetching-and-processing-a-resource-from-a-link-element
+    #[test]
+    fn a_queued_stylesheet_fetch_is_ready_work_while_another_dial_hangs() {
+        let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut engine = Engine::new(
+            Arc::new(NullServices::hanging_dial(started.clone(), cancelled)),
+            Arc::new(crate::js::Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+        );
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &mount_http(
+                    "https://example.test/",
+                    "<!doctype html><link rel=stylesheet href=/a.css><p>x",
+                    &[],
+                ),
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        assert!(started.load(std::sync::atomic::Ordering::Acquire));
+        assert!(!engine.has_ready_work());
+        engine
+            .eval_in(
+                FrameId::MAIN,
+                "const link = document.createElement('link'); link.rel = 'stylesheet'; link.href = '/b.css'; document.head.append(link);",
+            )
+            .expect("append");
+        assert!(engine.has_ready_work());
+    }
+
     #[test]
     fn message_posted_before_navigation_never_fires_in_the_replacement_document() {
         let mut engine = engine();
@@ -4402,6 +4454,41 @@ mod messaging_tests {
         );
     }
 
+    // https://drafts.csswg.org/css-font-loading/#font-face-css-connection
+    #[test]
+    fn font_face_settlement_survives_cssom_insertion_before_the_rule() {
+        use base64::Engine as _;
+
+        let encoded = base64::engine::general_purpose::STANDARD.encode(blitz_dom::BULLET_FONT);
+        let html = format!(
+            "<!doctype html><style>\
+             @font-face {{ font-family: ShiftedFace; src: url(\"data:font/ttf;base64,{encoded}\"); }}\
+             </style><script>\
+             document.styleSheets[0].insertRule('.inserted {{ color: red }}', 0);\
+             </script><p style=\"font-family: ShiftedFace\">hello</p>"
+        );
+        let mut engine = engine();
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &mount("https://example.test/shifted-font", &html),
+            )
+            .expect("mount");
+        for _ in 0..10 {
+            let _ready = engine.drain_ready();
+        }
+        let probe = r"
+            (function () {
+              return JSON.stringify(Array.from(document.fonts, face => [face.family, face.status]));
+            })()
+        ";
+        let statuses = engine.eval_in(FrameId::MAIN, probe).expect("fonts probe");
+        assert_eq!(
+            statuses, r#"[["ShiftedFace","loaded"]]"#,
+            "the font face keeps its identity when an earlier rule shifts its path"
+        );
+    }
+
     // https://drafts.csswg.org/css-font-loading/#font-face-set-ready
     #[test]
     fn isolated_and_lazy_realms_observe_font_face_status_after_settlement() {
@@ -4757,6 +4844,50 @@ mod messaging_tests {
             .render_frame(FrameId::MAIN, &clipped)
             .expect("clipped render");
         assert_eq!((clipped.width, clipped.height), (40, 30));
+    }
+
+    // https://html.spec.whatwg.org/multipage/links.html#url-decomposition-idl-attributes
+    #[test]
+    fn anchor_decomposition_uses_the_owner_document_base_and_encoding() {
+        let mut engine = engine();
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &Mount {
+                    head: ResponseHead::local(
+                        Url::parse("https://example.test/anchors").expect("mount URL"),
+                        Some("text/html; charset=Shift_JIS".to_owned()),
+                        None,
+                    ),
+                    tab: crate::protocol::TabState::default(),
+                    body: br"
+                        <!doctype html><script>
+                        var other = document.implementation.createHTMLDocument('');
+                        var base = other.createElement('base');
+                        base.setAttribute('href', 'https://other.test/dir/page');
+                        other.head.appendChild(base);
+                        var anchor = other.createElement('a');
+                        anchor.setAttribute('href', 'x?q=\u65E5');
+                        window.__anchor = [
+                          document.characterSet,
+                          anchor.hostname,
+                          anchor.pathname,
+                          anchor.search,
+                        ].join('|');
+                        </script>
+                    "
+                    .to_vec(),
+                },
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        let outcome = engine
+            .eval_in(FrameId::MAIN, "window.__anchor")
+            .expect("anchor probe");
+        assert_eq!(
+            outcome, "Shift_JIS|other.test|/dir/x|?q=%E6%97%A5",
+            "the anchor must resolve against its owner document, not the realm's document"
+        );
     }
 
     #[test]

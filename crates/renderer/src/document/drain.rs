@@ -44,7 +44,7 @@ impl Document {
     }
 
     pub(crate) fn has_ready_work(&self) -> bool {
-        if self.net_provider.in_flight() > 0 && !self.dials.has_pending() {
+        if !self.blitz_fetch_rx.is_empty() {
             return true;
         }
         if self.blitz_response_pending {
@@ -162,11 +162,12 @@ impl Document {
                                 redirect_count: 0,
                                 cookies_stored: false,
                                 referrer: None,
+                                address_space: net::AddressSpace::Public,
                             },
                         });
                     } else {
                         drop(delay);
-                        self.fail_dial(dial.context);
+                        self.fail_dial(&dial.context);
                     }
                     continue;
                 }
@@ -207,7 +208,7 @@ impl Document {
             }
             Task::DialFailed(id, fail) => {
                 if self.dials.settle(id) {
-                    self.fail_dial(fail);
+                    self.fail_dial(&fail);
                 }
             }
             Task::FragmentHashChange { old_url, url } => {
@@ -654,7 +655,10 @@ impl Document {
                         inputs,
                         ModuleContinuation::DynamicScript { element },
                         Some(element),
-                        ModuleRoot::External(url),
+                        ModuleRoot::External(crate::js::modules::ModuleKey::new(
+                            url,
+                            crate::js::modules::ModuleType::JavaScript,
+                        )),
                         true,
                     );
                 }
@@ -669,12 +673,13 @@ impl Document {
     pub(super) fn eval_module_script(
         &mut self,
         element: crate::dom::tree::NodeId,
-        name: &Url,
+        key: &crate::js::modules::ModuleKey,
     ) -> Result<(), crate::js::ModuleEvalError> {
+        let name = key.name();
         self.with_module_root(Some(element), |this| {
             this.js
                 .as_ref()
-                .map_or(Ok(()), |js| js.eval_cached_module(name.as_str()))
+                .map_or(Ok(()), |js| js.eval_cached_module(&name))
         })
     }
 

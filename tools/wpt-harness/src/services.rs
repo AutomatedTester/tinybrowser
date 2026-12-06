@@ -9,8 +9,8 @@ use std::time::Instant;
 use bytes::Bytes;
 use dial::cache::NO_PARTITION;
 use dial::{
-    CacheDecision, DialHead, HttpCache, dial_failure, outbound_request, refused_redirect,
-    watch_redirects,
+    CacheDecision, DialHead, HttpCache, Initiator, dial_failure, outbound_request,
+    refused_redirect, watch_redirects,
 };
 use http_body_util::BodyExt;
 use net::{NetError, TransportError, WireRequest, WireResponse};
@@ -176,14 +176,14 @@ struct Served {
 struct Origin {
     root: PathBuf,
     content_types: HashMap<String, String>,
-    cookies: Arc<Mutex<Vec<net::CookieRecord>>>,
+    cookies: Arc<Mutex<Vec<net::Cookie>>>,
 }
 
 impl Origin {
     fn new(
         root: PathBuf,
         content_types: HashMap<String, String>,
-        cookies: Arc<Mutex<Vec<net::CookieRecord>>>,
+        cookies: Arc<Mutex<Vec<net::Cookie>>>,
     ) -> Self {
         Self {
             root,
@@ -355,7 +355,7 @@ impl Origin {
 }
 
 // https://w3c.github.io/webdriver/#get-named-cookie
-fn driver_cookie(url: &Url, cookies: &Mutex<Vec<net::CookieRecord>>) -> Served {
+fn driver_cookie(url: &Url, cookies: &Mutex<Vec<net::Cookie>>) -> Served {
     let Some((_, name)) = url
         .query_pairs()
         .find(|(key, _)| key == "name")
@@ -388,13 +388,13 @@ fn driver_cookie(url: &Url, cookies: &Mutex<Vec<net::CookieRecord>>) -> Served {
 }
 
 // https://httpwg.org/http-extensions/draft-ietf-httpbis-rfc6265bis.html#section-5.1.3
-fn cookie_domain_covers(record: &net::CookieRecord, host: &str) -> bool {
-    if record.host_only {
-        record.domain == host
+fn cookie_domain_covers(record: &net::Cookie, host: &str) -> bool {
+    if record.domain.is_host_only() {
+        record.domain.host() == host
     } else {
-        record.domain == host
+        record.domain.host() == host
             || host
-                .strip_suffix(&record.domain)
+                .strip_suffix(record.domain.host())
                 .is_some_and(|prefix| prefix.ends_with('.'))
     }
 }
@@ -417,12 +417,12 @@ struct DriverCookie<'a> {
 }
 
 impl<'a> DriverCookie<'a> {
-    fn new(record: &'a net::CookieRecord) -> Self {
+    fn new(record: &'a net::Cookie) -> Self {
         Self {
             name: &record.name,
             value: &record.value,
             path: &record.path,
-            domain: &record.domain,
+            domain: record.domain.host(),
             secure: record.secure,
             http_only: record.http_only,
             expiry: record
@@ -434,15 +434,15 @@ impl<'a> DriverCookie<'a> {
     }
 }
 
-fn driver_same_site(same_site: net::CookieSameSite) -> &'static str {
+fn driver_same_site(same_site: net::SameSite) -> &'static str {
     match same_site {
-        net::CookieSameSite::Strict => "Strict",
-        net::CookieSameSite::Lax | net::CookieSameSite::Default => "Lax",
-        net::CookieSameSite::None => "None",
+        net::SameSite::Strict => "Strict",
+        net::SameSite::Lax | net::SameSite::Default => "Lax",
+        net::SameSite::None => "None",
     }
 }
 
-fn publish_cookies(agent: &net::Agent, view: &Mutex<Vec<net::CookieRecord>>) {
+fn publish_cookies(agent: &net::Agent, view: &Mutex<Vec<net::Cookie>>) {
     let records = agent.all_cookie_records();
     *view.lock().unwrap_or_else(PoisonError::into_inner) = records;
 }
@@ -538,6 +538,7 @@ impl net::Transport for FrameTransport {
                 headers: mapped,
                 body,
                 http2: false,
+                address_space: net::AddressSpace::Public,
             })
         })
     }
@@ -593,7 +594,7 @@ pub struct FsServices {
     manual_clock: Option<Arc<HarnessClock>>,
     storage: webstorage::StorageService<u64>,
     object_urls: webstorage::ObjectUrlStore<()>,
-    cookies: Arc<Mutex<Vec<net::CookieRecord>>>,
+    cookies: Arc<Mutex<Vec<net::Cookie>>>,
 }
 
 impl FsServices {
@@ -693,8 +694,16 @@ fn fetch_inner(
         .to_url()
         .map_or_else(|| net::about_blank().origin(), |url| url.origin());
     let sheets = HashMap::new();
-    let mut outbound =
-        outbound_request(request, &initiator, Instant::now() + DIAL_DEADLINE, &sheets)?;
+    let mut outbound = outbound_request(
+        request,
+        Initiator {
+            origin: &initiator,
+            space: net::AddressSpace::Local,
+            redirect: None,
+        },
+        Instant::now() + DIAL_DEADLINE,
+        &sheets,
+    )?;
     // https://www.rfc-editor.org/rfc/rfc9111#section-4.1
     let sent = dial::sent_headers(&outbound);
     let (stored, validators) = match cache.read(request, &sent, &initiator, NO_PARTITION)? {
@@ -704,7 +713,7 @@ fn fetch_inner(
         } => (stored, validators),
     };
     validators.apply(&mut outbound)?;
-    let blocked_redirect = watch_redirects(request, &initiator, &mut outbound);
+    let blocked_redirect = watch_redirects(request, &initiator, &mut outbound, None);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -1036,19 +1045,25 @@ mod tests {
         )
     }
 
-    fn driver_record(name: &str, domain: &str, host_only: bool) -> net::CookieRecord {
-        net::CookieRecord {
+    fn driver_record(name: &str, domain: &str, host_only: bool) -> net::Cookie {
+        net::Cookie {
             name: name.to_owned(),
             value: "value".to_owned(),
             expiry: None,
-            domain: domain.to_owned(),
+            domain: {
+                let raw = if host_only {
+                    domain.to_owned()
+                } else {
+                    format!(".{domain}")
+                };
+                net::CookieDomain::from_attribute(&raw).expect("test cookie domain")
+            },
             path: "/".to_owned(),
             created: std::time::SystemTime::UNIX_EPOCH,
             last_access: std::time::SystemTime::UNIX_EPOCH,
-            host_only,
             secure: true,
             http_only: false,
-            same_site: net::CookieSameSite::Strict,
+            same_site: net::SameSite::Strict,
             partition_key: None,
         }
     }

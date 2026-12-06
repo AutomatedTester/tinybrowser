@@ -9,7 +9,7 @@ use url::Url;
 use super::{DialContext, Document, QueuedDial, Task};
 use crate::dom::tree::NodeId;
 use crate::js::modules::{
-    DynamicImportError, FetchedModule, ModuleFetchInputs, module_fetch_inputs,
+    FetchedModule, ModuleError, ModuleFetchInputs, ModuleKey, ModuleType, module_fetch_inputs,
 };
 use crate::protocol::{DialOutcome, ResponseBody};
 use crate::task_queue::{RealmId, TaskSource};
@@ -24,7 +24,7 @@ pub(super) struct ModuleFetches {
     next: u64,
     jobs: HashMap<ModuleJobId, ModuleJob>,
     // https://html.spec.whatwg.org/multipage/webappapis.html#module-map
-    flights: HashMap<Url, Vec<ModuleJobId>>,
+    flights: HashMap<ModuleKey, Vec<ModuleJobId>>,
 }
 
 struct ModuleJob {
@@ -32,15 +32,15 @@ struct ModuleJob {
     inputs: ModuleFetchInputs,
     continuation: ModuleContinuation,
     element: Option<NodeId>,
-    name: Url,
+    key: ModuleKey,
     delays_load: bool,
     stack: Vec<ModuleRequest>,
-    visited: HashSet<Url>,
-    waiting: HashSet<Url>,
+    visited: HashSet<ModuleKey>,
+    waiting: HashSet<ModuleKey>,
 }
 
 struct ModuleRequest {
-    url: Url,
+    key: ModuleKey,
     referrer: Url,
     referrer_policy: net::ReferrerPolicy,
     root: bool,
@@ -61,11 +61,12 @@ pub(super) enum ModuleContinuation {
         token: rquickjs::Persistent<rquickjs::Value<'static>>,
         basename: String,
         specifier: String,
+        module_type: ModuleType,
     },
 }
 
 pub(super) enum ModuleRoot {
-    External(Url),
+    External(ModuleKey),
     Inline {
         name: Url,
         source: String,
@@ -75,10 +76,14 @@ pub(super) enum ModuleRoot {
 }
 
 enum ModuleStep {
-    Declare(Url),
-    Immediate(Url),
+    Declare(ModuleKey),
+    Immediate {
+        key: ModuleKey,
+        root: bool,
+    },
+    Failed(ModuleError),
     Fetch {
-        url: Url,
+        key: ModuleKey,
         referrer: Url,
         referrer_policy: net::ReferrerPolicy,
         root: bool,
@@ -98,9 +103,9 @@ impl Document {
         root: ModuleRoot,
         root_checked: bool,
     ) {
-        let name = match &root {
-            ModuleRoot::External(url) => url.clone(),
-            ModuleRoot::Inline { name, .. } => name.clone(),
+        let key = match &root {
+            ModuleRoot::External(key) => key.clone(),
+            ModuleRoot::Inline { name, .. } => ModuleKey::new(name.clone(), ModuleType::JavaScript),
         };
         let delays_load = !matches!(
             continuation,
@@ -121,10 +126,10 @@ impl Document {
             let requests = doc
                 .state
                 .module_map
-                .get(&name)
+                .get(&key)
                 .and_then(|module| module.requests.clone());
             doc.state.module_map.insert(
-                name,
+                ModuleKey::new(name, ModuleType::JavaScript),
                 FetchedModule {
                     source: source.into_bytes(),
                     base_url,
@@ -134,6 +139,7 @@ impl Document {
                     base_line: line,
                     inline: true,
                     requests,
+                    error: None,
                 },
             );
         }
@@ -149,10 +155,10 @@ impl Document {
                 inputs,
                 continuation,
                 element,
-                name: name.clone(),
+                key: key.clone(),
                 delays_load,
                 stack: vec![ModuleRequest {
-                    url: name,
+                    key,
                     referrer: stack_referrer,
                     referrer_policy: stack_referrer_policy,
                     root: root_request,
@@ -168,24 +174,35 @@ impl Document {
         loop {
             let step = self.next_module_step(id);
             match step {
-                ModuleStep::Declare(url) => {
-                    if let Err(error) = self.expand_module_job(id, &url) {
-                        self.fail_module_job(id, error);
+                ModuleStep::Declare(key) => {
+                    if let Err(error) = self.expand_module_job(id, &key) {
+                        self.store_module_error(&key, &error);
+                        self.fail_module_job(id, &error);
                         return;
                     }
                 }
-                ModuleStep::Immediate(url) => {
-                    if self.load_immediate_module(id, &url).is_err() {
-                        self.fail_module_job(id, DynamicImportError::Fetch);
+                ModuleStep::Immediate { key, root } => {
+                    let allowed = root && root_checked || self.module_request_allowed(id, &key);
+                    if !allowed {
+                        self.fail_module_job(id, &ModuleError::Fetch);
                         return;
                     }
-                    if let Err(error) = self.expand_module_job(id, &url) {
-                        self.fail_module_job(id, error);
+                    if self.load_immediate_module(id, &key).is_err() {
+                        self.fail_module_job(id, &ModuleError::Fetch);
                         return;
                     }
+                    if let Err(error) = self.expand_module_job(id, &key) {
+                        self.store_module_error(&key, &error);
+                        self.fail_module_job(id, &error);
+                        return;
+                    }
+                }
+                ModuleStep::Failed(error) => {
+                    self.fail_module_job(id, &error);
+                    return;
                 }
                 ModuleStep::Fetch {
-                    url,
+                    key,
                     referrer,
                     referrer_policy,
                     root,
@@ -193,7 +210,7 @@ impl Document {
                     if self
                         .start_module_fetch(
                             id,
-                            &url,
+                            &key,
                             &referrer,
                             referrer_policy,
                             root,
@@ -201,7 +218,7 @@ impl Document {
                         )
                         .is_err()
                     {
-                        self.fail_module_job(id, DynamicImportError::Fetch);
+                        self.fail_module_job(id, &ModuleError::Fetch);
                         return;
                     }
                 }
@@ -226,17 +243,28 @@ impl Document {
                     ModuleStep::Wait
                 };
             };
-            if job.visited.contains(&request.url) {
+            if job.visited.contains(&request.key) {
                 continue;
             }
             // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-the-descendants-of-and-link-a-module-script
-            if job.waiting.contains(&request.url) {
+            if job.waiting.contains(&request.key) {
                 continue;
+            }
+            // https://html.spec.whatwg.org/multipage/webappapis.html#concept-script-error-to-rethrow
+            let stored_error = self
+                .world
+                .borrow()
+                .doc()
+                .state
+                .module_map
+                .error(&request.key);
+            if let Some(error) = stored_error {
+                return ModuleStep::Failed(error);
             }
             let entry = {
                 let world = self.world.borrow();
                 let doc = world.doc();
-                doc.state.module_map.get(&request.url).map(|module| {
+                doc.state.module_map.get(&request.key).map(|module| {
                     (
                         module.requests.clone(),
                         module.base_url.clone(),
@@ -246,20 +274,25 @@ impl Document {
             };
             match entry {
                 Some((Some(requests), base_url, referrer_policy)) => {
-                    job.visited.insert(request.url);
+                    job.visited.insert(request.key);
                     push_module_requests(&mut job.stack, requests, &base_url, referrer_policy);
                 }
                 Some((None, _, _)) => {
-                    job.visited.insert(request.url.clone());
-                    return ModuleStep::Declare(request.url);
+                    job.visited.insert(request.key.clone());
+                    return ModuleStep::Declare(request.key);
                 }
-                None if request.url.scheme() == "data" || request.url.scheme() == "blob" => {
-                    job.visited.insert(request.url.clone());
-                    return ModuleStep::Immediate(request.url);
+                None if request.key.url.scheme() == "data"
+                    || request.key.url.scheme() == "blob" =>
+                {
+                    job.visited.insert(request.key.clone());
+                    return ModuleStep::Immediate {
+                        key: request.key,
+                        root: request.root,
+                    };
                 }
                 None => {
                     return ModuleStep::Fetch {
-                        url: request.url,
+                        key: request.key,
                         referrer: request.referrer,
                         referrer_policy: request.referrer_policy,
                         root: request.root,
@@ -269,25 +302,21 @@ impl Document {
         }
     }
 
-    fn expand_module_job(
-        &mut self,
-        id: ModuleJobId,
-        url: &Url,
-    ) -> Result<(), crate::js::modules::DynamicImportError> {
+    fn expand_module_job(&mut self, id: ModuleJobId, key: &ModuleKey) -> Result<(), ModuleError> {
         let realm = self
             .module_fetches
             .jobs
             .get(&id)
             .ok_or_else(engine_declaration_error)?
             .realm;
-        self.declare_module_requests(realm, url)?;
+        self.declare_module_requests(realm, key)?;
         let (requests, base_url, referrer_policy) = {
             let world = self.world.borrow();
             let doc = world.doc();
             let module = doc
                 .state
                 .module_map
-                .get(url)
+                .get(key)
                 .ok_or_else(engine_declaration_error)?;
             (
                 module.requests.clone().unwrap_or_default(),
@@ -304,63 +333,50 @@ impl Document {
         Ok(())
     }
 
+    // https://html.spec.whatwg.org/multipage/webappapis.html#module-type-allowed
+    fn module_mime_allowed(key: &ModuleKey, content_type: Option<&str>) -> bool {
+        match key.module_type {
+            ModuleType::JavaScript => crate::js::javascript_module_mime(content_type),
+            ModuleType::Json => crate::js::json_module_mime(content_type),
+        }
+    }
+
     // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-single-module-script
     fn start_module_fetch(
         &mut self,
         id: ModuleJobId,
-        url: &Url,
+        key: &ModuleKey,
         referrer: &Url,
         referrer_policy: net::ReferrerPolicy,
         root: bool,
         root_checked: bool,
     ) -> Result<(), ()> {
+        let url = &key.url;
         if url.scheme() != "http" && url.scheme() != "https" {
             return Err(());
         }
-        let (element, inputs, delays_load) = {
+        let (inputs, delays_load) = {
             let Some(job) = self.module_fetches.jobs.get(&id) else {
                 return Err(());
             };
-            (job.element, job.inputs.clone(), job.delays_load)
+            (job.inputs.clone(), job.delays_load)
         };
         // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-the-descendants-of-and-link-a-module-script
-        if let Some(waiters) = self.module_fetches.flights.get_mut(url) {
+        if let Some(waiters) = self.module_fetches.flights.get_mut(key) {
             waiters.push(id);
             if let Some(job) = self.module_fetches.jobs.get_mut(&id) {
-                job.waiting.insert(url.clone());
+                job.waiting.insert(key.clone());
             }
             return Ok(());
         }
-        if !(root && root_checked) {
-            let target = element.or_else(|| self.document_node());
-            let violations = {
-                let world = self.world.borrow();
-                let doc = world.doc();
-                inputs.csp.check_request(
-                    &inputs.initiator,
-                    &doc.document_url,
-                    url,
-                    inputs.destination,
-                    Some(crate::csp::ScriptRequest {
-                        nonce: &inputs.nonce,
-                        parser_inserted: false,
-                        integrity: "",
-                    }),
-                )
-            };
-            if !violations.is_empty()
-                && let Some(target) = target
-            {
-                self.fire_csp_violations(target, &violations);
-            }
-            if crate::csp::blocks(&violations) {
-                return Err(());
-            }
+        let allowed = root && root_checked || self.module_request_allowed(id, key);
+        if !allowed {
+            return Err(());
         }
         let request = if root {
-            inputs.root_request(url)
+            inputs.root_request(url, key.module_type)
         } else {
-            inputs.child_request(url, referrer, referrer_policy)
+            inputs.child_request(url, referrer, referrer_policy, key.module_type)
         };
         let integrity = {
             let world = self.world.borrow();
@@ -369,6 +385,7 @@ impl Document {
         let dial = QueuedDial {
             context: DialContext::ModuleScript {
                 job: id,
+                key: key.clone(),
                 delays_load,
             },
             req: request,
@@ -379,16 +396,50 @@ impl Document {
         self.queue_dial(dial);
         self.module_fetches
             .flights
-            .entry(url.clone())
+            .entry(key.clone())
             .or_default()
             .push(id);
         if let Some(job) = self.module_fetches.jobs.get_mut(&id) {
-            job.waiting.insert(url.clone());
+            job.waiting.insert(key.clone());
         }
         Ok(())
     }
 
-    fn load_immediate_module(&mut self, id: ModuleJobId, url: &Url) -> Result<(), ()> {
+    // https://w3c.github.io/webappsec-csp/#should-block-request
+    fn module_request_allowed(&mut self, id: ModuleJobId, key: &ModuleKey) -> bool {
+        let Some((element, inputs)) = self
+            .module_fetches
+            .jobs
+            .get(&id)
+            .map(|job| (job.element, job.inputs.clone()))
+        else {
+            return false;
+        };
+        let violations = {
+            let world = self.world.borrow();
+            let doc = world.doc();
+            inputs.csp.check_request(
+                &inputs.initiator,
+                &doc.document_url,
+                &key.url,
+                inputs.destination_for(key.module_type),
+                Some(crate::csp::ScriptRequest {
+                    nonce: &inputs.nonce,
+                    parser_inserted: false,
+                    integrity: "",
+                }),
+            )
+        };
+        if !violations.is_empty()
+            && let Some(target) = element.or_else(|| self.document_node())
+        {
+            self.fire_csp_violations(target, &violations);
+        }
+        !crate::csp::blocks(&violations)
+    }
+
+    fn load_immediate_module(&mut self, id: ModuleJobId, key: &ModuleKey) -> Result<(), ()> {
+        let url = &key.url;
         let Some((referrer_policy, credentials, nonce)) =
             self.module_fetches.jobs.get(&id).map(|job| {
                 (
@@ -408,7 +459,12 @@ impl Document {
                     .object_url_contents(url.as_str())
                     .map(|contents| contents.to_string().into_bytes()),
                 "data" => {
-                    crate::engine::decode_data_url_bounded(url.as_str()).map(|(_, body)| body)
+                    // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-single-module-script
+                    crate::engine::decode_data_url_bounded(url.as_str())
+                        .filter(|(content_type, _)| {
+                            Self::module_mime_allowed(key, Some(content_type))
+                        })
+                        .map(|(_, body)| body)
                 }
                 _ => None,
             }
@@ -419,7 +475,7 @@ impl Document {
         let world = self.world.borrow();
         let mut doc = world.doc_mut();
         doc.state.module_map.insert(
-            url.clone(),
+            key.clone(),
             FetchedModule {
                 source,
                 base_url: url.clone(),
@@ -429,6 +485,7 @@ impl Document {
                 base_line: 0,
                 inline: false,
                 requests: None,
+                error: None,
             },
         );
         Ok(())
@@ -437,15 +494,15 @@ impl Document {
     fn declare_module_requests(
         &mut self,
         realm: RealmId,
-        url: &Url,
-    ) -> Result<(), crate::js::modules::DynamicImportError> {
+        key: &ModuleKey,
+    ) -> Result<(), ModuleError> {
         self.realm_js(realm)
             .ok_or_else(engine_declaration_error)?
-            .declare_module(url.as_str())
+            .declare_module(&key.name())
             .map(|_| ())
     }
 
-    fn realm_js(&self, realm: RealmId) -> Option<&crate::js::JsRealm> {
+    pub(super) fn realm_js(&self, realm: RealmId) -> Option<&crate::js::JsRealm> {
         if self.world.borrow().realm_id() == realm {
             self.js.as_ref()
         } else {
@@ -456,11 +513,12 @@ impl Document {
     pub(super) fn finish_module_fetch(
         &mut self,
         id: ModuleJobId,
-        request_url: &Url,
+        key: &ModuleKey,
         outcome: DialOutcome,
         integrity: Option<&str>,
     ) {
-        let Some(jobs) = self.module_fetches.flights.remove(request_url) else {
+        let request_url = &key.url;
+        let Some(jobs) = self.module_fetches.flights.remove(key) else {
             return;
         };
         if !jobs.contains(&id) {
@@ -470,7 +528,7 @@ impl Document {
             self.module_fetches.jobs.get(&id).map(|job| {
                 (
                     job.element,
-                    job.inputs.destination,
+                    job.inputs.destination_for(key.module_type),
                     job.inputs.credentials,
                     job.inputs.nonce.clone(),
                     job.inputs.referrer_policy,
@@ -482,7 +540,7 @@ impl Document {
         let blocked = outcome.final_url != *request_url
             && self.response_url_blocked(&outcome.final_url, request_url, destination, element);
         let ResponseBody::Bytes(source) = outcome.body else {
-            self.fail_module_jobs(&jobs, DynamicImportError::Fetch);
+            self.fail_module_jobs(&jobs, &ModuleError::Fetch);
             return;
         };
         // https://www.w3.org/TR/SRI/#verify-integrity
@@ -490,10 +548,10 @@ impl Document {
             integrity.is_none_or(|metadata| crate::csp::integrity_verifies(metadata, &source));
         if blocked
             || !(200..300).contains(&outcome.status)
-            || !crate::js::javascript_module_mime(outcome.content_type.as_deref())
+            || !Self::module_mime_allowed(key, outcome.content_type.as_deref())
             || !integrity_ok
         {
-            self.fail_module_jobs(&jobs, DynamicImportError::Fetch);
+            self.fail_module_jobs(&jobs, &ModuleError::Fetch);
             return;
         }
         let referrer_policy = net::ReferrerPolicy::from_header(
@@ -508,7 +566,7 @@ impl Document {
             let world = self.world.borrow();
             let mut doc = world.doc_mut();
             doc.state.module_map.insert(
-                request_url.clone(),
+                key.clone(),
                 FetchedModule {
                     source,
                     base_url: outcome.final_url.clone(),
@@ -518,16 +576,17 @@ impl Document {
                     base_line: 0,
                     inline: false,
                     requests: None,
+                    error: None,
                 },
             );
         }
         for job_id in &jobs {
             if let Some(job) = self.module_fetches.jobs.get_mut(job_id) {
-                job.waiting.remove(request_url);
+                job.waiting.remove(key);
                 let referrer = job.inputs.referrer.clone();
                 let referrer_policy = job.inputs.referrer_policy;
                 job.stack.push(ModuleRequest {
-                    url: request_url.clone(),
+                    key: key.clone(),
                     referrer,
                     referrer_policy,
                     root: false,
@@ -539,14 +598,14 @@ impl Document {
         }
     }
 
-    pub(super) fn fail_module_job(&mut self, id: ModuleJobId, error: DynamicImportError) {
+    pub(super) fn fail_module_job(&mut self, id: ModuleJobId, error: &ModuleError) {
         let Some(job) = self.module_fetches.jobs.get(&id) else {
             return;
         };
-        let urls: Vec<Url> = job.waiting.iter().cloned().collect();
+        let keys: Vec<ModuleKey> = job.waiting.iter().cloned().collect();
         let mut jobs = vec![id];
-        for url in urls {
-            if let Some(mut waiters) = self.module_fetches.flights.remove(&url) {
+        for key in keys {
+            if let Some(mut waiters) = self.module_fetches.flights.remove(&key) {
                 jobs.append(&mut waiters);
             }
         }
@@ -554,13 +613,13 @@ impl Document {
         self.fail_module_jobs(&jobs.into_iter().collect::<Vec<_>>(), error);
     }
 
-    fn fail_module_jobs(&mut self, jobs: &[ModuleJobId], error: DynamicImportError) {
+    fn fail_module_jobs(&mut self, jobs: &[ModuleJobId], error: &ModuleError) {
         for id in jobs {
-            self.finish_module_job_by_id(*id, Some(error));
+            self.finish_module_job_by_id(*id, Some(error.clone()));
         }
     }
 
-    fn finish_module_job_by_id(&mut self, id: ModuleJobId, error: Option<DynamicImportError>) {
+    fn finish_module_job_by_id(&mut self, id: ModuleJobId, error: Option<ModuleError>) {
         let Some(job) = self.module_fetches.jobs.remove(&id) else {
             return;
         };
@@ -568,40 +627,54 @@ impl Document {
             jobs.retain(|job| *job != id);
             !jobs.is_empty()
         });
+        if let Some(error) = &error {
+            // https://html.spec.whatwg.org/multipage/webappapis.html#concept-script-error-to-rethrow
+            self.store_module_error(&job.key, error);
+        }
         self.finish_module_job(job, error);
         // https://html.spec.whatwg.org/multipage/webappapis.html#run-a-module-script
         self.retry_pending_module_evals();
         self.maybe_finish_document_end();
     }
 
-    fn finish_module_job(&mut self, job: ModuleJob, error: Option<DynamicImportError>) {
+    fn finish_module_job(&mut self, job: ModuleJob, error: Option<ModuleError>) {
         match job.continuation {
             ModuleContinuation::Deferred { element } => {
-                self.settle_deferred_module(element, job.name, error.is_some());
+                self.settle_deferred_module(element, job.key, error.as_ref());
             }
             ModuleContinuation::DynamicScript { element } => {
                 if !self.element_in_document(element) {
                     return;
                 }
-                if error.is_some() {
-                    self.record_event(crate::protocol::RendererEvent::ScriptFailed);
-                    self.tasks
-                        .push(TaskSource::DomManipulation, Task::NodeError(element));
-                    return;
-                }
-                let external = self.module_script_from_external_file(element);
-                match self.with_neutralized_document(element, |this| {
-                    this.eval_module_script(element, &job.name)
-                }) {
-                    // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-the-descendants-of-and-link-a-module-script
-                    Err(crate::js::ModuleEvalError::Link) => {
+                match error {
+                    // https://html.spec.whatwg.org/multipage/webappapis.html#concept-script-error-to-rethrow
+                    Some(ModuleError::Script(_)) => {
+                        self.record_event(crate::protocol::RendererEvent::ScriptFailed);
+                        self.report_module_error(&job.key);
+                        // https://html.spec.whatwg.org/multipage/scripting.html#execute-the-script-block
+                        if self.module_script_from_external_file(element) {
+                            self.tasks
+                                .push(TaskSource::DomManipulation, Task::NodeLoad(element));
+                        }
+                        self.adopt_js_work();
+                        return;
+                    }
+                    Some(ModuleError::Fetch) => {
                         self.record_event(crate::protocol::RendererEvent::ScriptFailed);
                         self.tasks
                             .push(TaskSource::DomManipulation, Task::NodeError(element));
+                        return;
                     }
-                    Err(crate::js::ModuleEvalError::Runtime) => {
+                    None => {}
+                }
+                let external = self.module_script_from_external_file(element);
+                match self.with_neutralized_document(element, |this| {
+                    this.eval_module_script(element, &job.key)
+                }) {
+                    // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-the-descendants-of-and-link-a-module-script
+                    // https://html.spec.whatwg.org/multipage/scripting.html#execute-the-script-block
+                    Err(crate::js::ModuleEvalError::Link | crate::js::ModuleEvalError::Runtime) => {
                         self.record_event(crate::protocol::RendererEvent::ScriptFailed);
-                        // https://html.spec.whatwg.org/multipage/scripting.html#execute-the-script-block
                         if external {
                             self.tasks
                                 .push(TaskSource::DomManipulation, Task::NodeLoad(element));
@@ -622,8 +695,7 @@ impl Document {
                         }
                         self.pending_module_evals.push(super::PendingModuleEval {
                             element,
-                            name: job.name.clone(),
-                            load_fired: external,
+                            key: job.key.clone(),
                         });
                     }
                 }
@@ -634,7 +706,7 @@ impl Document {
                 if !self.element_in_document(element) {
                     return;
                 }
-                if error.is_some_and(|error| error == DynamicImportError::Fetch) {
+                if matches!(error, Some(ModuleError::Fetch)) {
                     self.tasks
                         .push(TaskSource::DomManipulation, Task::NodeError(element));
                 } else {
@@ -647,16 +719,34 @@ impl Document {
                 token,
                 basename,
                 specifier,
+                module_type,
             } => {
                 self.fire_realm(realm, |js| match error {
                     Some(error) => js.fail_dynamic_import(token, &specifier, error),
-                    None => js.finish_dynamic_import(token, &basename, &specifier),
+                    None => js.finish_dynamic_import(token, &basename, &specifier, module_type),
                 });
             }
         }
     }
 
-    fn settle_deferred_module(&mut self, element: NodeId, name: Url, failed: bool) {
+    // https://html.spec.whatwg.org/multipage/webappapis.html#concept-script-error-to-rethrow
+    fn store_module_error(&self, key: &ModuleKey, error: &ModuleError) {
+        if let ModuleError::Script(value) = error {
+            self.world
+                .borrow()
+                .doc_mut()
+                .state
+                .module_map
+                .set_error(key, value.clone());
+        }
+    }
+
+    fn settle_deferred_module(
+        &mut self,
+        element: NodeId,
+        key: ModuleKey,
+        error: Option<&ModuleError>,
+    ) {
         if let Some(module) = self.deferred_modules.iter_mut().find(|module| {
             matches!(
                 module,
@@ -664,10 +754,13 @@ impl Document {
                     if *waiting == element
             )
         }) {
-            *module = if failed {
-                super::DeferredModule::Failed(element)
-            } else {
-                super::DeferredModule::Ready { element, name }
+            // https://html.spec.whatwg.org/multipage/webappapis.html#concept-script-error-to-rethrow
+            *module = match error {
+                None => super::DeferredModule::Ready { element, key },
+                Some(ModuleError::Script(_)) => {
+                    super::DeferredModule::ErrorToRethrow { element, key }
+                }
+                Some(ModuleError::Fetch) => super::DeferredModule::Failed(element),
             };
         }
     }
@@ -709,7 +802,8 @@ impl Document {
             basename,
             specifier,
             base_url,
-            url,
+            key,
+            module_type,
             credentials,
             nonce,
             referrer_policy,
@@ -717,7 +811,7 @@ impl Document {
         } = request;
         let inputs = {
             let world = self.world.borrow();
-            let mut inputs = module_fetch_inputs(&world, url.as_str());
+            let mut inputs = module_fetch_inputs(&world, key.url.as_str());
             inputs.referrer = base_url.clone();
             inputs.credentials = credentials;
             inputs.request_policy = crate::protocol::RequestPolicy::ModuleScript { credentials };
@@ -726,7 +820,12 @@ impl Document {
             if let Some(policy) = referrer_policy {
                 inputs.referrer_policy = policy;
             }
-            if let Some(module) = world.doc().state.module_map.get(&base_url) {
+            if let Some(module) = world
+                .doc()
+                .state
+                .module_map
+                .get(&ModuleKey::new(base_url, ModuleType::JavaScript))
+            {
                 inputs.referrer = module.base_url.clone();
                 if referrer_policy.is_none() {
                     inputs.referrer_policy = module.referrer_policy;
@@ -742,27 +841,28 @@ impl Document {
                 token,
                 basename,
                 specifier,
+                module_type,
             },
             None,
-            ModuleRoot::External(url),
+            ModuleRoot::External(key),
             false,
         );
     }
 }
 
-fn engine_declaration_error() -> crate::js::modules::DynamicImportError {
-    DynamicImportError::Parse
+fn engine_declaration_error() -> ModuleError {
+    ModuleError::Fetch
 }
 
 fn push_module_requests(
     stack: &mut Vec<ModuleRequest>,
-    requests: Vec<Url>,
+    requests: Vec<ModuleKey>,
     base_url: &Url,
     referrer_policy: net::ReferrerPolicy,
 ) {
-    for url in requests.into_iter().rev() {
+    for key in requests.into_iter().rev() {
         stack.push(ModuleRequest {
-            url,
+            key,
             referrer: base_url.clone(),
             referrer_policy,
             root: false,

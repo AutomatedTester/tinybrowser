@@ -11,10 +11,11 @@ use net::{
 };
 use url::Url;
 
-use crate::body::{BodyEvent, BodyReader};
+use crate::body::{BodyEvent, BodyMode, BodyReader};
 use crate::cache::{CacheDecision, HttpCache, Validators};
 use crate::{
-    DialHead, dial_failure, outbound_request, refused_redirect, sent_headers, watch_redirects,
+    DialHead, Initiator, dial_failure, outbound_request, refused_redirect, sent_headers,
+    watch_redirects,
 };
 
 pub trait Admission: Send + Sync {
@@ -119,7 +120,7 @@ impl Dialer {
     pub async fn dial<A, S>(
         &self,
         request: &DialRequest,
-        initiator: &url::Origin,
+        initiator: Initiator<'_>,
         partition: u64,
         overrides: net::RequestOverrides,
         admission: &A,
@@ -138,7 +139,7 @@ impl Dialer {
     async fn dial_unfiltered<A, S>(
         &self,
         request: &DialRequest,
-        initiator: &url::Origin,
+        initiator: Initiator<'_>,
         partition: u64,
         overrides: net::RequestOverrides,
         admission: &A,
@@ -157,26 +158,13 @@ impl Dialer {
         if let Some(cookie) = self.agent.outbound_cookie_header(&outbound) {
             sent.push(("cookie".to_owned(), cookie));
         }
-        let (stored, validators) = match self.cache.read(request, &sent, initiator, partition)? {
-            CacheDecision::Hit(hit) => return Ok(hit),
-            CacheDecision::Miss {
-                stored, validators, ..
-            } => (stored, validators),
-        };
         let result = match self
-            .send_head(
-                request,
-                initiator,
-                stored.as_ref(),
-                &validators,
-                outbound,
-                admission,
-            )
+            .fetch_head(request, &sent, initiator, partition, outbound, admission)
             .await?
         {
             HeadResult::Done(outcome) => {
                 self.cache
-                    .remember(request, &sent, initiator, partition, &outcome);
+                    .remember(request, &sent, initiator.origin, partition, &outcome);
                 Ok(*outcome)
             }
             HeadResult::Response { response, permit } => {
@@ -184,7 +172,7 @@ impl Dialer {
                     match sink.start_stream(StreamInput {
                         request,
                         sent: &sent,
-                        initiator,
+                        initiator: initiator.origin,
                         partition,
                         response,
                         permit,
@@ -193,27 +181,75 @@ impl Dialer {
                         StreamStart::Streamed(outcome) => Ok(*outcome),
                         StreamStart::Buffer { response, permit } => {
                             self.buffer_response(
-                                request, &sent, initiator, partition, *response, permit,
+                                request,
+                                &sent,
+                                initiator.origin,
+                                partition,
+                                *response,
+                                permit,
                             )
                             .await
                         }
                     }
                 } else {
-                    self.buffer_response(request, &sent, initiator, partition, *response, permit)
-                        .await
+                    self.buffer_response(
+                        request,
+                        &sent,
+                        initiator.origin,
+                        partition,
+                        *response,
+                        permit,
+                    )
+                    .await
                 }
             }
         };
         if let Ok(outcome) = &result {
-            self.remember_sheet(request, initiator, outcome.status, &outcome.final_url);
+            self.remember_sheet(
+                request,
+                initiator.origin,
+                outcome.status,
+                &outcome.final_url,
+            );
         }
         result
+    }
+
+    async fn fetch_head<A: Admission>(
+        &self,
+        request: &DialRequest,
+        sent: &[(String, String)],
+        initiator: Initiator<'_>,
+        partition: u64,
+        outbound: Request,
+        admission: &A,
+    ) -> Result<HeadResult<A::Permit>, DialFailure> {
+        // https://www.rfc-editor.org/rfc/rfc9111#section-4.1
+        let (stored, validators) =
+            match self
+                .cache
+                .read(request, sent, initiator.origin, partition)?
+            {
+                CacheDecision::Hit(hit) => return Ok(HeadResult::Done(Box::new(hit))),
+                CacheDecision::Miss {
+                    stored, validators, ..
+                } => (stored, validators),
+            };
+        self.send_head(
+            request,
+            initiator,
+            stored.as_ref(),
+            &validators,
+            outbound,
+            admission,
+        )
+        .await
     }
 
     async fn send_head<A: Admission>(
         &self,
         request: &DialRequest,
-        initiator: &url::Origin,
+        initiator: Initiator<'_>,
         stored: Option<&DialOutcome>,
         validators: &Validators,
         mut outbound: Request,
@@ -222,7 +258,8 @@ impl Dialer {
         let deadline = Instant::now() + crate::budget(request);
         let permit = admission.acquire(deadline).await?;
         validators.apply(&mut outbound)?;
-        let blocked_redirect = watch_redirects(request, initiator, &mut outbound);
+        let blocked_redirect =
+            watch_redirects(request, initiator.origin, &mut outbound, initiator.redirect);
         let response = match self.agent.send(outbound).await {
             Ok(response) => response,
             Err(error) => {
@@ -263,7 +300,13 @@ impl Dialer {
         let body = if head.null_body() {
             ResponseBody::Bytes(Vec::new())
         } else {
-            let mut reader = BodyReader::new(response, request.integrity.clone(), true).await;
+            let mut reader = BodyReader::new(
+                response,
+                BodyMode::Buffer {
+                    integrity: request.integrity.clone(),
+                },
+            )
+            .await;
             loop {
                 match reader.next().await {
                     BodyEvent::Chunk(_) => {}
@@ -310,7 +353,7 @@ impl Dialer {
     fn build_outbound(
         &self,
         request: &DialRequest,
-        initiator: &url::Origin,
+        initiator: Initiator<'_>,
         deadline: Instant,
     ) -> Result<Request, DialFailure> {
         let sheets = self
@@ -337,7 +380,12 @@ pub fn orb_filter(request: &DialRequest, outcome: DialOutcome) -> DialOutcome {
         ResponseBody::Bytes(bytes) => Some(bytes.as_slice()),
         ResponseBody::Undecodable | ResponseBody::Streamed(_) => None,
     };
-    if net::orb::blocks(outcome.content_type.as_deref(), nosniff, body) {
+    let supplied = outcome
+        .content_type
+        .as_deref()
+        .and_then(net::mime::extract_mime_type);
+    let essence = supplied.as_ref().map(net::mime::MimeType::essence);
+    if net::orb::blocks(essence, nosniff, body) {
         return DialOutcome {
             content_type: None,
             headers: Vec::new(),
@@ -415,6 +463,7 @@ mod tests {
                     headers,
                     body: buffered_body(Bytes::from_static(b"body{}")),
                     http2: false,
+                    address_space: net::AddressSpace::Public,
                 })
             })
         }
@@ -458,6 +507,7 @@ mod tests {
                         headers,
                         body: buffered_body(Bytes::from_static(b"body{}")),
                         http2: false,
+                        address_space: net::AddressSpace::Public,
                     })
                 } else {
                     headers.insert("cache-control", "max-age=60").unwrap();
@@ -467,6 +517,7 @@ mod tests {
                         headers,
                         body: buffered_body(Bytes::new()),
                         http2: false,
+                        address_space: net::AddressSpace::Public,
                     })
                 }
             })
@@ -484,6 +535,11 @@ mod tests {
         let agent = Agent::with_transport(options, Arc::clone(&transport) as Arc<dyn Transport>);
         let dialer = Dialer::new(agent, cache);
         let origin = Url::parse("https://page.test/").unwrap().origin();
+        let initiator = Initiator {
+            origin: &origin,
+            space: net::AddressSpace::Public,
+            redirect: None,
+        };
         let request = test_request(
             "https://page.test/data",
             RequestPolicy::Fetch(CorsRequest {
@@ -498,7 +554,7 @@ mod tests {
         let first = dialer
             .dial(
                 &request,
-                &origin,
+                initiator,
                 1,
                 net::RequestOverrides::default(),
                 &Unlimited,
@@ -510,7 +566,7 @@ mod tests {
         let revalidated = dialer
             .dial(
                 &request,
-                &origin,
+                initiator,
                 1,
                 net::RequestOverrides::default(),
                 &Unlimited,
@@ -539,7 +595,7 @@ mod tests {
         let cached = dialer
             .dial(
                 &request,
-                &origin,
+                initiator,
                 1,
                 net::RequestOverrides::default(),
                 &Unlimited,
@@ -563,6 +619,11 @@ mod tests {
         let agent = Agent::with_transport(options, Arc::clone(&transport) as Arc<dyn Transport>);
         let dialer = Dialer::new(agent, cache);
         let origin = Url::parse("https://page.test/").unwrap().origin();
+        let initiator = Initiator {
+            origin: &origin,
+            space: net::AddressSpace::Public,
+            redirect: None,
+        };
         let overrides = net::RequestOverrides {
             identity: None,
             extra_headers: net::RequestOverrides::parse_extra_headers(&[(
@@ -586,7 +647,7 @@ mod tests {
         let first = dialer
             .dial(
                 &fetch_req,
-                &origin,
+                initiator,
                 1,
                 overrides.clone(),
                 &Unlimited,
@@ -601,7 +662,7 @@ mod tests {
         let cached = dialer
             .dial(
                 &fetch_req,
-                &origin,
+                initiator,
                 1,
                 overrides.clone(),
                 &Unlimited,
@@ -624,7 +685,7 @@ mod tests {
         let _sheet = dialer
             .dial(
                 &sheet_req,
-                &origin,
+                initiator,
                 1,
                 overrides.clone(),
                 &Unlimited,
@@ -639,12 +700,85 @@ mod tests {
             ReferrerRequest::Url(Url::parse("https://cdn.test/style.css").unwrap()),
         );
         let _font = dialer
-            .dial(&font_req, &origin, 1, overrides, &Unlimited, &BufferedOnly)
+            .dial(
+                &font_req,
+                initiator,
+                1,
+                overrides,
+                &Unlimited,
+                &BufferedOnly,
+            )
             .await
             .expect("font dial");
         assert_eq!(
             transport.last_referer.lock().unwrap().as_deref(),
             Some("https://cdn.test/style.css")
+        );
+    }
+
+    // https://w3c.github.io/webappsec-fetch-metadata/#sec-fetch-user-header
+    #[test]
+    fn a_top_level_document_is_typed_once_and_keeps_its_lax_session() {
+        let idp = Url::parse("https://idp.example/sso").unwrap();
+        let rp = Url::parse("https://rp.example/callback").unwrap();
+        let rp_origin = rp.origin();
+        let agent = Agent::with_transport(
+            AgentOptions::default(),
+            Arc::new(RecordingTransport::new()) as Arc<dyn Transport>,
+        );
+        assert!(agent.store_cookie_http("session=1; SameSite=Lax; Secure", &idp));
+
+        let mut navigation = DialRequest::new(RequestPolicy::FrameLoad, &idp, &rp_origin);
+        navigation.frame = Some(net::FrameId::MAIN);
+        navigation.destination = net::Destination::Document {
+            user_activated: true,
+        };
+        navigation.partition_key = net::site(&idp).map(|site| site.to_string());
+        let outbound = crate::outbound_request(
+            &navigation,
+            Initiator {
+                origin: &rp_origin,
+                space: net::AddressSpace::Public,
+                redirect: None,
+            },
+            Instant::now(),
+            &HashMap::new(),
+        )
+        .expect("navigation request");
+        assert!(outbound.destination.is_top_level_navigation());
+        assert!(
+            outbound.headers.get("sec-fetch-user").is_some(),
+            "a user-activated navigation carries Sec-Fetch-User"
+        );
+        assert_eq!(
+            agent.outbound_cookie_header(&outbound).as_deref(),
+            Some("session=1"),
+            "the idp session cookie survives a cross-site top-level navigation"
+        );
+
+        let mut nested = DialRequest::new(RequestPolicy::FrameLoad, &idp, &rp_origin);
+        nested.frame = Some(net::FrameId::new(2));
+        nested.partition_key = net::site(&rp).map(|site| site.to_string());
+        let outbound = crate::outbound_request(
+            &nested,
+            Initiator {
+                origin: &rp_origin,
+                space: net::AddressSpace::Public,
+                redirect: None,
+            },
+            Instant::now(),
+            &HashMap::new(),
+        )
+        .expect("iframe request");
+        assert!(!outbound.destination.is_top_level_navigation());
+        assert!(
+            outbound.headers.get("sec-fetch-user").is_none(),
+            "an iframe navigation is not a user-activated top-level document"
+        );
+        assert_eq!(
+            agent.outbound_cookie_header(&outbound),
+            None,
+            "the same cookie stays out of a cross-site subframe"
         );
     }
 }

@@ -135,7 +135,6 @@ impl RendererHandle {
         target: &RendererLock,
         partition: &PartitionServices,
         registry: &Arc<AssignmentRegistry>,
-        tabs: &TabRegistry,
     ) -> io::Result<()> {
         let bound_fresh = {
             let mut lock = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
@@ -157,7 +156,6 @@ impl RendererHandle {
                 &self.kill,
                 self.id,
                 Arc::clone(registry),
-                tabs.clone(),
             );
         }
         Ok(())
@@ -544,19 +542,130 @@ fn live_assignment(
     Ok(Some(assignment))
 }
 
-async fn race_dial(
-    network: &crate::network::TabNetworkHandle,
-    request: &renderer::DialRequest,
-    initiator: &url::Origin,
+struct DialTask {
+    network: crate::network::TabNetworkHandle,
+    request: Box<renderer::DialRequest>,
+    initiator: url::Origin,
+    initiator_space: net::AddressSpace,
     assignment: RendererAssignmentId,
-    mut kill: watch::Receiver<bool>,
-    mut cancel: watch::Receiver<bool>,
-) -> Result<renderer::DialOutcome, renderer::DialFailure> {
-    tokio::select! {
-        biased;
-        _ = kill.changed() => Err(renderer::DialFailure::Cancelled),
-        _ = cancel.changed() => Err(renderer::DialFailure::Cancelled),
-        result = network.dial_request(request, initiator, assignment) => result,
+    redirect: Option<net::RequestRedirectGate>,
+    refused: Arc<Mutex<Option<(Url, u16)>>>,
+    kill: watch::Receiver<bool>,
+    cancel: watch::Receiver<bool>,
+    registry: Arc<AssignmentRegistry>,
+    tabs: TabRegistry,
+    browser: crate::browser::BrowserHandle,
+    site: Site,
+    tab_id: TabId,
+}
+
+impl DialTask {
+    async fn race(&mut self) -> Result<renderer::DialOutcome, renderer::DialFailure> {
+        tokio::select! {
+            biased;
+            _ = self.kill.changed() => Err(renderer::DialFailure::Cancelled),
+            _ = self.cancel.changed() => Err(renderer::DialFailure::Cancelled),
+            result = self.network.dial_request(
+                &self.request,
+                &self.initiator,
+                self.initiator_space,
+                self.assignment,
+                self.redirect.as_ref(),
+            ) => result,
+        }
+    }
+
+    fn cancel_streamed(&self, outcome: &Result<renderer::DialOutcome, renderer::DialFailure>) {
+        if let Ok(head) = outcome
+            && let renderer::ResponseBody::Streamed(stream) = &head.body
+        {
+            self.network.cancel_stream(self.assignment, *stream);
+        }
+    }
+
+    // https://fetch.spec.whatwg.org/#http-redirect-fetch
+    fn refuse_cross_site(
+        &self,
+        next: Url,
+        hop_status: u16,
+        outcome: &Result<renderer::DialOutcome, renderer::DialFailure>,
+    ) -> Result<renderer::DialOutcome, renderer::DialFailure> {
+        self.cancel_streamed(outcome);
+        if redirect_is_bodyless_get(&self.request, hop_status)
+            && let Ok(handle) = self.browser.tab(self.tab_id)
+        {
+            let navigation = crate::actor::NavigationInitiator {
+                origin: self.initiator.clone(),
+                referrer: redirect_navigation_referrer(&self.request, &self.initiator),
+                referrer_policy: self.request.referrer_policy,
+                // https://html.spec.whatwg.org/multipage/webappapis.html#secure-contexts
+                secure_context: matches!(
+                    &self.initiator,
+                    url::Origin::Tuple(scheme, _, _) if scheme.as_str() == "https"
+                ),
+                // https://w3c.github.io/webappsec-fetch-metadata/#sec-fetch-user-header
+                user_activated: matches!(
+                    self.request.destination,
+                    net::Destination::Document {
+                        user_activated: true
+                    }
+                ),
+            };
+            rt::spawn(async move {
+                let _result = handle.goto_from(next.as_str(), navigation).await;
+            });
+        }
+        Err(renderer::DialFailure::Cancelled)
+    }
+
+    async fn run(mut self) -> Result<renderer::DialOutcome, renderer::DialFailure> {
+        let mut outcome = self.race().await;
+        // https://www.rfc-editor.org/rfc/rfc9110#section-15.5.20
+        if self.request.method.is_idempotent() && matches!(&outcome, Ok(head) if head.status == 421)
+        {
+            self.cancel_streamed(&outcome);
+            outcome = self.race().await;
+        }
+        let released = self.registry.resolve(self.assignment).is_none();
+        if released {
+            self.cancel_streamed(&outcome);
+        }
+        let refused = self
+            .refused
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some((next, hop_status)) = refused {
+            if released || *self.cancel.borrow() || *self.kill.borrow() {
+                self.cancel_streamed(&outcome);
+                return Err(renderer::DialFailure::Cancelled);
+            }
+            outcome = self.refuse_cross_site(next, hop_status, &outcome);
+        }
+        if self.request.policy == renderer::RequestPolicy::FrameLoad
+            && let Some(frame) = self.request.frame
+            && let Ok(head) = &outcome
+        {
+            let mut cancel = |stream| self.network.cancel_stream(self.assignment, stream);
+            let committed = commit_frame_load(
+                &self.tabs,
+                &self.site,
+                self.tab_id,
+                frame,
+                head,
+                &mut cancel,
+            );
+            if committed
+                && frame != FrameId::MAIN
+                && let Some(assignment) = self.registry.resolve(self.assignment)
+            {
+                assignment.refresh_grants(&self.tabs);
+            }
+            if !committed {
+                outcome = Err(renderer::DialFailure::Cancelled);
+            }
+        }
+        outcome
     }
 }
 
@@ -637,6 +746,140 @@ async fn route_service_call(
     Ok(())
 }
 
+// https://fetch.spec.whatwg.org/#concept-request-destination
+fn destination_matches_policy(request: &renderer::DialRequest) -> bool {
+    match request.policy {
+        renderer::RequestPolicy::FrameLoad if request.frame == Some(renderer::FrameId::MAIN) => {
+            request.destination.is_top_level_navigation()
+        }
+        renderer::RequestPolicy::FrameLoad => {
+            matches!(request.destination, net::Destination::Iframe)
+        }
+        renderer::RequestPolicy::Fetch(_)
+        | renderer::RequestPolicy::ClassicScript { .. }
+        | renderer::RequestPolicy::WorkerScript
+        | renderer::RequestPolicy::ModuleWorkerScript { .. }
+        | renderer::RequestPolicy::ModuleScript { .. }
+        | renderer::RequestPolicy::Stylesheet { .. }
+        | renderer::RequestPolicy::Image { .. }
+        | renderer::RequestPolicy::Font
+        | renderer::RequestPolicy::CspReportTo
+        | renderer::RequestPolicy::CspReportUri => {
+            matches!(request.destination, net::Destination::Subresource)
+        }
+    }
+}
+
+// https://github.com/privacycg/CHIPS#computing-the-cookie-partition-key
+fn partition_key_for(request: &renderer::DialRequest, site: &crate::site::Site) -> Option<String> {
+    match request.destination {
+        net::Destination::Document { .. } => net::site(&request.url).map(|site| site.to_string()),
+        net::Destination::Iframe | net::Destination::Subresource => site.as_partition_key(),
+    }
+}
+
+// https://wicg.github.io/private-network-access/#integration-with-fetch
+pub(crate) fn dial_initiator_space(
+    tabs: &TabRegistry,
+    tab: TabId,
+    initiator: &url::Origin,
+) -> net::AddressSpace {
+    tabs.address_space_for(tab, initiator)
+}
+
+// https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks
+// https://wicg.github.io/private-network-access/#integration-with-fetch
+fn main_frame_load_allowed(site: &Site, request: &renderer::DialRequest) -> bool {
+    request.policy != renderer::RequestPolicy::FrameLoad
+        || request.frame != Some(FrameId::MAIN)
+        || site.allows_url(&request.url)
+}
+
+// https://fetch.spec.whatwg.org/#http-redirect-fetch
+// https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks
+fn main_frame_redirect_gate(
+    site: &Site,
+    request: &renderer::DialRequest,
+    blocked: &Arc<Mutex<Option<(Url, u16)>>>,
+) -> Option<net::RequestRedirectGate> {
+    if request.policy != renderer::RequestPolicy::FrameLoad || request.frame != Some(FrameId::MAIN)
+    {
+        return None;
+    }
+    let site = site.clone();
+    let blocked = Arc::clone(blocked);
+    Some(Arc::new(
+        move |next: &Url, _redirects: u32, hop_status: u16| {
+            if site.allows_url(next) {
+                return true;
+            }
+            *blocked.lock().unwrap_or_else(PoisonError::into_inner) =
+                Some((next.clone(), hop_status));
+            false
+        },
+    ))
+}
+
+// https://fetch.spec.whatwg.org/#http-redirect-fetch
+fn redirect_is_bodyless_get(request: &renderer::DialRequest, hop_status: u16) -> bool {
+    net::redirect_to_bodyless_get(hop_status, &request.method)
+        || (request.method == net::Method::GET && request.body.is_empty())
+}
+
+// https://w3c.github.io/webappsec-referrer-policy/#determine-requests-referrer
+fn redirect_navigation_referrer(
+    request: &renderer::DialRequest,
+    initiator: &url::Origin,
+) -> Option<Url> {
+    match &request.referrer {
+        renderer::ReferrerRequest::Client { url } | renderer::ReferrerRequest::Url(url) => {
+            (url.origin() == *initiator).then(|| url.clone())
+        }
+        renderer::ReferrerRequest::NoReferrer => None,
+    }
+}
+
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#check-a-navigation-response's-adherence-to-x-frame-options
+// https://w3c.github.io/webappsec-csp/#sandbox
+// https://wicg.github.io/private-network-access/#integration-with-html
+fn commit_frame_load(
+    tabs: &TabRegistry,
+    site: &crate::site::Site,
+    tab: TabId,
+    frame: FrameId,
+    head: &renderer::DialOutcome,
+    cancel_stream: &mut dyn FnMut(renderer::StreamId),
+) -> bool {
+    if frame == FrameId::MAIN {
+        if !site.allows_url(&head.final_url) {
+            if let renderer::ResponseBody::Streamed(stream) = &head.body {
+                cancel_stream(*stream);
+            }
+            return false;
+        }
+        // https://fetch.spec.whatwg.org/#statuses
+        if matches!(head.status, 204 | 205 | 304) {
+            return true;
+        }
+        tabs.commit_main_document(
+            tab,
+            &head.final_url,
+            crate::frames::MainSpace::Set(head.address_space),
+        );
+        return true;
+    }
+    let ancestors = tabs.ancestor_origins(tab, frame);
+    if frame_blocked_by_headers(&head.headers, &head.final_url, &ancestors) {
+        if let renderer::ResponseBody::Streamed(stream) = &head.body {
+            cancel_stream(*stream);
+        }
+        return false;
+    }
+    let csp = renderer::SandboxFlags::from_csp_headers(&head.headers);
+    tabs.commit_child_frame(tab, frame, &head.final_url, csp, head.address_space);
+    true
+}
+
 fn route_dial_call(
     context: &ServiceContext,
     id: RequestId,
@@ -654,7 +897,17 @@ fn route_dial_call(
             None if request.initiator.is_opaque() => url::Origin::new_opaque(),
             None => return Err(RendererViolation),
         };
-    request.partition_key = assignment.site.as_partition_key().map(str::to_owned);
+    if !destination_matches_policy(&request) {
+        return Err(RendererViolation);
+    }
+    if !main_frame_load_allowed(&assignment.site, &request) {
+        return Err(RendererViolation);
+    }
+    // https://wicg.github.io/private-network-access/#integration-with-fetch
+    let initiator_space = dial_initiator_space(&context.tabs, assignment.tab, &initiator);
+    request.partition_key = partition_key_for(&request, &assignment.site);
+    let blocked_navigation = Arc::new(Mutex::new(None));
+    let redirect = main_frame_redirect_gate(&assignment.site, &request, &blocked_navigation);
     let worker_network = assignment.network.clone();
     let responder = context.responder.clone();
     let worker_kill = context.kill.clone();
@@ -672,60 +925,24 @@ fn route_dial_call(
             },
         );
     let dials = context.dials.clone();
-    let registry = context.registry.clone();
-    let tabs = context.tabs.clone();
-    let tab_id = assignment.tab;
+    let task = DialTask {
+        network: worker_network,
+        request,
+        initiator,
+        initiator_space,
+        assignment: assignment_id,
+        redirect,
+        refused: blocked_navigation,
+        kill,
+        cancel: cancel_rx,
+        registry: context.registry.clone(),
+        tabs: context.tabs.clone(),
+        browser: context.browser.clone(),
+        site: assignment.site.clone(),
+        tab_id: assignment.tab,
+    };
     rt::spawn(async move {
-        let mut outcome = race_dial(
-            &worker_network,
-            &request,
-            &initiator,
-            assignment_id,
-            kill.clone(),
-            cancel_rx.clone(),
-        )
-        .await;
-        // https://www.rfc-editor.org/rfc/rfc9110#section-15.5.20
-        if request.method.is_idempotent() && matches!(&outcome, Ok(head) if head.status == 421) {
-            if let Ok(head) = &outcome
-                && let renderer::ResponseBody::Streamed(stream) = &head.body
-            {
-                worker_network.cancel_stream(assignment_id, *stream);
-            }
-            outcome = race_dial(
-                &worker_network,
-                &request,
-                &initiator,
-                assignment_id,
-                kill.clone(),
-                cancel_rx.clone(),
-            )
-            .await;
-        }
-        if let Ok(head) = &outcome
-            && let renderer::ResponseBody::Streamed(stream) = &head.body
-            && registry.resolve(assignment_id).is_none()
-        {
-            worker_network.cancel_stream(assignment_id, *stream);
-        }
-        // https://w3c.github.io/webappsec-csp/#sandbox
-        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#check-a-navigation-response's-adherence-to-x-frame-options
-        if request.policy == renderer::RequestPolicy::FrameLoad
-            && let Some(frame) = request.frame
-            && frame != FrameId::MAIN
-            && let Ok(head) = &outcome
-        {
-            let ancestors = tabs.ancestor_origins(tab_id, frame);
-            if frame_blocked_by_headers(&head.headers, &head.final_url, &ancestors) {
-                if let renderer::ResponseBody::Streamed(stream) = &head.body {
-                    worker_network.cancel_stream(assignment_id, *stream);
-                }
-                outcome = Err(renderer::DialFailure::Cancelled);
-            } else {
-                let csp = renderer::SandboxFlags::from_csp_headers(&head.headers);
-                tabs.commit_child_frame(tab_id, frame, &head.final_url, csp);
-            }
-        }
+        let outcome = task.run().await;
         dials
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -908,6 +1125,7 @@ fn window_initiator(
         referrer_policy,
         frame: _,
         secure_context,
+        user_activated,
     } = source;
     // https://w3c.github.io/webappsec-referrer-policy/#determine-requests-referrer
     let origin = match tabs.authorize_origin(assignment.tab, &assignment.site, &claim) {
@@ -930,6 +1148,7 @@ fn window_initiator(
         referrer,
         referrer_policy,
         secure_context,
+        user_activated,
     })
 }
 
@@ -1327,6 +1546,7 @@ async fn route_frame_destroyed(
     if !context.tabs.remove_frame(assignment.tab, frame) {
         return Err(RendererViolation);
     }
+    assignment.refresh_grants(&context.tabs);
     send_reply(&context.responder, id, ServiceReply::Unit).await
 }
 
@@ -1512,7 +1732,7 @@ impl StorageRouter<'_> {
             .authority
             .partition
             .cookies
-            .cookies_for(&url, partition_key);
+            .cookies_for(&url, partition_key.as_deref());
         Ok(ServiceReply::Cookie(cookies))
     }
 
@@ -1522,7 +1742,7 @@ impl StorageRouter<'_> {
         self.authority
             .partition
             .cookies
-            .set_cookie(value, &url, partition_key);
+            .set_cookie(value, &url, partition_key.as_deref());
         Ok(ServiceReply::Unit)
     }
 
@@ -1533,7 +1753,7 @@ impl StorageRouter<'_> {
             .authority
             .partition
             .cookies
-            .cookie_store_records(&url, partition_key);
+            .cookie_store_records(&url, partition_key.as_deref());
         Ok(ServiceReply::CookieStore(records))
     }
 
@@ -1547,7 +1767,7 @@ impl StorageRouter<'_> {
         self.authority
             .partition
             .cookies
-            .cookie_store_store(write, &url, partition_key);
+            .cookie_store_store(write, &url, partition_key.as_deref());
         Ok(ServiceReply::Unit)
     }
 
@@ -1841,10 +2061,14 @@ impl ServiceContext {
                 .tabs
                 .register_frame(assignment.tab, frame, parent, kind, sandbox)
                 .then_some(ServiceReply::Unit),
-            BrowsingContextCall::FrameDestroyed { frame } => self
-                .tabs
-                .remove_frame(assignment.tab, frame)
-                .then_some(ServiceReply::Unit),
+            BrowsingContextCall::FrameDestroyed { frame } => {
+                if self.tabs.remove_frame(assignment.tab, frame) {
+                    assignment.refresh_grants(&self.tabs);
+                    Some(ServiceReply::Unit)
+                } else {
+                    None
+                }
+            }
             BrowsingContextCall::WindowClose { window } => {
                 let target = TabId::new(window.get());
                 spawn_window_close(
@@ -1931,9 +2155,9 @@ fn broadcast_local_storage_event(
         .broadcast(&ContextEvent::Storage(StorageBroadcast {
             origin: origin.clone(),
             kind: StorageKind::Local,
-            key: change.key.clone(),
-            old_value: change.old_value.clone(),
-            new_value: change.new_value.clone(),
+            key: change.key().map(str::to_owned),
+            old_value: change.old_value().map(str::to_owned),
+            new_value: change.new_value().map(str::to_owned),
             url: url.to_owned(),
             source: Some((assignment, source)),
         }));
@@ -1970,13 +2194,12 @@ fn subscribe_renderer_events(
     kill: &watch::Sender<bool>,
     renderer: RendererId,
     registry: Arc<AssignmentRegistry>,
-    tabs: TabRegistry,
 ) {
     let client = client.clone();
     let kill = kill.clone();
     partition.events.subscribe(Box::new(move |event| {
         // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks
-        if !registry.renderer_hosts_origin(renderer, &tabs, event.origin().origin()) {
+        if !registry.renderer_hosts_origin(renderer, event.origin().origin()) {
             return true;
         }
         let notice = match event {
@@ -2040,14 +2263,7 @@ pub(crate) async fn spawn_process(
     let (client, server, router) = exchange::endpoint(to_renderer, FRAME_CAPACITY);
     let lock = match bound {
         Some((lock, partition)) => {
-            subscribe_renderer_events(
-                &partition,
-                &client,
-                &kill,
-                id,
-                Arc::clone(&registry),
-                tabs.clone(),
-            );
+            subscribe_renderer_events(&partition, &client, &kill, id, Arc::clone(&registry));
             Some(lock)
         }
         None => None,
@@ -2131,7 +2347,13 @@ async fn complete_handshake(
 
 #[cfg(test)]
 mod tests {
-    use renderer::SandboxFlags;
+    use std::sync::{Arc, Mutex};
+
+    use renderer::{FrameId, SandboxFlags};
+    use url::Url;
+
+    use crate::actor::TabId;
+    use crate::browser::TabRegistry;
 
     // https://html.spec.whatwg.org/multipage/browsers.html#sandboxing
     #[test]
@@ -2303,5 +2525,272 @@ mod tests {
             &target,
             std::slice::from_ref(&same_origin),
         ));
+    }
+
+    // https://github.com/privacycg/CHIPS#computing-the-cookie-partition-key
+    #[test]
+    fn the_partition_key_follows_the_typed_destination() {
+        let site =
+            crate::site::Site::for_url(&url::Url::parse("https://old.example/").expect("url"))
+                .expect("site");
+        let idp = url::Url::parse("https://idp.example/sso").expect("url");
+        let origin = url::Url::parse("https://old.example/")
+            .expect("url")
+            .origin();
+        let mut request =
+            renderer::DialRequest::new(renderer::RequestPolicy::FrameLoad, &idp, &origin);
+        request.frame = Some(renderer::FrameId::MAIN);
+        request.destination = net::Destination::Document {
+            user_activated: false,
+        };
+        assert!(super::destination_matches_policy(&request));
+        assert_eq!(
+            super::partition_key_for(&request, &site).as_deref(),
+            Some("https://idp.example"),
+            "a top-level navigation is partitioned under its target site"
+        );
+
+        request.frame = Some(renderer::FrameId::new(2));
+        request.destination = net::Destination::Iframe;
+        assert!(super::destination_matches_policy(&request));
+        assert_eq!(
+            super::partition_key_for(&request, &site).as_deref(),
+            Some("https://old.example"),
+            "a subframe stays in the tab's partition"
+        );
+
+        request.destination = net::Destination::Subresource;
+        assert!(
+            !super::destination_matches_policy(&request),
+            "a subresource cannot claim a frame navigation"
+        );
+    }
+
+    fn main_frame_request(site_url: &str, target: &str) -> renderer::DialRequest {
+        let site = Url::parse(site_url).expect("site URL");
+        let target = Url::parse(target).expect("target URL");
+        let mut request =
+            renderer::DialRequest::new(renderer::RequestPolicy::FrameLoad, &target, &site.origin());
+        request.frame = Some(FrameId::MAIN);
+        request.destination = net::Destination::Document {
+            user_activated: false,
+        };
+        request
+    }
+
+    fn outcome(
+        url: &str,
+        status: u16,
+        body: renderer::ResponseBody,
+        space: net::AddressSpace,
+    ) -> renderer::DialOutcome {
+        renderer::DialOutcome {
+            status,
+            status_text: String::new(),
+            final_url: Url::parse(url).expect("outcome URL"),
+            content_type: None,
+            headers: Vec::new(),
+            body,
+            response_type: net::cors::ResponseType::Basic,
+            crossed_origin: false,
+            redirect_count: 0,
+            cookies_stored: false,
+            referrer: None,
+            address_space: space,
+        }
+    }
+
+    // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks
+    // https://wicg.github.io/private-network-access/#integration-with-fetch
+    #[test]
+    fn a_public_renderer_cannot_dial_a_cross_site_main_frame() {
+        let site =
+            crate::site::Site::for_url(&Url::parse("https://public.example/").expect("site URL"))
+                .expect("site");
+        let request = main_frame_request("https://public.example/", "http://127.0.0.1:8080/secret");
+        assert!(
+            !super::main_frame_load_allowed(&site, &request),
+            "a cross-site main-frame FrameLoad is a renderer violation"
+        );
+
+        let same_site = main_frame_request("https://public.example/", "https://public.example/");
+        assert!(
+            super::main_frame_load_allowed(&site, &same_site),
+            "a same-site main-frame FrameLoad is the renderer's own document"
+        );
+
+        let tabs = TabRegistry::new();
+        let tab = TabId::new(1);
+        assert_eq!(
+            super::dial_initiator_space(
+                &tabs,
+                tab,
+                &Url::parse("https://public.example/").expect("url").origin()
+            ),
+            net::AddressSpace::Public,
+            "a rejected dial leaves the tab's main space alone"
+        );
+    }
+
+    // https://fetch.spec.whatwg.org/#http-redirect-fetch
+    #[test]
+    fn a_main_frame_redirect_off_the_site_is_refused_and_recorded() {
+        let site =
+            crate::site::Site::for_url(&Url::parse("https://public.example/").expect("site URL"))
+                .expect("site");
+        let request = main_frame_request("https://public.example/", "https://public.example/r");
+        let blocked = Arc::new(Mutex::new(None));
+        let gate = super::main_frame_redirect_gate(&site, &request, &blocked)
+            .expect("a main-frame dial installs a redirect gate");
+
+        assert!(
+            gate(
+                &Url::parse("https://public.example/next").expect("next URL"),
+                1,
+                302
+            ),
+            "a same-site redirect is followed inside the renderer"
+        );
+        let loopback = Url::parse("http://127.0.0.1:8080/secret").expect("loopback URL");
+        assert!(
+            !gate(&loopback, 2, 302),
+            "a cross-site redirect is refused before the dial"
+        );
+        assert_eq!(
+            blocked.lock().expect("blocked hop").as_ref(),
+            Some(&(loopback, 302)),
+            "the refused hop and its status are recorded for the browser handoff"
+        );
+
+        let child = renderer::FrameId::new(2);
+        let mut nested = main_frame_request("https://public.example/", "https://public.example/r");
+        nested.frame = Some(child);
+        assert!(
+            super::main_frame_redirect_gate(&site, &nested, &blocked).is_none(),
+            "only a main-frame renderer dial delegates a cross-site redirect"
+        );
+    }
+
+    // https://fetch.spec.whatwg.org/#http-redirect-fetch
+    #[test]
+    fn a_refused_hop_hands_off_only_a_bodyless_get() {
+        let mut form =
+            main_frame_request("https://public.example/", "https://public.example/login");
+        form.method = net::Method::POST;
+        form.body = b"user=t".to_vec();
+        assert!(super::redirect_is_bodyless_get(&form, 301));
+        assert!(super::redirect_is_bodyless_get(&form, 302));
+        assert!(
+            super::redirect_is_bodyless_get(&form, 303),
+            "303 rewrites any non-GET/HEAD into a bodyless GET"
+        );
+        assert!(
+            !super::redirect_is_bodyless_get(&form, 307),
+            "307 replays the POST body, so the cross-site hop fails closed"
+        );
+        assert!(!super::redirect_is_bodyless_get(&form, 308));
+
+        let mut get = main_frame_request("https://public.example/", "https://public.example/");
+        assert!(super::redirect_is_bodyless_get(&get, 302));
+        assert!(super::redirect_is_bodyless_get(&get, 307));
+        get.body = b"payload".to_vec();
+        assert!(
+            !super::redirect_is_bodyless_get(&get, 302),
+            "a GET with a body is not a bodyless GET"
+        );
+
+        let mut put = main_frame_request("https://public.example/", "https://public.example/");
+        put.method = net::Method::PUT;
+        put.body = b"payload".to_vec();
+        assert!(
+            !super::redirect_is_bodyless_get(&put, 301),
+            "301 and 302 rewrite only POST"
+        );
+        assert!(super::redirect_is_bodyless_get(&put, 303));
+    }
+
+    fn commit(
+        tabs: &TabRegistry,
+        site: &crate::site::Site,
+        tab: TabId,
+        head: &renderer::DialOutcome,
+    ) -> (bool, Vec<net::StreamId>) {
+        let mut cancelled = Vec::new();
+        let allowed = {
+            let mut cancel = |stream| cancelled.push(stream);
+            super::commit_frame_load(tabs, site, tab, FrameId::MAIN, head, &mut cancel)
+        };
+        (allowed, cancelled)
+    }
+
+    // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks
+    // https://wicg.github.io/private-network-access/#integration-with-html
+    #[test]
+    fn a_cross_site_final_url_never_commits_the_main_document() {
+        let tabs = TabRegistry::new();
+        let tab = TabId::new(1);
+        let site =
+            crate::site::Site::for_url(&Url::parse("https://public.example/").expect("site URL"))
+                .expect("site");
+        let poison = outcome(
+            "http://127.0.0.1:8080/secret",
+            200,
+            renderer::ResponseBody::Streamed(net::StreamId::mint(7)),
+            net::AddressSpace::Local,
+        );
+        let (allowed, cancelled) = commit(&tabs, &site, tab, &poison);
+        assert!(!allowed, "the backstop refuses a cross-site final URL");
+        assert_eq!(
+            cancelled,
+            vec![net::StreamId::mint(7)],
+            "the rejected streamed body is cancelled"
+        );
+        assert_eq!(
+            super::dial_initiator_space(
+                &tabs,
+                tab,
+                &Url::parse("https://public.example/").expect("url").origin()
+            ),
+            net::AddressSpace::Public,
+            "the refused response does not stamp the main document"
+        );
+
+        let committed = outcome(
+            "https://public.example/",
+            200,
+            renderer::ResponseBody::Bytes(Vec::new()),
+            net::AddressSpace::Local,
+        );
+        let (allowed, _) = commit(&tabs, &site, tab, &committed);
+        assert!(allowed);
+        assert_eq!(
+            super::dial_initiator_space(
+                &tabs,
+                tab,
+                &Url::parse("https://public.example/").expect("url").origin()
+            ),
+            net::AddressSpace::Local,
+            "an accepted same-site response commits its space"
+        );
+
+        let no_content = outcome(
+            "https://public.example/",
+            204,
+            renderer::ResponseBody::Bytes(Vec::new()),
+            net::AddressSpace::Public,
+        );
+        let fresh = TabRegistry::new();
+        let fresh_tab = TabId::new(2);
+        let (allowed, _) = commit(&fresh, &site, fresh_tab, &no_content);
+        assert!(allowed);
+        assert_eq!(
+            super::dial_initiator_space(
+                &fresh,
+                fresh_tab,
+                &Url::parse("https://public.example/").expect("url").origin()
+            ),
+            net::AddressSpace::Public,
+            "a 204 never commits a main document"
+        );
     }
 }

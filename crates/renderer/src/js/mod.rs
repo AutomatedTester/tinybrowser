@@ -560,6 +560,11 @@ fn dynamic_import<'js>(
         }
         return;
     }
+    let Ok(module_type) = modules::module_type_from_options(&ctx, attributes.as_ref()) else {
+        let exception = ctx.catch();
+        let _ = rquickjs::module::finish_dynamic_import(&ctx, token, Err(exception));
+        return;
+    };
     let (resolved, script) = {
         let world = world.borrow();
         (
@@ -578,8 +583,12 @@ fn dynamic_import<'js>(
         let _ = rquickjs::module::finish_dynamic_import(&ctx, token, Err(exception));
         return;
     };
-    if modules::module_graph_loaded(&world.borrow(), &url) {
-        if let Ok(promise) = rquickjs::Module::load_dynamic(&ctx, basename, specifier, None) {
+    let key = modules::ModuleKey::new(url, module_type);
+    if modules::module_graph_loaded(&world.borrow(), &key) {
+        let attributes = modules::dynamic_import_attributes(&ctx, module_type)
+            .ok()
+            .flatten();
+        if let Ok(promise) = rquickjs::Module::load_dynamic(&ctx, basename, specifier, attributes) {
             let _ = rquickjs::module::finish_dynamic_import(&ctx, token, Ok(promise));
         } else {
             let exception = ctx.catch();
@@ -599,7 +608,8 @@ fn dynamic_import<'js>(
             basename: basename.to_owned(),
             specifier: specifier.to_owned(),
             base_url,
-            url,
+            key,
+            module_type,
             credentials: options.credentials,
             nonce: options.nonce,
             referrer_policy: options.referrer_policy,
@@ -835,26 +845,35 @@ impl JsRealm {
     // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-single-module-script
     pub(crate) fn declare_module(
         &self,
-        url: &str,
-    ) -> std::result::Result<Vec<Url>, modules::DynamicImportError> {
-        let kind = std::cell::Cell::new(modules::DynamicImportError::Parse);
-        let result = self.enter_script_url(url, || {
+        name: &str,
+    ) -> std::result::Result<Vec<modules::ModuleKey>, modules::ModuleError> {
+        let failure = std::cell::RefCell::new(None);
+        let Some(key) = modules::ModuleKey::from_name(name) else {
+            return Err(modules::ModuleError::Fetch);
+        };
+        let result = self.enter_script_url(name, || {
             self.with_budget(None, MicrotaskCheckpoint::Defer, || {
                 self.context
-                    .with(|ctx| match modules::declare_cached(&ctx, url) {
+                    .with(|ctx| match modules::declare_cached(&ctx, &key) {
                         Ok((_, requests)) => Ok(requests),
                         Err(error) => {
-                            if error.is_resolving() {
-                                kind.set(modules::DynamicImportError::Fetch);
+                            // https://html.spec.whatwg.org/multipage/webappapis.html#concept-script-error-to-rethrow
+                            let caught = ctx.catch();
+                            if !caught.is_undefined() {
+                                *failure.borrow_mut() =
+                                    Some(rquickjs::Persistent::save(&ctx, caught));
                             }
-                            // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-single-module-script
-                            let _ = ctx.catch();
                             Err(error.into())
                         }
                     })
             })
         });
-        result.map_err(|_| kind.get())
+        match result {
+            Ok(requests) => Ok(requests),
+            Err(_) => Err(failure
+                .into_inner()
+                .map_or(modules::ModuleError::Fetch, modules::ModuleError::Script)),
+        }
     }
 
     // https://html.spec.whatwg.org/multipage/webappapis.html#run-a-module-script
@@ -871,19 +890,36 @@ impl JsRealm {
         .map_err(|_| ModuleEvalError::Runtime)?;
         match std::mem::replace(&mut outcome, Ok(())) {
             Ok(()) => Ok(()),
-            Err(modules::ModuleEvalFailure::Link) => Err(ModuleEvalError::Link),
+            Err(modules::ModuleEvalFailure::Link(exception)) => {
+                if let Some(exception) = exception {
+                    self.report_module_exception(name, &exception);
+                }
+                Err(ModuleEvalError::Link)
+            }
             Err(modules::ModuleEvalFailure::Pending) => Err(ModuleEvalError::Pending),
             Err(modules::ModuleEvalFailure::Runtime(exception)) => {
-                self.context.with(|ctx| {
-                    if let Ok(caught) = exception.restore(&ctx) {
-                        // https://html.spec.whatwg.org/multipage/webappapis.html#report-an-exception
-                        let (base_line, filename) =
-                            modules::module_error_location(&self.world.borrow(), name);
-                        bindings::report_exception_value(&ctx, caught, base_line, &filename);
-                    }
-                });
+                self.report_module_exception(name, &exception);
                 Err(ModuleEvalError::Runtime)
             }
+        }
+    }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#report-an-exception
+    fn report_module_exception(&self, name: &str, exception: &Persistent<Value<'static>>) {
+        self.context.with(|ctx| {
+            if let Ok(caught) = exception.clone().restore(&ctx) {
+                let (base_line, filename) =
+                    modules::module_error_location(&self.world.borrow(), name);
+                bindings::report_exception_value(&ctx, caught, base_line, &filename);
+            }
+        });
+    }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#concept-script-error-to-rethrow
+    pub(crate) fn report_module_error(&self, key: &modules::ModuleKey) {
+        let error = self.world.borrow().doc().state.module_map.error(key);
+        if let Some(modules::ModuleError::Script(exception)) = error {
+            self.report_module_exception(key.url.as_ref(), &exception);
         }
     }
 
@@ -893,11 +929,14 @@ impl JsRealm {
         token: Persistent<Value<'static>>,
         basename: &str,
         specifier: &str,
+        module_type: modules::ModuleType,
     ) -> Result<(), JsError> {
         self.with_budget(None, MicrotaskCheckpoint::Perform, || {
             self.context.with(|ctx| {
                 let token = token.restore(&ctx)?;
-                if let Ok(promise) = rquickjs::Module::load_dynamic(&ctx, basename, specifier, None)
+                let attributes = modules::dynamic_import_attributes(&ctx, module_type)?;
+                if let Ok(promise) =
+                    rquickjs::Module::load_dynamic(&ctx, basename, specifier, attributes)
                 {
                     self.runtime
                         .finish_dynamic_import(&ctx, token, Ok(promise))?;
@@ -916,20 +955,21 @@ impl JsRealm {
         &self,
         token: Persistent<Value<'static>>,
         specifier: &str,
-        error: modules::DynamicImportError,
+        error: modules::ModuleError,
     ) -> Result<(), JsError> {
         self.with_budget(None, MicrotaskCheckpoint::Perform, || {
             self.context.with(|ctx| {
                 let token = token.restore(&ctx)?;
                 match error {
-                    modules::DynamicImportError::Fetch => {
+                    modules::ModuleError::Fetch => {
                         let message =
                             format!("Failed to fetch dynamically imported module: {specifier}");
                         let _ = Exception::throw_type(&ctx, &message);
                     }
-                    modules::DynamicImportError::Parse => {
-                        let message = format!("Failed to parse module: {specifier}");
-                        let _ = Exception::throw_syntax(&ctx, &message);
+                    // https://html.spec.whatwg.org/multipage/webappapis.html#concept-script-error-to-rethrow
+                    modules::ModuleError::Script(value) => {
+                        let value = value.restore(&ctx)?;
+                        let _ = ctx.throw(value);
                     }
                 }
                 let exception = ctx.catch();
@@ -1386,15 +1426,10 @@ impl JsRealm {
         })
     }
 
-    pub(crate) fn font_face_settled(
-        &self,
-        sheet: u64,
-        path: Vec<usize>,
-        loaded: bool,
-    ) -> Result<(), JsError> {
+    pub(crate) fn font_face_settled(&self, id: u64, loaded: bool) -> Result<(), JsError> {
         self.with_budget(None, MicrotaskCheckpoint::Perform, || {
             self.context.with(|ctx| {
-                bindings::font_face_settled(&ctx, sheet, path, loaded)?;
+                bindings::font_face_settled(&ctx, id, loaded)?;
                 Ok(())
             })
         })
@@ -2024,12 +2059,9 @@ impl JsRealm {
                 let parsed = url::Url::parse(&url).ok()?;
                 let body = if parsed.scheme() == "data" {
                     let (content_type, body) = crate::engine::decode_data_url_bounded(&url)?;
-                    let essence = content_type
-                        .split(';')
-                        .next()
-                        .unwrap_or(&content_type)
-                        .trim();
-                    if !javascript_mime_essence(essence) {
+                    if !crate::sniff::extract_mime_type(&content_type)
+                        .is_some_and(|mime| mime.is_javascript())
+                    {
                         return None;
                     }
                     body
@@ -2062,15 +2094,11 @@ impl JsRealm {
                     if !(200..300).contains(&outcome.status) {
                         return None;
                     }
-                    if let Some(content_type) = &outcome.content_type {
-                        let essence = content_type
-                            .split(';')
-                            .next()
-                            .unwrap_or(content_type)
-                            .trim();
-                        if !javascript_mime_essence(essence) {
-                            return None;
-                        }
+                    if let Some(content_type) = &outcome.content_type
+                        && !crate::sniff::extract_mime_type(content_type)
+                            .is_some_and(|mime| mime.is_javascript())
+                    {
+                        return None;
                     }
                     match outcome.body {
                         crate::protocol::ResponseBody::Bytes(body) => body,
@@ -2543,18 +2571,8 @@ impl JsRealm {
                     )
                 };
                 // https://datatracker.ietf.org/doc/html/rfc6265#section-4.1.1
-                let mut encoded = String::new();
-                for record in services.cookie_store_records(&url, partition_key.as_deref()) {
-                    encoded.push_str(&record.slot);
-                    encoded.push('\0');
-                    encoded.push_str(&record.name);
-                    encoded.push('\0');
-                    encoded.push_str(&record.value);
-                    encoded.push('\0');
-                    encoded.push_str(&record.state);
-                    encoded.push('\n');
-                }
-                encoded
+                let records = services.cookie_store_records(&url, partition_key.as_deref());
+                serde_json::to_string(&records).unwrap_or_else(|_| "[]".to_owned())
             }),
         )?;
 
@@ -3363,11 +3381,23 @@ pub(crate) fn script_at(world: &World, id: crate::dom::tree::NodeId) -> Option<S
 
 pub(super) fn javascript_module_mime(typ: Option<&str>) -> bool {
     // https://fetch.spec.whatwg.org/#concept-header-extract-mime-type
+    typ.and_then(crate::sniff::extract_mime_type)
+        .is_some_and(|mime| mime.is_javascript())
+}
+
+// https://mimesniff.spec.whatwg.org/#json-mime-type
+pub(super) fn json_module_mime(typ: Option<&str>) -> bool {
+    // https://fetch.spec.whatwg.org/#concept-header-extract-mime-type
     let Some(mime) = typ.and_then(crate::sniff::extract_mime_type) else {
         return false;
     };
-    let essence = mime.split(';').next().unwrap_or(&mime);
-    javascript_mime_essence(essence)
+    let essence = mime.essence();
+    if essence == "application/json" || essence == "text/json" {
+        return true;
+    }
+    essence
+        .split_once('/')
+        .is_some_and(|(_, subtype)| subtype.ends_with("+json"))
 }
 
 // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element
@@ -3386,27 +3416,7 @@ pub(crate) fn classic_script_mime(typ: Option<&str>) -> bool {
 
 // https://html.spec.whatwg.org/multipage/scripting.html#javascript-mime-type-essence-match
 pub(crate) fn javascript_mime_essence(typ: &str) -> bool {
-    // https://mimesniff.spec.whatwg.org/#javascript-mime-type
-    [
-        "application/ecmascript",
-        "application/javascript",
-        "application/x-ecmascript",
-        "application/x-javascript",
-        "text/ecmascript",
-        "text/javascript",
-        "text/javascript1.0",
-        "text/javascript1.1",
-        "text/javascript1.2",
-        "text/javascript1.3",
-        "text/javascript1.4",
-        "text/javascript1.5",
-        "text/jscript",
-        "text/livescript",
-        "text/x-ecmascript",
-        "text/x-javascript",
-    ]
-    .iter()
-    .any(|essence| typ.eq_ignore_ascii_case(essence))
+    net::mime::is_javascript_essence(typ)
 }
 
 #[must_use]
@@ -3979,9 +3989,9 @@ fn render_eval_result<'js>(ctx: &rquickjs::Ctx<'js>, value: Value<'js>) -> Resul
 // https://cookiestore.spec.whatwg.org/#set-a-cookie
 fn cookie_store_write(options: &Object<'_>) -> rquickjs::Result<net::ScriptCookieWrite> {
     let same_site = match options.get::<_, String>("sameSite")?.as_str() {
-        "strict" => net::CookieSameSite::Strict,
-        "lax" => net::CookieSameSite::Lax,
-        "none" => net::CookieSameSite::None,
+        "strict" => net::SameSite::Strict,
+        "lax" => net::SameSite::Lax,
+        "none" => net::SameSite::None,
         other => {
             return Err(Exception::throw_type(
                 options.ctx(),
@@ -3989,16 +3999,33 @@ fn cookie_store_write(options: &Object<'_>) -> rquickjs::Result<net::ScriptCooki
             ));
         }
     };
-    Ok(net::ScriptCookieWrite {
-        name: options.get("name")?,
-        value: options.get("value")?,
-        expires_millis: options.get("expires")?,
-        max_age: options.get("maxAge")?,
-        domain: options.get("domain")?,
-        path: options.get("path")?,
+    let lifetime = match (
+        options.get::<_, Option<i64>>("expires")?,
+        options.get::<_, Option<i64>>("maxAge")?,
+    ) {
+        (Some(_), Some(_)) => {
+            return Err(Exception::throw_type(
+                options.ctx(),
+                "expires and maxAge cannot both be present",
+            ));
+        }
+        (Some(millis), None) => Some(net::ScriptLifetime::Expiry(
+            net::unix_millis(millis)
+                .ok_or_else(|| Exception::throw_type(options.ctx(), "expires is out of range"))?,
+        )),
+        (None, Some(seconds)) => Some(net::ScriptLifetime::MaxAge(seconds)),
+        (None, None) => None,
+    };
+    net::ScriptCookieWrite::new(
+        options.get("name")?,
+        options.get("value")?,
+        lifetime,
+        options.get("domain")?,
+        options.get("path")?,
         same_site,
-        partitioned: options.get("partitioned")?,
-    })
+        options.get("partitioned")?,
+    )
+    .ok_or_else(|| Exception::throw_type(options.ctx(), "cookie rejected"))
 }
 
 // https://cookiestore.spec.whatwg.org/#dom-cookiestore-get
@@ -4072,7 +4099,7 @@ fn mime_type_parts(value: String) -> Vec<String> {
 }
 
 fn extract_mime_type(value: String) -> String {
-    crate::sniff::extract_mime_type(&value).unwrap_or_default()
+    crate::sniff::extract_mime_type(&value).map_or_else(String::new, |mime| mime.serialize())
 }
 
 fn is_forbidden_request_header(name: String, value: String) -> bool {
@@ -4099,3 +4126,17 @@ crate::js::host_fn::host_fn!(wrap_extract_mime_type = extract_mime_type(value: S
 crate::js::host_fn::host_fn!(wrap_is_forbidden_request_header = is_forbidden_request_header(name: String, value: String) -> bool);
 crate::js::host_fn::host_fn!(wrap_is_no_cors_safelisted_header = is_no_cors_safelisted_header(name: String, value: String) -> bool);
 crate::js::host_fn::host_fn!(wrap_is_cors_safelisted_method = is_cors_safelisted_method(method: String) -> bool);
+
+#[cfg(test)]
+mod mime_tests {
+    use super::javascript_module_mime;
+
+    // https://fetch.spec.whatwg.org/#concept-header-extract-mime-type
+    #[test]
+    fn a_module_uses_the_extracted_mime_type_not_a_hand_split() {
+        assert!(javascript_module_mime(Some(
+            "text/plain, text/javascript; charset=utf-8"
+        )));
+        assert!(!javascript_module_mime(Some("text/javascript, text/plain")));
+    }
+}

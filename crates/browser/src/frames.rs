@@ -26,25 +26,112 @@ struct FrameEntry {
     url: String,
     name: Option<ContextName>,
     order: u64,
+    // https://wicg.github.io/private-network-access/#integration-with-html
+    space: Option<net::AddressSpace>,
+}
+
+// https://wicg.github.io/private-network-access/#integration-with-html
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MainSpace {
+    Inherit,
+    Set(net::AddressSpace),
+}
+
+impl MainSpace {
+    pub(crate) fn resolve(self, inherited: net::AddressSpace) -> net::AddressSpace {
+        match self {
+            Self::Inherit => inherited,
+            Self::Set(space) => space,
+        }
+    }
+}
+
+// https://html.spec.whatwg.org/multipage/browsers.html#determining-the-origin
+// https://wicg.github.io/private-network-access/#integration-with-html
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct MainDocument {
+    origin: Option<url::Origin>,
+    space: net::AddressSpace,
+}
+
+impl MainDocument {
+    pub(crate) fn new(url: &Url, space: MainSpace, previous: &Self) -> Self {
+        Self {
+            origin: if url.scheme() == "about" {
+                previous.origin.clone()
+            } else {
+                Some(url.origin())
+            },
+            space: space.resolve(previous.space),
+        }
+    }
+
+    pub(crate) fn space(&self) -> net::AddressSpace {
+        self.space
+    }
 }
 
 #[derive(Default)]
 pub(crate) struct FrameTree {
     popup_sandbox: SandboxFlags,
     main_csp: SandboxFlags,
-    main_origin: Option<url::Origin>,
     main_url: String,
+    main: MainDocument,
     next_order: u64,
     children: HashMap<FrameId, FrameEntry>,
 }
 
 impl FrameTree {
-    pub(crate) fn set_main_origin(&mut self, origin: url::Origin) {
-        self.main_origin = Some(origin);
-    }
-
     pub(crate) fn set_main_url(&mut self, url: String) {
         self.main_url = url;
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-origin
+    // https://wicg.github.io/private-network-access/#integration-with-html
+    pub(crate) fn commit_main_document(&mut self, url: &Url, space: MainSpace) {
+        self.main = MainDocument::new(url, space, &self.main);
+    }
+
+    pub(crate) fn main_document(&self) -> MainDocument {
+        self.main.clone()
+    }
+
+    pub(crate) fn restore_main_document(&mut self, main: MainDocument) {
+        self.main = main;
+    }
+
+    // https://wicg.github.io/private-network-access/#integration-with-html
+    pub(crate) fn address_space(&self, frame: FrameId) -> Option<net::AddressSpace> {
+        let mut current = frame;
+        for _ in 0..=self.children.len() {
+            if current == FrameId::MAIN {
+                return Some(self.main.space);
+            }
+            let entry = self.children.get(&current)?;
+            if let Some(space) = entry.space {
+                return Some(space);
+            }
+            current = entry.parent;
+        }
+        None
+    }
+
+    // https://wicg.github.io/private-network-access/#integration-with-fetch
+    pub(crate) fn address_space_for(&self, initiator: &url::Origin) -> net::AddressSpace {
+        let mut spaces = Vec::new();
+        if !initiator.is_tuple() || self.main.origin.as_ref() == Some(initiator) {
+            spaces.push(self.main.space);
+        }
+        for (&frame, entry) in &self.children {
+            let matches = !initiator.is_tuple() || entry.origin.as_ref() == Some(initiator);
+            if matches && let Some(space) = self.address_space(frame) {
+                spaces.push(space);
+            }
+        }
+        spaces
+            .into_iter()
+            .max()
+            .unwrap_or(net::AddressSpace::Public)
     }
 
     pub(crate) fn set_child_url(&mut self, frame: FrameId, url: String) {
@@ -110,7 +197,7 @@ impl FrameTree {
             }
             steps += 1;
             if parent == FrameId::MAIN {
-                if let Some(origin) = &self.main_origin {
+                if let Some(origin) = &self.main.origin {
                     ancestors.push(origin.clone());
                 }
                 break;
@@ -175,6 +262,7 @@ impl FrameTree {
                 url: "about:blank".to_owned(),
                 name: None,
                 order,
+                space: None,
             },
         );
         true
@@ -187,13 +275,20 @@ impl FrameTree {
         self.children.get(&frame).map(|entry| entry.active)
     }
 
-    pub(crate) fn commit_child(&mut self, frame: FrameId, url: &Url, csp: SandboxFlags) {
+    pub(crate) fn commit_child(
+        &mut self,
+        frame: FrameId,
+        url: &Url,
+        csp: SandboxFlags,
+        space: net::AddressSpace,
+    ) {
         if frame == FrameId::MAIN {
             return;
         }
         if let Some(entry) = self.children.get_mut(&frame) {
             entry.active = entry.creation.union(csp);
             entry.url = url.to_string();
+            entry.space = Some(space);
             if entry.active.origin_is_opaque() {
                 entry.origin = Some(url::Origin::new_opaque());
                 entry.site = None;
@@ -238,13 +333,11 @@ impl FrameTree {
         })
     }
 
-    pub(crate) fn allows_origin(&self, main: &Site, origin: &url::Origin) -> bool {
-        main.allows_origin(origin)
-            || self
-                .children
-                .values()
-                .filter_map(|entry| entry.site.as_ref())
-                .any(|site| site.allows_origin(origin))
+    // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks
+    pub(crate) fn hosted_sites(&self) -> impl Iterator<Item = &Site> {
+        self.children
+            .values()
+            .filter_map(|entry| entry.site.as_ref())
     }
 
     pub(crate) fn allows_url(&self, main: &Site, url: &Url) -> bool {
@@ -263,5 +356,49 @@ impl FrameTree {
                 .values()
                 .filter_map(|entry| entry.site.as_ref())
                 .any(|site| site.allows_message_origin(claim))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FrameId, FrameTree, MainSpace};
+    use url::Url;
+
+    // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-origin
+    // https://wicg.github.io/private-network-access/#integration-with-html
+    #[test]
+    fn a_main_document_stamp_inherits_or_replaces_the_space() {
+        let mut tree = FrameTree::default();
+        let local = Url::parse("http://intranet.test/").expect("url");
+        tree.commit_main_document(&local, MainSpace::Set(net::AddressSpace::Local));
+        assert_eq!(
+            tree.address_space(FrameId::MAIN),
+            Some(net::AddressSpace::Local)
+        );
+
+        let about = Url::parse("about:blank").expect("url");
+        tree.commit_main_document(&about, MainSpace::Inherit);
+        assert_eq!(
+            tree.address_space(FrameId::MAIN),
+            Some(net::AddressSpace::Local),
+            "about:blank keeps the committed space"
+        );
+        assert_eq!(
+            tree.address_space_for(&local.origin()),
+            net::AddressSpace::Local,
+            "about:blank keeps the committed origin"
+        );
+
+        let public = Url::parse("https://public.example/").expect("url");
+        tree.commit_main_document(&public, MainSpace::Set(net::AddressSpace::Public));
+        assert_eq!(
+            tree.address_space(FrameId::MAIN),
+            Some(net::AddressSpace::Public)
+        );
+        assert_eq!(
+            tree.address_space_for(&public.origin()),
+            net::AddressSpace::Public,
+            "a new document replaces the origin and the space together"
+        );
     }
 }

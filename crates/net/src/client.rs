@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::InitiatorKind;
+use crate::Destination;
 use crate::error::{NetError, TimeoutKind, TransportError};
 use crate::protocol::{HeaderMap, Method, basic_authorization};
 use crate::referrer::{Referrer, ReferrerPolicy, determine_referrer};
@@ -16,7 +16,7 @@ use crate::transport::native::{HttpEngine, Proxy, TrustedCa};
 use crate::transport::{CallBudget, HopBudget, Transport, WireBody, WireRequest, WireResponse};
 use async_compression::tokio::bufread::{BrotliDecoder, DeflateDecoder, GzipDecoder, ZlibDecoder};
 use bytes::Bytes;
-use cookies::{CookieJar, CookieOp, RetrievalKind, SameSiteCookiePolicy};
+use cookies::{CookieJar, CookieOp, InitiatorKind, RetrievalKind, SameSiteCookiePolicy, Site};
 use http::header::{self, HeaderName, HeaderValue};
 use http_body::Body as _;
 use percent_encoding::percent_decode_str;
@@ -105,27 +105,15 @@ pub struct AgentOptions {
     pub max_redirects: u32,
     pub clock: Clock,
     pub cookie_jar: Option<Arc<Mutex<CookieJar>>>,
-    #[cfg(feature = "native")]
-    pub proxy: Option<Proxy>,
-    #[cfg(feature = "native")]
-    pub resolve: Vec<ResolveRule>,
-    #[cfg(feature = "native")]
-    pub tls_cas: Vec<TrustedCa>,
 }
 
 impl std::fmt::Debug for AgentOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let mut debug = f.debug_struct("AgentOptions");
-        debug
+        f.debug_struct("AgentOptions")
             .field("timeout_global", &self.timeout_global)
             .field("timeout_per_call", &self.timeout_per_call)
-            .field("max_redirects", &self.max_redirects);
-        #[cfg(feature = "native")]
-        debug
-            .field("has_proxy", &self.proxy.is_some())
-            .field("has_resolve", &!self.resolve.is_empty())
-            .field("extra_tls_cas", &self.tls_cas.len());
-        debug.finish_non_exhaustive()
+            .field("max_redirects", &self.max_redirects)
+            .finish_non_exhaustive()
     }
 }
 
@@ -138,13 +126,26 @@ impl Default for AgentOptions {
             max_redirects: DEFAULT_MAX_REDIRECTS,
             clock: Clock::default(),
             cookie_jar: None,
-            #[cfg(feature = "native")]
-            proxy: None,
-            #[cfg(feature = "native")]
-            resolve: Vec::new(),
-            #[cfg(feature = "native")]
-            tls_cas: Vec::new(),
         }
+    }
+}
+
+#[cfg(feature = "native")]
+#[derive(Clone, Default)]
+pub struct NativeOptions {
+    pub proxy: Option<Proxy>,
+    pub resolve: Vec<ResolveRule>,
+    pub tls_cas: Vec<TrustedCa>,
+}
+
+#[cfg(feature = "native")]
+impl std::fmt::Debug for NativeOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NativeOptions")
+            .field("has_proxy", &self.proxy.is_some())
+            .field("has_resolve", &!self.resolve.is_empty())
+            .field("extra_tls_cas", &self.tls_cas.len())
+            .finish_non_exhaustive()
     }
 }
 
@@ -196,7 +197,7 @@ impl std::fmt::Debug for Agent {
 
 #[cfg(feature = "native")]
 #[must_use]
-pub fn native_transport(options: &AgentOptions) -> Arc<dyn Transport> {
+pub fn native_transport(options: &NativeOptions) -> Arc<dyn Transport> {
     Arc::new(HttpEngine::new(
         options.proxy.clone(),
         options.resolve.clone().into(),
@@ -207,8 +208,8 @@ pub fn native_transport(options: &AgentOptions) -> Arc<dyn Transport> {
 impl Agent {
     #[cfg(feature = "native")]
     #[must_use]
-    pub fn new(options: AgentOptions) -> Agent {
-        let transport = native_transport(&options);
+    pub fn new(options: AgentOptions, native: &NativeOptions) -> Agent {
+        let transport = native_transport(native);
         Agent::with_transport(options, transport)
     }
 
@@ -263,15 +264,19 @@ impl Agent {
             initiator: Some(origin),
             cross_site_redirect: false,
             same_site_policy: SameSiteCookiePolicy::All,
-            partition_key,
+            partition_key: partition_key.and_then(Site::parse),
         }
     }
 
     #[must_use]
     pub fn cookies_for_partition(&self, uri: &Url, partition_key: Option<&str>) -> String {
         let origin = uri.origin();
-        self.jar()
-            .cookie_string(self.fetch_op(uri, &origin, RetrievalKind::NonHttp, partition_key))
+        self.jar().cookie_string(&self.fetch_op(
+            uri,
+            &origin,
+            RetrievalKind::NonHttp,
+            partition_key,
+        ))
     }
 
     #[must_use]
@@ -288,7 +293,7 @@ impl Agent {
         let origin = uri.origin();
         self.jar().store(
             value,
-            self.fetch_op(uri, &origin, RetrievalKind::NonHttp, partition_key),
+            &self.fetch_op(uri, &origin, RetrievalKind::NonHttp, partition_key),
         )
     }
 
@@ -302,7 +307,7 @@ impl Agent {
         let origin = uri.origin();
         self.jar().store_script(
             write,
-            self.fetch_op(uri, &origin, RetrievalKind::NonHttp, partition_key),
+            &self.fetch_op(uri, &origin, RetrievalKind::NonHttp, partition_key),
         );
     }
 
@@ -315,13 +320,13 @@ impl Agent {
         let origin = uri.origin();
         self.jar().store(
             value,
-            self.fetch_op(uri, &origin, RetrievalKind::Http, None),
+            &self.fetch_op(uri, &origin, RetrievalKind::Http, None),
         )
     }
 
     // https://w3c.github.io/webdriver/#get-all-cookies
     #[must_use]
-    pub fn cookie_records(&self, uri: &Url) -> Vec<crate::CookieRecord> {
+    pub fn cookie_records(&self, uri: &Url) -> Vec<crate::Cookie> {
         self.cookie_records_partition(uri, None)
     }
 
@@ -330,10 +335,10 @@ impl Agent {
         &self,
         uri: &Url,
         partition_key: Option<&str>,
-    ) -> Vec<crate::CookieRecord> {
+    ) -> Vec<crate::Cookie> {
         let origin = uri.origin();
         self.jar()
-            .records_for(self.fetch_op(uri, &origin, RetrievalKind::Http, partition_key))
+            .records_for(&self.fetch_op(uri, &origin, RetrievalKind::Http, partition_key))
     }
 
     // https://cookiestore.spec.whatwg.org/#query-cookies
@@ -342,25 +347,21 @@ impl Agent {
         &self,
         uri: &Url,
         partition_key: Option<&str>,
-    ) -> Vec<crate::CookieRecord> {
+    ) -> Vec<crate::Cookie> {
         let origin = uri.origin();
         self.jar()
-            .records_for(self.fetch_op(uri, &origin, RetrievalKind::NonHttp, partition_key))
+            .records_for(&self.fetch_op(uri, &origin, RetrievalKind::NonHttp, partition_key))
     }
 
     // https://w3c.github.io/webdriver/#get-all-cookies
     #[must_use]
-    pub fn all_cookie_records(&self) -> Vec<crate::CookieRecord> {
+    pub fn all_cookie_records(&self) -> Vec<crate::Cookie> {
         self.jar().all_records(self.clock.now())
     }
 
     // https://w3c.github.io/webdriver/#delete-all-cookies
     pub fn clear_cookies(&self) {
         self.jar().clear();
-    }
-
-    pub fn import_cookies(&self, records: Vec<crate::CookieRecord>) {
-        self.jar().restore(records, self.clock.now());
     }
 
     // https://www.rfc-editor.org/rfc/rfc9111#section-4.1
@@ -374,14 +375,18 @@ impl Agent {
             url: &request.url,
             now: self.clock.now(),
             kind: RetrievalKind::Http,
-            initiator_kind: request.initiator_kind,
+            initiator_kind: if request.destination.is_top_level_navigation() {
+                InitiatorKind::Navigation
+            } else {
+                InitiatorKind::Fetch
+            },
             method_is_safe: request.method.is_safe(),
             initiator: request.initiator.as_ref(),
             cross_site_redirect: false,
             same_site_policy: request.same_site_cookie_policy,
-            partition_key: request.partition_key.as_deref(),
+            partition_key: request.partition_key.as_deref().and_then(Site::parse),
         };
-        let cookie = self.jar().cookie_string(operation);
+        let cookie = self.jar().cookie_string(&operation);
         (!cookie.is_empty()).then_some(cookie)
     }
 
@@ -389,7 +394,7 @@ impl Agent {
         &self,
         identity: &crate::ValidIdentity,
         headers: &mut HeaderMap,
-        operation: CookieOp<'_>,
+        operation: &CookieOp<'_>,
     ) -> Result<(), NetError> {
         headers.remove("cookie");
         let cookie = self.jar().cookie_string(operation);
@@ -459,8 +464,8 @@ impl Agent {
                     url: wire.clone(),
                     headers: preflight,
                     body: None,
-                    initiator: wire_initiator(dial.initiator, dial.partition_key),
-                    initiator_kind: dial.initiator_kind,
+                    initiator_space: dial.initiator_space,
+                    destination: dial.destination,
                     owner: dial.owner,
                 },
                 budget,
@@ -532,14 +537,20 @@ impl Agent {
     // https://httpwg.org/http-extensions/draft-ietf-httpbis-rfc6265bis.html#section-5.6
     fn store_set_cookie_lines(
         &self,
-        operation: CookieOp<'_>,
+        operation: &CookieOp<'_>,
         lines: impl IntoIterator<Item = impl AsRef<str>>,
     ) -> bool {
         let mut jar = self.jar();
         let now = self.clock.now();
         let mut stored = false;
         for line in lines {
-            stored |= jar.store(line.as_ref(), CookieOp { now, ..operation });
+            stored |= jar.store(
+                line.as_ref(),
+                &CookieOp {
+                    now,
+                    ..operation.clone()
+                },
+            );
         }
         stored
     }
@@ -557,7 +568,8 @@ impl Agent {
         let dial = Dial {
             cors: &request.cors,
             identity,
-            initiator_kind: request.initiator_kind,
+            destination: request.destination,
+            initiator_space: request.initiator_space,
             initiator: request.initiator.as_ref(),
             on_redirect: request.on_redirect.as_ref(),
             same_site_cookie_policy: request.same_site_cookie_policy,
@@ -656,7 +668,7 @@ impl Agent {
                 return Err(NetError::RedirectLimit);
             }
             if let Some(gate) = dial.on_redirect
-                && !gate(&next, followed + 1)
+                && !gate(&next, followed + 1, hop_status)
             {
                 return Err(NetError::RejectedRequest);
             }
@@ -712,17 +724,21 @@ impl Agent {
             url,
             now: self.clock.now(),
             kind: RetrievalKind::Http,
-            initiator_kind: dial.initiator_kind,
+            initiator_kind: if dial.destination.is_top_level_navigation() {
+                InitiatorKind::Navigation
+            } else {
+                InitiatorKind::Fetch
+            },
             method_is_safe: hop.method.is_safe(),
             initiator: dial.initiator,
             cross_site_redirect,
             same_site_policy: dial.same_site_cookie_policy,
-            partition_key: dial.partition_key,
+            partition_key: dial.partition_key.and_then(Site::parse),
         };
         let mut hop_headers = hop.headers.clone();
         self.apply_cors_request(dial, hop, &wire, &mut hop_headers, budget.clone())
             .await?;
-        self.prepare_outbound(dial.identity, &mut hop_headers, operation)?;
+        self.prepare_outbound(dial.identity, &mut hop_headers, &operation)?;
         prepare_credentials(dial, url, cross_origin, &mut hop_headers)?;
         let send_credentials =
             crate::cors::credentials_admitted(dial.cors.credentials, cross_origin);
@@ -734,8 +750,8 @@ impl Agent {
                     url: wire,
                     headers: hop_headers,
                     body: hop.body.clone(),
-                    initiator: wire_initiator(dial.initiator, dial.partition_key),
-                    initiator_kind: dial.initiator_kind,
+                    initiator_space: dial.initiator_space,
+                    destination: dial.destination,
                     owner: dial.owner,
                 },
                 budget.clone(),
@@ -746,6 +762,7 @@ impl Agent {
             headers: response_headers,
             body: reader,
             http2,
+            address_space,
         } = wire_response;
         let content_encoding = parse_content_encoding(&response_headers)?;
         let mut response = Response {
@@ -774,10 +791,11 @@ impl Agent {
             referrer: None,
             crossed_origin: hop.crossed_origin,
             cookies_stored: false,
+            address_space,
         };
         if send_credentials {
             response.cookies_stored = self.store_set_cookie_lines(
-                operation,
+                &operation,
                 response
                     .internal_headers()
                     .get_all("set-cookie")
@@ -788,7 +806,7 @@ impl Agent {
     }
 }
 
-pub type RedirectGate = Arc<dyn Fn(&Url, u32) -> bool + Send + Sync>;
+pub type RedirectGate = Arc<dyn Fn(&Url, u32, u16) -> bool + Send + Sync>;
 
 // https://fetch.spec.whatwg.org/#concept-request-response-tainting
 // https://fetch.spec.whatwg.org/#concept-request-tainted-origin
@@ -814,7 +832,10 @@ pub struct Request {
     pub method: Method,
     pub url: Url,
     pub headers: HeaderMap,
-    pub initiator_kind: InitiatorKind,
+    // https://fetch.spec.whatwg.org/#concept-request-destination
+    pub destination: Destination,
+    // https://wicg.github.io/private-network-access/#ip-address-space
+    pub initiator_space: crate::AddressSpace,
     // https://w3c.github.io/webappsec-fetch-metadata/#abstract-opdef-set-site
     // https://httpwg.org/http-extensions/draft-ietf-httpbis-rfc6265bis.html#name-same-site-requests
     pub initiator: Option<url::Origin>,
@@ -840,7 +861,8 @@ impl std::fmt::Debug for Request {
             .field("method", &self.method)
             .field("url", &self.url)
             .field("headers", &self.headers)
-            .field("initiator_kind", &self.initiator_kind)
+            .field("destination", &self.destination)
+            .field("initiator_space", &self.initiator_space)
             .field("initiator", &self.initiator)
             .field("body", &self.body)
             .field("deadline", &self.deadline)
@@ -869,7 +891,8 @@ impl Request {
             method,
             url,
             headers: HeaderMap::new(),
-            initiator_kind: InitiatorKind::default(),
+            destination: Destination::Subresource,
+            initiator_space: crate::AddressSpace::Public,
             initiator: None,
             body: None,
             deadline: None,
@@ -920,10 +943,15 @@ fn resolve_location(current: &Url, location: &[u8]) -> Result<Url, NetError> {
 }
 
 // https://fetch.spec.whatwg.org/#http-redirect-fetch
+#[must_use]
+pub fn redirect_to_bodyless_get(status: u16, method: &Method) -> bool {
+    (matches!(status, 301 | 302) && method == &Method::POST)
+        || (status == 303 && method != &Method::GET && method != &Method::HEAD)
+}
+
+// https://fetch.spec.whatwg.org/#http-redirect-fetch
 fn apply_redirect_policy(status: u16, current: &Url, next: &Url, hop: &mut Hop) {
-    let post_to_get = matches!(status, 301 | 302) && hop.method == Method::POST;
-    let see_other = status == 303 && hop.method != Method::GET && hop.method != Method::HEAD;
-    if post_to_get || see_other {
+    if redirect_to_bodyless_get(status, &hop.method) {
         hop.method = Method::GET;
         hop.body = None;
         hop.headers.remove("content-encoding");
@@ -1039,19 +1067,6 @@ impl FetchMetadata {
 // https://fetch.spec.whatwg.org/#http-network-or-cache-fetch
 // https://wicg.github.io/ua-client-hints/#http-ua-hints
 // https://wicg.github.io/private-network-access/#determine-the-ip-address-space
-fn wire_initiator(
-    initiator: Option<&url::Origin>,
-    partition_key: Option<&str>,
-) -> Option<url::Origin> {
-    match initiator {
-        Some(origin @ url::Origin::Tuple(..)) => Some(origin.clone()),
-        Some(url::Origin::Opaque(_)) => partition_key
-            .and_then(|site| Url::parse(site).ok())
-            .map(|url| url.origin()),
-        None => None,
-    }
-}
-
 fn prepare_credentials(
     dial: &Dial<'_>,
     url: &Url,
@@ -1070,7 +1085,8 @@ fn prepare_credentials(
 struct Dial<'a> {
     cors: &'a crate::cors::CorsSettings,
     identity: &'a crate::ValidIdentity,
-    initiator_kind: InitiatorKind,
+    destination: Destination,
+    initiator_space: crate::AddressSpace,
     initiator: Option<&'a url::Origin>,
     on_redirect: Option<&'a RedirectGate>,
     same_site_cookie_policy: SameSiteCookiePolicy,
@@ -1527,6 +1543,8 @@ pub struct Response {
     referrer: Option<Url>,
     crossed_origin: bool,
     cookies_stored: bool,
+    // https://wicg.github.io/private-network-access/#ip-address-space
+    address_space: crate::AddressSpace,
 }
 
 impl Response {
@@ -1589,6 +1607,12 @@ impl Response {
     #[must_use]
     pub fn cookies_stored(&self) -> bool {
         self.cookies_stored
+    }
+
+    // https://wicg.github.io/private-network-access/#ip-address-space
+    #[must_use]
+    pub fn address_space(&self) -> crate::AddressSpace {
+        self.address_space
     }
 
     // https://fetch.spec.whatwg.org/#concept-filtered-response-opaque
@@ -1878,6 +1902,7 @@ mod transport_port_tests {
                     headers,
                     body,
                     http2: false,
+                    address_space: crate::AddressSpace::Public,
                 })
             })
         }
@@ -1984,6 +2009,7 @@ mod transport_port_tests {
                     headers,
                     body,
                     http2: false,
+                    address_space: crate::AddressSpace::Public,
                 })
             })
         }

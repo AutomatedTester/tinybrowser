@@ -83,7 +83,7 @@ impl CspState {
 }
 
 pub(super) struct ResponseStage {
-    pub(super) character_set: &'static str,
+    pub(super) character_set: &'static encoding_rs::Encoding,
     pub(super) content_type: Option<String>,
     pub(super) policy: Option<PolicyContainer>,
     pub(super) creator_secure_context: Option<bool>,
@@ -97,7 +97,7 @@ pub(super) struct ResponseStage {
 impl Default for ResponseStage {
     fn default() -> Self {
         Self {
-            character_set: "UTF-8",
+            character_set: encoding_rs::UTF_8,
             content_type: None,
             policy: None,
             creator_secure_context: None,
@@ -117,7 +117,7 @@ impl ResponseStage {
         self.sniff_header.clear();
         self.apply_mime_sniff = false;
         self.mime_guard = crate::sniff::MimeGuard::default();
-        self.character_set = "UTF-8";
+        self.character_set = encoding_rs::UTF_8;
     }
 
     pub(super) fn stage_head(&mut self, head: &ResponseHead, top_level: bool) {
@@ -159,6 +159,7 @@ impl ResponseStage {
             cross_origin_opener_policy: policy.cross_origin_opener_policy,
             cross_origin_embedder_policy: policy.cross_origin_embedder_policy,
             cross_origin_isolated,
+            address_space: policy.address_space,
         });
         self.apply_mime_sniff = true;
         self.mime_guard = crate::sniff::MimeGuard {
@@ -183,7 +184,7 @@ impl ResponseStage {
         let apache = self.mime_guard.http && raw.is_some_and(crate::sniff::apache_bug_content_type);
         self.content_type = Some(crate::sniff::sniff_mime(
             &self.sniff_header,
-            supplied.as_deref(),
+            supplied.as_ref(),
             self.mime_guard.no_sniff,
             apache,
         ));

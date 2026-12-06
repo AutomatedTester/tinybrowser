@@ -389,6 +389,7 @@ mod tests {
             url.clone(),
             Some("text/html".to_owned()),
             &[("Referrer-Policy".to_owned(), "origin".to_owned())],
+            net::AddressSpace::Public,
         );
         let local = ResponseHead::local(
             url.clone(),
@@ -747,6 +748,7 @@ mod tests {
             referrer_policy: net::ReferrerPolicy::UnsafeUrl,
             frame: renderer::FrameId::new(7),
             secure_context: false,
+            user_activated: false,
         };
         let cases = [
             (

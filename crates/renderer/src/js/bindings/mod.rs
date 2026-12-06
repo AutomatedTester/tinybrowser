@@ -630,7 +630,7 @@ fn install_shared_worker_constructor_host(ctx: &Ctx<'_>, world: &Rc<RefCell<Worl
                 let requested = match same_site_cookies.as_deref() {
                     None => None,
                     Some(value) => Some(
-                        crate::worker::SharedWorkerSameSiteCookies::from_idl(value)
+                        net::SameSiteCookiePolicy::parse_shared_worker(value)
                             .ok_or_else(|| {
                                 Exception::throw_type(&ctx, "Invalid sameSiteCookies value")
                             })?,
@@ -640,7 +640,7 @@ fn install_shared_worker_constructor_host(ctx: &Ctx<'_>, world: &Rc<RefCell<Worl
                 let first_party = current.doc().first_party;
                 // https://privacycg.github.io/saa-non-cookie-storage/#shared-worker
                 let same_site_cookies = match requested {
-                    Some(crate::worker::SharedWorkerSameSiteCookies::All) if !first_party => {
+                    Some(net::SameSiteCookiePolicy::All) if !first_party => {
                         return Err(throw_dom(
                             &ctx,
                             "InvalidStateError",
@@ -648,8 +648,8 @@ fn install_shared_worker_constructor_host(ctx: &Ctx<'_>, world: &Rc<RefCell<Worl
                         ));
                     }
                     Some(value) => value,
-                    None if first_party => crate::worker::SharedWorkerSameSiteCookies::All,
-                    None => crate::worker::SharedWorkerSameSiteCookies::None,
+                    None if first_party => net::SameSiteCookiePolicy::All,
+                    None => net::SameSiteCookiePolicy::NoneOnly,
                 };
                 let id = current.runtime.next_worker_id();
                 let (frame, shared) = (current.frame(), current.shared());
@@ -698,10 +698,9 @@ fn install_shared_worker_constructor_host(ctx: &Ctx<'_>, world: &Rc<RefCell<Worl
 // https://html.spec.whatwg.org/multipage/workers.html#dom-worker
 fn worker_script_url(world: &World, href: &str, base: &str) -> Option<String> {
     let base = url::Url::parse(base).ok()?;
-    let encoding = world.main_document().map_or(encoding_rs::UTF_8, |parsed| {
-        encoding_rs::Encoding::for_label(parsed.character_set.as_bytes())
-            .unwrap_or(encoding_rs::UTF_8)
-    });
+    let encoding = world
+        .main_document()
+        .map_or(encoding_rs::UTF_8, |parsed| parsed.character_set);
     crate::js::url_parts::encoding_parse_url(href, &base, encoding)
         .map(|url| url.as_str().to_owned())
 }
@@ -2296,6 +2295,90 @@ mod realm_tests {
         world
     }
 
+    // https://html.spec.whatwg.org/multipage/canvas.html#dom-context-2d-textalign
+    #[test]
+    fn canvas_text_enums_ignore_unknown_spellings() {
+        let services: Arc<dyn BrowserServices> = Arc::new(NullServices::default());
+        let shared = SharedJsRuntime::default();
+        let stop = Arc::new(Stop::new());
+        let documents = Rc::new(RefCell::new(crate::documents::DocumentStore::default()));
+        let registry = Rc::new(RefCell::new(crate::js::RealmRegistry::default()));
+        let world = world_with_document(
+            &shared,
+            &services,
+            &documents,
+            &registry,
+            "https://a.test/",
+            "<!doctype html><canvas id=c width=100 height=100></canvas>",
+        );
+        let realm = JsRealm::new(&shared.handle(), world, stop).expect("realm");
+        assert_eq!(
+            realm
+                .eval(
+                    r"
+                    var ctx = document.getElementById('c').getContext('2d');
+                    var kept = true;
+                    for (const [property, valid] of [
+                      ['textAlign', 'right'],
+                      ['textBaseline', 'bottom'],
+                      ['direction', 'rtl'],
+                    ]) {
+                      ctx[property] = valid;
+                      ctx[property] = 'nonsense';
+                      kept = kept && ctx[property] === valid;
+                    }
+                    var rejected = false;
+                    try {
+                      ctx.measureText('E').getTextClusters({align: 'nonsense'});
+                    } catch (e) { rejected = e instanceof TypeError; }
+                    String(kept && rejected);
+                    ",
+                )
+                .expect("eval"),
+            "true",
+            "an unknown enum spelling is ignored and an unknown option throws"
+        );
+        drop(realm);
+        drop(shared);
+    }
+
+    #[test]
+    fn mutation_observer_records_only_mutations_after_observe() {
+        let services: Arc<dyn BrowserServices> = Arc::new(NullServices::default());
+        let shared = SharedJsRuntime::default();
+        let stop = Arc::new(Stop::new());
+        let documents = Rc::new(RefCell::new(crate::documents::DocumentStore::default()));
+        let registry = Rc::new(RefCell::new(crate::js::RealmRegistry::default()));
+        let world = world_with_document(
+            &shared,
+            &services,
+            &documents,
+            &registry,
+            "https://a.test/",
+            "<!doctype html><body></body>",
+        );
+        let realm = JsRealm::new(&shared.handle(), world, stop).expect("realm");
+        let outcome = realm
+            .eval(
+                r"
+                var body = document.body;
+                // https://dom.spec.whatwg.org/#dom-mutationobserver-observe — a mutation before observe() is never queued for the new observer.
+                body.setAttribute('data-before', '1');
+                var observer = new MutationObserver(function () {});
+                observer.observe(body, { attributes: true });
+                body.setAttribute('data-after', '2');
+                body.setAttribute('data-last', '3');
+                var names = observer.takeRecords().map(function (record) { return record.attributeName; });
+                observer.disconnect();
+                body.setAttribute('data-after-disconnect', '4');
+                var afterDisconnect = observer.takeRecords().length;
+                [names.join(','), afterDisconnect].join('|');
+                ",
+            )
+            .expect("mutation observer");
+        assert_eq!(outcome, "data-after,data-last|0");
+    }
+
     #[test]
     fn canvas_measure_text_freezes_alignment_and_rejects_foreign_clusters() {
         let services: Arc<dyn BrowserServices> = Arc::new(NullServices::default());
@@ -2603,6 +2686,56 @@ mod realm_tests {
             .eval("[initialStatus, face.status, loadOutcome].join('|')")
             .expect("detached font load");
         assert_eq!(outcome, "unloaded|error|SyntaxError");
+    }
+
+    #[test]
+    fn a_font_set_returns_to_idle_after_each_loading_cycle() {
+        let services: Arc<dyn BrowserServices> = Arc::new(NullServices::default());
+        let shared = SharedJsRuntime::default();
+        let stop = Arc::new(Stop::new());
+        let documents = Rc::new(RefCell::new(crate::documents::DocumentStore::default()));
+        let registry = Rc::new(RefCell::new(crate::js::RealmRegistry::default()));
+        let world = world_with_document(
+            &shared,
+            &services,
+            &documents,
+            &registry,
+            "https://a.test/",
+            "<!doctype html><p>fonts</p>",
+        );
+        let realm = JsRealm::new(&shared.handle(), world, stop).expect("realm");
+        let first = realm
+            .eval(
+                r"
+                globalThis.__events = [];
+                var set = document.fonts;
+                set.addEventListener('loading', () => __events.push('loading'));
+                set.addEventListener('loadingerror',
+                  event => __events.push('error:' + event.fontfaces.length));
+                globalThis.__first = new FontFace('missing-a', 'local(NoSuchFamilyA)');
+                set.add(__first);
+                globalThis.__status = set.status;
+                globalThis.__ready1 = set.ready;
+                __ready1.then(() => __events.push('ready1'));
+                'ok'
+                ",
+            )
+            .expect("first cycle");
+        assert_eq!(first, "ok");
+        let second = realm
+            .eval(
+                r"
+                globalThis.__second = new FontFace('missing-b', 'local(NoSuchFamilyB)');
+                set.add(__second);
+                globalThis.__ready2 = set.ready;
+                __ready2.then(() => __events.push('ready2'));
+                [__events.join(','), set.status, __ready1 !== __ready2].join('|')
+                ",
+            )
+            .expect("second cycle");
+        assert_eq!(second, "loading,error:1,ready1,loading|loading|true");
+        let settled = realm.eval("__events.join(',')").expect("settled cycles");
+        assert_eq!(settled, "loading,error:1,ready1,loading,error:1,ready2");
     }
 
     #[test]
@@ -3292,6 +3425,112 @@ mod realm_tests {
         drop(shared);
     }
 
+    // https://dom.spec.whatwg.org/#interface-parentnode
+    // https://dom.spec.whatwg.org/#interface-childnode
+    #[test]
+    fn insert_html_parses_its_receiver_once() {
+        let services: Arc<dyn BrowserServices> = Arc::new(NullServices::default());
+        let shared = SharedJsRuntime::default();
+        let stop = Arc::new(Stop::new());
+        let documents = Rc::new(RefCell::new(crate::documents::DocumentStore::default()));
+        let registry = Rc::new(RefCell::new(crate::js::RealmRegistry::default()));
+        let world = world_with_document(
+            &shared,
+            &services,
+            &documents,
+            &registry,
+            "https://a.test/",
+            "<!doctype html><p></p>",
+        );
+        let realm = JsRealm::new(&shared.handle(), world, stop).expect("realm");
+        let eval = |source: &str| realm.eval(source).expect("eval");
+        eval("window.host = document.createElement('div'); document.body.appendChild(host)");
+        eval(
+            "window.root = host.attachShadow({ mode: 'open' }); root.appendHTMLUnsafe('<b>bold</b>')",
+        );
+        assert_eq!(eval("root.innerHTML"), "<b>bold</b>");
+        eval("root.prependHTMLUnsafe('<i>it</i>')");
+        assert_eq!(eval("root.innerHTML"), "<i>it</i><b>bold</b>");
+        eval("window.text = document.createTextNode('t'); document.body.appendChild(text)");
+        eval("text.beforeHTMLUnsafe('<u>u</u>')");
+        assert_eq!(eval("text.previousSibling.localName"), "u");
+        eval("text.replaceWithHTMLUnsafe('<em>em</em>')");
+        assert_eq!(eval("document.body.lastElementChild.localName"), "em");
+        assert_eq!(
+            eval("text.isConnected"),
+            "false",
+            "replaceWith removes the target"
+        );
+        drop(realm);
+        drop(shared);
+    }
+
+    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#multipart-form-data
+    #[test]
+    fn multipart_form_data_uses_one_encoder_for_fetch_and_forms() {
+        let services: Arc<dyn BrowserServices> = Arc::new(NullServices::default());
+        let shared = SharedJsRuntime::default();
+        let stop = Arc::new(Stop::new());
+        let documents = Rc::new(RefCell::new(crate::documents::DocumentStore::default()));
+        let registry = Rc::new(RefCell::new(crate::js::RealmRegistry::default()));
+        let world = world_with_document(
+            &shared,
+            &services,
+            &documents,
+            &registry,
+            "https://a.test/",
+            "<!doctype html><p></p>",
+        );
+        let realm = JsRealm::new(&shared.handle(), world, stop).expect("realm");
+        let eval = |source: &str| realm.eval(source).expect("eval");
+        eval(
+            "(function() {\n\
+             window.sample = {};\n\
+             const form = new FormData();\n\
+             form.append('a\\nb', 'v\\nw');\n\
+             form.append('file', new File(['DATA'], 'x\\ny.txt', { type: 'text/plain' }));\n\
+             const response = new Response(form);\n\
+             window.sample.type = response.headers.get('content-type');\n\
+             response.arrayBuffer().then(\n\
+               buffer => { window.sample.body = new TextDecoder().decode(buffer); },\n\
+               error => { window.sample.error = String(error); });\n\
+             })()",
+        );
+        let content_type = eval("window.sample.type");
+        let body = eval("window.sample.body");
+        let error = eval("window.sample.error");
+        assert!(
+            error.is_empty(),
+            "the response body reads without error: {error}"
+        );
+        assert!(
+            content_type.starts_with("multipart/form-data; boundary=----tinybrowser"),
+            "unexpected content type: {content_type}"
+        );
+        assert!(
+            body.contains("name=\"a%0D%0Ab\""),
+            "the encoder normalizes line endings in the field name: {body}"
+        );
+        assert!(
+            body.contains("filename=\"x%0Ay.txt\""),
+            "the filename keeps a raw LF escaped as %0A: {body}"
+        );
+        assert!(
+            !body.contains("x%0D%0Ay.txt"),
+            "the filename is escaped without line-ending normalization: {body}"
+        );
+        assert!(
+            body.contains("v\r\nw"),
+            "the encoder normalizes line endings in the field value: {body}"
+        );
+        assert!(
+            body.contains("DATA"),
+            "the file bytes reach the body: {body}"
+        );
+        drop(realm);
+        drop(shared);
+    }
+
     #[test]
     fn the_cookie_url_ignores_the_document_base() {
         let services: Arc<dyn BrowserServices> = Arc::new(NullServices::default());
@@ -3896,6 +4135,57 @@ mod realm_tests {
                 .eval_in(FrameId::MAIN, "String(__ti)")
                 .expect("template"),
             "cd"
+        );
+    }
+
+    #[test]
+    fn a_time_value_as_number_does_not_carry_a_rounded_second() {
+        let services: Arc<dyn BrowserServices> = Arc::new(NullServices::default());
+        let shared = SharedJsRuntime::default();
+        let stop = Arc::new(Stop::new());
+        let documents = Rc::new(RefCell::new(crate::documents::DocumentStore::default()));
+        let registry = Rc::new(RefCell::new(crate::js::RealmRegistry::default()));
+        let world = world_with_document(
+            &shared,
+            &services,
+            &documents,
+            &registry,
+            "https://a.test/",
+            "<!doctype html><input id=t type=time><input id=s type=time>",
+        );
+        let realm = JsRealm::new(&shared.handle(), world, stop).expect("realm");
+        let outcome = realm
+            .eval(
+                r"
+                var time = document.getElementById('t');
+                time.valueAsNumber = 59999.6;
+                var stepped = document.getElementById('s');
+                stepped.value = '00:00:59.999';
+                stepped.step = '0.0006';
+                stepped.stepUp();
+                var date = document.createElement('input');
+                date.type = 'date';
+                date.valueAsNumber = 86400000 + 3600000;
+                var month = document.createElement('input');
+                month.type = 'month';
+                month.valueAsNumber = 1;
+                var week = document.createElement('input');
+                week.type = 'week';
+                week.value = '1970-W02';
+                [
+                  time.value,
+                  stepped.value,
+                  date.value,
+                  month.value,
+                  String(week.valueAsDate.getTime()),
+                  String(month.valueAsDate.getTime()),
+                ].join('|')
+                ",
+            )
+            .expect("value formatting");
+        assert_eq!(
+            outcome,
+            "00:00:59.999|00:00:59.999|1970-01-02|1970-02|345600000|2678400000"
         );
     }
 

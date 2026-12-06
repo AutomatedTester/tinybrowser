@@ -199,7 +199,8 @@ fn navigate_location_from(
     }
     let same_engine = caller.borrow().runtime.engine_id == owner.borrow().runtime.engine_id;
     let source = same_engine.then(|| caller.borrow().frame());
-    navigate_location(owner, spec, source);
+    let user_activated = caller.borrow().user_activation_active();
+    navigate_location(owner, spec, source, user_activated);
     if !same_engine {
         owner.borrow().runtime.wake.notify_one();
     }
@@ -207,11 +208,17 @@ fn navigate_location_from(
 }
 
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-location-href
-fn navigate_location(owner: &Rc<RefCell<World>>, spec: String, source: Option<FrameId>) {
+fn navigate_location(
+    owner: &Rc<RefCell<World>>,
+    spec: String,
+    source: Option<FrameId>,
+    user_activated: bool,
+) {
     let mut navigation = crate::js::world::FrameNavigation::get(
         crate::js::world::NavigationTarget::Target(crate::protocol::TargetName::Current),
         spec,
-    );
+    )
+    .with_user_activation(user_activated);
     if let Some(source) = source {
         navigation = navigation.with_source(source);
     }
@@ -400,19 +407,7 @@ pub(crate) fn build_location<'js>(
         "assign",
         rquickjs::prelude::Func::from(move |ctx: Ctx<'js>, value: Value<'js>| -> Result<()> {
             require_same_origin_location(&ctx, &assign_owner)?;
-            let value = super::webidl::webidl_to_string(&ctx, value)?;
-            if !assign_owner.borrow().has_browsing_context() {
-                return Ok(());
-            }
-            let caller = super::world(&ctx)?;
-            let source = caller.borrow().frame();
-            let url = parse_location(&ctx, &caller, &value)?;
-            if only_fragment_changed(&assign_owner, &url) {
-                navigate_to_fragment(&ctx, &caller, &assign_owner, &url, false);
-            } else {
-                navigate_location(&assign_owner, url.as_str().to_owned(), Some(source));
-            }
-            Ok(())
+            navigate_scripted_location(&ctx, &assign_owner, value, false)
         }),
     )?;
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-location-replace
@@ -420,19 +415,7 @@ pub(crate) fn build_location<'js>(
     location.set(
         "replace",
         rquickjs::prelude::Func::from(move |ctx: Ctx<'js>, value: Value<'js>| -> Result<()> {
-            let value = super::webidl::webidl_to_string(&ctx, value)?;
-            if !replace_owner.borrow().has_browsing_context() {
-                return Ok(());
-            }
-            let caller = super::world(&ctx)?;
-            let source = caller.borrow().frame();
-            let url = parse_location(&ctx, &caller, &value)?;
-            if only_fragment_changed(&replace_owner, &url) {
-                navigate_to_fragment(&ctx, &caller, &replace_owner, &url, true);
-            } else {
-                navigate_location(&replace_owner, url.as_str().to_owned(), Some(source));
-            }
-            Ok(())
+            navigate_scripted_location(&ctx, &replace_owner, value, true)
         }),
     )?;
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-location-reload
@@ -441,14 +424,7 @@ pub(crate) fn build_location<'js>(
         "reload",
         rquickjs::prelude::Func::from(move |ctx: Ctx<'js>| -> Result<()> {
             require_same_origin_location(&ctx, &reload_owner)?;
-            if !reload_owner.borrow().has_browsing_context() {
-                return Ok(());
-            }
-            let caller = super::world(&ctx)?;
-            let source = caller.borrow().frame();
-            let current = reload_owner.borrow().doc().document_url.as_str().to_owned();
-            navigate_location(&reload_owner, current, Some(source));
-            Ok(())
+            navigate_scripted_reload(&ctx, &reload_owner)
         }),
     )?;
     let tostring_owner = Rc::clone(world);
@@ -460,6 +436,42 @@ pub(crate) fn build_location<'js>(
         }),
     )?;
     Ok(location)
+}
+
+// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-location-assign
+fn navigate_scripted_location<'js>(
+    ctx: &Ctx<'js>,
+    owner: &Rc<RefCell<World>>,
+    value: Value<'js>,
+    replace: bool,
+) -> Result<()> {
+    let value = super::webidl::webidl_to_string(ctx, value)?;
+    if !owner.borrow().has_browsing_context() {
+        return Ok(());
+    }
+    let caller = super::world(ctx)?;
+    let source = caller.borrow().frame();
+    let user_activated = caller.borrow().user_activation_active();
+    let url = parse_location(ctx, &caller, &value)?;
+    if only_fragment_changed(owner, &url) {
+        navigate_to_fragment(ctx, &caller, owner, &url, replace);
+    } else {
+        navigate_location(owner, url.as_str().to_owned(), Some(source), user_activated);
+    }
+    Ok(())
+}
+
+// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-location-reload
+fn navigate_scripted_reload(ctx: &Ctx<'_>, owner: &Rc<RefCell<World>>) -> Result<()> {
+    if !owner.borrow().has_browsing_context() {
+        return Ok(());
+    }
+    let caller = super::world(ctx)?;
+    let source = caller.borrow().frame();
+    let user_activated = caller.borrow().user_activation_active();
+    let current = owner.borrow().doc().document_url.as_str().to_owned();
+    navigate_location(owner, current, Some(source), user_activated);
+    Ok(())
 }
 
 pub(crate) fn set_location_href(owner: &Rc<RefCell<World>>, value: Value<'_>) -> Result<()> {
@@ -567,23 +579,17 @@ pub(crate) fn fire_node_error(ctx: &Ctx<'_>, id: NodeId) -> Result<()> {
 }
 
 // https://drafts.csswg.org/css-font-loading/#font-face-set-ready
-pub(crate) fn font_face_settled(
-    ctx: &Ctx<'_>,
-    sheet: u64,
-    path: Vec<usize>,
-    loaded: bool,
-) -> Result<()> {
+pub(crate) fn font_face_settled(ctx: &Ctx<'_>, id: u64, loaded: bool) -> Result<()> {
     let hook: Option<Function> = crate::js::bridge::object(ctx)?.get("__tbFontFaceSettled")?;
     let Some(hook) = hook else {
         return Ok(());
     };
     #[expect(
         clippy::cast_precision_loss,
-        reason = "sheet ids and rule indices stay inside the exact integer range of f64"
+        reason = "font face rule ids stay inside the exact integer range of f64"
     )]
     {
-        let path: Vec<_> = path.into_iter().map(|index| index as f64).collect();
-        hook.call((sheet as f64, path, loaded))
+        hook.call((id as f64, loaded))
     }
 }
 

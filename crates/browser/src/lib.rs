@@ -47,12 +47,14 @@ pub use link::process::ProcessCarrier;
 pub use manager::{RendererState, SpawnError};
 pub use navigable::NavigableUrl;
 pub use net::{
-    Agent, AgentOptions, Brand, CookieFilter, CookieRecord, CookieSameSite, DirectCookie, Identity,
-    IdentitySpec, InvalidIdentity, UserAgent, ValidIdentity,
+    Agent, AgentOptions, Brand, Cookie, CookieDomain, CookieFilter, DirectCookie, Identity,
+    IdentitySpec, InvalidIdentity, SameSite, Site, UserAgent, ValidIdentity,
 };
 #[cfg(not(target_family = "wasm"))]
-pub use net::{InvalidCa, InvalidProxy, InvalidResolveRule, Proxy, ResolveRule, TrustedCa};
-pub use network::{TransportFactory, mime_from_headers};
+pub use net::{
+    InvalidCa, InvalidProxy, InvalidResolveRule, NativeOptions, Proxy, ResolveRule, TrustedCa,
+};
+pub use network::{TransportConfig, TransportFactory, mime_from_headers};
 pub use profile::{Profile, ProfileError, ProfileName, ProfilePersistence, default_data_home};
 pub use prompt::{
     ActivePromptInfo, PromptBehavior, PromptBehaviorMap, PromptBroker, PromptEvent, PromptHandler,

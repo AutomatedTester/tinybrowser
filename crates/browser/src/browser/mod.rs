@@ -19,7 +19,7 @@ use crate::context::{
 };
 use crate::intercept::NetworkBroker;
 use crate::manager::{RendererProcessManager, RendererState, SpawnError};
-use crate::network::TransportFactory;
+use crate::network::TransportConfig;
 #[cfg(not(target_family = "wasm"))]
 use crate::profile::default_data_home;
 #[cfg(not(target_family = "wasm"))]
@@ -55,7 +55,7 @@ pub struct BrowserOptions {
     pub profile: Profile,
     pub persistence: ProfilePersistence,
     pub network: net::AgentOptions,
-    pub transport: TransportFactory,
+    pub transport: TransportConfig,
     pub carrier: Arc<dyn RendererCarrier>,
 }
 
@@ -66,7 +66,7 @@ impl Default for BrowserOptions {
             profile: Profile::default(),
             persistence: ProfilePersistence::default(),
             network: net::AgentOptions::default(),
-            transport: Arc::new(net::native_transport),
+            transport: TransportConfig::Native(net::NativeOptions::default()),
             carrier: Arc::new(crate::link::process::ProcessCarrier::new(
                 RendererSandbox::Enabled,
             )),
@@ -175,7 +175,7 @@ impl Browser {
             return Err(BrowserOpenError::RuntimeUnavailable);
         }
         let store = open_profile_storage(&options)?;
-        let transport = Arc::clone(&options.transport);
+        let transport = options.transport.clone();
         let carrier = Arc::clone(&options.carrier);
         let network_broker = Arc::new(NetworkBroker::new());
         let prompt_broker = Arc::new(PromptBroker::new());
@@ -457,7 +457,7 @@ impl BrowserHandle {
         renderers.health().await
     }
 
-    pub fn cookie_records(&self, url: &Url) -> Result<Vec<net::CookieRecord>, BrowserError> {
+    pub fn cookie_records(&self, url: &Url) -> Result<Vec<net::Cookie>, BrowserError> {
         self.cookie_records_in(&UserContextId::default_context(), url)
     }
 
@@ -465,7 +465,7 @@ impl BrowserHandle {
         &self,
         user_context: &UserContextId,
         url: &Url,
-    ) -> Result<Vec<net::CookieRecord>, BrowserError> {
+    ) -> Result<Vec<net::Cookie>, BrowserError> {
         self.ensure_open()?;
         Ok(self.context.cookie_records(user_context, url))
     }
@@ -473,7 +473,7 @@ impl BrowserHandle {
     pub fn all_cookie_records_in(
         &self,
         user_context: &UserContextId,
-    ) -> Result<Vec<net::CookieRecord>, BrowserError> {
+    ) -> Result<Vec<net::Cookie>, BrowserError> {
         self.ensure_open()?;
         Ok(self.context.all_cookie_records(user_context))
     }
@@ -482,7 +482,7 @@ impl BrowserHandle {
         &self,
         user_context: &UserContextId,
         filter: &net::CookieFilter,
-    ) -> Result<Vec<net::CookieRecord>, BrowserError> {
+    ) -> Result<Vec<net::Cookie>, BrowserError> {
         self.ensure_open()?;
         Ok(self.context.matching_cookie_records(user_context, filter))
     }
@@ -608,11 +608,7 @@ impl BrowserHandle {
             let Some(key) = StorageKey::parse(&origin) else {
                 continue;
             };
-            let change = StorageChange {
-                key: None,
-                old_value: None,
-                new_value: None,
-            };
+            let change = StorageChange::Clear;
             self.context
                 .broadcast_storage_change(user_context, &key, StorageKind::Local, &change);
         }
@@ -815,7 +811,7 @@ mod tests {
     use std::sync::{Arc, Mutex, OnceLock};
     use std::time::{Duration, SystemTime};
 
-    use net::{CookieRecord, CookieSameSite};
+    use net::{Cookie, SameSite};
     use tokio::sync::{broadcast, mpsc, watch};
     use webstorage::{StorageKey, StorageKind};
 
@@ -827,6 +823,7 @@ mod tests {
     use crate::broadcast::ContextEvent;
     use crate::carrier::{RendererCarrier, RendererLink};
     use crate::intercept::NetworkBroker;
+    use crate::network::TransportConfig;
     use crate::profile::ProfilePersistence;
     use crate::profile::store::MemoryProfileStorage;
     use crate::prompt::PromptBroker;
@@ -837,7 +834,7 @@ mod tests {
             BrowserContext::open(
                 Arc::new(MemoryProfileStorage),
                 net::AgentOptions::default(),
-                Arc::new(net::native_transport),
+                TransportConfig::Native(net::NativeOptions::default()),
                 Arc::new(NetworkBroker::new()),
             )
             .expect("open storage context"),
@@ -861,20 +858,19 @@ mod tests {
         (handle, commands_rx)
     }
 
-    fn cookie(name: &str, value: &str) -> CookieRecord {
+    fn cookie(name: &str, value: &str) -> Cookie {
         let now = SystemTime::now();
-        CookieRecord {
+        Cookie {
             name: name.to_owned(),
             value: value.to_owned(),
             expiry: Some(now + Duration::from_hours(1)),
-            domain: "app.test".to_owned(),
+            domain: net::CookieDomain::HostOnly("app.test".to_owned()),
             path: "/".to_owned(),
             created: now,
             last_access: now,
-            host_only: true,
             secure: false,
             http_only: false,
-            same_site: CookieSameSite::Lax,
+            same_site: SameSite::Lax,
             partition_key: None,
         }
     }
@@ -1028,7 +1024,7 @@ mod tests {
         let (handle, _commands) = test_handle();
         let context = UserContextId::default_context();
         let mut state = sample_state();
-        let expired = CookieRecord {
+        let expired = Cookie {
             expiry: Some(SystemTime::now() - Duration::from_hours(1)),
             ..cookie("old", "1")
         };
@@ -1104,7 +1100,7 @@ mod tests {
     fn browser() -> Browser {
         Browser::new(BrowserOptions {
             persistence: ProfilePersistence::Memory,
-            transport: Arc::new(net::native_transport),
+            transport: TransportConfig::Native(net::NativeOptions::default()),
             carrier: Arc::new(NoRenderer),
             ..BrowserOptions::default()
         })

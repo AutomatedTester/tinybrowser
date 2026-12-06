@@ -2,6 +2,10 @@
 const __tbFontFaceSlots = new WeakMap();
 const __tbFontSetSlots = new WeakMap();
 const __tbCssFontFaces = new WeakMap();
+const __tbCssFontFacesById = new Map();
+const __tbCssFontFaceRegistry = typeof FinalizationRegistry === 'function'
+  ? new FinalizationRegistry(id => { __tbCssFontFacesById.delete(id); })
+  : null;
 const __tbFontFaceSetToken = Symbol('FontFaceSet');
 const __tbFontEvent = globalThis.Event;
 const __tbFontEventTarget = globalThis.EventTarget;
@@ -618,7 +622,9 @@ function __tbFontCssFaces() {
   if (document === undefined || document.styleSheets === undefined) return [];
   // https://drafts.csswg.org/css-font-loading/#fontfaceset-iteration
   const generation = host.__tb_sheet_generation();
-  if (__tbFontFacesWalk.generation === generation) return __tbFontFacesWalk.faces;
+  if (generation !== null && __tbFontFacesWalk.generation === generation) {
+    return __tbFontFacesWalk.faces;
+  }
   const output = [];
   const sheets = document.styleSheets;
   for (let index = 0; index < sheets.length; index++) {
@@ -629,27 +635,20 @@ function __tbFontCssFaces() {
     } catch (error) {
     }
   }
-  __tbFontWalkDepth += 1;
-  let faces;
-  try {
-    faces = [];
-    for (let index = 0; index < output.length; index++) {
-      const rule = output[index];
-      let face = __tbCssFontFaces.get(rule);
-      if (face === undefined) {
-        face = __tbFontFromRule(rule);
-      }
-      faces.push(face);
+  const faces = [];
+  for (let index = 0; index < output.length; index++) {
+    const rule = output[index];
+    let face = __tbCssFontFaces.get(rule);
+    if (face === undefined) {
+      face = __tbFontFromRule(rule);
     }
-  } finally {
-    __tbFontWalkDepth -= 1;
+    faces.push(face);
   }
   __tbFontFacesWalk = { generation, faces };
   return faces;
 }
 
-let __tbFontFacesWalk = { generation: -1, faces: [] };
-let __tbFontWalkDepth = 0;
+let __tbFontFacesWalk = { generation: null, faces: [] };
 
 function __tbFontFromRule(rule) {
   const style = rule.style;
@@ -678,13 +677,20 @@ function __tbFontFromRule(rule) {
   // https://drafts.csswg.org/css-font-loading/#dom-fontface-status
   const address = host.__tbCssomRuleAddress(rule);
   if (address !== null) {
-    const status = host.__tbFontFaceStatus(address.sheetId, address.path);
-    if (status === 'loading') {
-      state.status = 'loading';
-    } else if (status === 'loaded') {
-      face._complete();
-    } else if (status === 'error') {
-      face._fail(__tbFontError('font source failed to load', 'NetworkError'));
+    const id = host.__tbFontFaceRuleId(address.sheetId, address.path);
+    if (id >= 1) {
+      __tbCssFontFacesById.set(id, typeof WeakRef === 'function'
+        ? new WeakRef(face)
+        : { deref: () => face });
+      if (__tbCssFontFaceRegistry !== null) __tbCssFontFaceRegistry.register(face, id);
+      const status = host.__tbFontFaceStatus(id);
+      if (status === 'loading') {
+        state.status = 'loading';
+      } else if (status === 'loaded') {
+        face._complete();
+      } else if (status === 'error') {
+        face._fail(__tbFontError('font source failed to load', 'NetworkError'));
+      }
     }
   }
   return face;
@@ -692,11 +698,13 @@ function __tbFontFromRule(rule) {
 
 // https://drafts.csswg.org/css-fonts-4/#src-desc
 // https://drafts.csswg.org/css-font-loading/#dom-fontface-status
-host.__tbFontFaceSettled = function (sheetId, path, loaded) {
-  const rule = host.__tbCssomRuleAt(sheetId, path);
-  if (rule === null) return;
-  const face = __tbCssFontFaces.get(rule);
-  if (face === undefined) return;
+host.__tbFontFaceSettled = function (id, loaded) {
+  const reference = __tbCssFontFacesById.get(id);
+  const face = reference === undefined ? undefined : reference.deref();
+  if (face === undefined) {
+    __tbCssFontFacesById.delete(id);
+    return;
+  }
   const state = __tbFontFaceState(face);
   if (state.status === 'loaded' || state.status === 'error') return;
   if (loaded) {
@@ -726,17 +734,14 @@ function __tbFontSetAll(set) {
 // https://drafts.csswg.org/css-font-loading/#dom-fontfaceset-onloading
 function __tbFontSetTrack(set) {
   const state = __tbFontSetState(set);
-  if (__tbFontWalkDepth > 0) {
-    return;
-  }
   const all = __tbFontSetAll(set);
   let loading = false;
   for (let index = 0; index < all.length; index++) {
     if (__tbFontFaceState(all[index]).status === 'loading') { loading = true; break; }
   }
   if (!loading) {
-    if (!state.pendingReady) return;
-    state.pendingReady = false;
+    if (state.phase === 'idle') return;
+    state.phase = 'idle';
     const failed = __tbArray.filter(
       state.loadingFaces, face => __tbFontFaceState(face).status === 'error');
     const done = __tbArray.filter(
@@ -748,10 +753,11 @@ function __tbFontSetTrack(set) {
     }
     state.loadingFaces = [];
     state.resolveReady(set);
+    state.resolveReady = null;
     return;
   }
-  if (state.pendingReady) return;
-  state.pendingReady = true;
+  if (state.phase === 'loading') return;
+  state.phase = 'loading';
   state.loadingFaces = [];
   for (let index = 0; index < all.length; index++) {
     if (__tbFontFaceState(all[index]).status === 'loading') {
@@ -873,8 +879,8 @@ class FontFaceSet extends __tbFontEventTarget {
     super();
     __tbFontSetSlots.set(this, {
       faces: [],
+      phase: 'idle',
       ready: Promise.resolve(this),
-      pendingReady: false,
       resolveReady: null,
       loadingFaces: [],
     });
