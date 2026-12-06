@@ -1186,7 +1186,23 @@
     }
     // https://html.spec.whatwg.org/multipage/form-elements.html#show-the-picker
     host.__tbConsumeUserActivation();
+    // https://html.spec.whatwg.org/multipage/input.html#show-the-picker,-if-applicable
+    if (element.localName === 'input' && element.type === 'file') {
+      host.__tbShowFilePicker(element);
+    }
   };
+  // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-file-dialog-opened — keeps the
+  // elements of recently opened file pickers so the automation layer can resolve them to a
+  // shared id; bounded so pages that open pickers with no session attached don't grow it.
+  const filePickers = new Map();
+  let nextFilePicker = 0;
+  host.__tbTrackFilePicker = element => {
+    nextFilePicker += 1;
+    filePickers.set(nextFilePicker, element);
+    if (filePickers.size > 32) filePickers.delete(filePickers.keys().next().value);
+    return nextFilePicker;
+  };
+  host.__tbFilePickerElement = id => filePickers.get(id) || null;
   Object.defineProperties(globalThis.HTMLInputElement.prototype, {
     showPicker: {
       value: function() { showPicker(this); },
