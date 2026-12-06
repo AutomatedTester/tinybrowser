@@ -30,9 +30,6 @@ pub(crate) fn resolve_until_settled(
     let mut passes = 0;
     for _ in 0..8 {
         base.handle_messages();
-        if base.has_pending_critical_resources() {
-            break;
-        }
         let first_animation_sample = passes == 0 && base.is_animating();
         if !base.has_changes() && !first_animation_sample {
             break;
