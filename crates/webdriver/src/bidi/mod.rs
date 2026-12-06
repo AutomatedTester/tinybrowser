@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex as SyncMutex, PoisonError};
 use std::task::{Context, Poll};
 
 use browser::{
-    AutomationSession, BrowserHandle, BrowserLifecycleEvent, FrameId, NetworkEvent,
+    AutomationSession, BrowserHandle, BrowserLifecycleEvent, FrameId, FrameInfo, NetworkEvent,
     NetworkRequestId, PromptEvent, TabEvent, TabHandle, TabId, UserContextId, now_millis,
 };
 use serde_json::{Value, json};
@@ -565,18 +565,26 @@ fn lifecycle_task(
                 BrowserLifecycleEvent::TabCreated {
                     tab,
                     user_context,
-                    opener,
+                    original_opener,
+                    ..
                 } => {
                     state.attach_tab(tab, TabAttach::Created);
-                    let info = json!({
-                        "context": format_context_id(tab, FrameId::MAIN),
-                        "url": "about:blank",
-                        "children": null,
-                        "parent": null,
-                        "userContext": user_context.as_str(),
-                        "originalOpener": opener.map(|id| format_context_id(id, FrameId::MAIN)),
-                        "clientWindow": format_context_id(tab, FrameId::MAIN),
-                    });
+                    // https://w3c.github.io/webdriver-bidi/#event-browsingContext-contextCreated
+                    let root = FrameInfo {
+                        id: FrameId::MAIN,
+                        parent: None,
+                        url: "about:blank".to_owned(),
+                        name: None,
+                    };
+                    let info = browsing_context::navigable_info(
+                        tab,
+                        user_context.as_str(),
+                        original_opener,
+                        &root,
+                        &[],
+                        Some(0),
+                        0,
+                    );
                     state
                         .emit_with_context(
                             "browsingContext.contextCreated",
@@ -587,17 +595,33 @@ fn lifecycle_task(
                         .await;
                     realm::on_tab_created(&state, tab).await;
                 }
-                BrowserLifecycleEvent::TabClosed { tab, user_context } => {
+                BrowserLifecycleEvent::TabClosed {
+                    tab,
+                    user_context,
+                    original_opener,
+                    frames,
+                } => {
                     realm::on_tab_closed(&state, tab, &user_context).await;
-                    let info = json!({
-                        "context": format_context_id(tab, FrameId::MAIN),
-                        "url": "about:blank",
-                        "children": [],
-                        "parent": null,
-                        "userContext": user_context.as_str(),
-                        "originalOpener": null,
-                        "clientWindow": format_context_id(tab, FrameId::MAIN),
-                    });
+                    // https://w3c.github.io/webdriver-bidi/#event-browsingContext-contextDestroyed
+                    let fallback = FrameInfo {
+                        id: FrameId::MAIN,
+                        parent: None,
+                        url: "about:blank".to_owned(),
+                        name: None,
+                    };
+                    let root = frames
+                        .iter()
+                        .find(|f| f.id == FrameId::MAIN)
+                        .unwrap_or(&fallback);
+                    let info = browsing_context::navigable_info(
+                        tab,
+                        user_context.as_str(),
+                        original_opener,
+                        root,
+                        &frames,
+                        None,
+                        0,
+                    );
                     state
                         .emit_with_context(
                             "browsingContext.contextDestroyed",
@@ -1031,26 +1055,32 @@ struct FrameLifecycle<'a> {
     parent: FrameId,
     url: &'a str,
     user_context: &'a str,
-    is_destroyed: bool,
+    // `Some` for a destroyed frame: its destroyed descendants.
+    descendants: Option<&'a [FrameInfo]>,
 }
 
+// https://w3c.github.io/webdriver-bidi/#get-the-navigable-info
 async fn emit_frame_lifecycle(state: &Arc<BidiState>, info: FrameLifecycle<'_>) {
-    let main_ctx = format_context_id(info.tab_id, FrameId::MAIN);
-    let parent_ctx = format_context_id(info.tab_id, info.parent);
-    let children = if info.is_destroyed {
-        json!([])
-    } else {
-        Value::Null
+    let root = FrameInfo {
+        id: info.frame,
+        parent: Some(info.parent),
+        url: info.url.to_owned(),
+        name: None,
     };
-    let payload = json!({
-        "context": format_context_id(info.tab_id, info.frame),
-        "url": info.url,
-        "children": children,
-        "parent": parent_ctx,
-        "userContext": info.user_context,
-        "originalOpener": null,
-        "clientWindow": main_ctx,
-    });
+    // contextCreated uses max depth 0, contextDestroyed uses no max depth.
+    let (descendants, max_depth) = match info.descendants {
+        Some(descendants) => (descendants, None),
+        None => (&[][..], Some(0)),
+    };
+    let payload = browsing_context::navigable_info(
+        info.tab_id,
+        info.user_context,
+        None,
+        &root,
+        descendants,
+        max_depth,
+        0,
+    );
     state.emit(info.method, Some(info.tab_id), payload).await;
 }
 
@@ -1229,13 +1259,18 @@ async fn forward_tab_event(
                     parent,
                     url: &url,
                     user_context: tab.user_context().as_str(),
-                    is_destroyed: false,
+                    descendants: None,
                 },
             )
             .await;
             realm::on_frame_attached(state, tab, frame).await;
         }
-        TabEvent::FrameDetached { frame, parent, url } => {
+        TabEvent::FrameDetached {
+            frame,
+            parent,
+            url,
+            descendants,
+        } => {
             realm::on_frame_detached(state, tab, frame).await;
             emit_frame_lifecycle(
                 state,
@@ -1246,7 +1281,7 @@ async fn forward_tab_event(
                     parent,
                     url: &url,
                     user_context: tab.user_context().as_str(),
-                    is_destroyed: true,
+                    descendants: Some(&descendants),
                 },
             )
             .await;
