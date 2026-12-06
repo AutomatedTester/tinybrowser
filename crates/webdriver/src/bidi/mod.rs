@@ -380,9 +380,16 @@ impl Navigations {
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#set-the-ongoing-navigation
     // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationStarted
     fn start(&mut self, key: (TabId, FrameId), url: &str) -> (String, Vec<EndedNavigation>) {
-        let id = self
-            .take_requested(key, url)
-            .unwrap_or_else(new_navigation_id);
+        let requested = self.take_requested(key, url);
+        // A page-initiated navigation is reported twice: once by the renderer
+        // when the document asks for it, and again when the browser begins it.
+        if requested.is_none()
+            && let Some(nav) = self.started.get(&key)
+            && nav.url == url
+        {
+            return (nav.id.clone(), Vec::new());
+        }
+        let id = requested.unwrap_or_else(new_navigation_id);
         let mut aborted = Vec::new();
         if let Some(nav) = self.started.remove(&key) {
             aborted.push(self.end(key.1, nav, NavigationEnd::Failed));
@@ -1930,6 +1937,17 @@ mod tests {
         assert_eq!(ended[0].url, A);
         assert_eq!(ended[0].end, NavigationEnd::Failed);
         assert_eq!(first_rx.try_recv(), Ok(NavigationEnd::Failed));
+    }
+
+    #[test]
+    fn repeated_start_event_keeps_the_navigation() {
+        let key = (TabId::new(1), FrameId::MAIN);
+        let mut navs = Navigations::default();
+        let (first, ended) = navs.start(key, A);
+        assert!(ended.is_empty());
+        let (again, ended) = navs.start(key, A);
+        assert_eq!(again, first);
+        assert!(ended.is_empty());
     }
 
     #[test]
