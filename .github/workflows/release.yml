@@ -179,7 +179,7 @@ jobs:
           RUSTC_WRAPPER: ${{ matrix.sccache && 'sccache' || '' }}
         run: |
           set -euo pipefail
-          args=()
+          cargo_build=(cargo build --release --locked -p "${{ matrix.package }}" --target "${{ matrix.target }}")
           case "${{ matrix.target }}" in
             x86_64-unknown-linux-musl)
               # The static musl binary vendors OpenSSL, so compile it.
@@ -204,15 +204,13 @@ jobs:
             x86_64-pc-windows-msvc)
               # `force-unwind-tables=no` is an ELF/COFF codegen flag the MSVC
               # toolchain rejects; the release profile keeps the rest.
-              args=(--config 'profile.release.rustflags=[]')
+              cargo_build+=(--config 'profile.release.rustflags=[]')
               ;;
           esac
-          features=()
           if [[ -n "${{ matrix.features }}" ]]; then
-            features=(--features "${{ matrix.features }}")
+            cargo_build+=(--features "${{ matrix.features }}")
           fi
-          cargo build --release --locked -p "${{ matrix.package }}" \
-            --target "${{ matrix.target }}" "${features[@]}" "${args[@]}"
+          "${cargo_build[@]}"
       - name: Verify the binary
         run: |
           set -euo pipefail

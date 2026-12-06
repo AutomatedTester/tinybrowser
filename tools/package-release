@@ -28,12 +28,11 @@ if [[ "$binary" == *.exe ]]; then
   ( cd dist && 7z a -tzip "$name.zip" "$name" >/dev/null )
   artifact="dist/$name.zip"
 else
-  owner=()
+  tar_create=(tar)
   if [[ "$(uname -s)" == Linux ]]; then
-    # GNU tar only; bsdtar (macOS) rejects --owner/--group.
-    owner=(--owner=0 --group=0)
+    tar_create+=(--owner=0 --group=0)
   fi
-  tar "${owner[@]}" -C dist -czf "dist/$name.tar.gz" "$name"
+  "${tar_create[@]}" -C dist -czf "dist/$name.tar.gz" "$name"
   artifact="dist/$name.tar.gz"
 fi
 ls -lh "$artifact"
