@@ -3954,7 +3954,7 @@ impl Document {
         // https://drafts.csswg.org/web-animations-1/#update-animations-and-send-events — this resolve only queues the events it creates; `update_animations_and_send_events` is the one dispatcher.
         self.note_linked_stylesheets();
         self.drain_image_settlements();
-        let settled: Vec<(u64, Vec<usize>, bool)> = {
+        let settled: Vec<(u64, bool)> = {
             let world = self.world.borrow();
             let Some(mut parsed) = world.main_document_mut() else {
                 return;
@@ -3969,14 +3969,14 @@ impl Document {
                         event.status,
                         blitz_dom::font_face_events::FontFaceLoadStatus::Loaded
                     );
-                    (event.sheet, event.path, loaded)
+                    (event.id.0, loaded)
                 })
                 .collect()
         };
         if !settled.is_empty() {
             let apply = |js: &crate::js::JsRealm| {
-                for (sheet, path, loaded) in &settled {
-                    js.font_face_settled(*sheet, path.clone(), *loaded)?;
+                for (id, loaded) in &settled {
+                    js.font_face_settled(*id, *loaded)?;
                 }
                 Ok(())
             };
