@@ -32,3 +32,6 @@ server = { workspace = true, optional = true }
 tokio = { version = "1.53", default-features = false, features = ["macros", "sync"] }
 unicode-segmentation = "1"
 url = "2"
+
+[dev-dependencies]
+tokio = { version = "1.53", default-features = false, features = ["macros", "rt", "sync"] }
