@@ -844,6 +844,7 @@ impl Session {
             | TabEvent::Fetch { .. }
             | TabEvent::FetchFailed
             | TabEvent::ScriptFailed
+            | TabEvent::FileDialogOpened { .. }
             | TabEvent::WindowOpened(_) => {}
             TabEvent::Load => {
                 self.push_lifecycle_pair(

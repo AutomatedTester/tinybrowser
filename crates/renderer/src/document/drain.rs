@@ -396,6 +396,13 @@ impl Document {
                     column,
                 }));
             }
+            RealmRequest::FileDialogOpened { picker, multiple } => {
+                // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-file-dialog-opened
+                self.record_event(RendererEvent::Browser(BrowserEvent::FileDialogOpened {
+                    picker,
+                    multiple,
+                }));
+            }
         }
     }
 

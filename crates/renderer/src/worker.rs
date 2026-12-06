@@ -1454,6 +1454,7 @@ impl Worker {
             | RealmRequest::Binding { .. }
             | RealmRequest::Console { .. }
             | RealmRequest::ExceptionThrown { .. }
+            | RealmRequest::FileDialogOpened { .. }
             | RealmRequest::DocumentOpened(_) => {}
         }
     }

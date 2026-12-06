@@ -11,7 +11,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use crate::bidi::BidiState;
 use crate::bidi::browsing_context::resolve_context;
 use crate::bidi::protocol::{BIDI_RUNTIME_JS, BidiError, BidiResult, require_object, require_str};
-use crate::session::MAX_SAFE_INT;
+use crate::session::{MAX_SAFE_INT, format_context_id};
 
 fn validate_non_neg_int(map: &Map<String, Value>, key: &str) -> Result<Option<u64>, BidiError> {
     let Some(val) = map.get(key) else {
@@ -363,4 +363,61 @@ pub(crate) async fn set_files(state: &Arc<BidiState>, params: &Value) -> BidiRes
         )),
         Err(err) => Err(BidiError::unknown_error(err.to_string())),
     }
+}
+
+pub(crate) struct FileDialog {
+    pub(crate) tab_id: browser::TabId,
+    pub(crate) frame: browser::FrameId,
+    pub(crate) picker: u64,
+    pub(crate) multiple: bool,
+}
+
+// https://w3c.github.io/webdriver-bidi/#webdriver-bidi-file-dialog-opened
+pub(crate) async fn emit_file_dialog_opened(
+    state: &Arc<BidiState>,
+    tab: &browser::TabHandle,
+    dialog: FileDialog,
+) {
+    const METHOD: &str = "input.fileDialogOpened";
+    let user_context = tab.user_context().clone();
+    if !state
+        .subscriptions
+        .lock()
+        .await
+        .matches(METHOD, Some(dialog.tab_id), Some(&user_context))
+    {
+        return;
+    }
+    let context = format_context_id(dialog.tab_id, dialog.frame);
+    // https://w3c.github.io/webdriver-bidi/#get-shared-id-for-a-node
+    let script = format!(
+        "(() => {{ {BIDI_RUNTIME_JS}\n\
+         const el = host.__tbFilePickerElement({});\n\
+         return el ? __tbBidi.sharedIdFor(el, {}) : null;\n\
+         }})()",
+        dialog.picker,
+        json!(context),
+    );
+    let shared_id = match tab
+        .execute_script(browser::ExecuteScriptOptions {
+            frame: dialog.frame,
+            source: browser::ScriptSource::Browser(&script),
+            timeout: Some(Duration::from_secs(10)),
+        })
+        .await
+    {
+        Ok(RemoteValue::String(id)) => Some(id),
+        _ => None,
+    };
+    let mut params = json!({
+        "context": context,
+        "userContext": user_context.as_str(),
+        "multiple": dialog.multiple,
+    });
+    if let Some(id) = shared_id {
+        params["element"] = json!({ "sharedId": id });
+    }
+    state
+        .emit_with_context(METHOD, Some(dialog.tab_id), Some(&user_context), params)
+        .await;
 }

@@ -534,6 +534,8 @@ enum Activation {
     Label,
     // https://html.spec.whatwg.org/multipage/interactive-elements.html#the-summary-element:activation-behavior
     Summary,
+    // https://html.spec.whatwg.org/multipage/input.html#file-upload-state-(type=file)
+    FilePicker,
 }
 
 // https://html.spec.whatwg.org/multipage/input.html#checkbox-state-(type=checkbox
@@ -767,6 +769,8 @@ fn activation_behavior(world: &World, node: NodeId) -> Option<(Activation, Optio
                 InputType::Submit | InputType::Image => Activation::Submit,
                 InputType::Reset => Activation::Reset,
                 InputType::Checkbox | InputType::Radio => Activation::ToggleCheckedness,
+                // https://html.spec.whatwg.org/multipage/input.html#show-the-picker,-if-applicable
+                InputType::File if !is_actually_disabled(base, node.node) => Activation::FilePicker,
                 _ => Activation::None,
             }
         }
@@ -803,11 +807,16 @@ fn run_activation(ctx: &Ctx<'_>, node: NodeId, event_target: NodeId) -> Result<(
     else {
         return Ok(());
     };
-    if consumes_activation {
-        world.borrow_mut().consume_user_activation();
-    }
+    // https://html.spec.whatwg.org/multipage/input.html#show-the-picker,-if-applicable
+    let activated = consumes_activation && world.borrow_mut().consume_user_activation();
     match activation {
         Activation::None => Ok(()),
+        Activation::FilePicker => {
+            if activated {
+                show_file_picker(ctx, node)?;
+            }
+            Ok(())
+        }
         Activation::ToggleCheckedness => toggle_checkedness(ctx, node),
         Activation::Link => follow_link(ctx, node),
         Activation::Label => run_label_activation(ctx, node, event_target),
@@ -848,6 +857,7 @@ fn run_activation(ctx: &Ctx<'_>, node: NodeId, event_target: NodeId) -> Result<(
                     }
                 }
                 Activation::None
+                | Activation::FilePicker
                 | Activation::ToggleCheckedness
                 | Activation::Link
                 | Activation::Label
@@ -856,6 +866,32 @@ fn run_activation(ctx: &Ctx<'_>, node: NodeId, event_target: NodeId) -> Result<(
             Ok(())
         }
     }
+}
+
+// https://html.spec.whatwg.org/multipage/input.html#show-the-picker,-if-applicable
+// https://w3c.github.io/webdriver-bidi/#webdriver-bidi-file-dialog-opened
+fn show_file_picker(ctx: &Ctx<'_>, node: NodeId) -> Result<()> {
+    let world = world_for_node(ctx, node)?;
+    let multiple = world
+        .borrow()
+        .document(node)
+        .is_some_and(|parsed| attr(&parsed.document.base, node.node, "multiple").is_some());
+    let host = crate::js::bridge::object(ctx)?;
+    let track: Function = host.get("__tbTrackFilePicker")?;
+    let picker: u64 = track.call((This(host), wrap_node(ctx, node)?))?;
+    let outbox = std::rc::Rc::clone(&world.borrow().outbox);
+    outbox
+        .borrow_mut()
+        .push_back(crate::js::world::RealmRequest::FileDialogOpened { picker, multiple });
+    Ok(())
+}
+
+// https://html.spec.whatwg.org/multipage/input.html#dom-input-showpicker
+fn show_file_picker_for<'js>(ctx: Ctx<'js>, element: Value<'js>) -> Result<()> {
+    let Some(node) = host_node_id(&ctx, &element) else {
+        return Err(Exception::throw_type(&ctx, "argument is not an element"));
+    };
+    show_file_picker(&ctx, node)
 }
 
 // https://html.spec.whatwg.org/multipage/links.html#following-hyperlinks-2
@@ -911,6 +947,14 @@ pub(crate) fn install_webdriver_bridge(ctx: &Ctx<'_>) -> Result<()> {
     globals.set(
         "__tbConsumeUserActivation",
         crate::js::host_fn::function(globals.ctx(), 0, wrap_consume_user_activation)?,
+    )?;
+    globals.set(
+        "__tbWebDriverActivateUser",
+        crate::js::host_fn::function(globals.ctx(), 0, wrap_webdriver_activate_user)?,
+    )?;
+    globals.set(
+        "__tbShowFilePicker",
+        crate::js::host_fn::function(globals.ctx(), 1, wrap_show_file_picker)?,
     )?;
     globals.set(
         "__tbSetActive",
@@ -1082,6 +1126,13 @@ fn user_activation_sticky(ctx: Ctx<'_>) -> Result<bool> {
     Ok(super::world(&ctx)?.borrow().user_activation_sticky())
 }
 
+// https://w3c.github.io/webdriver-bidi/#command-script-evaluate
+// https://html.spec.whatwg.org/multipage/interaction.html#activation-notification
+fn webdriver_activate_user(ctx: Ctx<'_>) -> Result<()> {
+    super::world(&ctx)?.borrow_mut().activate_user();
+    Ok(())
+}
+
 // https://html.spec.whatwg.org/multipage/interaction.html#consume-user-activation
 fn consume_user_activation(ctx: Ctx<'_>) -> Result<bool> {
     Ok(super::world(&ctx)?.borrow_mut().consume_user_activation())
@@ -1149,6 +1200,8 @@ crate::js::host_fn::host_fn!(wrap_set_native_value = set_native_value(ctx, eleme
 crate::js::host_fn::host_fn!(wrap_user_activation_active = user_activation_active(ctx, ) -> try bool);
 crate::js::host_fn::host_fn!(wrap_user_activation_sticky = user_activation_sticky(ctx, ) -> try bool);
 crate::js::host_fn::host_fn!(wrap_consume_user_activation = consume_user_activation(ctx, ) -> try bool);
+crate::js::host_fn::host_fn!(wrap_webdriver_activate_user = webdriver_activate_user(ctx, ) -> try ());
+crate::js::host_fn::host_fn!(wrap_show_file_picker = show_file_picker_for(ctx, element: Value<'js>) -> try ());
 crate::js::host_fn::host_fn!(wrap_set_active = set_active(ctx, element: Value<'js>, active: bool) -> try ());
 crate::js::host_fn::host_fn!(wrap_webdriver_set_active_element = webdriver_set_active_element(ctx, element: Value<'js>) -> try ());
 crate::js::host_fn::host_fn!(wrap_focus_next = focus_next(ctx, backward: bool) -> try ());
