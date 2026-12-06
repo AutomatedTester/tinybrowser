@@ -375,11 +375,18 @@ impl Document {
                     payload,
                 }));
             }
-            RealmRequest::Console { level, args } => {
+            RealmRequest::Console {
+                level,
+                args,
+                stack,
+                world,
+            } => {
                 // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-consoleAPICalled
                 self.record_event(RendererEvent::Browser(BrowserEvent::Console {
                     level,
                     args,
+                    stack,
+                    world,
                 }));
             }
             RealmRequest::ExceptionThrown {
@@ -387,6 +394,7 @@ impl Document {
                 filename,
                 line,
                 column,
+                stack,
             } => {
                 // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-exceptionThrown
                 self.record_event(RendererEvent::Browser(BrowserEvent::ExceptionThrown {
@@ -394,6 +402,7 @@ impl Document {
                     filename,
                     line,
                     column,
+                    stack,
                 }));
             }
         }

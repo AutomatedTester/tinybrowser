@@ -201,11 +201,9 @@ const __tbBidi = (() => {
         }
       }
       props.attributes = attrs;
-      if (node.shadowRoot && (includeShadowTree === 'all' || (includeShadowTree === 'open' && node.shadowRoot.mode === 'open'))) {
-        props.shadowRoot = serializeNode(node.shadowRoot, depth, maxDomDepth, includeShadowTree, contextId, 'none', seen, internalIds);
-      } else {
-        props.shadowRoot = null;
-      }
+      props.shadowRoot = node.shadowRoot
+        ? serializeNode(node.shadowRoot, depth, maxDomDepth, includeShadowTree, contextId, 'none', seen, internalIds)
+        : null;
     } else if (node.nodeType === 2) {
       props.localName = node.localName || node.name || '';
       props.namespaceURI = node.namespaceURI || null;
@@ -219,7 +217,10 @@ const __tbBidi = (() => {
     } else if (node.nodeType === 11 && node.host) {
       props.mode = node.mode || 'open';
     }
-    if ((maxDomDepth === null || depth < maxDomDepth) && node.childNodes) {
+    const isShadowRoot = node.nodeType === 11 && !!node.host;
+    const hidesShadowChildren = isShadowRoot &&
+      (includeShadowTree === 'none' || (includeShadowTree === 'open' && node.mode === 'closed'));
+    if ((maxDomDepth === null || depth < maxDomDepth) && !hidesShadowChildren && node.childNodes) {
       const children = [];
       for (let i = 0; i < node.childNodes.length; i++) {
         children.push(serializeNode(node.childNodes[i], depth + 1, maxDomDepth, includeShadowTree, contextId, 'none', seen, internalIds));

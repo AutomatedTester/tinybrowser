@@ -887,7 +887,7 @@ impl Session {
             TabEvent::Binding { name, payload } => {
                 self.push_binding_called(&mut messages, tab_id, &name, &payload, sess);
             }
-            TabEvent::Console { level, args } => {
+            TabEvent::Console { level, args, .. } => {
                 // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-consoleAPICalled
                 self.push_console_called(&mut messages, tab_id, level, &args, timestamp, sess);
             }
