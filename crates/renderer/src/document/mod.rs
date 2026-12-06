@@ -164,13 +164,6 @@ pub(crate) struct WindowMessage {
     pub(crate) message: crate::messaging::SerializedMessage,
 }
 
-// https://html.spec.whatwg.org/multipage/browsing-the-web.html#url-and-history-update-steps
-pub(crate) struct HistoryUpdate {
-    pub(crate) url: String,
-    pub(crate) state: Option<String>,
-    pub(crate) handling: crate::protocol::HistoryHandling,
-}
-
 #[derive(Clone)]
 pub(crate) enum DialContext {
     JsFetch {
@@ -582,7 +575,6 @@ pub(crate) struct Document {
     // https://html.spec.whatwg.org/multipage/parsing.html#delay-the-load-event
     pending_frame_loads: HashMap<crate::dom::tree::NodeId, LoadDelayGuard>,
     frame_traversals: Vec<i32>,
-    history_updates: Vec<HistoryUpdate>,
     // https://html.spec.whatwg.org/multipage/document-sequences.html#document-tree-child-navigable
     new_frames: Rc<RefCell<Vec<CreatedFrame>>>,
     load_fired: bool,
@@ -874,7 +866,6 @@ impl Document {
             initial_blank: true,
             pending_frame_loads: HashMap::new(),
             frame_traversals: Vec::new(),
-            history_updates: Vec::new(),
             new_frames,
             load_fired: false,
             dom_content_loaded_fired: false,
@@ -1241,8 +1232,7 @@ impl Document {
             return Vec::new();
         };
         let base = &parsed.document.base;
-        // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-iframe-element
-        // A nested browsing context outlives nothing: the frame stays while its container is in the document.
+        // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-iframe-element — a frame stays while its container is connected.
         known
             .into_iter()
             .filter(|container| !crate::dom::tree::is_connected(base, container.node))
@@ -1255,10 +1245,6 @@ impl Document {
 
     pub(crate) fn take_frame_traversals(&mut self) -> Vec<i32> {
         std::mem::take(&mut self.frame_traversals)
-    }
-
-    pub(crate) fn take_history_updates(&mut self) -> Vec<HistoryUpdate> {
-        std::mem::take(&mut self.history_updates)
     }
 
     pub(crate) fn take_stream_publish(&mut self) -> Option<bool> {
@@ -1572,11 +1558,6 @@ impl Document {
     ) {
         self.url = url.clone();
         let url = url.to_string();
-        self.history_updates.push(HistoryUpdate {
-            url: url.clone(),
-            state: None,
-            handling,
-        });
         // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-history-length
         let length = self.world.borrow().doc().history.length;
         self.fire_js(|js| js.restore_history(None, length).map(|_| ()));

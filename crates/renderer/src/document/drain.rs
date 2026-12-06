@@ -407,11 +407,6 @@ impl Document {
         handling: crate::protocol::HistoryHandling,
     ) {
         self.apply_document_url_same_origin(&url);
-        self.history_updates.push(crate::document::HistoryUpdate {
-            url: url.clone(),
-            state: Some(state.clone()),
-            handling,
-        });
         self.record_event(RendererEvent::Browser(BrowserEvent::HistoryUpdated {
             url,
             state: Some(state),
