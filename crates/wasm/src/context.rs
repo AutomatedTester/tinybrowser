@@ -65,6 +65,7 @@ impl GuestContext for Context {
         let options = UserContextOptions {
             identity,
             time_zone,
+            ..UserContextOptions::default()
         };
         let id = runtime::drive_sync(browser.create_user_context_with(options))?;
         let id = id.map_err(|error| error.to_string())?;

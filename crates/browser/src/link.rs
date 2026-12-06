@@ -1284,11 +1284,12 @@ fn spawn_user_prompt(
 ) {
     // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#simple-dialogs
     let broker = Arc::clone(context.browser.prompt_broker());
+    let user_context = context.tabs.user_context(tab);
     let responder = context.responder.clone();
     let kill = context.kill.clone();
     rt::spawn(async move {
         let outcome = broker
-            .open_prompt(tab, frame, kind, message, default_value)
+            .open_prompt(tab, &user_context, frame, kind, message, default_value)
             .await;
         if responder
             .reply(id, ServiceReply::Prompt(outcome))

@@ -556,7 +556,14 @@ impl BrowserTask {
                     let _ = reply.send(self.close_tab(id));
                 }
                 Command::CreateUserContext { options, reply } => {
-                    let _ = reply.send(self.context.create_user_context(*options));
+                    let prompt_behavior = options.prompt_behavior;
+                    let id = self.context.create_user_context(*options);
+                    // https://w3c.github.io/webdriver-bidi/#unhandled-prompt-behavior-overrides-map
+                    if prompt_behavior.is_some() {
+                        self.prompt_broker
+                            .set_user_context_behavior(&id, prompt_behavior);
+                    }
+                    let _ = reply.send(id);
                 }
                 Command::RemoveUserContext { id, reply } => {
                     let _ = reply.send(self.remove_user_context(&id));
@@ -640,6 +647,7 @@ impl BrowserTask {
         for tab_id in self.tabs.ids_in(id) {
             let _ = self.close_tab(tab_id);
         }
+        self.prompt_broker.set_user_context_behavior(id, None);
         if self.context.remove_user_context(id) {
             Ok(())
         } else {

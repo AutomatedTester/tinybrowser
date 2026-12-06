@@ -51,12 +51,15 @@ pub use net::{
     IdentitySpec, InvalidIdentity, UserAgent, ValidIdentity,
 };
 #[cfg(not(target_family = "wasm"))]
-pub use net::{InvalidCa, InvalidProxy, InvalidResolveRule, Proxy, ResolveRule, TrustedCa};
+pub use net::{
+    InvalidCa, InvalidProxy, InvalidResolveRule, Proxy, ProxyRules, ResolveRule, SocksProxy,
+    SocksVersion, TrustedCa,
+};
 pub use network::{TransportFactory, mime_from_headers};
 pub use profile::{Profile, ProfileError, ProfileName, ProfilePersistence, default_data_home};
 pub use prompt::{
     ActivePromptInfo, PromptBehavior, PromptBehaviorMap, PromptBroker, PromptEvent, PromptHandler,
-    PromptRequest,
+    PromptRequest, PromptType,
 };
 pub use renderer::{
     AxNode, AxProperty, AxPropertyValue, AxTreeOptions, ConsoleLevel, ContextName,
