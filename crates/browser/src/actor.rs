@@ -1237,12 +1237,14 @@ impl Tab {
         if let Ok(url) = self.resolve_url(&request.url)
             && self.navigates_to_fragment(&url)
         {
-            return self
-                .renderer_request(RendererCommand::NavigateFragment {
-                    url: url.to_string(),
-                })
-                .await
-                .and_then(reply_unit);
+            self.renderer_request(RendererCommand::NavigateFragment {
+                url: url.to_string(),
+            })
+            .await
+            .and_then(reply_unit)?;
+            self.tabs.set_main_url(self.id, url.to_string());
+            self.document_url = url;
+            return Ok(());
         }
         let result = self.goto(&request.url, request.initiator);
         if let Err(TabError::InvalidUrl { spec }) = &result
