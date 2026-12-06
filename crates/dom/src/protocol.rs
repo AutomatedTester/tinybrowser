@@ -455,6 +455,118 @@ pub struct TabState {
     pub secure_context: Option<bool>,
     // https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setTimezoneOverride
     pub time_zone: Option<TimeZone>,
+    // https://w3c.github.io/webdriver-bidi/#module-emulation
+    pub emulation: Emulation,
+}
+
+// https://w3c.github.io/webdriver-bidi/#get-webdriver-configuration-value
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Emulation {
+    // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-scripting-is-enabled
+    pub scripting_disabled: bool,
+    // https://w3c.github.io/webdriver-bidi/#update-geolocation-override
+    pub geolocation: Option<GeolocationEmulation>,
+    // https://w3c.github.io/webdriver-bidi/#set-emulated-screen-orientation
+    pub screen_orientation: Option<ScreenOrientation>,
+    // https://w3c.github.io/webdriver-bidi/#update-emulated-forced-colors-theme
+    pub forced_colors: Option<ForcedColorsTheme>,
+}
+
+// https://w3c.github.io/webdriver-bidi/#geolocation-override
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum GeolocationEmulation {
+    Position(Box<GeolocationCoordinates>),
+    // https://w3c.github.io/geolocation/#dom-geolocationpositionerror-position_unavailable
+    PositionUnavailable,
+}
+
+// https://w3c.github.io/webdriver-bidi/#command-emulation-setGeolocationOverride — coordinates are validated finite, so equality is total.
+impl Eq for GeolocationEmulation {}
+
+// https://w3c.github.io/geolocation/#coordinates-interface
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GeolocationCoordinates {
+    pub latitude: f64,
+    pub longitude: f64,
+    pub accuracy: f64,
+    pub altitude: Option<f64>,
+    pub altitude_accuracy: Option<f64>,
+    pub heading: Option<f64>,
+    pub speed: Option<f64>,
+}
+
+// https://w3c.github.io/screen-orientation/#dom-orientationtype
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OrientationType {
+    PortraitPrimary,
+    PortraitSecondary,
+    LandscapePrimary,
+    LandscapeSecondary,
+}
+
+impl OrientationType {
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "portrait-primary" => Some(Self::PortraitPrimary),
+            "portrait-secondary" => Some(Self::PortraitSecondary),
+            "landscape-primary" => Some(Self::LandscapePrimary),
+            "landscape-secondary" => Some(Self::LandscapeSecondary),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PortraitPrimary => "portrait-primary",
+            Self::PortraitSecondary => "portrait-secondary",
+            Self::LandscapePrimary => "landscape-primary",
+            Self::LandscapeSecondary => "landscape-secondary",
+        }
+    }
+}
+
+// https://w3c.github.io/screen-orientation/#dfn-current-orientation-type
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenOrientation {
+    pub kind: OrientationType,
+    pub angle: u16,
+}
+
+impl ScreenOrientation {
+    // https://w3c.github.io/screen-orientation/#dfn-screen-orientation-values-lists
+    #[must_use]
+    pub fn new(kind: OrientationType, natural_portrait: bool) -> Self {
+        let angle = match (natural_portrait, kind) {
+            (true, OrientationType::PortraitPrimary)
+            | (false, OrientationType::LandscapePrimary) => 0,
+            (true, OrientationType::LandscapePrimary)
+            | (false, OrientationType::PortraitPrimary) => 90,
+            (true, OrientationType::PortraitSecondary)
+            | (false, OrientationType::LandscapeSecondary) => 180,
+            (true, OrientationType::LandscapeSecondary)
+            | (false, OrientationType::PortraitSecondary) => 270,
+        };
+        Self { kind, angle }
+    }
+}
+
+// https://drafts.csswg.org/css-color-adjust-1/#enumdef-forcedcolorsmodeautomationtheme
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ForcedColorsTheme {
+    Light,
+    Dark,
+}
+
+impl ForcedColorsTheme {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

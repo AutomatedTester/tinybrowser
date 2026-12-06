@@ -166,6 +166,58 @@ impl ContextInitScripts {
 }
 
 // https://w3c.github.io/webdriver-bidi/#module-emulation
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EmulationOverrides {
+    // https://w3c.github.io/webdriver-bidi/#scripting-enabled-overrides-map
+    pub scripting_disabled: bool,
+    // https://w3c.github.io/webdriver-bidi/#geolocation-override-configuration
+    pub geolocation: Option<renderer::GeolocationEmulation>,
+    // https://w3c.github.io/webdriver-bidi/#screen-orientation-overrides-map
+    pub screen_orientation: Option<renderer::ScreenOrientation>,
+    // https://w3c.github.io/webdriver-bidi/#forced-colors-mode-theme-override-configuration
+    pub forced_colors: Option<renderer::ForcedColorsTheme>,
+}
+
+// https://w3c.github.io/webdriver-bidi/#module-emulation
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EmulationUpdate {
+    // https://w3c.github.io/webdriver-bidi/#command-emulation-setScriptingEnabled
+    ScriptingDisabled(bool),
+    // https://w3c.github.io/webdriver-bidi/#command-emulation-setGeolocationOverride
+    Geolocation(Option<renderer::GeolocationEmulation>),
+    // https://w3c.github.io/webdriver-bidi/#command-emulation-setScreenOrientationOverride
+    ScreenOrientation(Option<renderer::ScreenOrientation>),
+    // https://w3c.github.io/webdriver-bidi/#command-emulation-setForcedColorsModeThemeOverride
+    ForcedColors(Option<renderer::ForcedColorsTheme>),
+}
+
+impl EmulationOverrides {
+    pub(crate) fn apply(&mut self, update: EmulationUpdate) {
+        match update {
+            EmulationUpdate::ScriptingDisabled(disabled) => self.scripting_disabled = disabled,
+            EmulationUpdate::Geolocation(geolocation) => self.geolocation = geolocation,
+            EmulationUpdate::ScreenOrientation(orientation) => {
+                self.screen_orientation = orientation;
+            }
+            EmulationUpdate::ForcedColors(theme) => self.forced_colors = theme,
+        }
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#get-webdriver-configuration-value
+    #[must_use]
+    pub(crate) fn resolve(levels: [&Self; 3]) -> renderer::Emulation {
+        // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-scripting-is-enabled
+        let scripting_disabled = levels.iter().any(|level| level.scripting_disabled);
+        renderer::Emulation {
+            scripting_disabled,
+            geolocation: levels.iter().find_map(|level| level.geolocation.clone()),
+            screen_orientation: levels.iter().find_map(|level| level.screen_orientation),
+            forced_colors: levels.iter().find_map(|level| level.forced_colors),
+        }
+    }
+}
+
+// https://w3c.github.io/webdriver-bidi/#module-emulation
 #[derive(Default)]
 pub(crate) struct ContextEmulation {
     // https://tc39.es/ecma262/#sec-systemtimezoneidentifier
@@ -174,15 +226,58 @@ pub(crate) struct ContextEmulation {
     time_zone: RwLock<Option<renderer::TimeZone>>,
     // https://w3c.github.io/webdriver-bidi/#emulated-user-agent-user-context-user-agent
     identity: RwLock<Option<net::ValidIdentity>>,
+    // https://w3c.github.io/webdriver-bidi/#locale-overrides-map
+    locale: RwLock<Option<String>>,
+    // https://w3c.github.io/webdriver-bidi/#webdriver-configuration-user-contexts
+    overrides: RwLock<EmulationOverrides>,
+    // https://w3c.github.io/webdriver-bidi/#webdriver-configuration-global
+    global: Arc<RwLock<EmulationOverrides>>,
 }
 
 impl ContextEmulation {
-    fn new(default_time_zone: Option<renderer::TimeZone>) -> Self {
+    fn new(
+        default_time_zone: Option<renderer::TimeZone>,
+        global: Arc<RwLock<EmulationOverrides>>,
+    ) -> Self {
         Self {
             default_time_zone,
             time_zone: RwLock::new(None),
             identity: RwLock::new(None),
+            locale: RwLock::new(None),
+            overrides: RwLock::new(EmulationOverrides::default()),
+            global,
         }
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-emulated-language
+    #[must_use]
+    pub(crate) fn locale(&self) -> Option<String> {
+        self.locale
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn set_locale(&self, locale: Option<String>) {
+        *self.locale.write().unwrap_or_else(PoisonError::into_inner) = locale;
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#get-webdriver-configuration-value
+    #[must_use]
+    pub(crate) fn resolve(&self, navigable: &EmulationOverrides) -> renderer::Emulation {
+        let user_context = self
+            .overrides
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        let global = self.global.read().unwrap_or_else(PoisonError::into_inner);
+        EmulationOverrides::resolve([navigable, &user_context, &global])
+    }
+
+    fn update(&self, update: EmulationUpdate) {
+        self.overrides
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .apply(update);
     }
 
     // https://w3c.github.io/webdriver-bidi/#command-emulation-setTimezoneOverride
@@ -245,6 +340,8 @@ pub(crate) struct BrowserContext {
     ephemeral: RwLock<HashMap<UserContextId, Arc<StoragePartition>>>,
     next_user_context: AtomicU64,
     sessions: Arc<SessionStorage>,
+    // https://w3c.github.io/webdriver-bidi/#webdriver-configuration-global
+    global_emulation: Arc<RwLock<EmulationOverrides>>,
 }
 
 impl BrowserContext {
@@ -259,7 +356,8 @@ impl BrowserContext {
         let mut default_options = network_options.clone();
         default_options.cookie_jar = Some(cookies.jar());
         let default_transport = transport.build();
-        let emulation = Arc::new(ContextEmulation::default());
+        let global_emulation = Arc::new(RwLock::new(EmulationOverrides::default()));
+        let emulation = Arc::new(ContextEmulation::new(None, Arc::clone(&global_emulation)));
         let network = NetworkContext::new(
             default_options,
             default_transport,
@@ -293,6 +391,7 @@ impl BrowserContext {
             ephemeral: RwLock::new(HashMap::new()),
             next_user_context: AtomicU64::new(1),
             sessions: Arc::new(SessionStorage::default()),
+            global_emulation,
         })
     }
 
@@ -333,7 +432,10 @@ impl BrowserContext {
             .build();
         #[cfg(target_family = "wasm")]
         let transport = self.transport.build();
-        let emulation = Arc::new(ContextEmulation::new(options.time_zone));
+        let emulation = Arc::new(ContextEmulation::new(
+            options.time_zone,
+            Arc::clone(&self.global_emulation),
+        ));
         let network = NetworkContext::new(
             agent_options,
             transport,
@@ -434,6 +536,38 @@ impl BrowserContext {
         self.partition(context)
             .map(|partition| partition.services.emulation.set_identity(identity))
             .is_some()
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-emulation-setLocaleOverride
+    #[must_use]
+    pub(crate) fn set_user_context_locale(
+        &self,
+        context: &UserContextId,
+        locale: Option<String>,
+    ) -> bool {
+        self.partition(context)
+            .map(|partition| partition.services.emulation.set_locale(locale))
+            .is_some()
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#store-webdriver-configuration
+    #[must_use]
+    pub(crate) fn update_user_context_emulation(
+        &self,
+        context: &UserContextId,
+        update: EmulationUpdate,
+    ) -> bool {
+        self.partition(context)
+            .map(|partition| partition.services.emulation.update(update))
+            .is_some()
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#store-webdriver-configuration
+    pub(crate) fn update_global_emulation(&self, update: EmulationUpdate) {
+        self.global_emulation
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .apply(update);
     }
 
     pub(crate) fn add_context_init_script(

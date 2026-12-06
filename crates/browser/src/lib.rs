@@ -38,7 +38,10 @@ pub use browser::{
     Browser, BrowserError, BrowserHandle, BrowserLifecycleEvent, BrowserOpenError, BrowserOptions,
 };
 pub use carrier::{RendererCarrier, RendererLink};
-pub use context::{DEFAULT_USER_CONTEXT, InitScriptId, UserContextId, UserContextOptions};
+pub use context::{
+    DEFAULT_USER_CONTEXT, EmulationOverrides, EmulationUpdate, InitScriptId, UserContextId,
+    UserContextOptions,
+};
 pub use frames::FrameInfo;
 pub use history::{EntryId, HistoryEntry, HistorySnapshot, ImportedHistoryEntry};
 pub use intercept::{
@@ -69,10 +72,11 @@ pub use prompt::{
 pub use renderer::{
     AxNode, AxProperty, AxPropertyValue, AxTreeOptions, ConsoleLevel, ContextName,
     DEFAULT_VIEWPORT, DeviceScaleFactor, DomBoxModel, DomNode, DomNodeState, DomRect,
-    DomRemoteNode, DomReply, DomRequest, DomStyleSheet, FrameId, PromptKind, PromptOutcome,
-    RemoteValue, ResourceLimit, ScreenshotClip, ScreenshotFormat, ScreenshotRequest, ScriptFailure,
-    ScriptSource, SerializedOrigin, StackFrame, TabError, TimeZone, Viewport,
-    is_structurally_valid_language_tag,
+    DomRemoteNode, DomReply, DomRequest, DomStyleSheet, ForcedColorsTheme, FrameId,
+    GeolocationCoordinates, GeolocationEmulation, OrientationType, PromptKind, PromptOutcome,
+    RemoteValue, ResourceLimit, ScreenOrientation, ScreenshotClip, ScreenshotFormat,
+    ScreenshotRequest, ScriptFailure, ScriptSource, SerializedOrigin, StackFrame, TabError,
+    TimeZone, Viewport, is_structurally_valid_language_tag,
 };
 pub use sandbox::RendererSandbox;
 pub use storage::{OriginStorage, StorageState};

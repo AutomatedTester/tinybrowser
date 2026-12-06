@@ -482,7 +482,7 @@ impl Document {
         prepared: Option<crate::js::Script>,
     ) {
         // https://html.spec.whatwg.org/multipage/browsers.html#sandboxed-scripts-browsing-context-flag
-        if self.world.borrow().doc().sandbox.scripts_disabled() {
+        if self.world.borrow().scripting_disabled() {
             return;
         }
         let script = prepared.or_else(|| crate::js::script_at(&self.world.borrow(), element));

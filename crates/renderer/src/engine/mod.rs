@@ -175,6 +175,7 @@ impl Engine {
             common,
             engine_id,
             identity: Rc::new(RefCell::new(identity)),
+            emulation: Rc::new(RefCell::new(crate::protocol::Emulation::default())),
             js_runtime: group.js_runtime.handle(),
             documents: Rc::clone(&group.documents),
             registry: Rc::clone(&group.registry),
@@ -261,6 +262,7 @@ impl Engine {
             common,
             engine_id,
             identity: Rc::new(RefCell::new(identity)),
+            emulation: Rc::new(RefCell::new(crate::protocol::Emulation::default())),
             js_runtime,
             documents,
             registry,
@@ -931,6 +933,10 @@ impl Engine {
                 .clone_from(&mount.head.init_scripts);
             self.bindings.borrow_mut().clone_from(&mount.head.bindings);
             self.set_time_zone(mount.tab.time_zone.clone());
+            self.runtime
+                .emulation
+                .borrow_mut()
+                .clone_from(&mount.tab.emulation);
         }
         self.remove_descendants(frame);
         self.frame_mut(frame)?.mount(mount);
@@ -949,6 +955,10 @@ impl Engine {
                 .borrow_mut()
                 .clone_from(&head.init_scripts);
             self.set_time_zone(tab.time_zone.clone());
+            self.runtime
+                .emulation
+                .borrow_mut()
+                .clone_from(&tab.emulation);
         }
         self.remove_descendants(frame);
         let document = self.frame_mut(frame)?;
@@ -1043,6 +1053,21 @@ impl Engine {
         self.runtime
             .js_runtime
             .set_time_zone(zone.unwrap_or_else(crate::protocol::TimeZone::host));
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#module-emulation
+    pub fn set_emulation(&mut self, emulation: crate::protocol::Emulation) {
+        if *self.runtime.emulation.borrow() == emulation {
+            return;
+        }
+        *self.runtime.emulation.borrow_mut() = emulation;
+        let frames: Vec<FrameId> = self.frames.keys().copied().collect();
+        for frame in frames {
+            if let Some(document) = self.frames.get_mut(&frame) {
+                document.report_emulation_changes();
+            }
+        }
+        self.reconcile_frames();
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-addScriptToEvaluateOnNewDocument
@@ -5118,6 +5143,7 @@ mod local_popup_tests {
             popup_sandbox: crate::protocol::SandboxFlags::empty(),
             secure_context: Some(false),
             time_zone: None,
+            emulation: crate::protocol::Emulation::default(),
         };
         let services = Arc::new(NullServices::opening_local_window(2, tab, false));
         let mut engine = Engine::in_group(
@@ -5251,5 +5277,136 @@ mod frame_container_tests {
         }
         containers.sort();
         assert_eq!(containers, ["closed", "early", "late"]);
+    }
+}
+
+#[cfg(test)]
+mod emulation_tests {
+    use super::{Engine, FrameId, Mount, ResponseHead};
+    use crate::protocol::{
+        Emulation, ForcedColorsTheme, OrientationType, ScreenOrientation, TabState,
+    };
+    use crate::test_services::NullServices;
+    use std::sync::Arc;
+    use url::Url;
+
+    fn engine(emulation: Emulation, body: &str) -> Engine {
+        let mut engine = Engine::new(
+            Arc::new(NullServices::default()),
+            Arc::new(crate::js::Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+        );
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &Mount {
+                    head: ResponseHead::local(
+                        Url::parse("https://example.test/").expect("URL"),
+                        Some("text/html".to_owned()),
+                        None,
+                    ),
+                    tab: TabState {
+                        emulation,
+                        ..TabState::default()
+                    },
+                    body: body.as_bytes().to_vec(),
+                },
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        engine
+    }
+
+    fn evaluate(engine: &mut Engine, source: &str) -> String {
+        engine.eval_in(FrameId::MAIN, source).expect("evaluate")
+    }
+
+    // https://w3c.github.io/screen-orientation/#dfn-screen-orientation-change-steps
+    #[test]
+    fn an_orientation_override_fires_change_once() {
+        let mut engine = engine(Emulation::default(), "<!doctype html>");
+        evaluate(
+            &mut engine,
+            "globalThis.seen = []; screen.orientation.addEventListener('change', \
+             () => seen.push(screen.orientation.type + ':' + screen.orientation.angle)); ''",
+        );
+        assert_eq!(
+            evaluate(&mut engine, "screen.orientation.type"),
+            "landscape-primary"
+        );
+        let rotated = Emulation {
+            screen_orientation: Some(ScreenOrientation::new(
+                OrientationType::PortraitSecondary,
+                false,
+            )),
+            ..Emulation::default()
+        };
+        engine.set_emulation(rotated.clone());
+        engine.set_emulation(rotated);
+        for _ in 0..20 {
+            let _ready = engine.drain_ready();
+        }
+        assert_eq!(
+            evaluate(&mut engine, "seen.join()"),
+            "portrait-secondary:270"
+        );
+    }
+
+    // https://drafts.csswg.org/mediaqueries-5/#forced-colors
+    #[test]
+    fn a_forced_colors_theme_drives_media_queries() {
+        let mut engine = engine(Emulation::default(), "<!doctype html>");
+        evaluate(
+            &mut engine,
+            "globalThis.list = matchMedia('(forced-colors: active)'); \
+             globalThis.changes = 0; list.addEventListener('change', () => changes++); ''",
+        );
+        assert_eq!(evaluate(&mut engine, "list.matches"), "false");
+        engine.set_emulation(Emulation {
+            forced_colors: Some(ForcedColorsTheme::Light),
+            ..Emulation::default()
+        });
+        assert_eq!(
+            evaluate(&mut engine, "list.matches + ':' + changes"),
+            "true:1"
+        );
+        assert_eq!(
+            evaluate(
+                &mut engine,
+                "matchMedia('(prefers-color-scheme: light)').matches"
+            ),
+            "true"
+        );
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-scripting-is-enabled
+    #[test]
+    fn disabled_scripting_skips_parser_inserted_scripts() {
+        let body = "<!doctype html><script>document.title = 'ran'</script>";
+        let mut engine = engine(
+            Emulation {
+                scripting_disabled: true,
+                ..Emulation::default()
+            },
+            body,
+        );
+        assert_eq!(evaluate(&mut engine, "document.title"), "");
+        let mut enabled = super::emulation_tests::engine(Emulation::default(), body);
+        assert_eq!(evaluate(&mut enabled, "document.title"), "ran");
+    }
+
+    // https://w3c.github.io/geolocation/#navigator_interface
+    #[test]
+    fn geolocation_is_exposed_with_its_error_codes() {
+        let mut engine = engine(Emulation::default(), "<!doctype html>");
+        assert_eq!(
+            evaluate(
+                &mut engine,
+                "typeof navigator.geolocation.watchPosition + ':' + \
+                 GeolocationPositionError.POSITION_UNAVAILABLE"
+            ),
+            "function:2"
+        );
     }
 }

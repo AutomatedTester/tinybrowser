@@ -164,6 +164,14 @@ pub(crate) struct NavOutcome {
     _permit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
+// https://w3c.github.io/webdriver-bidi/#webdriver-bidi-emulated-language
+// https://httpwg.org/specs/rfc9110.html#field.accept-language
+fn localized_identity(base: net::ValidIdentity, locale: String) -> net::ValidIdentity {
+    let mut identity = net::Identity::clone(&base);
+    identity.languages = vec![locale];
+    net::ValidIdentity::try_from(identity).unwrap_or(base)
+}
+
 pub type TransportFactory = Arc<dyn Fn() -> Arc<dyn Transport> + Send + Sync>;
 
 #[derive(Clone)]
@@ -255,6 +263,7 @@ impl NetworkContext {
             user_context: self.user_context.clone(),
             tab_id: None,
             overrides: Arc::new(Mutex::new(net::RequestOverrides::default())),
+            locale: Arc::new(Mutex::new(None)),
             emulation: Arc::clone(&self.emulation),
         }
     }
@@ -303,6 +312,8 @@ pub(crate) struct TabNetworkHandle {
     user_context: crate::context::UserContextId,
     tab_id: Option<TabId>,
     overrides: Arc<Mutex<net::RequestOverrides>>,
+    // https://w3c.github.io/webdriver-bidi/#locale-overrides-map
+    locale: Arc<Mutex<Option<String>>>,
     emulation: Arc<crate::context::ContextEmulation>,
 }
 
@@ -332,7 +343,32 @@ impl TabNetworkHandle {
         if overrides.identity.is_none() {
             overrides.identity = self.emulation.identity();
         }
+        // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-emulated-language
+        if let Some(locale) = self.locale() {
+            let base = overrides
+                .identity
+                .take()
+                .unwrap_or_else(|| self.dialer.agent().identity().clone());
+            overrides.identity = Some(localized_identity(base, locale));
+        }
         overrides
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-emulated-language
+    fn locale(&self) -> Option<String> {
+        self.locale
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .or_else(|| self.emulation.locale())
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-emulation-setLocaleOverride
+    pub(crate) fn set_locale(&self, locale: Option<String>) {
+        *self
+            .locale
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = locale;
     }
 
     // https://w3c.github.io/webdriver-bidi/#command-emulation-setUserAgentOverride

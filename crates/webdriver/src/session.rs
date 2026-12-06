@@ -952,12 +952,37 @@ pub(crate) async fn teardown_session(browser: &BrowserHandle, session: Session) 
         let _ = browser.set_user_context_identity_override(&emulated, None);
         // https://w3c.github.io/webdriver-bidi/#command-emulation-setTimezoneOverride
         let _ = browser.set_user_context_time_zone(&emulated, None);
+        // https://w3c.github.io/webdriver-bidi/#command-emulation-setLocaleOverride
+        let _ = browser.set_user_context_locale(&emulated, None);
+        for update in cleared_emulation() {
+            let _ = browser.update_user_context_emulation(&emulated, update);
+        }
         for id in browser.tabs_in(&emulated).unwrap_or_default() {
             if let Ok(tab) = browser.tab(id) {
                 let _ = tab.sync_identity().await;
+                let _ = tab.sync_emulation().await;
             }
         }
     }
+    // https://w3c.github.io/webdriver-bidi/#webdriver-configuration-global
+    for update in cleared_emulation() {
+        let _ = browser.update_global_emulation(update);
+    }
+    for id in browser.tabs().unwrap_or_default() {
+        if let Ok(tab) = browser.tab(id) {
+            let _ = tab.sync_emulation().await;
+        }
+    }
+}
+
+// https://w3c.github.io/webdriver-bidi/#module-emulation
+fn cleared_emulation() -> [browser::EmulationUpdate; 4] {
+    [
+        browser::EmulationUpdate::ScriptingDisabled(false),
+        browser::EmulationUpdate::Geolocation(None),
+        browser::EmulationUpdate::ScreenOrientation(None),
+        browser::EmulationUpdate::ForcedColors(None),
+    ]
 }
 
 // https://w3c.github.io/webdriver-bidi/#type-browsingContext-BrowsingContext

@@ -32,10 +32,14 @@
   delete host.__tbIntlCanonicalTimeZone;
   delete host.__tbIntlZoneOffsetSeconds;
 
-  const identityLanguages = host.__tbIdentity().languages;
-  const defaultLocale = nativeDefaultLocale(
-    identityLanguages.length > 0 ? identityLanguages[0] : ''
-  );
+  const nativeLanguages = host.__tbLanguages;
+
+  // https://tc39.es/ecma402/#sec-defaultlocale
+  // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-emulated-language
+  function defaultLocale() {
+    const languages = nativeLanguages();
+    return nativeDefaultLocale(languages.length > 0 ? stringConstructor(languages[0]) : '');
+  }
 
   const call = Function.prototype.call.bind(Function.prototype.call);
   const objectConstructor = Object;
@@ -146,7 +150,7 @@
       const resolved = nativeResolveLocale(requested[index]);
       if (resolved) return resolved;
     }
-    return defaultLocale;
+    return defaultLocale();
   }
 
   function resolveLocale(locales) {

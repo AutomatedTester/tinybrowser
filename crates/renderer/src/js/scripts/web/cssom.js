@@ -45,7 +45,95 @@
     __tbDefineProperty(globalThis, 'Screen', {
       value: Screen, writable: true, configurable: true,
     });
-    return Object.create(Screen.prototype);
+    const screen = Object.create(Screen.prototype);
+    // https://w3c.github.io/screen-orientation/#screenorientation-interface
+    const orientationBrand = host.slots('ScreenOrientation');
+    const EventTargetCtor = globalThis.EventTarget;
+    const dispatch = EventTargetCtor.prototype.dispatchEvent;
+    const EventCtor = globalThis.Event;
+    const setTimeoutTask = globalThis.setTimeout;
+    function ScreenOrientation() {
+      throw new TypeError('Illegal constructor');
+    }
+    ScreenOrientation.prototype = Object.create(EventTargetCtor.prototype, {
+      constructor: { value: ScreenOrientation, writable: true, configurable: true },
+    });
+    __tbDefineProperty(ScreenOrientation.prototype, Symbol.toStringTag, {
+      value: 'ScreenOrientation', writable: false, enumerable: false, configurable: true,
+    });
+    const orientationState = (receiver) => {
+      const state = orientationBrand.get(receiver);
+      if (state === undefined) throw new TypeError('Illegal invocation');
+      return state;
+    };
+    // https://w3c.github.io/screen-orientation/#dfn-screen-orientation-values-lists — UA-defined default: a landscape-natural desktop screen at angle 0, as Chromium reports.
+    // https://w3c.github.io/webdriver-bidi/#set-emulated-screen-orientation
+    const currentOrientation = () => {
+      const emulated = host.__tbEmulation().screenOrientation;
+      if (emulated !== null) return { type: emulated.type, angle: emulated.angle };
+      return { type: 'landscape-primary', angle: 0 };
+    };
+    __tbDefineProperty(ScreenOrientation.prototype, 'type', {
+      get() { orientationState(this); return currentOrientation().type; },
+      enumerable: true, configurable: true,
+    });
+    __tbDefineProperty(ScreenOrientation.prototype, 'angle', {
+      get() { orientationState(this); return currentOrientation().angle; },
+      enumerable: true, configurable: true,
+    });
+    __tbDefineProperty(ScreenOrientation.prototype, 'onchange', {
+      get() { return orientationState(this).onchange; },
+      set(value) {
+        const state = orientationState(this);
+        if (state.onchange !== null) {
+          __tbApply(EventTargetCtor.prototype.removeEventListener, this, ['change', state.listener]);
+        }
+        state.onchange = typeof value === 'function' ? value : null;
+        if (state.onchange !== null) {
+          __tbApply(EventTargetCtor.prototype.addEventListener, this, ['change', state.listener]);
+        }
+      },
+      enumerable: true, configurable: true,
+    });
+    // https://w3c.github.io/screen-orientation/#dom-screenorientation-lock
+    __tbDefineProperty(ScreenOrientation.prototype, 'lock', {
+      value: function lock(_orientation) {
+        orientationState(this);
+        return Promise.reject(new DOMException('Screen orientation lock is not supported.', 'NotSupportedError'));
+      },
+      writable: true, enumerable: true, configurable: true,
+    });
+    // https://w3c.github.io/screen-orientation/#dom-screenorientation-unlock
+    __tbDefineProperty(ScreenOrientation.prototype, 'unlock', {
+      value: function unlock() {
+        orientationState(this);
+      },
+      writable: true, enumerable: true, configurable: true,
+    });
+    __tbDefineProperty(globalThis, 'ScreenOrientation', {
+      value: ScreenOrientation, writable: true, configurable: true,
+    });
+    const orientation = __tbConstruct(EventTargetCtor, [], ScreenOrientation);
+    const state = { onchange: null, last: currentOrientation() };
+    state.listener = function(event) {
+      if (state.onchange !== null) __tbApply(state.onchange, this, [event]);
+    };
+    orientationBrand.set(orientation, state);
+    __tbDefineProperty(Screen.prototype, 'orientation', {
+      get() { return orientation; },
+      enumerable: true, configurable: true,
+    });
+    // https://w3c.github.io/screen-orientation/#dfn-screen-orientation-change-steps
+    const previousEmulationChanged = host.__tbEmulationChanged;
+    host.__tbEmulationChanged = () => {
+      if (previousEmulationChanged !== undefined) previousEmulationChanged();
+      const next = currentOrientation();
+      if (next.type === state.last.type && next.angle === state.last.angle) return;
+      state.last = next;
+      // https://html.spec.whatwg.org/multipage/webappapis.html#update-the-rendering — the change event fires from a task, not from the override.
+      setTimeoutTask(() => __tbApply(dispatch, orientation, [new EventCtor('change')]), 0);
+    };
+    return screen;
   })();
   // https://webidl.spec.whatwg.org/#dfn-replaceable
   __tbReplaceable('screen', () => __tbScreen);
@@ -1559,10 +1647,21 @@ let __tbCssomRuleAddress;
     const colon = inner.indexOf(':');
     const name = (colon < 0 ? inner : inner.slice(0, colon)).trim().toLowerCase();
     const value = colon < 0 ? '' : inner.slice(colon + 1).trim().toLowerCase();
+    // https://w3c.github.io/webdriver-bidi/#update-emulated-forced-colors-theme
+    const forcedColors = host.__tbEmulation().forcedColors;
     if (name === 'prefers-color-scheme') {
       if (value === '') return true;
-      if (value === 'dark' || value === 'light') return value === __tbColorScheme;
+      // https://drafts.csswg.org/css-color-adjust-1/#forced-colors-mode
+      const scheme = forcedColors === null ? __tbColorScheme : forcedColors;
+      if (value === 'dark' || value === 'light') return value === scheme;
       if (value === 'no-preference') return false;
+      return 'unknown';
+    }
+    // https://drafts.csswg.org/mediaqueries-5/#forced-colors
+    if (name === 'forced-colors') {
+      if (value === '') return forcedColors !== null;
+      if (value === 'active') return forcedColors !== null;
+      if (value === 'none') return forcedColors === null;
       return 'unknown';
     }
     const width = Number(globalThis.innerWidth);
@@ -1734,6 +1833,12 @@ let __tbCssomRuleAddress;
     }
   }
   host.__tbReportMediaChanges = __tbReportMediaChanges;
+  // https://drafts.csswg.org/cssom-view/#evaluate-media-queries-and-report-changes
+  const __tbPreviousEmulationChanged = host.__tbEmulationChanged;
+  host.__tbEmulationChanged = () => {
+    if (__tbPreviousEmulationChanged !== undefined) __tbPreviousEmulationChanged();
+    __tbReportMediaChanges();
+  };
   Object.defineProperty(globalThis, 'MediaQueryList', {
     value: MediaQueryList, writable: true, configurable: true,
   });

@@ -11,7 +11,8 @@ use rquickjs::{Class, Ctx, Exception, FromJs, Result, Value};
 use super::host::{NodeReference, instance_proto};
 use super::node::core::{adopt_node, insert_tree_node, insertion_tree_nodes, split_text_node};
 use super::node::document::{
-    fragment_base_url, html_fragment_context, parse_html_fragment_snapshots,
+    fragment_base_url, fragment_scripting_enabled, html_fragment_context,
+    parse_html_fragment_snapshots,
 };
 use super::{
     attr_wrapper, character_data, fixup_focus_after_removal, realm_registry,
@@ -257,7 +258,13 @@ fn html_contextual_fragment<'js>(
         html_fragment_context(name)
     };
     let (base_url, font_ctx) = fragment_base_url(ctx, start);
-    let snapshots = parse_html_fragment_snapshots(markup, &context, &base_url, font_ctx);
+    let snapshots = parse_html_fragment_snapshots(
+        markup,
+        &context,
+        &base_url,
+        font_ctx,
+        fragment_scripting_enabled(ctx),
+    );
     materialize_fragment_value(ctx, start, &snapshots)
 }
 

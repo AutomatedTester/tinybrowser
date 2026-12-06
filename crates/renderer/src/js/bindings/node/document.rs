@@ -1952,11 +1952,17 @@ pub(in crate::js::bindings) fn fragment_base_url(
         })
 }
 
+// https://html.spec.whatwg.org/multipage/parsing.html#scripting-flag
+pub(in crate::js::bindings) fn fragment_scripting_enabled(ctx: &Ctx<'_>) -> bool {
+    world(ctx).is_ok_and(|world| !world.borrow().scripting_disabled())
+}
+
 pub(in crate::js::bindings) fn parse_html_fragment_snapshots(
     markup: &str,
     context: &str,
     base_url: &str,
     font_ctx: parley::FontContext,
+    scripting_enabled: bool,
 ) -> Vec<ImportSnapshot> {
     // https://html.spec.whatwg.org/multipage/parsing.html#html-fragment-parsing-algorithm
     let context_name = fragment_context_name(context);
@@ -1964,6 +1970,7 @@ pub(in crate::js::bindings) fn parse_html_fragment_snapshots(
         base_url: Some(base_url.to_owned()),
         font_ctx: Some(font_ctx),
         ua_stylesheets: Vec::new(),
+        scripting_enabled,
         ..blitz_dom::DocumentConfig::default()
     });
     let context_id = {

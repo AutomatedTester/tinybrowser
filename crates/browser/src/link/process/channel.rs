@@ -410,6 +410,15 @@ mod tests {
                 popup_sandbox: renderer::SandboxFlags::parse(Some("allow-scripts allow-popups")),
                 secure_context: Some(false),
                 time_zone: renderer::TimeZone::parse("Asia/Jakarta").ok(),
+                emulation: renderer::Emulation {
+                    scripting_disabled: true,
+                    geolocation: None,
+                    screen_orientation: Some(renderer::ScreenOrientation::new(
+                        renderer::OrientationType::PortraitSecondary,
+                        false,
+                    )),
+                    forced_colors: Some(renderer::ForcedColorsTheme::Dark),
+                },
             };
             let message: crate::wire::ToRenderer = crate::exchange::Frame::Call {
                 id: crate::exchange::RequestId::new(1),

@@ -6,7 +6,15 @@
   const uaMobile = identity.mobile;
   const uaPlatform = identity.platform;
   // https://html.spec.whatwg.org/multipage/system-state.html#dom-navigator-languages
-  const languages = Object.freeze(identity.languages.slice());
+  // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-emulated-language
+  let languages = Object.freeze(identity.languages.slice());
+  const currentLanguages = () => {
+    const live = host.__tbLanguages();
+    if (live.length !== languages.length || live.some((tag, index) => tag !== languages[index])) {
+      languages = Object.freeze(live.slice());
+    }
+    return languages;
+  };
   // https://wicg.github.io/ua-client-hints/#getHighEntropyValues
   const chromium = uaFullVersionList.find((entry) => entry.brand === 'Chromium');
   const lastFullVersion = uaFullVersionList[uaFullVersionList.length - 1];
@@ -196,8 +204,8 @@
     get vendor() { return identity.vendor; }
     get vendorSub() { return ''; }
     get platform() { return identity.navigatorPlatform; }
-    get language() { return languages[0]; }
-    get languages() { return languages; }
+    get language() { return currentLanguages()[0]; }
+    get languages() { return currentLanguages(); }
     get onLine() { return true; }
     get hardwareConcurrency() { return 1; }
     get maxTouchPoints() { return 0; }

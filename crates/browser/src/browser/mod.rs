@@ -413,6 +413,47 @@ impl BrowserHandle {
         }
     }
 
+    // https://w3c.github.io/webdriver-bidi/#command-emulation-setLocaleOverride
+    pub fn set_user_context_locale(
+        &self,
+        user_context: &UserContextId,
+        locale: Option<String>,
+    ) -> Result<(), BrowserError> {
+        self.ensure_open()?;
+        if self.context.set_user_context_locale(user_context, locale) {
+            Ok(())
+        } else {
+            Err(BrowserError::UnknownUserContext)
+        }
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#store-webdriver-configuration
+    pub fn update_user_context_emulation(
+        &self,
+        user_context: &UserContextId,
+        update: crate::EmulationUpdate,
+    ) -> Result<(), BrowserError> {
+        self.ensure_open()?;
+        if self
+            .context
+            .update_user_context_emulation(user_context, update)
+        {
+            Ok(())
+        } else {
+            Err(BrowserError::UnknownUserContext)
+        }
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#store-webdriver-configuration
+    pub fn update_global_emulation(
+        &self,
+        update: crate::EmulationUpdate,
+    ) -> Result<(), BrowserError> {
+        self.ensure_open()?;
+        self.context.update_global_emulation(update);
+        Ok(())
+    }
+
     pub fn add_context_init_script(
         &self,
         user_context: &UserContextId,

@@ -143,6 +143,8 @@ pub(crate) struct FrameRuntime {
     pub(crate) engine_id: u64,
     // https://wicg.github.io/ua-client-hints/#http-ua-hints
     pub(crate) identity: Rc<RefCell<net::ValidIdentity>>,
+    // https://w3c.github.io/webdriver-bidi/#module-emulation
+    pub(crate) emulation: Rc<RefCell<crate::protocol::Emulation>>,
     pub(crate) js_runtime: JsRuntimeHandle,
     pub(crate) documents: Rc<RefCell<DocumentStore>>,
     pub(crate) registry: Rc<RefCell<RealmRegistry>>,

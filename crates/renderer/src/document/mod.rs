@@ -1489,7 +1489,7 @@ impl Document {
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#javascript-protocol
     pub(crate) fn eval_frame_script(&mut self, script: &str, blocked: bool) {
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#javascript-protocol
-        if script.is_empty() || self.world.borrow().doc().sandbox.scripts_disabled() || blocked {
+        if script.is_empty() || self.world.borrow().scripting_disabled() || blocked {
             return;
         }
         match self.eval(script) {
@@ -2674,7 +2674,7 @@ impl Document {
         // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#document-base-url
         let base_url = self.base_url();
         // https://html.spec.whatwg.org/multipage/scripting.html#the-noscript-element
-        let scripting_enabled = !self.world.borrow().doc().sandbox.scripts_disabled();
+        let scripting_enabled = !self.world.borrow().scripting_disabled();
         let mut ua_stylesheets = vec![blitz_dom::UserAgentStylesheet::default_sheet()];
         if scripting_enabled {
             ua_stylesheets.push(blitz_dom::UserAgentStylesheet::parse(NOSCRIPT_HIDDEN_CSS));
@@ -2824,6 +2824,18 @@ impl Document {
             self.restart_images();
         }
         self.settle_layout();
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#module-emulation
+    pub(crate) fn report_emulation_changes(&mut self) {
+        self.fire_js(super::js::JsRealm::report_emulation_changes);
+        let failed = self
+            .isolated_js
+            .values()
+            .any(|(_, realm)| realm.report_emulation_changes().is_err());
+        if failed {
+            self.record_event(RendererEvent::ScriptFailed);
+        }
     }
 
     pub(crate) fn set_viewport_without_relayout(&mut self, viewport: Viewport) {
@@ -3189,7 +3201,7 @@ impl Document {
             }
             // https://html.spec.whatwg.org/multipage/scripting.html#parser-inserted
             if crate::dom::tree::is_html_element(base, id, "script")
-                && !world.doc().sandbox.scripts_disabled()
+                && !world.scripting_disabled()
                 && world.is_parser_inserted(node_id)
             {
                 return Some(ParseStep::Script(node_id));
