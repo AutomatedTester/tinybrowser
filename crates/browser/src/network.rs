@@ -651,6 +651,7 @@ impl TabNetworkHandle {
         &self,
         request: &DialRequest,
         initiator: &url::Origin,
+        initiator_space: net::AddressSpace,
         owner: RendererAssignmentId,
     ) -> Result<DialOutcome, DialFailure> {
         let started = Instant::now();
@@ -703,7 +704,10 @@ impl TabNetworkHandle {
             .dialer
             .dial(
                 effective,
-                initiator,
+                dial::Initiator {
+                    origin: initiator,
+                    space: initiator_space,
+                },
                 owner.get(),
                 self.current_overrides(),
                 &admission,
@@ -1226,10 +1230,7 @@ mod tests {
     fn dial(policy: RequestPolicy, url: &str) -> DialRequest {
         let url = Url::parse(url).expect("dial URL");
         let initiator = Url::parse("http://a.test/page").expect("page URL");
-        let mut request = DialRequest::new(policy, &url, &initiator.origin());
-        // https://wicg.github.io/private-network-access/#ip-address-space
-        request.initiator_space = net::AddressSpace::Local;
-        request
+        DialRequest::new(policy, &url, &initiator.origin())
     }
 
     // https://w3c.github.io/webappsec-referrer-policy/#integration-with-css
@@ -1469,8 +1470,16 @@ mod tests {
         let sheets = HashMap::new();
         for (policy, mode, credentials, redirect, fetch_mode, destination) in wire_table() {
             let request = dial(policy, "http://b.test/x");
-            let outbound = outbound_request(&request, &initiator, deadline, &sheets)
-                .expect("outbound request");
+            let outbound = outbound_request(
+                &request,
+                dial::Initiator {
+                    origin: &initiator,
+                    space: net::AddressSpace::Public,
+                },
+                deadline,
+                &sheets,
+            )
+            .expect("outbound request");
             assert_eq!(outbound.cors.mode, mode, "{:?}", policy.kind());
             assert_eq!(
                 outbound.cors.credentials,
@@ -1517,16 +1526,32 @@ mod tests {
         );
         request.method = net::Method::POST;
         request.content_type = Some("application/json".to_owned());
-        let outbound =
-            outbound_request(&request, &initiator, deadline, &sheets).expect("outbound request");
+        let outbound = outbound_request(
+            &request,
+            dial::Initiator {
+                origin: &initiator,
+                space: net::AddressSpace::Public,
+            },
+            deadline,
+            &sheets,
+        )
+        .expect("outbound request");
         assert!(
             outbound.headers.get("content-type").is_none(),
             "a JSON type would have needed a preflight"
         );
 
         request.content_type = Some("text/plain;charset=UTF-8".to_owned());
-        let outbound =
-            outbound_request(&request, &initiator, deadline, &sheets).expect("outbound request");
+        let outbound = outbound_request(
+            &request,
+            dial::Initiator {
+                origin: &initiator,
+                space: net::AddressSpace::Public,
+            },
+            deadline,
+            &sheets,
+        )
+        .expect("outbound request");
         assert_eq!(
             outbound.headers.get("content-type"),
             Some(b"text/plain;charset=UTF-8".as_slice()),
@@ -1536,8 +1561,16 @@ mod tests {
         let mut report = dial(RequestPolicy::CspReportUri, "http://b.test/report");
         report.method = net::Method::POST;
         report.content_type = Some("application/csp-report".to_owned());
-        let outbound =
-            outbound_request(&report, &initiator, deadline, &sheets).expect("outbound report");
+        let outbound = outbound_request(
+            &report,
+            dial::Initiator {
+                origin: &initiator,
+                space: net::AddressSpace::Public,
+            },
+            deadline,
+            &sheets,
+        )
+        .expect("outbound report");
         assert_eq!(
             outbound.headers.get("content-type"),
             Some(b"application/csp-report".as_slice()),
@@ -1588,7 +1621,12 @@ mod tests {
         };
         stream_request.delivery = BodyDelivery::Stream;
         let outcome = handle
-            .dial_request(&stream_request, &initiator.origin(), owner)
+            .dial_request(
+                &stream_request,
+                &initiator.origin(),
+                net::AddressSpace::Local,
+                owner,
+            )
             .await
             .expect("stream head");
         let ResponseBody::Streamed(stream) = outcome.body else {
@@ -1615,7 +1653,12 @@ mod tests {
         };
         let next = rt::timeout(
             Duration::from_secs(1),
-            Box::pin(handle.dial_request(&next_request, &initiator.origin(), owner)),
+            Box::pin(handle.dial_request(
+                &next_request,
+                &initiator.origin(),
+                net::AddressSpace::Local,
+                owner,
+            )),
         )
         .await
         .expect("the next dial gets the released permit")
@@ -1665,7 +1708,7 @@ mod tests {
             &format!("http://{address}/doc"),
         );
         let outcome = handle
-            .dial_request(&image, &initiator, owner)
+            .dial_request(&image, &initiator, net::AddressSpace::Local, owner)
             .await
             .expect("image dial");
         assert!(
@@ -1714,7 +1757,7 @@ mod tests {
 
         let image = dial(RequestPolicy::Image { crossorigin: None }, &url);
         let outcome = handle
-            .dial_request(&image, &initiator, owner)
+            .dial_request(&image, &initiator, net::AddressSpace::Local, owner)
             .await
             .expect("image dial");
         assert_eq!(
@@ -1742,7 +1785,7 @@ mod tests {
 
         let page = js_fetch(renderer::CorsMode::NoCors, &url);
         let outcome = handle
-            .dial_request(&page, &initiator, owner)
+            .dial_request(&page, &initiator, net::AddressSpace::Local, owner)
             .await
             .expect("page dial");
         assert_eq!(
@@ -1807,7 +1850,12 @@ mod tests {
             url: initiator.clone(),
         };
         let first = handle
-            .dial_request(&request, &initiator.origin(), owner)
+            .dial_request(
+                &request,
+                &initiator.origin(),
+                net::AddressSpace::Local,
+                owner,
+            )
             .await
             .expect("first dial");
         assert_eq!(first.status, 200);
@@ -1820,7 +1868,12 @@ mod tests {
         );
 
         let revalidated = handle
-            .dial_request(&request, &initiator.origin(), owner)
+            .dial_request(
+                &request,
+                &initiator.origin(),
+                net::AddressSpace::Local,
+                owner,
+            )
             .await
             .expect("revalidation");
         assert_eq!(revalidated.status, 200, "a 304 merges into the stored head");

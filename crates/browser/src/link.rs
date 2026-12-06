@@ -548,6 +548,7 @@ async fn race_dial(
     network: &crate::network::TabNetworkHandle,
     request: &renderer::DialRequest,
     initiator: &url::Origin,
+    initiator_space: net::AddressSpace,
     assignment: RendererAssignmentId,
     mut kill: watch::Receiver<bool>,
     mut cancel: watch::Receiver<bool>,
@@ -556,7 +557,7 @@ async fn race_dial(
         biased;
         _ = kill.changed() => Err(renderer::DialFailure::Cancelled),
         _ = cancel.changed() => Err(renderer::DialFailure::Cancelled),
-        result = network.dial_request(request, initiator, assignment) => result,
+        result = network.dial_request(request, initiator, initiator_space, assignment) => result,
     }
 }
 
@@ -671,6 +672,15 @@ fn partition_key_for(request: &renderer::DialRequest, site: &crate::site::Site) 
     }
 }
 
+// https://wicg.github.io/private-network-access/#integration-with-fetch
+pub(crate) fn dial_initiator_space(
+    tabs: &TabRegistry,
+    tab: TabId,
+    initiator: &url::Origin,
+) -> net::AddressSpace {
+    tabs.address_space_for(tab, initiator)
+}
+
 fn route_dial_call(
     context: &ServiceContext,
     id: RequestId,
@@ -691,6 +701,8 @@ fn route_dial_call(
     if !destination_matches_policy(&request) {
         return Err(RendererViolation);
     }
+    // https://wicg.github.io/private-network-access/#integration-with-fetch
+    let initiator_space = dial_initiator_space(&context.tabs, assignment.tab, &initiator);
     request.partition_key = partition_key_for(&request, &assignment.site);
     let worker_network = assignment.network.clone();
     let responder = context.responder.clone();
@@ -717,6 +729,7 @@ fn route_dial_call(
             &worker_network,
             &request,
             &initiator,
+            initiator_space,
             assignment_id,
             kill.clone(),
             cancel_rx.clone(),
@@ -733,6 +746,7 @@ fn route_dial_call(
                 &worker_network,
                 &request,
                 &initiator,
+                initiator_space,
                 assignment_id,
                 kill.clone(),
                 cancel_rx.clone(),
@@ -760,7 +774,7 @@ fn route_dial_call(
                 outcome = Err(renderer::DialFailure::Cancelled);
             } else {
                 let csp = renderer::SandboxFlags::from_csp_headers(&head.headers);
-                tabs.commit_child_frame(tab_id, frame, &head.final_url, csp);
+                tabs.commit_child_frame(tab_id, frame, &head.final_url, csp, head.address_space);
             }
         }
         dials

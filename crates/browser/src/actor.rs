@@ -1867,6 +1867,8 @@ impl Tab {
 
     async fn commit_navigation(&mut self, outcome: NavOutcome) -> Option<Vec<u8>> {
         let final_url = outcome.head.url.clone();
+        // https://wicg.github.io/private-network-access/#integration-with-html
+        let address_space = outcome.head.source.policy().address_space;
         let site = Site::for_url(&final_url).unwrap_or_else(|| Site::opaque(self.id));
         // https://w3c.github.io/webappsec-csp/#sandbox
         let csp = outcome.head.source.policy().sandbox;
@@ -1921,6 +1923,8 @@ impl Tab {
         };
         self.history = history;
         self.advance_document_url(final_url);
+        // https://wicg.github.io/private-network-access/#integration-with-html
+        self.tabs.set_main_address_space(self.id, address_space);
         let title = self.document_title().await;
         self.history.set_current_title(title);
         Some(body)

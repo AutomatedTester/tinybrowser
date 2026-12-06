@@ -477,8 +477,6 @@ pub struct DialRequest {
     pub partition_key: Option<String>,
     // https://fetch.spec.whatwg.org/#concept-request-destination
     pub destination: Destination,
-    // https://wicg.github.io/private-network-access/#ip-address-space
-    pub initiator_space: AddressSpace,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -535,7 +533,6 @@ impl DialRequest {
             cookie_policy: CookiePolicy::All,
             partition_key: None,
             destination,
-            initiator_space: AddressSpace::Public,
         }
     }
 }
