@@ -1127,6 +1127,7 @@ impl Engine {
         Ok(crate::DocumentLoadState {
             ready_state: world.main_ready_state(),
             url: world.doc().document_url.as_str().to_owned(),
+            origin: crate::protocol::SerializedOrigin::from(&world.doc().origin),
         })
     }
 
@@ -3991,6 +3992,68 @@ mod messaging_tests {
                 .expect("hits"),
             "1",
             "`/` must resolve to the sender's origin, and a document is same origin with itself"
+        );
+    }
+
+    fn child_origin(markup: &str) -> String {
+        let mut engine = engine();
+        engine
+            .mount_frame(FrameId::MAIN, &mount("http://example.test/", markup))
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        let child = engine
+            .frames
+            .keys()
+            .copied()
+            .find(|frame| *frame != FrameId::MAIN)
+            .expect("child frame");
+        engine
+            .document_state(child)
+            .expect("child state")
+            .origin
+            .to_string()
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-origin
+    #[test]
+    fn document_state_reports_the_inherited_origin_of_srcdoc_and_about_blank() {
+        assert_eq!(
+            child_origin("<!doctype html><iframe srcdoc=\"<p>x</p>\"></iframe>"),
+            "http://example.test"
+        );
+        assert_eq!(
+            child_origin("<!doctype html><iframe></iframe>"),
+            "http://example.test"
+        );
+        assert_eq!(
+            child_origin("<!doctype html><iframe src=\"about:blank\"></iframe>"),
+            "http://example.test"
+        );
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsers.html#sandboxed-origin-browsing-context-flag
+    #[test]
+    fn document_state_reports_an_opaque_origin_for_a_sandboxed_frame() {
+        assert_eq!(
+            child_origin(
+                "<!doctype html><iframe sandbox=\"allow-scripts\" srcdoc=\"<p>x</p>\"></iframe>"
+            ),
+            "null"
+        );
+        let mut engine = engine();
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &mount("http://example.test/", "<!doctype html><p>top</p>"),
+            )
+            .expect("mount");
+        assert_eq!(
+            engine
+                .document_state(FrameId::MAIN)
+                .expect("main state")
+                .origin
+                .to_string(),
+            "http://example.test"
         );
     }
 

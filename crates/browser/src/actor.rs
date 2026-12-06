@@ -323,6 +323,10 @@ enum InspectionCommand {
         frame: FrameId,
         reply: ReplySender<String>,
     },
+    DocumentOrigin {
+        frame: FrameId,
+        reply: ReplySender<renderer::SerializedOrigin>,
+    },
     Frames {
         reply: ReplySender<Vec<FrameInfo>>,
     },
@@ -724,6 +728,15 @@ impl TabHandle {
 
     pub async fn document_url_in(&self, frame: FrameId) -> Result<String, TabError> {
         self.ask(|reply| Command::Inspect(InspectionCommand::DocumentUrl { frame, reply }))
+            .await
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsers.html#concept-document-origin
+    pub async fn document_origin_in(
+        &self,
+        frame: FrameId,
+    ) -> Result<renderer::SerializedOrigin, TabError> {
+        self.ask(|reply| Command::Inspect(InspectionCommand::DocumentOrigin { frame, reply }))
             .await
     }
 
@@ -1573,6 +1586,31 @@ impl Tab {
             return Err(TabError::RendererCrashed);
         }
         result
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsers.html#concept-document-origin
+    async fn document_origin_in(
+        &mut self,
+        frame: FrameId,
+    ) -> Result<renderer::SerializedOrigin, TabError> {
+        if self.renderer.is_some() {
+            let reply = self
+                .renderer_request(RendererCommand::DocumentState { frame })
+                .await;
+            match reply {
+                Ok(Reply::DocumentState(Ok(state))) => return Ok(state.origin),
+                Ok(Reply::DocumentState(Err(error))) | Err(error) => return Err(error),
+                Ok(_) => return Err(TabError::ActorStopped),
+            }
+        }
+        let url = if frame == FrameId::MAIN {
+            Some(self.document_url.to_string())
+        } else {
+            self.tabs.frame_url(self.id, frame)
+        };
+        let url = url.ok_or(TabError::UnknownFrame { frame: frame.get() })?;
+        let url = Url::parse(&url).unwrap_or_else(|_| net::about_blank());
+        Ok(renderer::SerializedOrigin::from(&url.origin()))
     }
 
     async fn renderer_document_state(&mut self) -> Option<renderer::DocumentLoadState> {
@@ -3005,6 +3043,7 @@ impl InspectionCommand {
             Self::DocumentUrl { reply, .. } | Self::DocumentTitle { reply, .. } => {
                 reply.is_closed()
             }
+            Self::DocumentOrigin { reply, .. } => reply.is_closed(),
             Self::Frames { reply } => reply.is_closed(),
             Self::Opener { reply } => reply.is_closed(),
             Self::History { reply } => reply.is_closed(),
@@ -3027,6 +3066,10 @@ impl InspectionCommand {
             Self::DocumentTitle { frame, reply } => {
                 let title = tab.document_title_in(frame).await;
                 let _result = reply.send(Ok(title));
+            }
+            Self::DocumentOrigin { frame, reply } => {
+                let result = tab.document_origin_in(frame).await;
+                let _result = reply.send(result);
             }
             Self::Frames { reply } => {
                 let _result = reply.send(Ok(tab.tabs.frame_snapshot(tab.id)));
