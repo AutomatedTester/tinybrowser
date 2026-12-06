@@ -425,8 +425,6 @@
   const max = Math.max;
 
   const live = PrivateSet();
-  // https://drafts.csswg.org/resize-observer/#calculate-depth-for-node
-  const MAX_DEPTH = 5;
 
   const lengthPx = value => {
     const number = parseFloatValue(value);
@@ -604,39 +602,17 @@
     }
     return delivered;
   };
-  const hasPending = () => {
-    for (const observer of live.values()) {
-      const data = observers.get(observer);
-      if (!data) continue;
-      for (const registration of data.registrations) {
-        if (!registration.delivered) return true;
-        const size = boxSize(measure(registration.target), registration.box);
-        if (size.inline !== registration.inline || size.block !== registration.block) {
-          return true;
-        }
-      }
-    }
-    return false;
-  };
-  // https://drafts.csswg.org/resize-observer/#gather-active-resize-observations
-  // https://drafts.csswg.org/resize-observer/#broadcast-active-resize-observations
+  // https://drafts.csswg.org/resize-observer-1/#broadcast-resize-notifications-h — one round of the document's resize observer loop; the host recalculates styles and layout between rounds.
   host.__tbBroadcastResizeObservations = function() {
-    let any = false;
-    for (let depth = 0; depth < MAX_DEPTH; depth++) {
-      if (!deliverOnce()) break;
-      any = true;
-    }
-    if (!any) return;
-    if (hasPending()) {
-      // https://drafts.csswg.org/resize-observer/#deliver-resize-loop-error
-      if (typeof ErrorEventCtor === 'function') {
-        const event = new ErrorEventCtor('error', {
-          message: 'ResizeObserver loop completed with undelivered notifications.',
-        });
-        apply(dispatchEvent, globalThis, [event]);
-      }
-      // https://drafts.csswg.org/resize-observer/#gather-active-resize-observations — the undelivered notifications are gathered again on the next rendering opportunity.
-      host.__tbObservationPending();
+    return deliverOnce();
+  };
+  // https://drafts.csswg.org/resize-observer-1/#deliver-resize-error
+  host.__tbResizeLoopError = function() {
+    if (typeof ErrorEventCtor === 'function') {
+      const event = new ErrorEventCtor('error', {
+        message: 'ResizeObserver loop completed with undelivered notifications.',
+      });
+      apply(dispatchEvent, globalThis, [event]);
     }
   };
 

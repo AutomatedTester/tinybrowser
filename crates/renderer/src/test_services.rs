@@ -48,6 +48,40 @@ impl net::ClockSource for ManualClock {
     }
 }
 
+pub(crate) struct TickingClock {
+    epoch: std::time::SystemTime,
+    monotonic_base: std::time::Instant,
+    ticks: std::sync::atomic::AtomicU64,
+}
+
+impl TickingClock {
+    pub(crate) fn new() -> Self {
+        Self {
+            epoch: std::time::SystemTime::now(),
+            monotonic_base: std::time::Instant::now(),
+            ticks: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+}
+
+impl net::ClockSource for TickingClock {
+    fn wall(&self) -> std::time::SystemTime {
+        self.epoch
+    }
+
+    fn monotonic(&self) -> std::time::Instant {
+        self.monotonic_base
+            + std::time::Duration::from_millis(
+                self.ticks
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            )
+    }
+
+    fn is_manual(&self) -> bool {
+        true
+    }
+}
+
 // https://html.spec.whatwg.org/multipage/scripting.html#list-of-scripts-that-will-execute-when-the-document-has-finished-parsing
 #[derive(Default)]
 pub(crate) struct HeldScripts {

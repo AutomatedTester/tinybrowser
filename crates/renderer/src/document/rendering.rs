@@ -1,4 +1,9 @@
+use std::time::Instant;
+
 use super::Document;
+
+// https://html.spec.whatwg.org/multipage/webappapis.html#update-the-rendering — UA-defined: the rounds the resize observer loop runs before it reports the observations it skipped.
+const RESIZE_OBSERVER_DEPTH_LIMIT: u32 = 5;
 
 impl Document {
     // https://html.spec.whatwg.org/multipage/webappapis.html#update-the-rendering — the page has no visible work, so the event loop must not wake it for a rendering opportunity.
@@ -8,6 +13,7 @@ impl Document {
             || self.animation_frames_pending()
             || self.scroll_animation_active()
             || self.css_animation_active()
+            || self.animation_events_pending()
             || self.scroll_events_pending()
             || self.layout_changes_pending()
     }
@@ -29,6 +35,22 @@ impl Document {
         world
             .main_document()
             .is_some_and(|parsed| parsed.document.base.has_pending_scroll_events())
+    }
+
+    // https://drafts.csswg.org/web-animations-1/#update-animations-and-send-events — a lifecycle change queued by a style resolve outside the rendering step still needs the next step to dispatch it.
+    fn animation_events_pending(&self) -> bool {
+        let world = self.world.borrow();
+        world
+            .main_document()
+            .is_some_and(|parsed| parsed.document.base.has_pending_animation_events())
+    }
+
+    #[must_use]
+    pub(crate) fn has_pending_images(&self) -> bool {
+        let world = self.world.borrow();
+        world
+            .main_document()
+            .is_some_and(|parsed| parsed.document.base.has_pending_images())
     }
 
     // https://html.spec.whatwg.org/multipage/webappapis.html#update-the-rendering
@@ -71,26 +93,53 @@ impl Document {
     // https://drafts.csswg.org/web-animations-1/#update-animations-and-send-events
     pub(crate) fn update_animations_and_send_events(&mut self) {
         let _passes = self.settle_layout();
-        self.adopt_animation_events();
+        self.send_animation_events();
+    }
+
+    // https://drafts.csswg.org/web-animations-1/#update-animations-and-send-events — the resolve that produced the events dispatches them in the same step, instead of a later task.
+    pub(crate) fn send_animation_events(&mut self) {
+        let events = {
+            let world = self.world.borrow();
+            match world.main_document_mut() {
+                Some(mut parsed) => parsed.document.base.take_pending_animation_events(),
+                None => Vec::new(),
+            }
+        };
+        if events.is_empty() {
+            return;
+        }
+        self.fire_js(|js| js.fire_animation_events(&events));
+        self.adopt_js_work();
     }
 
     // https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#run-the-animation-frame-callbacks
-    pub(crate) fn run_animation_frame_callbacks(&mut self) {
-        let timestamp = self.performance_now();
+    pub(crate) fn run_animation_frame_callbacks(&mut self, now: Instant) {
+        let timestamp = self.performance_now_at(now);
         self.fire_js(|js| js.run_animation_frame_callbacks(timestamp));
         self.for_each_isolated_realm(|js| js.run_animation_frame_callbacks(timestamp));
     }
 
-    // https://drafts.csswg.org/resize-observer/#html-event-loop
+    // https://html.spec.whatwg.org/multipage/webappapis.html#update-the-rendering — "Recalculate styles and update layout for doc" runs before each gather, so a callback's style change is laid out and gathered again before the update paints.
     pub(crate) fn gather_and_broadcast_active_resize_observations(&mut self) {
         self.observations_pending.set(false);
-        self.fire_js(crate::js::JsRealm::broadcast_resize_observations);
-        self.for_each_isolated_realm(crate::js::JsRealm::broadcast_resize_observations);
+        for _ in 0..RESIZE_OBSERVER_DEPTH_LIMIT {
+            let _passes = self.settle_layout();
+            let mut delivered =
+                self.fire_js_bool(crate::js::JsRealm::broadcast_resize_observations);
+            delivered |= self
+                .for_each_isolated_realm_bool(crate::js::JsRealm::broadcast_resize_observations);
+            if !delivered {
+                return;
+            }
+        }
+        // https://drafts.csswg.org/resize-observer-1/#deliver-resize-error — reaching the loop limit means the document still has observations the broadcast skipped.
+        self.fire_js(crate::js::JsRealm::fire_resize_loop_error);
+        self.for_each_isolated_realm(crate::js::JsRealm::fire_resize_loop_error);
     }
 
     // https://w3c.github.io/IntersectionObserver/#run-the-update-intersection-observations-steps
-    pub(crate) fn run_update_intersection_observations(&mut self) {
-        let timestamp = self.performance_now();
+    pub(crate) fn run_update_intersection_observations(&mut self, now: Instant) {
+        let timestamp = self.performance_now_at(now);
         self.fire_js(|js| js.update_intersection_observations(timestamp));
         self.for_each_isolated_realm(|js| js.update_intersection_observations(timestamp));
     }
@@ -104,5 +153,23 @@ impl Document {
         for realm in realms {
             self.fire_realm(realm, &operation);
         }
+    }
+
+    // https://drafts.csswg.org/resize-observer-1/#broadcast-resize-notifications-h — the isolated realms report their own deliveries, which keep the document's loop running.
+    fn for_each_isolated_realm_bool(
+        &mut self,
+        operation: impl Fn(&crate::js::JsRealm) -> Result<bool, crate::js::JsError>,
+    ) -> bool {
+        let realms: Vec<crate::task_queue::RealmId> = self.isolated_js.keys().copied().collect();
+        let mut delivered = false;
+        for realm in realms {
+            let result = self.isolated_js.get(&realm).map(|(_, js)| operation(js));
+            match result {
+                Some(Ok(any)) => delivered |= any,
+                Some(Err(_)) => self.record_event(crate::protocol::RendererEvent::ScriptFailed),
+                None => {}
+            }
+        }
+        delivered
     }
 }

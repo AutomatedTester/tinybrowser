@@ -217,6 +217,11 @@ impl EmbeddedRenderer {
     }
 
     #[must_use]
+    pub fn has_pending_images(&self) -> bool {
+        self.engine.has_pending_images()
+    }
+
+    #[must_use]
     pub fn has_active_workers(&self) -> bool {
         self.engine.has_active_workers()
     }
@@ -322,12 +327,6 @@ mod tests {
                 .expect("opacity"),
             "0"
         );
-        let before = renderer.eval("__log.join(',')").expect("log");
-        assert!(
-            !before.contains("animationend"),
-            "event before a pump: {before}"
-        );
-        renderer.drain_for(Duration::from_millis(10));
         let after = renderer.eval("__log.join(',')").expect("log");
         assert!(after.contains("animationstart"), "missing start: {after}");
         assert!(after.contains("animationend"), "missing end: {after}");

@@ -36,7 +36,7 @@ impl Engine {
         }
     }
 
-    // https://html.spec.whatwg.org/multipage/webappapis.html#update-the-rendering
+    // https://html.spec.whatwg.org/multipage/webappapis.html#update-the-rendering — "Let frameTimestamp be eventLoop's last render opportunity time"; every substep measures that one instant.
     pub(crate) fn update_rendering(&mut self) {
         let now = self.runtime.now();
         self.last_rendering = now;
@@ -66,7 +66,7 @@ impl Engine {
         // https://html.spec.whatwg.org/multipage/fullscreen.html#run-the-fullscreen-steps — no fullscreen element is exposed by this engine.
         for frame in &documents {
             if let Some(document) = self.frames.get_mut(frame) {
-                document.run_animation_frame_callbacks();
+                document.run_animation_frame_callbacks(now);
             }
         }
         for frame in &documents {
@@ -76,7 +76,7 @@ impl Engine {
         }
         for frame in &documents {
             if let Some(document) = self.frames.get_mut(frame) {
-                document.run_update_intersection_observations();
+                document.run_update_intersection_observations(now);
             }
         }
         // https://w3c.github.io/paint-timing/#mark-paint-timing — no paint timing entry type is exposed by this engine.
@@ -88,65 +88,41 @@ impl Engine {
         self.reconcile_frames();
     }
 
-    // https://html.spec.whatwg.org/multipage/webappapis.html#update-the-rendering — documents are ordered with a container before its children and siblings in the tree order of their containers.
+    // https://html.spec.whatwg.org/multipage/webappapis.html#update-the-rendering — a container document sorts before its children, and siblings sort in the shadow-including tree order of their containers. A document with no container (an auxiliary browsing context) may sort anywhere, so it starts its own tree.
     fn rendering_documents(&self) -> Vec<FrameId> {
-        let mut ordered: Vec<(Vec<usize>, FrameId)> = self
+        let tree = self.runtime.shared.lock();
+        let mut ordered = Vec::with_capacity(self.frames.len());
+        let mut pending: Vec<FrameId> = self
             .frames
             .keys()
-            .map(|frame| (self.document_position(*frame), *frame))
+            .copied()
+            .filter(|frame| tree.tree.parent(*frame).is_none())
+            .rev()
             .collect();
-        ordered.sort();
-        ordered.into_iter().map(|(_, frame)| frame).collect()
-    }
-
-    fn document_position(&self, frame: FrameId) -> Vec<usize> {
-        let mut position = Vec::new();
-        let mut current = frame;
-        loop {
-            let (parent, container) = {
-                let tree = self.runtime.shared.lock();
-                (tree.tree.parent(current), tree.tree.container(current))
-            };
-            let (Some(parent), Some(container)) = (parent, container) else {
-                break;
-            };
-            let index = self.container_index(parent, container);
-            position.push(index);
-            current = parent;
+        while let Some(frame) = pending.pop() {
+            ordered.push(frame);
+            pending.extend(
+                tree.tree
+                    .children(frame)
+                    .iter()
+                    .rev()
+                    .copied()
+                    .filter(|child| self.frames.contains_key(child)),
+            );
         }
-        position.reverse();
-        position
-    }
-
-    fn container_index(&self, parent: FrameId, container: crate::dom::tree::NodeId) -> usize {
-        let Some(document) = self.frames.get(&parent) else {
-            return 0;
-        };
-        let world = document.world();
-        let world = world.borrow();
-        let Some(parsed) = world.document(container) else {
-            return 0;
-        };
-        let base = &parsed.document.base;
-        let Some(node) = base.get_node(container.node) else {
-            return 0;
-        };
-        let Some(parent_node) = node.parent.and_then(|parent| base.get_node(parent)) else {
-            return 0;
-        };
-        parent_node
-            .children
-            .iter()
-            .position(|child| *child == container.node)
-            .unwrap_or(0)
+        debug_assert_eq!(
+            ordered.len(),
+            self.frames.len(),
+            "every document is reachable from a document with no container"
+        );
+        ordered
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::{Engine, FRAME_INTERVAL};
     use crate::protocol::{FrameId, Mount, ResponseHead, TabState};
-    use crate::test_services::{ManualClock, NullServices};
+    use crate::test_services::{ManualClock, NullServices, TickingClock};
     use std::sync::Arc;
     use std::time::Duration;
     use url::Url;
@@ -207,27 +183,39 @@ mod tests {
             .has_changes()
     }
 
-    // https://html.spec.whatwg.org/multipage/webappapis.html#update-the-rendering — "update animations and send events" comes before "run the animation frame callbacks", so a style change a callback makes is laid out by the next frame, not this one.
+    // https://html.spec.whatwg.org/multipage/webappapis.html#update-the-rendering — "update animations and send events" comes before "run the animation frame callbacks", so a transition a callback starts is created by the update's later resize observer layout and reported by the next update.
     #[test]
-    fn an_animation_frame_callback_style_change_waits_for_the_next_frame() {
+    fn a_transition_started_in_an_animation_frame_callback_waits_for_the_next_frame() {
         let (mut engine, clock) = clocked_engine();
-        mount(&mut engine, "<!doctype html><div id=box></div>");
+        mount(
+            &mut engine,
+            "<!doctype html><div id=box style='width:10px;transition:width 1s linear'></div>",
+        );
         let _ = engine.drain_ready();
         eval(
             &mut engine,
-            "requestAnimationFrame(() => { document.getElementById('box').style.width = '50px'; })",
+            "window.events = 0;\
+             const box = document.getElementById('box');\
+             box.addEventListener('transitionrun', () => { events += 1; });\
+             requestAnimationFrame(() => { box.style.width = '50px'; })",
         );
         clock.advance_ms(20);
         engine.update_rendering();
-        assert!(
-            document_changes(&engine),
-            "the animation update lays the frame out before the callbacks run, so a callback's style change must be left dirty for the next frame"
+        assert_eq!(
+            eval(&mut engine, "String(events)"),
+            "0",
+            "the update's animation step runs before the callbacks, so it cannot report a transition the callback has not created yet"
         );
-        clock.advance_ms(20);
-        engine.update_rendering();
         assert!(
             !document_changes(&engine),
-            "the next frame's layout consumes the callback's style change"
+            "the resize observer loop's style and layout pass consumes the callback's change in the same update"
+        );
+        clock.advance_ms(20);
+        engine.update_rendering();
+        assert_eq!(
+            eval(&mut engine, "String(events)"),
+            "1",
+            "the next update's animation step creates the transition and dispatches its event"
         );
     }
 
@@ -388,5 +376,143 @@ mod tests {
         clock.advance_ms(20);
         let _ = engine.drain_ready();
         assert_eq!(eval(&mut engine, "window.got"), "raf");
+    }
+
+    // https://drafts.csswg.org/web-animations-1/#update-animations-and-send-events — a transition created by the style change is reported by the next rendering update's "update animations and send events", before that update's animation frame callbacks.
+    #[test]
+    fn a_transition_event_dispatches_inside_the_rendering_update() {
+        let (mut engine, clock) = clocked_engine();
+        mount(
+            &mut engine,
+            "<!doctype html><div id=box style='width:10px;transition:width 1s linear'></div>",
+        );
+        let _ = engine.drain_ready();
+        eval(
+            &mut engine,
+            "window.order = [];\
+             const box = document.getElementById('box');\
+             box.addEventListener('transitionrun', () => order.push('transitionrun'));\
+             box.style.width = '100px';\
+             requestAnimationFrame(() => order.push('frame'))",
+        );
+        clock.advance_ms(20);
+        let _ = engine.drain_ready();
+        assert_eq!(
+            eval(&mut engine, "order.join()"),
+            "transitionrun,frame",
+            "the queued transition event is dispatched by the rendering update that creates it, before the same update's animation frame callbacks; queueing it as a later task would order the frame first"
+        );
+    }
+
+    // https://drafts.csswg.org/web-animations-1/#update-animations-and-send-events — a style resolve outside the rendering update can cancel the last transition and queue its event, so the event queue itself is pending rendering work.
+    #[test]
+    fn a_cancelled_transition_keeps_the_document_due_for_a_frame() {
+        let (mut engine, clock) = clocked_engine();
+        mount(
+            &mut engine,
+            "<!doctype html><div id=box style='width:10px;transition:width 1s linear'></div>",
+        );
+        let _ = engine.drain_ready();
+        eval(
+            &mut engine,
+            "window.cancels = 0; document.getElementById('box').style.width = '100px'",
+        );
+        clock.advance_ms(20);
+        let _ = engine.drain_ready();
+        eval(
+            &mut engine,
+            "const box = document.getElementById('box');\
+             box.addEventListener('transitioncancel', () => { cancels += 1; });\
+             box.style.display = 'none';\
+             getComputedStyle(box).width",
+        );
+        assert!(
+            engine.rendering_needed(),
+            "the forced resolve cancelled the transition and emptied its set, so only the queued transitioncancel can still report rendering work"
+        );
+        clock.advance_ms(20);
+        let _ = engine.drain_ready();
+        assert_eq!(
+            eval(&mut engine, "String(cancels)"),
+            "1",
+            "the frame the pending event scheduled dispatches it"
+        );
+    }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#update-the-rendering — the loop recalculates styles and layout before each gather, so a callback that resizes its own target is observed again in the same rendering update.
+    #[test]
+    fn a_resize_observer_callback_is_observed_again_after_its_style_change() {
+        let (mut engine, clock) = clocked_engine();
+        mount(
+            &mut engine,
+            "<!doctype html><div id=box style='width:10px;height:10px'></div>",
+        );
+        let _ = engine.drain_ready();
+        eval(
+            &mut engine,
+            "window.sizes = [];\
+             new ResizeObserver(entries => {\
+               const entry = entries[0];\
+               sizes.push(entry.contentRect.width);\
+               if (entry.contentRect.width < 20) { entry.target.style.width = '30px'; }\
+             }).observe(document.getElementById('box'))",
+        );
+        clock.advance_ms(20);
+        let _ = engine.drain_ready();
+        assert_eq!(
+            eval(&mut engine, "sizes.join()"),
+            "10,30",
+            "the loop gathers again after the callback's style change, so the new size is delivered by the same rendering update; stopping after one round reports only the first size"
+        );
+    }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#update-the-rendering — removing the document element leaves no tree, so the rendering step must consume its pending layout and let the frame loop idle.
+    #[test]
+    fn removing_the_document_element_ends_the_rendering_work() {
+        let (mut engine, clock) = clocked_engine();
+        mount(&mut engine, "<!doctype html><p>gone</p>");
+        let _ = engine.drain_ready();
+        eval(&mut engine, "document.documentElement.remove()");
+        clock.advance_ms(20);
+        let _ = engine.drain_ready();
+        assert!(
+            !engine.rendering_needed(),
+            "a document with no root element has no layout work left, so a demand-driven frame loop must not keep scheduling frames"
+        );
+        assert_eq!(engine.frame_deadline(), None, "the page must idle");
+    }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#update-the-rendering — "run the animation frame callbacks" and "run the update intersection observations steps" are passed the same "relative high resolution time", so one rendering update measures its clock once.
+    #[test]
+    fn one_frame_time_reaches_every_substep() {
+        let clock = Arc::new(TickingClock::new());
+        let services: Arc<dyn crate::BrowserServices> = Arc::new(NullServices::with_clock(
+            net::Clock::new(Arc::clone(&clock)),
+        ));
+        let mut engine = Engine::new(
+            services,
+            Arc::new(crate::js::Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+        );
+        mount(
+            &mut engine,
+            "<!doctype html><div id=target style='width:10px;height:10px'></div>",
+        );
+        let _ = engine.drain_ready();
+        eval(
+            &mut engine,
+            "window.times = {};\
+             new IntersectionObserver(entries => { times.intersection = entries[0].time; })\
+               .observe(document.getElementById('target'));\
+             requestAnimationFrame(time => { times.frame = time; })",
+        );
+        engine.update_rendering();
+        let frame = eval(&mut engine, "String(times.frame)");
+        let intersection = eval(&mut engine, "String(times.intersection)");
+        assert_eq!(
+            frame, intersection,
+            "a clock that advances on every read makes a per-substep performance.now() impossible to miss: the animation frame callback and the intersection observation must both measure the update's one frame time"
+        );
     }
 }

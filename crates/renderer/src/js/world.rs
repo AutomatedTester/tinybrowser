@@ -2251,13 +2251,12 @@ impl World {
 
     // https://w3c.github.io/hr-time/#dfn-current-high-resolution-time
     pub(crate) fn hr_now(&self) -> f64 {
-        let millis = self
-            .runtime
-            .clock
-            .monotonic()
-            .saturating_duration_since(self.hr_origin)
-            .as_secs_f64()
-            * 1000.0;
+        self.hr_time_at(self.runtime.clock.monotonic())
+    }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#update-the-rendering — every substep of one rendering update measures the same frame time, relative to this document's time origin.
+    pub(crate) fn hr_time_at(&self, now: Instant) -> f64 {
+        let millis = now.saturating_duration_since(self.hr_origin).as_secs_f64() * 1000.0;
         clamp_time(millis, self.time_resolution_micros())
     }
 

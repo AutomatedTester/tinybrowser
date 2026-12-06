@@ -1471,6 +1471,11 @@ impl Engine {
                 .with_workers(|workers| workers.values().any(WorkerHandle::has_pending_dials))
     }
 
+    #[must_use]
+    pub fn has_pending_images(&self) -> bool {
+        self.frames.values().any(Document::has_pending_images)
+    }
+
     pub fn receive_remote_window_message(&mut self, message: crate::protocol::PostedMessage) {
         if let Some(document) = self.frames.get_mut(&FrameId::MAIN) {
             document.push_remote_message(message);

@@ -26,7 +26,7 @@ use crate::protocol::{
 use self::dials::DialLedger;
 use self::load::{LoadDelay, LoadDelayGuard};
 use self::modules::{ModuleContinuation, ModuleFetches, ModuleJobId, ModuleRoot};
-use self::state::{CspState, RefreshState, ResponseStage, UiEventQueue};
+use self::state::{CspState, RefreshState, ResponseStage};
 
 mod csp;
 pub(crate) mod dial;
@@ -145,8 +145,6 @@ enum Task {
     ToggleEvent(crate::dom::tree::NodeId),
     // https://html.spec.whatwg.org/multipage/interactive-elements.html#the-dialog-element:close-event
     DialogClose(crate::dom::tree::NodeId),
-    // https://drafts.csswg.org/css-animations-1/#events
-    AnimationEvents,
     // https://html.spec.whatwg.org/multipage/webappapis.html#notify-about-rejected-promises
     RejectionTasks(crate::task_queue::RealmId),
     // https://html.spec.whatwg.org/multipage/parsing.html#the-end
@@ -550,8 +548,6 @@ pub(crate) struct Document {
     // https://drafts.csswg.org/resize-observer/#html-event-loop
     // https://w3c.github.io/IntersectionObserver/#run-the-update-intersection-observations-steps
     observations_pending: Rc<Cell<bool>>,
-    // https://drafts.csswg.org/css-animations-1/#events
-    ui_events: UiEventQueue,
     timers: crate::timers::TimerQueue<Option<(crate::task_queue::RealmId, PageTimerId)>>,
     dials: DialLedger,
     // https://html.spec.whatwg.org/multipage/images.html#update-the-image-data
@@ -844,7 +840,6 @@ impl Document {
             toggles,
             resize_pending: false,
             observations_pending,
-            ui_events: UiEventQueue::default(),
             timers: crate::timers::TimerQueue::default(),
             dials: DialLedger::new(Arc::clone(&runtime.stop), Arc::clone(&runtime.wake)),
             deferred_image_events: VecDeque::new(),
@@ -2344,6 +2339,21 @@ impl Document {
         }
     }
 
+    // https://drafts.csswg.org/resize-observer-1/#broadcast-resize-notifications-h — reports whether the operation delivered anything, so the caller can run another round.
+    fn fire_js_bool(
+        &mut self,
+        operation: impl FnOnce(&crate::js::JsRealm) -> Result<bool, crate::js::JsError>,
+    ) -> bool {
+        match self.js.as_ref().map(operation) {
+            Some(Ok(delivered)) => delivered,
+            Some(Err(_)) => {
+                self.record_event(RendererEvent::ScriptFailed);
+                false
+            }
+            None => false,
+        }
+    }
+
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-createIsolatedWorld
     fn fire_realm(
         &mut self,
@@ -3409,6 +3419,11 @@ impl Document {
         self.world.borrow().hr_now()
     }
 
+    // https://html.spec.whatwg.org/multipage/webappapis.html#update-the-rendering — a substep reads the rendering update's own frame time, not the clock again.
+    fn performance_now_at(&self, now: std::time::Instant) -> f64 {
+        self.world.borrow().hr_time_at(now)
+    }
+
     // https://w3c.github.io/hr-time/#dfn-time-origin
     pub(crate) fn begin_navigation(&mut self) {
         self.nav_start = Some(self.world.borrow().runtime.clock.monotonic());
@@ -3908,23 +3923,6 @@ impl Document {
             .is_some_and(|parsed| parsed.document.base.has_finishing_css_animations())
     }
 
-    // https://drafts.csswg.org/css-animations-1/#events
-    fn adopt_animation_events(&mut self) {
-        let events = {
-            let world = self.world.borrow();
-            match world.main_document_mut() {
-                Some(mut parsed) => parsed.document.base.take_pending_animation_events(),
-                None => Vec::new(),
-            }
-        };
-        if self.ui_events.push_animation(events) {
-            self.tasks.push(
-                crate::task_queue::TaskSource::DomManipulation,
-                Task::AnimationEvents,
-            );
-        }
-    }
-
     fn settle_layout(&mut self) -> Option<u32> {
         let passes = {
             let world = self.world.borrow();
@@ -3950,6 +3948,8 @@ impl Document {
         }
         #[cfg(not(test))]
         let _ = passes;
+        // https://drafts.csswg.org/web-animations-1/#update-animations-and-send-events — this resolve advances the animations for the document load, so the events it queues are dispatched before the load steps continue instead of waiting for the next rendering update.
+        self.send_animation_events();
         self.note_linked_stylesheets();
         self.drain_image_settlements();
         let settled: Vec<(u64, Vec<usize>, bool)> = {

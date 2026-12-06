@@ -64,37 +64,6 @@ impl RefreshState {
 }
 
 #[derive(Default)]
-pub(super) struct UiEventQueue {
-    animation: Vec<blitz_dom::animation_events::PendingAnimationEvent>,
-    animation_queued: bool,
-}
-
-impl UiEventQueue {
-    pub(super) fn push_animation(
-        &mut self,
-        events: Vec<blitz_dom::animation_events::PendingAnimationEvent>,
-    ) -> bool {
-        if events.is_empty() {
-            return false;
-        }
-        self.animation.extend(events);
-        if self.animation_queued {
-            false
-        } else {
-            self.animation_queued = true;
-            true
-        }
-    }
-
-    pub(super) fn take_animation(
-        &mut self,
-    ) -> Vec<blitz_dom::animation_events::PendingAnimationEvent> {
-        self.animation_queued = false;
-        std::mem::take(&mut self.animation)
-    }
-}
-
-#[derive(Default)]
 pub(super) struct CspState {
     pub(super) pending_events: VecDeque<(TaskSource, Task)>,
     pub(super) reporting_endpoints: Vec<(String, String)>,

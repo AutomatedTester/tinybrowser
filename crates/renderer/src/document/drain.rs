@@ -268,11 +268,6 @@ impl Document {
                 self.fire_js(|js| js.fire_dialog_close(node));
                 self.adopt_js_work();
             }
-            Task::AnimationEvents => {
-                let events = self.ui_events.take_animation();
-                self.fire_js(|js| js.fire_animation_events(&events));
-                self.adopt_js_work();
-            }
             Task::RejectionTasks(realm) => {
                 self.fire_realm(realm, |js| {
                     js.fire_rejection_tasks();

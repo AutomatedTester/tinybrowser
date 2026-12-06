@@ -1501,14 +1501,28 @@ impl JsRealm {
         })
     }
 
-    // https://drafts.csswg.org/resize-observer/#broadcast-active-resize-observations
-    pub(crate) fn broadcast_resize_observations(&self) -> Result<(), JsError> {
+    // https://drafts.csswg.org/resize-observer-1/#broadcast-resize-notifications-h
+    pub(crate) fn broadcast_resize_observations(&self) -> Result<bool, JsError> {
         self.with_budget(None, MicrotaskCheckpoint::Perform, || {
             self.context.with(|ctx| {
                 let host = bridge::object(&ctx)?;
                 let Some(func) =
                     host.get::<_, Option<Function>>("__tbBroadcastResizeObservations")?
                 else {
+                    return Ok(false);
+                };
+                let delivered = func.call::<_, bool>(())?;
+                Ok(delivered)
+            })
+        })
+    }
+
+    // https://drafts.csswg.org/resize-observer-1/#deliver-resize-error
+    pub(crate) fn fire_resize_loop_error(&self) -> Result<(), JsError> {
+        self.with_budget(None, MicrotaskCheckpoint::Perform, || {
+            self.context.with(|ctx| {
+                let host = bridge::object(&ctx)?;
+                let Some(func) = host.get::<_, Option<Function>>("__tbResizeLoopError")? else {
                     return Ok(());
                 };
                 func.call::<_, ()>(())?;
