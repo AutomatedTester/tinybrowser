@@ -699,6 +699,7 @@ fn fetch_inner(
         Initiator {
             origin: &initiator,
             space: net::AddressSpace::Local,
+            redirect: None,
         },
         Instant::now() + DIAL_DEADLINE,
         &sheets,
@@ -712,7 +713,7 @@ fn fetch_inner(
         } => (stored, validators),
     };
     validators.apply(&mut outbound)?;
-    let blocked_redirect = watch_redirects(request, &initiator, &mut outbound);
+    let blocked_redirect = watch_redirects(request, &initiator, &mut outbound, None);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

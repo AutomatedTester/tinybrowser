@@ -12,25 +12,35 @@ fn document_url(origin: &url::Origin) -> Url {
 }
 
 // https://w3c.github.io/webappsec-csp/#should-request-be-blocked-by-content-security-policy
+// https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks
 pub fn watch_redirects(
     request: &DialRequest,
     initiator: &url::Origin,
     outbound: &mut Request,
+    redirect: Option<&net::RequestRedirectGate>,
 ) -> Arc<Mutex<Option<Url>>> {
     let blocked = Arc::new(Mutex::new(None));
-    if let Some(csp) = request.csp.clone() {
-        let document_url = document_url(initiator);
-        let blocked = Arc::clone(&blocked);
-        outbound.on_redirect = Some(Arc::new(move |next, redirects| {
-            if csp.allows(&document_url, next, redirects) {
-                return true;
-            }
-            *blocked
+    let csp = request.csp.clone();
+    let redirect = redirect.cloned();
+    if csp.is_none() && redirect.is_none() {
+        return blocked;
+    }
+    let document_url = document_url(initiator);
+    let csp_blocked = Arc::clone(&blocked);
+    outbound.on_redirect = Some(Arc::new(move |next, redirects| {
+        if let Some(csp) = &csp
+            && !csp.allows(&document_url, next, redirects)
+        {
+            *csp_blocked
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(next.clone());
-            false
-        }));
-    }
+            return false;
+        }
+        match redirect.as_ref() {
+            Some(gate) => Arc::as_ref(gate)(next, redirects),
+            None => true,
+        }
+    }));
     blocked
 }
 
@@ -213,6 +223,8 @@ impl DialHead {
 pub struct Initiator<'a> {
     pub origin: &'a url::Origin,
     pub space: net::AddressSpace,
+    // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks
+    pub redirect: Option<&'a net::RequestRedirectGate>,
 }
 
 pub fn outbound_request<S: BuildHasher>(

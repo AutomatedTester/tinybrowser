@@ -30,6 +30,22 @@ struct FrameEntry {
     space: Option<net::AddressSpace>,
 }
 
+// https://wicg.github.io/private-network-access/#integration-with-html
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MainSpace {
+    Inherit,
+    Set(net::AddressSpace),
+}
+
+impl MainSpace {
+    pub(crate) fn resolve(self, inherited: net::AddressSpace) -> net::AddressSpace {
+        match self {
+            Self::Inherit => inherited,
+            Self::Set(space) => space,
+        }
+    }
+}
+
 // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-origin
 // https://wicg.github.io/private-network-access/#integration-with-html
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -39,6 +55,17 @@ pub(crate) struct MainDocument {
 }
 
 impl MainDocument {
+    pub(crate) fn new(url: &Url, space: MainSpace, previous: &Self) -> Self {
+        Self {
+            origin: if url.scheme() == "about" {
+                previous.origin.clone()
+            } else {
+                Some(url.origin())
+            },
+            space: space.resolve(previous.space),
+        }
+    }
+
     pub(crate) fn space(&self) -> net::AddressSpace {
         self.space
     }
@@ -55,26 +82,14 @@ pub(crate) struct FrameTree {
 }
 
 impl FrameTree {
-    pub(crate) fn set_main_origin(&mut self, origin: url::Origin) {
-        self.main.origin = Some(origin);
-    }
-
     pub(crate) fn set_main_url(&mut self, url: String) {
         self.main_url = url;
     }
 
-    // https://wicg.github.io/private-network-access/#integration-with-html
-    pub(crate) fn set_main_address_space(&mut self, space: net::AddressSpace) {
-        self.main.space = space;
-    }
-
     // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-origin
     // https://wicg.github.io/private-network-access/#integration-with-html
-    pub(crate) fn commit_main_document(&mut self, url: &Url, space: net::AddressSpace) {
-        if url.scheme() != "about" {
-            self.main.origin = Some(url.origin());
-        }
-        self.main.space = space;
+    pub(crate) fn commit_main_document(&mut self, url: &Url, space: MainSpace) {
+        self.main = MainDocument::new(url, space, &self.main);
     }
 
     pub(crate) fn main_document(&self) -> MainDocument {
@@ -341,5 +356,49 @@ impl FrameTree {
                 .values()
                 .filter_map(|entry| entry.site.as_ref())
                 .any(|site| site.allows_message_origin(claim))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FrameId, FrameTree, MainSpace};
+    use url::Url;
+
+    // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-origin
+    // https://wicg.github.io/private-network-access/#integration-with-html
+    #[test]
+    fn a_main_document_stamp_inherits_or_replaces_the_space() {
+        let mut tree = FrameTree::default();
+        let local = Url::parse("http://intranet.test/").expect("url");
+        tree.commit_main_document(&local, MainSpace::Set(net::AddressSpace::Local));
+        assert_eq!(
+            tree.address_space(FrameId::MAIN),
+            Some(net::AddressSpace::Local)
+        );
+
+        let about = Url::parse("about:blank").expect("url");
+        tree.commit_main_document(&about, MainSpace::Inherit);
+        assert_eq!(
+            tree.address_space(FrameId::MAIN),
+            Some(net::AddressSpace::Local),
+            "about:blank keeps the committed space"
+        );
+        assert_eq!(
+            tree.address_space_for(&local.origin()),
+            net::AddressSpace::Local,
+            "about:blank keeps the committed origin"
+        );
+
+        let public = Url::parse("https://public.example/").expect("url");
+        tree.commit_main_document(&public, MainSpace::Set(net::AddressSpace::Public));
+        assert_eq!(
+            tree.address_space(FrameId::MAIN),
+            Some(net::AddressSpace::Public)
+        );
+        assert_eq!(
+            tree.address_space_for(&public.origin()),
+            net::AddressSpace::Public,
+            "a new document replaces the origin and the space together"
+        );
     }
 }

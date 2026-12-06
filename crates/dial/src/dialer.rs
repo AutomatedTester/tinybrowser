@@ -159,14 +159,7 @@ impl Dialer {
             sent.push(("cookie".to_owned(), cookie));
         }
         let result = match self
-            .fetch_head(
-                request,
-                &sent,
-                initiator.origin,
-                partition,
-                outbound,
-                admission,
-            )
+            .fetch_head(request, &sent, initiator, partition, outbound, admission)
             .await?
         {
             HeadResult::Done(outcome) => {
@@ -226,18 +219,22 @@ impl Dialer {
         &self,
         request: &DialRequest,
         sent: &[(String, String)],
-        initiator: &url::Origin,
+        initiator: Initiator<'_>,
         partition: u64,
         outbound: Request,
         admission: &A,
     ) -> Result<HeadResult<A::Permit>, DialFailure> {
         // https://www.rfc-editor.org/rfc/rfc9111#section-4.1
-        let (stored, validators) = match self.cache.read(request, sent, initiator, partition)? {
-            CacheDecision::Hit(hit) => return Ok(HeadResult::Done(Box::new(hit))),
-            CacheDecision::Miss {
-                stored, validators, ..
-            } => (stored, validators),
-        };
+        let (stored, validators) =
+            match self
+                .cache
+                .read(request, sent, initiator.origin, partition)?
+            {
+                CacheDecision::Hit(hit) => return Ok(HeadResult::Done(Box::new(hit))),
+                CacheDecision::Miss {
+                    stored, validators, ..
+                } => (stored, validators),
+            };
         self.send_head(
             request,
             initiator,
@@ -252,7 +249,7 @@ impl Dialer {
     async fn send_head<A: Admission>(
         &self,
         request: &DialRequest,
-        initiator: &url::Origin,
+        initiator: Initiator<'_>,
         stored: Option<&DialOutcome>,
         validators: &Validators,
         mut outbound: Request,
@@ -261,7 +258,8 @@ impl Dialer {
         let deadline = Instant::now() + crate::budget(request);
         let permit = admission.acquire(deadline).await?;
         validators.apply(&mut outbound)?;
-        let blocked_redirect = watch_redirects(request, initiator, &mut outbound);
+        let blocked_redirect =
+            watch_redirects(request, initiator.origin, &mut outbound, initiator.redirect);
         let response = match self.agent.send(outbound).await {
             Ok(response) => response,
             Err(error) => {
@@ -540,6 +538,7 @@ mod tests {
         let initiator = Initiator {
             origin: &origin,
             space: net::AddressSpace::Public,
+            redirect: None,
         };
         let request = test_request(
             "https://page.test/data",
@@ -623,6 +622,7 @@ mod tests {
         let initiator = Initiator {
             origin: &origin,
             space: net::AddressSpace::Public,
+            redirect: None,
         };
         let overrides = net::RequestOverrides {
             identity: None,
@@ -739,6 +739,7 @@ mod tests {
             Initiator {
                 origin: &rp_origin,
                 space: net::AddressSpace::Public,
+                redirect: None,
             },
             Instant::now(),
             &HashMap::new(),
@@ -763,6 +764,7 @@ mod tests {
             Initiator {
                 origin: &rp_origin,
                 space: net::AddressSpace::Public,
+                redirect: None,
             },
             Instant::now(),
             &HashMap::new(),

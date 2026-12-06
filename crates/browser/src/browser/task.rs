@@ -54,7 +54,7 @@ pub(crate) struct TabRegistry {
 }
 
 impl TabRegistry {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             records: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -237,25 +237,8 @@ impl TabRegistry {
         }
     }
 
-    pub(crate) fn set_main_origin(&self, tab: TabId, origin: url::Origin) {
-        self.lock()
-            .entry(tab)
-            .or_default()
-            .frames
-            .set_main_origin(origin);
-    }
-
     pub(crate) fn set_main_url(&self, tab: TabId, url: String) {
         self.lock().entry(tab).or_default().frames.set_main_url(url);
-    }
-
-    // https://wicg.github.io/private-network-access/#integration-with-html
-    pub(crate) fn set_main_address_space(&self, tab: TabId, space: net::AddressSpace) {
-        self.lock()
-            .entry(tab)
-            .or_default()
-            .frames
-            .set_main_address_space(space);
     }
 
     #[cfg(test)]
@@ -273,7 +256,7 @@ impl TabRegistry {
         &self,
         tab: TabId,
         url: &url::Url,
-        space: net::AddressSpace,
+        space: crate::frames::MainSpace,
     ) {
         self.lock()
             .entry(tab)
@@ -662,7 +645,11 @@ impl BrowserTask {
         self.tabs.set_sandbox(id, tab.popup_sandbox);
         self.tabs.set_time_zone(id, tab.time_zone.clone());
         // https://wicg.github.io/private-network-access/#integration-with-html
-        self.tabs.set_main_address_space(id, tab.initial_space);
+        self.tabs.commit_main_document(
+            id,
+            &net::about_blank(),
+            crate::frames::MainSpace::Set(tab.initial_space),
+        );
         if let (Some(opener), Some(frame)) = (tab.opener, tab.opener_frame) {
             self.tabs.set_opener(id, opener, frame);
         }
@@ -1142,8 +1129,11 @@ mod tests {
         let tab = TabId::new(1);
         tabs.add_fixture(tab);
         let page = url::Url::parse("https://public.example/").expect("url");
-        tabs.set_main_origin(tab, page.origin());
-        tabs.set_main_address_space(tab, net::AddressSpace::Public);
+        tabs.commit_main_document(
+            tab,
+            &page,
+            crate::frames::MainSpace::Set(net::AddressSpace::Public),
+        );
 
         assert_eq!(
             crate::link::dial_initiator_space(&tabs, tab, &page.origin()),
@@ -1151,7 +1141,11 @@ mod tests {
             "a public document cannot be dialed as local, whatever the request claims"
         );
 
-        tabs.set_main_address_space(tab, net::AddressSpace::Local);
+        tabs.commit_main_document(
+            tab,
+            &page,
+            crate::frames::MainSpace::Set(net::AddressSpace::Local),
+        );
         assert_eq!(
             crate::link::dial_initiator_space(&tabs, tab, &page.origin()),
             net::AddressSpace::Local,
@@ -1166,13 +1160,19 @@ mod tests {
         let tab = TabId::new(1);
         tabs.add_fixture(tab);
         let previous = url::Url::parse("http://intranet.test/").expect("url");
-        tabs.set_main_origin(tab, previous.origin());
-        tabs.set_main_address_space(tab, net::AddressSpace::Local);
+        tabs.commit_main_document(
+            tab,
+            &previous,
+            crate::frames::MainSpace::Set(net::AddressSpace::Local),
+        );
         let committed = tabs.main_document(tab);
 
         let rejected = url::Url::parse("https://public.example/").expect("url");
-        tabs.set_main_origin(tab, rejected.origin());
-        tabs.set_main_address_space(tab, net::AddressSpace::Public);
+        tabs.commit_main_document(
+            tab,
+            &rejected,
+            crate::frames::MainSpace::Set(net::AddressSpace::Public),
+        );
         assert_eq!(
             crate::link::dial_initiator_space(&tabs, tab, &rejected.origin()),
             net::AddressSpace::Public
@@ -1198,8 +1198,11 @@ mod tests {
         let tab = TabId::new(1);
         tabs.add_fixture(tab);
         let local = url::Url::parse("http://intranet.test/").expect("url");
-        tabs.set_main_origin(tab, local.origin());
-        tabs.set_main_address_space(tab, net::AddressSpace::Local);
+        tabs.commit_main_document(
+            tab,
+            &local,
+            crate::frames::MainSpace::Set(net::AddressSpace::Local),
+        );
 
         let frame = renderer::FrameId::new(2);
         assert!(tabs.register_frame(
