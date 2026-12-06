@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use browser::{FrameId, TabError, TabEvent, TabHandle};
+use browser::{FrameId, SameDocumentKind, TabError, TabEvent, TabHandle};
 use tokio::sync::mpsc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,7 +56,11 @@ pub(crate) async fn wait_fragment(
     let deadline = Instant::now() + timeout;
     loop {
         match rt::timeout_at(deadline, rx.recv()).await {
-            Ok(Some(TabEvent::SameDocumentNavigation { frame: ready, url })) if ready == frame => {
+            Ok(Some(TabEvent::SameDocumentNavigation {
+                frame: ready,
+                url,
+                kind: SameDocumentKind::Fragment,
+            })) if ready == frame => {
                 return Ok(url);
             }
             Ok(Some(TabEvent::NavigationFailed(_))) if frame == FrameId::MAIN => {
@@ -113,6 +117,7 @@ mod tests {
         TabEvent::SameDocumentNavigation {
             frame,
             url: "https://example.test/page#fragment".to_owned(),
+            kind: SameDocumentKind::Fragment,
         }
     }
 

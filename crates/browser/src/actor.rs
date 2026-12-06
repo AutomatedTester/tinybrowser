@@ -63,6 +63,17 @@ pub enum NavigationFailure {
     Failed,
 }
 
+// What moved a navigable to another entry of the same document.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SameDocumentKind {
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-to-a-fragment
+    Fragment,
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#url-and-history-update-steps
+    HistoryUpdate,
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#update-document-for-history-step-application
+    Traversal,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum TabEvent {
     Navigated,
@@ -70,6 +81,7 @@ pub enum TabEvent {
     SameDocumentNavigation {
         frame: FrameId,
         url: String,
+        kind: SameDocumentKind,
     },
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation
     NavigationStarted {
@@ -2305,8 +2317,14 @@ impl Tab {
                 url,
                 state,
                 handling,
+                fragment,
             } => {
-                self.apply_history_update(frame, url, state.as_deref(), *handling)
+                let kind = if *fragment {
+                    SameDocumentKind::Fragment
+                } else {
+                    SameDocumentKind::HistoryUpdate
+                };
+                self.apply_history_update(frame, url, state.as_deref(), *handling, kind)
                     .await;
             }
             BrowserEvent::HistoryTraversal { delta } => {
@@ -2559,19 +2577,15 @@ impl Tab {
         url: &str,
         state: Option<&str>,
         handling: renderer::HistoryHandling,
+        kind: SameDocumentKind,
     ) {
         let Ok(url) = Url::parse(url) else {
             return;
         };
-        let expected = if frame == FrameId::MAIN {
-            Some(self.document_url.origin())
-        } else {
-            self.history
-                .active_entry(frame)
-                .and_then(|entry| self.history.entry_url(entry))
-                .map(Url::origin)
-        };
-        if expected.is_none_or(|origin| url.origin() != origin) {
+        if self
+            .frame_origin(frame)
+            .is_none_or(|origin| url.origin() != origin)
+        {
             return;
         }
         let Some(navigable) = NavigableUrl::from_url(url.clone()).ok() else {
@@ -2595,9 +2609,29 @@ impl Tab {
         self.record_event(TabEvent::SameDocumentNavigation {
             frame,
             url: url.to_string(),
+            kind,
         })
         .await;
         self.sync_histories().await;
+    }
+
+    // https://html.spec.whatwg.org/multipage/document-sequences.html#determining-the-origin
+    // An about:blank or about:srcdoc child document takes its origin from its parent.
+    fn frame_origin(&self, frame: FrameId) -> Option<url::Origin> {
+        let mut frame = frame;
+        loop {
+            if frame == FrameId::MAIN {
+                return Some(self.document_url.origin());
+            }
+            let url = self
+                .history
+                .active_entry(frame)
+                .and_then(|entry| self.history.entry_url(entry))?;
+            if !(url.scheme() == "about" && matches!(url.path(), "blank" | "srcdoc")) {
+                return Some(url.origin());
+            }
+            frame = self.tabs.frame_parent(self.id, frame)?;
+        }
     }
 
     async fn sync_histories(&mut self) {
@@ -2707,6 +2741,7 @@ impl Tab {
                     self.record_event(TabEvent::SameDocumentNavigation {
                         frame: FrameId::MAIN,
                         url: url.to_string(),
+                        kind: SameDocumentKind::Traversal,
                     })
                     .await;
                 }

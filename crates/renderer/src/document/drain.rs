@@ -425,6 +425,7 @@ impl Document {
             url,
             state: Some(state),
             handling,
+            fragment: false,
         }));
     }
 

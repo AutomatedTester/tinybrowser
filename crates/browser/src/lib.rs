@@ -31,8 +31,8 @@ use std::time::Duration;
 pub(crate) const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub use actor::{
-    ExecuteScriptOptions, GotoOutcome, NavigationFailure, RunUntilJsTrueOptions, TabEvent,
-    TabHandle, TabId,
+    ExecuteScriptOptions, GotoOutcome, NavigationFailure, RunUntilJsTrueOptions, SameDocumentKind,
+    TabEvent, TabHandle, TabId,
 };
 pub use automation::{AutomationSession, AutomationSessionId};
 pub use browser::{
