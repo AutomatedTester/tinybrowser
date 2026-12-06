@@ -4118,6 +4118,84 @@ mod messaging_tests {
         );
     }
 
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#url-and-history-update-steps
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-to-a-fragment
+    // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-open-steps
+    #[test]
+    fn history_updates_say_whether_they_navigated_to_a_fragment() {
+        let mut engine = engine();
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &mount(
+                    "https://example.test/page",
+                    "<!doctype html><iframe></iframe>",
+                ),
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        let _events = engine.take_browser_events().expect("events");
+        let child = engine
+            .frames
+            .keys()
+            .copied()
+            .find(|frame| *frame != FrameId::MAIN)
+            .expect("child frame");
+        engine
+            .eval_in(
+                FrameId::MAIN,
+                "history.pushState({}, '', '/pushed');\
+                 history.replaceState({}, '', '/replaced');\
+                 location.hash = 'frag';\
+                 document.querySelector('iframe').contentDocument.open();",
+            )
+            .expect("script");
+        let _ready = engine.drain_ready();
+        let events = engine.take_browser_events().expect("events");
+        let updates: Vec<(FrameId, &str, crate::protocol::HistoryHandling, bool)> = events
+            .iter()
+            .filter_map(|(frame, event)| match event {
+                crate::protocol::BrowserEvent::HistoryUpdated {
+                    url,
+                    handling,
+                    fragment,
+                    ..
+                } => Some((*frame, url.as_str(), *handling, *fragment)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            updates,
+            vec![
+                (
+                    FrameId::MAIN,
+                    "https://example.test/pushed",
+                    crate::protocol::HistoryHandling::Push,
+                    false
+                ),
+                (
+                    FrameId::MAIN,
+                    "https://example.test/replaced",
+                    crate::protocol::HistoryHandling::Replace,
+                    false
+                ),
+                (
+                    FrameId::MAIN,
+                    "https://example.test/replaced#frag",
+                    crate::protocol::HistoryHandling::Push,
+                    true
+                ),
+                (
+                    child,
+                    "https://example.test/replaced",
+                    crate::protocol::HistoryHandling::Replace,
+                    false
+                ),
+            ],
+            "only the fragment navigation is marked as one, and document.open takes the entry URL without its fragment"
+        );
+    }
+
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-history-back
     #[test]
     fn a_child_push_state_precedes_the_back_it_queues() {

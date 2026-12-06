@@ -1577,6 +1577,7 @@ impl Document {
             url: url.clone(),
             state: None,
             handling,
+            fragment: true,
         }));
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#fire-a-hashchange-event
         self.tasks.push(

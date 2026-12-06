@@ -274,10 +274,13 @@ pub enum BrowserEvent {
     },
     // https://html.spec.whatwg.org/multipage/history.html#joint-session-history
     FrameRemoved,
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#url-and-history-update-steps
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-to-a-fragment
     HistoryUpdated {
         url: String,
         state: Option<String>,
         handling: HistoryHandling,
+        fragment: bool,
     },
     HistoryTraversal {
         delta: i32,
