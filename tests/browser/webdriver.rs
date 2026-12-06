@@ -878,6 +878,53 @@ fn cookie_roundtrip() {
     assert_eq!(remaining["value"], json!([]));
 }
 
+// https://w3c.github.io/webdriver/#dfn-associated-cookies
+#[test]
+fn cookie_commands_use_the_current_frame_document() {
+    let parent = ok(
+        "text/html; charset=utf-8",
+        b"<!doctype html><iframe src=\"/two/\"></iframe>",
+    );
+    let child = ok(
+        "text/html; charset=utf-8",
+        b"<!doctype html><title>child</title>",
+    );
+    let server = TestServer::start(vec![("/one/", parent), ("/two/", child)], None);
+    let port = server.address().port();
+    let (addr, _fixture) = start(Vec::new());
+    let id = create_session(&addr);
+    navigate(&addr, &id, &format!("http://127.0.0.1:{port}/one/"));
+    let cookies = |method: &str| request(&addr, method, &format!("/session/{id}/cookie"), None);
+    let switch = |path: &str, body: &str| {
+        let switched = request(&addr, "POST", &format!("/session/{id}/{path}"), Some(body));
+        assert_eq!(switched["value"], Value::Null, "{switched}");
+    };
+
+    switch("frame", r#"{"id":0}"#);
+    let added = request(
+        &addr,
+        "POST",
+        &format!("/session/{id}/cookie"),
+        Some(r#"{"cookie":{"name":"p","value":"1","path":"/two"}}"#),
+    );
+    assert_eq!(added["value"], Value::Null, "{added}");
+    let in_frame = cookies("GET");
+    assert_eq!(in_frame["value"][0]["name"], json!("p"), "{in_frame}");
+
+    switch("frame/parent", "{}");
+    assert_eq!(cookies("GET")["value"], json!([]));
+    assert_eq!(cookies("DELETE")["value"], Value::Null);
+    switch("frame", r#"{"id":0}"#);
+    assert_eq!(
+        cookies("GET")["value"].as_array().map(Vec::len),
+        Some(1),
+        "a delete from /one/ must not reach the /two cookie"
+    );
+
+    assert_eq!(cookies("DELETE")["value"], Value::Null);
+    assert_eq!(cookies("GET")["value"], json!([]));
+}
+
 #[test]
 fn window_rect_roundtrip() {
     let (addr, _fixture) = start(Vec::new());

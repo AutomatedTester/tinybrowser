@@ -452,18 +452,23 @@ impl PreflightGrant {
         headers: &HeaderMap,
         origin: &str,
         credentials_include: bool,
+        method: &Method,
+        unsafe_names: &[String],
     ) -> Option<Self> {
         if !(200..=299).contains(&status) || !cors_check(headers, origin, credentials_include) {
             return None;
         }
         let methods = list_methods(headers, "access-control-allow-methods")?;
         let header_names = list_header_names(headers, "access-control-allow-headers")?;
-        Some(Self {
+        let grant = Self {
             methods,
             headers: header_names,
             // https://fetch.spec.whatwg.org/#cors-preflight-fetch
             max_age: parse_max_age(headers).min(PreflightCache::MAX_AGE_CAP_SECS),
-        })
+        };
+        grant
+            .allows(credentials_include, method, unsafe_names)
+            .then_some(grant)
     }
 
     // https://fetch.spec.whatwg.org/#cors-preflight-fetch
@@ -684,8 +689,15 @@ mod tests {
         method: &Method,
         unsafe_names: &[String],
     ) -> bool {
-        PreflightGrant::parse(status, headers, origin, credentials_include)
-            .is_some_and(|grant| grant.allows(credentials_include, method, unsafe_names))
+        PreflightGrant::parse(
+            status,
+            headers,
+            origin,
+            credentials_include,
+            method,
+            unsafe_names,
+        )
+        .is_some()
     }
 
     fn allows(
@@ -713,7 +725,7 @@ mod tests {
         response: &HeaderMap,
         now: Instant,
     ) {
-        let grant = PreflightGrant::parse(200, response, origin, credentials)
+        let grant = PreflightGrant::parse(200, response, origin, credentials, &Method::PUT, &[])
             .expect("a successful preflight");
         cache.store(
             PreflightKey::new(None, origin, url, credentials),
@@ -1314,8 +1326,9 @@ mod tests {
             ("Access-Control-Allow-Methods", "PUT"),
             ("Access-Control-Max-Age", "60"),
         ]);
-        let grant = PreflightGrant::parse(200, &response, "https://a.test", false)
-            .expect("a successful preflight");
+        let grant =
+            PreflightGrant::parse(200, &response, "https://a.test", false, &Method::PUT, &[])
+                .expect("a successful preflight");
         cache.store(
             PreflightKey::new(
                 Some("https://top.test"),
@@ -1372,17 +1385,27 @@ mod tests {
         let url = "https://b.test/api";
         cache.store(
             PreflightKey::new(None, "https://a.test", url, false),
-            PreflightGrant::parse(200, &open, "https://a.test", false).expect("preflight"),
+            PreflightGrant::parse(200, &open, "https://a.test", false, &Method::PUT, &[])
+                .expect("preflight"),
             now,
         );
         cache.store(
             PreflightKey::new(None, "https://a.test", url, true),
-            PreflightGrant::parse(200, &credentialed, "https://a.test", true).expect("preflight"),
+            PreflightGrant::parse(
+                200,
+                &credentialed,
+                "https://a.test",
+                true,
+                &Method::PUT,
+                &[],
+            )
+            .expect("preflight"),
             now,
         );
         cache.store(
             PreflightKey::new(None, "https://a.test", "https://b.test/other", false),
-            PreflightGrant::parse(200, &open, "https://a.test", false).expect("preflight"),
+            PreflightGrant::parse(200, &open, "https://a.test", false, &Method::PUT, &[])
+                .expect("preflight"),
             now,
         );
         cache.clear(&PreflightKey::new(None, "https://a.test", url, false));
