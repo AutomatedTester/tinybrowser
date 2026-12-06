@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use browser::{
     AutomationSession, BrowserHandle, ExecuteScriptOptions, FrameInfo, ImportedHistoryEntry,
-    TabEvent, TabHandle,
+    NavigableUrl, TabEvent, TabHandle,
 };
 use renderer::{FrameId, HistoryHandling, RemoteValue, ScriptSource};
 
@@ -629,18 +629,18 @@ impl GuestTab for Tab {
     fn import_tab_state(&self, state: WitTabState) -> Result<(), String> {
         self.ensure_open()?;
         if !state.url.is_empty() {
-            url::Url::parse(&state.url).map_err(|_| format!("invalid url: {}", state.url))?;
+            NavigableUrl::parse(&state.url).ok_or_else(|| format!("invalid url: {}", state.url))?;
         }
         let mut entries: Vec<ImportedHistoryEntry> = Vec::with_capacity(state.history.len());
         for entry in state.history {
             let entry = match entry {
                 WitHistoryEntry::Remote(url) => ImportedHistoryEntry::Remote {
-                    url: url::Url::parse(&url)
-                        .map_err(|_| format!("invalid history url: {url}"))?,
+                    url: NavigableUrl::parse(&url)
+                        .ok_or_else(|| format!("invalid history url: {url}"))?,
                 },
                 WitHistoryEntry::Local((url, html)) => ImportedHistoryEntry::Local {
-                    url: url::Url::parse(&url)
-                        .map_err(|_| format!("invalid history url: {url}"))?,
+                    url: NavigableUrl::parse(&url)
+                        .ok_or_else(|| format!("invalid history url: {url}"))?,
                     html,
                 },
             };
@@ -656,8 +656,8 @@ impl GuestTab for Tab {
                 return Err("tab state has no url and no history".to_owned());
             }
             entries.push(ImportedHistoryEntry::Remote {
-                url: url::Url::parse(&state.url)
-                    .map_err(|_| format!("invalid url: {}", state.url))?,
+                url: NavigableUrl::parse(&state.url)
+                    .ok_or_else(|| format!("invalid url: {}", state.url))?,
             });
             0
         } else {
