@@ -2295,6 +2295,22 @@ impl Engine {
         }
     }
 
+    // https://github.com/privacycg/CHIPS#computing-the-cookie-partition-key
+    fn navigation_partition_key(
+        &self,
+        initiator: FrameId,
+        url: &Url,
+        top_level: bool,
+    ) -> Option<String> {
+        if top_level {
+            net::site_for_origin(&url.origin()).map(|site| site.to_string())
+        } else {
+            self.frames
+                .get(&initiator)
+                .and_then(|document| document.world().borrow().partition_key())
+        }
+    }
+
     // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#process-the-iframe-attributes
     fn load_frame_url(
         &mut self,
@@ -2374,13 +2390,8 @@ impl Engine {
                     .frames
                     .get(&initiator)
                     .map(|document| document.world().borrow().doc().policy.cross_origin_isolated);
-                let partition_key = if top_level_navigation {
-                    net::site_for_origin(&url.origin()).map(|site| site.to_string())
-                } else {
-                    self.frames
-                        .get(&initiator)
-                        .and_then(|document| document.world().borrow().partition_key())
-                };
+                let partition_key =
+                    self.navigation_partition_key(initiator, url, top_level_navigation);
                 if let Some(document) = self.frames.get_mut(&child) {
                     document.set_creator_secure_context(creator_secure);
                     document.set_creator_cross_origin_isolated(creator_isolated);
@@ -2391,6 +2402,11 @@ impl Engine {
                     );
                     request.frame = Some(child);
                     request.partition_key = partition_key;
+                    if top_level_navigation {
+                        request.destination = net::Destination::Document {
+                            user_activated: navigation.user_activated,
+                        };
+                    }
                     request.referrer = referrer;
                     request.method.clone_from(&navigation.method);
                     request.body.clone_from(&navigation.body);
@@ -2434,6 +2450,7 @@ impl Engine {
         };
         let world = document.world();
         let world = world.borrow();
+        let user_activated = world.user_activation_active();
         let doc = world.doc();
         let source = crate::protocol::NavigationSource {
             origin: crate::protocol::SerializedOrigin::from(&doc.origin),
@@ -2441,6 +2458,7 @@ impl Engine {
             referrer_policy,
             frame: initiator,
             secure_context: doc.policy.secure_context,
+            user_activated,
         };
         self.runtime.services.navigate_top_level(url, &source)
     }
