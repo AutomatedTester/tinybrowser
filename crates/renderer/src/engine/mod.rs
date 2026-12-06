@@ -175,6 +175,7 @@ impl Engine {
             common,
             engine_id,
             identity: Rc::new(RefCell::new(identity)),
+            emulation: Rc::default(),
             js_runtime: group.js_runtime.handle(),
             documents: Rc::clone(&group.documents),
             registry: Rc::clone(&group.registry),
@@ -260,6 +261,7 @@ impl Engine {
             common,
             engine_id,
             identity: Rc::new(RefCell::new(identity)),
+            emulation: Rc::default(),
             js_runtime,
             documents,
             registry,
@@ -992,6 +994,10 @@ impl Engine {
                 .clone_from(&mount.head.init_scripts);
             self.bindings.borrow_mut().clone_from(&mount.head.bindings);
             self.set_time_zone(mount.tab.time_zone.clone());
+            self.runtime
+                .emulation
+                .borrow_mut()
+                .clone_from(&mount.tab.emulation);
         }
         let mut mounted = None;
         if frame == FrameId::MAIN && self.joint_history.is_some() {
@@ -1020,6 +1026,10 @@ impl Engine {
                 .borrow_mut()
                 .clone_from(&head.init_scripts);
             self.set_time_zone(tab.time_zone.clone());
+            self.runtime
+                .emulation
+                .borrow_mut()
+                .clone_from(&tab.emulation);
         }
         self.remove_descendants(frame);
         let document = self.frame_mut(frame)?;
@@ -1107,6 +1117,19 @@ impl Engine {
         self.runtime
             .js_runtime
             .set_time_zone(zone.unwrap_or_else(crate::protocol::TimeZone::host));
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-emulation-setMediaFeaturesOverride
+    // https://w3c.github.io/webdriver-bidi/#command-emulation-setTouchOverride
+    pub fn set_page_emulation(&mut self, emulation: crate::protocol::PageEmulation) {
+        if *self.runtime.emulation.borrow() == emulation {
+            return;
+        }
+        *self.runtime.emulation.borrow_mut() = emulation;
+        // https://drafts.csswg.org/cssom-view/#evaluate-media-queries-and-report-changes
+        for document in self.frames.values_mut() {
+            document.report_media_changes();
+        }
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-addScriptToEvaluateOnNewDocument
@@ -2986,6 +3009,123 @@ mod navigator_tests {
 }
 
 #[cfg(test)]
+mod page_emulation_tests {
+    use super::{Engine, FrameId, Mount, ResponseHead};
+    use crate::protocol::{MediaFeatureValue, PageEmulation, TabState};
+    use crate::test_services::NullServices;
+    use std::sync::Arc;
+    use url::Url;
+
+    fn engine(emulation: PageEmulation) -> Engine {
+        let mut engine = Engine::new(
+            Arc::new(NullServices::default()),
+            Arc::new(crate::js::Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+        );
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &Mount {
+                    head: ResponseHead::local(
+                        Url::parse("https://example.test/").expect("URL"),
+                        Some("text/html".to_owned()),
+                        None,
+                    ),
+                    tab: TabState {
+                        emulation,
+                        ..TabState::default()
+                    },
+                    body: b"<!doctype html><title>emulation</title>".to_vec(),
+                },
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        engine
+    }
+
+    fn evaluate(engine: &mut Engine, source: &str) -> String {
+        engine.eval_in(FrameId::MAIN, source).expect("evaluate")
+    }
+
+    fn overrides(features: &[(&str, MediaFeatureValue)], touch: Option<u64>) -> PageEmulation {
+        PageEmulation {
+            media_features: features
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), value.clone()))
+                .collect(),
+            max_touch_points: touch,
+        }
+    }
+
+    fn keyword(value: &str) -> MediaFeatureValue {
+        MediaFeatureValue::Keyword(value.to_owned())
+    }
+
+    #[test]
+    fn a_mounted_document_reads_the_tab_overrides() {
+        let mut engine = engine(overrides(
+            &[
+                ("prefers-color-scheme", keyword("light")),
+                ("color", MediaFeatureValue::Integer(8)),
+            ],
+            Some(5),
+        ));
+        assert_eq!(evaluate(&mut engine, "navigator.maxTouchPoints"), "5");
+        assert_eq!(
+            evaluate(
+                &mut engine,
+                "matchMedia('(prefers-color-scheme: light)').matches"
+            ),
+            "true"
+        );
+        assert_eq!(
+            evaluate(
+                &mut engine,
+                "matchMedia('(prefers-color-scheme: dark)').matches"
+            ),
+            "false"
+        );
+        assert_eq!(
+            evaluate(&mut engine, "matchMedia('(min-color: 4)').matches"),
+            "true"
+        );
+        assert_eq!(
+            evaluate(&mut engine, "matchMedia('(max-color: 4)').matches"),
+            "false"
+        );
+        assert_eq!(
+            evaluate(
+                &mut engine,
+                "matchMedia('not (prefers-color-scheme: bogus)').matches"
+            ),
+            "false"
+        );
+    }
+
+    #[test]
+    fn changing_the_overrides_reports_media_query_changes() {
+        let mut engine = engine(PageEmulation::default());
+        assert_eq!(evaluate(&mut engine, "navigator.maxTouchPoints"), "0");
+        evaluate(
+            &mut engine,
+            "globalThis.seen = []; \
+             globalThis.list = matchMedia('(prefers-reduced-motion: reduce)'); \
+             list.addEventListener('change', e => seen.push(e.matches)); ''",
+        );
+        engine.set_page_emulation(overrides(
+            &[("prefers-reduced-motion", keyword("reduce"))],
+            Some(2),
+        ));
+        assert_eq!(evaluate(&mut engine, "seen.join()"), "true");
+        assert_eq!(evaluate(&mut engine, "navigator.maxTouchPoints"), "2");
+        engine.set_page_emulation(PageEmulation::default());
+        assert_eq!(evaluate(&mut engine, "seen.join()"), "true,false");
+        assert_eq!(evaluate(&mut engine, "navigator.maxTouchPoints"), "0");
+    }
+}
+
+#[cfg(test)]
 mod time_zone_tests {
     use super::{Engine, FrameId, Mount, ResponseHead};
     use crate::TimeZone;
@@ -4760,6 +4900,7 @@ mod local_popup_tests {
             popup_sandbox: crate::protocol::SandboxFlags::empty(),
             secure_context: Some(false),
             time_zone: None,
+            emulation: crate::protocol::PageEmulation::default(),
         };
         let services = Arc::new(NullServices::opening_local_window(2, tab, false));
         let mut engine = Engine::in_group(

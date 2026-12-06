@@ -86,6 +86,7 @@ pub(crate) async fn create(state: &Arc<BidiState>, params: &Value) -> BidiResult
     let _ = tab.load_html("<!doctype html><title></title>").await;
     state.attach_tab(tab.id());
     apply_session_preload_scripts(state, &tab).await;
+    crate::bidi::page_emulation::apply_to_tab(state, &tab).await;
     Ok(json!({
         "context": format_context_id(tab.id(), FrameId::MAIN),
         "userContext": user_context.as_str(),

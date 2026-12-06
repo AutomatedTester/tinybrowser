@@ -2,11 +2,14 @@
 
 use std::sync::Arc;
 
-use browser::{FrameId, Identity, TabHandle, UserAgent, UserContextId, ValidIdentity};
+use browser::{
+    FrameId, Identity, MediaFeatureValue, TabHandle, UserAgent, UserContextId, ValidIdentity,
+};
 use serde_json::{Value, json};
 
 use crate::bidi::BidiState;
 use crate::bidi::browsing_context::resolve_context;
+use crate::bidi::page_emulation::{self, MediaFeatures, Scope};
 use crate::bidi::protocol::{BidiError, BidiResult, require_object};
 
 enum Targets {
@@ -455,5 +458,210 @@ pub(crate) async fn set_screen_orientation_override(
         }
     }
     let _targets = resolve_targets(state, map).await?;
+    Ok(json!({}))
+}
+
+// https://w3c.github.io/webdriver-bidi/#cddl-type-js-uint
+fn js_uint(value: &Value) -> Option<u64> {
+    value
+        .as_u64()
+        .filter(|number| *number <= crate::session::MAX_SAFE_INT)
+}
+
+enum MediaFeatureKind {
+    Keywords(&'static [&'static str]),
+    Uint,
+    Grid,
+}
+
+// https://w3c.github.io/webdriver-bidi/#command-emulation-setMediaFeaturesOverride
+const MEDIA_FEATURES: &[(&str, MediaFeatureKind)] = &[
+    ("any-hover", MediaFeatureKind::Keywords(&["none", "hover"])),
+    (
+        "any-pointer",
+        MediaFeatureKind::Keywords(&["none", "coarse", "fine"]),
+    ),
+    ("color", MediaFeatureKind::Uint),
+    (
+        "color-gamut",
+        MediaFeatureKind::Keywords(&["srgb", "p3", "rec2020"]),
+    ),
+    ("color-index", MediaFeatureKind::Uint),
+    (
+        "display-mode",
+        MediaFeatureKind::Keywords(&[
+            "fullscreen",
+            "standalone",
+            "minimal-ui",
+            "browser",
+            "picture-in-picture",
+        ]),
+    ),
+    (
+        "dynamic-range",
+        MediaFeatureKind::Keywords(&["standard", "high"]),
+    ),
+    (
+        "environment-blending",
+        MediaFeatureKind::Keywords(&["opaque", "additive", "subtractive"]),
+    ),
+    (
+        "forced-colors",
+        MediaFeatureKind::Keywords(&["none", "active"]),
+    ),
+    ("grid", MediaFeatureKind::Grid),
+    ("horizontal-viewport-segments", MediaFeatureKind::Uint),
+    ("hover", MediaFeatureKind::Keywords(&["none", "hover"])),
+    (
+        "inverted-colors",
+        MediaFeatureKind::Keywords(&["none", "inverted"]),
+    ),
+    ("monochrome", MediaFeatureKind::Uint),
+    (
+        "nav-controls",
+        MediaFeatureKind::Keywords(&["none", "back"]),
+    ),
+    (
+        "overflow-block",
+        MediaFeatureKind::Keywords(&["none", "scroll", "optional-paged", "paged"]),
+    ),
+    (
+        "overflow-inline",
+        MediaFeatureKind::Keywords(&["none", "scroll"]),
+    ),
+    (
+        "pointer",
+        MediaFeatureKind::Keywords(&["none", "coarse", "fine"]),
+    ),
+    (
+        "prefers-color-scheme",
+        MediaFeatureKind::Keywords(&["light", "dark"]),
+    ),
+    (
+        "prefers-contrast",
+        MediaFeatureKind::Keywords(&["no-preference", "more", "less", "custom"]),
+    ),
+    (
+        "prefers-reduced-data",
+        MediaFeatureKind::Keywords(&["no-preference", "reduce"]),
+    ),
+    (
+        "prefers-reduced-motion",
+        MediaFeatureKind::Keywords(&["no-preference", "reduce"]),
+    ),
+    (
+        "prefers-reduced-transparency",
+        MediaFeatureKind::Keywords(&["no-preference", "reduce"]),
+    ),
+    (
+        "scan",
+        MediaFeatureKind::Keywords(&["interlace", "progressive"]),
+    ),
+    (
+        "scripting",
+        MediaFeatureKind::Keywords(&["none", "initial-only", "enabled"]),
+    ),
+    (
+        "update",
+        MediaFeatureKind::Keywords(&["none", "slow", "fast"]),
+    ),
+    ("vertical-viewport-segments", MediaFeatureKind::Uint),
+    (
+        "video-color-gamut",
+        MediaFeatureKind::Keywords(&["srgb", "p3", "rec2020"]),
+    ),
+    (
+        "video-dynamic-range",
+        MediaFeatureKind::Keywords(&["standard", "high"]),
+    ),
+];
+
+fn parse_media_feature(name: &str, value: &Value) -> Result<Option<MediaFeatureValue>, BidiError> {
+    let Some((_, kind)) = MEDIA_FEATURES.iter().find(|(known, _)| *known == name) else {
+        return Err(BidiError::invalid_argument(format!(
+            "unknown media feature: {name}"
+        )));
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    let parsed = match kind {
+        MediaFeatureKind::Keywords(keywords) => value
+            .as_str()
+            .filter(|keyword| keywords.contains(keyword))
+            .map(|keyword| MediaFeatureValue::Keyword(keyword.to_owned())),
+        MediaFeatureKind::Uint => js_uint(value).map(MediaFeatureValue::Integer),
+        MediaFeatureKind::Grid => js_uint(value)
+            .filter(|number| *number <= 1)
+            .map(MediaFeatureValue::Integer),
+    };
+    parsed.map(Some).ok_or_else(|| {
+        BidiError::invalid_argument(format!("invalid value for media feature {name}"))
+    })
+}
+
+async fn resolve_scope(
+    state: &Arc<BidiState>,
+    map: &serde_json::Map<String, Value>,
+) -> Result<Scope, BidiError> {
+    if !map.contains_key("contexts") && !map.contains_key("userContexts") {
+        return Ok(Scope::Global);
+    }
+    Ok(match resolve_targets(state, map).await? {
+        Targets::Contexts(tabs) => Scope::Contexts(tabs.iter().map(TabHandle::id).collect()),
+        Targets::UserContexts(user_contexts) => Scope::UserContexts(user_contexts),
+    })
+}
+
+// https://w3c.github.io/webdriver-bidi/#command-emulation-setMediaFeaturesOverride
+pub(crate) async fn set_media_features_override(
+    state: &Arc<BidiState>,
+    params: &Value,
+) -> BidiResult {
+    let map = require_object(params, "params")?;
+    let features = match map.get("features") {
+        Some(Value::Null) => None,
+        Some(Value::Object(entries)) => {
+            let mut features = MediaFeatures::new();
+            for (name, value) in entries {
+                features.insert(name.clone(), parse_media_feature(name, value)?);
+            }
+            Some(features)
+        }
+        _ => {
+            return Err(BidiError::invalid_argument(
+                "features must be an object or null",
+            ));
+        }
+    };
+    let scope = resolve_scope(state, map).await?;
+    page_emulation::update(state, &scope, |overrides| {
+        overrides.store_media_features(&scope, features);
+    })
+    .await;
+    Ok(json!({}))
+}
+
+// https://w3c.github.io/webdriver-bidi/#command-emulation-setTouchOverride
+pub(crate) async fn set_touch_override(state: &Arc<BidiState>, params: &Value) -> BidiResult {
+    let map = require_object(params, "params")?;
+    let max_touch_points = match map.get("maxTouchPoints") {
+        Some(Value::Null) => None,
+        Some(value) => Some(
+            js_uint(value)
+                .filter(|number| *number >= 1)
+                .ok_or_else(|| {
+                    BidiError::invalid_argument("maxTouchPoints must be an integer of at least 1")
+                })?,
+        ),
+        None => {
+            return Err(BidiError::invalid_argument("maxTouchPoints is required"));
+        }
+    };
+    let scope = resolve_scope(state, map).await?;
+    page_emulation::update(state, &scope, |overrides| {
+        overrides.store_max_touch_points(&scope, max_touch_points);
+    })
+    .await;
     Ok(json!({}))
 }

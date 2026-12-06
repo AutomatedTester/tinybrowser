@@ -2796,6 +2796,11 @@ impl Document {
         self.fire_js(super::js::JsRealm::report_visual_viewport_changes);
     }
 
+    // https://drafts.csswg.org/cssom-view/#evaluate-media-queries-and-report-changes
+    pub(crate) fn report_media_changes(&mut self) {
+        self.fire_js(super::js::JsRealm::report_media_changes);
+    }
+
     pub(crate) fn set_viewport_without_relayout(&mut self, viewport: Viewport) {
         self.viewport = viewport;
         self.world.borrow().win().viewport.set(viewport);

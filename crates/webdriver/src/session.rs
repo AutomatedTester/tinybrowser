@@ -641,6 +641,9 @@ pub(crate) struct Session {
     // https://w3c.github.io/webdriver-bidi/#session-emulated-user-agent
     pub(crate) emulated_user_contexts: HashSet<UserContextId>,
     pub(crate) preload_scripts: HashMap<String, PreloadScriptEntry>,
+    // https://w3c.github.io/webdriver-bidi/#session-emulated-maxtouchpoints
+    // https://w3c.github.io/webdriver-bidi/#media-features-override-configuration
+    pub(crate) emulation_overrides: crate::bidi::page_emulation::EmulationOverrides,
     pub(crate) strict_file_interactability: bool,
 }
 
@@ -888,6 +891,7 @@ pub(crate) async fn create_session(
             permissions: HashMap::new(),
             emulated_user_contexts: HashSet::new(),
             preload_scripts: HashMap::new(),
+            emulation_overrides: crate::bidi::page_emulation::EmulationOverrides::default(),
             strict_file_interactability: caps.strict_file_interactability,
         },
     );
@@ -934,6 +938,7 @@ pub(crate) async fn teardown_session(browser: &BrowserHandle, session: Session) 
         automation,
         windows,
         emulated_user_contexts,
+        emulation_overrides,
         ..
     } = session;
     drop(automation);
@@ -943,6 +948,15 @@ pub(crate) async fn teardown_session(browser: &BrowserHandle, session: Session) 
         let _ = browser.clear_cookies_in(&user_context);
         for window in windows.into_values() {
             let _ = browser.close_tab(window.tab.id()).await;
+        }
+    }
+    if !emulation_overrides.is_empty() {
+        for id in browser.tabs().unwrap_or_default() {
+            if let Ok(tab) = browser.tab(id) {
+                let _ = tab
+                    .set_page_emulation(browser::PageEmulation::default())
+                    .await;
+            }
         }
     }
     for emulated in emulated_user_contexts {
