@@ -312,10 +312,7 @@ fn run_reftest(
     session.mount(case, deadline)?;
     settle_reftest(session, deadline, virtual_time, true)?;
     let request = screenshot_request();
-    let test = session
-        .renderer
-        .render(&request)
-        .map_err(|error| render_failure(&error))?;
+    let test = render_settled(session, &request, deadline, virtual_time)?;
     let mut differing = Vec::new();
     for reference in &case.refs {
         let path = session.root.join(&reference.source);
@@ -334,10 +331,7 @@ fn run_reftest(
             deadline,
         )?;
         settle_reftest(session, deadline, virtual_time, false)?;
-        let image = session
-            .renderer
-            .render(&request)
-            .map_err(|error| render_failure(&error))?;
+        let image = render_settled(session, &request, deadline, virtual_time)?;
         let diff = compare_reftest(&test, &image, case.fuzzy.as_ref(), reference.relation);
         if !diff.matches {
             differing.push(format!(
@@ -436,6 +430,26 @@ fn settle_reftest(
             advance(session, virtual_time, delay);
         }
     }
+}
+
+fn render_settled(
+    session: &mut Session,
+    request: &renderer::ScreenshotRequest,
+    deadline: Instant,
+    virtual_time: bool,
+) -> Result<renderer::RgbaImage, Failure> {
+    let mut image = session
+        .renderer
+        .render(request)
+        .map_err(|error| render_failure(&error))?;
+    while session.renderer.has_pending_images() {
+        settle_reftest(session, deadline, virtual_time, false)?;
+        image = session
+            .renderer
+            .render(request)
+            .map_err(|error| render_failure(&error))?;
+    }
+    Ok(image)
 }
 
 fn screenshot_request() -> renderer::ScreenshotRequest {
