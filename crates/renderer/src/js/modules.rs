@@ -16,7 +16,7 @@ type ScopesMap = Vec<(String, SpecifierMap)>;
 pub(crate) enum ModuleError {
     // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-single-module-script
     Fetch,
-    // https://html.spec.whatwg.org/multipage/webappapis.html#concept-module-script-error-to-rethrow
+    // https://html.spec.whatwg.org/multipage/webappapis.html#concept-script-error-to-rethrow
     Script(rquickjs::Persistent<rquickjs::Value<'static>>),
 }
 
@@ -43,7 +43,7 @@ pub(crate) struct FetchedModule {
     pub(crate) inline: bool,
     // https://tc39.es/ecma262/#sec-source-text-module-record
     pub(crate) requests: Option<Vec<Url>>,
-    // https://html.spec.whatwg.org/multipage/webappapis.html#concept-module-script-error-to-rethrow
+    // https://html.spec.whatwg.org/multipage/webappapis.html#concept-script-error-to-rethrow
     pub(crate) error: Option<rquickjs::Persistent<rquickjs::Value<'static>>>,
 }
 
@@ -60,7 +60,7 @@ impl ModuleMap {
         self.entries.insert(url, module)
     }
 
-    // https://html.spec.whatwg.org/multipage/webappapis.html#concept-module-script-error-to-rethrow
+    // https://html.spec.whatwg.org/multipage/webappapis.html#concept-script-error-to-rethrow
     pub(crate) fn error(&self, url: &Url) -> Option<ModuleError> {
         self.entries
             .get(url)
@@ -68,7 +68,7 @@ impl ModuleMap {
             .map(ModuleError::Script)
     }
 
-    // https://html.spec.whatwg.org/multipage/webappapis.html#concept-module-script-error-to-rethrow
+    // https://html.spec.whatwg.org/multipage/webappapis.html#concept-script-error-to-rethrow
     pub(crate) fn set_error(
         &mut self,
         url: Url,

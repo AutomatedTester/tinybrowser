@@ -75,7 +75,7 @@ pub(super) enum ModuleRoot {
 enum ModuleStep {
     Declare(Url),
     Immediate(Url),
-    Failed(Url),
+    Failed(ModuleError),
     Fetch {
         url: Url,
         referrer: Url,
@@ -186,8 +186,7 @@ impl Document {
                         return;
                     }
                 }
-                ModuleStep::Failed(url) => {
-                    let error = self.stored_module_error(&url).unwrap_or(ModuleError::Fetch);
+                ModuleStep::Failed(error) => {
                     self.fail_module_job(id, &error);
                     return;
                 }
@@ -240,17 +239,16 @@ impl Document {
             if job.waiting.contains(&request.url) {
                 continue;
             }
-            // https://html.spec.whatwg.org/multipage/webappapis.html#concept-module-script-error-to-rethrow
-            if self
+            // https://html.spec.whatwg.org/multipage/webappapis.html#concept-script-error-to-rethrow
+            let stored_error = self
                 .world
                 .borrow()
                 .doc()
                 .state
                 .module_map
-                .error(&request.url)
-                .is_some()
-            {
-                return ModuleStep::Failed(request.url);
+                .error(&request.url);
+            if let Some(error) = stored_error {
+                return ModuleStep::Failed(error);
             }
             let entry = {
                 let world = self.world.borrow();
@@ -582,7 +580,7 @@ impl Document {
             !jobs.is_empty()
         });
         if let Some(error) = &error {
-            // https://html.spec.whatwg.org/multipage/webappapis.html#concept-module-script-error-to-rethrow
+            // https://html.spec.whatwg.org/multipage/webappapis.html#concept-script-error-to-rethrow
             self.store_module_error(&job.name, error);
         }
         self.finish_module_job(job, error);
@@ -673,12 +671,7 @@ impl Document {
         }
     }
 
-    // https://html.spec.whatwg.org/multipage/webappapis.html#concept-module-script-error-to-rethrow
-    fn stored_module_error(&self, url: &Url) -> Option<ModuleError> {
-        self.world.borrow().doc().state.module_map.error(url)
-    }
-
-    // https://html.spec.whatwg.org/multipage/webappapis.html#concept-module-script-error-to-rethrow
+    // https://html.spec.whatwg.org/multipage/webappapis.html#concept-script-error-to-rethrow
     fn store_module_error(&self, url: &Url, error: &ModuleError) {
         if let ModuleError::Script(value) = error {
             self.world

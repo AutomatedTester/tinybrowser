@@ -844,7 +844,7 @@ impl JsRealm {
                     .with(|ctx| match modules::declare_cached(&ctx, url) {
                         Ok((_, requests)) => Ok(requests),
                         Err(error) => {
-                            // https://html.spec.whatwg.org/multipage/webappapis.html#concept-module-script-error-to-rethrow
+                            // https://html.spec.whatwg.org/multipage/webappapis.html#concept-script-error-to-rethrow
                             let caught = ctx.catch();
                             if !caught.is_undefined() {
                                 *failure.borrow_mut() =
@@ -933,7 +933,7 @@ impl JsRealm {
                             format!("Failed to fetch dynamically imported module: {specifier}");
                         let _ = Exception::throw_type(&ctx, &message);
                     }
-                    // https://html.spec.whatwg.org/multipage/webappapis.html#concept-module-script-error-to-rethrow
+                    // https://html.spec.whatwg.org/multipage/webappapis.html#concept-script-error-to-rethrow
                     modules::ModuleError::Script(value) => {
                         let value = value.restore(&ctx)?;
                         let _ = ctx.throw(value);

@@ -5604,7 +5604,7 @@ mod tests {
         );
     }
 
-    // https://html.spec.whatwg.org/multipage/webappapis.html#concept-module-script-error-to-rethrow
+    // https://html.spec.whatwg.org/multipage/webappapis.html#concept-script-error-to-rethrow
     #[test]
     fn repeated_dynamic_import_of_a_parse_error_rejects_with_the_same_object() {
         let mut engine = Engine::new(
@@ -5645,7 +5645,7 @@ mod tests {
         );
     }
 
-    // https://html.spec.whatwg.org/multipage/webappapis.html#concept-module-script-error-to-rethrow
+    // https://html.spec.whatwg.org/multipage/webappapis.html#concept-script-error-to-rethrow
     #[test]
     fn repeated_dynamic_import_of_a_bad_dependency_specifier_rejects_with_the_same_object() {
         let mut engine = Engine::new(
