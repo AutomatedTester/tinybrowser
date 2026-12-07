@@ -38,6 +38,9 @@ fn lock<T>(mutex: &SyncMutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 pub(crate) const BIDI_CHANNEL_BINDING: &str = "__tbBidiChannelEmit";
 
+// https://w3c.github.io/webdriver-bidi/#command-session-unsubscribe — UA-defined message; chromium-bidi's text, which wptrunner's unsubscribe_all matches.
+const NO_SUBSCRIPTION: &str = "No subscription found";
+
 enum SubscriptionScope {
     Global,
     Contexts(HashSet<TabId>),
@@ -81,9 +84,7 @@ impl SubscriptionSet {
     pub(crate) fn unsubscribe_by_ids(&mut self, ids: &[String]) -> Result<(), BidiError> {
         for id in ids {
             if !self.entries.iter().any(|entry| entry.id == *id) {
-                return Err(BidiError::invalid_argument(format!(
-                    "unknown subscription id: {id}"
-                )));
+                return Err(BidiError::invalid_argument(NO_SUBSCRIPTION));
             }
         }
         let id_set: HashSet<&str> = ids.iter().map(String::as_str).collect();
@@ -106,9 +107,7 @@ impl SubscriptionSet {
                             && matches!(&entry.scope, SubscriptionScope::Contexts(set) if set.contains(&tab))
                     });
                     if !exists {
-                        return Err(BidiError::invalid_argument(format!(
-                            "not subscribed to {event}"
-                        )));
+                        return Err(BidiError::invalid_argument(NO_SUBSCRIPTION));
                     }
                 }
             }
@@ -157,9 +156,7 @@ impl SubscriptionSet {
                     entry.events.contains(event) && matches!(entry.scope, SubscriptionScope::Global)
                 });
                 if !exists {
-                    return Err(BidiError::invalid_argument(format!(
-                        "not subscribed to {event}"
-                    )));
+                    return Err(BidiError::invalid_argument(NO_SUBSCRIPTION));
                 }
             }
             for entry in &mut self.entries {
@@ -1898,6 +1895,28 @@ mod tests {
 
     const A: &str = "https://example.test/a";
     const B: &str = "https://example.test/b";
+
+    // https://w3c.github.io/webdriver-bidi/#command-session-unsubscribe
+    #[test]
+    fn removed_subscriptions_report_chromiums_invalid_argument() {
+        let mut subscriptions = SubscriptionSet::default();
+        let events = [String::from("log.entryAdded")];
+        subscriptions.subscribe(String::from("s1"), &events, None, None);
+        assert!(
+            subscriptions
+                .unsubscribe_by_ids(&[String::from("s1")])
+                .is_ok()
+        );
+        for error in [
+            subscriptions.unsubscribe_by_ids(&[String::from("s1")]),
+            subscriptions.unsubscribe_by_events(&events, None),
+            subscriptions.unsubscribe_by_events(&events, Some(&[TabId::new(1)])),
+        ] {
+            let error = error.expect_err("nothing is subscribed");
+            assert_eq!(error.code, "invalid argument");
+            assert_eq!(error.message, NO_SUBSCRIPTION);
+        }
+    }
 
     fn key(tab: u64) -> (TabId, FrameId) {
         (TabId::new(tab), FrameId::MAIN)
