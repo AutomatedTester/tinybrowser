@@ -1,5 +1,7 @@
 use super::node::element::is_first_summary_child;
-use super::{LegacyNullString, events, host_node_id, webdriver_element, world_for_node, wrap_node};
+use super::{
+    LegacyNullString, events, host_node_id, webdriver_element, world, world_for_node, wrap_node,
+};
 use enumerated::Enumerated;
 
 use blitz_dom::Dirtiness;
@@ -898,6 +900,14 @@ pub(crate) fn install_webdriver_bridge(ctx: &Ctx<'_>) -> Result<()> {
         crate::js::host_fn::function(globals.ctx(), 1, wrap_webdriver_element)?,
     )?;
     globals.set(
+        "__tbFrameContainer",
+        crate::js::host_fn::function(globals.ctx(), 1, wrap_frame_container)?,
+    )?;
+    globals.set(
+        "__tbFrameOwner",
+        crate::js::host_fn::function(globals.ctx(), 1, wrap_frame_owner)?,
+    )?;
+    globals.set(
         "__tbSetNativeValue",
         crate::js::host_fn::function(globals.ctx(), 2, wrap_set_native_value)?,
     )?;
@@ -934,6 +944,53 @@ pub(crate) fn install_webdriver_bridge(ctx: &Ctx<'_>) -> Result<()> {
         crate::js::host_fn::function(globals.ctx(), 1, wrap_focus_next)?,
     )?;
     Ok(())
+}
+
+// https://html.spec.whatwg.org/multipage/document-sequences.html#nav-container
+fn frame_owner<'js>(ctx: Ctx<'js>, element: Value<'js>) -> Result<f64> {
+    let Some(node) = host_node_id(&ctx, &element) else {
+        return Ok(-1.0);
+    };
+    let world = world_for_node(&ctx, node)?;
+    let owner = world
+        .borrow()
+        .shared()
+        .lock()
+        .tree
+        .frame_for_container(node);
+    let Some(frame) = owner else {
+        return Ok(-3.0);
+    };
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "frame ids are small counters below 2^53"
+    )]
+    Ok(frame.get() as f64)
+}
+
+// https://html.spec.whatwg.org/multipage/document-sequences.html#nav-container
+fn frame_container(ctx: Ctx<'_>, frame: f64) -> Result<Value<'_>> {
+    let Some(raw) = crate::js::bridge::enforce_range_u64(frame) else {
+        return Ok(Value::new_null(ctx));
+    };
+    let world = world(&ctx)?;
+    let Some(node) = world
+        .borrow()
+        .shared()
+        .lock()
+        .tree
+        .container(crate::protocol::FrameId::new(raw))
+    else {
+        return Ok(Value::new_null(ctx));
+    };
+    let connected = world.borrow().document(node).is_some_and(|parsed| {
+        let base = &parsed.document.base;
+        is_connected(base, node.node) && base.get_node(node.node).is_some()
+    });
+    if !connected {
+        return Ok(Value::new_null(ctx));
+    }
+    wrap_node(&ctx, node)
 }
 
 // https://w3c.github.io/webdriver/#element-send-keys
@@ -1171,3 +1228,5 @@ crate::js::host_fn::host_fn!(wrap_set_active = set_active(ctx, element: Value<'j
 crate::js::host_fn::host_fn!(wrap_webdriver_set_active_element = webdriver_set_active_element(ctx, element: Value<'js>) -> try ());
 crate::js::host_fn::host_fn!(wrap_focus_next = focus_next(ctx, backward: bool) -> try ());
 crate::js::host_fn::host_fn!(wrap_webdriver_element = webdriver_element(ctx, remote_id: f64) -> try Value<'js>);
+crate::js::host_fn::host_fn!(wrap_frame_container = frame_container(ctx, frame: f64) -> try Value<'js>);
+crate::js::host_fn::host_fn!(wrap_frame_owner = frame_owner(ctx, element: Value<'js>) -> try f64);

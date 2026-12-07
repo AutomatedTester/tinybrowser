@@ -247,7 +247,7 @@ pub(crate) async fn set_locale_override(state: &Arc<BidiState>, params: &Value) 
         Some(Value::Null) => {}
         Some(Value::String(tag)) => {
             // https://tc39.es/ecma402/#sec-isstructurallyvalidlanguagetag
-            if tag.parse::<icu_locale_core::Locale>().is_err() {
+            if !browser::is_structurally_valid_language_tag(tag) {
                 return Err(BidiError::invalid_argument(format!(
                     "locale is not a structurally valid language tag: {tag}"
                 )));

@@ -808,7 +808,7 @@ fn build_locate_nodes_script(
     start_nodes: &Value,
     max_node_count: Option<u64>,
     ser_opts: &Value,
-    container_index: Option<usize>,
+    container_frame: Option<FrameId>,
 ) -> String {
     let runtime = runtime_js();
     format!(
@@ -818,7 +818,7 @@ fn build_locate_nodes_script(
          const startNodes = {};\n\
          const maxCount = {};\n\
          const serOpts = {};\n\
-         const containerIndex = {};\n\
+         const containerFrame = {};\n\
          let roots = [document];\n\
          if (Array.isArray(startNodes)) {{\n\
            roots = [];\n\
@@ -834,24 +834,17 @@ fn build_locate_nodes_script(
          const seen = new Set();\n\
          const pushNode = n => {{ if (n && !seen.has(n)) {{ seen.add(n); found.push(n); }} }};\n\
          if (locator.type === 'context') {{\n\
-           const containers = [];\n\
-           const walk = node => {{\n\
-             for (const el of node.querySelectorAll('*')) {{\n\
-               if (el.localName === 'iframe' || el.localName === 'frame') containers.push(el);\n\
-               if (el.shadowRoot) walk(el.shadowRoot);\n\
-             }}\n\
-           }};\n\
-           walk(document);\n\
-           pushNode(containers[containerIndex]);\n\
+           if (Array.isArray(startNodes)) return JSON.stringify({{error:'invalid argument',message:'startNodes cannot be used with a context locator'}});\n\
+           const container = containerFrame === null ? null : host.__tbFrameContainer(containerFrame);\n\
+           if (!container) return JSON.stringify({{error:'unknown error',message:'frame container not found'}});\n\
+           pushNode(container);\n\
            roots = [];\n\
          }}\n\
          for (const root of roots) {{\n\
            if (locator.type === 'css') {{\n\
-             if (typeof locator.value !== 'string') return JSON.stringify({{error:'invalid argument',message:'css value must be string'}});\n\
              try {{ for (const el of root.querySelectorAll(locator.value)) pushNode(el); }}\n\
              catch (e) {{ return JSON.stringify({{error:'invalid selector',message:String(e)}}); }}\n\
            }} else if (locator.type === 'xpath') {{\n\
-             if (typeof locator.value !== 'string') return JSON.stringify({{error:'invalid argument',message:'xpath value must be string'}});\n\
              try {{\n\
                const snap = document.evaluate(locator.value, root, null, 7, null);\n\
                for (let i = 0; i < snap.snapshotLength; i++) pushNode(snap.snapshotItem(i));\n\
@@ -893,32 +886,40 @@ fn build_locate_nodes_script(
         start_nodes,
         json!(max_node_count),
         ser_opts,
-        json!(container_index)
+        json!(container_frame.map(FrameId::get))
     )
 }
 
-// https://w3c.github.io/webdriver-bidi/#command-browsingContext-locateNodes
 // https://w3c.github.io/webdriver-bidi/#type-browsingContext-Locator
-async fn validate_locator(
-    state: &Arc<BidiState>,
-    tab: &TabHandle,
-    frame: FrameId,
-    ctx: &str,
-    locator_obj: &Map<String, Value>,
-    start_nodes: &Value,
-) -> Result<Option<usize>, BidiError> {
+enum LocatorKind {
+    Css,
+    Xpath,
+    InnerText,
+    Accessibility,
+    Context(String),
+}
+
+fn validate_locator(locator_obj: &Map<String, Value>) -> Result<LocatorKind, BidiError> {
     let loc_type = require_str(locator_obj, "type")?;
     let loc_value = locator_obj
         .get("value")
         .ok_or_else(|| BidiError::invalid_argument("locator value is required"))?;
     match loc_type {
-        "css" | "xpath" => {
+        "css" => {
             if !loc_value.is_string() {
-                return Err(BidiError::invalid_argument(format!(
-                    "{loc_type} locator value must be a string"
-                )));
+                return Err(BidiError::invalid_argument(
+                    "css locator value must be a string",
+                ));
             }
-            Ok(None)
+            Ok(LocatorKind::Css)
+        }
+        "xpath" => {
+            if !loc_value.is_string() {
+                return Err(BidiError::invalid_argument(
+                    "xpath locator value must be a string",
+                ));
+            }
+            Ok(LocatorKind::Xpath)
         }
         "innerText" => {
             if !loc_value.is_string() {
@@ -943,41 +944,18 @@ async fn validate_locator(
                     "maxDepth must be a non-negative integer",
                 ));
             }
-            Ok(None)
+            Ok(LocatorKind::InnerText)
         }
         "accessibility" => {
             let value_obj = require_object(loc_value, "accessibility locator value")?;
             let _name = optional_str(value_obj, "name")?;
             let _role = optional_str(value_obj, "role")?;
-            Ok(None)
+            Ok(LocatorKind::Accessibility)
         }
         "context" => {
             let value_obj = require_object(loc_value, "context locator value")?;
             let child_id = require_str(value_obj, "context")?;
-            if !start_nodes.is_null() {
-                return Err(BidiError::invalid_argument(
-                    "startNodes cannot be used with a context locator",
-                ));
-            }
-            let (child_tab, child_frame) = resolve_context(state, child_id).await?;
-            let frames = if child_tab.id() == tab.id() {
-                tab.frames()
-                    .await
-                    .map_err(|err| BidiError::unknown_error(err.to_string()))?
-            } else {
-                Vec::new()
-            };
-            let siblings: Vec<FrameId> = frames
-                .iter()
-                .filter(|f| f.parent == Some(frame))
-                .map(|f| f.id)
-                .collect();
-            let Some(index) = siblings.iter().position(|&id| id == child_frame) else {
-                return Err(BidiError::invalid_argument(format!(
-                    "{child_id} is not a child of {ctx}"
-                )));
-            };
-            Ok(Some(index))
+            Ok(LocatorKind::Context(child_id.to_owned()))
         }
         other => Err(BidiError::invalid_argument(format!(
             "unsupported locator type: {other}"
@@ -985,14 +963,22 @@ async fn validate_locator(
     }
 }
 
-pub(crate) async fn locate_nodes(state: &Arc<BidiState>, params: &Value) -> BidiResult {
-    let map = require_object(params, "params")?;
-    let ctx = require_str(map, "context")?;
-    let (tab, frame) = resolve_context(state, ctx).await?;
+struct LocateNodesParams {
+    locator: Value,
+    locator_kind: LocatorKind,
+    max_node_count: Option<u64>,
+    start_nodes: Value,
+    max_obj_depth: Value,
+    max_dom_depth: Value,
+    include_shadow: &'static str,
+}
+
+fn parse_locate_nodes_params(map: &Map<String, Value>) -> Result<LocateNodesParams, BidiError> {
     let locator = map
         .get("locator")
         .ok_or_else(|| BidiError::invalid_argument("locator is required"))?;
     let locator_obj = require_object(locator, "locator")?;
+    let locator_kind = validate_locator(locator_obj)?;
     let max_node_count = match map.get("maxNodeCount") {
         None => None,
         Some(v) => {
@@ -1025,8 +1011,50 @@ pub(crate) async fn locate_nodes(state: &Arc<BidiState>, params: &Value) -> Bidi
     };
     let (max_obj_depth, max_dom_depth, include_shadow) =
         crate::bidi::script::validate_serialization_options(map)?;
-    let container_index =
-        validate_locator(state, &tab, frame, ctx, locator_obj, &start_nodes).await?;
+    Ok(LocateNodesParams {
+        locator: locator.clone(),
+        locator_kind,
+        max_node_count,
+        start_nodes,
+        max_obj_depth,
+        max_dom_depth,
+        include_shadow,
+    })
+}
+
+// https://w3c.github.io/webdriver-bidi/#command-browsingContext-locateNodes — WPT test_params_start_nodes_dom_node_not_element expects invalid argument for a start node that is not an element, document or fragment, which the spec text omits.
+pub(crate) async fn locate_nodes(state: &Arc<BidiState>, params: &Value) -> BidiResult {
+    let map = require_object(params, "params")?;
+    let ctx = require_str(map, "context")?;
+    let LocateNodesParams {
+        locator,
+        locator_kind,
+        max_node_count,
+        start_nodes,
+        max_obj_depth,
+        max_dom_depth,
+        include_shadow,
+    } = parse_locate_nodes_params(map)?;
+    let (tab, frame) = resolve_context(state, ctx).await?;
+    let container_frame = match &locator_kind {
+        LocatorKind::Context(child_id) if start_nodes.is_null() => {
+            let (child_tab, child_frame) = resolve_context(state, child_id).await?;
+            let is_child = child_tab.id() == tab.id()
+                && tab
+                    .frames()
+                    .await
+                    .map_err(|err| BidiError::unknown_error(err.to_string()))?
+                    .iter()
+                    .any(|known| known.id == child_frame && known.parent == Some(frame));
+            if !is_child {
+                return Err(BidiError::invalid_argument(format!(
+                    "{child_id} is not a child of {ctx}"
+                )));
+            }
+            Some(child_frame)
+        }
+        _ => None,
+    };
     let ser_opts = json!({
         "maxObjectDepth": max_obj_depth,
         "maxDomDepth": max_dom_depth,
@@ -1034,11 +1062,11 @@ pub(crate) async fn locate_nodes(state: &Arc<BidiState>, params: &Value) -> Bidi
     });
     let script = build_locate_nodes_script(
         ctx,
-        locator,
+        &locator,
         &start_nodes,
         max_node_count,
         &ser_opts,
-        container_index,
+        container_frame,
     );
     match tab
         .execute_script(browser::ExecuteScriptOptions {

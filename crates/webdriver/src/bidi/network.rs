@@ -178,9 +178,9 @@ fn push_pattern_hostname(
 fn push_pattern_port(
     obj: &serde_json::Map<String, Value>,
     url: &mut String,
-) -> Result<(), BidiError> {
+) -> Result<Option<u16>, BidiError> {
     let Some(raw) = optional_str(obj, "port")? else {
-        return Ok(());
+        return Ok(None);
     };
     if raw.is_empty() {
         return Err(BidiError::invalid_argument("port must not be empty"));
@@ -190,8 +190,11 @@ fn push_pattern_port(
     if !port.chars().all(|c| c.is_ascii_digit()) {
         return Err(BidiError::invalid_argument(format!("invalid port: {raw}")));
     }
+    let number = port
+        .parse::<u16>()
+        .map_err(|_| BidiError::invalid_argument(format!("invalid port: {raw}")))?;
     url.push_str(&port);
-    Ok(())
+    Ok(Some(number))
 }
 
 fn push_pattern_pathname(
@@ -235,9 +238,12 @@ fn push_pattern_search(
 }
 
 // https://w3c.github.io/webdriver-bidi/#parse-url-pattern
-fn pattern_url(typ: &str, obj: &serde_json::Map<String, Value>) -> Result<String, BidiError> {
+fn pattern_url(
+    typ: &str,
+    obj: &serde_json::Map<String, Value>,
+) -> Result<(String, Option<u16>), BidiError> {
     match typ {
-        "string" => unescape_url_pattern(require_str(obj, "pattern")?),
+        "string" => Ok((unescape_url_pattern(require_str(obj, "pattern")?)?, None)),
         "pattern" => {
             let mut url = String::new();
             push_pattern_protocol(obj, &mut url)?;
@@ -247,10 +253,10 @@ fn pattern_url(typ: &str, obj: &serde_json::Map<String, Value>) -> Result<String
                 url.push_str("//");
             }
             push_pattern_hostname(obj, &scheme, &mut url)?;
-            push_pattern_port(obj, &mut url)?;
+            let port = push_pattern_port(obj, &mut url)?;
             push_pattern_pathname(obj, &mut url)?;
             push_pattern_search(obj, &mut url)?;
-            Ok(url)
+            Ok((url, port))
         }
         other => Err(BidiError::invalid_argument(format!(
             "invalid urlPattern type: {other}"
@@ -262,13 +268,22 @@ fn pattern_url(typ: &str, obj: &serde_json::Map<String, Value>) -> Result<String
 fn parse_url_pattern(val: &Value) -> Result<UrlPattern, BidiError> {
     let obj = require_object(val, "urlPattern")?;
     let typ = require_str(obj, "type")?;
-    let url = url::Url::parse(&pattern_url(typ, obj)?)
+    let (pattern_url, pattern_port) = pattern_url(typ, obj)?;
+    let url = url::Url::parse(&pattern_url)
         .map_err(|e| BidiError::invalid_argument(format!("invalid URL pattern: {e}")))?;
     let has = |key: &str| typ == "string" || obj.contains_key(key);
+    // https://w3c.github.io/webdriver-bidi/#parse-url-pattern — the current step maps an omitted-protocol default port to "", which makes port "80" match any special scheme's default; keep the literal port instead.
+    let has_protocol = typ == "string" || obj.contains_key("protocol");
     let port = if has("port") {
         match url.port() {
             Some(port) => Some(port.to_string()),
-            None if url.port_or_known_default().is_some() => Some(String::new()),
+            None if url.port_or_known_default().is_some() => {
+                if has_protocol {
+                    Some(String::new())
+                } else {
+                    pattern_port.map(|port| port.to_string())
+                }
+            }
             None => None,
         }
     } else {
@@ -1009,6 +1024,22 @@ mod tests {
         assert_eq!(
             parse(&json!({"type": "pattern", "pathname": "\\*"})).ok(),
             Some(pattern(None, None, None, Some("/*"), None))
+        );
+    }
+
+    #[test]
+    fn an_omitted_protocol_keeps_the_literal_port() {
+        assert_eq!(
+            parse(&json!({"type": "pattern", "port": "80"})).ok(),
+            Some(pattern(None, None, Some("80"), None, None))
+        );
+        assert_eq!(
+            parse(&json!({"type": "pattern", "protocol": "http", "port": "80"})).ok(),
+            Some(pattern(Some("http"), None, Some(""), None, None))
+        );
+        assert_eq!(
+            parse(&json!({"type": "pattern", "protocol": "https", "port": "443"})).ok(),
+            Some(pattern(Some("https"), None, Some(""), None, None))
         );
     }
 

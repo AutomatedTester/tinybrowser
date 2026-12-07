@@ -391,6 +391,9 @@ fn default_locale(
 }
 
 fn canonicalize_locale(canonicalizer: &LocaleCanonicalizer, tag: &str) -> Option<String> {
+    if !crate::locale::is_structurally_valid_language_tag(tag) {
+        return None;
+    }
     let mut locale = tag.parse::<Locale>().ok()?;
     canonicalizer.canonicalize(&mut locale);
     Some(locale.to_string())
