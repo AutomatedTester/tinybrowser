@@ -576,7 +576,7 @@ mod tests {
                         .run_until_js_true(RunUntilJsTrueOptions {
                             frame: FrameId::MAIN,
                             source: ScriptSource::Page("window.received === 'hello'"),
-                            timeout: Duration::from_secs(10),
+                            timeout: Some(Duration::from_secs(10)),
                         })
                         .await
                         .expect("broadcast arrives");

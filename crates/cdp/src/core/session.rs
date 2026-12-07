@@ -3265,7 +3265,7 @@ impl Session {
         let run = tab.run_until_js_true(RunUntilJsTrueOptions {
             frame,
             source: browser::ScriptSource::Browser(&ready),
-            timeout,
+            timeout: Some(timeout),
         });
         tokio::pin!(run);
         let settled = loop {

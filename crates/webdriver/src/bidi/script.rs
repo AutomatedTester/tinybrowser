@@ -154,14 +154,9 @@ pub(crate) async fn evaluate(state: &Arc<BidiState>, params: &Value) -> BidiResu
     let ownership = validate_ownership(map)?;
     let (max_obj_depth, max_dom_depth, include_shadow) = validate_serialization_options(map)?;
     let user_activation = optional_bool(map, "userActivation")?.unwrap_or(false);
-    let ResolvedTarget {
-        tab,
-        frame,
-        context: ctx_id,
-        sandbox,
-        realm: realm_id,
-    } = resolve_target(state, target).await?;
-    let _ = tab
+    let resolved = resolve_target(state, target).await?;
+    let _ = resolved
+        .tab
         .add_binding(
             BIDI_CHANNEL_BINDING,
             ScriptInstallTiming::AlsoCurrentDocument,
@@ -175,8 +170,8 @@ pub(crate) async fn evaluate(state: &Arc<BidiState>, params: &Value) -> BidiResu
     let runtime = runtime_js();
     let run_script = format!(
         "(() => {{ {runtime}\n\
-         if (!host.__tbBidiSlots) host.__tbBidiSlots = Object.create(null);\n\
-         const slot = {{ done: false, result: null }};\n\
+         if (!host.__tbBidiSlots) host.__tbBidiSlots = {{ __proto__: null }};\n\
+         const slot = {{ __proto__: null, done: false, result: null }};\n\
          host.__tbBidiSlots[{slot_id}] = slot;\n\
          // https://w3c.github.io/webdriver-bidi/#command-script-evaluate\n\
          if ({user_activation}) host.__tbWebDriverActivateUser();\n\
@@ -188,15 +183,22 @@ pub(crate) async fn evaluate(state: &Arc<BidiState>, params: &Value) -> BidiResu
          const includeShadow = {};\n\
          const awaitPromise = {};\n\
          function finishOk(val) {{\n\
-           slot.result = JSON.stringify({{\n\
-             type: 'success',\n\
-             realm: realmId,\n\
-             result: __tbBidi.serialize(val, maxObjDepth, maxDomDepth, contextId, ownership, undefined, undefined, includeShadow),\n\
-           }});\n\
+           try {{\n\
+             slot.result = __tbBidi.stringify({{\n\
+               __proto__: null,\n\
+               type: 'success',\n\
+               realm: realmId,\n\
+               result: __tbBidi.serialize(val, maxObjDepth, maxDomDepth, contextId, ownership, undefined, undefined, includeShadow),\n\
+             }});\n\
+           }} catch (err) {{\n\
+             finishErr(err);\n\
+             return;\n\
+           }}\n\
            slot.done = true;\n\
          }}\n\
          function finishErr(err) {{\n\
-           slot.result = JSON.stringify({{\n\
+           slot.result = __tbBidi.stringify({{\n\
+             __proto__: null,\n\
              type: 'exception',\n\
              realm: realmId,\n\
              exceptionDetails: __tbBidi.exceptionDetails(err, contextId, ownership),\n\
@@ -205,9 +207,7 @@ pub(crate) async fn evaluate(state: &Arc<BidiState>, params: &Value) -> BidiResu
          }}\n\
          try {{\n\
            const value = host.evaluatePage({});\n\
-           if (awaitPromise && value && typeof value.then === 'function') {{\n\
-             value.then(finishOk, finishErr);\n\
-           }} else {{\n\
+           if (!awaitPromise || !__tbBidi.awaitPromise(value, finishOk, finishErr)) {{\n\
              finishOk(value);\n\
            }}\n\
          }} catch (err) {{\n\
@@ -215,8 +215,8 @@ pub(crate) async fn evaluate(state: &Arc<BidiState>, params: &Value) -> BidiResu
          }}\n\
          return slot.done ? slot.result : null;\n\
          }})()",
-        json!(ctx_id),
-        json!(realm_id),
+        json!(resolved.context),
+        json!(resolved.realm),
         json!(ownership),
         max_obj_depth,
         max_dom_depth,
@@ -224,7 +224,7 @@ pub(crate) async fn evaluate(state: &Arc<BidiState>, params: &Value) -> BidiResu
         json!(await_promise),
         json!(expression)
     );
-    execute_and_collect(&tab, frame, sandbox.as_deref(), &run_script, slot_id).await
+    execute_and_collect(state, &resolved, &run_script, slot_id).await
 }
 
 // https://w3c.github.io/webdriver-bidi/#command-script-callFunction
@@ -240,14 +240,9 @@ pub(crate) async fn call_function(state: &Arc<BidiState>, params: &Value) -> Bid
     let (max_obj_depth, max_dom_depth, include_shadow) = validate_serialization_options(map)?;
     let user_activation = optional_bool(map, "userActivation")?.unwrap_or(false);
     let (arguments, this_arg) = parse_call_arguments(map)?;
-    let ResolvedTarget {
-        tab,
-        frame,
-        context: ctx_id,
-        sandbox,
-        realm: realm_id,
-    } = resolve_target(state, target).await?;
-    let _ = tab
+    let resolved = resolve_target(state, target).await?;
+    let _ = resolved
+        .tab
         .add_binding(
             BIDI_CHANNEL_BINDING,
             ScriptInstallTiming::AlsoCurrentDocument,
@@ -262,8 +257,8 @@ pub(crate) async fn call_function(state: &Arc<BidiState>, params: &Value) -> Bid
     let runtime = runtime_js();
     let run_script = format!(
         "(() => {{ {runtime}\n\
-         if (!host.__tbBidiSlots) host.__tbBidiSlots = Object.create(null);\n\
-         const slot = {{ done: false, result: null }};\n\
+         if (!host.__tbBidiSlots) host.__tbBidiSlots = {{ __proto__: null }};\n\
+         const slot = {{ __proto__: null, done: false, result: null }};\n\
          host.__tbBidiSlots[{slot_id}] = slot;\n\
          // https://w3c.github.io/webdriver-bidi/#command-script-callFunction\n\
          if ({user_activation}) host.__tbWebDriverActivateUser();\n\
@@ -277,15 +272,22 @@ pub(crate) async fn call_function(state: &Arc<BidiState>, params: &Value) -> Bid
          const rawArgs = {};\n\
          const rawThis = {};\n\
          function finishOk(val) {{\n\
-           slot.result = JSON.stringify({{\n\
-             type: 'success',\n\
-             realm: realmId,\n\
-             result: __tbBidi.serialize(val, maxObjDepth, maxDomDepth, contextId, ownership, undefined, undefined, includeShadow),\n\
-           }});\n\
+           try {{\n\
+             slot.result = __tbBidi.stringify({{\n\
+               __proto__: null,\n\
+               type: 'success',\n\
+               realm: realmId,\n\
+               result: __tbBidi.serialize(val, maxObjDepth, maxDomDepth, contextId, ownership, undefined, undefined, includeShadow),\n\
+             }});\n\
+           }} catch (err) {{\n\
+             finishErr(err);\n\
+             return;\n\
+           }}\n\
            slot.done = true;\n\
          }}\n\
          function finishErr(err) {{\n\
-           slot.result = JSON.stringify({{\n\
+           slot.result = __tbBidi.stringify({{\n\
+             __proto__: null,\n\
              type: 'exception',\n\
              realm: realmId,\n\
              exceptionDetails: __tbBidi.exceptionDetails(err, contextId, ownership),\n\
@@ -294,19 +296,17 @@ pub(crate) async fn call_function(state: &Arc<BidiState>, params: &Value) -> Bid
          }}\n\
          let decodedArgs, decodedThis;\n\
          try {{\n\
-           decodedArgs = rawArgs.map(a => __tbBidi.deserialize(a, contextId, realmId));\n\
+           decodedArgs = __tbBidi.mapItems(rawArgs, a => __tbBidi.deserialize(a, contextId, realmId));\n\
            decodedThis = rawThis === null ? undefined : __tbBidi.deserialize(rawThis, contextId, realmId);\n\
          }} catch (err) {{\n\
-           slot.result = JSON.stringify({{ __tbBidiError: String(err && err.message ? err.message : err) }});\n\
+           slot.result = __tbBidi.stringify({{ __proto__: null, __tbBidiError: host.__tbIntrinsics.String(err && err.message ? err.message : err) }});\n\
            slot.done = true;\n\
            return slot.result;\n\
          }}\n\
          try {{\n\
            const fn = host.evaluatePage({});\n\
            const value = host.apply(fn, decodedThis, decodedArgs);\n\
-           if (awaitPromise && value && typeof value.then === 'function') {{\n\
-             value.then(finishOk, finishErr);\n\
-           }} else {{\n\
+           if (!awaitPromise || !__tbBidi.awaitPromise(value, finishOk, finishErr)) {{\n\
              finishOk(value);\n\
            }}\n\
          }} catch (err) {{\n\
@@ -314,8 +314,8 @@ pub(crate) async fn call_function(state: &Arc<BidiState>, params: &Value) -> Bid
          }}\n\
          return slot.done ? slot.result : null;\n\
          }})()",
-        json!(ctx_id),
-        json!(realm_id),
+        json!(resolved.context),
+        json!(resolved.realm),
         json!(ownership),
         max_obj_depth,
         max_dom_depth,
@@ -325,23 +325,33 @@ pub(crate) async fn call_function(state: &Arc<BidiState>, params: &Value) -> Bid
         this_arg,
         json!(wrapped_fn)
     );
-    execute_and_collect(&tab, frame, sandbox.as_deref(), &run_script, slot_id).await
+    execute_and_collect(state, &resolved, &run_script, slot_id).await
 }
 
+fn world_source<'a>(sandbox: Option<&'a str>, source: &'a str) -> browser::ScriptSource<&'a str> {
+    match sandbox {
+        Some(world) => browser::ScriptSource::Isolated { world, source },
+        None => browser::ScriptSource::Browser(source),
+    }
+}
+
+// https://w3c.github.io/webdriver-bidi/#command-script-evaluate
+// https://w3c.github.io/webdriver-bidi/#event-script-realmDestroyed
 async fn execute_and_collect(
-    tab: &TabHandle,
-    frame: FrameId,
-    sandbox: Option<&str>,
+    state: &Arc<BidiState>,
+    target: &ResolvedTarget,
     script: &str,
     slot_id: u64,
 ) -> BidiResult {
-    let source = match sandbox {
-        Some(world) => browser::ScriptSource::Isolated {
-            world,
-            source: script,
-        },
-        None => browser::ScriptSource::Browser(script),
-    };
+    let ResolvedTarget {
+        tab,
+        frame,
+        sandbox,
+        realm,
+        ..
+    } = target;
+    let (frame, sandbox) = (*frame, sandbox.as_deref());
+    let source = world_source(sandbox, script);
     let initial = tab
         .execute_script(browser::ExecuteScriptOptions {
             frame,
@@ -354,34 +364,30 @@ async fn execute_and_collect(
     let raw_result = if let RemoteValue::String(s) = initial {
         Ok(s)
     } else {
-        let done_expr = format!(
-            "Boolean(host.__tbBidiSlots && host.__tbBidiSlots[{slot_id}] && host.__tbBidiSlots[{slot_id}].done)"
-        );
-        let done_source = match sandbox {
-            Some(world) => browser::ScriptSource::Isolated {
-                world,
-                source: done_expr.as_str(),
-            },
-            None => browser::ScriptSource::Browser(done_expr.as_str()),
+        let realm_lost = state.realms.lock().await.watch(realm, slot_id);
+        let settled = match realm_lost {
+            None => Ok(false),
+            Some(realm_lost) => {
+                let done_expr = format!(
+                    "Boolean(host.__tbBidiSlots && host.__tbBidiSlots[{slot_id}] && host.__tbBidiSlots[{slot_id}].done)"
+                );
+                let done_source = world_source(sandbox, &done_expr);
+                let settled = tokio::select! {
+                    settled = tab.run_until_js_true(browser::RunUntilJsTrueOptions {
+                        frame,
+                        source: done_source,
+                        timeout: None,
+                    }) => settled.map_err(|err| BidiError::unknown_error(err.to_string())),
+                    _ = realm_lost => Ok(false),
+                };
+                state.realms.lock().await.unwatch(realm, slot_id);
+                settled
+            }
         };
-        let settled = tab
-            .run_until_js_true(browser::RunUntilJsTrueOptions {
-                frame,
-                source: done_source,
-                timeout: Duration::from_secs(30),
-            })
-            .await
-            .map_err(|err| BidiError::unknown_error(err.to_string()));
         match settled {
             Ok(true) => {
                 let read_expr = format!("host.__tbBidiSlots[{slot_id}].result");
-                let read_source = match sandbox {
-                    Some(world) => browser::ScriptSource::Isolated {
-                        world,
-                        source: read_expr.as_str(),
-                    },
-                    None => browser::ScriptSource::Browser(read_expr.as_str()),
-                };
+                let read_source = world_source(sandbox, &read_expr);
                 match tab
                     .execute_script(browser::ExecuteScriptOptions {
                         frame,
@@ -396,18 +402,14 @@ async fn execute_and_collect(
                     Err(err) => Err(err),
                 }
             }
-            Ok(false) => Err(BidiError::unknown_error("script promise timed out")),
+            Ok(false) => Err(BidiError::unknown_error(format!(
+                "realm {realm} was destroyed before the awaited promise settled"
+            ))),
             Err(err) => Err(err),
         }
     };
     let cleanup = format!("host.__tbBidiSlots && delete host.__tbBidiSlots[{slot_id}]");
-    let cleanup_source = match sandbox {
-        Some(world) => browser::ScriptSource::Isolated {
-            world,
-            source: cleanup.as_str(),
-        },
-        None => browser::ScriptSource::Browser(cleanup.as_str()),
-    };
+    let cleanup_source = world_source(sandbox, &cleanup);
     let _ = tab
         .execute_script(browser::ExecuteScriptOptions {
             frame,
