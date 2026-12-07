@@ -325,7 +325,7 @@ pub enum BrowserEvent {
         column: u32,
     },
     // https://html.spec.whatwg.org/multipage/input.html#show-the-picker,-if-applicable
-    // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-file-dialog-opened — `picker` keys the element the page keeps in `host.__tbTrackFilePicker`.
+    // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-file-dialog-opened
     FileDialogOpened {
         picker: u64,
         multiple: bool,

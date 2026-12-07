@@ -1191,9 +1191,7 @@
       host.__tbShowFilePicker(element);
     }
   };
-  // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-file-dialog-opened — keeps the
-  // elements of recently opened file pickers so the automation layer can resolve them to a
-  // shared id; bounded so pages that open pickers with no session attached don't grow it.
+  // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-file-dialog-opened — UA-defined: the 32 most recent picker ids stay resolvable.
   const filePickers = new Map();
   let nextFilePicker = 0;
   host.__tbTrackFilePicker = element => {

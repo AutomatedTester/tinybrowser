@@ -239,7 +239,7 @@ pub(crate) async fn call_function(state: &Arc<BidiState>, params: &Value) -> Bid
          if (!host.__tbBidiSlots) host.__tbBidiSlots = Object.create(null);\n\
          const slot = {{ done: false, result: null }};\n\
          host.__tbBidiSlots[{slot_id}] = slot;\n\
-         // https://w3c.github.io/webdriver-bidi/#command-script-evaluate\n\
+         // https://w3c.github.io/webdriver-bidi/#command-script-callFunction\n\
          if ({user_activation}) host.__tbWebDriverActivateUser();\n\
          const contextId = {};\n\
          const realmId = {};\n\

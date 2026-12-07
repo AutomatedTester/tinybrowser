@@ -398,17 +398,15 @@ pub(crate) async fn emit_file_dialog_opened(
         dialog.picker,
         json!(context),
     );
-    let shared_id = match tab
+    let shared_id = tab
         .execute_script(browser::ExecuteScriptOptions {
             frame: dialog.frame,
             source: browser::ScriptSource::Browser(&script),
             timeout: Some(Duration::from_secs(10)),
         })
         .await
-    {
-        Ok(RemoteValue::String(id)) => Some(id),
-        _ => None,
-    };
+        .ok()
+        .and_then(into_shared_id);
     let mut params = json!({
         "context": context,
         "userContext": user_context.as_str(),
@@ -420,4 +418,17 @@ pub(crate) async fn emit_file_dialog_opened(
     state
         .emit_with_context(METHOD, Some(dialog.tab_id), Some(&user_context), params)
         .await;
+}
+
+fn into_shared_id(value: RemoteValue) -> Option<String> {
+    match value {
+        RemoteValue::String(id) => Some(id),
+        RemoteValue::Undefined
+        | RemoteValue::Null
+        | RemoteValue::Bool(_)
+        | RemoteValue::Number(_)
+        | RemoteValue::List(_)
+        | RemoteValue::Map(_)
+        | RemoteValue::Node(_) => None,
+    }
 }

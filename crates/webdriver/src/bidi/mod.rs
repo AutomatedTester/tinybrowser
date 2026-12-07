@@ -1251,8 +1251,7 @@ async fn forward_tab_event(
         TabEvent::Binding { name, payload } if name == BIDI_CHANNEL_BINDING => {
             forward_channel_binding(state, tab_id, tab, &main_ctx, &payload).await;
         }
-        // https://w3c.github.io/webdriver-bidi/#event-input-fileDialogOpened — resolving the
-        // element runs a script in the tab, so it runs off the tab's event loop.
+        // https://w3c.github.io/webdriver-bidi/#event-input-fileDialogOpened
         TabEvent::FileDialogOpened {
             frame,
             picker,
