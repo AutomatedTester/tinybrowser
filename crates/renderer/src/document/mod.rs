@@ -5241,6 +5241,106 @@ mod tests {
         );
     }
 
+    // https://w3c.github.io/webdriver-bidi/#type-script-StackTrace
+    #[test]
+    fn a_console_entry_captures_the_calling_functions() {
+        let mut engine = Engine::new(
+            Arc::new(NullServices::default()),
+            Arc::new(crate::js::Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+        );
+        let body = "<!doctype html><title>stack</title>\
+             <script>\
+               function foo() { console.log('cheese'); }\
+               function bar() { foo(); }\
+               bar();\
+             </script>";
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &Mount {
+                    head: ResponseHead::local(
+                        "https://example.test/stack".parse().expect("URL"),
+                        Some("text/html".into()),
+                        None,
+                    ),
+                    tab: TabState::default(),
+                    body: body.as_bytes().to_vec(),
+                },
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        let events = engine.take_browser_events().expect("events");
+        let stack = events
+            .iter()
+            .find_map(|(_, event)| match event {
+                BrowserEvent::Console { stack, .. } => Some(stack),
+                _ => None,
+            })
+            .expect("console event");
+        let names: Vec<&str> = stack
+            .iter()
+            .map(|frame| frame.function_name.as_str())
+            .collect();
+        assert_eq!(names, ["foo", "bar", ""]);
+        assert!(
+            stack
+                .iter()
+                .all(|frame| frame.url == "https://example.test/stack")
+        );
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#type-script-StackTrace
+    #[test]
+    fn an_uncaught_error_captures_the_throwing_functions() {
+        let mut engine = Engine::new(
+            Arc::new(NullServices::default()),
+            Arc::new(crate::js::Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+        );
+        let body = "<!doctype html><title>throw</title>\
+             <script>\
+               function foo() { throw new Error('cheese'); }\
+               function bar() { foo(); }\
+               bar();\
+             </script>";
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &Mount {
+                    head: ResponseHead::local(
+                        "https://example.test/throw".parse().expect("URL"),
+                        Some("text/html".into()),
+                        None,
+                    ),
+                    tab: TabState::default(),
+                    body: body.as_bytes().to_vec(),
+                },
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        let events = engine.take_browser_events().expect("events");
+        let stack = events
+            .iter()
+            .find_map(|(_, event)| match event {
+                BrowserEvent::ExceptionThrown { stack, .. } => Some(stack),
+                _ => None,
+            })
+            .expect("exception event");
+        let names: Vec<&str> = stack
+            .iter()
+            .map(|frame| frame.function_name.as_str())
+            .collect();
+        assert_eq!(names, ["foo", "bar", ""]);
+        assert!(
+            stack
+                .iter()
+                .all(|frame| frame.url == "https://example.test/throw")
+        );
+    }
+
     #[test]
     fn a_diagnostic_event_is_evicted_instead_of_tripping_overflow() {
         let mut events = vec![
@@ -5252,7 +5352,7 @@ mod tests {
                     filename: "page".into(),
                     line: 1,
                     column: 1,
-                    stack: String::new(),
+                    stack: Vec::new(),
                 }),
             ),
         ];

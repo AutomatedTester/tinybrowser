@@ -1377,7 +1377,7 @@ pub(crate) enum RealmRequest {
         level: crate::protocol::ConsoleLevel,
         args: String,
         // https://w3c.github.io/webdriver-bidi/#type-script-StackTrace
-        stack: String,
+        stack: Vec<crate::protocol::StackFrame>,
         // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-createIsolatedWorld
         world: Option<String>,
     },
@@ -1388,7 +1388,7 @@ pub(crate) enum RealmRequest {
         line: u32,
         column: u32,
         // https://w3c.github.io/webdriver-bidi/#type-script-StackTrace
-        stack: String,
+        stack: Vec<crate::protocol::StackFrame>,
     },
     // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-file-dialog-opened
     FileDialogOpened {

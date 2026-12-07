@@ -528,8 +528,28 @@ async fn forward_tab_events(
     state: &Arc<BidiState>,
     tab_id: TabId,
     tab: TabHandle,
+    rx: mpsc::Receiver<TabEvent>,
+    cancel: mpsc::UnboundedReceiver<()>,
+) {
+    // https://w3c.github.io/webdriver-bidi/#module-log — a dedicated worker keeps log serialization off the tab event loop.
+    let (log_tx, log_rx) = mpsc::unbounded_channel();
+    let worker = log::forward_log_entries(Arc::clone(state), tab.clone(), log_rx);
+    let forwarder = forward_tab_event_loop(state, tab_id, &tab, rx, cancel, log_tx);
+    tokio::pin!(worker);
+    tokio::pin!(forwarder);
+    tokio::select! {
+        () = forwarder => {}
+        () = worker => {}
+    }
+}
+
+async fn forward_tab_event_loop(
+    state: &Arc<BidiState>,
+    tab_id: TabId,
+    tab: &TabHandle,
     mut rx: mpsc::Receiver<TabEvent>,
     mut cancel: mpsc::UnboundedReceiver<()>,
+    log_tx: mpsc::UnboundedSender<log::LogJob>,
 ) {
     loop {
         let event = tokio::select! {
@@ -540,7 +560,7 @@ async fn forward_tab_events(
                 None => break,
             },
         };
-        forward_tab_event(state, tab_id, &tab, event).await;
+        forward_tab_event(state, tab_id, tab, event, &log_tx).await;
     }
 }
 
@@ -1136,11 +1156,16 @@ async fn forward_nav_tab_event(
     .await;
 }
 
+fn enqueue_log(log_tx: &mpsc::UnboundedSender<log::LogJob>, job: log::LogJob) {
+    let _ = log_tx.send(job);
+}
+
 async fn forward_tab_event(
     state: &Arc<BidiState>,
     tab_id: TabId,
     tab: &browser::TabHandle,
     event: TabEvent,
+    log_tx: &mpsc::UnboundedSender<log::LogJob>,
 ) {
     let ts = now_millis();
     let main_ctx = format_context_id(tab_id, FrameId::MAIN);
@@ -1198,11 +1223,9 @@ async fn forward_tab_event(
             )
             .await;
         }
-        event @ TabEvent::Console { .. } => {
-            log::forward_console_call(state, tab_id, tab, event, ts).await;
-        }
+        event @ TabEvent::Console { .. } => enqueue_log(log_tx, log::LogJob::console(event, ts)),
         event @ TabEvent::ExceptionThrown { .. } => {
-            log::forward_reported_error(state, tab_id, tab, event, ts).await;
+            enqueue_log(log_tx, log::LogJob::exception(event, ts));
         }
         TabEvent::Binding { name, payload } if name == BIDI_CHANNEL_BINDING => {
             forward_channel_binding(state, tab_id, tab, &main_ctx, &payload).await;

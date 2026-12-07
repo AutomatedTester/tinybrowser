@@ -102,12 +102,14 @@ export type ConsoleLevel =
   | "assert"
   | "trace"
   | "dir"
+  | "dir-xml"
   | "table"
   | "start-group"
   | "start-group-collapsed"
   | "end-group"
   | "clear"
   | "count"
+  | "time-log"
   | "time-end";
 
 export interface ScriptException {

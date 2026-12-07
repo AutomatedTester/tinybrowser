@@ -76,37 +76,15 @@ globalThis.clearInterval = globalThis.clearTimeout;
 if (typeof globalThis.console === 'undefined') {
   // https://console.spec.whatwg.org/#console-namespace
   // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-consoleAPICalled
-  const ErrorCtor = Error;
   const now = () => (globalThis.performance && typeof globalThis.performance.now === 'function')
     ? globalThis.performance.now()
     : Date.now();
-  // https://w3c.github.io/webdriver-bidi/#type-script-StackTrace
-  const currentStack = () => {
-    let stack = '';
-    try {
-      const prepare = ErrorCtor.prepareStackTrace;
-      const limit = ErrorCtor.stackTraceLimit;
-      ErrorCtor.prepareStackTrace = undefined;
-      ErrorCtor.stackTraceLimit = 64;
-      try {
-        stack = new ErrorCtor().stack;
-      } finally {
-        ErrorCtor.prepareStackTrace = prepare;
-        ErrorCtor.stackTraceLimit = limit;
-      }
-    } catch (_) {
-      stack = '';
-    }
-    return typeof host.__tbCallFrames === 'function'
-      ? host.__tbCallFrames(typeof stack === 'string' ? stack : '')
-      : '[]';
-  };
   // https://console.spec.whatwg.org/#logger
   const emit = (type, parts) => {
     const args = [];
     for (let index = 0; index < parts.length; index++)
       args[index] = host.remoteObject(parts[index]);
-    host.__tbConsoleCall(type, host.apply(host.stringify, null, [args]), currentStack());
+    host.__tbConsoleCall(type, host.apply(host.stringify, null, [args]));
   };
   const call = (type) => (...parts) => emit(type, parts);
   const labelOf = (label) => label === undefined ? 'default' : String(label);
@@ -121,7 +99,7 @@ if (typeof globalThis.console === 'undefined') {
   globalThis.console = {
     log: call('log'), info: call('info'), warn: call('warning'),
     error: call('error'), debug: call('debug'), trace: call('trace'),
-    dir: call('dir'), dirxml: call('dir'), table: call('table'),
+    dir: call('dir'), dirxml: call('dirxml'), table: call('table'),
     group: call('startGroup'), groupCollapsed: call('startGroupCollapsed'),
     groupEnd: call('endGroup'),
     // https://console.spec.whatwg.org/#assert
@@ -154,7 +132,7 @@ if (typeof globalThis.console === 'undefined') {
     timeLog: (label, ...data) => {
       label = labelOf(label);
       if (!timers.has(label)) emit('warning', [`Timer '${label}' does not exist`]);
-      else emit('log', [elapsed(label), ...data]);
+      else emit('timeLog', [elapsed(label), ...data]);
     },
     // https://console.spec.whatwg.org/#timeend
     timeEnd: (label) => {

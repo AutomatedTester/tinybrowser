@@ -316,7 +316,7 @@ pub enum BrowserEvent {
         level: ConsoleLevel,
         args: String,
         // https://w3c.github.io/webdriver-bidi/#type-script-StackTrace
-        stack: String,
+        stack: Vec<StackFrame>,
         // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-createIsolatedWorld
         world: Option<String>,
     },
@@ -328,7 +328,7 @@ pub enum BrowserEvent {
         line: u32,
         column: u32,
         // https://w3c.github.io/webdriver-bidi/#type-script-StackTrace
-        stack: String,
+        stack: Vec<StackFrame>,
     },
     // https://html.spec.whatwg.org/multipage/input.html#show-the-picker,-if-applicable
     // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-file-dialog-opened
@@ -338,7 +338,18 @@ pub enum BrowserEvent {
     },
 }
 
-// https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#type-ConsoleApiType
+// https://w3c.github.io/webdriver-bidi/#type-script-StackFrame
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StackFrame {
+    pub function_name: String,
+    pub url: String,
+    pub line_number: u32,
+    pub column_number: u32,
+}
+
+// https://console.spec.whatwg.org/#console-namespace
+// https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#type-ConsoleApiType — TimeLog has no CDP type; the CDP layer maps it to log.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ConsoleLevel {
@@ -350,12 +361,14 @@ pub enum ConsoleLevel {
     Assert,
     Trace,
     Dir,
+    DirXml,
     Table,
     StartGroup,
     StartGroupCollapsed,
     EndGroup,
     Clear,
     Count,
+    TimeLog,
     TimeEnd,
 }
 
@@ -372,12 +385,14 @@ impl ConsoleLevel {
             Self::Assert => "assert",
             Self::Trace => "trace",
             Self::Dir => "dir",
+            Self::DirXml => "dirxml",
             Self::Table => "table",
             Self::StartGroup => "startGroup",
             Self::StartGroupCollapsed => "startGroupCollapsed",
             Self::EndGroup => "endGroup",
             Self::Clear => "clear",
             Self::Count => "count",
+            Self::TimeLog => "timeLog",
             Self::TimeEnd => "timeEnd",
         }
     }
@@ -393,12 +408,14 @@ impl ConsoleLevel {
             "assert" => Some(Self::Assert),
             "trace" => Some(Self::Trace),
             "dir" => Some(Self::Dir),
+            "dirxml" => Some(Self::DirXml),
             "table" => Some(Self::Table),
             "startGroup" => Some(Self::StartGroup),
             "startGroupCollapsed" => Some(Self::StartGroupCollapsed),
             "endGroup" => Some(Self::EndGroup),
             "clear" => Some(Self::Clear),
             "count" => Some(Self::Count),
+            "timeLog" => Some(Self::TimeLog),
             "timeEnd" => Some(Self::TimeEnd),
             _ => None,
         }

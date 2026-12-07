@@ -195,12 +195,14 @@ fn console_level(level: ConsoleLevel) -> WitConsoleLevel {
         ConsoleLevel::Assert => WitConsoleLevel::Assert,
         ConsoleLevel::Trace => WitConsoleLevel::Trace,
         ConsoleLevel::Dir => WitConsoleLevel::Dir,
+        ConsoleLevel::DirXml => WitConsoleLevel::DirXml,
         ConsoleLevel::Table => WitConsoleLevel::Table,
         ConsoleLevel::StartGroup => WitConsoleLevel::StartGroup,
         ConsoleLevel::StartGroupCollapsed => WitConsoleLevel::StartGroupCollapsed,
         ConsoleLevel::EndGroup => WitConsoleLevel::EndGroup,
         ConsoleLevel::Clear => WitConsoleLevel::Clear,
         ConsoleLevel::Count => WitConsoleLevel::Count,
+        ConsoleLevel::TimeLog => WitConsoleLevel::TimeLog,
         ConsoleLevel::TimeEnd => WitConsoleLevel::TimeEnd,
     }
 }

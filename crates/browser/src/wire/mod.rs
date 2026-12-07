@@ -552,7 +552,7 @@ mod tests {
             RendererEvent::Browser(BrowserEvent::Console {
                 level: ConsoleLevel::Log,
                 args: format!("{index}{}", "x".repeat(bytes)),
-                stack: String::new(),
+                stack: Vec::new(),
                 world: None,
             }),
         )

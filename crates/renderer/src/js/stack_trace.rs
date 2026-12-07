@@ -1,8 +1,10 @@
 // https://w3c.github.io/webdriver-bidi/#type-script-StackTrace
 
-use serde_json::{Value, json};
+use rquickjs::{Ctx, Exception};
 
+use crate::js::bindings;
 use crate::js::world::World;
+use crate::protocol::StackFrame;
 
 // https://w3c.github.io/webdriver-bidi/#type-script-StackFrame
 #[derive(Debug, PartialEq, Eq)]
@@ -40,7 +42,10 @@ pub(super) fn parse_frame(line: &str) -> Option<RawFrame<'_>> {
 }
 
 // https://w3c.github.io/webdriver-bidi/#type-script-StackFrame
-pub(super) fn call_frames(stack: &str, base_line_of: impl Fn(&str) -> Option<u32>) -> Vec<Value> {
+pub(super) fn call_frames(
+    stack: &str,
+    base_line_of: impl Fn(&str) -> Option<u32>,
+) -> Vec<StackFrame> {
     let mut frames = Vec::new();
     for line in stack.lines() {
         let Some(frame) = parse_frame(line) else {
@@ -61,12 +66,12 @@ pub(super) fn call_frames(stack: &str, base_line_of: impl Fn(&str) -> Option<u32
         } else {
             (base_line + frame.line).saturating_sub(2)
         };
-        frames.push(json!({
-            "functionName": frame.function,
-            "url": url,
-            "lineNumber": line_number,
-            "columnNumber": frame.column.saturating_sub(1),
-        }));
+        frames.push(StackFrame {
+            function_name: frame.function.to_owned(),
+            url: url.to_owned(),
+            line_number,
+            column_number: frame.column.saturating_sub(1),
+        });
     }
     frames
 }
@@ -87,25 +92,31 @@ pub(crate) fn inline_script_name(
     name
 }
 
-pub(super) fn call_frames_json(world: &World, stack: &str) -> String {
-    let frames = {
-        let doc = world.doc();
-        call_frames(stack, |file| {
-            if let Some(line) = doc.state.inline_script_lines.get(file) {
-                return Some(*line);
-            }
-            let key = crate::js::modules::ModuleKey::from_name(file)?;
-            let module = doc.state.module_map.get(&key)?;
-            module.inline.then_some(module.base_line)
-        })
-    };
-    Value::Array(frames).to_string()
+pub(super) fn call_frames_for(world: &World, stack: &str) -> Vec<StackFrame> {
+    let doc = world.doc();
+    call_frames(stack, |file| {
+        if let Some(line) = doc.state.inline_script_lines.get(file) {
+            return Some(*line);
+        }
+        let key = crate::js::modules::ModuleKey::from_name(file)?;
+        let module = doc.state.module_map.get(&key)?;
+        module.inline.then_some(module.base_line)
+    })
+}
+
+// https://w3c.github.io/webdriver-bidi/#type-script-StackTrace — JS_NewError reads the engine stack without writing Error.prepareStackTrace or Error.stackTraceLimit.
+pub(super) fn current_frames(ctx: &Ctx<'_>) -> Vec<StackFrame> {
+    let stack = Exception::from_message(ctx.clone(), "")
+        .ok()
+        .and_then(|error| error.stack())
+        .unwrap_or_default();
+    bindings::try_world(ctx).map_or_else(Vec::new, |world| call_frames_for(&world.borrow(), &stack))
 }
 
 #[cfg(test)]
 mod tests {
     use super::{RawFrame, call_frames, parse_frame};
-    use serde_json::json;
+    use crate::protocol::StackFrame;
 
     #[test]
     fn parses_named_and_anonymous_frames() {
@@ -141,9 +152,24 @@ mod tests {
         assert_eq!(
             frames,
             vec![
-                json!({"functionName": "foo", "url": "https://a.test/", "lineNumber": 3, "columnNumber": 50}),
-                json!({"functionName": "", "url": "https://a.test/", "lineNumber": 5, "columnNumber": 16}),
-                json!({"functionName": "ext", "url": "https://a.test/ext.js", "lineNumber": 6, "columnNumber": 1}),
+                StackFrame {
+                    function_name: "foo".into(),
+                    url: "https://a.test/".into(),
+                    line_number: 3,
+                    column_number: 50,
+                },
+                StackFrame {
+                    function_name: String::new(),
+                    url: "https://a.test/".into(),
+                    line_number: 5,
+                    column_number: 16,
+                },
+                StackFrame {
+                    function_name: "ext".into(),
+                    url: "https://a.test/ext.js".into(),
+                    line_number: 6,
+                    column_number: 1,
+                },
             ]
         );
     }

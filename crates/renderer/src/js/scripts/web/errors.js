@@ -126,11 +126,6 @@
     return baseLine === 0 ? location.line : baseLine + location.line - 1;
   };
 
-  // https://w3c.github.io/webdriver-bidi/#type-script-StackTrace
-  const framesOf = stack => typeof host.__tbCallFrames === 'function'
-    ? host.__tbCallFrames(typeof stack === 'string' ? stack : '')
-    : '[]';
-
   let reporting = false;
 
   host.__tbReportException = function(caught, meta) {
@@ -153,7 +148,7 @@
       // https://html.spec.whatwg.org/multipage/webappapis.html#report-an-exception
       const { filename, lineno, colno } = details();
       if (typeof host.__tbExceptionThrown === 'function') {
-        host.__tbExceptionThrown(info.message, filename, lineno >>> 0, colno >>> 0, framesOf(info.stack));
+        host.__tbExceptionThrown(info.message, filename, lineno >>> 0, colno >>> 0, info.stack);
       }
       if (typeof host.__tbWorkerUnhandled === 'function') {
         host.__tbWorkerUnhandled(info.message, filename, lineno, colno);
@@ -174,7 +169,7 @@
       });
       host.__tbDispatchTrusted(event);
       if (!event.defaultPrevented && typeof host.__tbExceptionThrown === 'function') {
-        host.__tbExceptionThrown(info.message, filename, event.lineno >>> 0, event.colno >>> 0, framesOf(info.stack));
+        host.__tbExceptionThrown(info.message, filename, event.lineno >>> 0, event.colno >>> 0, info.stack);
       }
       // https://html.spec.whatwg.org/multipage/workers.html#runtime-script-errors-in-workers
       if (!event.defaultPrevented && typeof host.__tbWorkerUnhandled === 'function') {

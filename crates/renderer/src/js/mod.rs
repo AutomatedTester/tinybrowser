@@ -2184,39 +2184,22 @@ impl JsRealm {
         bridge::object(ctx)?.set(
             "__tbConsoleCall",
             Func::from(
-                move |ctx: Ctx<'_>,
-                      level: String,
-                      args: String,
-                      stack: rquickjs::function::Opt<String>|
-                      -> rquickjs::Result<()> {
+                move |ctx: Ctx<'_>, level: String, args: String| -> rquickjs::Result<()> {
                     let level = ConsoleLevel::parse_js(&level)
                         .ok_or_else(|| Exception::throw_type(&ctx, "unknown console level"))?;
                     // https://w3c.github.io/webdriver-bidi/#get-the-source
                     let world = bindings::try_world(&ctx)
                         .and_then(|world| world.borrow().isolated_name().map(str::to_owned));
+                    let stack = stack_trace::current_frames(&ctx);
                     console_outbox
                         .borrow_mut()
                         .push_back(RealmRequest::Console {
                             level,
                             args,
-                            stack: stack.0.unwrap_or_default(),
+                            stack,
                             world,
                         });
                     Ok(())
-                },
-            ),
-        )?;
-
-        // https://w3c.github.io/webdriver-bidi/#type-script-StackTrace
-        bridge::object(ctx)?.set(
-            "__tbCallFrames",
-            Func::from(
-                |ctx: Ctx<'_>, stack: rquickjs::function::Opt<String>| -> String {
-                    let stack = stack.0.unwrap_or_default();
-                    match bindings::try_world(&ctx) {
-                        Some(world) => stack_trace::call_frames_json(&world.borrow(), &stack),
-                        None => String::from("[]"),
-                    }
                 },
             ),
         )?;
@@ -2226,11 +2209,17 @@ impl JsRealm {
         bridge::object(ctx)?.set(
             "__tbExceptionThrown",
             Func::from(
-                move |text: String,
+                move |ctx: Ctx<'_>,
+                      text: String,
                       filename: String,
                       line: u32,
                       column: u32,
                       stack: rquickjs::function::Opt<String>| {
+                    let stack = stack.0.unwrap_or_default();
+                    let stack = match bindings::try_world(&ctx) {
+                        Some(world) => stack_trace::call_frames_for(&world.borrow(), &stack),
+                        None => Vec::new(),
+                    };
                     exception_outbox
                         .borrow_mut()
                         .push_back(RealmRequest::ExceptionThrown {
@@ -2238,7 +2227,7 @@ impl JsRealm {
                             filename,
                             line,
                             column,
-                            stack: stack.0.unwrap_or_default(),
+                            stack,
                         });
                 },
             ),

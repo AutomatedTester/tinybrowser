@@ -3,12 +3,47 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use browser::{ConsoleLevel, FrameId, RemoteValue, TabEvent, TabHandle, TabId};
+use browser::{ConsoleLevel, FrameId, RemoteValue, StackFrame, TabEvent, TabHandle, TabId};
 use serde_json::{Value, json};
+use tokio::sync::mpsc;
 
 use crate::bidi::BidiState;
-use crate::bidi::protocol::BIDI_RUNTIME_JS;
+use crate::bidi::protocol::runtime_js;
 use crate::session::format_context_id;
+
+// https://w3c.github.io/webdriver-bidi/#module-log
+pub(crate) enum LogJob {
+    Console { event: TabEvent, timestamp: u64 },
+    Exception { event: TabEvent, timestamp: u64 },
+}
+
+impl LogJob {
+    pub(crate) fn console(event: TabEvent, timestamp: u64) -> Self {
+        Self::Console { event, timestamp }
+    }
+
+    pub(crate) fn exception(event: TabEvent, timestamp: u64) -> Self {
+        Self::Exception { event, timestamp }
+    }
+}
+
+// https://w3c.github.io/webdriver-bidi/#module-log — entries share one per-tab queue so serialization cannot fill the 256-entry tab subscriber channel and log order stays stable.
+pub(crate) async fn forward_log_entries(
+    state: Arc<BidiState>,
+    tab: TabHandle,
+    mut jobs: mpsc::UnboundedReceiver<LogJob>,
+) {
+    while let Some(job) = jobs.recv().await {
+        match job {
+            LogJob::Console { event, timestamp } => {
+                forward_console_call(&state, tab.id(), &tab, event, timestamp).await;
+            }
+            LogJob::Exception { event, timestamp } => {
+                forward_reported_error(&state, tab.id(), &tab, event, timestamp).await;
+            }
+        }
+    }
+}
 
 // https://w3c.github.io/webdriver-bidi/#console-steps
 pub(crate) async fn forward_console_call(
@@ -50,7 +85,7 @@ pub(crate) async fn forward_console_call(
                 },
                 "text": console_text(&args),
                 "timestamp": timestamp,
-                "stackTrace": { "callFrames": stack_frames(&stack) },
+                "stackTrace": { "callFrames": stack },
                 "method": method,
                 "args": args,
             }),
@@ -79,14 +114,14 @@ pub(crate) async fn forward_reported_error(
     };
     let context = format_context_id(tab_id, frame);
     let text = text.strip_prefix("Uncaught ").unwrap_or(&text);
-    let mut frames = stack_frames(&stack);
+    let mut frames = stack;
     if frames.is_empty() && !filename.is_empty() {
-        frames.push(json!({
-            "functionName": "",
-            "url": filename,
-            "lineNumber": line.saturating_sub(1),
-            "columnNumber": column.saturating_sub(1),
-        }));
+        frames.push(StackFrame {
+            function_name: String::new(),
+            url: filename,
+            line_number: line.saturating_sub(1),
+            column_number: column.saturating_sub(1),
+        });
     }
     let realm = source_realm(state, tab_id, frame, None).await;
     let user_context = tab.user_context().clone();
@@ -135,19 +170,16 @@ pub(crate) fn level_and_method(level: ConsoleLevel) -> Option<(&'static str, &'s
         ConsoleLevel::Assert => ("error", "assert"),
         ConsoleLevel::Trace => ("debug", "trace"),
         ConsoleLevel::Dir => ("info", "dir"),
+        ConsoleLevel::DirXml => ("info", "dirxml"),
         ConsoleLevel::Table => ("info", "table"),
         ConsoleLevel::StartGroup => ("info", "group"),
         ConsoleLevel::StartGroupCollapsed => ("info", "groupCollapsed"),
         ConsoleLevel::EndGroup => ("info", "groupEnd"),
         ConsoleLevel::Count => ("info", "count"),
+        ConsoleLevel::TimeLog => ("info", "timeLog"),
         ConsoleLevel::TimeEnd => ("info", "timeEnd"),
         ConsoleLevel::Clear => return None,
     })
-}
-
-// https://w3c.github.io/webdriver-bidi/#type-script-StackTrace
-fn stack_frames(stack: &str) -> Vec<Value> {
-    serde_json::from_str::<Vec<Value>>(stack).unwrap_or_default()
 }
 
 // https://w3c.github.io/webdriver-bidi/#serialize-as-a-remote-value
@@ -168,8 +200,9 @@ async fn serialize_args(
         return args;
     }
     let ids: Vec<&str> = handles.iter().map(|(_, id)| *id).collect();
+    let runtime = runtime_js();
     let script = format!(
-        "(() => {{ {BIDI_RUNTIME_JS}\n\
+        "(() => {{ {runtime}\n\
          const ids = {ids};\n\
          const contextId = {context};\n\
          return JSON.stringify(ids.map(id => {{\n\
@@ -366,8 +399,52 @@ fn sized(name: &str, value: Option<&Value>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{console_text, primitive_remote_value};
+    use browser::{ConsoleLevel, StackFrame};
     use serde_json::json;
+
+    use super::{console_text, level_and_method, primitive_remote_value};
+
+    // https://console.spec.whatwg.org/#method-attributes
+    #[test]
+    fn console_methods_match_the_console_spec() {
+        assert_eq!(
+            level_and_method(ConsoleLevel::TimeLog),
+            Some(("info", "timeLog"))
+        );
+        assert_eq!(
+            level_and_method(ConsoleLevel::DirXml),
+            Some(("info", "dirxml"))
+        );
+        assert_eq!(
+            level_and_method(ConsoleLevel::Warning),
+            Some(("warn", "warn"))
+        );
+        assert_eq!(
+            level_and_method(ConsoleLevel::TimeEnd),
+            Some(("info", "timeEnd"))
+        );
+        assert_eq!(level_and_method(ConsoleLevel::Clear), None);
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#type-script-StackFrame
+    #[test]
+    fn stack_frames_serialize_with_bidi_field_names() {
+        let frames = vec![StackFrame {
+            function_name: "foo".into(),
+            url: "https://a.test/".into(),
+            line_number: 4,
+            column_number: 41,
+        }];
+        assert_eq!(
+            json!({ "callFrames": frames }),
+            json!({ "callFrames": [{
+                "functionName": "foo",
+                "url": "https://a.test/",
+                "lineNumber": 4,
+                "columnNumber": 41,
+            }] })
+        );
+    }
 
     #[test]
     fn text_joins_primitives_and_summarises_objects() {
