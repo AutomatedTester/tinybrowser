@@ -49,7 +49,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
-      playwright: ${{ steps.detect.outputs.playwright }}
+      engine: ${{ steps.detect.outputs.engine }}
       wpt: ${{ steps.detect.outputs.wpt }}
     steps:
       - id: detect
@@ -63,32 +63,32 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "$EVENT_NAME" != pull_request ]]; then
-            echo "playwright=true" >> "$GITHUB_OUTPUT"
+            echo "engine=true" >> "$GITHUB_OUTPUT"
             echo "wpt=true" >> "$GITHUB_OUTPUT"
-            echo "playwright=true wpt=true"
+            echo "engine=true wpt=true"
             exit 0
           fi
-          pw=false
+          engine=false
           wpt=false
           if [[ " $LABELS " == *" full-wpt "* ]]; then
             wpt=true
           fi
           if ! files="$(gh api "repos/$REPO/pulls/$PR_NUMBER/files" --paginate --jq '.[].filename')"; then
-            echo "::warning::could not list the files of pull request $PR_NUMBER; running the Playwright gate"
-            pw=true
+            echo "::warning::could not list the files of pull request $PR_NUMBER; running the engine jobs"
+            engine=true
             files=""
           fi
           while IFS= read -r f; do
             [[ -z "$f" ]] && continue
             case "$f" in
-              crates/*|src/*|Cargo.toml|Cargo.lock|build.rs|.cargo/*|rust-toolchain.toml|third_party/*|tools/playwright/*|.github/workflows/ci.yml)
-                pw=true
+              crates/*|src/*|Cargo.toml|Cargo.lock|build.rs|.cargo/*|rust-toolchain.toml|third_party/*|tools/check|tools/playwright/*|tools/wpt/*|tools/wpt-report/*|.github/actions/*|.github/workflows/ci.yml)
+                engine=true
                 ;;
             esac
           done <<< "$files"
-          echo "playwright=$pw" >> "$GITHUB_OUTPUT"
+          echo "engine=$engine" >> "$GITHUB_OUTPUT"
           echo "wpt=$wpt" >> "$GITHUB_OUTPUT"
-          echo "playwright=$pw wpt=$wpt"
+          echo "engine=$engine wpt=$wpt"
 
   packages:
     name: packages
@@ -142,8 +142,25 @@ jobs:
         working-directory: apps/website
         run: bun run check:ci
 
-  check:
+  lint:
+    name: lint
     if: ${{ github.event.action != 'labeled' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: WPT submodule (shallow)
+        run: git submodule update --init --depth 1 third_party/wpt
+      - uses: astral-sh/setup-uv@v10.3.3
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Lint gate
+        run: tools/check lint
+
+  check:
+    needs: [changes]
+    if: ${{ github.event.action != 'labeled' && needs.changes.outputs.engine == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -160,11 +177,11 @@ jobs:
           node-version: "22"
           cache: npm
           cache-dependency-path: tools/playwright/package-lock.json
-      - name: Workspace gate
+      - name: Build gate
         env:
           SCCACHE_GHA_ENABLED: "true"
           RUSTC_WRAPPER: "sccache"
-        run: tools/check clippy
+        run: tools/check build
       - name: Tests
         env:
           SCCACHE_GHA_ENABLED: "true"
@@ -204,7 +221,8 @@ jobs:
 
   wasm-core:
     name: wasm-core
-    if: ${{ github.event.action != 'labeled' }}
+    needs: [changes]
+    if: ${{ github.event.action != 'labeled' && needs.changes.outputs.engine == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -221,7 +239,8 @@ jobs:
 
   blitz-fork-tests:
     name: blitz fork tests
-    if: ${{ github.event.action != 'labeled' }}
+    needs: [changes]
+    if: ${{ github.event.action != 'labeled' && needs.changes.outputs.engine == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
@@ -245,7 +264,8 @@ jobs:
           -p blitz-tests -p blitz-test-harness
 
   sandbox:
-    if: ${{ github.event.action != 'labeled' }}
+    needs: [changes]
+    if: ${{ github.event.action != 'labeled' && needs.changes.outputs.engine == 'true' }}
     strategy:
       fail-fast: false
       matrix:
@@ -272,7 +292,7 @@ jobs:
   playwright:
     name: playwright
     needs: [changes]
-    if: ${{ github.event.action != 'labeled' && needs.changes.outputs.playwright == 'true' }}
+    if: ${{ github.event.action != 'labeled' && needs.changes.outputs.engine == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:

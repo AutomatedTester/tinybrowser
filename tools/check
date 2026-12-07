@@ -6,7 +6,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
 usage() {
-  echo "usage: tools/check [clippy|valgrind [crate...]]" >&2
+  echo "usage: tools/check [clippy|lint|build|valgrind [crate...]]" >&2
   exit 2
 }
 
@@ -89,7 +89,6 @@ run_py() {
   fi
   uvx "$RUFF_PIN" check tools/wpt
   uvx "$RUFF_PIN" format --check tools/wpt
-  run_tool python3 tools/wpt/cli.py selftest
   if [[ ! -f third_party/wpt/wpt ]]; then
     echo "py: skipping ty, WPT checkout missing (git submodule update --init third_party/wpt)" >&2
     return 0
@@ -204,20 +203,35 @@ run_mime_guard() {
   return "$status"
 }
 
+run_build() {
+  run_rust
+  run_tool python3 tools/wpt/cli.py selftest
+}
+
+run_lint() {
+  tools/webidl/import --check
+  run_crate_boundaries
+  run_buffer_source_guard
+  run_runtime_guard
+  run_protocol_core_guard
+  run_animation_frame_guard
+  run_media_feature_guard
+  run_mime_guard
+  run_comments
+  run_js
+  run_py
+}
+
 case "${1:-clippy}" in
   clippy)
-    tools/webidl/import --check
-    run_crate_boundaries
-    run_buffer_source_guard
-    run_runtime_guard
-    run_protocol_core_guard
-    run_animation_frame_guard
-    run_media_feature_guard
-    run_mime_guard
-    run_comments
-    run_rust
-    run_js
-    run_py
+    run_lint
+    run_build
+    ;;
+  lint)
+    run_lint
+    ;;
+  build)
+    run_build
     ;;
   valgrind)
     shift
