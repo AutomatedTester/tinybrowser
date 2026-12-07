@@ -1140,7 +1140,6 @@ impl Tab {
                 time_zone: tab.time_zone.or_else(|| partition.emulation.time_zone()),
                 // https://w3c.github.io/webdriver-bidi/#get-webdriver-configuration-value
                 emulation: partition.emulation.resolve(Some(id)),
-                bypass_csp: tabs.bypass_csp(id),
             }),
             url: net::about_blank(),
             space: MainSpace::Inherit,
@@ -1894,7 +1893,6 @@ impl Tab {
             secure_context: None,
             time_zone: self.time_zone(),
             emulation: self.emulation(),
-            bypass_csp: self.tabs.bypass_csp(self.id),
         }
     }
 
@@ -2167,7 +2165,7 @@ impl Tab {
 
     async fn commit_navigation(&mut self, mut outcome: NavOutcome) -> Option<Vec<u8>> {
         // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-csp-is-bypassed
-        if self.tabs.bypass_csp(self.id) {
+        if self.emulation().bypass_csp {
             outcome.head.bypass_csp();
         }
         let final_url = outcome.head.url.clone();

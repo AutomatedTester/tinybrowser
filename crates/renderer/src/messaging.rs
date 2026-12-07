@@ -950,8 +950,18 @@ mod tests {
             !tree.bypass_csp(popup),
             "an auxiliary context is its own top-level traversable"
         );
+        tree.set_bypass_csp(popup, true);
+        assert!(tree.bypass_csp(popup));
+        assert!(
+            tree.bypass_csp(child),
+            "a child frame keeps reading its own top-level traversable"
+        );
         tree.set_bypass_csp(FrameId::MAIN, false);
         assert!(!tree.bypass_csp(child));
+        assert!(
+            tree.bypass_csp(popup),
+            "clearing the opener leaves the popup's value alone"
+        );
     }
 
     #[test]

@@ -468,8 +468,6 @@ pub struct TabState {
     pub time_zone: Option<TimeZone>,
     // https://w3c.github.io/webdriver-bidi/#module-emulation
     pub emulation: Emulation,
-    // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-csp-is-bypassed
-    pub bypass_csp: bool,
 }
 
 // https://w3c.github.io/webdriver-bidi/#get-webdriver-configuration-value
@@ -483,6 +481,8 @@ pub struct Emulation {
     pub screen_orientation: Option<ScreenOrientation>,
     // https://w3c.github.io/webdriver-bidi/#update-emulated-forced-colors-theme
     pub forced_colors: Option<ForcedColorsTheme>,
+    // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-csp-is-bypassed
+    pub bypass_csp: bool,
 }
 
 // https://w3c.github.io/webdriver-bidi/#geolocation-override
@@ -653,6 +653,14 @@ pub struct PolicyContainer {
     pub cross_origin_isolated: bool,
     // https://wicg.github.io/private-network-access/#ip-address-space
     pub address_space: net::AddressSpace,
+}
+
+impl PolicyContainer {
+    // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-csp-is-bypassed
+    pub fn bypass_csp(&mut self) {
+        self.csp = crate::csp::List::empty();
+        self.sandbox = SandboxFlags::empty();
+    }
 }
 
 // https://drafts.csswg.org/cssom-view/#dom-window-devicepixelratio
@@ -924,13 +932,10 @@ impl ResponseHead {
     // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-csp-is-bypassed
     pub fn bypass_csp(&mut self) {
         match &mut self.source {
-            ResponseSource::Http(head) => {
-                head.policy.csp = crate::csp::List::empty();
-                head.policy.sandbox = SandboxFlags::empty();
-            }
+            ResponseSource::Http(head) => head.policy.bypass_csp(),
             ResponseSource::Local {
                 inherited: Some(policy),
-            } => policy.csp = crate::csp::List::empty(),
+            } => policy.bypass_csp(),
             ResponseSource::Local { inherited: None } => {}
         }
     }

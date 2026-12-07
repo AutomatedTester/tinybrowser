@@ -955,13 +955,7 @@ pub(crate) async fn teardown_session(browser: &BrowserHandle, session: Session) 
     for tab in emulated_tabs {
         clear_emulation(browser, &Target::Tab(tab));
     }
-    // https://w3c.github.io/webdriver-bidi/#bypass-csp-configuration
-    let _ = browser.set_bypass_csp(&browser::CspBypassTarget::Global, false);
     for emulated in emulated_user_contexts {
-        let _ = browser.set_bypass_csp(
-            &browser::CspBypassTarget::UserContext(emulated.clone()),
-            false,
-        );
         // https://w3c.github.io/webdriver-bidi/#session-emulated-user-agent
         let _ = browser.set_user_context_identity_override(&emulated, None);
         // https://w3c.github.io/webdriver-bidi/#command-emulation-setTimezoneOverride
@@ -988,12 +982,13 @@ fn clear_emulation(browser: &BrowserHandle, target: &Target) {
 }
 
 // https://w3c.github.io/webdriver-bidi/#module-emulation
-fn cleared_emulation() -> [browser::EmulationUpdate; 4] {
+fn cleared_emulation() -> [browser::EmulationUpdate; 5] {
     [
         browser::EmulationUpdate::ScriptingDisabled(None),
         browser::EmulationUpdate::Geolocation(None),
         browser::EmulationUpdate::ScreenOrientation(None),
         browser::EmulationUpdate::ForcedColors(None),
+        browser::EmulationUpdate::BypassCsp(None),
     ]
 }
 

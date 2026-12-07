@@ -1150,11 +1150,13 @@ fn record_worker_script_response(
             .map(|(_, value)| value.as_str()),
     );
     let world = world_rc.borrow();
+    // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-csp-is-bypassed
+    let bypassed = world.shared().lock().tree.bypass_csp(world.frame());
     let mut doc = world.doc_mut();
     doc.state.worker_referrer_policy = policy;
     let mut csp = doc.policy.csp.clone();
     // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-csp-is-bypassed
-    if !doc.state.bypass_csp {
+    if !(doc.state.bypass_csp || bypassed) {
         csp.append(crate::csp::List::from_headers(
             net::combined_header_in(headers, "content-security-policy").as_deref(),
             net::combined_header_in(headers, "content-security-policy-report-only").as_deref(),

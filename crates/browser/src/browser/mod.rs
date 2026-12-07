@@ -56,14 +56,6 @@ pub enum BrowserLifecycleEvent {
     },
 }
 
-// https://w3c.github.io/webdriver-bidi/#webdriver-configuration-store
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum CspBypassTarget {
-    Global,
-    UserContext(UserContextId),
-    Tab(TabId),
-}
-
 #[derive(Clone)]
 pub struct BrowserOptions {
     pub profile: Profile,
@@ -335,30 +327,6 @@ impl BrowserHandle {
     pub fn tabs(&self) -> Result<Vec<TabId>, BrowserError> {
         self.ensure_open()?;
         Ok(self.tabs.ids())
-    }
-
-    // https://w3c.github.io/webdriver-bidi/#webdriver-configuration-store
-    pub fn set_bypass_csp(
-        &self,
-        target: &CspBypassTarget,
-        bypass: bool,
-    ) -> Result<(), BrowserError> {
-        self.ensure_open()?;
-        match target {
-            CspBypassTarget::Global => self.tabs.set_global_bypass_csp(bypass),
-            CspBypassTarget::UserContext(user_context) => {
-                if !self.context.has_user_context(user_context) {
-                    return Err(BrowserError::UnknownUserContext);
-                }
-                self.tabs.set_user_context_bypass_csp(user_context, bypass);
-            }
-            CspBypassTarget::Tab(tab) => {
-                if !self.tabs.set_tab_bypass_csp(*tab, bypass) {
-                    return Err(BrowserError::UnknownTab);
-                }
-            }
-        }
-        Ok(())
     }
 
     pub fn tabs_in(&self, user_context: &UserContextId) -> Result<Vec<TabId>, BrowserError> {

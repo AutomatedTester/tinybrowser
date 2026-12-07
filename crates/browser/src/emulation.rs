@@ -77,6 +77,8 @@ pub enum EmulationUpdate {
     ScreenOrientation(Option<renderer::ScreenOrientation>),
     // https://w3c.github.io/webdriver-bidi/#command-emulation-setForcedColorsModeThemeOverride
     ForcedColors(Option<renderer::ForcedColorsTheme>),
+    // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-csp-is-bypassed
+    BypassCsp(Option<bool>),
 }
 
 // https://w3c.github.io/webdriver-bidi/#webdriver-configuration
@@ -92,6 +94,8 @@ pub struct EmulationConfig {
     forced_colors: Scoped<renderer::ForcedColorsTheme>,
     // https://w3c.github.io/webdriver-bidi/#locale-overrides-map
     locale: Scoped<net::LanguageTag>,
+    // https://w3c.github.io/webdriver-bidi/#bypass-csp-configuration
+    bypass_csp: Scoped<bool>,
 }
 
 impl EmulationConfig {
@@ -108,6 +112,7 @@ impl EmulationConfig {
                 self.screen_orientation.store(target, orientation);
             }
             EmulationUpdate::ForcedColors(theme) => self.forced_colors.store(target, theme),
+            EmulationUpdate::BypassCsp(bypass) => self.bypass_csp.store(target, bypass),
         }
     }
 
@@ -134,6 +139,11 @@ impl EmulationConfig {
             geolocation: self.geolocation.resolve(tab, user_context).cloned(),
             screen_orientation: self.screen_orientation.resolve(tab, user_context).copied(),
             forced_colors: self.forced_colors.resolve(tab, user_context).copied(),
+            bypass_csp: self
+                .bypass_csp
+                .resolve(tab, user_context)
+                .copied()
+                .unwrap_or(false),
         }
     }
 
@@ -153,6 +163,7 @@ impl EmulationConfig {
         self.screen_orientation.forget_tab(tab);
         self.forced_colors.forget_tab(tab);
         self.locale.forget_tab(tab);
+        self.bypass_csp.forget_tab(tab);
     }
 
     pub(crate) fn forget_user_context(&mut self, user_context: &UserContextId) {
@@ -161,6 +172,7 @@ impl EmulationConfig {
         self.screen_orientation.forget_user_context(user_context);
         self.forced_colors.forget_user_context(user_context);
         self.locale.forget_user_context(user_context);
+        self.bypass_csp.forget_user_context(user_context);
     }
 }
 
@@ -231,6 +243,60 @@ mod tests {
         assert!(!config.resolve(Some(tab), &user_context).scripting_disabled);
         config.store(Target::Tab(tab), EmulationUpdate::ScriptingDisabled(None));
         assert!(config.resolve(Some(tab), &user_context).scripting_disabled);
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-csp-is-bypassed
+    #[test]
+    fn bypass_csp_resolves_per_navigable_and_can_be_unset() {
+        let tab = TabId::new(1);
+        let other = TabId::new(2);
+        let user_context = context_id("work");
+        let mut config = EmulationConfig::default();
+        assert!(!config.resolve(Some(tab), &user_context).bypass_csp);
+        config.store(
+            Target::UserContext(user_context.clone()),
+            EmulationUpdate::BypassCsp(Some(true)),
+        );
+        assert!(config.resolve(Some(tab), &user_context).bypass_csp);
+        assert!(
+            !config.resolve(Some(other), &context_id("guest")).bypass_csp,
+            "a tab in another user context keeps CSP"
+        );
+        config.store(Target::Global, EmulationUpdate::BypassCsp(Some(true)));
+        assert!(config.resolve(Some(other), &context_id("guest")).bypass_csp);
+        config.store(Target::Global, EmulationUpdate::BypassCsp(None));
+        config.store(
+            Target::UserContext(user_context.clone()),
+            EmulationUpdate::BypassCsp(None),
+        );
+        assert!(!config.resolve(Some(tab), &user_context).bypass_csp);
+        assert!(!config.resolve(Some(other), &context_id("guest")).bypass_csp);
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#webdriver-configuration-store
+    #[test]
+    fn forgetting_a_closed_tab_or_removed_user_context_clears_bypass_csp() {
+        let tab = TabId::new(1);
+        let other = TabId::new(2);
+        let user_context = context_id("work");
+        let mut config = EmulationConfig::default();
+        config.store(Target::Global, EmulationUpdate::BypassCsp(Some(true)));
+        config.store(
+            Target::UserContext(user_context.clone()),
+            EmulationUpdate::BypassCsp(Some(false)),
+        );
+        config.store(Target::Tab(tab), EmulationUpdate::BypassCsp(Some(true)));
+        assert!(config.resolve(Some(tab), &user_context).bypass_csp);
+        config.forget_tab(tab);
+        assert!(
+            !config.resolve(Some(tab), &user_context).bypass_csp,
+            "the closed tab falls back to its user context value"
+        );
+        config.forget_user_context(&user_context);
+        assert!(
+            config.resolve(Some(other), &user_context).bypass_csp,
+            "the removed user context falls back to the global value"
+        );
     }
 
     // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-emulated-language

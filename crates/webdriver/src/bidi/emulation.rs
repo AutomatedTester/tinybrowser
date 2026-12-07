@@ -12,7 +12,7 @@ use crate::bidi::BidiState;
 use crate::bidi::browsing_context::resolve_context;
 use crate::bidi::protocol::{BidiError, BidiResult, require_object};
 
-enum Targets {
+pub(crate) enum Targets {
     Contexts(Vec<TabHandle>),
     UserContexts(Vec<UserContextId>),
 }
@@ -28,7 +28,7 @@ async fn resolve_targets(
 }
 
 // https://w3c.github.io/webdriver-bidi/#store-webdriver-configuration
-async fn resolve_configuration_targets(
+pub(crate) async fn resolve_configuration_targets(
     state: &Arc<BidiState>,
     map: &serde_json::Map<String, Value>,
 ) -> Result<Option<Targets>, BidiError> {
@@ -138,7 +138,7 @@ fn first_failure(results: Vec<Result<(), browser::TabError>>) -> BidiResult {
 
 // https://w3c.github.io/webdriver-bidi/#store-webdriver-configuration
 #[derive(Clone)]
-enum Configuration {
+pub(crate) enum Configuration {
     Emulation(EmulationUpdate),
     // https://w3c.github.io/webdriver-bidi/#command-emulation-setLocaleOverride
     Locale(Option<LanguageTag>),
@@ -163,7 +163,7 @@ impl Configuration {
 }
 
 // https://w3c.github.io/webdriver-bidi/#store-webdriver-configuration
-async fn store_configuration(
+pub(crate) async fn store_configuration(
     state: &Arc<BidiState>,
     targets: Option<Targets>,
     configuration: Configuration,

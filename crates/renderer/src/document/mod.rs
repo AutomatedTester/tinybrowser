@@ -2001,7 +2001,7 @@ impl Document {
                 .set_main_auxiliary_with_opener(tab.auxiliary_with_opener);
             shared.tree.set_popup_sandbox(frame, tab.popup_sandbox);
             // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-csp-is-bypassed
-            shared.tree.set_bypass_csp(frame, tab.bypass_csp);
+            shared.tree.set_bypass_csp(frame, tab.emulation.bypass_csp);
         }
         self.world.borrow_mut().install_sandbox(tab.popup_sandbox);
         self.world.borrow().win_mut().own_window = tab.id;
@@ -2038,6 +2038,10 @@ impl Document {
         self.set_viewport_without_relayout(viewport);
         self.world.borrow().doc_mut().policy = opener_policy;
         self.install_tab_state(tab);
+        // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-csp-is-bypassed
+        if self.csp_bypassed() {
+            self.world.borrow().doc_mut().policy.bypass_csp();
+        }
         let origin = if tab.popup_sandbox.origin_is_opaque() {
             url::Origin::new_opaque()
         } else {
@@ -5247,6 +5251,102 @@ mod tests {
             nested.partition_key.as_deref(),
             Some("https://outgoing.example"),
             "a request without a key inherits the document's partition"
+        );
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-csp-is-bypassed
+    fn inline_script_under_meta_csp(emulation: crate::protocol::Emulation) -> String {
+        let mut engine = Engine::new(
+            Arc::new(NullServices::default()),
+            Arc::new(crate::js::Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+        );
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &Mount {
+                    head: ResponseHead::local(
+                        "https://example.test/bypass".parse().expect("URL"),
+                        Some("text/html".into()),
+                        None,
+                    ),
+                    tab: TabState {
+                        emulation,
+                        ..TabState::default()
+                    },
+                    body: br#"<!doctype html>
+                        <meta http-equiv="content-security-policy" content="script-src 'none'">
+                        <script>window.__ran = true;</script>"#
+                        .to_vec(),
+                },
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        engine
+            .eval_in(FrameId::MAIN, "window.__ran ? 'ran' : 'blocked'")
+            .expect("inline script outcome")
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-csp-is-bypassed
+    #[test]
+    fn a_tab_bypass_csp_drops_a_meta_policy_at_document_creation() {
+        assert_eq!(
+            inline_script_under_meta_csp(crate::protocol::Emulation::default()),
+            "blocked"
+        );
+        assert_eq!(
+            inline_script_under_meta_csp(crate::protocol::Emulation {
+                bypass_csp: true,
+                ..crate::protocol::Emulation::default()
+            }),
+            "ran"
+        );
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-csp-is-bypassed
+    #[test]
+    fn a_live_bypass_csp_change_keeps_the_policy_the_document_loaded_with() {
+        let mut engine = Engine::new(
+            Arc::new(NullServices::default()),
+            Arc::new(crate::js::Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+        );
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &Mount {
+                    head: ResponseHead::local(
+                        "https://example.test/live".parse().expect("URL"),
+                        Some("text/html".into()),
+                        None,
+                    ),
+                    tab: TabState::default(),
+                    body: br#"<!doctype html>
+                        <meta http-equiv="content-security-policy" content="script-src 'none'">"#
+                        .to_vec(),
+                },
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        engine.set_emulation(crate::protocol::Emulation {
+            bypass_csp: true,
+            ..crate::protocol::Emulation::default()
+        });
+        let _ready = engine.drain_ready();
+        let outcome = engine
+            .eval_in(
+                FrameId::MAIN,
+                "const script = document.createElement('script');
+                 script.textContent = 'window.__later = true';
+                 document.body.append(script);
+                 window.__later ? 'ran' : 'blocked'",
+            )
+            .expect("dynamic inline script outcome");
+        assert_eq!(
+            outcome, "blocked",
+            "a live emulation change must not lift the loaded document's policy"
         );
     }
 
