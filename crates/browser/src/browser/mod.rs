@@ -700,17 +700,27 @@ impl BrowserHandle {
     }
 
     pub async fn close(&self) -> io::Result<()> {
-        let result = self
-            .call(|reply| Command::Close { reply })
-            .await
-            .map_err(|_| stopped())?;
-        let mut closed = self.closed.clone();
-        while !*closed.borrow_and_update() {
-            if closed.changed().await.is_err() {
-                break;
+        let closing = async {
+            let result = self
+                .call(|reply| Command::Close { reply })
+                .await
+                .map_err(|_| stopped())?;
+            let mut closed = self.closed.clone();
+            while !*closed.borrow_and_update() {
+                if closed.changed().await.is_err() {
+                    break;
+                }
             }
+            result
+        };
+        // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — the actor's teardown already bounds its phases; this bounds the command queue and the closed signal around it, so a run loop stuck in a page turn cannot hold the host that asked to close.
+        match rt::timeout(crate::SHUTDOWN_TIMEOUT * 4, closing).await {
+            Ok(result) => result,
+            Err(_) => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "browser close timed out",
+            )),
         }
-        result
     }
 
     fn request_close(&self) {

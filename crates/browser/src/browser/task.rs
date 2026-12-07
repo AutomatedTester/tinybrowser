@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Instant;
 
 use tokio::sync::{broadcast, mpsc, watch};
 use url::Url;
@@ -811,11 +812,27 @@ impl BrowserTask {
     }
 
     async fn shutdown(&mut self) -> std::io::Result<()> {
+        // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — one deadline covers the whole browser, so a tab whose turn stopped returning cannot spend a bound per tab and hold the host.
+        let deadline = Instant::now() + crate::SHUTDOWN_TIMEOUT * 3;
         for mut task in self.tabs.drain() {
-            task.shutdown().await;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let _ = rt::timeout(remaining, task.shutdown()).await;
         }
-        self.renderers.shutdown().await;
-        self.context.persist().await
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if !remaining.is_zero() {
+            let _ = rt::timeout(remaining, self.renderers.shutdown()).await;
+        }
+        // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — persisting the profile keeps its own bound, so a tab that spent the shared deadline cannot silently drop what this session changed.
+        match rt::timeout(crate::SHUTDOWN_TIMEOUT, self.context.persist()).await {
+            Ok(result) => result,
+            Err(_) => Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "profile persist timed out",
+            )),
+        }
     }
 }
 

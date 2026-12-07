@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use crate::SHUTDOWN_TIMEOUT;
 use crate::actor::TabId;
 use crate::assignment::{Assignment, AssignmentRegistry};
 use crate::broadcast::{BroadcastMessage, ContextEvent, StorageBroadcast};
@@ -43,7 +44,10 @@ const MAX_RENDERER_STREAM_BYTES: usize = 64 * 1024 * 1024;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+// https://fetch.spec.whatwg.org/#concept-stream — a host call from an embedded renderer runs on that renderer's own thread, so it has its own bound: a call that outlives it is a stalled producer or a shutdown, never progress.
+const SYNC_HOST_CALL_TIMEOUT: Duration = Duration::from_secs(10);
+
+const SYNC_HOST_CALL_POLL: Duration = Duration::from_millis(2);
 
 type RendererClient =
     exchange::Client<RendererCall, ServiceReply, HostNotice, RendererReply, RendererNotice>;
@@ -356,7 +360,8 @@ impl RendererHandle {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() || timeout(remaining, &mut task).await.is_err() {
                 task.abort();
-                let _result = task.await;
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let _ = timeout(remaining, &mut task).await;
             }
         }
     }
@@ -1273,9 +1278,12 @@ fn sync_window_open(
             #[cfg(not(target_family = "wasm"))]
             {
                 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#window-open-steps — an embedded renderer runs on its own thread, so it can wait for the browser to create the popup's tab instead of dropping the window.
-                let window = pollster::block_on(without_task_budget(open_browser_window(
-                    context, assignment, options,
-                )));
+                let window = block_on_host_call(
+                    &context.kill,
+                    SYNC_HOST_CALL_TIMEOUT,
+                    without_task_budget(open_browser_window(context, assignment, options)),
+                )
+                .flatten();
                 Some(ServiceReply::OpenedWindow(window))
             }
         }
@@ -1297,14 +1305,18 @@ fn sync_dial_read(
 // https://fetch.spec.whatwg.org/#concept-stream
 #[cfg(not(target_family = "wasm"))]
 fn sync_dial_read(
+    kill: &watch::Sender<bool>,
     authority: &Assignment,
     assignment: RendererAssignmentId,
     id: renderer::StreamId,
 ) -> ServiceReply {
     // https://fetch.spec.whatwg.org/#concept-stream — an embedded renderer reads a body on its own thread while the browser runtime keeps the stream producer running.
-    let result = pollster::block_on(without_task_budget(
-        authority.network.read_stream(assignment, id),
-    ))
+    let result = block_on_host_call(
+        kill,
+        SYNC_HOST_CALL_TIMEOUT,
+        without_task_budget(authority.network.read_stream(assignment, id)),
+    )
+    .unwrap_or(Err(renderer::DialFailure::Timeout))
     .map(|chunk| chunk.map(BodyChunk::new));
     ServiceReply::StreamChunk(result)
 }
@@ -1313,6 +1325,47 @@ fn sync_dial_read(
 #[cfg(not(target_family = "wasm"))]
 fn without_task_budget<F: Future>(future: F) -> tokio::task::coop::Unconstrained<F> {
     tokio::task::coop::unconstrained(future)
+}
+
+// https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — a nested block_on on a renderer's runtime thread stops that runtime's timer driver, so the bound is wall-clock polling of the kill watch and the call itself; a browser that is shutting down, or a stream producer that stops, must end the wait instead of leaking the renderer thread.
+#[cfg(not(target_family = "wasm"))]
+fn block_on_host_call<T>(
+    kill: &watch::Sender<bool>,
+    limit: Duration,
+    future: impl Future<Output = T>,
+) -> Option<T> {
+    struct Unpark(std::thread::Thread);
+
+    impl std::task::Wake for Unpark {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+
+    let deadline = Instant::now() + limit;
+    if *kill.borrow() {
+        return None;
+    }
+    let waker = std::task::Waker::from(Arc::new(Unpark(std::thread::current())));
+    let mut context = std::task::Context::from_waker(&waker);
+    let mut future = std::pin::pin!(future);
+    loop {
+        if let std::task::Poll::Ready(value) = future.as_mut().poll(&mut context) {
+            return Some(value);
+        }
+        if *kill.borrow() {
+            return None;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return None;
+        }
+        std::thread::park_timeout((deadline - now).min(SYNC_HOST_CALL_POLL));
+    }
 }
 
 impl WindowRouter<'_> {
@@ -2022,7 +2075,7 @@ impl ServiceContext {
                 Some(ServiceReply::Unit)
             }
             ServiceCall::Network(NetworkCall::DialRead { id }) => {
-                Some(sync_dial_read(&authority, assignment, id))
+                Some(sync_dial_read(&self.kill, &authority, assignment, id))
             }
             ServiceCall::Network(NetworkCall::Dial(_)) => Some(ServiceReply::Dial(Box::new(Err(
                 renderer::DialFailure::Connect,
@@ -2389,6 +2442,53 @@ mod tests {
 
     use crate::actor::TabId;
     use crate::browser::TabRegistry;
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn a_host_call_ends_at_its_bound_and_at_the_kill_signal() {
+        use std::future::pending;
+        use std::time::Duration;
+
+        use tokio::sync::watch;
+
+        let (kill, _receiver) = watch::channel(false);
+        assert_eq!(
+            super::block_on_host_call(&kill, Duration::from_secs(1), async { 7 }),
+            Some(7),
+            "a ready call returns its value"
+        );
+        let started = std::time::Instant::now();
+        assert_eq!(
+            super::block_on_host_call(&kill, Duration::from_millis(20), pending::<u8>()),
+            None,
+            "a call that never settles ends at its bound"
+        );
+        assert!(started.elapsed() >= Duration::from_millis(20));
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the bound ends the call promptly, not at some longer internal default"
+        );
+
+        let (killed, _receiver) = watch::channel(false);
+        let handle = {
+            let killed = killed.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(20));
+                let _ = killed.send(true);
+            })
+        };
+        let started = std::time::Instant::now();
+        assert_eq!(
+            super::block_on_host_call(&killed, Duration::from_secs(30), pending::<u8>()),
+            None,
+            "a killed renderer stops waiting long before its bound"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the kill signal, not the 30s bound, ends the wait"
+        );
+        handle.join().expect("kill thread");
+    }
 
     // https://docs.rs/tokio/latest/tokio/task/coop/fn.unconstrained.html
     #[cfg(not(target_family = "wasm"))]

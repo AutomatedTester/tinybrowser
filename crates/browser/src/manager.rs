@@ -284,7 +284,8 @@ impl RendererProcessManager {
         notify_spare(&self.inner);
         let inflight = self.inner.spare_task.lock().await.take();
         if let Some(handle) = inflight {
-            let _ = handle.await;
+            // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — a spare spawn that stopped returning cannot hold shutdown: its process is gone with the browser either way.
+            let _ = rt::timeout(crate::SHUTDOWN_TIMEOUT, handle).await;
         }
         if let Some(handle) = spare {
             handle.shutdown().await;

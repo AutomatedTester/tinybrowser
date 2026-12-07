@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::SHUTDOWN_TIMEOUT;
 use crate::wire::{Command as RendererCommand, Reply};
 use renderer::{
     BrowserEvent, ConsoleLevel, DialFailure, FrameId, MAX_RESPONSE_BODY_BYTES, Mount, RemoteValue,
@@ -32,7 +33,6 @@ const COMMAND_CAPACITY: usize = 256;
 const DELIVERY_CAPACITY: usize = 256;
 const MAX_WAITERS: usize = 256;
 const MAX_SUBSCRIBERS: usize = 256;
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub(crate) fn log_url(url: &Url) -> String {
     let mut logged = url.clone();
@@ -890,7 +890,7 @@ impl TabTask {
             && timeout(SHUTDOWN_TIMEOUT, &mut join).await.is_err()
         {
             join.abort();
-            let _result = join.await;
+            let _ = timeout(SHUTDOWN_TIMEOUT, &mut join).await;
         }
         self.handle.closed.store(true, Ordering::Release);
     }
