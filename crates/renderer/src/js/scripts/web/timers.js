@@ -87,7 +87,6 @@ if (typeof globalThis.console === 'undefined') {
     host.__tbConsoleCall(type, host.apply(host.stringify, null, [args]));
   };
   const call = (type) => (...parts) => emit(type, parts);
-  const labelOf = (label) => label === undefined ? 'default' : String(label);
   // https://console.spec.whatwg.org/#counting
   const counts = new Map();
   // https://console.spec.whatwg.org/#timing
@@ -96,47 +95,47 @@ if (typeof globalThis.console === 'undefined') {
     const duration = now() - timers.get(label);
     return `${label}: ${Number(duration.toFixed(3))} ms`;
   };
-  globalThis.console = {
+  const console = {
     log: call('log'), info: call('info'), warn: call('warning'),
     error: call('error'), debug: call('debug'), trace: call('trace'),
     dir: call('dir'), dirxml: call('dirxml'), table: call('table'),
     group: call('startGroup'), groupCollapsed: call('startGroupCollapsed'),
     groupEnd: call('endGroup'),
     // https://console.spec.whatwg.org/#assert
-    assert: (condition, ...parts) => {
+    assert: (condition = false, ...parts) => {
       if (condition) return;
       emit('assert', parts.length === 0 ? ['Assertion failed'] : parts);
     },
     // https://console.spec.whatwg.org/#clear
     clear: () => emit('clear', []),
     // https://console.spec.whatwg.org/#count
-    count: (label) => {
-      label = labelOf(label);
+    count: (label = 'default') => {
+      label = `${label}`;
       const count = (counts.get(label) || 0) + 1;
       counts.set(label, count);
       emit('count', [`${label}: ${count}`]);
     },
     // https://console.spec.whatwg.org/#countreset
-    countReset: (label) => {
-      label = labelOf(label);
+    countReset: (label = 'default') => {
+      label = `${label}`;
       if (counts.has(label)) counts.set(label, 0);
       else emit('warning', [`Count for '${label}' does not exist`]);
     },
     // https://console.spec.whatwg.org/#time
-    time: (label) => {
-      label = labelOf(label);
+    time: (label = 'default') => {
+      label = `${label}`;
       if (timers.has(label)) emit('warning', [`Timer '${label}' already exists`]);
       else timers.set(label, now());
     },
     // https://console.spec.whatwg.org/#timelog
-    timeLog: (label, ...data) => {
-      label = labelOf(label);
+    timeLog: (label = 'default', ...data) => {
+      label = `${label}`;
       if (!timers.has(label)) emit('warning', [`Timer '${label}' does not exist`]);
       else emit('timeLog', [elapsed(label), ...data]);
     },
     // https://console.spec.whatwg.org/#timeend
-    timeEnd: (label) => {
-      label = labelOf(label);
+    timeEnd: (label = 'default') => {
+      label = `${label}`;
       if (!timers.has(label)) {
         emit('warning', [`Timer '${label}' does not exist`]);
         return;
@@ -146,6 +145,10 @@ if (typeof globalThis.console === 'undefined') {
       emit('timeEnd', [text]);
     },
   };
+  // https://webidl.spec.whatwg.org/#es-namespaces
+  Object.defineProperty(globalThis, 'console', {
+    value: console, writable: true, enumerable: false, configurable: true,
+  });
 }
 // https://html.spec.whatwg.org/multipage/dom.html#dom-document-cookie
 if (globalThis.document && globalThis.Document) {
