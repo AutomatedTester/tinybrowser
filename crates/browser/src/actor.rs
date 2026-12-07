@@ -2584,10 +2584,10 @@ impl Tab {
         let Ok(url) = Url::parse(url) else {
             return;
         };
-        if self
-            .frame_origin(frame)
-            .is_none_or(|origin| url.origin() != origin)
-        {
+        let Some(origin) = self.frame_origin(frame) else {
+            return;
+        };
+        if !history_url_matches_origin(&origin, self.frame_url(frame), &url) {
             return;
         }
         let Some(navigable) = NavigableUrl::from_url(url.clone()).ok() else {
@@ -2627,6 +2627,15 @@ impl Tab {
             &self.tabs,
             &self.history,
         )
+    }
+
+    fn frame_url(&self, frame: FrameId) -> Option<&Url> {
+        if frame == FrameId::MAIN {
+            return Some(&self.document_url);
+        }
+        self.history
+            .active_entry(frame)
+            .and_then(|entry| self.history.entry_url(entry))
     }
 
     async fn sync_histories(&mut self) {
@@ -3860,6 +3869,16 @@ fn frame_document_origin(
     }
 }
 
+// https://html.spec.whatwg.org/multipage/nav-history-apis.html#can-have-its-url-rewritten
+fn history_url_matches_origin(origin: &url::Origin, current: Option<&Url>, url: &Url) -> bool {
+    match origin {
+        url::Origin::Tuple(..) => url.origin() == *origin,
+        url::Origin::Opaque(_) => {
+            current.is_some_and(|current| same_document(current, url.as_str()))
+        }
+    }
+}
+
 // https://html.spec.whatwg.org/multipage/browsers.html#concept-document-origin
 // https://html.spec.whatwg.org/multipage/browsers.html#sandboxed-origin-browsing-context-flag
 fn unmounted_document_origin(
@@ -3900,8 +3919,8 @@ mod tests {
     use url::Url;
 
     use super::{
-        MainNavigationReports, TabError, TabId, TabTask, frame_document_origin, same_document,
-        unmounted_document_origin,
+        MainNavigationReports, TabError, TabId, TabTask, frame_document_origin,
+        history_url_matches_origin, same_document, unmounted_document_origin,
     };
     use crate::browser::TabRegistry;
     use crate::history::SessionHistory;
@@ -3953,6 +3972,34 @@ mod tests {
             ),
             Err(TabError::UnknownFrame { frame: 2 })
         );
+    }
+
+    // https://html.spec.whatwg.org/multipage/nav-history-apis.html#can-have-its-url-rewritten
+    #[test]
+    fn a_sandboxed_document_may_update_its_own_url() {
+        let current = Url::parse("https://a.test/page?q#top").expect("url");
+        let opaque = url::Origin::new_opaque();
+        let same = Url::parse("https://a.test/page?q#pushed").expect("url");
+        let other_path = Url::parse("https://a.test/other").expect("url");
+        assert!(history_url_matches_origin(
+            &opaque,
+            Some(&current),
+            &current
+        ));
+        assert!(history_url_matches_origin(&opaque, Some(&current), &same));
+        assert!(!history_url_matches_origin(
+            &opaque,
+            Some(&current),
+            &other_path
+        ));
+        assert!(!history_url_matches_origin(&opaque, None, &same));
+        let tuple = current.origin();
+        assert!(history_url_matches_origin(&tuple, None, &other_path));
+        assert!(!history_url_matches_origin(
+            &tuple,
+            None,
+            &Url::parse("https://b.test/page").expect("url"),
+        ));
     }
 
     // https://html.spec.whatwg.org/multipage/document-sequences.html#determining-the-origin
