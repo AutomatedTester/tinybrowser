@@ -44,9 +44,11 @@ const MAX_RENDERER_STREAM_BYTES: usize = 64 * 1024 * 1024;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
-// https://fetch.spec.whatwg.org/#concept-stream — a host call from an embedded renderer runs on that renderer's own thread, so it has its own bound: a call that outlives it is a stalled producer or a shutdown, never progress.
+// https://html.spec.whatwg.org/multipage/nav-history-apis.html#window-open-steps — a window open from an embedded renderer runs on that renderer's own thread, so it has its own bound: a call that outlives it is a stalled browser or a shutdown, never progress.
+#[cfg(not(target_family = "wasm"))]
 const SYNC_HOST_CALL_TIMEOUT: Duration = Duration::from_secs(10);
 
+#[cfg(not(target_family = "wasm"))]
 const SYNC_HOST_CALL_POLL: Duration = Duration::from_millis(2);
 
 type RendererClient =
@@ -1292,6 +1294,7 @@ fn sync_window_open(
 
 #[cfg(target_family = "wasm")]
 fn sync_dial_read(
+    _kill: &watch::Sender<bool>,
     authority: &Assignment,
     assignment: RendererAssignmentId,
     id: renderer::StreamId,
@@ -1310,10 +1313,9 @@ fn sync_dial_read(
     assignment: RendererAssignmentId,
     id: renderer::StreamId,
 ) -> ServiceReply {
-    // https://fetch.spec.whatwg.org/#concept-stream — an embedded renderer reads a body on its own thread while the browser runtime keeps the stream producer running.
-    let result = block_on_host_call(
+    // https://fetch.spec.whatwg.org/#concept-stream — an embedded renderer reads a body on its own thread while the browser runtime keeps the stream producer running, and a chunk may take arbitrarily long to arrive, so only the kill watch may end the wait.
+    let result = block_on_host_call_until_killed(
         kill,
-        SYNC_HOST_CALL_TIMEOUT,
         without_task_budget(authority.network.read_stream(assignment, id)),
     )
     .unwrap_or(Err(renderer::DialFailure::Timeout))
@@ -1327,11 +1329,29 @@ fn without_task_budget<F: Future>(future: F) -> tokio::task::coop::Unconstrained
     tokio::task::coop::unconstrained(future)
 }
 
-// https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — a nested block_on on a renderer's runtime thread stops that runtime's timer driver, so the bound is wall-clock polling of the kill watch and the call itself; a browser that is shutting down, or a stream producer that stops, must end the wait instead of leaking the renderer thread.
+// https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — a nested block_on on a renderer's runtime thread stops that runtime's timer driver, so the bound is wall-clock polling of the kill watch and the call itself; a browser that is shutting down must end the wait instead of leaking the renderer thread.
 #[cfg(not(target_family = "wasm"))]
 fn block_on_host_call<T>(
     kill: &watch::Sender<bool>,
     limit: Duration,
+    future: impl Future<Output = T>,
+) -> Option<T> {
+    poll_host_call(kill, Some(Instant::now() + limit), future)
+}
+
+// https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — a body read has no bound of its own: the producer alone decides when a chunk arrives, so only the kill watch ends the wait.
+#[cfg(not(target_family = "wasm"))]
+fn block_on_host_call_until_killed<T>(
+    kill: &watch::Sender<bool>,
+    future: impl Future<Output = T>,
+) -> Option<T> {
+    poll_host_call(kill, None, future)
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn poll_host_call<T>(
+    kill: &watch::Sender<bool>,
+    deadline: Option<Instant>,
     future: impl Future<Output = T>,
 ) -> Option<T> {
     struct Unpark(std::thread::Thread);
@@ -1346,7 +1366,6 @@ fn block_on_host_call<T>(
         }
     }
 
-    let deadline = Instant::now() + limit;
     if *kill.borrow() {
         return None;
     }
@@ -1360,6 +1379,10 @@ fn block_on_host_call<T>(
         if *kill.borrow() {
             return None;
         }
+        let Some(deadline) = deadline else {
+            std::thread::park_timeout(SYNC_HOST_CALL_POLL);
+            continue;
+        };
         let now = Instant::now();
         if now >= deadline {
             return None;
@@ -2486,6 +2509,50 @@ mod tests {
         assert!(
             started.elapsed() < Duration::from_secs(5),
             "the kill signal, not the 30s bound, ends the wait"
+        );
+        handle.join().expect("kill thread");
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn a_body_read_waits_for_the_producer_and_ends_at_the_kill_signal() {
+        use std::future::pending;
+        use std::time::{Duration, Instant};
+
+        use tokio::sync::watch;
+
+        let (kill, _receiver) = watch::channel(false);
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+        let producer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            let _ = sender.blocking_send(7u8);
+        });
+        let started = Instant::now();
+        assert_eq!(
+            super::block_on_host_call_until_killed(&kill, async move { receiver.recv().await }),
+            Some(Some(7)),
+            "a chunk that arrives after a host call would have ended still reaches the renderer"
+        );
+        assert!(started.elapsed() >= Duration::from_millis(100));
+        producer.join().expect("producer thread");
+
+        let (killed, _receiver) = watch::channel(false);
+        let handle = {
+            let killed = killed.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(20));
+                let _ = killed.send(true);
+            })
+        };
+        let started = Instant::now();
+        assert_eq!(
+            super::block_on_host_call_until_killed(&killed, pending::<u8>()),
+            None,
+            "a killed browser ends the read instead of leaking the renderer thread"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the kill signal ends the wait"
         );
         handle.join().expect("kill thread");
     }

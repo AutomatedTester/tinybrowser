@@ -63,11 +63,11 @@ Requests are served from the checkout. The only replaced resource is
 `/resources/testharnessreport.js`, a small reporter the harness polls. It also
 drops a repeated remote result. A child frame's messages can reach the parent
 both live and through testharness's `getmessages` replay, and a second result
-would break its pending count. An injected manual clock (`net::ManualClock`)
-jumps over timer waits, so a hung file costs its harness budget instead of a
-browser round trip. Budgets match the WebDriver lane's: 5 s, or 7 s for
-`<meta name=timeout content=long>`. Both lanes read the policy in
-`tools/wpt/timeouts.py`, and `cli.py` passes it to the runner as
+would break its pending count. An injected manual clock
+(`tools/wpt-harness/src/engine.rs`) jumps over timer waits, so a hung file costs
+its harness budget instead of a browser round trip. Budgets match the WebDriver
+lane's: 5 s, or 7 s for `<meta name=timeout content=long>`. Both lanes read the
+policy in `tools/wpt/timeouts.py`, and `cli.py` passes it to the runner as
 `--normal-budget` and `--long-budget`.
 
 Two request kinds are not files. A `.py` path is a wptserve handler, and an

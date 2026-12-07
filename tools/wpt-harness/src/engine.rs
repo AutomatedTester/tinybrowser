@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use browser::{
     Browser, BrowserOptions, EmbeddedCarrier, Profile, ProfilePersistence, TabError, TabEvent,
@@ -73,7 +73,56 @@ struct Engine {
     runtime: tokio::runtime::Runtime,
     local: tokio::task::LocalSet,
     browser: Browser,
-    manual: Option<Arc<net::ManualClock>>,
+    manual: Option<Arc<ManualClock>>,
+}
+
+// https://w3c.github.io/hr-time/#dfn-monotonic-clock
+struct ManualClock {
+    wall_base: SystemTime,
+    monotonic_base: Instant,
+    offset_nanos: std::sync::atomic::AtomicU64,
+}
+
+impl Default for ManualClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ManualClock {
+    fn new() -> Self {
+        Self {
+            wall_base: SystemTime::now(),
+            monotonic_base: Instant::now(),
+            offset_nanos: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn advance(&self, duration: Duration) {
+        let nanos = u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX);
+        self.offset_nanos
+            .fetch_add(nanos, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn elapsed(&self) -> Duration {
+        // https://w3c.github.io/hr-time/#dfn-monotonic-clock — between virtual jumps the clock advances with real time, so performance.now and Date keep moving during a turn.
+        self.monotonic_base.elapsed()
+            + Duration::from_nanos(self.offset_nanos.load(std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+impl net::ClockSource for ManualClock {
+    fn wall(&self) -> SystemTime {
+        self.wall_base + self.elapsed()
+    }
+
+    fn monotonic(&self) -> Instant {
+        self.monotonic_base + self.elapsed()
+    }
+
+    fn is_manual(&self) -> bool {
+        true
+    }
 }
 
 impl Session {
@@ -139,7 +188,7 @@ impl Session {
 
     fn launch(&self) -> Result<Engine, Failure> {
         // https://w3c.github.io/hr-time/#dfn-monotonic-clock
-        let manual = self.virtual_time.then(|| Arc::new(net::ManualClock::new()));
+        let manual = self.virtual_time.then(|| Arc::new(ManualClock::new()));
         let clock = manual.as_ref().map_or_else(net::Clock::default, |manual| {
             net::Clock::new(Arc::clone(manual))
         });
@@ -245,7 +294,7 @@ impl Engine {
 
 struct Run {
     target: Url,
-    clock: Option<Arc<net::ManualClock>>,
+    clock: Option<Arc<ManualClock>>,
     deadline: Instant,
 }
 
@@ -433,13 +482,12 @@ async fn run_crashtest(tab: &TabHandle, run: &Run) -> Result<Completed, Failure>
         }
         if root_is_waiting(tab, run).await? {
             if !rendered {
-                let _ = run
-                    .within(
-                        tab.evaluate(
-                            "document.documentElement.dispatchEvent(new Event('TestRendered', {bubbles: true}))",
-                        ),
-                    )
-                    .await;
+                run.within(
+                    tab.evaluate(
+                        "document.documentElement.dispatchEvent(new Event('TestRendered', {bubbles: true}))",
+                    ),
+                )
+                .await?;
                 rendered = true;
                 continue;
             }
@@ -567,9 +615,8 @@ async fn settle(tab: &TabHandle, run: &Run, fire_test_rendered: bool) -> Result<
             continue;
         }
         if fire_test_rendered && !rendered {
-            let _ = run
-                .within(tab.evaluate("document.dispatchEvent(new Event('TestRendered'))"))
-                .await;
+            run.within(tab.evaluate("document.dispatchEvent(new Event('TestRendered'))"))
+                .await?;
             rendered = true;
             continue;
         }
@@ -706,6 +753,39 @@ fn parse_subtest(value: &Value) -> Result<Subtest, Failure> {
             .filter(|message| !message.is_empty())
             .map(str::to_owned),
     })
+}
+
+#[cfg(test)]
+mod manual_clock_tests {
+    use std::time::Duration;
+
+    use super::ManualClock;
+    use net::ClockSource as _;
+
+    #[test]
+    fn real_time_moves_the_clock_between_virtual_jumps() {
+        let clock = ManualClock::new();
+        let monotonic_start = clock.monotonic();
+        let wall_start = clock.wall();
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(
+            clock.monotonic().saturating_duration_since(monotonic_start)
+                >= Duration::from_millis(4),
+            "real time advances the monotonic reading between timer jumps"
+        );
+        assert!(
+            clock
+                .wall()
+                .duration_since(wall_start)
+                .is_ok_and(|elapsed| elapsed >= Duration::from_millis(4)),
+            "real time advances the wall reading between timer jumps"
+        );
+        clock.advance(Duration::from_secs(2));
+        assert!(
+            clock.monotonic().saturating_duration_since(monotonic_start) >= Duration::from_secs(2),
+            "a virtual jump adds to the real elapsed time"
+        );
+    }
 }
 
 #[cfg(test)]
