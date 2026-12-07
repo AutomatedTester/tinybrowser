@@ -25,7 +25,7 @@
         "@fontsource-variable/jetbrains-mono": "^5.3.0",
         "@fontsource-variable/plus-jakarta-sans": "^5.3.0",
         "@solidjs/web": "^2.0.4",
-        "@tinybrowser/wasm": "https://registry.npmjs.org/@tinybrowser/wasm/-/wasm-0.0.17.tgz",
+        "@tinybrowser/wasm": "https://registry.npmjs.org/@tinybrowser/wasm/-/wasm-0.0.18.tgz",
         "astro": "^7.4.14",
         "lucide-static": "^1.87.0",
         "solid-js": "^2.0.4",
@@ -1254,7 +1254,7 @@
 
     "svgo/commander": ["commander@11.1.0", "", {}, "sha512-yPVavfyCcRhmorC7rWlkHn15b4wDVgVmBA7kV4QVBsF7kv/9TKJAbAXVTxvTnwP8HHKjRCJDClKbciiYS7p0DQ=="],
 
-    "tinybrowser-website/@tinybrowser/wasm": ["@tinybrowser/wasm@https://registry.npmjs.org/@tinybrowser/wasm/-/wasm-0.0.17.tgz", {}, "sha512-7lncgca4Bq2k8C3kG5QT/jlcx9l4Eg8enRzOzrI8L+yca6JsHWnvZRz7qeXyqjwts+wl/OF0l7pehcDN+zE5gg=="],
+    "tinybrowser-website/@tinybrowser/wasm": ["@tinybrowser/wasm@https://registry.npmjs.org/@tinybrowser/wasm/-/wasm-0.0.18.tgz", {}, "sha512-xZ0KhW98VXXOAZFzJlRXHy/Q7FrDfRdOGDYxOxnwSGhjwQSM4Ru08p+qygAIXHRk5Cmw+94JDO2bO1EE6LEVhQ=="],
 
     "wrap-ansi/string-width": ["string-width@7.2.0", "", { "dependencies": { "emoji-regex": "^10.3.0", "get-east-asian-width": "^1.0.0", "strip-ansi": "^7.1.0" } }, "sha512-tsaTIkKW9b4N+AEj+SVA+WhJzV7/zMhcSu78mLKWSk7cXMOSHsBKFWUs0fWwq8QyK3MgJBQRX6Gbi4kYbdvGkQ=="],
 

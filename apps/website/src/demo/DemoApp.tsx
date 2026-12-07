@@ -544,6 +544,7 @@ export function DemoApp() {
         return true
       case "timeout":
       case "load":
+      case "fragment":
       case "domcontentloaded":
       case "networkidle":
       case "quiet":
@@ -851,7 +852,7 @@ export function DemoApp() {
   function applyUserAgent(preset: UserAgentPreset): void {
     const active = getActiveSession()
     if (!active) return
-    active.tab.setUserAgent(preset)
+    active.tab.setIdentity(preset)
     setUaPreset(preset)
     if (active.lastSource.kind === "url") {
       void openUrlInActive(active.lastSource.url)
