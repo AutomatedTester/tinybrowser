@@ -25,7 +25,6 @@ impl Document {
         self.adopt_dial_completions();
         let Some(task) = self.tasks.pop_front() else {
             let fired = self.check_load();
-            let fired = self.check_load();
             // https://fetch.spec.whatwg.org/#concept-fetch — a frame load or proxy replay that waits on the host is not runnable work: the host replies with a new turn, so reporting it as ready only spins the event loop.
             return !self.stop.is_set() && (fired || !self.tasks.is_empty());
         };

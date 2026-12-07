@@ -17,8 +17,9 @@ mod wildcard;
 pub mod wire_bytes;
 
 pub use client::{
-    Agent, AgentOptions, Body, Clock, ClockSource, ManualClock, RedirectGate as RequestRedirectGate,
-    Request, RequestOverrides, Response, redirect_to_bodyless_get,
+    Agent, AgentOptions, Body, Clock, ClockSource, ManualClock,
+    RedirectGate as RequestRedirectGate, Request, RequestOverrides, Response,
+    redirect_to_bodyless_get,
 };
 #[cfg(feature = "native")]
 pub use client::{NativeOptions, native_transport};

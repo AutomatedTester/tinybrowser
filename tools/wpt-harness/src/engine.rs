@@ -143,7 +143,7 @@ impl Session {
         let origin = Arc::new(Origin::new(self.root.clone(), self.content_types.clone()));
         let transport: Arc<dyn net::Transport> =
             Arc::new(FrameTransport::new(origin, self.sidecar));
-        let factory: TransportFactory = Arc::new(move |_options| Arc::clone(&transport));
+        let factory: TransportFactory = Arc::new(move || Arc::clone(&transport));
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -160,7 +160,7 @@ impl Session {
                         clock,
                         ..net::AgentOptions::default()
                     },
-                    transport: factory,
+                    transport: browser::TransportConfig::Custom(factory),
                     carrier: Arc::new(EmbeddedCarrier::new().with_turn_budget(turn_budget)),
                 })
                 .map_err(|error| Failure::Error(format!("browser: {error}")))
@@ -304,6 +304,10 @@ async fn advance(run: &Run, schedule: renderer::ScheduleState) -> Result<(), Fai
         tokio::time::sleep(IDLE_POLL).await;
         return Ok(());
     };
+    advance_nanos(run, nanos).await
+}
+
+async fn advance_nanos(run: &Run, nanos: u64) -> Result<(), Failure> {
     let delay = Duration::from_nanos(nanos);
     if delay.is_zero() {
         tokio::task::yield_now().await;
@@ -318,6 +322,14 @@ async fn advance(run: &Run, schedule: renderer::ScheduleState) -> Result<(), Fai
     Ok(())
 }
 
+// https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — the next timer, worker, or rendering deadline the event loop can advance to.
+fn next_deadline_nanos(schedule: renderer::ScheduleState) -> Option<u64> {
+    match (schedule.next_task_nanos, schedule.next_frame_nanos) {
+        (Some(task), Some(frame)) => Some(task.min(frame)),
+        (task, frame) => task.or(frame),
+    }
+}
+
 async fn idle(tab: &TabHandle, run: &Run) -> Result<(), Failure> {
     let schedule = run.within(tab.schedule_state()).await?;
     if schedule.pending_dials || schedule.active_workers {
@@ -325,7 +337,12 @@ async fn idle(tab: &TabHandle, run: &Run) -> Result<(), Failure> {
         tokio::time::sleep(IDLE_POLL).await;
         return Ok(());
     }
-    advance(run, schedule).await
+    if let Some(nanos) = next_deadline_nanos(schedule) {
+        return advance_nanos(run, nanos).await;
+    }
+    run.room()?;
+    tokio::time::sleep(IDLE_POLL).await;
+    Ok(())
 }
 
 async fn open(tab: &TabHandle, run: &Run) -> Result<(), Failure> {
@@ -338,7 +355,33 @@ async fn open(tab: &TabHandle, run: &Run) -> Result<(), Failure> {
                 TabEvent::NavigationFailed(failure) => {
                     return Err(Failure::Error(format!("navigation failed: {failure:?}")));
                 }
-                _ => {}
+                TabEvent::Crashed => {
+                    return Err(Failure::Error("the tab crashed during navigation".into()));
+                }
+                TabEvent::Navigated
+                | TabEvent::SameDocumentNavigation { .. }
+                | TabEvent::NavigationStarted { .. }
+                | TabEvent::HistoryUpdated { .. }
+                | TabEvent::HistoryTraversal { .. }
+                | TabEvent::LoadStopped
+                | TabEvent::DomContentLoaded
+                | TabEvent::NavigationBegan { .. }
+                | TabEvent::NavigationRequested { .. }
+                | TabEvent::NavigationResponded { .. }
+                | TabEvent::DocumentOpened
+                | TabEvent::Binding { .. }
+                | TabEvent::Console { .. }
+                | TabEvent::FrameAttached { .. }
+                | TabEvent::FrameNavigated { .. }
+                | TabEvent::FrameDetached { .. }
+                | TabEvent::FrameDomContentLoaded { .. }
+                | TabEvent::FrameLoad { .. }
+                | TabEvent::ExceptionThrown { .. }
+                | TabEvent::Timer(..)
+                | TabEvent::Fetch { .. }
+                | TabEvent::FetchFailed
+                | TabEvent::ScriptFailed
+                | TabEvent::WindowOpened(..) => {}
             }
         }
         run.room()?;
@@ -358,8 +401,11 @@ async fn run_testharness(tab: &TabHandle, run: &Run) -> Result<Completed, Failur
     }
 }
 
+// https://web-platform-tests.org/writing-tests/crashtest.html — a crashtest completes once the load event has fired and the root element no longer carries `test-wait`; the harness then plays one rendering update. third_party/wpt/tools/wptrunner/wptrunner/executors/test-wait.js is the reference.
 async fn run_crashtest(tab: &TabHandle, run: &Run) -> Result<Completed, Failure> {
     open(tab, run).await?;
+    let mut rendered = false;
+    let mut settled = false;
     loop {
         let schedule = run.within(tab.schedule_state()).await?;
         if schedule.pending_dials || schedule.active_workers {
@@ -367,19 +413,65 @@ async fn run_crashtest(tab: &TabHandle, run: &Run) -> Result<Completed, Failure>
             tokio::time::sleep(IDLE_POLL).await;
             continue;
         }
-        if schedule.next_task_nanos.is_none() {
-            return Ok(Completed {
-                status: Status::Pass,
-                message: None,
-                subtests: vec![Subtest {
-                    name: "Crashtest".into(),
-                    status: SubtestStatus::Pass,
-                    message: None,
-                }],
-            });
+        if schedule.next_task_nanos == Some(0) {
+            advance(run, schedule).await?;
+            continue;
         }
-        run.room()?;
-        advance(run, schedule).await?;
+        let loaded = run
+            .within(tab.evaluate("String(document.readyState === 'complete')"))
+            .await?;
+        if loaded != "true" {
+            advance_crashtest_deadline(run, schedule).await?;
+            continue;
+        }
+        if root_is_waiting(tab, run).await? {
+            if !rendered {
+                let _ = run
+                    .within(
+                        tab.evaluate(
+                            "document.documentElement.dispatchEvent(new Event('TestRendered', {bubbles: true}))",
+                        ),
+                    )
+                    .await;
+                rendered = true;
+                continue;
+            }
+            advance_crashtest_deadline(run, schedule).await?;
+            continue;
+        }
+        if settled {
+            return Ok(crashtest_passed());
+        }
+        match schedule.next_frame_nanos {
+            Some(nanos) => {
+                settled = true;
+                advance_nanos(run, nanos).await?;
+            }
+            None => return Ok(crashtest_passed()),
+        }
+    }
+}
+
+// https://web-platform-tests.org/writing-tests/crashtest.html — while the test is not complete, a frame or timer deadline is progress; no deadline means the page is stuck.
+async fn advance_crashtest_deadline(
+    run: &Run,
+    schedule: renderer::ScheduleState,
+) -> Result<(), Failure> {
+    let Some(nanos) = next_deadline_nanos(schedule) else {
+        return Err(Failure::Timeout);
+    };
+    advance_nanos(run, nanos).await
+}
+
+fn crashtest_passed() -> Completed {
+    Completed {
+        status: Status::Pass,
+        message: None,
+        subtests: vec![Subtest {
+            name: "Crashtest".into(),
+            status: SubtestStatus::Pass,
+            message: None,
+        }],
     }
 }
 
@@ -441,7 +533,21 @@ async fn has_pending_frame_callbacks(tab: &TabHandle, run: &Run) -> bool {
     )
 }
 
-// https://web-platform-tests.org/writing-tests/reftests.html#reftest-wait
+// https://web-platform-tests.org/writing-tests/reftests.html#reftest-wait — the root element is the one owner of the "not finished yet" class.
+async fn root_is_waiting(tab: &TabHandle, run: &Run) -> Result<bool, Failure> {
+    for class in ["test-wait", "reftest-wait"] {
+        let waiting = run
+            .within(tab.evaluate(&format!(
+                "String(document.documentElement.classList.contains({class:?}))"
+            )))
+            .await?;
+        if waiting == "true" {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 async fn settle(tab: &TabHandle, run: &Run, fire_test_rendered: bool) -> Result<(), Failure> {
     let mut rendered = false;
     // https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#run-the-animation-frame-callbacks
@@ -460,26 +566,21 @@ async fn settle(tab: &TabHandle, run: &Run, fire_test_rendered: bool) -> Result<
             rendered = true;
             continue;
         }
-        let waiting = run
-            .within(
-                tab.evaluate("String(document.documentElement.classList.contains('reftest-wait'))"),
-            )
-            .await?;
-        if waiting != "true" {
+        if !root_is_waiting(tab, run).await? && !schedule.pending_images {
             if frames_left > 0 && has_pending_frame_callbacks(tab, run).await {
                 frames_left -= 1;
-                if schedule.next_task_nanos.is_some() {
-                    advance(run, schedule).await?;
+                if let Some(nanos) = next_deadline_nanos(schedule) {
+                    advance_nanos(run, nanos).await?;
                     continue;
                 }
             }
             return Ok(());
         }
         run.room()?;
-        if schedule.next_task_nanos.is_none() {
+        let Some(nanos) = next_deadline_nanos(schedule) else {
             return Err(Failure::Timeout);
-        }
-        advance(run, schedule).await?;
+        };
+        advance_nanos(run, nanos).await?;
     }
 }
 
@@ -598,6 +699,42 @@ fn parse_subtest(value: &Value) -> Result<Subtest, Failure> {
             .filter(|message| !message.is_empty())
             .map(str::to_owned),
     })
+}
+
+#[cfg(test)]
+mod deadline_tests {
+    use super::next_deadline_nanos;
+    use renderer::ScheduleState;
+
+    fn schedule(next_task_nanos: Option<u64>, next_frame_nanos: Option<u64>) -> ScheduleState {
+        ScheduleState {
+            pending_dials: false,
+            active_workers: false,
+            next_task_nanos,
+            next_frame_nanos,
+            pending_images: false,
+        }
+    }
+
+    #[test]
+    fn the_frame_deadline_alone_is_still_progress() {
+        assert_eq!(
+            next_deadline_nanos(schedule(Some(30), None)),
+            Some(30),
+            "a pending task is a deadline"
+        );
+        assert_eq!(
+            next_deadline_nanos(schedule(None, Some(40))),
+            Some(40),
+            "a pending rendering update with no task is a deadline on its own"
+        );
+        assert_eq!(
+            next_deadline_nanos(schedule(Some(30), Some(40))),
+            Some(30),
+            "the earlier of the two deadlines wins"
+        );
+        assert_eq!(next_deadline_nanos(schedule(None, None)), None);
+    }
 }
 
 #[cfg(test)]

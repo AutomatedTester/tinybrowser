@@ -1080,26 +1080,41 @@ impl Engine {
 
     #[must_use]
     pub fn schedule_state(&self) -> crate::ScheduleState {
+        let now = self.runtime.now();
         let pending_dials = self.has_pending_dials();
         let active_workers = self.has_active_workers();
-        // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model
-        let next_task_nanos = if self.has_ready_work() {
+        // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — a page turn reports only the task and worker work it can run now, so a continuously animating page does not look like a busy task queue.
+        let next_task_nanos = if self.has_ready_task_work() {
             Some(0)
         } else {
-            self.next_deadline().map(|deadline| {
-                u64::try_from(
-                    deadline
-                        .saturating_duration_since(self.runtime.now())
-                        .as_nanos(),
-                )
-                .unwrap_or(u64::MAX)
-            })
+            self.next_task_deadline()
+                .map(|deadline| nanos_until(now, deadline))
         };
+        // https://html.spec.whatwg.org/multipage/webappapis.html#rendering-opportunity
+        let next_frame_nanos = self
+            .frame_deadline()
+            .map(|deadline| nanos_until(now, deadline));
         crate::ScheduleState {
             pending_dials,
             active_workers,
             next_task_nanos,
+            next_frame_nanos,
+            pending_images: self.has_pending_images(),
         }
+    }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — runnable tasks and due worker timers, without the rendering step that has its own deadline.
+    fn has_ready_task_work(&self) -> bool {
+        let now = self.runtime.now();
+        let epoch = self.runtime.animation_epoch;
+        self.frames.values().any(Document::has_ready_work)
+            || self.runtime.worker_dir.with_workers(|workers| {
+                workers
+                    .values()
+                    .any(|worker| worker.has_due_timer(now, epoch))
+            })
+            || self.runtime.has_worker_requests()
+            || !self.runtime.shared.lock().deliveries.is_empty()
     }
 
     pub fn document_state(&self, frame: FrameId) -> Result<crate::DocumentLoadState, TabError> {
@@ -1358,8 +1373,7 @@ impl Engine {
             let now = self.runtime.now();
             let epoch = self.runtime.animation_epoch;
             // https://html.spec.whatwg.org/multipage/webappapis.html#update-the-rendering
-            if self.rendering_due(now) {
-                self.update_rendering();
+            if self.update_rendering_if_due() {
                 ran = true;
             }
             let mut workers_ran = false;
@@ -1390,18 +1404,8 @@ impl Engine {
 
     #[must_use]
     pub fn has_ready_work(&self) -> bool {
-        let now = self.runtime.now();
-        let epoch = self.runtime.animation_epoch;
         // https://html.spec.whatwg.org/multipage/webappapis.html#rendering-opportunity
-        self.rendering_due(now)
-            || self.frames.values().any(Document::has_ready_work)
-            || self.runtime.worker_dir.with_workers(|workers| {
-                workers
-                    .values()
-                    .any(|worker| worker.has_due_timer(now, epoch))
-            })
-            || self.runtime.has_worker_requests()
-            || !self.runtime.shared.lock().deliveries.is_empty()
+        self.rendering_due(self.runtime.now()) || self.has_ready_task_work()
     }
 
     #[must_use]
@@ -2766,6 +2770,11 @@ fn capture_sides(width: u32, height: u32) -> Result<(u32, u32), TabError> {
         width.min(crate::render::MAX_VIEWPORT_SIDE),
         height.min(crate::render::MAX_VIEWPORT_SIDE),
     ))
+}
+
+// https://w3c.github.io/hr-time/#dfn-monotonic-clock — a deadline that has already passed is due now, not a negative delay.
+fn nanos_until(now: Instant, deadline: Instant) -> u64 {
+    u64::try_from(deadline.saturating_duration_since(now).as_nanos()).unwrap_or(u64::MAX)
 }
 
 impl Drop for Engine {
