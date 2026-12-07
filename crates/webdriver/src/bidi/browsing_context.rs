@@ -339,15 +339,15 @@ pub(crate) async fn navigate(state: &Arc<BidiState>, params: &Value) -> BidiResu
         state.navigations.lock().await.finish_command(&nav_id);
         url?
     } else {
-        let outcome = wait_unless_aborted(&tab, frame, wait, events, ended).await;
+        let aborted = wait_unless_aborted(&tab, frame, wait, events, ended).await;
         state.navigations.lock().await.finish_command(&nav_id);
-        outcome?;
-        if wait == "none" {
-            resolved.to_string()
-        } else {
-            tab.document_url_in(frame)
+        match aborted? {
+            Some(url) => url,
+            None if wait == "none" => resolved.to_string(),
+            None => tab
+                .document_url_in(frame)
                 .await
-                .unwrap_or_else(|_| resolved.to_string())
+                .unwrap_or_else(|_| resolved.to_string()),
         }
     };
     Ok(json!({
@@ -364,29 +364,29 @@ fn readiness_error(error: ReadinessError) -> BidiError {
 }
 
 // https://w3c.github.io/webdriver-bidi/#command-browsingContext-navigate
-// A navigation replaced before it commits fails the command. One whose document
-// loading is aborted after the commit resumes it with "navigation aborted",
-// which the spec treats as the end of the wait.
 async fn wait_unless_aborted(
     tab: &TabHandle,
     frame: FrameId,
     wait: &str,
     events: Option<tokio::sync::mpsc::Receiver<TabEvent>>,
     mut ended: tokio::sync::oneshot::Receiver<NavigationEnd>,
-) -> Result<(), BidiError> {
+) -> Result<Option<String>, BidiError> {
     if wait == "none" {
-        return Ok(());
+        return Ok(None);
     }
-    let end = if let Ok(end) = ended.try_recv() {
-        end
-    } else {
-        tokio::select! {
-            result = wait_readiness(tab, frame, wait, events) => return result,
-            Ok(end) = &mut ended => end,
-        }
-    };
+    if let Ok(end) = ended.try_recv() {
+        return navigation_end(end);
+    }
+    tokio::select! {
+        biased;
+        Ok(end) = &mut ended => navigation_end(end),
+        result = wait_readiness(tab, frame, wait, events) => result.map(|()| None),
+    }
+}
+
+fn navigation_end(end: NavigationEnd) -> Result<Option<String>, BidiError> {
     match end {
-        NavigationEnd::Aborted => Ok(()),
+        NavigationEnd::Aborted { url } => Ok(Some(url)),
         NavigationEnd::Failed => Err(BidiError::unknown_error("navigation failed")),
     }
 }
@@ -440,7 +440,10 @@ pub(crate) async fn reload(state: &Arc<BidiState>, params: &Value) -> BidiResult
         )));
     }
     let (tab, frame) = resolve_context(state, ctx).await?;
-    let url = tab.document_url_in(frame).await.unwrap_or_default();
+    let url = tab
+        .document_url_in(frame)
+        .await
+        .map_err(|err| BidiError::unknown_error(err.to_string()))?;
     let (nav_id, ended) = state
         .navigations
         .lock()
@@ -468,10 +471,15 @@ pub(crate) async fn reload(state: &Arc<BidiState>, params: &Value) -> BidiResult
         state.navigations.lock().await.forget_request(&nav_id);
         return Err(err);
     }
-    let outcome = wait_unless_aborted(&tab, frame, wait, events, ended).await;
+    let aborted = wait_unless_aborted(&tab, frame, wait, events, ended).await;
     state.navigations.lock().await.finish_command(&nav_id);
-    outcome?;
-    let final_url = tab.document_url_in(frame).await.unwrap_or_default();
+    let final_url = match aborted? {
+        Some(url) => url,
+        None => tab
+            .document_url_in(frame)
+            .await
+            .map_err(|err| BidiError::unknown_error(err.to_string()))?,
+    };
     Ok(json!({
         "navigation": nav_id,
         "url": final_url,
@@ -1246,5 +1254,19 @@ mod tests {
         assert_eq!(shallow["children"], Value::Null);
         assert_eq!(shallow["parent"], "t7");
         assert_eq!(shallow["originalOpener"], Value::Null);
+    }
+
+    #[test]
+    fn an_aborted_navigation_ends_with_the_aborted_url() {
+        let end = navigation_end(NavigationEnd::Aborted {
+            url: "https://example.test/a".to_owned(),
+        })
+        .expect("an aborted navigation resumes the command");
+        assert_eq!(end.as_deref(), Some("https://example.test/a"));
+    }
+
+    #[test]
+    fn a_failed_navigation_errors() {
+        assert!(navigation_end(NavigationEnd::Failed).is_err());
     }
 }

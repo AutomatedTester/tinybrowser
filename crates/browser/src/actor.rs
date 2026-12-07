@@ -950,6 +950,39 @@ struct ActiveNavigation {
     initiator: Option<NavigationInitiator>,
     epoch: u64,
     submitted: bool,
+    began: bool,
+}
+
+// https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationStarted
+#[derive(Default)]
+struct MainNavigationReports {
+    reported: Vec<String>,
+    began: Vec<String>,
+}
+
+impl MainNavigationReports {
+    fn report(&mut self, url: &str) -> bool {
+        if let Some(index) = self.began.iter().position(|began| began == url) {
+            self.began.remove(index);
+            return true;
+        }
+        self.reported.push(url.to_owned());
+        false
+    }
+
+    fn page_navigation_began(&mut self, url: &str) -> bool {
+        if let Some(index) = self.reported.iter().position(|reported| reported == url) {
+            self.reported.remove(index);
+            return true;
+        }
+        self.began.push(url.to_owned());
+        false
+    }
+
+    fn clear(&mut self) {
+        self.reported.clear();
+        self.began.clear();
+    }
 }
 
 pub(crate) struct NewTab {
@@ -1038,6 +1071,7 @@ struct Tab {
     navigation_failed: bool,
     nav: Option<ActiveNavigation>,
     nav_epoch: u64,
+    main_navigation_reports: MainNavigationReports,
     mount_generation: u64,
     dial_tx: mpsc::UnboundedSender<(u64, Result<NavOutcome, DialFailure>)>,
     dial_rx: mpsc::UnboundedReceiver<(u64, Result<NavOutcome, DialFailure>)>,
@@ -1098,6 +1132,7 @@ impl Tab {
             navigation_failed: false,
             nav: None,
             nav_epoch: 0,
+            main_navigation_reports: MainNavigationReports::default(),
             mount_generation: 0,
             dial_tx,
             dial_rx,
@@ -1305,11 +1340,16 @@ impl Tab {
         self.nav_epoch = self.nav_epoch.saturating_add(1);
         let epoch = self.nav_epoch;
         self.navigation_failed = false;
+        let began = initiator.is_some()
+            && self
+                .main_navigation_reports
+                .page_navigation_began(url.as_str());
         self.nav = Some(ActiveNavigation {
             url,
             initiator,
             epoch,
             submitted: false,
+            began,
         });
     }
 
@@ -1693,7 +1733,7 @@ impl Tab {
 
     // https://fetch.spec.whatwg.org/#data-url-processor
     // https://w3c.github.io/FileAPI/#blob-url-resolve
-    fn take_data_navigation(&mut self) -> Option<NavigableUrl> {
+    fn take_data_navigation(&mut self) -> Option<(NavigableUrl, bool)> {
         let local = self.nav.as_ref().is_some_and(|nav| {
             !nav.submitted
                 && (matches!(nav.url.scheme(), "data" | "blob")
@@ -1702,15 +1742,17 @@ impl Tab {
         if !local {
             return None;
         }
-        self.nav.take().map(|nav| nav.url)
+        self.nav.take().map(|nav| (nav.url, nav.began))
     }
 
-    async fn run_data_navigation(&mut self, url: NavigableUrl) {
-        self.record_event(TabEvent::NavigationBegan {
-            frame: FrameId::MAIN,
-            url: url.to_string(),
-        })
-        .await;
+    async fn run_data_navigation(&mut self, url: NavigableUrl, began: bool) {
+        if !began {
+            self.record_event(TabEvent::NavigationBegan {
+                frame: FrameId::MAIN,
+                url: url.to_string(),
+            })
+            .await;
+        }
         let mounted = self.commit_data_navigation(url).await;
         self.record_event(if mounted {
             TabEvent::Navigated
@@ -1924,6 +1966,7 @@ impl Tab {
         let epoch = nav.epoch;
         let url = nav.url.as_url().clone();
         let initiator = nav.initiator.clone();
+        let began = nav.began;
         self.cancel_dial();
         let (cancel, cancel_rx) = watch::channel(false);
         let guard = self.network.dial_navigation(
@@ -1937,12 +1980,15 @@ impl Tab {
         self.dial_guard = Some(guard);
         if let Some(nav) = self.nav.as_mut() {
             nav.submitted = true;
+            nav.began = true;
         }
-        self.record_event(TabEvent::NavigationBegan {
-            frame: FrameId::MAIN,
-            url: url.to_string(),
-        })
-        .await;
+        if !began {
+            self.record_event(TabEvent::NavigationBegan {
+                frame: FrameId::MAIN,
+                url: url.to_string(),
+            })
+            .await;
+        }
         let _ = self
             .events
             .notify(TabEvent::NavigationRequested {
@@ -2207,11 +2253,14 @@ impl Tab {
             }
             BrowserEvent::MainNavigationStarted { url } => {
                 if let Ok(url) = Url::parse(url) {
-                    self.record_event(TabEvent::NavigationBegan {
-                        frame: FrameId::MAIN,
-                        url: url.to_string(),
-                    })
-                    .await;
+                    let url = url.to_string();
+                    if !self.main_navigation_reports.report(&url) {
+                        self.record_event(TabEvent::NavigationBegan {
+                            frame: FrameId::MAIN,
+                            url,
+                        })
+                        .await;
+                    }
                 }
             }
             BrowserEvent::FrameAdded { url, entry } => {
@@ -2368,6 +2417,7 @@ impl Tab {
             .await;
             return;
         }
+        self.main_navigation_reports.clear();
         self.commit_main_navigation(navigable, outgoing_name).await;
     }
 
@@ -2376,6 +2426,7 @@ impl Tab {
         if frame != FrameId::MAIN {
             return;
         }
+        self.main_navigation_reports.clear();
         self.cancel_dial();
         if self.nav.take().is_some() {
             self.navigation_failed = true;
@@ -2768,8 +2819,8 @@ async fn coordinator_loop(
     let mut waiters = Vec::new();
     let mut delivery_rx = Some(delivery_rx);
     loop {
-        if let Some(url) = tab.take_data_navigation() {
-            tab.run_data_navigation(url).await;
+        if let Some((url, began)) = tab.take_data_navigation() {
+            tab.run_data_navigation(url, began).await;
             continue;
         }
         tab.launch_navigation().await;
@@ -3714,7 +3765,9 @@ fn millis(duration: Duration) -> u64 {
 mod tests {
     use url::Url;
 
-    use super::{TabError, TabId, TabTask, same_document, unmounted_document_origin};
+    use super::{
+        MainNavigationReports, TabError, TabId, TabTask, same_document, unmounted_document_origin,
+    };
 
     // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-origin
     // https://html.spec.whatwg.org/multipage/browsers.html#sandboxed-origin-browsing-context-flag
@@ -3800,5 +3853,51 @@ mod tests {
         assert!(!handle.is_closed());
         drop(task);
         assert!(handle.is_closed(), "dropping the tab closes every handle");
+    }
+
+    #[test]
+    fn a_report_before_a_page_navigation_sends_one_event() {
+        let mut reports = MainNavigationReports::default();
+        assert!(!reports.report("https://example.test/a"));
+        assert!(reports.page_navigation_began("https://example.test/a"));
+    }
+
+    #[test]
+    fn a_page_navigation_before_a_report_sends_one_event() {
+        let mut reports = MainNavigationReports::default();
+        assert!(!reports.page_navigation_began("https://example.test/a"));
+        assert!(reports.report("https://example.test/a"));
+    }
+
+    #[test]
+    fn a_report_for_another_url_does_not_pair() {
+        let mut reports = MainNavigationReports::default();
+        assert!(!reports.report("https://example.test/a"));
+        assert!(!reports.page_navigation_began("https://example.test/b"));
+    }
+
+    #[test]
+    fn a_page_navigation_without_a_report_sends_its_own_event() {
+        let mut reports = MainNavigationReports::default();
+        assert!(!reports.page_navigation_began("https://example.test/a"));
+        assert!(!reports.page_navigation_began("https://example.test/a"));
+    }
+
+    #[test]
+    fn two_page_navigations_to_the_same_url_send_two_events() {
+        let mut reports = MainNavigationReports::default();
+        assert!(!reports.report("https://example.test/a"));
+        assert!(reports.page_navigation_began("https://example.test/a"));
+        assert!(!reports.report("https://example.test/a"));
+        assert!(reports.page_navigation_began("https://example.test/a"));
+    }
+
+    #[test]
+    fn interleaved_reports_and_begins_pair_by_url() {
+        let mut reports = MainNavigationReports::default();
+        assert!(!reports.report("https://example.test/a"));
+        assert!(!reports.report("https://example.test/b"));
+        assert!(reports.page_navigation_began("https://example.test/a"));
+        assert!(reports.page_navigation_began("https://example.test/b"));
     }
 }
