@@ -294,7 +294,7 @@ ones included. It reruns the regressed harness-lane files twice with that run's
 
 - Regression: fails 2/2 at the new commit and passes 2/2 at the previous one.
 - Unverified: not rerun, with the reason (WebDriver or test262 lane, more than
-  150 files, or a rerun that produced no result).
+  150 files, or a rerun that skipped the test or produced no result).
 - Flaky: passed at least once in the reruns.
 - Already failing: fails 2/2 at both commits, so the previous CI pass was luck.
 

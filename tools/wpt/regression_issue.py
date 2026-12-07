@@ -14,7 +14,8 @@ HARNESS_REPORT_PREFIX = "wpt-report-harness-"
 MESSAGE_CHARS = 160
 LISTED_FILES = 50
 MAX_RERUN_FILES = 150
-PASSING = ("PASS", "OK", "SKIP")
+PASSING = ("PASS", "OK")
+UNKNOWN = "SKIP"
 
 
 class Verdict(Enum):
@@ -29,10 +30,8 @@ class Reason(Enum):
     TOO_MANY = (
         f"more than {MAX_RERUN_FILES} regressed files; the recheck skipped the reruns"
     )
-    NEW_RERUN_FAILED = "a rerun at the new commit produced no result for it"
-    OLD_RERUN_FAILED = (
-        "no result at the previous commit (binary expired, missing, or failed)"
-    )
+    NEW_RERUN_FAILED = "a rerun at the new commit skipped it or produced no result"
+    OLD_RERUN_FAILED = "no result at the previous commit (binary expired, missing, or failed, or the test was skipped)"
 
 
 @dataclass(frozen=True)
@@ -158,9 +157,9 @@ def rerun_status(run: Outcomes | None, entry: Entry) -> str | None:
     if file_status is None:
         return None
     status = run.get((entry.test, entry.subtest))
-    if status is not None:
-        return status
-    return file_status if is_failing(file_status) else None
+    if status is None:
+        status = file_status if is_failing(file_status) else None
+    return None if status == UNKNOWN else status
 
 
 def entry_verdict(
@@ -436,7 +435,15 @@ def selftest() -> None:
         entry_verdict(entry, [file_error, file_error], [passing, passing]) == regression
     )
     skipped: Outcomes = {("/a.html", ""): "OK", ("/a.html", "x"): "SKIP"}
-    assert entry_verdict(entry, [failing, failing], [skipped, skipped]) == regression
+    assert entry_verdict(entry, [failing, failing], [skipped, skipped]) == Classified(
+        Verdict.UNVERIFIED, Reason.OLD_RERUN_FAILED
+    )
+    assert (
+        entry_verdict(
+            timeout, [{("/b.html", ""): "SKIP"}] * 2, [passing, passing]
+        ).verdict
+        is Verdict.UNVERIFIED
+    )
     assert file_verdicts(
         [entry, Entry("/a.html", "y", "FAIL")],
         {"/a.html"},
