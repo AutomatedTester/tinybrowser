@@ -270,6 +270,24 @@ const __tbBidi = (() => {
     return out;
   }
 
+  function isSameRealmWindow(value) {
+    try {
+      return !!value && value.window === value && typeof value.document === 'object';
+    } catch (_) {
+      return false;
+    }
+  }
+
+  // https://w3c.github.io/webdriver-bidi/#get-the-navigable
+  function contextIdForFrame(frame, contextId) {
+    const current = I.String(contextId);
+    let end = 0;
+    while (end < current.length && current[end] !== ':') end += 1;
+    let tab = '';
+    for (let index = 0; index < end; index += 1) tab += current[index];
+    return frame === 0 ? tab : tab + ':f' + I.String(frame);
+  }
+
   function serialize(value, maxDepth, maxDomDepth, contextId, ownership, seen, internalIds, includeShadowTree) {
     if (includeShadowTree === undefined) includeShadowTree = 'none';
     if (value === undefined) return remote('undefined');
@@ -307,7 +325,19 @@ const __tbBidi = (() => {
       out.value = { __proto__: null, context: __TB_CONTEXT_ID_PREFIX__ + remoteTab };
       return out;
     }
-    if (value === globalThis || (value && value.window === value && typeof value.document === 'object')) {
+    if (value === globalThis) {
+      const out = remote('window', handle);
+      out.value = { __proto__: null, context: contextId };
+      return out;
+    }
+    // https://w3c.github.io/webdriver-bidi/#get-the-navigable
+    const frame = typeof host.__tbWindowFrame === 'function' ? host.__tbWindowFrame(value) : undefined;
+    if (frame !== undefined && frame !== null) {
+      const out = remote('window', handle);
+      out.value = { __proto__: null, context: contextIdForFrame(frame, contextId) };
+      return out;
+    }
+    if (isSameRealmWindow(value)) {
       const out = remote('window', handle);
       out.value = { __proto__: null, context: contextId };
       return out;

@@ -1056,12 +1056,12 @@ const __tbFrameProxy = frame => {
         case 'length': return host.__tbFrameChildCount(frame);
         case 'close': return () => host.__tbCloseFrame(frame);
         case 'closed': return !host.__tbFrameRegistered(frame);
-        case Symbol.toStringTag: return 'Window';
       }
       const sameOrigin = host.__tbFrameGlobal(frame);
       if (sameOrigin == null) {
         if (host.__tbFrameSameOrigin(frame)) {
           if (property === 'document') return host.__tbFrameDocument(frame);
+          if (property === __tbSymbolToStringTag) return 'Window';
           const pending = __tbFramePendingSets[frame];
           if (pending !== undefined && __tbApply(__tbHasOwnProperty, pending, [property])) {
             return pending[property];
@@ -1115,6 +1115,11 @@ const __tbFrameProxy = frame => {
         if (typeof property === 'string') {
           const child = __tbFrameNamedChild(frame, property);
           if (child != null) return __tbFrameProxy(child);
+        }
+        // https://html.spec.whatwg.org/multipage/nav-history-apis.html#crossoriginpropertyfallback-(-p-)
+        switch (property) {
+          case 'then': case Symbol.toStringTag: case Symbol.hasInstance: case Symbol.isConcatSpreadable:
+            return undefined;
         }
         // https://html.spec.whatwg.org/multipage/document-sequences.html#destroy-a-child-navigable
         if (!host.__tbFrameRegistered(frame)) return undefined;
@@ -1220,6 +1225,12 @@ const __tbFrameProxy = frame => {
   return proxy;
 };
 host.__tbFrameProxy = __tbFrameProxy;
+// https://w3c.github.io/webdriver-bidi/#get-the-navigable
+host.__tbWindowFrame = value => {
+  if (value === null || (typeof value !== 'object' && typeof value !== 'function')) return undefined;
+  const data = __tbWindowData.get(value);
+  return data === undefined ? undefined : data.frame;
+};
 
 // https://html.spec.whatwg.org/multipage/web-messaging.html#dom-window-postmessage
 function __tbNormalizeTargetOrigin(targetOrigin) {
