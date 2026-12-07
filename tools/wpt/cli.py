@@ -89,6 +89,7 @@ from sharding import (
 )
 from timeouts import DEFAULT_TIMEOUT, EXTRA_TIMEOUT, LONG_TIMEOUT
 from wpt_profile import print_timeline, profile_main
+import regression_issue
 
 ROOT = Path(__file__).resolve().parents[2]
 CLI = Path(__file__).resolve()
@@ -2833,6 +2834,7 @@ def _selftest() -> None:
     _selftest_publish()
     _selftest_summary()
     _selftest_shards()
+    regression_issue.selftest()
 
 
 def _selftest_shards() -> None:
@@ -3460,7 +3462,7 @@ def _selftest_summary() -> None:
         assert summary_main([]) == 2
 
 
-TOP_HELP = """tinybrowser WPT harness: run | score | rerun | merge | corpus | publish | summary | profile | failures | baseline | manifest | overnight | selftest
+TOP_HELP = """tinybrowser WPT harness: run | score | rerun | merge | corpus | publish | summary | regression-paths | regression-issue | profile | failures | baseline | manifest | overnight | selftest
 
 Lanes — `run <lane>`, required, one executor each:
   run in-process PATH... [--jobs N] [--report FILE] [--baseline FILE]
@@ -3527,6 +3529,13 @@ Reports and diffs:
     Print the regression summary the review pass reads from a published
     data directory: file-level regressions first, then a subtest sample,
     then the timeout/newly-measured/fix counts.
+  regression-paths --diff regressions.json --reports DIR
+    Print the harness-lane files of a published regression diff, one WPT path
+    per line, for a recheck run.
+  regression-issue --diff regressions.json --reports DIR --new REPORT... --old REPORT...
+                   --repo-url URL --run-url URL --out FILE
+    Classify each regressed file from the recheck reports at the new and the
+    previous commit, and write the issue body to FILE when one reproduces.
   failures [LOG...]
     Print the canonical failure list of a `--score` log, one
     `STATUS PATH :: SUBTEST` line per failing result, sorted and deduplicated.
@@ -3615,6 +3624,10 @@ def main(argv: list[str] | None = None) -> int:
         return publish_main(args)
     if command == "summary":
         return summary_main(args)
+    if command == "regression-paths":
+        return regression_issue.paths_main(args)
+    if command == "regression-issue":
+        return regression_issue.issue_main(args)
     if command == "corpus":
         return corpus_main(args)
     if command == "profile":
@@ -3639,7 +3652,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     return die(
         "wpt",
-        f"unknown command {command}; expected run | score | rerun | merge | publish | summary | profile | failures | baseline | manifest | overnight | selftest",
+        f"unknown command {command}; expected run | score | rerun | merge | publish | summary | regression-paths | regression-issue | profile | failures | baseline | manifest | overnight | selftest",
         2,
     )
 

@@ -576,7 +576,6 @@ jobs:
     if: ${{ !cancelled() && needs.wpt-harness.result != 'skipped' }}
     permissions:
       contents: read
-      issues: write
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -746,76 +745,138 @@ jobs:
           git add -A
           git commit --amend -m "wpt: ${GITHUB_SHA:0:8}"
           git push --force origin HEAD:main
-      - name: File the regression issue
-        if: ${{ !cancelled() && steps.publish.outcome == 'success' && github.ref == 'refs/heads/main' && github.event_name == 'push' }}
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() && steps.publish.outcome == 'success' && hashFiles('results/regressions.json') != '' }}
+        with:
+          name: wpt-regressions
+          path: results/regressions.json
+          if-no-files-found: error
+          retention-days: 7
+
+  wpt-recheck:
+    name: wpt recheck
+    needs: [wpt-score]
+    if: ${{ !cancelled() && needs.wpt-score.result == 'success' && github.ref == 'refs/heads/main' && github.event_name == 'push' }}
+    permissions:
+      actions: read
+      contents: read
+      issues: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      SHA: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        id: diff
         continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          SHA: ${{ github.sha }}
+        with:
+          name: wpt-regressions
+          path: diff
+      - name: Select the regressed harness-lane files
+        id: select
+        if: ${{ steps.diff.outcome == 'success' }}
         run: |
           set -euo pipefail
-          if [[ ! -f results/regressions.json ]]; then
-            echo "::warning::no results/regressions.json; skipping the regression issue"
-            exit 0
-          fi
           python3 - <<'PY'
           import json, os
-          sha = os.environ["SHA"]
-          with open("results/regressions.json", encoding="utf-8") as handle:
+          with open("diff/regressions.json", encoding="utf-8") as handle:
               diff = json.load(handle)
-          if diff.get("sha") != sha:
-              print(f"regressions.json is from {diff.get('sha')}, not {sha}; skipping")
-              raise SystemExit(0)
-          if not diff.get("comparable"):
-              print(f"{sha} ran WPT {diff.get('wpt_revision')}, not comparable with {diff.get('previous_sha')}; skipping")
-              raise SystemExit(0)
-          regressions = diff.get("regressions") or []
-          timeouts = diff.get("new_timeouts") or []
-          if not regressions and not timeouts:
-              print("no regressions")
-              raise SystemExit(0)
-          previous = diff.get("previous_sha")
-          lines = ["## WPT regressions on `main`", ""]
-          lines.append(f"- Commit: `{sha}`")
-          if previous:
-              lines.append(f"- Previous scored commit: `{previous}`")
-              lines.append(f"- Commit range: {os.environ['REPO_URL']}/compare/{previous}...{sha}")
-          lines.append(f"- Run: {os.environ['RUN_URL']}")
-          lines.append("")
-          lines.append(f"{len(regressions)} regression entries and {len(timeouts)} new timeouts.")
-          tests = []
-          seen = set()
-          for entry in regressions:
-              test = entry.get("test", "")
-              if test in seen:
-                  continue
-              seen.add(test)
-              tests.append(entry)
-          if tests:
-              lines.append("")
-              lines.append("### Regressed tests")
-              for entry in tests[:50]:
-                  lines.append(f"- `{entry.get('test', '')}` ({entry.get('status', 'FAIL')})")
-              if len(tests) > 50:
-                  lines.append(f"- and {len(tests) - 50} more; see the run.")
-          if timeouts:
-              lines.append("")
-              lines.append("### New timeouts")
-              for entry in timeouts[:20]:
-                  lines.append(f"- `{entry.get('test', '')}` ({entry.get('status', 'TIMEOUT')})")
-              if len(timeouts) > 20:
-                  lines.append(f"- and {len(timeouts) - 20} more; see the run.")
-          lines.append("")
-          lines.append("The job summary of the run has the full diff. CI opens or updates this issue and closes nothing.")
-          with open("issue.md", "w", encoding="utf-8") as handle:
-              handle.write("\n".join(lines) + "\n")
+          relevant = (
+              diff.get("sha") == os.environ["SHA"]
+              and diff.get("comparable")
+              and (diff.get("regressions") or diff.get("new_timeouts"))
+          )
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"relevant={'true' if relevant else 'false'}\n")
+              out.write(f"previous={diff.get('previous_sha') or ''}\n")
           PY
+      - name: WPT checkout (pinned, shallow)
+        if: ${{ steps.select.outputs.relevant == 'true' }}
+        run: git submodule update --init --depth 1 third_party/wpt
+      - uses: astral-sh/setup-uv@v10.3.3
+        if: ${{ steps.select.outputs.relevant == 'true' }}
+      - name: WPT revision
+        id: wpt
+        if: ${{ steps.select.outputs.relevant == 'true' }}
+        run: echo "rev=$(git -C third_party/wpt rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v6
+        if: ${{ steps.select.outputs.relevant == 'true' }}
+        with:
+          path: third_party/wpt/_venv3
+          key: wpt-venv-${{ runner.os }}-${{ steps.wpt.outputs.rev }}
+      - uses: actions/download-artifact@v8
+        if: ${{ steps.select.outputs.relevant == 'true' }}
+        with:
+          pattern: wpt-report-*-*
+          path: reports
+          merge-multiple: true
+      - uses: actions/download-artifact@v8
+        if: ${{ steps.select.outputs.relevant == 'true' }}
+        with:
+          name: wpt-harness-bin
+          path: new
+      - uses: actions/download-artifact@v8
+        if: ${{ steps.select.outputs.relevant == 'true' }}
+        with:
+          name: wpt-report-bin
+          path: bin
+      - uses: actions/download-artifact@v8
+        if: ${{ steps.select.outputs.relevant == 'true' }}
+        with:
+          name: wpt-manifest
+          path: wpt-manifest
+      - name: Rerun at both commits
+        if: ${{ steps.select.outputs.relevant == 'true' }}
+        env:
+          PREVIOUS: ${{ steps.select.outputs.previous }}
+          WPT_REPORT_BIN: ${{ github.workspace }}/bin/wpt-report
+        run: |
+          set -uo pipefail
+          chmod +x bin/wpt-report
+          cp wpt-manifest/MANIFEST.json third_party/wpt/MANIFEST.json
+          python3 tools/wpt/cli.py regression-paths --diff diff/regressions.json --reports reports > paths.txt
+          echo "rechecking $(wc -l < paths.txt) harness-lane files"
+          if [[ ! -s paths.txt ]]; then
+            exit 0
+          fi
+          mapfile -t paths < paths.txt
+          rerun() {
+            chmod +x "$1/wpt-harness"
+            python3 tools/wpt/cli.py run in-process "${paths[@]}" \
+              --fast-binary "$PWD/$1/wpt-harness" --report "$PWD/recheck-$2.json" \
+              || echo "::warning::recheck $2 exited $?"
+          }
+          rerun new new-1
+          rerun new new-2
+          old_run=""
+          if [[ -n "$PREVIOUS" ]]; then
+            old_run="$(gh run list --repo "$REPO" --workflow ci.yml --commit "$PREVIOUS" --event push \
+              --json databaseId,conclusion --jq '[.[] | select(.conclusion == "success")][0].databaseId // empty')"
+          fi
+          if [[ -n "$old_run" ]] && gh run download "$old_run" --repo "$REPO" -n wpt-harness-bin -D old; then
+            rerun old old-1
+            rerun old old-2
+          else
+            echo "::warning::no wpt-harness-bin for ${PREVIOUS:-the previous commit}; the baseline is not rechecked"
+          fi
+      - name: File the regression issue
+        if: ${{ steps.select.outputs.relevant == 'true' }}
+        env:
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          python3 tools/wpt/cli.py regression-issue --diff diff/regressions.json --reports reports \
+            --new recheck-new-*.json --old recheck-old-*.json \
+            --repo-url "$REPO_URL" --run-url "$RUN_URL" --out issue.md
           if [[ ! -f issue.md ]]; then
             exit 0
           fi
+          cat issue.md >> "$GITHUB_STEP_SUMMARY"
           label="wpt-regression"
           gh label create "$label" --repo "$REPO" --force --color b60205 --description "WPT regressions found on main"
           number="$(gh issue list --repo "$REPO" --label "$label" --state open --limit 1 --json number --jq '.[0].number // empty')"

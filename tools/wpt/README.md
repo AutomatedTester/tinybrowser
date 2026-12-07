@@ -285,10 +285,14 @@ read-only token and no secrets.
 
 A push to `main` runs every suite, publishes the record, and commits it to
 `tinybrowser-dev/tinybrowser-wpt-results`. When the diff names regressions, the
-same job opens the issue labelled `wpt-regression`, or comments on the open
-one. The body names the commit, the previous scored commit, the compare range,
-and the regressed tests (truncated). CI closes nothing; close the issue when
-the regressions are fixed. A newer push to `main` cancels the run still in
+`wpt recheck` job reruns the regressed harness-lane files twice with this
+commit's `wpt-harness` and twice with the previous scored commit's, then
+classifies each file (`tools/wpt/regression_issue.py`): reproduced, fails at
+both commits, flaky, or not rechecked (WebDriver and test262 lanes). It opens
+the issue labelled `wpt-regression`, or comments on the open one, only when a
+file reproduced or could not be rechecked. Each entry names the file status,
+the regressed subtest count, the CI chunk, and the first failure message. CI
+closes nothing; close the issue when the regressions are fixed. A newer push to `main` cancels the run still in
 progress, so a burst of merges costs one run.
 
 `workflow_dispatch` on any branch runs every suite like a push to `main` and
