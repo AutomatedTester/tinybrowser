@@ -165,12 +165,33 @@ pub(crate) fn optional_bool(
 // https://w3c.github.io/webdriver-bidi/#type-script-LocalValue
 const BIDI_RUNTIME_JS_TEMPLATE: &str = r"
 const __tbBidi = (() => {
+  // https://w3c.github.io/webdriver-bidi/#serialize-as-a-remote-value — only the intrinsics captured
+  // before page script ran are called, so a page that patches JSON, Array, Object or Promise can't
+  // change results. Output objects and arrays have no prototype, so no page toJSON or setter runs.
+  const I = host.__tbIntrinsics;
+  const P = I.prototypes;
+  const call = (fn, self, ...args) => I.apply(fn, self, args);
+  const isA = (value, prototype) => call(I.isPrototypeOf, prototype, value);
+  const list = () => I.setPrototypeOf([], null);
+  const append = (array, value) => {
+    I.defineProperty(array, array.length, {
+      __proto__: null, value, writable: true, enumerable: true, configurable: true,
+    });
+  };
+  const mapItems = (source, fn) => {
+    const out = list();
+    for (let i = 0; i < source.length; i++) append(out, fn(source[i]));
+    return out;
+  };
+  const stringify = value => I.jsonStringify(value);
+
   if (!host.__tbBidiState) {
     host.__tbBidiState = {
+      __proto__: null,
       nextHandle: 1,
-      handles: Object.create(null),
-      sharedNodes: new WeakMap(),
-      sharedById: Object.create(null),
+      handles: { __proto__: null },
+      sharedNodes: new I.WeakMap(),
+      sharedById: { __proto__: null },
       nextShared: 1,
     };
   }
@@ -183,23 +204,24 @@ const __tbBidi = (() => {
   }
 
   function sharedIdFor(node, contextId) {
-    let existing = st.sharedNodes.get(node);
+    let existing = call(I.weakMapGet, st.sharedNodes, node);
     if (existing) return existing;
     const id = contextId + '_n_' + (st.nextShared++);
-    st.sharedNodes.set(node, id);
+    call(I.weakMapSet, st.sharedNodes, node, id);
     st.sharedById[id] = node;
     return id;
   }
 
   function serializeNodeProperties(node, depth, maxDomDepth, includeShadowTree, contextId, seen, internalIds) {
     const props = {
+      __proto__: null,
       nodeType: node.nodeType,
       childNodeCount: node.childNodes ? node.childNodes.length : 0,
     };
     if (node.nodeType === 1) {
-      props.localName = node.localName || (node.tagName || '').toLowerCase();
+      props.localName = node.localName || call(I.stringToLowerCase, I.String(node.tagName || ''));
       props.namespaceURI = node.namespaceURI || 'http://www.w3.org/1999/xhtml';
-      const attrs = {};
+      const attrs = { __proto__: null };
       if (node.attributes) {
         for (let i = 0; i < node.attributes.length; i++) {
           const a = node.attributes[i];
@@ -213,7 +235,7 @@ const __tbBidi = (() => {
     } else if (node.nodeType === 2) {
       props.localName = node.localName || node.name || '';
       props.namespaceURI = node.namespaceURI || null;
-      props.nodeValue = node.value !== undefined ? String(node.value) : (node.nodeValue || '');
+      props.nodeValue = node.value !== undefined ? I.String(node.value) : (node.nodeValue || '');
     } else if (node.nodeType === 3 || node.nodeType === 4 || node.nodeType === 7 || node.nodeType === 8) {
       props.nodeValue = node.nodeValue || '';
     } else if (node.nodeType === 10) {
@@ -227,17 +249,15 @@ const __tbBidi = (() => {
     const hidesShadowChildren = isShadowRoot &&
       (includeShadowTree === 'none' || (includeShadowTree === 'open' && node.mode === 'closed'));
     if ((maxDomDepth === null || depth < maxDomDepth) && !hidesShadowChildren && node.childNodes) {
-      const children = [];
-      for (let i = 0; i < node.childNodes.length; i++) {
-        children.push(serializeNode(node.childNodes[i], depth + 1, maxDomDepth, includeShadowTree, contextId, 'none', seen, internalIds));
-      }
-      props.children = children;
+      props.children = mapItems(node.childNodes, child =>
+        serializeNode(child, depth + 1, maxDomDepth, includeShadowTree, contextId, 'none', seen, internalIds));
     }
     return props;
   }
 
   function serializeNode(node, depth, maxDomDepth, includeShadowTree, contextId, ownership, seen, internalIds) {
     const out = {
+      __proto__: null,
       type: 'node',
       sharedId: sharedIdFor(node, contextId),
       value: serializeNodeProperties(node, depth, maxDomDepth, includeShadowTree, contextId, seen, internalIds),
@@ -246,39 +266,38 @@ const __tbBidi = (() => {
     return out;
   }
 
+  function remote(type, handle) {
+    const out = { __proto__: null, type };
+    if (handle) out.handle = handle;
+    return out;
+  }
+
   function serialize(value, maxDepth, maxDomDepth, contextId, ownership, seen, internalIds, includeShadowTree) {
     if (includeShadowTree === undefined) includeShadowTree = 'none';
-    if (value === undefined) return { type: 'undefined' };
-    if (value === null) return { type: 'null' };
+    if (value === undefined) return remote('undefined');
+    if (value === null) return remote('null');
     const t = typeof value;
-    if (t === 'boolean') return { type: 'boolean', value };
-    if (t === 'string') return { type: 'string', value };
-    if (t === 'bigint') return { type: 'bigint', value: value.toString() };
+    if (t === 'boolean') return { __proto__: null, type: 'boolean', value };
+    if (t === 'string') return { __proto__: null, type: 'string', value };
+    if (t === 'bigint') return { __proto__: null, type: 'bigint', value: call(I.bigIntToString, value) };
     if (t === 'number') {
-      if (Number.isNaN(value)) return { type: 'number', value: 'NaN' };
-      if (Object.is(value, -0)) return { type: 'number', value: '-0' };
-      if (value === Infinity) return { type: 'number', value: 'Infinity' };
-      if (value === -Infinity) return { type: 'number', value: '-Infinity' };
-      return { type: 'number', value };
+      if (I.numberIsNaN(value)) return { __proto__: null, type: 'number', value: 'NaN' };
+      if (I.objectIs(value, -0)) return { __proto__: null, type: 'number', value: '-0' };
+      if (value === Infinity) return { __proto__: null, type: 'number', value: 'Infinity' };
+      if (value === -Infinity) return { __proto__: null, type: 'number', value: '-Infinity' };
+      return { __proto__: null, type: 'number', value };
     }
-    if (t === 'symbol') {
-      const out = { type: 'symbol' };
-      if (ownership === 'root') out.handle = allocHandle(value);
-      return out;
+    if (t === 'symbol' || t === 'function') {
+      return remote(t, ownership === 'root' ? allocHandle(value) : undefined);
     }
-    if (t === 'function') {
-      const out = { type: 'function' };
-      if (ownership === 'root') out.handle = allocHandle(value);
-      return out;
-    }
-    if (!seen) seen = new Map();
-    if (!internalIds) internalIds = { next: 1 };
-    const prev = seen.get(value);
+    if (!seen) seen = new I.Map();
+    if (!internalIds) internalIds = { __proto__: null, next: 1 };
+    const prev = call(I.mapGet, seen, value);
     if (prev) {
       if (!prev.internalId) {
-        prev.internalId = String(internalIds.next++);
+        prev.internalId = I.String(internalIds.next++);
       }
-      const dup = { type: prev.type, internalId: prev.internalId };
+      const dup = { __proto__: null, type: prev.type, internalId: prev.internalId };
       if (ownership === 'root' && prev.handle) dup.handle = prev.handle;
       return dup;
     }
@@ -286,135 +305,106 @@ const __tbBidi = (() => {
     // https://w3c.github.io/webdriver-bidi/#serialize-as-a-remote-value
     const remoteTab = typeof host.__tbRemoteWindowTab === 'function' ? host.__tbRemoteWindowTab(value) : undefined;
     if (remoteTab !== undefined && remoteTab !== null) {
-      const out = { type: 'window', value: { context: __TB_CONTEXT_ID_PREFIX__ + remoteTab } };
-      if (handle) out.handle = handle;
+      const out = remote('window', handle);
+      out.value = { __proto__: null, context: __TB_CONTEXT_ID_PREFIX__ + remoteTab };
       return out;
     }
     if (value === globalThis || (value && value.window === value && typeof value.document === 'object')) {
-      const out = { type: 'window', value: { context: contextId } };
-      if (handle) out.handle = handle;
+      const out = remote('window', handle);
+      out.value = { __proto__: null, context: contextId };
       return out;
     }
     if (typeof Node !== 'undefined' && value instanceof Node) {
       return serializeNode(value, 0, maxDomDepth, includeShadowTree, contextId, ownership, seen, internalIds);
     }
-    const tag = Object.prototype.toString.call(value);
-    if (tag === '[object Generator]' || tag === '[object AsyncGenerator]') {
-      const out = { type: 'generator' };
-      if (handle) out.handle = handle;
+    const tag = call(I.objectToString, value);
+    if (tag === '[object Generator]' || tag === '[object AsyncGenerator]') return remote('generator', handle);
+    if (isA(value, P.RegExp)) {
+      const out = remote('regexp', handle);
+      out.value = { __proto__: null, pattern: call(I.regExpSource, value), flags: call(I.regExpFlags, value) };
       return out;
     }
-    if (value instanceof RegExp) {
-      const out = { type: 'regexp', value: { pattern: value.source, flags: value.flags } };
-      if (handle) out.handle = handle;
-      return out;
-    }
-    if (value instanceof Date) {
+    if (isA(value, P.Date)) {
       let iso;
-      try { iso = value.toISOString(); } catch (_) { iso = 'Invalid Date'; }
-      const out = { type: 'date', value: iso };
-      if (handle) out.handle = handle;
+      try { iso = call(I.dateToISOString, value); } catch (_) { iso = 'Invalid Date'; }
+      const out = remote('date', handle);
+      out.value = iso;
       return out;
     }
-    if (value instanceof Error) {
-      const out = { type: 'error' };
-      if (handle) out.handle = handle;
-      return out;
-    }
-    if (value instanceof Promise) {
-      const out = { type: 'promise' };
-      if (handle) out.handle = handle;
-      return out;
-    }
-    if (value instanceof WeakMap) {
-      const out = { type: 'weakmap' };
-      if (handle) out.handle = handle;
-      return out;
-    }
-    if (value instanceof WeakSet) {
-      const out = { type: 'weakset' };
-      if (handle) out.handle = handle;
-      return out;
-    }
-    if (value instanceof ArrayBuffer) {
-      const out = { type: 'arraybuffer' };
-      if (handle) out.handle = handle;
-      return out;
-    }
-    if (ArrayBuffer.isView(value)) {
-      const out = { type: 'typedarray' };
-      if (handle) out.handle = handle;
-      return out;
-    }
+    if (isA(value, P.Error)) return remote('error', handle);
+    if (isA(value, P.Promise)) return remote('promise', handle);
+    if (isA(value, P.WeakMap)) return remote('weakmap', handle);
+    if (isA(value, P.WeakSet)) return remote('weakset', handle);
+    if (isA(value, P.ArrayBuffer)) return remote('arraybuffer', handle);
+    if (I.isArrayBufferView(value)) return remote('typedarray', handle);
     const nextDepth = (maxDepth === null || maxDepth === undefined) ? null : maxDepth - 1;
     const expand = maxDepth === null || maxDepth === undefined || maxDepth > 0;
-    if (Array.isArray(value)) {
-      const out = { type: 'array' };
-      if (handle) out.handle = handle;
-      seen.set(value, out);
-      if (expand) {
-        out.value = value.map(item => serialize(item, nextDepth, maxDomDepth, contextId, 'none', seen, internalIds, includeShadowTree));
-      }
+    const child = item => serialize(item, nextDepth, maxDomDepth, contextId, 'none', seen, internalIds, includeShadowTree);
+    if (I.isArray(value)) {
+      const out = remote('array', handle);
+      call(I.mapSet, seen, value, out);
+      if (expand) out.value = mapItems(value, child);
       return out;
     }
-    if (value instanceof Map) {
-      const out = { type: 'map' };
-      if (handle) out.handle = handle;
-      seen.set(value, out);
+    if (isA(value, P.Map)) {
+      const out = remote('map', handle);
+      call(I.mapSet, seen, value, out);
       if (expand) {
-        const entries = [];
-        for (const [k, v] of value.entries()) {
-          const sk = typeof k === 'string' ? k : serialize(k, nextDepth, maxDomDepth, contextId, 'none', seen, internalIds, includeShadowTree);
-          entries.push([sk, serialize(v, nextDepth, maxDomDepth, contextId, 'none', seen, internalIds, includeShadowTree)]);
+        const entries = list();
+        const iterator = call(I.mapEntries, value);
+        for (let step = call(I.mapIteratorNext, iterator); !step.done; step = call(I.mapIteratorNext, iterator)) {
+          const k = step.value[0];
+          const pair = list();
+          append(pair, typeof k === 'string' ? k : child(k));
+          append(pair, child(step.value[1]));
+          append(entries, pair);
         }
         out.value = entries;
       }
       return out;
     }
-    if (value instanceof Set) {
-      const out = { type: 'set' };
-      if (handle) out.handle = handle;
-      seen.set(value, out);
+    if (isA(value, P.Set)) {
+      const out = remote('set', handle);
+      call(I.mapSet, seen, value, out);
       if (expand) {
-        const items = [];
-        for (const item of value.values()) {
-          items.push(serialize(item, nextDepth, maxDomDepth, contextId, 'none', seen, internalIds, includeShadowTree));
+        const items = list();
+        const iterator = call(I.setValues, value);
+        for (let step = call(I.setIteratorNext, iterator); !step.done; step = call(I.setIteratorNext, iterator)) {
+          append(items, child(step.value));
         }
         out.value = items;
       }
       return out;
     }
     if (typeof NodeList !== 'undefined' && value instanceof NodeList) {
-      const out = { type: 'nodelist' };
-      if (handle) out.handle = handle;
-      seen.set(value, out);
-      if (expand) {
-        out.value = Array.from(value, item => serialize(item, nextDepth, maxDomDepth, contextId, 'none', seen, internalIds, includeShadowTree));
-      }
+      const out = remote('nodelist', handle);
+      call(I.mapSet, seen, value, out);
+      if (expand) out.value = mapItems(value, child);
       return out;
     }
     if (typeof HTMLCollection !== 'undefined' && value instanceof HTMLCollection) {
-      const out = { type: 'htmlcollection' };
-      if (handle) out.handle = handle;
-      seen.set(value, out);
-      if (expand) {
-        out.value = Array.from(value, item => serialize(item, nextDepth, maxDomDepth, contextId, 'none', seen, internalIds, includeShadowTree));
-      }
+      const out = remote('htmlcollection', handle);
+      call(I.mapSet, seen, value, out);
+      if (expand) out.value = mapItems(value, child);
       return out;
     }
-    const out = { type: 'object' };
-    if (handle) out.handle = handle;
-    seen.set(value, out);
+    const out = remote('object', handle);
+    call(I.mapSet, seen, value, out);
     if (expand) {
-      const entries = [];
-      for (const k of Object.keys(value)) {
-        entries.push([k, serialize(value[k], nextDepth, maxDomDepth, contextId, 'none', seen, internalIds, includeShadowTree)]);
+      const entries = list();
+      const keys = I.objectKeys(value);
+      for (let i = 0; i < keys.length; i++) {
+        const pair = list();
+        append(pair, keys[i]);
+        append(pair, child(value[keys[i]]));
+        append(entries, pair);
       }
       out.value = entries;
     }
     return out;
   }
 
+  // https://w3c.github.io/webdriver-bidi/#deserialize-local-value
   function deserialize(local, contextId, realmId) {
     if (local === null || typeof local !== 'object') {
       throw new Error('__tb_bidi_invalid:local value must be an object');
@@ -428,6 +418,8 @@ const __tbBidi = (() => {
       if (!(local.handle in st.handles)) throw new Error('__tb_bidi_no_such_handle:unknown handle');
       return st.handles[local.handle];
     }
+    const item = value => deserialize(value, contextId, realmId);
+    const key = value => typeof value === 'string' ? value : item(value);
     switch (local.type) {
       case 'undefined': return undefined;
       case 'null': return null;
@@ -446,36 +438,44 @@ const __tbBidi = (() => {
         throw new Error('__tb_bidi_invalid:number value');
       case 'bigint':
         if (typeof local.value !== 'string') throw new Error('__tb_bidi_invalid:bigint value');
-        return BigInt(local.value);
+        return I.BigInt(local.value);
       case 'date':
         if (typeof local.value !== 'string') throw new Error('__tb_bidi_invalid:date value');
-        return new Date(local.value);
+        return new I.Date(local.value);
       case 'regexp':
         if (!local.value || typeof local.value.pattern !== 'string') throw new Error('__tb_bidi_invalid:regexp');
-        return new RegExp(local.value.pattern, local.value.flags || '');
-      case 'array':
-        if (!Array.isArray(local.value)) throw new Error('__tb_bidi_invalid:array');
-        return local.value.map(item => deserialize(item, contextId, realmId));
-      case 'set':
-        if (!Array.isArray(local.value)) throw new Error('__tb_bidi_invalid:set');
-        return new Set(local.value.map(item => deserialize(item, contextId, realmId)));
+        return new I.RegExp(local.value.pattern, local.value.flags || '');
+      case 'array': {
+        if (!I.isArray(local.value)) throw new Error('__tb_bidi_invalid:array');
+        const out = [];
+        for (let i = 0; i < local.value.length; i++) append(out, item(local.value[i]));
+        return out;
+      }
+      case 'set': {
+        if (!I.isArray(local.value)) throw new Error('__tb_bidi_invalid:set');
+        const s = new I.Set();
+        for (let i = 0; i < local.value.length; i++) call(I.setAdd, s, item(local.value[i]));
+        return s;
+      }
       case 'map': {
-        if (!Array.isArray(local.value)) throw new Error('__tb_bidi_invalid:map');
-        const m = new Map();
-        for (const pair of local.value) {
-          if (!Array.isArray(pair) || pair.length !== 2) throw new Error('__tb_bidi_invalid:map entry');
-          const k = typeof pair[0] === 'string' ? pair[0] : deserialize(pair[0], contextId, realmId);
-          m.set(k, deserialize(pair[1], contextId, realmId));
+        if (!I.isArray(local.value)) throw new Error('__tb_bidi_invalid:map');
+        const m = new I.Map();
+        for (let i = 0; i < local.value.length; i++) {
+          const pair = local.value[i];
+          if (!I.isArray(pair) || pair.length !== 2) throw new Error('__tb_bidi_invalid:map entry');
+          call(I.mapSet, m, key(pair[0]), item(pair[1]));
         }
         return m;
       }
       case 'object': {
-        if (!Array.isArray(local.value)) throw new Error('__tb_bidi_invalid:object');
+        if (!I.isArray(local.value)) throw new Error('__tb_bidi_invalid:object');
         const o = {};
-        for (const pair of local.value) {
-          if (!Array.isArray(pair) || pair.length !== 2) throw new Error('__tb_bidi_invalid:object entry');
-          const k = typeof pair[0] === 'string' ? pair[0] : deserialize(pair[0], contextId, realmId);
-          o[k] = deserialize(pair[1], contextId, realmId);
+        for (let i = 0; i < local.value.length; i++) {
+          const pair = local.value[i];
+          if (!I.isArray(pair) || pair.length !== 2) throw new Error('__tb_bidi_invalid:object entry');
+          I.defineProperty(o, key(pair[0]), {
+            __proto__: null, value: item(pair[1]), writable: true, enumerable: true, configurable: true,
+          });
         }
         return o;
       }
@@ -489,7 +489,8 @@ const __tbBidi = (() => {
         const own = cfg.ownership || 'none';
         const includeShadow = opts.includeShadowTree || 'none';
         return function(data) {
-          const payload = JSON.stringify({
+          const payload = stringify({
+            __proto__: null,
             channel: channelName,
             data: serialize(data, maxObjDepth, maxDomDepth, contextId, own, undefined, undefined, includeShadow),
             realm: realmId,
@@ -501,24 +502,42 @@ const __tbBidi = (() => {
         };
       }
       default:
-        throw new Error('__tb_bidi_invalid:unknown local value type ' + String(local.type));
+        throw new Error('__tb_bidi_invalid:unknown local value type ' + I.String(local.type));
     }
   }
 
   function exceptionDetails(err, contextId, ownership) {
-    const text = err && typeof err === 'object' && err.message !== undefined
-      ? (err.name ? `${err.name}: ${err.message}` : String(err.message))
-      : String(err);
+    let text;
+    try {
+      text = err && typeof err === 'object' && err.message !== undefined
+        ? (err.name ? I.String(err.name) + ': ' + I.String(err.message) : I.String(err.message))
+        : I.String(err);
+    } catch (_) {
+      text = 'Uncaught';
+    }
     return {
+      __proto__: null,
       columnNumber: 0,
       exception: serialize(err, 1, 0, contextId, ownership || 'none'),
       lineNumber: 0,
-      stackTrace: { callFrames: [] },
+      stackTrace: { __proto__: null, callFrames: list() },
       text,
     };
   }
 
-  return { st, serialize, deserialize, exceptionDetails, sharedIdFor };
+  // https://w3c.github.io/webdriver-bidi/#await-a-promise — only a Promise is awaited; the captured
+  // then throws before subscribing when value isn't one.
+  function awaitPromise(value, onFulfilled, onRejected) {
+    if (value === null || (typeof value !== 'object' && typeof value !== 'function')) return false;
+    try {
+      call(I.promiseThen, value, onFulfilled, onRejected);
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  return { __proto__: null, st, serialize, deserialize, exceptionDetails, sharedIdFor, stringify, mapItems, awaitPromise };
 })();
 ";
 

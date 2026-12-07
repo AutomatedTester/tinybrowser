@@ -311,7 +311,7 @@ enum Command {
     RunUntilJsTrue {
         frame: FrameId,
         source: renderer::ScriptSource,
-        timeout: Duration,
+        timeout: Option<Duration>,
         reply: ReplySender<bool>,
     },
     Inspect(InspectionCommand),
@@ -406,7 +406,7 @@ struct CommitNames {
 
 struct Waiter {
     id: RequestId,
-    deadline: Instant,
+    deadline: Option<Instant>,
     kind: WaiterKind,
     reply: ReplySender<bool>,
 }
@@ -442,7 +442,8 @@ pub struct ExecuteScriptOptions<'a> {
 pub struct RunUntilJsTrueOptions<'a> {
     pub frame: FrameId,
     pub source: renderer::ScriptSource<&'a str>,
-    pub timeout: Duration,
+    /// `None` waits until the predicate holds, the frame navigates or the caller gives up.
+    pub timeout: Option<Duration>,
 }
 
 impl TabHandle {
@@ -2981,7 +2982,7 @@ async fn wait_for_deadline(deadline: Option<Instant>) {
 }
 
 fn next_waiter_deadline(waiters: &[Waiter]) -> Option<Instant> {
-    waiters.iter().map(|waiter| waiter.deadline).min()
+    waiters.iter().filter_map(|waiter| waiter.deadline).min()
 }
 
 async fn handle_renderer_wake(
@@ -3522,7 +3523,7 @@ async fn serve_js_waiter(
     id: RequestId,
     frame: FrameId,
     source: renderer::ScriptSource,
-    timeout: Duration,
+    timeout: Option<Duration>,
     reply: ReplySender<bool>,
 ) -> bool {
     let renderer_id = id.get();
@@ -3568,7 +3569,7 @@ fn retain_load_waiter(
         waiters,
         Waiter {
             id,
-            deadline: Instant::now() + timeout,
+            deadline: Some(Instant::now() + timeout),
             kind: WaiterKind::Load,
             reply,
         },
@@ -3580,14 +3581,14 @@ fn retain_js_waiter(
     id: RequestId,
     frame: FrameId,
     renderer_id: u64,
-    timeout: Duration,
+    timeout: Option<Duration>,
     reply: ReplySender<bool>,
 ) -> bool {
     retain_waiter(
         waiters,
         Waiter {
             id,
-            deadline: Instant::now() + timeout,
+            deadline: timeout.map(|timeout| Instant::now() + timeout),
             kind: WaiterKind::Js { renderer_id, frame },
             reply,
         },
@@ -3664,7 +3665,11 @@ async fn resolve_waiters(tab: &mut Tab, server: &TabServer, waiters: &mut Vec<Wa
         }
         let result = match waiter.kind {
             WaiterKind::Load if !tab.waiting_for_load() => Some(Ok(true)),
-            WaiterKind::Load | WaiterKind::Js { .. } if now >= waiter.deadline => Some(Ok(false)),
+            WaiterKind::Load | WaiterKind::Js { .. }
+                if waiter.deadline.is_some_and(|deadline| now >= deadline) =>
+            {
+                Some(Ok(false))
+            }
             WaiterKind::Load | WaiterKind::Js { .. } => None,
         };
         if let Some(result) = result {
