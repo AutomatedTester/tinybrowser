@@ -122,6 +122,7 @@ impl HeldScripts {
                 status: 200,
                 status_text: "OK".to_owned(),
                 final_url: request.url,
+                final_method: net::Method::GET,
                 content_type: Some("text/javascript".to_owned()),
                 headers: vec![("content-type".to_owned(), "text/javascript".to_owned())],
                 body: crate::protocol::ResponseBody::Bytes(body),

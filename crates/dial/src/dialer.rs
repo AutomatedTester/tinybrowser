@@ -18,6 +18,13 @@ use crate::{
     watch_redirects,
 };
 
+// https://fetch.spec.whatwg.org/#http-network-or-cache-fetch
+#[derive(Default)]
+pub struct DialOptions {
+    pub overrides: net::RequestOverrides,
+    pub credentials: Option<net::BasicCredentials>,
+}
+
 pub trait Admission: Send + Sync {
     type Permit: Send;
 
@@ -122,7 +129,7 @@ impl Dialer {
         request: &DialRequest,
         initiator: Initiator<'_>,
         partition: u64,
-        overrides: net::RequestOverrides,
+        options: DialOptions,
         admission: &A,
         sink: &S,
     ) -> Result<DialOutcome, DialFailure>
@@ -131,7 +138,7 @@ impl Dialer {
         S: BodySink<A::Permit>,
     {
         let outcome = self
-            .dial_unfiltered(request, initiator, partition, overrides, admission, sink)
+            .dial_unfiltered(request, initiator, partition, options, admission, sink)
             .await?;
         Ok(orb_filter(request, outcome))
     }
@@ -141,7 +148,7 @@ impl Dialer {
         request: &DialRequest,
         initiator: Initiator<'_>,
         partition: u64,
-        overrides: net::RequestOverrides,
+        options: DialOptions,
         admission: &A,
         sink: &S,
     ) -> Result<DialOutcome, DialFailure>
@@ -152,7 +159,8 @@ impl Dialer {
         // https://fetch.spec.whatwg.org/#concept-request — the deadline is read against the injected clock, so build it from that clock.
         let deadline = self.agent.clock().monotonic() + crate::budget(request);
         let mut outbound = self.build_outbound(request, initiator, deadline)?;
-        outbound.overrides = overrides;
+        outbound.credentials = options.credentials;
+        outbound.overrides = options.overrides;
         outbound.owner = self.owner;
         // https://www.rfc-editor.org/rfc/rfc9111#section-4.1
         let mut sent = sent_headers(&outbound);
@@ -557,7 +565,7 @@ mod tests {
                 &request,
                 initiator,
                 1,
-                net::RequestOverrides::default(),
+                DialOptions::default(),
                 &Unlimited,
                 &BufferedOnly,
             )
@@ -569,7 +577,7 @@ mod tests {
                 &request,
                 initiator,
                 1,
-                net::RequestOverrides::default(),
+                DialOptions::default(),
                 &Unlimited,
                 &BufferedOnly,
             )
@@ -598,7 +606,7 @@ mod tests {
                 &request,
                 initiator,
                 1,
-                net::RequestOverrides::default(),
+                DialOptions::default(),
                 &Unlimited,
                 &BufferedOnly,
             )
@@ -613,7 +621,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dialer_caches_responses_forwards_overrides_and_authorizes_sheet_referrer() {
+    async fn dialer_caches_responses_and_forwards_overrides() {
         let transport = Arc::new(RecordingTransport::new());
         let options = AgentOptions::default();
         let cache = Arc::new(HttpCache::new(options.clock.clone()));
@@ -650,7 +658,10 @@ mod tests {
                 &fetch_req,
                 initiator,
                 1,
-                overrides.clone(),
+                DialOptions {
+                    overrides: overrides.clone(),
+                    credentials: None,
+                },
                 &Unlimited,
                 &BufferedOnly,
             )
@@ -665,7 +676,10 @@ mod tests {
                 &fetch_req,
                 initiator,
                 1,
-                overrides.clone(),
+                DialOptions {
+                    overrides,
+                    credentials: None,
+                },
                 &Unlimited,
                 &BufferedOnly,
             )
@@ -673,6 +687,21 @@ mod tests {
             .expect("cached dial");
         assert_eq!(cached.status, 200);
         assert_eq!(transport.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn dialer_authorizes_a_sheet_referrer_for_fonts() {
+        let transport = Arc::new(RecordingTransport::new());
+        let options = AgentOptions::default();
+        let cache = Arc::new(HttpCache::new(options.clock.clone()));
+        let agent = Agent::with_transport(options, Arc::clone(&transport) as Arc<dyn Transport>);
+        let dialer = Dialer::new(agent, cache);
+        let origin = Url::parse("https://page.test/").unwrap().origin();
+        let initiator = Initiator {
+            origin: &origin,
+            space: net::AddressSpace::Public,
+            redirect: None,
+        };
 
         let sheet_req = test_request(
             "https://cdn.test/style.css",
@@ -688,7 +717,7 @@ mod tests {
                 &sheet_req,
                 initiator,
                 1,
-                overrides.clone(),
+                DialOptions::default(),
                 &Unlimited,
                 &BufferedOnly,
             )
@@ -705,7 +734,7 @@ mod tests {
                 &font_req,
                 initiator,
                 1,
-                overrides,
+                DialOptions::default(),
                 &Unlimited,
                 &BufferedOnly,
             )

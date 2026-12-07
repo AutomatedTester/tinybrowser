@@ -2847,6 +2847,7 @@ mod tests {
             status,
             status_text: String::new(),
             final_url: Url::parse(url).expect("outcome URL"),
+            final_method: net::Method::GET,
             content_type: None,
             headers: Vec::new(),
             body,

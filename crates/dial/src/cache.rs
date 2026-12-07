@@ -517,6 +517,7 @@ fn gateway_timeout(request: &DialRequest) -> DialOutcome {
         status: 504,
         status_text: "Gateway Timeout".to_owned(),
         final_url: request.url.clone(),
+        final_method: request.method.clone(),
         content_type: None,
         headers: Vec::new(),
         body: ResponseBody::Bytes(Vec::new()),
@@ -1278,6 +1279,7 @@ mod tests {
             status: 200,
             status_text: "OK".to_owned(),
             final_url: Url::parse("http://a.test/data").expect("URL"),
+            final_method: net::Method::GET,
             content_type: None,
             headers: headers
                 .iter()

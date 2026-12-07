@@ -2077,6 +2077,8 @@ impl JsRealm {
                         &parsed,
                         &doc.origin,
                     );
+                    // https://fetch.spec.whatwg.org/#concept-request-traversable-for-user-prompts
+                    dial.user_prompts = false;
                     dial.partition_key = partition_key;
                     dial.referrer = ReferrerRequest::Client {
                         url: doc.referrer_url.clone(),
@@ -3631,6 +3633,8 @@ fn sync_page_fetch(world: &World, request: SyncPageFetch) -> Option<SyncFetchLis
         &parsed,
         &origin,
     );
+    // https://fetch.spec.whatwg.org/#concept-request-traversable-for-user-prompts
+    dial.user_prompts = matches!(world.kind, crate::js::world::GlobalKind::Document);
     dial.partition_key = world.partition_key();
     dial.method = request.method;
     dial.body = request.body;

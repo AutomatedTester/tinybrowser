@@ -55,6 +55,19 @@ impl WorkerId {
     }
 }
 
+// https://fetch.spec.whatwg.org/#concept-request-traversable-for-user-prompts
+#[derive(Clone, Copy)]
+pub(crate) enum WorkerCreator {
+    Document,
+    Worker,
+}
+
+impl WorkerCreator {
+    const fn has_user_prompts(self) -> bool {
+        matches!(self, Self::Document)
+    }
+}
+
 // https://privacycg.github.io/saa-non-cookie-storage/#shared-worker
 pub(crate) struct CreatedWorker {
     pub(crate) id: WorkerId,
@@ -79,6 +92,7 @@ pub(crate) struct CreatedWorker {
     pub(crate) sandbox: SandboxFlags,
     pub(crate) referrer_url: Url,
     pub(crate) local_script: Option<String>,
+    pub(crate) creator: WorkerCreator,
 }
 
 #[derive(Clone, Copy)]
@@ -123,6 +137,11 @@ impl CreatedWorker {
             .map(|contents| contents.to_string());
         let top_level = doc.top_level.clone().unwrap_or_else(|| doc.origin.clone());
         let partition_key = net::site_for_origin(&top_level).map(|site| site.to_string());
+        let creator = if matches!(world.kind, crate::js::world::GlobalKind::Document) {
+            WorkerCreator::Document
+        } else {
+            WorkerCreator::Worker
+        };
         Self {
             id,
             parent: world.frame(),
@@ -141,6 +160,7 @@ impl CreatedWorker {
             sandbox: doc.sandbox,
             referrer_url: doc.document_url.clone(),
             local_script,
+            creator,
         }
     }
 }
@@ -1465,6 +1485,8 @@ impl Worker {
             )
         };
         let mut dial = DialRequest::new(RequestPolicy::Fetch(fetch.options.cors), &url, &origin);
+        // https://fetch.spec.whatwg.org/#concept-request-traversable-for-user-prompts
+        dial.user_prompts = false;
         dial.cookie_policy = cookie_policy;
         dial.partition_key = partition_key;
         dial.method = fetch.method;
@@ -1590,6 +1612,8 @@ fn prepare_worker_script(created: &CreatedWorker) -> InitialScript {
 
 fn script_dial_request(created: &CreatedWorker, policy: RequestPolicy) -> DialRequest {
     let mut dial = DialRequest::new(policy, &created.url, &created.origin);
+    // https://fetch.spec.whatwg.org/#concept-request-traversable-for-user-prompts
+    dial.user_prompts = created.creator.has_user_prompts();
     dial.referrer = ReferrerRequest::Client {
         url: created.referrer_url.clone(),
     };
@@ -1738,6 +1762,7 @@ mod tests {
             sandbox: SandboxFlags::default(),
             referrer_url: url,
             local_script: None,
+            creator: crate::worker::WorkerCreator::Document,
         });
 
         let wait_started = Instant::now();

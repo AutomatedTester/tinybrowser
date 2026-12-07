@@ -6,8 +6,9 @@ use std::sync::Arc;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use browser::{
-    FrameId, InterceptDecision, InterceptId, InterceptPhase, InterceptResolveError, InterceptScope,
-    NetworkRequestId, TabHandle, TabId, UrlPattern, UserContextId,
+    AuthAction, AuthCredentials, FrameId, InterceptDecision, InterceptId, InterceptPhase,
+    InterceptResolveError, InterceptScope, NetworkRequestId, TabHandle, TabId, UrlPattern,
+    UserContextId,
 };
 use serde_json::{Value, json};
 
@@ -35,7 +36,7 @@ pub(crate) async fn add_intercept(state: &Arc<BidiState>, params: &Value) -> Bid
         match phase {
             "beforeRequestSent" => phases.push(InterceptPhase::BeforeRequestSent),
             "responseStarted" => phases.push(InterceptPhase::ResponseStarted),
-            "authRequired" => {}
+            "authRequired" => phases.push(InterceptPhase::AuthRequired),
             other => {
                 return Err(BidiError::invalid_argument(format!(
                     "invalid intercept phase: {other}"
@@ -425,6 +426,10 @@ pub(crate) fn continue_response(state: &Arc<BidiState>, params: &Value) -> BidiR
         None => None,
         Some(v) => Some(parse_bidi_headers(v)?),
     };
+    let credentials = match map.get("credentials") {
+        None => None,
+        Some(v) => Some(parse_auth_credentials(v)?),
+    };
     state
         .automation
         .resolve_intercept(
@@ -433,8 +438,49 @@ pub(crate) fn continue_response(state: &Arc<BidiState>, params: &Value) -> BidiR
                 status,
                 reason_phrase,
                 headers,
+                credentials,
             },
         )
+        .map_err(map_resolve_error)?;
+    Ok(json!({}))
+}
+
+// https://w3c.github.io/webdriver-bidi/#type-network-AuthCredentials
+fn parse_auth_credentials(val: &Value) -> Result<AuthCredentials, BidiError> {
+    let obj = require_object(val, "credentials")?;
+    if require_str(obj, "type")? != "password" {
+        return Err(BidiError::invalid_argument(
+            "credentials.type must be \"password\"",
+        ));
+    }
+    Ok(AuthCredentials {
+        username: require_str(obj, "username")?.to_owned(),
+        password: require_str(obj, "password")?.to_owned(),
+    })
+}
+
+// https://w3c.github.io/webdriver-bidi/#command-network-continueWithAuth
+pub(crate) fn continue_with_auth(state: &Arc<BidiState>, params: &Value) -> BidiResult {
+    let map = require_object(params, "params")?;
+    let request_id = parse_request_id(map)?;
+    let action = match require_str(map, "action")? {
+        "provideCredentials" => {
+            let credentials = map
+                .get("credentials")
+                .ok_or_else(|| BidiError::invalid_argument("credentials is required"))?;
+            AuthAction::ProvideCredentials(parse_auth_credentials(credentials)?)
+        }
+        "default" => AuthAction::Default,
+        "cancel" => AuthAction::Cancel,
+        other => {
+            return Err(BidiError::invalid_argument(format!(
+                "invalid action: {other}"
+            )));
+        }
+    };
+    state
+        .automation
+        .resolve_intercept(request_id, InterceptDecision::ContinueWithAuth(action))
         .map_err(map_resolve_error)?;
     Ok(json!({}))
 }

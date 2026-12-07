@@ -451,6 +451,8 @@ pub struct DialRequest {
     // https://fetch.spec.whatwg.org/#concept-request-origin
     pub initiator: SerializedOrigin,
     pub delivery: BodyDelivery,
+    // https://fetch.spec.whatwg.org/#concept-request-traversable-for-user-prompts
+    pub user_prompts: bool,
     // https://fetch.spec.whatwg.org/#concept-request-method
     pub method: crate::Method,
     #[serde(with = "crate::wire_bytes::vec_u8")]
@@ -502,6 +504,7 @@ impl DialRequest {
             frame: None,
             initiator: SerializedOrigin::from(initiator),
             delivery: BodyDelivery::Buffer,
+            user_prompts: true,
             method: crate::Method::GET,
             body: Vec::new(),
             content_type: None,
@@ -765,6 +768,8 @@ pub struct DialOutcome {
     pub status_text: String,
     // https://fetch.spec.whatwg.org/#concept-filtered-response-opaque
     pub final_url: Url,
+    // https://fetch.spec.whatwg.org/#http-redirect-fetch — the method of the hop that produced this response
+    pub final_method: crate::Method,
     // https://fetch.spec.whatwg.org/#concept-header-list-get-decode-split
     pub content_type: Option<String>,
     pub headers: Vec<(String, String)>,
@@ -945,6 +950,7 @@ mod body_wire_speed_tests {
         status: u16,
         status_text: String,
         final_url: Url,
+        final_method: crate::Method,
         content_type: Option<String>,
         headers: Vec<(String, String)>,
         body: NaiveBody,
@@ -965,6 +971,7 @@ mod body_wire_speed_tests {
             status: 200,
             status_text: "OK".to_owned(),
             final_url: url(),
+            final_method: crate::Method::GET,
             content_type: Some("text/html".to_owned()),
             headers: vec![("content-type".to_owned(), "text/html".to_owned())],
             body: ResponseBody::Bytes(body),
@@ -982,6 +989,7 @@ mod body_wire_speed_tests {
             status: 200,
             status_text: "OK".to_owned(),
             final_url: url(),
+            final_method: crate::Method::GET,
             content_type: Some("text/html".to_owned()),
             headers: vec![("content-type".to_owned(), "text/html".to_owned())],
             body: NaiveBody::Bytes(body),

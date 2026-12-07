@@ -5,7 +5,9 @@ pub mod body;
 pub mod cache;
 pub mod dialer;
 
-pub use dialer::{Admission, BodySink, BufferedOnly, Dialer, StreamInput, StreamStart, Unlimited};
+pub use dialer::{
+    Admission, BodySink, BufferedOnly, DialOptions, Dialer, StreamInput, StreamStart, Unlimited,
+};
 
 fn document_url(origin: &url::Origin) -> Url {
     net::origin_url(origin).unwrap_or_else(net::about_blank)
@@ -55,6 +57,7 @@ pub fn refused_redirect(blocked: &Mutex<Option<Url>>) -> Option<DialOutcome> {
         status: 0,
         status_text: String::new(),
         final_url: url,
+        final_method: net::Method::GET,
         content_type: None,
         headers: Vec::new(),
         body: ResponseBody::Bytes(Vec::new()),
@@ -86,6 +89,7 @@ pub struct DialHead {
     status: u16,
     status_text: String,
     final_url: Url,
+    final_method: net::Method,
     content_type: Option<String>,
     headers: Vec<(String, String)>,
     response_type: net::cors::ResponseType,
@@ -107,6 +111,7 @@ impl DialHead {
             status: response.status(),
             status_text: response.status_text().to_owned(),
             final_url: response.final_url().clone(),
+            final_method: response.final_method().clone(),
             content_type: content_type_header(response.internal_headers().iter()),
             headers: internal_headers(response),
             response_type: response.response_type(),
@@ -133,6 +138,7 @@ impl DialHead {
             status: filtered.status(),
             status_text: filtered.status_text().to_owned(),
             final_url: response.final_url().clone(),
+            final_method: response.final_method().clone(),
             content_type,
             headers,
             response_type: filtered.response_type(),
@@ -205,6 +211,7 @@ impl DialHead {
             status: self.status,
             status_text: self.status_text,
             final_url: self.final_url,
+            final_method: self.final_method,
             content_type: self.content_type,
             headers: self.headers,
             body,
