@@ -1371,4 +1371,3 @@ async fn cookie_header_override_replaces_the_store_cookies_on_the_first_hop() {
     assert_eq!(requests[2].header("cookie"), Some("sent=2"));
     assert_eq!(requests[3].header("cookie"), Some("stored=1"));
 }
-

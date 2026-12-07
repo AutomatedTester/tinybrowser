@@ -92,7 +92,7 @@ async fn resolve_partition(
     }
 }
 
-fn parse_same_site(raw: &str) -> Result<SameSite, BidiError> {
+pub(crate) fn parse_same_site(raw: &str) -> Result<SameSite, BidiError> {
     match raw {
         "strict" => Ok(SameSite::Strict),
         "lax" => Ok(SameSite::Lax),
@@ -102,6 +102,29 @@ fn parse_same_site(raw: &str) -> Result<SameSite, BidiError> {
             "invalid sameSite: {other}"
         ))),
     }
+}
+
+// https://w3c.github.io/webdriver-bidi/#type-storage-Cookie
+pub(crate) const fn same_site_str(same_site: SameSite) -> &'static str {
+    match same_site {
+        SameSite::Strict => "strict",
+        SameSite::Lax => "lax",
+        SameSite::None => "none",
+        SameSite::Default => "default",
+    }
+}
+
+// https://w3c.github.io/webdriver-bidi/#type-network-CookieHeader
+pub(crate) fn cookie_name_and_value(
+    obj: &Map<String, Value>,
+) -> Result<(String, String), BidiError> {
+    let name = require_str(obj, "name")?.to_owned();
+    let value = obj
+        .get("value")
+        .ok_or_else(|| BidiError::invalid_argument("cookie.value is required"))?;
+    let value = String::from_utf8(decode_bytes_value(value)?)
+        .map_err(|_| BidiError::invalid_argument("cookie value must be UTF-8"))?;
+    Ok((name, value))
 }
 
 fn parse_cookie_filter(val: Option<&Value>) -> Result<CookieFilter, BidiError> {
@@ -169,8 +192,7 @@ pub(crate) fn bidi_cookie_json(record: &Cookie) -> Value {
             "value": record.value,
         }),
     );
-    // A cookie set with a Domain attribute matches subdomains too, which
-    // other user agents show with a leading dot.
+    // https://w3c.github.io/webdriver-bidi/#type-storage-Cookie — Chrome and Firefox report a Domain cookie with a leading dot
     if record.domain.is_host_only() {
         map.insert("domain".into(), json!(record.domain.host()));
     } else {
@@ -180,13 +202,7 @@ pub(crate) fn bidi_cookie_json(record: &Cookie) -> Value {
     map.insert("size".into(), json!(record.name.len() + record.value.len()));
     map.insert("httpOnly".into(), json!(record.http_only));
     map.insert("secure".into(), json!(record.secure));
-    let same_site = match record.same_site {
-        SameSite::Strict => "strict",
-        SameSite::Lax => "lax",
-        SameSite::None => "none",
-        SameSite::Default => "default",
-    };
-    map.insert("sameSite".into(), json!(same_site));
+    map.insert("sameSite".into(), json!(same_site_str(record.same_site)));
     if let Some(expiry) = record.expiry
         && let Ok(since) = expiry.duration_since(UNIX_EPOCH)
     {
@@ -249,13 +265,7 @@ pub(crate) async fn set_cookie(state: &Arc<BidiState>, params: &Value) -> BidiRe
         .get("cookie")
         .ok_or_else(|| BidiError::invalid_argument("cookie is required"))?;
     let obj = require_object(cookie_val, "cookie")?;
-    let name = require_str(obj, "name")?;
-    let val_obj = obj
-        .get("value")
-        .ok_or_else(|| BidiError::invalid_argument("cookie.value is required"))?;
-    let value_bytes = decode_bytes_value(val_obj)?;
-    let value = String::from_utf8(value_bytes)
-        .map_err(|_| BidiError::invalid_argument("cookie value must be UTF-8"))?;
+    let (name, value) = cookie_name_and_value(obj)?;
     let domain = require_str(obj, "domain")?;
     let path = optional_str(obj, "path")?.unwrap_or("/");
     let http_only = optional_bool(obj, "httpOnly")?.unwrap_or(false);
@@ -279,7 +289,7 @@ pub(crate) async fn set_cookie(state: &Arc<BidiState>, params: &Value) -> BidiRe
         .set_direct_cookie_in(
             &partition.user_context,
             &DirectCookie {
-                name: name.to_owned(),
+                name,
                 value,
                 domain: CookieDomain::from_attribute(domain)
                     .ok_or_else(|| BidiError::invalid_argument("invalid domain"))?,

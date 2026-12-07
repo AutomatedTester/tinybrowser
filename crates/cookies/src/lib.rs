@@ -316,10 +316,11 @@ impl CookieJar {
         true
     }
 
-    pub fn cookie_string(&mut self, op: &CookieOp<'_>) -> String {
+    // https://httpwg.org/http-extensions/draft-ietf-httpbis-rfc6265bis.html#name-cookie-header
+    fn sorted_matches(&mut self, op: &CookieOp<'_>) -> Vec<usize> {
         self.evict_expired(op.now);
         let Some(host) = canonicalize_host(op.url) else {
-            return String::new();
+            return Vec::new();
         };
         let path = op.url.path();
         let trustworthy = secure_context::is_potentially_trustworthy(op.url);
@@ -342,19 +343,23 @@ impl CookieJar {
                 .cmp(&left.path.len())
                 .then_with(|| left.created.cmp(&right.created))
         });
-        let mut out = String::new();
-        for (i, &idx) in matched.iter().enumerate() {
-            let cookie = &self.cookies[idx];
-            if i > 0 {
-                out.push_str("; ");
-            }
-            if !cookie.name.is_empty() {
-                out.push_str(&cookie.name);
-                out.push('=');
-            }
-            out.push_str(&cookie.value);
-        }
-        out
+        matched
+    }
+
+    pub fn cookie_string(&mut self, op: &CookieOp<'_>) -> String {
+        let matched = self.sorted_matches(op);
+        cookie_header(matched.iter().map(|&index| &self.cookies[index]))
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#event-network-beforeRequestSent
+    pub fn cookie_header_and_records(&mut self, op: &CookieOp<'_>) -> (String, Vec<Cookie>) {
+        let matched = self.sorted_matches(op);
+        let header = cookie_header(matched.iter().map(|&index| &self.cookies[index]));
+        let records = matched
+            .iter()
+            .map(|&index| self.cookies[index].clone())
+            .collect();
+        (header, records)
     }
 
     // https://w3c.github.io/webdriver/#get-all-cookies
@@ -807,6 +812,22 @@ struct CookieWrite {
     http_only: bool,
     same_site: SameSite,
     partitioned: bool,
+}
+
+// https://httpwg.org/http-extensions/draft-ietf-httpbis-rfc6265bis.html#name-cookie-header
+fn cookie_header<'a>(cookies: impl Iterator<Item = &'a Cookie>) -> String {
+    let mut out = String::new();
+    for (index, cookie) in cookies.enumerate() {
+        if index > 0 {
+            out.push_str("; ");
+        }
+        if !cookie.name.is_empty() {
+            out.push_str(&cookie.name);
+            out.push('=');
+        }
+        out.push_str(&cookie.value);
+    }
+    out
 }
 
 fn over_quota_domain(cookies: &[Cookie]) -> Option<String> {

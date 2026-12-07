@@ -314,27 +314,70 @@ impl Agent {
     // https://www.rfc-editor.org/rfc/rfc9111#section-4.1
     #[must_use]
     pub fn outbound_cookie_header(&self, request: &Request) -> Option<String> {
-        let cross_origin = request.cors.origin != request.url.origin();
+        let operation = self.request_cookie_operation(request, &request.url)?;
+        let cookie = self.jar().cookie_string(&operation);
+        (!cookie.is_empty()).then_some(cookie)
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#get-the-request-data
+    #[must_use]
+    pub fn outbound_cookies(&self, request: &Request) -> Option<(String, Vec<crate::Cookie>)> {
+        let operation = self.request_cookie_operation(request, &request.url)?;
+        let (cookie, records) = self.jar().cookie_header_and_records(&operation);
+        (!cookie.is_empty()).then_some((cookie, records))
+    }
+
+    // https://httpwg.org/http-extensions/draft-ietf-httpbis-rfc6265bis.html#name-cookie-header
+    pub fn store_response_cookies(
+        &self,
+        request: &Request,
+        url: &Url,
+        set_cookie_headers: &[String],
+    ) -> bool {
+        let Some(operation) = self.request_cookie_operation(request, url) else {
+            return false;
+        };
+        self.store_set_cookie_lines(&operation, set_cookie_headers)
+    }
+
+    // https://fetch.spec.whatwg.org/#http-network-or-cache-fetch
+    fn request_cookie_operation<'a>(
+        &'a self,
+        request: &'a Request,
+        url: &'a Url,
+    ) -> Option<CookieOp<'a>> {
+        let cross_origin = request.cors.origin != url.origin();
         if !crate::cors::credentials_admitted(request.cors.credentials, cross_origin) {
             return None;
         }
-        let operation = CookieOp {
-            url: &request.url,
+        Some(self.cookie_operation(&CookieContext {
+            url,
+            method: &request.method,
+            destination: request.destination,
+            initiator: request.initiator.as_ref(),
+            same_site_policy: request.same_site_cookie_policy,
+            partition_key: request.partition_key.as_deref(),
+            cross_site_redirect: false,
+        }))
+    }
+
+    // https://fetch.spec.whatwg.org/#http-network-or-cache-fetch
+    fn cookie_operation<'a>(&'a self, context: &CookieContext<'a>) -> CookieOp<'a> {
+        CookieOp {
+            url: context.url,
             now: self.clock.now(),
             kind: RetrievalKind::Http,
-            initiator_kind: if request.destination.is_top_level_navigation() {
+            initiator_kind: if context.destination.is_top_level_navigation() {
                 InitiatorKind::Navigation
             } else {
                 InitiatorKind::Fetch
             },
-            method_is_safe: request.method.is_safe(),
-            initiator: request.initiator.as_ref(),
-            cross_site_redirect: false,
-            same_site_policy: request.same_site_cookie_policy,
-            partition_key: request.partition_key.as_deref().and_then(Site::parse),
-        };
-        let cookie = self.jar().cookie_string(&operation);
-        (!cookie.is_empty()).then_some(cookie)
+            method_is_safe: context.method.is_safe(),
+            initiator: context.initiator,
+            cross_site_redirect: context.cross_site_redirect,
+            same_site_policy: context.same_site_policy,
+            partition_key: context.partition_key.and_then(Site::parse),
+        }
     }
 
     fn prepare_outbound(
@@ -679,21 +722,15 @@ impl Agent {
         let mut wire = url.clone();
         wire.set_fragment(None);
         let cross_origin = dial.cors.origin != wire.origin();
-        let operation = CookieOp {
+        let operation = self.cookie_operation(&CookieContext {
             url,
-            now: self.clock.now(),
-            kind: RetrievalKind::Http,
-            initiator_kind: if dial.destination.is_top_level_navigation() {
-                InitiatorKind::Navigation
-            } else {
-                InitiatorKind::Fetch
-            },
-            method_is_safe: hop.method.is_safe(),
+            method: &hop.method,
+            destination: dial.destination,
             initiator: dial.initiator,
-            cross_site_redirect,
             same_site_policy: dial.same_site_cookie_policy,
-            partition_key: dial.partition_key.and_then(Site::parse),
-        };
+            partition_key: dial.partition_key,
+            cross_site_redirect,
+        });
         let mut hop_headers = hop.headers.clone();
         self.apply_cors_request(dial, hop, &wire, &mut hop_headers, budget.clone())
             .await?;
@@ -810,6 +847,7 @@ fn apply_cookie_override(headers: &mut HeaderMap, cookie: Option<String>) -> Res
     Ok(())
 }
 
+#[derive(Clone)]
 pub struct Request {
     pub method: Method,
     pub url: Url,
@@ -837,7 +875,6 @@ pub struct Request {
     pub overrides: RequestOverrides,
     pub owner: Option<u64>,
     // https://w3c.github.io/webdriver-bidi/#command-network-continueRequest
-    // Replaces the cookie store's `Cookie` header on the first hop; empty sends none.
     pub cookie_header: Option<String>,
 }
 
@@ -1095,6 +1132,17 @@ impl Dial<'_> {
     fn credentials_include(&self) -> bool {
         self.cors.credentials.includes()
     }
+}
+
+// https://fetch.spec.whatwg.org/#http-network-or-cache-fetch
+struct CookieContext<'a> {
+    url: &'a Url,
+    method: &'a Method,
+    destination: Destination,
+    initiator: Option<&'a url::Origin>,
+    same_site_policy: SameSiteCookiePolicy,
+    partition_key: Option<&'a str>,
+    cross_site_redirect: bool,
 }
 
 struct Hop {
@@ -2400,5 +2448,80 @@ mod transport_port_tests {
                 .any(|(name, value)| name == "x-test-header" && value == "tinybrowser"),
             "expected x-test-header in {seen:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod cookie_response_tests {
+    use super::{Agent, AgentOptions, Method, NativeOptions, Request, Url};
+    use crate::cors::{CorsSettings, CredentialsMode, RedirectMode, RequestMode};
+
+    fn agent() -> Agent {
+        Agent::new(AgentOptions::default(), &NativeOptions::default())
+    }
+
+    fn url(raw: &str) -> Url {
+        Url::parse(raw).expect("test URL parses")
+    }
+
+    fn request(url: &Url, credentials: CredentialsMode, origin: &Url) -> Request {
+        let mut request = Request::new(Method::GET, url.clone());
+        request.cors = CorsSettings {
+            mode: RequestMode::NoCors,
+            credentials,
+            redirect: RedirectMode::Follow,
+            origin: origin.origin(),
+        };
+        request
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-network-continueResponse
+    #[test]
+    fn intercept_set_cookie_lines_need_admitted_credentials() {
+        let agent = agent();
+        let page = url("https://page.test/");
+        let target = url("https://page.test/app");
+
+        let included = request(&target, CredentialsMode::Include, &page);
+        assert!(agent.store_response_cookies(&included, &target, &["a=1".to_owned()]));
+
+        let omitted = request(&target, CredentialsMode::Omit, &page);
+        assert!(!agent.store_response_cookies(&omitted, &target, &["b=2".to_owned()]));
+
+        let cross = request(
+            &target,
+            CredentialsMode::SameOrigin,
+            &url("https://other.test/"),
+        );
+        assert!(!agent.store_response_cookies(&cross, &target, &["c=3".to_owned()]));
+
+        let stored: Vec<String> = agent
+            .cookie_records(&target)
+            .into_iter()
+            .map(|cookie| cookie.name)
+            .collect();
+        assert_eq!(stored, ["a"]);
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#get-the-request-data
+    #[test]
+    fn outbound_cookies_records_the_cookies_the_header_carries() {
+        let agent = agent();
+        let page = url("https://page.test/dir/page");
+        assert!(agent.store_cookie_http("a=1; Path=/", &page));
+        assert!(agent.store_cookie_http("b=2; Path=/dir", &page));
+        assert!(agent.store_cookie_http("nameless; Path=/", &page));
+
+        let request = request(&page, CredentialsMode::Include, &page);
+        let (header, records) = agent.outbound_cookies(&request).expect("cookies sent");
+        assert_eq!(header, "b=2; a=1; nameless");
+        let sent: Vec<(&str, &str)> = records
+            .iter()
+            .map(|cookie| (cookie.name.as_str(), cookie.value.as_str()))
+            .collect();
+        assert_eq!(sent, [("b", "2"), ("a", "1"), ("", "nameless")]);
+
+        assert!(agent.store_cookie_http("a=changed; Path=/", &page));
+        assert_eq!(records[1].value, "1");
     }
 }

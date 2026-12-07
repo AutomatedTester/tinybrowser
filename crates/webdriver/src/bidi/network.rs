@@ -16,6 +16,7 @@ use crate::bidi::browsing_context::resolve_context;
 use crate::bidi::protocol::{
     BidiError, BidiResult, optional_bool, optional_str, require_object, require_str,
 };
+use crate::bidi::storage;
 use crate::bidi::{BidiState, CollectorScope, DataCollector};
 use crate::session::{parse_context_id, random_id};
 
@@ -383,17 +384,11 @@ fn parse_cookie_name_value(
     item: &Value,
 ) -> Result<(&serde_json::Map<String, Value>, String), BidiError> {
     let obj = require_object(item, "cookie")?;
-    let name = require_str(obj, "name")?;
-    let val_obj = obj
-        .get("value")
-        .ok_or_else(|| BidiError::invalid_argument("cookie.value is required"))?;
-    let value = String::from_utf8(decode_bytes_value(val_obj)?)
-        .map_err(|_| BidiError::invalid_argument("cookie value must be UTF-8"))?;
+    let (name, value) = storage::cookie_name_and_value(obj)?;
     Ok((obj, format!("{name}={value}")))
 }
 
 // https://w3c.github.io/webdriver-bidi/#command-network-continueRequest
-// Serializes `cookies` into one `Cookie` header value.
 fn parse_cookie_headers(val: &Value) -> Result<String, BidiError> {
     let mut header = String::new();
     for item in cookie_list(val)? {
@@ -419,20 +414,14 @@ fn parse_set_cookie_headers(val: &Value) -> Result<Vec<String>, BidiError> {
             None => None,
             Some(v) => Some(
                 v.as_i64()
-                    .filter(|n| n.unsigned_abs() <= crate::session::MAX_SAFE_INT)
+                    .filter(|n| crate::session::is_safe_i64(*n))
                     .ok_or_else(|| BidiError::invalid_argument("maxAge must be an integer"))?,
             ),
         };
         let path = optional_str(obj, "path")?;
-        let same_site = match optional_str(obj, "sameSite")? {
-            None => None,
-            Some(v @ ("strict" | "lax" | "none" | "default")) => Some(v),
-            Some(other) => {
-                return Err(BidiError::invalid_argument(format!(
-                    "invalid sameSite: {other}"
-                )));
-            }
-        };
+        let same_site = optional_str(obj, "sameSite")?
+            .map(storage::parse_same_site)
+            .transpose()?;
         let secure = optional_bool(obj, "secure")?;
         if let Some(expiry) = expiry {
             header.push_str(";Expires=");
@@ -458,7 +447,7 @@ fn parse_set_cookie_headers(val: &Value) -> Result<Vec<String>, BidiError> {
         }
         if let Some(same_site) = same_site {
             header.push_str(";SameSite=");
-            header.push_str(same_site);
+            header.push_str(storage::same_site_str(same_site));
         }
         out.push(header);
     }
@@ -484,8 +473,6 @@ pub(crate) fn continue_request(state: &Arc<BidiState>, params: &Value) -> BidiRe
         None => None,
         Some(v) => Some(decode_bytes_value(v)?),
     };
-    // A new header list replaces the request's `Cookie` header too, and
-    // `cookies` then replaces whatever `Cookie` header is left.
     let cookie_header = match map.get("cookies") {
         Some(v) => Some(parse_cookie_headers(v)?),
         None => headers.as_ref().map(|list| {
