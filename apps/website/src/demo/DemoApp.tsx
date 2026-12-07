@@ -851,7 +851,7 @@ export function DemoApp() {
   function applyUserAgent(preset: UserAgentPreset): void {
     const active = getActiveSession()
     if (!active) return
-    active.tab.setIdentity(preset)
+    active.tab.setUserAgent(preset)
     setUaPreset(preset)
     if (active.lastSource.kind === "url") {
       void openUrlInActive(active.lastSource.url)

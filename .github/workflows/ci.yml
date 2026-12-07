@@ -138,6 +138,9 @@ jobs:
       - name: Executor tests
         working-directory: apps/executor
         run: bun test
+      - name: Website check
+        working-directory: apps/website
+        run: bun run check:ci
 
   check:
     if: ${{ github.event.action != 'labeled' }}

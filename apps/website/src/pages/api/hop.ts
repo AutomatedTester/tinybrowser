@@ -93,8 +93,7 @@ async function handleHop({ request, url: requestUrl }: APIContext): Promise<Resp
     if (STRIPPED_REQUEST_HEADERS.has(lower) || lower.startsWith("cf-")) continue
     try {
       headers.append(name, value)
-    } catch {
-    }
+    } catch {}
   }
 
   const maxEncodedBodyChars = Math.ceil((MAX_WORKER_BODY_BYTES * 4) / 3) + 4

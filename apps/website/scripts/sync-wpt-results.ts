@@ -40,8 +40,7 @@ if (copied > 0) {
       const bytes = new Uint8Array(await response.arrayBuffer())
       writeFileSync(join(WPT_PUBLIC_DATA_DIR, name), bytes)
       fetched += 1
-    } catch {
-    }
+    } catch {}
   }
   if (fetched > 0) {
     console.log(`sync-wpt-results: fetched ${fetched} files from ${WPT_RESULTS_RAW_BASE}`)

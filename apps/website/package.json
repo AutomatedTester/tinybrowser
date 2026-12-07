@@ -6,7 +6,8 @@
   "scripts": {
     "astro": "astro",
     "build": "bun run sync:wpt-results",
-    "check": "bun run contrast && bun run typecheck && bun run lint && bun run format && bun run build",
+    "check": "bun run check:ci && bun run build",
+    "check:ci": "bun run contrast && bun run typecheck && bun run lint && bun run format",
     "contrast": "bun scripts/check-contrast.ts",
     "cf:deploy": "bun run build && alchemy deploy --stage prod",
     "cf:destroy": "alchemy destroy --stage prod",
