@@ -4172,7 +4172,7 @@ mod messaging_tests {
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-to-a-fragment
     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-open-steps
     #[test]
-    fn history_updates_say_whether_they_navigated_to_a_fragment() {
+    fn history_updates_carry_their_kind() {
         let mut engine = engine();
         engine
             .mount_frame(
@@ -4202,15 +4202,21 @@ mod messaging_tests {
             .expect("script");
         let _ready = engine.drain_ready();
         let events = engine.take_browser_events().expect("events");
-        let updates: Vec<(FrameId, &str, crate::protocol::HistoryHandling, bool)> = events
+        let updates: Vec<(
+            FrameId,
+            &str,
+            crate::protocol::HistoryHandling,
+            crate::protocol::HistoryUpdateKind,
+            bool,
+        )> = events
             .iter()
             .filter_map(|(frame, event)| match event {
                 crate::protocol::BrowserEvent::HistoryUpdated {
                     url,
+                    state,
                     handling,
-                    fragment,
-                    ..
-                } => Some((*frame, url.as_str(), *handling, *fragment)),
+                    kind,
+                } => Some((*frame, url.as_str(), *handling, *kind, state.is_some())),
                 _ => None,
             })
             .collect();
@@ -4221,28 +4227,32 @@ mod messaging_tests {
                     FrameId::MAIN,
                     "https://example.test/pushed",
                     crate::protocol::HistoryHandling::Push,
-                    false
+                    crate::protocol::HistoryUpdateKind::HistoryUpdate,
+                    true,
                 ),
                 (
                     FrameId::MAIN,
                     "https://example.test/replaced",
                     crate::protocol::HistoryHandling::Replace,
-                    false
+                    crate::protocol::HistoryUpdateKind::HistoryUpdate,
+                    true,
                 ),
                 (
                     FrameId::MAIN,
                     "https://example.test/replaced#frag",
                     crate::protocol::HistoryHandling::Push,
-                    true
+                    crate::protocol::HistoryUpdateKind::Fragment,
+                    false,
                 ),
                 (
                     child,
                     "https://example.test/replaced",
                     crate::protocol::HistoryHandling::Replace,
-                    false
+                    crate::protocol::HistoryUpdateKind::HistoryUpdate,
+                    false,
                 ),
             ],
-            "only the fragment navigation is marked as one, and document.open takes the entry URL without its fragment"
+            "only the fragment navigation is a fragment kind, and document.open takes the entry URL without its fragment or fabricating a state payload"
         );
     }
 

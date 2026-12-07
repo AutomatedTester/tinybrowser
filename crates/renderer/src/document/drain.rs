@@ -417,15 +417,15 @@ impl Document {
     fn apply_history_push(
         &mut self,
         url: String,
-        state: String,
+        state: Option<String>,
         handling: crate::protocol::HistoryHandling,
     ) {
         self.apply_document_url_same_origin(&url);
         self.record_event(RendererEvent::Browser(BrowserEvent::HistoryUpdated {
             url,
-            state: Some(state),
+            state,
             handling,
-            fragment: false,
+            kind: crate::protocol::HistoryUpdateKind::HistoryUpdate,
         }));
     }
 

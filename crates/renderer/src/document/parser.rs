@@ -19,6 +19,8 @@ pub(crate) enum Drive {
 pub(crate) enum WriteError {
     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-document-write
     InvalidState,
+    // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-open-steps
+    CrossOrigin,
     Overflow,
 }
 
@@ -137,8 +139,6 @@ pub(crate) fn write(
 }
 
 // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-open-steps
-//
-// `entry` is the world of the entry global object, whose document gives the new URL.
 pub(crate) fn open(
     world: &Rc<RefCell<World>>,
     entry: &Rc<RefCell<World>>,
@@ -146,9 +146,14 @@ pub(crate) fn open(
 ) -> Result<(), WriteError> {
     {
         let world_ref = world.borrow();
+        let entry_ref = entry.borrow();
         let doc = world_ref.doc();
         if doc.state.throw_on_dynamic_markup_insertion > 0 {
             return Err(WriteError::InvalidState);
+        }
+        // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-open-steps
+        if doc.origin != entry_ref.doc().origin {
+            return Err(WriteError::CrossOrigin);
         }
         let has_parser = doc.state.html_parsers.contains_key(&document);
         // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-open-steps
@@ -196,14 +201,13 @@ pub(crate) fn open(
 }
 
 // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-open-steps
-// If document is fully active, run the URL and history update steps with the entry document's URL.
 fn update_url_for_open(world: &Rc<RefCell<World>>, entry: &Rc<RefCell<World>>) {
     let world_ref = world.borrow();
     if !world_ref.has_browsing_context() {
         return;
     }
     let mut url = entry.borrow().doc().document_url.clone();
-    // If entryDocument is not document, then set newURL's fragment to null.
+    // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-open-steps
     if !Rc::ptr_eq(world, entry) {
         url.set_fragment(None);
     }
@@ -211,14 +215,13 @@ fn update_url_for_open(world: &Rc<RefCell<World>>, entry: &Rc<RefCell<World>>) {
         return;
     }
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#url-and-history-update-steps
-    // historyHandling defaults to "replace" and serializedData is null, so the state is kept.
     let handling = crate::protocol::HistoryHandling::Replace;
     let state = {
         let mut doc = world_ref.doc_mut();
         doc.document_url = url.clone();
         let state = doc.history.state.clone();
         doc.history.apply(state.clone(), handling);
-        state.unwrap_or_else(|| "null".to_owned())
+        state
     };
     world_ref
         .outbox

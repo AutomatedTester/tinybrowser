@@ -205,6 +205,14 @@ pub enum HistoryHandling {
     Replace,
 }
 
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#url-and-history-update-steps
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-to-a-fragment
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HistoryUpdateKind {
+    Fragment,
+    HistoryUpdate,
+}
+
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
 )]
@@ -300,7 +308,7 @@ pub enum BrowserEvent {
         url: String,
         state: Option<String>,
         handling: HistoryHandling,
-        fragment: bool,
+        kind: HistoryUpdateKind,
     },
     HistoryTraversal {
         delta: i32,

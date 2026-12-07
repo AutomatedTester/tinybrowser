@@ -643,7 +643,6 @@ thread_local! {
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#entry-realm
-// The world of the realm whose script or callback the host most recently started running.
 pub(crate) fn entry_world() -> Option<Rc<RefCell<World>>> {
     ENTRY_WORLDS.with(|worlds| worlds.borrow().last().and_then(Weak::upgrade))
 }
@@ -2812,7 +2811,7 @@ fn install_history_host_functions(
                 .borrow_mut()
                 .push_back(RealmRequest::HistoryPush {
                     url,
-                    state,
+                    state: Some(state),
                     handling,
                 });
             Ok::<usize, rquickjs::Error>(length)

@@ -1349,7 +1349,7 @@ pub(crate) enum RealmRequest {
     },
     HistoryPush {
         url: String,
-        state: String,
+        state: Option<String>,
         handling: crate::protocol::HistoryHandling,
     },
     HistoryTraverse {

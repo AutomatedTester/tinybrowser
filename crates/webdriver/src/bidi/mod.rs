@@ -1316,7 +1316,6 @@ async fn emit_frame_lifecycle(state: &Arc<BidiState>, info: FrameLifecycle<'_>) 
     state.emit(info.method, Some(info.tab_id), payload).await;
 }
 
-// The URL and history update steps are not a navigation, so the event carries no navigation id.
 // https://w3c.github.io/webdriver-bidi/#event-browsingContext-historyUpdated
 async fn emit_history_updated(
     state: &Arc<BidiState>,
@@ -1368,6 +1367,7 @@ async fn forward_nav_tab_event(
             url,
             NavStage::SameDocument,
         ),
+        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#update-document-for-history-step-application — HTML does not send historyUpdated for a same-document traversal, but WPT history_updated.py::test_history_back_forward, Chrome, and Firefox do.
         TabEvent::SameDocumentNavigation {
             frame,
             url,

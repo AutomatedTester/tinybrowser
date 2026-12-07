@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use crate::SHUTDOWN_TIMEOUT;
 use crate::wire::{Command as RendererCommand, Reply};
 use renderer::{
-    BrowserEvent, ConsoleLevel, DialFailure, FrameId, MAX_RESPONSE_BODY_BYTES, Mount, RemoteValue,
-    RendererEvent, ResourceLimit, ResponseHead, StackFrame, TabError,
+    BrowserEvent, ConsoleLevel, DialFailure, FrameId, HistoryUpdateKind, MAX_RESPONSE_BODY_BYTES,
+    Mount, RemoteValue, RendererEvent, ResourceLimit, ResponseHead, StackFrame, TabError,
 };
 use rt::{JoinHandle, sleep_until, timeout};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -63,7 +63,6 @@ pub enum NavigationFailure {
     Failed,
 }
 
-// What moved a navigable to another entry of the same document.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SameDocumentKind {
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-to-a-fragment
@@ -2317,12 +2316,11 @@ impl Tab {
                 url,
                 state,
                 handling,
-                fragment,
+                kind,
             } => {
-                let kind = if *fragment {
-                    SameDocumentKind::Fragment
-                } else {
-                    SameDocumentKind::HistoryUpdate
+                let kind = match *kind {
+                    HistoryUpdateKind::Fragment => SameDocumentKind::Fragment,
+                    HistoryUpdateKind::HistoryUpdate => SameDocumentKind::HistoryUpdate,
                 };
                 self.apply_history_update(frame, url, state.as_deref(), *handling, kind)
                     .await;
@@ -2616,22 +2614,15 @@ impl Tab {
     }
 
     // https://html.spec.whatwg.org/multipage/document-sequences.html#determining-the-origin
-    // An about:blank or about:srcdoc child document takes its origin from its parent.
+    // https://html.spec.whatwg.org/multipage/browsers.html#sandboxed-origin-browsing-context-flag
     fn frame_origin(&self, frame: FrameId) -> Option<url::Origin> {
-        let mut frame = frame;
-        loop {
-            if frame == FrameId::MAIN {
-                return Some(self.document_url.origin());
-            }
-            let url = self
-                .history
-                .active_entry(frame)
-                .and_then(|entry| self.history.entry_url(entry))?;
-            if !(url.scheme() == "about" && matches!(url.path(), "blank" | "srcdoc")) {
-                return Some(url.origin());
-            }
-            frame = self.tabs.frame_parent(self.id, frame)?;
-        }
+        frame_document_origin(
+            self.id,
+            frame,
+            &self.document_origin,
+            &self.tabs,
+            &self.history,
+        )
     }
 
     async fn sync_histories(&mut self) {
@@ -3838,6 +3829,33 @@ fn reply_document_state(reply: Reply) -> Result<renderer::DocumentLoadState, Tab
     }
 }
 
+// https://html.spec.whatwg.org/multipage/document-sequences.html#determining-the-origin
+// https://html.spec.whatwg.org/multipage/browsers.html#sandboxed-origin-browsing-context-flag
+fn frame_document_origin(
+    tab: TabId,
+    frame: FrameId,
+    document_origin: &url::Origin,
+    tabs: &TabRegistry,
+    history: &SessionHistory,
+) -> Option<url::Origin> {
+    let mut frame = frame;
+    loop {
+        if tabs.frame_sandbox(tab, frame)?.origin_is_opaque() {
+            return Some(url::Origin::new_opaque());
+        }
+        if frame == FrameId::MAIN {
+            return Some(document_origin.clone());
+        }
+        let url = history
+            .active_entry(frame)
+            .and_then(|entry| history.entry_url(entry))?;
+        if !(url.scheme() == "about" && matches!(url.path(), "blank" | "srcdoc")) {
+            return Some(url.origin());
+        }
+        frame = tabs.frame_parent(tab, frame)?;
+    }
+}
+
 // https://html.spec.whatwg.org/multipage/browsers.html#concept-document-origin
 // https://html.spec.whatwg.org/multipage/browsers.html#sandboxed-origin-browsing-context-flag
 fn unmounted_document_origin(
@@ -3878,8 +3896,13 @@ mod tests {
     use url::Url;
 
     use super::{
-        MainNavigationReports, TabError, TabId, TabTask, same_document, unmounted_document_origin,
+        MainNavigationReports, TabError, TabId, TabTask, frame_document_origin, same_document,
+        unmounted_document_origin,
     };
+    use crate::browser::TabRegistry;
+    use crate::history::SessionHistory;
+    use crate::navigable::NavigableUrl;
+    use renderer::{EntryId, FrameId, FrameKind, SandboxFlags};
 
     // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-origin
     // https://html.spec.whatwg.org/multipage/browsers.html#sandboxed-origin-browsing-context-flag
@@ -3925,6 +3948,126 @@ mod tests {
                 renderer::SandboxFlags::empty()
             ),
             Err(TabError::UnknownFrame { frame: 2 })
+        );
+    }
+
+    // https://html.spec.whatwg.org/multipage/document-sequences.html#determining-the-origin
+    // https://html.spec.whatwg.org/multipage/browsers.html#sandboxed-origin-browsing-context-flag
+    #[test]
+    fn a_sandboxed_blank_child_does_not_inherit_its_parent_origin() {
+        let tab = TabId::new(1);
+        let tabs = TabRegistry::new();
+        let sandboxed = FrameId::new(2);
+        let sandboxed_real_url = FrameId::new(3);
+        let inheriting = FrameId::new(4);
+        let unsandboxed = FrameId::new(5);
+        assert!(tabs.register_frame(
+            tab,
+            sandboxed,
+            FrameId::MAIN,
+            FrameKind::Child,
+            SandboxFlags::parse(Some(""))
+        ));
+        assert!(tabs.register_frame(
+            tab,
+            sandboxed_real_url,
+            FrameId::MAIN,
+            FrameKind::Child,
+            SandboxFlags::parse(Some(""))
+        ));
+        assert!(tabs.register_frame(
+            tab,
+            inheriting,
+            FrameId::MAIN,
+            FrameKind::Child,
+            SandboxFlags::parse(Some("allow-same-origin"))
+        ));
+        assert!(tabs.register_frame(
+            tab,
+            unsandboxed,
+            FrameId::MAIN,
+            FrameKind::Child,
+            SandboxFlags::empty()
+        ));
+        let mut history = SessionHistory::new(NavigableUrl::about_blank(), None);
+        history.add_frame(
+            sandboxed,
+            NavigableUrl::about_blank(),
+            EntryId::new(1),
+            None,
+        );
+        history.add_frame(
+            sandboxed_real_url,
+            NavigableUrl::from_url(Url::parse("https://child.test/").expect("child url"))
+                .expect("navigable"),
+            EntryId::new(2),
+            None,
+        );
+        history.add_frame(
+            inheriting,
+            NavigableUrl::about_blank(),
+            EntryId::new(3),
+            None,
+        );
+        history.add_frame(
+            unsandboxed,
+            NavigableUrl::about_blank(),
+            EntryId::new(4),
+            None,
+        );
+        let parent = Url::parse("https://parent.test/page")
+            .expect("parent url")
+            .origin();
+        let origin = |frame| {
+            frame_document_origin(tab, frame, &parent, &tabs, &history)
+                .map(|origin| origin.unicode_serialization())
+        };
+        assert_eq!(
+            origin(sandboxed),
+            Some("null".to_owned()),
+            "a sandboxed about:blank child has an opaque origin, not its parent's"
+        );
+        assert_eq!(
+            origin(sandboxed_real_url),
+            Some("null".to_owned()),
+            "a sandboxed child has an opaque origin whatever its URL"
+        );
+        assert_eq!(
+            origin(inheriting),
+            Some("https://parent.test".to_owned()),
+            "allow-same-origin keeps the inherited origin"
+        );
+        assert_eq!(
+            origin(unsandboxed),
+            Some("https://parent.test".to_owned()),
+            "an unsandboxed about:blank child inherits the parent origin"
+        );
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-origin
+    // https://html.spec.whatwg.org/multipage/browsers.html#popup-sandboxing-flag-set
+    #[test]
+    fn an_unmounted_popup_reports_its_document_origin() {
+        let tab = TabId::new(1);
+        let tabs = TabRegistry::new();
+        let history = SessionHistory::new(NavigableUrl::about_blank(), None);
+        let creator = Url::parse("https://creator.test/")
+            .expect("creator url")
+            .origin();
+        let origin = |tabs: &TabRegistry| {
+            frame_document_origin(tab, FrameId::MAIN, &creator, tabs, &history)
+                .map(|origin| origin.unicode_serialization())
+        };
+        assert_eq!(
+            origin(&tabs),
+            Some("https://creator.test".to_owned()),
+            "an unsandboxed popup's about:blank document keeps the creator's origin"
+        );
+        tabs.set_sandbox(tab, SandboxFlags::parse(Some("allow-scripts")));
+        assert_eq!(
+            origin(&tabs),
+            Some("null".to_owned()),
+            "the popup sandbox makes the main document origin opaque"
         );
     }
 
