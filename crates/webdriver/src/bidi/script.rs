@@ -8,8 +8,7 @@ use serde_json::{Value, json};
 
 use crate::bidi::browsing_context::resolve_context;
 use crate::bidi::protocol::{
-    BIDI_RUNTIME_JS, BidiError, BidiResult, optional_bool, optional_str, require_object,
-    require_str,
+    BidiError, BidiResult, optional_bool, optional_str, require_object, require_str, runtime_js,
 };
 use crate::bidi::{BIDI_CHANNEL_BINDING, BidiState, realm};
 use crate::session::{PreloadScriptEntry, format_context_id, random_id};
@@ -148,8 +147,9 @@ pub(crate) async fn evaluate(state: &Arc<BidiState>, params: &Value) -> BidiResu
         let mut guard = state.sessions.lock().await;
         guard.next_call_slot()
     };
+    let runtime = runtime_js();
     let run_script = format!(
-        "(() => {{ {BIDI_RUNTIME_JS}\n\
+        "(() => {{ {runtime}\n\
          if (!host.__tbBidiSlots) host.__tbBidiSlots = Object.create(null);\n\
          const slot = {{ done: false, result: null }};\n\
          host.__tbBidiSlots[{slot_id}] = slot;\n\
@@ -234,8 +234,9 @@ pub(crate) async fn call_function(state: &Arc<BidiState>, params: &Value) -> Bid
         guard.next_call_slot()
     };
     let wrapped_fn = format!("({fn_decl})");
+    let runtime = runtime_js();
     let run_script = format!(
-        "(() => {{ {BIDI_RUNTIME_JS}\n\
+        "(() => {{ {runtime}\n\
          if (!host.__tbBidiSlots) host.__tbBidiSlots = Object.create(null);\n\
          const slot = {{ done: false, result: null }};\n\
          host.__tbBidiSlots[{slot_id}] = slot;\n\

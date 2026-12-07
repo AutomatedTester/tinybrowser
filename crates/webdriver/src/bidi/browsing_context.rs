@@ -11,8 +11,7 @@ use serde_json::{Map, Value, json};
 
 use crate::bidi::BidiState;
 use crate::bidi::protocol::{
-    BIDI_RUNTIME_JS, BidiError, BidiResult, optional_bool, optional_str, require_object,
-    require_str,
+    BidiError, BidiResult, optional_bool, optional_str, require_object, require_str, runtime_js,
 };
 use crate::navigation::{self, ReadinessError};
 use crate::session::{format_context_id, parse_context_id};
@@ -211,8 +210,7 @@ async fn build_tree_info(
     ))
 }
 
-// https://w3c.github.io/webdriver-bidi/#get-the-navigable-info
-// `depth` 0 is the root, which carries its parent id; `max_depth` None is no limit.
+// https://w3c.github.io/webdriver-bidi/#get-the-navigable-info — depth 0 is the root, which carries its parent id; max_depth None is no limit.
 pub(crate) fn navigable_info(
     tab_id: TabId,
     user_context: &str,
@@ -694,8 +692,9 @@ async fn resolve_element_clip(
         .get("sharedId")
         .and_then(Value::as_str)
         .ok_or_else(|| BidiError::invalid_argument("sharedId is required"))?;
+    let runtime = runtime_js();
     let script = format!(
-        "(() => {{ {BIDI_RUNTIME_JS}\n\
+        "(() => {{ {runtime}\n\
          const el = __tbBidi.st.sharedById[{}];\n\
          if (!el || typeof el.getBoundingClientRect !== 'function') return null;\n\
          const r = el.getBoundingClientRect();\n\
@@ -814,8 +813,9 @@ fn build_locate_nodes_script(
     max_node_count: Option<u64>,
     ser_opts: &Value,
 ) -> String {
+    let runtime = runtime_js();
     format!(
-        "(() => {{ {BIDI_RUNTIME_JS}\n\
+        "(() => {{ {runtime}\n\
          const contextId = {};\n\
          const locator = {};\n\
          const startNodes = {};\n\

@@ -10,7 +10,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::bidi::BidiState;
 use crate::bidi::browsing_context::resolve_context;
-use crate::bidi::protocol::{BIDI_RUNTIME_JS, BidiError, BidiResult, require_object, require_str};
+use crate::bidi::protocol::{BidiError, BidiResult, require_object, require_str, runtime_js};
 use crate::session::{MAX_SAFE_INT, format_context_id};
 
 fn validate_non_neg_int(map: &Map<String, Value>, key: &str) -> Result<Option<u64>, BidiError> {
@@ -230,8 +230,9 @@ pub(crate) async fn perform_actions(state: &Arc<BidiState>, params: &Value) -> B
     };
     let (tab, frame) = resolve_context(state, ctx).await?;
     let normalized = normalize_action_sources(actions)?;
+    let runtime = runtime_js();
     let script = format!(
-        "(() => {{ {BIDI_RUNTIME_JS}\n\
+        "(() => {{ {runtime}\n\
          const actions = {};\n\
          const vw = globalThis.innerWidth || 800;\n\
          const vh = globalThis.innerHeight || 600;\n\
@@ -329,8 +330,9 @@ pub(crate) async fn set_files(state: &Arc<BidiState>, params: &Value) -> BidiRes
         .map_err(|msg| BidiError::new("unable to set file input", msg))?;
     let uploaded_json =
         serde_json::to_string(&Value::Array(uploaded)).unwrap_or_else(|_| "[]".to_owned());
+    let runtime = runtime_js();
     let script = format!(
-        "(() => {{ {BIDI_RUNTIME_JS}\n\
+        "(() => {{ {runtime}\n\
          const el = __tbBidi.st.sharedById[{}];\n\
          if (!el) return 'no_such_node';\n\
          if (el.nodeType !== 1) return 'no_such_element';\n\
@@ -390,8 +392,9 @@ pub(crate) async fn emit_file_dialog_opened(
     }
     let context = format_context_id(dialog.tab_id, dialog.frame);
     // https://w3c.github.io/webdriver-bidi/#get-shared-id-for-a-node
+    let runtime = runtime_js();
     let script = format!(
-        "(() => {{ {BIDI_RUNTIME_JS}\n\
+        "(() => {{ {runtime}\n\
          const el = host.__tbFilePickerElement({});\n\
          return el ? __tbBidi.sharedIdFor(el, {}) : null;\n\
          }})()",

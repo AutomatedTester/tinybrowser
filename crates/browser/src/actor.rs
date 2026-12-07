@@ -138,7 +138,7 @@ pub enum TabEvent {
         frame: FrameId,
         parent: FrameId,
         url: String,
-        // Destroyed descendants of `frame`, in creation order.
+        // https://w3c.github.io/webdriver-bidi/#event-browsingContext-contextDestroyed — destroyed descendants in creation order.
         descendants: Vec<crate::FrameInfo>,
     },
     // https://w3c.github.io/webdriver-bidi/#event-browsingContext-domContentLoaded
@@ -1417,7 +1417,7 @@ impl Tab {
         let inherited = self.inherited_main_space();
         self.ensure_renderer(site).await?;
         // https://html.spec.whatwg.org/multipage/document-lifecycle.html#creating-and-initializing-a-document-object
-        self.tabs.clear_frames(self.id);
+        self.tabs.detach_frames(self.id);
         self.pending_mount = None;
         self.document_loaded = false;
         self.mount_generation = self.mount_generation.saturating_add(1);
@@ -1464,7 +1464,7 @@ impl Tab {
                 let inherited = self.inherited_main_space();
                 self.ensure_renderer(site).await?;
                 // https://html.spec.whatwg.org/multipage/document-lifecycle.html#creating-and-initializing-a-document-object
-                self.tabs.clear_frames(self.id);
+                self.tabs.detach_frames(self.id);
                 self.pending_mount = None;
                 self.document_loaded = false;
                 self.mount_generation = self.mount_generation.saturating_add(1);
@@ -2348,18 +2348,16 @@ impl Tab {
 
     // https://w3c.github.io/webdriver-bidi/#event-browsingContext-contextDestroyed
     async fn handle_frame_removed(&mut self, frame: FrameId) {
-        let mut detached = self.tabs.take_detached_frame(self.id, frame);
-        let root = (!detached.is_empty()).then(|| detached.remove(0));
-        let parent = root
-            .as_ref()
-            .and_then(|info| info.parent)
-            .or_else(|| self.tabs.frame_parent(self.id, frame))
-            .unwrap_or(FrameId::MAIN);
-        let url = root
-            .map(|info| info.url)
-            .or_else(|| self.tabs.frame_url(self.id, frame))
-            .unwrap_or_else(|| "about:blank".to_owned());
+        let Some(mut detached) = self.tabs.take_detached_frame(self.id, frame) else {
+            return;
+        };
+        let root = detached.remove(0);
+        let parent = root.parent.unwrap_or(FrameId::MAIN);
+        let url = root.url;
         self.history.remove_frame(frame);
+        for info in &detached {
+            self.history.remove_frame(info.id);
+        }
         self.sync_histories().await;
         self.record_event(TabEvent::FrameDetached {
             frame,

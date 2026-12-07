@@ -1055,7 +1055,7 @@ struct FrameLifecycle<'a> {
     parent: FrameId,
     url: &'a str,
     user_context: &'a str,
-    // `Some` for a destroyed frame: its destroyed descendants.
+    // https://w3c.github.io/webdriver-bidi/#event-browsingContext-contextDestroyed — Some for a destroyed frame holds its destroyed descendants.
     descendants: Option<&'a [FrameInfo]>,
 }
 
@@ -1067,7 +1067,7 @@ async fn emit_frame_lifecycle(state: &Arc<BidiState>, info: FrameLifecycle<'_>) 
         url: info.url.to_owned(),
         name: None,
     };
-    // contextCreated uses max depth 0, contextDestroyed uses no max depth.
+    // https://w3c.github.io/webdriver-bidi/#get-the-navigable-info — contextCreated uses max depth 0, contextDestroyed uses no max depth.
     let (descendants, max_depth) = match info.descendants {
         Some(descendants) => (descendants, None),
         None => (&[][..], Some(0)),
@@ -1300,23 +1300,16 @@ async fn forward_tab_event(
             frame,
             picker,
             multiple,
-        } => {
-            let task_state = Arc::clone(state);
-            let tab = tab.clone();
-            lock(&state.pending_tasks).push(Box::pin(async move {
-                input::emit_file_dialog_opened(
-                    &task_state,
-                    &tab,
-                    input::FileDialog {
-                        tab_id,
-                        frame,
-                        picker,
-                        multiple,
-                    },
-                )
-                .await;
-            }));
-        }
+        } => queue_file_dialog_opened(
+            state,
+            tab,
+            input::FileDialog {
+                tab_id,
+                frame,
+                picker,
+                multiple,
+            },
+        ),
         TabEvent::NavigationRequested { .. }
         | TabEvent::NavigationResponded { .. }
         | TabEvent::NavigationStarted { .. }
@@ -1332,6 +1325,19 @@ async fn forward_tab_event(
         | TabEvent::Crashed
         | TabEvent::Binding { .. } => {}
     }
+}
+
+// https://w3c.github.io/webdriver-bidi/#event-input-fileDialogOpened
+fn queue_file_dialog_opened(
+    state: &Arc<BidiState>,
+    tab: &browser::TabHandle,
+    dialog: input::FileDialog,
+) {
+    let task_state = Arc::clone(state);
+    let tab = tab.clone();
+    lock(&state.pending_tasks).push(Box::pin(async move {
+        input::emit_file_dialog_opened(&task_state, &tab, dialog).await;
+    }));
 }
 
 fn bidi_request_data(

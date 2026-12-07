@@ -1,5 +1,7 @@
 // https://w3c.github.io/webdriver-bidi/#protocol
 
+use std::sync::OnceLock;
+
 use serde_json::{Value, json};
 
 #[derive(Clone, Debug)]
@@ -157,7 +159,7 @@ pub(crate) fn optional_bool(
 
 // https://w3c.github.io/webdriver-bidi/#type-script-RemoteValue
 // https://w3c.github.io/webdriver-bidi/#type-script-LocalValue
-pub(crate) const BIDI_RUNTIME_JS: &str = r"
+const BIDI_RUNTIME_JS_TEMPLATE: &str = r"
 const __tbBidi = (() => {
   if (!host.__tbBidiState) {
     host.__tbBidiState = {
@@ -276,10 +278,10 @@ const __tbBidi = (() => {
       return dup;
     }
     const handle = ownership === 'root' ? allocHandle(value) : undefined;
-    // https://w3c.github.io/webdriver-bidi/#serialize-as-a-remote-value (WindowProxy)
+    // https://w3c.github.io/webdriver-bidi/#serialize-as-a-remote-value
     const remoteTab = typeof host.__tbRemoteWindowTab === 'function' ? host.__tbRemoteWindowTab(value) : undefined;
     if (remoteTab !== undefined && remoteTab !== null) {
-      const out = { type: 'window', value: { context: 't' + remoteTab } };
+      const out = { type: 'window', value: { context: __TB_CONTEXT_ID_PREFIX__ + remoteTab } };
       if (handle) out.handle = handle;
       return out;
     }
@@ -513,3 +515,16 @@ const __tbBidi = (() => {
   return { st, serialize, deserialize, exceptionDetails, sharedIdFor };
 })();
 ";
+
+const CONTEXT_ID_PREFIX_PLACEHOLDER: &str = "__TB_CONTEXT_ID_PREFIX__";
+
+// https://w3c.github.io/webdriver-bidi/#type-browsingContext-BrowsingContext
+pub(crate) fn runtime_js() -> &'static str {
+    static JS: OnceLock<String> = OnceLock::new();
+    JS.get_or_init(|| {
+        BIDI_RUNTIME_JS_TEMPLATE.replace(
+            CONTEXT_ID_PREFIX_PLACEHOLDER,
+            &format!("'{}'", crate::session::TAB_HANDLE_PREFIX),
+        )
+    })
+}

@@ -51,7 +51,7 @@ pub enum BrowserLifecycleEvent {
         user_context: UserContextId,
         // https://w3c.github.io/webdriver-bidi/#original-opener
         original_opener: Option<(TabId, renderer::FrameId)>,
-        // The tab's frame tree as it was just before the tab closed.
+        // https://w3c.github.io/webdriver-bidi/#event-browsingContext-contextDestroyed — the frame tree as it was just before the tab closed.
         frames: Vec<crate::FrameInfo>,
     },
 }

@@ -460,10 +460,16 @@ impl TabRegistry {
         &self,
         tab: TabId,
         frame: renderer::FrameId,
-    ) -> Vec<FrameInfo> {
+    ) -> Option<Vec<FrameInfo>> {
         self.lock()
             .get_mut(&tab)
-            .map_or_default(|record| record.frames.take_detached(frame))
+            .and_then(|record| record.frames.take_detached(frame))
+    }
+
+    pub(crate) fn detach_frames(&self, tab: TabId) {
+        if let Some(record) = self.lock().get_mut(&tab) {
+            record.frames.detach_children();
+        }
     }
 
     pub(crate) fn clear_frames(&self, tab: TabId) {
@@ -500,7 +506,6 @@ impl TabRegistry {
         }
     }
 
-    // Tab ids grow with each new tab, so sorting keeps creation order.
     pub(super) fn ids(&self) -> Vec<TabId> {
         let mut ids: Vec<TabId> = self
             .lock()
@@ -772,8 +777,7 @@ impl BrowserTask {
             name: target.new_context_name().cloned(),
             opener: opener_tab,
             opener_frame: opener_tab.map(|_| source_frame),
-            // https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-top-level-traversable
-            // openerNavigableForWebDriver is the source navigable even with noopener.
+            // https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-top-level-traversable — openerNavigableForWebDriver is the source navigable even with noopener.
             original_opener: source.map(|tab| (tab, source_frame)),
             popup_sandbox,
             // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-origin
@@ -1318,7 +1322,7 @@ mod tests {
 
     // https://w3c.github.io/webdriver-bidi/#event-browsingContext-contextDestroyed
     #[tokio::test]
-    async fn a_destroyed_frame_keeps_its_url_parent_and_descendants() {
+    async fn taking_a_detached_parent_consumes_the_descendants_it_reports() {
         let tabs = TabRegistry::new();
         let tab = TabId::new(43);
         tabs.add_fixture(tab);
@@ -1345,7 +1349,9 @@ mod tests {
             );
         }
         assert!(tabs.remove_frame(tab, child));
-        let detached = tabs.take_detached_frame(tab, child);
+        let detached = tabs
+            .take_detached_frame(tab, child)
+            .expect("the destroyed child was detached");
         let summary: Vec<_> = detached
             .iter()
             .map(|info| (info.id, info.parent, info.url.as_str()))
@@ -1357,10 +1363,71 @@ mod tests {
                 (grandchild, Some(child), "https://grandchild.example/"),
             ]
         );
-        assert_eq!(tabs.take_detached_frame(tab, child), Vec::new());
-        let grandchild_alone = tabs.take_detached_frame(tab, grandchild);
-        assert_eq!(grandchild_alone.len(), 1);
-        assert_eq!(grandchild_alone[0].parent, Some(child));
+        assert_eq!(
+            tabs.take_detached_frame(tab, child),
+            None,
+            "taking the same frame twice must not report it twice"
+        );
+        assert_eq!(
+            tabs.take_detached_frame(tab, grandchild),
+            None,
+            "a descendant reported under its parent must not be reported alone"
+        );
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#event-browsingContext-contextDestroyed
+    #[tokio::test]
+    async fn clearing_the_frame_tree_forgets_detached_frames() {
+        let tabs = TabRegistry::new();
+        let tab = TabId::new(44);
+        tabs.add_fixture(tab);
+        let main = renderer::FrameId::MAIN;
+        let child = renderer::FrameId::new(2);
+        assert!(tabs.register_frame(
+            tab,
+            child,
+            main,
+            renderer::FrameKind::Child,
+            renderer::SandboxFlags::empty(),
+        ));
+        assert!(tabs.remove_frame(tab, child));
+        tabs.clear_frames(tab);
+        assert_eq!(
+            tabs.take_detached_frame(tab, child),
+            None,
+            "a cleared frame tree must not retain detached frames"
+        );
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#event-browsingContext-contextDestroyed
+    #[tokio::test]
+    async fn detaching_children_keeps_their_info_for_the_destroyed_event() {
+        let tabs = TabRegistry::new();
+        let tab = TabId::new(45);
+        tabs.add_fixture(tab);
+        let main = renderer::FrameId::MAIN;
+        let child = renderer::FrameId::new(2);
+        assert!(tabs.register_frame(
+            tab,
+            child,
+            main,
+            renderer::FrameKind::Child,
+            renderer::SandboxFlags::empty(),
+        ));
+        tabs.commit_child_frame(
+            tab,
+            child,
+            &url::Url::parse("https://child.example/").expect("url"),
+            renderer::SandboxFlags::empty(),
+            net::AddressSpace::Public,
+        );
+        tabs.detach_frames(tab);
+        let detached = tabs
+            .take_detached_frame(tab, child)
+            .expect("a main-frame mount keeps the old children until their event");
+        assert_eq!(detached.len(), 1);
+        assert_eq!(detached[0].parent, Some(main));
+        assert_eq!(detached[0].url, "https://child.example/");
     }
 
     #[tokio::test]

@@ -79,8 +79,7 @@ pub(crate) async fn subscribe(state: &Arc<BidiState>, params: &Value) -> BidiRes
         contexts.as_deref(),
         user_contexts.as_deref(),
     );
-    // https://w3c.github.io/webdriver-bidi/#command-session-subscribe
-    // Subscribe steps run in priority order: contextCreated (1), then realmCreated (2).
+    // https://w3c.github.io/webdriver-bidi/#command-session-subscribe — subscribe steps run in priority order: contextCreated (1), then realmCreated (2).
     let new_context_tabs: Vec<TabId> = enabled_tabs(state, CONTEXT_CREATED)
         .await
         .into_iter()
