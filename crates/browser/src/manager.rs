@@ -94,7 +94,7 @@ impl RegisteredFonts {
 
 struct ManagerInner {
     identity: net::ValidIdentity,
-    clock: net::Clock,
+    clock: rt::Clock,
     sessions: Arc<SessionStorage>,
     browser: crate::browser::BrowserHandle,
     tabs: TabRegistry,
@@ -133,7 +133,7 @@ impl RendererProcessManager {
         browser: crate::browser::BrowserHandle,
         tabs: TabRegistry,
         identity: net::ValidIdentity,
-        clock: net::Clock,
+        clock: rt::Clock,
         carrier: Arc<dyn RendererCarrier>,
     ) -> Self {
         let (releases, release_rx) = mpsc::unbounded_channel();

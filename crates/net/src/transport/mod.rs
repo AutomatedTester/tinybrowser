@@ -7,9 +7,9 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use http_body_util::BodyExt as _;
 use http_body_util::Full;
+use rt::Clock;
 use url::Url;
 
-use crate::client::Clock;
 use crate::error::{NetError, TimeoutKind};
 use crate::protocol::{HeaderMap, Method};
 

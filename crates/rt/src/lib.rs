@@ -1,3 +1,7 @@
+mod clock;
+
+pub use clock::{Clock, ClockSource};
+
 #[cfg(not(target_family = "wasm"))]
 mod native;
 

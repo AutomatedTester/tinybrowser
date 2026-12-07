@@ -49,6 +49,7 @@ tower-service = { version = "0.3", optional = true }
 async-compression = { version = "0.4", features = ["tokio", "gzip", "deflate", "zlib", "brotli"] }
 cookies = { workspace = true }
 enumerated = { workspace = true }
+rt = { workspace = true }
 secure-context = { workspace = true }
 url = { version = "2", features = ["serde"] }
 

@@ -34,7 +34,7 @@ impl ManualClock {
     }
 }
 
-impl net::ClockSource for ManualClock {
+impl rt::ClockSource for ManualClock {
     fn wall(&self) -> std::time::SystemTime {
         self.epoch + self.elapsed()
     }
@@ -64,7 +64,7 @@ impl TickingClock {
     }
 }
 
-impl net::ClockSource for TickingClock {
+impl rt::ClockSource for TickingClock {
     fn wall(&self) -> std::time::SystemTime {
         self.epoch
     }
@@ -144,11 +144,11 @@ pub(crate) struct NullServices {
     local_window: Mutex<Option<crate::protocol::LocalWindowInit>>,
     hanging_dial: Option<(Arc<AtomicBool>, Arc<AtomicBool>)>,
     held_scripts: Option<Arc<HeldScripts>>,
-    clock: net::Clock,
+    clock: rt::Clock,
 }
 
 impl NullServices {
-    pub(crate) fn with_clock(clock: net::Clock) -> Self {
+    pub(crate) fn with_clock(clock: rt::Clock) -> Self {
         Self {
             clock,
             ..Self::default()
@@ -165,7 +165,7 @@ impl NullServices {
     pub(crate) fn hanging_dial_on_clock(
         started: Arc<AtomicBool>,
         cancelled: Arc<AtomicBool>,
-        clock: net::Clock,
+        clock: rt::Clock,
     ) -> Self {
         Self {
             hanging_dial: Some((started, cancelled)),
@@ -200,7 +200,7 @@ impl NullServices {
 }
 
 impl NetworkHost for NullServices {
-    fn clock(&self) -> net::Clock {
+    fn clock(&self) -> rt::Clock {
         self.clock.clone()
     }
 

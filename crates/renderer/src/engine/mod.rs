@@ -3086,9 +3086,8 @@ mod messaging_tests {
 
     fn clocked_engine() -> (Engine, Arc<ManualClock>) {
         let clock = Arc::new(ManualClock::new());
-        let services: Arc<dyn crate::BrowserServices> = Arc::new(NullServices::with_clock(
-            net::Clock::new(Arc::clone(&clock)),
-        ));
+        let services: Arc<dyn crate::BrowserServices> =
+            Arc::new(NullServices::with_clock(rt::Clock::new(Arc::clone(&clock))));
         let engine = Engine::new(
             services,
             Arc::new(crate::js::Stop::new()),

@@ -111,7 +111,7 @@ impl ManualClock {
     }
 }
 
-impl net::ClockSource for ManualClock {
+impl rt::ClockSource for ManualClock {
     fn wall(&self) -> SystemTime {
         self.wall_base + self.elapsed()
     }
@@ -189,8 +189,8 @@ impl Session {
     fn launch(&self) -> Result<Engine, Failure> {
         // https://w3c.github.io/hr-time/#dfn-monotonic-clock
         let manual = self.virtual_time.then(|| Arc::new(ManualClock::new()));
-        let clock = manual.as_ref().map_or_else(net::Clock::default, |manual| {
-            net::Clock::new(Arc::clone(manual))
+        let clock = manual.as_ref().map_or_else(rt::Clock::default, |manual| {
+            rt::Clock::new(Arc::clone(manual))
         });
         let origin = Arc::new(Origin::new(self.root.clone(), self.content_types.clone()));
         let transport: Arc<dyn net::Transport> =
@@ -760,7 +760,7 @@ mod manual_clock_tests {
     use std::time::Duration;
 
     use super::ManualClock;
-    use net::ClockSource as _;
+    use rt::ClockSource as _;
 
     #[test]
     fn real_time_moves_the_clock_between_virtual_jumps() {

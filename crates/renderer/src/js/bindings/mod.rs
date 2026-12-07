@@ -3289,9 +3289,8 @@ mod realm_tests {
     #[test]
     fn date_and_performance_advance_with_the_same_virtual_clock() {
         let clock = Arc::new(ManualClock::new());
-        let services: Arc<dyn BrowserServices> = Arc::new(NullServices::with_clock(
-            net::Clock::new(Arc::clone(&clock)),
-        ));
+        let services: Arc<dyn BrowserServices> =
+            Arc::new(NullServices::with_clock(rt::Clock::new(Arc::clone(&clock))));
         let shared = SharedJsRuntime::default();
         let stop = Arc::new(Stop::new());
         let documents = Rc::new(RefCell::new(crate::documents::DocumentStore::default()));

@@ -7,10 +7,10 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Instant, SystemTime};
 
 use net::{
-    Clock, CorsMode, DialFailure, DialOutcome, DialRequest, MAX_RESPONSE_BODY_BYTES, Method,
-    Request, RequestCache, RequestPolicy, Response, ResponseBody, isomorphic_decode,
-    isomorphic_encode,
+    CorsMode, DialFailure, DialOutcome, DialRequest, MAX_RESPONSE_BODY_BYTES, Method, Request,
+    RequestCache, RequestPolicy, Response, ResponseBody, isomorphic_decode, isomorphic_encode,
 };
+use rt::Clock;
 use url::Url;
 
 pub const NO_PARTITION: u64 = 0;
@@ -1362,7 +1362,7 @@ mod tests {
         }
     }
 
-    impl net::ClockSource for ManualClock {
+    impl rt::ClockSource for ManualClock {
         fn wall(&self) -> SystemTime {
             self.wall_base + Duration::from_secs(self.offset.load(Ordering::Relaxed))
         }

@@ -398,13 +398,13 @@ impl JsRuntimeHandle {
         time_zone::write_time_zone(&self.time_zone, zone);
     }
 
-    fn set_limits(&self, worker: bool, clock: &net::Clock) {
+    fn set_limits(&self, worker: bool, clock: &rt::Clock) {
         if let Some(shared) = self.shared() {
             shared.set_limits(worker, clock);
         }
     }
 
-    fn get(&self, clock: &net::Clock) -> Result<Runtime, JsError> {
+    fn get(&self, clock: &rt::Clock) -> Result<Runtime, JsError> {
         let owner = self
             .slot
             .upgrade()
@@ -450,7 +450,7 @@ impl SharedJsRuntime {
     }
 
     // https://tc39.es/ecma262/#sec-agents
-    pub(crate) fn set_limits(&self, worker: bool, clock: &net::Clock) {
+    pub(crate) fn set_limits(&self, worker: bool, clock: &rt::Clock) {
         let limits = if worker {
             (MAX_WORKER_RUNTIME_MEMORY, MAX_RUNTIME_STACK)
         } else {
@@ -466,7 +466,7 @@ impl SharedJsRuntime {
         }
     }
 
-    pub(crate) fn get(&self, clock: &net::Clock) -> Result<&Runtime, JsError> {
+    pub(crate) fn get(&self, clock: &rt::Clock) -> Result<&Runtime, JsError> {
         let slot = self.slot.get_or_init(|| {
             let runtime = Runtime::new().map_err(|err| err.to_string().into_boxed_str())?;
             // https://tc39.es/ecma262/#sec-date.now

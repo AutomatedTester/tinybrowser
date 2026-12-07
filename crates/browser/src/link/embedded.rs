@@ -208,7 +208,7 @@ impl HostClient for EmbeddedClient {
         self.inner.services.call(assignment, call)
     }
 
-    fn clock(&self) -> net::Clock {
+    fn clock(&self) -> rt::Clock {
         self.inner.services.clock()
     }
 
@@ -509,8 +509,8 @@ mod tests {
             None
         }
 
-        fn clock(&self) -> net::Clock {
-            net::Clock::default()
+        fn clock(&self) -> rt::Clock {
+            rt::Clock::default()
         }
     }
 

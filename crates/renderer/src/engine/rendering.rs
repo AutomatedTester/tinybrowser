@@ -148,9 +148,8 @@ mod tests {
 
     fn clocked_engine() -> (Engine, Arc<ManualClock>) {
         let clock = Arc::new(ManualClock::new());
-        let services: Arc<dyn crate::BrowserServices> = Arc::new(NullServices::with_clock(
-            net::Clock::new(Arc::clone(&clock)),
-        ));
+        let services: Arc<dyn crate::BrowserServices> =
+            Arc::new(NullServices::with_clock(rt::Clock::new(Arc::clone(&clock))));
         let engine = Engine::new(
             services,
             Arc::new(crate::js::Stop::new()),
@@ -320,7 +319,7 @@ mod tests {
             Arc::new(NullServices::hanging_dial_on_clock(
                 Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                net::Clock::new(Arc::clone(&clock)),
+                rt::Clock::new(Arc::clone(&clock)),
             ));
         let mut engine = Engine::new(
             services,
@@ -379,7 +378,7 @@ mod tests {
             Arc::new(NullServices::hanging_dial_on_clock(
                 Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                net::Clock::new(Arc::clone(&clock)),
+                rt::Clock::new(Arc::clone(&clock)),
             ));
         let mut engine = Engine::new(
             services,
@@ -417,7 +416,7 @@ mod tests {
             Arc::new(NullServices::hanging_dial_on_clock(
                 Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                net::Clock::new(Arc::clone(&clock)),
+                rt::Clock::new(Arc::clone(&clock)),
             ));
         let mut engine = Engine::new(
             services,
@@ -732,9 +731,8 @@ mod tests {
     #[test]
     fn one_frame_time_reaches_every_substep() {
         let clock = Arc::new(TickingClock::new());
-        let services: Arc<dyn crate::BrowserServices> = Arc::new(NullServices::with_clock(
-            net::Clock::new(Arc::clone(&clock)),
-        ));
+        let services: Arc<dyn crate::BrowserServices> =
+            Arc::new(NullServices::with_clock(rt::Clock::new(Arc::clone(&clock))));
         let mut engine = Engine::new(
             services,
             Arc::new(crate::js::Stop::new()),

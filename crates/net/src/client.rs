@@ -3,7 +3,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use crate::Destination;
 use crate::error::{NetError, TimeoutKind, TransportError};
@@ -20,82 +20,11 @@ use cookies::{CookieJar, CookieOp, InitiatorKind, RetrievalKind, SameSiteCookieP
 use http::header::{self, HeaderName, HeaderValue};
 use http_body::Body as _;
 use percent_encoding::percent_decode_str;
+use rt::Clock;
 use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, BufReader, ReadBuf};
 use url::Url;
 
 const DEFAULT_MAX_REDIRECTS: u32 = 20;
-
-pub trait ClockSource: Send + Sync {
-    fn wall(&self) -> SystemTime;
-    fn monotonic(&self) -> Instant;
-
-    fn is_manual(&self) -> bool {
-        false
-    }
-}
-
-impl<T: ClockSource + ?Sized> ClockSource for std::sync::Arc<T> {
-    fn wall(&self) -> SystemTime {
-        (**self).wall()
-    }
-
-    fn monotonic(&self) -> Instant {
-        (**self).monotonic()
-    }
-
-    fn is_manual(&self) -> bool {
-        (**self).is_manual()
-    }
-}
-
-#[derive(Clone)]
-pub struct Clock(std::sync::Arc<dyn ClockSource>);
-
-impl Clock {
-    #[must_use]
-    pub fn new(source: impl ClockSource + 'static) -> Self {
-        Self(std::sync::Arc::new(source))
-    }
-
-    #[must_use]
-    pub fn now(&self) -> SystemTime {
-        self.0.wall()
-    }
-
-    #[must_use]
-    pub fn monotonic(&self) -> Instant {
-        self.0.monotonic()
-    }
-
-    #[must_use]
-    pub fn is_manual(&self) -> bool {
-        self.0.is_manual()
-    }
-}
-
-impl Default for Clock {
-    fn default() -> Self {
-        Self(std::sync::Arc::new(SystemClock))
-    }
-}
-
-struct SystemClock;
-
-impl ClockSource for SystemClock {
-    fn wall(&self) -> SystemTime {
-        SystemTime::now()
-    }
-
-    fn monotonic(&self) -> Instant {
-        Instant::now()
-    }
-}
-
-impl std::fmt::Debug for Clock {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("Clock")
-    }
-}
 
 #[derive(Clone)]
 pub struct AgentOptions {

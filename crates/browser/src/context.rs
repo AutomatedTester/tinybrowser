@@ -432,7 +432,7 @@ impl BrowserContext {
     }
 
     #[must_use]
-    pub(crate) fn clock(&self) -> net::Clock {
+    pub(crate) fn clock(&self) -> rt::Clock {
         self.base_network.clock.clone()
     }
 

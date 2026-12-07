@@ -1050,8 +1050,8 @@ pub type DialCancellation = Box<dyn FnOnce() + Send + 'static>;
 pub trait NetworkHost: Send + Sync + 'static {
     fn start_dial(&self, request: DialRequest, completion: DialCompletion) -> DialCancellation;
 
-    fn clock(&self) -> net::Clock {
-        net::Clock::default()
+    fn clock(&self) -> rt::Clock {
+        rt::Clock::default()
     }
 
     fn dial_blocking(

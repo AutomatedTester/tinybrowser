@@ -37,8 +37,8 @@ pub(crate) trait HostClient: Send + Sync + 'static {
     fn call(&self, assignment: RendererAssignmentId, call: ServiceCall) -> Option<ServiceReply>;
 
     // https://w3c.github.io/hr-time/#dfn-monotonic-clock
-    fn clock(&self) -> net::Clock {
-        net::Clock::default()
+    fn clock(&self) -> rt::Clock {
+        rt::Clock::default()
     }
 
     fn start_dial(
@@ -75,7 +75,7 @@ pub(crate) trait SyncServiceHost: Send + Sync + 'static {
     fn call(&self, assignment: RendererAssignmentId, call: ServiceCall) -> Option<ServiceReply>;
 
     // https://w3c.github.io/hr-time/#dfn-monotonic-clock
-    fn clock(&self) -> net::Clock;
+    fn clock(&self) -> rt::Clock;
 }
 
 pub(crate) struct HostServices {
@@ -94,7 +94,7 @@ impl HostServices {
 }
 
 impl NetworkHost for HostServices {
-    fn clock(&self) -> net::Clock {
+    fn clock(&self) -> rt::Clock {
         self.client.clock()
     }
 

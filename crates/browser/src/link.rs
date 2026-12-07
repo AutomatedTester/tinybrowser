@@ -419,7 +419,7 @@ struct ServiceContext {
     responder: BrowserServiceResponder,
     renderer: RendererId,
     registry: Arc<AssignmentRegistry>,
-    clock: net::Clock,
+    clock: rt::Clock,
     tabs: TabRegistry,
     sessions: Arc<SessionStorage>,
     kill: watch::Sender<bool>,
@@ -2074,7 +2074,7 @@ impl SyncServiceHost for SyncRouter {
         self.context.sync_call(assignment, call)
     }
 
-    fn clock(&self) -> net::Clock {
+    fn clock(&self) -> rt::Clock {
         self.context.clock.clone()
     }
 }
@@ -2366,7 +2366,7 @@ fn subscribe_renderer_events(
 
 pub(crate) struct RendererServices {
     pub(crate) identity: net::ValidIdentity,
-    pub(crate) clock: net::Clock,
+    pub(crate) clock: rt::Clock,
     pub(crate) sessions: Arc<SessionStorage>,
     pub(crate) browser: crate::browser::BrowserHandle,
     pub(crate) registry: Arc<AssignmentRegistry>,

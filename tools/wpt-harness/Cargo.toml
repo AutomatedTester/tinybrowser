@@ -21,6 +21,7 @@ wpt-report = { workspace = true }
 # implementations, not harness copies.
 browser = { workspace = true }
 renderer = { workspace = true }
+rt = { workspace = true }
 net = { workspace = true }
 bytes = "1"
 http-body-util = "0.1"

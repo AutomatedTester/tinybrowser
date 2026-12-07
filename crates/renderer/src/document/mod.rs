@@ -5276,9 +5276,7 @@ mod tests {
     #[test]
     fn a_navigation_starts_a_new_time_origin() {
         let clock = Arc::new(crate::test_services::ManualClock::new());
-        let services = Arc::new(NullServices::with_clock(net::Clock::new(Arc::clone(
-            &clock,
-        ))));
+        let services = Arc::new(NullServices::with_clock(rt::Clock::new(Arc::clone(&clock))));
         let mut engine = Engine::new(
             services,
             Arc::new(crate::js::Stop::new()),
@@ -5326,9 +5324,7 @@ mod tests {
     #[test]
     fn a_documents_timestamps_are_relative_to_its_time_origin() {
         let clock = Arc::new(crate::test_services::ManualClock::new());
-        let services = Arc::new(NullServices::with_clock(net::Clock::new(Arc::clone(
-            &clock,
-        ))));
+        let services = Arc::new(NullServices::with_clock(rt::Clock::new(Arc::clone(&clock))));
         let mut engine = Engine::new(
             services,
             Arc::new(crate::js::Stop::new()),

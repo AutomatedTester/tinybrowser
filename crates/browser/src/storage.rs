@@ -5,10 +5,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use net::{
-    Clock, Cookie, CookieFilter, CookieJar, CookieOp, DirectCookie, InitiatorKind, RetrievalKind,
+    Cookie, CookieFilter, CookieJar, CookieOp, DirectCookie, InitiatorKind, RetrievalKind,
     SameSiteCookiePolicy, ScriptCookieWrite, Site,
 };
 use renderer::ScriptCookie;
+use rt::Clock;
 use url::Url;
 use webstorage::{StorageKey, StorageKind};
 

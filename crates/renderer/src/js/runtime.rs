@@ -18,7 +18,7 @@ use super::RealmRegistry;
 
 pub(crate) struct SharedRuntime {
     pub(crate) services: Arc<dyn BrowserServices>,
-    pub(crate) clock: net::Clock,
+    pub(crate) clock: rt::Clock,
     pub(crate) animation_epoch: Instant,
     // https://drafts.csswg.org/web-animations-1/#timeline-current-time
     animation_time: AtomicU64,
@@ -121,7 +121,7 @@ impl SharedRuntime {
 }
 
 // https://w3c.github.io/hr-time/#dfn-time-origin
-pub(crate) fn wall_millis(clock: &net::Clock) -> f64 {
+pub(crate) fn wall_millis(clock: &rt::Clock) -> f64 {
     clock
         .now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -129,7 +129,7 @@ pub(crate) fn wall_millis(clock: &net::Clock) -> f64 {
 }
 
 // https://tc39.es/ecma262/#sec-date.now
-pub(crate) fn date_now_millis(clock: &net::Clock) -> i64 {
+pub(crate) fn date_now_millis(clock: &rt::Clock) -> i64 {
     let elapsed = clock
         .now()
         .duration_since(std::time::UNIX_EPOCH)
