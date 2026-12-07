@@ -24,6 +24,11 @@ mod site;
 mod storage;
 mod wire;
 
+use std::time::Duration;
+
+// https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — UA-defined: teardown of one browser caps each phase (the tab actor, then the renderer tasks it owns), so a page turn that ignores its deadline cannot hold the host.
+pub(crate) const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+
 pub use actor::{
     ExecuteScriptOptions, GotoOutcome, NavigationFailure, RunUntilJsTrueOptions, TabEvent,
     TabHandle, TabId,

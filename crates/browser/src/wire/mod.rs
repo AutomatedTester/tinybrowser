@@ -1,5 +1,12 @@
 pub const MAX_BODY_CHUNK_BYTES: usize = 256 * 1024;
 
+pub const MAX_CONTROL_BYTES: usize = 16 * 1024 * 1024;
+
+// https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — UA-defined: a batched events message keeps this margin below the control frame cap for its envelope (assignment, generation, and the list length that postcard encodes ahead of the events).
+const MAX_EVENT_BATCH_OVERHEAD_BYTES: usize = 4 * 1024;
+
+const MAX_EVENT_BATCH_BYTES: usize = MAX_CONTROL_BYTES - MAX_EVENT_BATCH_OVERHEAD_BYTES;
+
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -116,6 +123,8 @@ pub enum Command {
     DocumentState {
         frame: FrameId,
     },
+    // https://html.spec.whatwg.org/multipage/webappapis.html#event-loops
+    ScheduleState,
     Dom {
         frame: FrameId,
         request: renderer::DomRequest,
@@ -132,6 +141,7 @@ pub enum Reply {
     Generation(Result<u64, TabError>),
     ContentSize(Result<(f32, f32), TabError>),
     DocumentState(Result<renderer::DocumentLoadState, TabError>),
+    ScheduleState(Result<renderer::ScheduleState, TabError>),
     Dom(Result<Box<renderer::DomReply>, TabError>),
 }
 
@@ -230,16 +240,58 @@ pub enum RendererNotice {
     StartupFailed {
         message: String,
     },
-    Event {
+    // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — one page turn can queue many events; batching them keeps a flood from filling the bounded renderer queue.
+    Events {
         assignment: RendererAssignmentId,
         generation: u64,
-        frame: FrameId,
-        event: RendererEvent,
+        events: Vec<(FrameId, RendererEvent)>,
     },
     WaiterSettled {
         assignment: RendererAssignmentId,
         id: u64,
     },
+}
+
+// https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — one page turn can queue many events, so a flood becomes several bounded frames instead of one frame the carrier refuses: anything over the control cap is dropped when only an inspector sees it, and sent alone otherwise so the oversized message is reported rather than silently taking a state event with it.
+pub(crate) fn event_batches(
+    events: Vec<(FrameId, RendererEvent)>,
+) -> Vec<Vec<(FrameId, RendererEvent)>> {
+    event_batches_bounded(events, MAX_EVENT_BATCH_BYTES)
+}
+
+fn event_batches_bounded(
+    events: Vec<(FrameId, RendererEvent)>,
+    max_bytes: usize,
+) -> Vec<Vec<(FrameId, RendererEvent)>> {
+    let mut batches: Vec<Vec<(FrameId, RendererEvent)>> = Vec::new();
+    let mut batch: Vec<(FrameId, RendererEvent)> = Vec::new();
+    let mut bytes = 0;
+    for event in events {
+        let Ok(encoded) = postcard::to_allocvec(&event) else {
+            continue;
+        };
+        let cost = encoded.len();
+        if cost > max_bytes {
+            if !event.1.is_diagnostic() {
+                if !batch.is_empty() {
+                    batches.push(std::mem::take(&mut batch));
+                    bytes = 0;
+                }
+                batches.push(vec![event]);
+            }
+            continue;
+        }
+        if !batch.is_empty() && bytes + cost > max_bytes {
+            batches.push(std::mem::take(&mut batch));
+            bytes = 0;
+        }
+        bytes += cost;
+        batch.push(event);
+    }
+    if !batch.is_empty() {
+        batches.push(batch);
+    }
+    batches
 }
 
 pub(crate) type ToRenderer = Frame<RendererCall, ServiceReply, HostNotice>;
@@ -486,5 +538,70 @@ impl ServiceReply {
                 ServiceReply::Prompt(renderer::PromptOutcome::Dismissed)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::event_batches_bounded;
+    use renderer::{BrowserEvent, ConsoleLevel, FrameId, RendererEvent};
+
+    fn console(index: u64, bytes: usize) -> (FrameId, RendererEvent) {
+        (
+            FrameId::MAIN,
+            RendererEvent::Browser(BrowserEvent::Console {
+                level: ConsoleLevel::Log,
+                args: format!("{index}{}", "x".repeat(bytes)),
+            }),
+        )
+    }
+
+    #[test]
+    fn a_flood_splits_into_frames_that_each_fit_one_control_frame() {
+        let limit = 1024;
+        let events: Vec<_> = (0..16).map(|index| console(index, 200)).collect();
+        let batches = event_batches_bounded(events.clone(), limit);
+        assert!(
+            batches.len() > 1,
+            "a batch whose payload exceeds the limit must split, not fail publish"
+        );
+        assert_eq!(
+            batches.iter().map(Vec::len).sum::<usize>(),
+            events.len(),
+            "splitting must keep every event that fits"
+        );
+        for batch in &batches {
+            let encoded = postcard::to_allocvec(&batch).expect("encoded batch");
+            assert!(
+                encoded.len() <= limit,
+                "a batch of {} entries encodes to {} bytes",
+                batch.len(),
+                encoded.len()
+            );
+        }
+    }
+
+    #[test]
+    fn a_diagnostic_event_over_the_limit_is_dropped_and_a_state_event_kept_alone() {
+        let limit = 64;
+        let batches = event_batches_bounded(
+            vec![
+                console(0, 4),
+                console(1, 4096),
+                (FrameId::MAIN, RendererEvent::Browser(BrowserEvent::Load)),
+            ],
+            limit,
+        );
+        assert_eq!(
+            batches.iter().map(Vec::len).sum::<usize>(),
+            2,
+            "only the oversized console message is dropped"
+        );
+        assert!(
+            batches
+                .iter()
+                .flatten()
+                .any(|(_, event)| matches!(event, RendererEvent::Browser(BrowserEvent::Load)))
+        );
     }
 }

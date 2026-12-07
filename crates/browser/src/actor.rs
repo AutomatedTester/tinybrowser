@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::SHUTDOWN_TIMEOUT;
 use crate::wire::{Command as RendererCommand, Reply};
 use renderer::{
     BrowserEvent, ConsoleLevel, DialFailure, FrameId, MAX_RESPONSE_BODY_BYTES, Mount, RemoteValue,
@@ -32,7 +33,6 @@ const COMMAND_CAPACITY: usize = 256;
 const DELIVERY_CAPACITY: usize = 256;
 const MAX_WAITERS: usize = 256;
 const MAX_SUBSCRIBERS: usize = 256;
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub(crate) fn log_url(url: &Url) -> String {
     let mut logged = url.clone();
@@ -265,6 +265,9 @@ enum Command {
     ContentSize {
         frame: FrameId,
         reply: ReplySender<(f32, f32)>,
+    },
+    ScheduleState {
+        reply: ReplySender<renderer::ScheduleState>,
     },
     Dom {
         frame: FrameId,
@@ -553,6 +556,11 @@ impl TabHandle {
     pub async fn content_size_in(&self, frame: FrameId) -> Result<(f32, f32), TabError> {
         self.ask(|reply| Command::ContentSize { frame, reply })
             .await
+    }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model
+    pub async fn schedule_state(&self) -> Result<renderer::ScheduleState, TabError> {
+        self.ask(|reply| Command::ScheduleState { reply }).await
     }
 
     #[must_use]
@@ -882,7 +890,7 @@ impl TabTask {
             && timeout(SHUTDOWN_TIMEOUT, &mut join).await.is_err()
         {
             join.abort();
-            let _result = join.await;
+            let _ = timeout(SHUTDOWN_TIMEOUT, &mut join).await;
         }
         self.handle.closed.store(true, Ordering::Release);
     }
@@ -2314,7 +2322,13 @@ impl Tab {
         let Some(state) = self.renderer_document_state().await else {
             return;
         };
-        if state.ready_state != renderer::ReadyState::Complete || state.url != expected.as_str() {
+        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-to-a-fragment — a fragment navigation does not create a new document, and the load handler that starts one runs after the renderer reported the document complete, so the reported URL may already carry a fragment the browser has not recorded.
+        let matches = if self.nav.is_some() {
+            state.url == expected.as_str()
+        } else {
+            same_document(&expected, &state.url)
+        };
+        if state.ready_state != renderer::ReadyState::Complete || !matches {
             return;
         }
         self.document_loaded = true;
@@ -2703,15 +2717,17 @@ async fn coordinator_loop(
             Wake::Renderer(Some(RendererWake::WaiterSettled(id))) => {
                 settle_waiter(&server, &mut waiters, id).await;
             }
-            Wake::Renderer(Some(RendererWake::Event(generation, frame, event))) => {
+            Wake::Renderer(Some(RendererWake::Events(generation, events))) => {
                 if generation == tab.mount_generation {
-                    let navigated = matches!(
-                        event,
-                        RendererEvent::Browser(BrowserEvent::Navigated { .. })
-                    );
-                    tab.handle_renderer_event(frame, &event).await;
-                    if navigated {
-                        resolve_frame_waiters(&mut tab, &server, &mut waiters, frame).await;
+                    for (frame, event) in events {
+                        let navigated = matches!(
+                            event,
+                            RendererEvent::Browser(BrowserEvent::Navigated { .. })
+                        );
+                        tab.handle_renderer_event(frame, &event).await;
+                        if navigated {
+                            resolve_frame_waiters(&mut tab, &server, &mut waiters, frame).await;
+                        }
                     }
                 }
             }
@@ -2811,6 +2827,7 @@ impl Command {
             Command::Identity { reply } => reply.is_closed(),
             Command::Viewport { reply } => reply.is_closed(),
             Command::ContentSize { reply, .. } => reply.is_closed(),
+            Command::ScheduleState { reply } => reply.is_closed(),
             Command::Dom { reply, .. } => reply.is_closed(),
             Command::Screenshot { reply, .. } => reply.is_closed(),
             Command::Render { reply, .. } => reply.is_closed(),
@@ -2824,6 +2841,20 @@ impl Command {
     async fn serve(self, ctx: ServeContext<'_>) -> TabOutcome {
         let ServeContext { tab, waiters, id } = ctx;
         match self {
+            // https://w3c.github.io/webdriver/#executing-script — a waiter outlives this command, so it is registered before the loop resumes.
+            Command::RunUntilLoadTimeout { timeout, reply } => {
+                return retained(retain_load_waiter(waiters, id, timeout, reply));
+            }
+            Command::RunUntilJsTrue {
+                frame,
+                source,
+                timeout,
+                reply,
+            } => {
+                return retained(
+                    serve_js_waiter(tab, waiters, id, frame, source, timeout, reply).await,
+                );
+            }
             Command::LoadHtml { html, reply } => answer(reply, tab.load_html(&html).await),
             Command::LoadHtmlAt { url, html, reply } => {
                 answer(reply, tab.load_html_at(url, html).await);
@@ -2874,9 +2905,8 @@ impl Command {
                 answer(reply, set_extra_headers(tab, &headers));
             }
             Command::Viewport { reply } => answer(reply, Ok(tab.viewport)),
-            Command::ContentSize { frame, reply } => {
-                serve_content_size(tab, frame, reply).await;
-            }
+            Command::ContentSize { frame, reply } => serve_content_size(tab, frame, reply).await,
+            Command::ScheduleState { reply } => serve_schedule_state(tab, reply).await,
             Command::Dom {
                 frame,
                 request,
@@ -2890,21 +2920,6 @@ impl Command {
             Command::Render { frame, reply } => answer(reply, render_frame(tab, frame).await),
             Command::DocumentGeneration { frame, reply } => {
                 serve_document_generation(tab, frame, reply).await;
-            }
-            Command::RunUntilLoadTimeout { timeout, reply } => {
-                if retain_load_waiter(waiters, id, timeout, reply) {
-                    return TabOutcome::Retained;
-                }
-            }
-            Command::RunUntilJsTrue {
-                frame,
-                source,
-                timeout,
-                reply,
-            } => {
-                if serve_js_waiter(tab, waiters, id, frame, source, timeout, reply).await {
-                    return TabOutcome::Retained;
-                }
             }
             Command::Inspect(inspect) => inspect.serve(tab).await,
             Command::AdoptRenderer {
@@ -3178,6 +3193,15 @@ async fn serve_document_generation(tab: &mut Tab, frame: FrameId, reply: ReplySe
     );
 }
 
+async fn serve_schedule_state(tab: &mut Tab, reply: ReplySender<renderer::ScheduleState>) {
+    answer(
+        reply,
+        tab.renderer_request(RendererCommand::ScheduleState)
+            .await
+            .and_then(reply_schedule_state),
+    );
+}
+
 async fn serve_dom(
     tab: &mut Tab,
     frame: FrameId,
@@ -3222,6 +3246,14 @@ async fn serve_js_waiter(
             let _result = reply.send(Err(error));
             false
         }
+    }
+}
+
+const fn retained(retained: bool) -> TabOutcome {
+    if retained {
+        TabOutcome::Retained
+    } else {
+        TabOutcome::Continue
     }
 }
 
@@ -3394,6 +3426,7 @@ fn reply_unit(reply: Reply) -> Result<(), TabError> {
         | Reply::Generation(_)
         | Reply::ContentSize(_)
         | Reply::DocumentState(_)
+        | Reply::ScheduleState(_)
         | Reply::Dom(_) => Err(TabError::ActorStopped),
     }
 }
@@ -3408,6 +3441,7 @@ fn reply_value(reply: Reply) -> Result<RemoteValue, TabError> {
         | Reply::Generation(_)
         | Reply::ContentSize(_)
         | Reply::DocumentState(_)
+        | Reply::ScheduleState(_)
         | Reply::Dom(_) => Err(TabError::ActorStopped),
     }
 }
@@ -3422,8 +3456,20 @@ fn reply_text(reply: Reply) -> Result<String, TabError> {
         | Reply::Generation(_)
         | Reply::ContentSize(_)
         | Reply::DocumentState(_)
+        | Reply::ScheduleState(_)
         | Reply::Dom(_) => Err(TabError::ActorStopped),
     }
+}
+
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-to-a-fragment — a fragment navigation does not create a new document, so a URL that differs only by its fragment names the document the browser already has.
+fn same_document(expected: &Url, reported: &str) -> bool {
+    let Ok(mut reported) = Url::parse(reported) else {
+        return false;
+    };
+    let mut expected = expected.clone();
+    expected.set_fragment(None);
+    reported.set_fragment(None);
+    expected == reported
 }
 
 fn reply_generation(reply: Reply) -> Result<u64, TabError> {
@@ -3436,6 +3482,7 @@ fn reply_generation(reply: Reply) -> Result<u64, TabError> {
         | Reply::Rgba { .. }
         | Reply::ContentSize(_)
         | Reply::DocumentState(_)
+        | Reply::ScheduleState(_)
         | Reply::Dom(_) => Err(TabError::ActorStopped),
     }
 }
@@ -3449,6 +3496,22 @@ fn reply_content_size(reply: Reply) -> Result<(f32, f32), TabError> {
         | Reply::Screenshot { .. }
         | Reply::Rgba { .. }
         | Reply::Generation(_)
+        | Reply::DocumentState(_)
+        | Reply::ScheduleState(_)
+        | Reply::Dom(_) => Err(TabError::ActorStopped),
+    }
+}
+
+fn reply_schedule_state(reply: Reply) -> Result<renderer::ScheduleState, TabError> {
+    match reply {
+        Reply::ScheduleState(result) => result,
+        Reply::Unit(_)
+        | Reply::Value(_)
+        | Reply::Text(_)
+        | Reply::Screenshot { .. }
+        | Reply::Rgba { .. }
+        | Reply::Generation(_)
+        | Reply::ContentSize(_)
         | Reply::DocumentState(_)
         | Reply::Dom(_) => Err(TabError::ActorStopped),
     }
@@ -3464,7 +3527,8 @@ fn reply_dom(reply: Reply) -> Result<renderer::DomReply, TabError> {
         | Reply::Rgba { .. }
         | Reply::Generation(_)
         | Reply::ContentSize(_)
-        | Reply::DocumentState(_) => Err(TabError::ActorStopped),
+        | Reply::DocumentState(_)
+        | Reply::ScheduleState(_) => Err(TabError::ActorStopped),
     }
 }
 
@@ -3474,7 +3538,39 @@ fn millis(duration: Duration) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{TabId, TabTask};
+    use url::Url;
+
+    use super::{TabId, TabTask, same_document};
+
+    #[test]
+    fn a_fragment_navigation_still_names_the_loaded_document() {
+        let expected = Url::parse("http://web-platform.test/a.html?x=1").expect("base url");
+        assert!(same_document(
+            &expected,
+            "http://web-platform.test/a.html?x=1#f"
+        ));
+        assert!(same_document(
+            &expected,
+            "http://web-platform.test/a.html?x=1"
+        ));
+        assert!(same_document(
+            &expected,
+            "http://web-platform.test/a.html?x=1#other"
+        ));
+        assert!(!same_document(
+            &expected,
+            "http://web-platform.test/a.html#f"
+        ));
+        assert!(!same_document(
+            &expected,
+            "http://web-platform.test/b.html#f"
+        ));
+        assert!(!same_document(
+            &expected,
+            "https://web-platform.test/a.html?x=1#f"
+        ));
+        assert!(!same_document(&expected, "not a url"));
+    }
 
     #[tokio::test]
     async fn is_closed_tracks_the_tab_lifetime() {

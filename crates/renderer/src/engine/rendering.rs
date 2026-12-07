@@ -30,10 +30,12 @@ impl Engine {
     }
 
     // https://html.spec.whatwg.org/multipage/webappapis.html#update-the-rendering
-    pub(crate) fn update_rendering_if_due(&mut self) {
+    pub(crate) fn update_rendering_if_due(&mut self) -> bool {
         if self.rendering_due(self.runtime.now()) {
             self.update_rendering();
+            return true;
         }
+        false
     }
 
     // https://html.spec.whatwg.org/multipage/webappapis.html#update-the-rendering — "Let frameTimestamp be eventLoop's last render opportunity time"; every substep measures that one instant.

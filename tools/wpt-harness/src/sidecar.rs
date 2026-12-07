@@ -1,10 +1,9 @@
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use http_body_util::BodyExt;
-use net::{NetError, TransportError, WireRequest, WireResponse};
+use net::{NetError, TransportError, WireRequest};
 
 const SIDECAR_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -13,18 +12,24 @@ pub struct Sidecar {
     address: SocketAddr,
 }
 
+pub struct SidecarResponse {
+    pub status: u16,
+    pub headers: net::HeaderMap,
+    pub body: Bytes,
+}
+
 impl Sidecar {
     #[must_use]
     pub fn new(address: SocketAddr) -> Self {
         Self { address }
     }
 
-    pub fn exchange(&self, request: &WireRequest) -> Result<WireResponse, NetError> {
+    fn exchange_blocking(&self, request: &WireRequest) -> Result<SidecarResponse, NetError> {
+        let deadline = Instant::now() + SIDECAR_TIMEOUT;
         let mut stream = TcpStream::connect_timeout(&self.address, SIDECAR_TIMEOUT)
             .map_err(|error| transport(&format!("sidecar connect: {error}")))?;
         stream
-            .set_read_timeout(Some(SIDECAR_TIMEOUT))
-            .and_then(|()| stream.set_write_timeout(Some(SIDECAR_TIMEOUT)))
+            .set_write_timeout(Some(SIDECAR_TIMEOUT))
             .map_err(|error| transport(&format!("sidecar timeout: {error}")))?;
         let head = request_head(request);
         stream
@@ -38,7 +43,15 @@ impl Sidecar {
         stream
             .flush()
             .map_err(|error| transport(&format!("sidecar flush: {error}")))?;
-        read_response(stream)
+        read_response(DeadlineStream { stream, deadline })
+    }
+
+    // https://fetch.spec.whatwg.org/#concept-fetch — a wptserve handler may block for its whole client timeout, and the browser's runtime is single-threaded, so the socket is only read on a blocking thread.
+    pub async fn exchange(&self, request: WireRequest) -> Result<SidecarResponse, NetError> {
+        let sidecar = *self;
+        tokio::task::spawn_blocking(move || sidecar.exchange_blocking(&request))
+            .await
+            .map_err(|error| transport(&format!("sidecar thread: {error}")))?
     }
 }
 
@@ -80,7 +93,29 @@ fn request_head(request: &WireRequest) -> Vec<u8> {
     out
 }
 
-fn read_response(stream: TcpStream) -> Result<WireResponse, NetError> {
+// https://fetch.spec.whatwg.org/#concept-fetch — a host handler may never finish, and a read timeout is per call, so every read carries the exchange's absolute deadline.
+struct DeadlineStream {
+    stream: TcpStream,
+    deadline: Instant,
+}
+
+impl Read for DeadlineStream {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let now = Instant::now();
+        if now >= self.deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "sidecar deadline elapsed",
+            ));
+        }
+        // https://man7.org/linux/man-pages/man7/socket.7.html — SO_RCVTIMEO of zero means no timeout, so the remaining budget never rounds down to it.
+        self.stream
+            .set_read_timeout(Some((self.deadline - now).max(Duration::from_millis(1))))?;
+        self.stream.read(buffer)
+    }
+}
+
+fn read_response(stream: impl Read) -> Result<SidecarResponse, NetError> {
     let mut reader = BufReader::new(stream);
     let status_line = read_line(&mut reader)?;
     let status = status_line
@@ -126,15 +161,10 @@ fn read_response(stream: TcpStream) -> Result<WireResponse, NetError> {
             .map_err(|error| transport(&format!("sidecar body: {error}")))?;
         body
     };
-    let body = http_body_util::Full::new(Bytes::from(body))
-        .map_err(|infallible| match infallible {})
-        .boxed_unsync();
-    Ok(WireResponse {
+    Ok(SidecarResponse {
         status,
         headers,
-        body,
-        http2: false,
-        address_space: net::AddressSpace::Public,
+        body: Bytes::from(body),
     })
 }
 
@@ -188,9 +218,39 @@ fn transport(reason: &str) -> NetError {
 
 #[cfg(test)]
 mod tests {
-    use std::io::{BufReader, Cursor};
+    use std::io::{BufReader, Cursor, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::time::{Duration, Instant};
 
-    use super::{read_chunked, split_header};
+    use super::{DeadlineStream, read_chunked, read_response, split_header};
+
+    #[test]
+    fn a_trickling_body_stops_at_the_exchange_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let address = listener.local_addr().expect("listener address");
+        let writer = std::thread::spawn(move || {
+            let (mut peer, _) = listener.accept().expect("peer");
+            let _ = peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 30\r\n\r\n");
+            for _ in 0..30 {
+                if peer.write_all(b"x").is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let stream = TcpStream::connect(address).expect("connect");
+        let started = Instant::now();
+        let response = read_response(DeadlineStream {
+            stream,
+            deadline: started + Duration::from_millis(300),
+        });
+        assert!(response.is_err(), "an endless body never completes");
+        assert!(
+            started.elapsed() < Duration::from_millis(1000),
+            "the exchange deadline cuts the body, not the per-read timeout"
+        );
+        writer.join().expect("writer");
+    }
 
     #[test]
     fn chunks_are_decoded_and_trailers_skipped() {

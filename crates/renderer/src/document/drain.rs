@@ -25,11 +25,8 @@ impl Document {
         self.adopt_dial_completions();
         let Some(task) = self.tasks.pop_front() else {
             let fired = self.check_load();
-            return !self.stop.is_set()
-                && (fired
-                    || self.has_pending_frame_loads()
-                    || self.awaits_proxy_replay()
-                    || !self.tasks.is_empty());
+            // https://fetch.spec.whatwg.org/#concept-fetch — a frame load or proxy replay that waits on the host is not runnable work: the host replies with a new turn, so reporting it as ready only spins the event loop.
+            return !self.stop.is_set() && (fired || !self.tasks.is_empty());
         };
         let _turn = self.js.as_ref().map(crate::js::JsRealm::enter_turn);
         self.run_task(task);
@@ -125,10 +122,6 @@ impl Document {
     pub(crate) fn waiting_for_load(&self) -> bool {
         self.world.borrow().main_ready_state() != crate::ReadyState::Complete
             || self.dials.has_pending_frame_load()
-    }
-
-    fn has_pending_frame_loads(&self) -> bool {
-        !self.pending_frame_loads.is_empty()
     }
 
     pub(in crate::document) fn launch_queued_dials(&mut self) {
@@ -407,11 +400,6 @@ impl Document {
         handling: crate::protocol::HistoryHandling,
     ) {
         self.apply_document_url_same_origin(&url);
-        self.history_updates.push(crate::document::HistoryUpdate {
-            url: url.clone(),
-            state: Some(state.clone()),
-            handling,
-        });
         self.record_event(RendererEvent::Browser(BrowserEvent::HistoryUpdated {
             url,
             state: Some(state),
