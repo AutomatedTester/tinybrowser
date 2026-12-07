@@ -165,6 +165,12 @@ pub enum TabEvent {
     },
     FetchFailed,
     ScriptFailed,
+    // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-file-dialog-opened
+    FileDialogOpened {
+        frame: FrameId,
+        picker: u64,
+        multiple: bool,
+    },
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#window-open-steps
     WindowOpened(u64),
     // https://chromedevtools.github.io/devtools-protocol/tot/Inspector/#event-targetCrashed
@@ -2243,7 +2249,20 @@ impl Tab {
                 })
                 .await;
             }
+            BrowserEvent::FileDialogOpened { picker, multiple } => {
+                self.record_file_dialog(frame, *picker, *multiple).await;
+            }
         }
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-file-dialog-opened
+    async fn record_file_dialog(&mut self, frame: FrameId, picker: u64, multiple: bool) {
+        self.record_event(TabEvent::FileDialogOpened {
+            frame,
+            picker,
+            multiple,
+        })
+        .await;
     }
 
     async fn handle_dom_content_loaded(&mut self, frame: FrameId) {

@@ -3052,6 +3052,8 @@ fn open_window(
     if !world.borrow().allows_auxiliary_navigation() {
         return None;
     }
+    // https://html.spec.whatwg.org/multipage/document-sequences.html#the-rules-for-choosing-a-navigable
+    world.borrow_mut().consume_user_activation();
     if !services.opens_window_as_tab()
         && let Some(frame) =
             World::create_auxiliary(world, plan.url.as_ref(), &target, plan.opener, true)

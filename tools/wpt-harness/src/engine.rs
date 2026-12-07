@@ -437,6 +437,7 @@ async fn open(tab: &TabHandle, run: &Run) -> Result<(), Failure> {
                 | TabEvent::Fetch { .. }
                 | TabEvent::FetchFailed
                 | TabEvent::ScriptFailed
+                | TabEvent::FileDialogOpened { .. }
                 | TabEvent::WindowOpened(..) => {}
             }
         }
