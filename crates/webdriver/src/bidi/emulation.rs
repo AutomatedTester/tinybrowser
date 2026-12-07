@@ -2,7 +2,9 @@
 
 use std::sync::Arc;
 
-use browser::{FrameId, Identity, TabHandle, UserAgent, UserContextId, ValidIdentity};
+use browser::{
+    BrowserHandle, FrameId, Identity, TabHandle, UserAgent, UserContextId, ValidIdentity,
+};
 use serde_json::{Value, json};
 
 use crate::bidi::BidiState;
@@ -115,11 +117,16 @@ async fn record_emulated_user_contexts(state: &Arc<BidiState>, user_contexts: &[
     }
 }
 
+// https://w3c.github.io/webdriver-bidi/#command-emulation-setUserAgentOverride
 fn emulated_identity(
-    base: &ValidIdentity,
+    browser: &BrowserHandle,
+    user_context: &UserContextId,
     user_agent: &UserAgent,
 ) -> Result<ValidIdentity, BidiError> {
-    let mut identity = Identity::clone(base);
+    let base = browser
+        .user_context_identity(user_context)
+        .map_err(|error| user_context_error(error, user_context))?;
+    let mut identity = Identity::clone(&base);
     identity.user_agent = user_agent.clone();
     ValidIdentity::try_from(identity).map_err(|err| BidiError::invalid_argument(err.to_string()))
 }
@@ -140,28 +147,28 @@ pub(crate) async fn set_user_agent_override(state: &Arc<BidiState>, params: &Val
     };
     match resolve_targets(state, map).await? {
         Targets::Contexts(tabs) => {
-            let identity = user_agent
-                .as_ref()
-                .map(|user_agent| emulated_identity(state.browser.identity(), user_agent))
-                .transpose()?;
+            let mut overrides = Vec::with_capacity(tabs.len());
             for tab in tabs {
-                let _ = tab.set_identity(identity.clone()).await;
+                let identity = user_agent
+                    .as_ref()
+                    .map(|user_agent| {
+                        emulated_identity(&state.browser, tab.user_context(), user_agent)
+                    })
+                    .transpose()?;
+                overrides.push((tab, identity));
+            }
+            for (tab, identity) in overrides {
+                let _ = tab.set_identity(identity).await;
             }
         }
         Targets::UserContexts(user_contexts) => {
             record_emulated_user_contexts(state, &user_contexts).await;
             let mut overrides = Vec::with_capacity(user_contexts.len());
             for user_context in user_contexts {
-                let identity = match &user_agent {
-                    Some(user_agent) => {
-                        let base = state
-                            .browser
-                            .user_context_identity(&user_context)
-                            .map_err(|error| user_context_error(error, &user_context))?;
-                        Some(emulated_identity(&base, user_agent)?)
-                    }
-                    None => None,
-                };
+                let identity = user_agent
+                    .as_ref()
+                    .map(|user_agent| emulated_identity(&state.browser, &user_context, user_agent))
+                    .transpose()?;
                 overrides.push((user_context, identity));
             }
             for (user_context, identity) in overrides {
@@ -456,4 +463,113 @@ pub(crate) async fn set_screen_orientation_override(
     }
     let _targets = resolve_targets(state, map).await?;
     Ok(json!({}))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::Future;
+    use std::io;
+    use std::pin::Pin;
+
+    use browser::{
+        Browser, BrowserOptions, IdentitySpec, ProfilePersistence, RendererCarrier, RendererLink,
+        UserContextOptions,
+    };
+    use tokio::sync::watch;
+
+    use super::*;
+
+    struct NoRenderer;
+
+    impl RendererCarrier for NoRenderer {
+        fn renderer_limit(&self) -> usize {
+            1
+        }
+
+        fn spawn(
+            &self,
+            _kill: watch::Receiver<bool>,
+        ) -> Pin<Box<dyn Future<Output = io::Result<RendererLink>> + Send + '_>> {
+            Box::pin(async { Err(io::Error::other("no renderer in this test")) })
+        }
+    }
+
+    fn custom_identity(user_agent: &str) -> ValidIdentity {
+        let mut identity = Identity::clone(
+            &ValidIdentity::try_from(IdentitySpec::Custom(
+                UserAgent::parse(user_agent).expect("user agent"),
+            ))
+            .expect("identity"),
+        );
+        identity.platform = "Context OS".to_owned();
+        identity.navigator_platform = "ContextPlatform".to_owned();
+        identity.languages = vec!["fr-CA".to_owned()];
+        ValidIdentity::try_from(identity).expect("identity")
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-emulation-setUserAgentOverride
+    #[tokio::test]
+    async fn a_user_agent_override_keeps_the_user_context_identity() {
+        let browser = Browser::new(BrowserOptions {
+            persistence: ProfilePersistence::Memory,
+            carrier: Arc::new(NoRenderer),
+            ..BrowserOptions::default()
+        })
+        .expect("test browser");
+        let handle = browser.handle();
+        let context_identity = custom_identity("context-agent/1.0");
+        let user_context = handle
+            .create_user_context_with(UserContextOptions {
+                identity: Some(context_identity.clone()),
+                time_zone: None,
+            })
+            .await
+            .expect("user context");
+        let user_agent = UserAgent::parse("override-agent/2.0").expect("user agent");
+
+        let overridden =
+            emulated_identity(handle, &user_context, &user_agent).expect("override identity");
+
+        assert_eq!(overridden.user_agent, user_agent);
+        let mut expected = Identity::clone(&context_identity);
+        expected.user_agent = user_agent.clone();
+        assert_eq!(
+            Identity::clone(&overridden),
+            expected,
+            "only the user agent string changes"
+        );
+        assert_ne!(
+            Identity::clone(&overridden).platform,
+            handle.identity().platform,
+            "the browser default identity is not the base"
+        );
+
+        let default_overridden =
+            emulated_identity(handle, &UserContextId::default_context(), &user_agent)
+                .expect("default override");
+        assert_eq!(default_overridden.platform, handle.identity().platform);
+        browser.close().await.expect("close");
+    }
+
+    #[tokio::test]
+    async fn a_user_agent_override_for_an_unknown_user_context_fails() {
+        let browser = Browser::new(BrowserOptions {
+            persistence: ProfilePersistence::Memory,
+            carrier: Arc::new(NoRenderer),
+            ..BrowserOptions::default()
+        })
+        .expect("test browser");
+        let handle = browser.handle();
+        let user_context = handle.create_user_context().await.expect("user context");
+        handle
+            .remove_user_context(&user_context)
+            .await
+            .expect("remove");
+        let user_agent = UserAgent::parse("override-agent/2.0").expect("user agent");
+
+        let error = emulated_identity(handle, &user_context, &user_agent)
+            .expect_err("removed user context");
+        assert_eq!(error.code, "no such user context");
+        browser.close().await.expect("close");
+    }
 }
