@@ -20,7 +20,8 @@ use std::task::{Context, Poll};
 
 use browser::{
     AutomationSession, BrowserHandle, BrowserLifecycleEvent, FrameId, FrameInfo, NetworkEvent,
-    NetworkRequestId, PromptEvent, TabEvent, TabHandle, TabId, UserContextId, now_millis,
+    NetworkRequestId, PromptEvent, SameDocumentKind, TabEvent, TabHandle, TabId, UserContextId,
+    now_millis,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
@@ -212,6 +213,7 @@ pub(crate) fn expand_events(events: &[String]) -> Vec<String> {
                     "browsingContext.navigationCommitted",
                     "browsingContext.userPromptOpened",
                     "browsingContext.userPromptClosed",
+                    "browsingContext.historyUpdated",
                 ] {
                     out.push(ev.to_owned());
                 }
@@ -1314,6 +1316,27 @@ async fn emit_frame_lifecycle(state: &Arc<BidiState>, info: FrameLifecycle<'_>) 
     state.emit(info.method, Some(info.tab_id), payload).await;
 }
 
+// https://w3c.github.io/webdriver-bidi/#event-browsingContext-historyUpdated
+async fn emit_history_updated(
+    state: &Arc<BidiState>,
+    tab_id: TabId,
+    frame: FrameId,
+    url: &str,
+    ts: u64,
+) {
+    state
+        .emit_with_user_context(
+            "browsingContext.historyUpdated",
+            Some(tab_id),
+            json!({
+                "context": format_context_id(tab_id, frame),
+                "timestamp": ts,
+                "url": url,
+            }),
+        )
+        .await;
+}
+
 async fn forward_nav_tab_event(
     state: &Arc<BidiState>,
     tab_id: TabId,
@@ -1334,12 +1357,22 @@ async fn forward_nav_tab_event(
             tab.document_url().await.unwrap_or_default(),
             NavStage::Committed,
         ),
-        TabEvent::SameDocumentNavigation { frame, url } => (
+        TabEvent::SameDocumentNavigation {
+            frame,
+            url,
+            kind: SameDocumentKind::Fragment,
+        } => (
             "browsingContext.fragmentNavigated",
             frame,
             url,
             NavStage::SameDocument,
         ),
+        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#update-document-for-history-step-application — HTML does not send historyUpdated for a same-document traversal, but WPT history_updated.py::test_history_back_forward, Chrome, and Firefox do.
+        TabEvent::SameDocumentNavigation {
+            frame,
+            url,
+            kind: SameDocumentKind::HistoryUpdate | SameDocumentKind::Traversal,
+        } => return emit_history_updated(state, tab_id, frame, &url, ts).await,
         TabEvent::DomContentLoaded => (
             "browsingContext.domContentLoaded",
             FrameId::MAIN,

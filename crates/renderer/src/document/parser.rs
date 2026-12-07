@@ -19,6 +19,8 @@ pub(crate) enum Drive {
 pub(crate) enum WriteError {
     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-document-write
     InvalidState,
+    // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-open-steps
+    CrossOrigin,
     Overflow,
 }
 
@@ -85,6 +87,7 @@ pub(crate) fn push_network(world: &Rc<RefCell<World>>, document: u32, text: &str
 // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-write-steps
 pub(crate) fn write(
     world: &Rc<RefCell<World>>,
+    entry: &Rc<RefCell<World>>,
     document: u32,
     text: &str,
 ) -> Result<(), WriteError> {
@@ -114,7 +117,7 @@ pub(crate) fn write(
         if suppressed {
             return Ok(());
         }
-        open(world, document)?;
+        open(world, entry, document)?;
         blocked = false;
     }
     let accepted = {
@@ -136,12 +139,21 @@ pub(crate) fn write(
 }
 
 // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-open-steps
-pub(crate) fn open(world: &Rc<RefCell<World>>, document: u32) -> Result<(), WriteError> {
+pub(crate) fn open(
+    world: &Rc<RefCell<World>>,
+    entry: &Rc<RefCell<World>>,
+    document: u32,
+) -> Result<(), WriteError> {
     {
         let world_ref = world.borrow();
+        let entry_ref = entry.borrow();
         let doc = world_ref.doc();
         if doc.state.throw_on_dynamic_markup_insertion > 0 {
             return Err(WriteError::InvalidState);
+        }
+        // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-open-steps
+        if doc.origin != entry_ref.doc().origin {
+            return Err(WriteError::CrossOrigin);
         }
         let has_parser = doc.state.html_parsers.contains_key(&document);
         // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-open-steps
@@ -178,6 +190,7 @@ pub(crate) fn open(world: &Rc<RefCell<World>>, document: u32) -> Result<(), Writ
         world
             .borrow_mut()
             .set_main_ready_state(crate::ReadyState::Loading);
+        update_url_for_open(world, entry);
     }
     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-open-steps
     world.borrow().clear_document_event_targets(document);
@@ -185,6 +198,39 @@ pub(crate) fn open(world: &Rc<RefCell<World>>, document: u32) -> Result<(), Writ
     clear_children(world, document);
     start_script_created(world, document);
     Ok(())
+}
+
+// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-open-steps
+fn update_url_for_open(world: &Rc<RefCell<World>>, entry: &Rc<RefCell<World>>) {
+    let world_ref = world.borrow();
+    if !world_ref.has_browsing_context() {
+        return;
+    }
+    let mut url = entry.borrow().doc().document_url.clone();
+    // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-open-steps
+    if !Rc::ptr_eq(world, entry) {
+        url.set_fragment(None);
+    }
+    if !world_ref.url_matches_origin(&url) {
+        return;
+    }
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#url-and-history-update-steps
+    let handling = crate::protocol::HistoryHandling::Replace;
+    let state = {
+        let mut doc = world_ref.doc_mut();
+        doc.document_url = url.clone();
+        let state = doc.history.state.clone();
+        doc.history.apply(state.clone(), handling);
+        state
+    };
+    world_ref
+        .outbox
+        .borrow_mut()
+        .push_back(crate::js::world::RealmRequest::HistoryPush {
+            url: url.into(),
+            state,
+            handling,
+        });
 }
 
 // https://html.spec.whatwg.org/multipage/parsing.html#the-end

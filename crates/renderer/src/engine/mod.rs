@@ -4168,6 +4168,94 @@ mod messaging_tests {
         );
     }
 
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#url-and-history-update-steps
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-to-a-fragment
+    // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-open-steps
+    #[test]
+    fn history_updates_carry_their_kind() {
+        let mut engine = engine();
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &mount(
+                    "https://example.test/page",
+                    "<!doctype html><iframe></iframe>",
+                ),
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        let _events = engine.take_browser_events().expect("events");
+        let child = engine
+            .frames
+            .keys()
+            .copied()
+            .find(|frame| *frame != FrameId::MAIN)
+            .expect("child frame");
+        engine
+            .eval_in(
+                FrameId::MAIN,
+                "history.pushState({}, '', '/pushed');\
+                 history.replaceState({}, '', '/replaced');\
+                 location.hash = 'frag';\
+                 document.querySelector('iframe').contentDocument.open();",
+            )
+            .expect("script");
+        let _ready = engine.drain_ready();
+        let events = engine.take_browser_events().expect("events");
+        let updates: Vec<(
+            FrameId,
+            &str,
+            crate::protocol::HistoryHandling,
+            crate::protocol::HistoryUpdateKind,
+            bool,
+        )> = events
+            .iter()
+            .filter_map(|(frame, event)| match event {
+                crate::protocol::BrowserEvent::HistoryUpdated {
+                    url,
+                    state,
+                    handling,
+                    kind,
+                } => Some((*frame, url.as_str(), *handling, *kind, state.is_some())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            updates,
+            vec![
+                (
+                    FrameId::MAIN,
+                    "https://example.test/pushed",
+                    crate::protocol::HistoryHandling::Push,
+                    crate::protocol::HistoryUpdateKind::HistoryUpdate,
+                    true,
+                ),
+                (
+                    FrameId::MAIN,
+                    "https://example.test/replaced",
+                    crate::protocol::HistoryHandling::Replace,
+                    crate::protocol::HistoryUpdateKind::HistoryUpdate,
+                    true,
+                ),
+                (
+                    FrameId::MAIN,
+                    "https://example.test/replaced#frag",
+                    crate::protocol::HistoryHandling::Push,
+                    crate::protocol::HistoryUpdateKind::Fragment,
+                    false,
+                ),
+                (
+                    child,
+                    "https://example.test/replaced",
+                    crate::protocol::HistoryHandling::Replace,
+                    crate::protocol::HistoryUpdateKind::HistoryUpdate,
+                    false,
+                ),
+            ],
+            "only the fragment navigation is a fragment kind, and document.open takes the entry URL without its fragment or fabricating a state payload"
+        );
+    }
+
     fn file_dialogs(engine: &mut Engine) -> Vec<(u64, bool)> {
         let _ready = engine.drain_ready();
         engine

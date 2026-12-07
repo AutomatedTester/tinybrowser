@@ -1091,13 +1091,29 @@ impl JsNode {
                 "document.open is not allowed on an XML document",
             ));
         }
-        crate::document::parser::open(&world, id.document).map_err(|_| {
-            throw_dom(
-                &ctx,
-                "InvalidStateError",
-                "document.open is not allowed while a custom element constructor runs",
-            )
-        })?;
+        // https://html.spec.whatwg.org/multipage/webappapis.html#entry-global-object
+        let entry = match crate::js::entry_world() {
+            Some(entry) => entry,
+            None => super::super::world(&ctx)?,
+        };
+        crate::document::parser::open(&world, &entry, id.document).map_err(
+            |error| match error {
+                crate::document::parser::WriteError::InvalidState => throw_dom(
+                    &ctx,
+                    "InvalidStateError",
+                    "document.open is not allowed while a custom element constructor runs",
+                ),
+                crate::document::parser::WriteError::CrossOrigin => throw_dom(
+                    &ctx,
+                    "SecurityError",
+                    "document.open is not allowed on a document from another origin",
+                ),
+                crate::document::parser::WriteError::Overflow => Exception::throw_range(
+                    &ctx,
+                    "document.open buffered more markup than the parser can hold",
+                ),
+            },
+        )?;
         wrap_node(&ctx, id)
     }
 
@@ -1114,16 +1130,28 @@ impl JsNode {
                 "document.write is not allowed on an XML document",
             ));
         }
-        crate::document::parser::write(&world, id.document, &html).map_err(|error| match error {
-            crate::document::parser::WriteError::InvalidState => throw_dom(
-                &ctx,
-                "InvalidStateError",
-                "document.write is not allowed from an XML document",
-            ),
-            crate::document::parser::WriteError::Overflow => Exception::throw_range(
-                &ctx,
-                "document.write buffered more markup than the parser can hold",
-            ),
+        // https://html.spec.whatwg.org/multipage/webappapis.html#entry-global-object
+        let entry = match crate::js::entry_world() {
+            Some(entry) => entry,
+            None => super::super::world(&ctx)?,
+        };
+        crate::document::parser::write(&world, &entry, id.document, &html).map_err(|error| {
+            match error {
+                crate::document::parser::WriteError::InvalidState => throw_dom(
+                    &ctx,
+                    "InvalidStateError",
+                    "document.write is not allowed from an XML document",
+                ),
+                crate::document::parser::WriteError::CrossOrigin => throw_dom(
+                    &ctx,
+                    "SecurityError",
+                    "document.write is not allowed on a document from another origin",
+                ),
+                crate::document::parser::WriteError::Overflow => Exception::throw_range(
+                    &ctx,
+                    "document.write buffered more markup than the parser can hold",
+                ),
+            }
         })
     }
 
@@ -1141,16 +1169,28 @@ impl JsNode {
                 "document.writeln is not allowed on an XML document",
             ));
         }
-        crate::document::parser::write(&world, id.document, &html).map_err(|error| match error {
-            crate::document::parser::WriteError::InvalidState => throw_dom(
-                &ctx,
-                "InvalidStateError",
-                "document.writeln is not allowed from an XML document",
-            ),
-            crate::document::parser::WriteError::Overflow => Exception::throw_range(
-                &ctx,
-                "document.write buffered more markup than the parser can hold",
-            ),
+        // https://html.spec.whatwg.org/multipage/webappapis.html#entry-global-object
+        let entry = match crate::js::entry_world() {
+            Some(entry) => entry,
+            None => super::super::world(&ctx)?,
+        };
+        crate::document::parser::write(&world, &entry, id.document, &html).map_err(|error| {
+            match error {
+                crate::document::parser::WriteError::InvalidState => throw_dom(
+                    &ctx,
+                    "InvalidStateError",
+                    "document.writeln is not allowed from an XML document",
+                ),
+                crate::document::parser::WriteError::CrossOrigin => throw_dom(
+                    &ctx,
+                    "SecurityError",
+                    "document.writeln is not allowed on a document from another origin",
+                ),
+                crate::document::parser::WriteError::Overflow => Exception::throw_range(
+                    &ctx,
+                    "document.write buffered more markup than the parser can hold",
+                ),
+            }
         })
     }
 

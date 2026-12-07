@@ -1570,6 +1570,7 @@ impl Document {
             url: url.clone(),
             state: None,
             handling,
+            kind: crate::protocol::HistoryUpdateKind::Fragment,
         }));
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#fire-a-hashchange-event
         self.tasks.push(
