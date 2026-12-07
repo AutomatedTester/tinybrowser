@@ -171,3 +171,57 @@ host.__tb_clear_handles = () => {
   const grouped = __tbGetOwnPropertyNames(host.__tb_handle_group);
   for (let index = 0; index < grouped.length; index++) delete host.__tb_handle_group[grouped[index]];
 };
+
+// https://w3c.github.io/webdriver-bidi/#serialize-as-a-remote-value — copies taken before page script runs.
+{
+  const getter = (object, name) => __tbGetOwnPropertyDescriptor(object, name).get;
+  const nextOf = iterator => __tbGetPrototypeOf(iterator).next;
+  host.__tbIntrinsics = __tbFreeze({
+    __proto__: null,
+    apply: __tbApply,
+    defineProperty: __tbDefineProperty,
+    setPrototypeOf: __tbSetPrototypeOf,
+    jsonStringify: __tbJsonStringify,
+    objectKeys: __tbObjectKeys,
+    objectIs: Object.is,
+    objectToString: Object.prototype.toString,
+    isPrototypeOf: Object.prototype.isPrototypeOf,
+    isArray: __tbIsArray,
+    isArrayBufferView: __tbIsArrayBufferView,
+    numberIsNaN: __tbNumberIsNaN,
+    String: __tbStringCtor,
+    stringToLowerCase: __tbStringToLowerCase,
+    BigInt,
+    bigIntToString: BigInt.prototype.toString,
+    Date,
+    dateToISOString: Date.prototype.toISOString,
+    RegExp,
+    regExpSource: getter(RegExp.prototype, 'source'),
+    regExpFlags: getter(RegExp.prototype, 'flags'),
+    Map: __tbMapConstructor,
+    mapGet: __tbMapGet,
+    mapSet: __tbMapSet,
+    mapEntries: __tbMapEntries,
+    mapIteratorNext: __tbMapNext,
+    Set: __tbSetConstructor,
+    setAdd: __tbSetAdd,
+    setValues: Set.prototype.values,
+    setIteratorNext: nextOf(new Set().values()),
+    WeakMap,
+    weakMapGet: WeakMap.prototype.get,
+    weakMapSet: WeakMap.prototype.set,
+    promiseThen: Promise.prototype.then,
+    prototypes: __tbFreeze({
+      __proto__: null,
+      ArrayBuffer: ArrayBuffer.prototype,
+      Date: Date.prototype,
+      Error: Error.prototype,
+      Map: Map.prototype,
+      Promise: Promise.prototype,
+      RegExp: RegExp.prototype,
+      Set: Set.prototype,
+      WeakMap: WeakMap.prototype,
+      WeakSet: WeakSet.prototype,
+    }),
+  });
+}

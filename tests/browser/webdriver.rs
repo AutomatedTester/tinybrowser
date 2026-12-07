@@ -1341,6 +1341,7 @@ struct Bidi {
     socket: BidiSocket,
     next_id: u64,
     received: Vec<(String, Value)>,
+    replies: Vec<Value>,
 }
 
 impl Bidi {
@@ -1361,11 +1362,17 @@ impl Bidi {
             socket,
             next_id: 1,
             received: Vec::new(),
+            replies: Vec::new(),
         }
     }
 
     async fn call(&mut self, method: &str, params: Value) -> Value {
-        use futures_util::{SinkExt as _, StreamExt as _};
+        let id = self.send(method, params).await;
+        self.reply(id).await
+    }
+
+    async fn send(&mut self, method: &str, params: Value) -> u64 {
+        use futures_util::SinkExt as _;
         let id = self.next_id;
         self.next_id += 1;
         let payload = json!({"id": id, "method": method, "params": params}).to_string();
@@ -1373,6 +1380,18 @@ impl Bidi {
             .send(tokio_tungstenite::tungstenite::Message::text(payload))
             .await
             .expect("send");
+        id
+    }
+
+    async fn reply(&mut self, id: u64) -> Value {
+        use futures_util::StreamExt as _;
+        if let Some(index) = self
+            .replies
+            .iter()
+            .position(|reply| reply["id"] == json!(id))
+        {
+            return self.replies.remove(index);
+        }
         loop {
             let message = self.socket.next().await.expect("reply").expect("frame");
             let tokio_tungstenite::tungstenite::Message::Text(text) = message else {
@@ -1385,6 +1404,8 @@ impl Bidi {
             if let Some(method) = reply["method"].as_str() {
                 self.received
                     .push((method.to_owned(), reply["params"].clone()));
+            } else if reply.get("id").is_some() {
+                self.replies.push(reply);
             }
         }
     }
@@ -1570,6 +1591,150 @@ fn bidi_runtime() -> tokio::runtime::Runtime {
         .enable_all()
         .build()
         .expect("runtime")
+}
+
+// https://w3c.github.io/webdriver-bidi/#serialize-as-a-remote-value
+// https://w3c.github.io/webdriver-bidi/#command-script-evaluate
+#[test]
+fn bidi_script_results_ignore_page_patched_globals() {
+    let page = "data:text/html,<p>patched</p><script>\
+        JSON.stringify=()=>'\"x\"';\
+        Array.prototype.map=function(){return ['polluted']};\
+        Array.prototype.push=function(){return 0};\
+        Array.from=()=>['polluted'];\
+        Object.keys=()=>[];\
+        Object.create=()=>({});\
+        Object.prototype.toJSON=function(){return 'x'};\
+        Promise.prototype.then=function(){};\
+        </script>";
+    let (addr, _fixture) = start(Vec::new());
+    bidi_runtime().block_on(async {
+        let mut bidi = Bidi::connect(&addr).await;
+        let context = bidi.context().await;
+        bidi.navigate(&context, page).await;
+        let target = json!({"context": context});
+        let evaluate = |expression: &str, await_promise: bool| {
+            json!({"expression": expression, "target": target, "awaitPromise": await_promise})
+        };
+
+        let array = bidi.ok("script.evaluate", evaluate("[1, 2]", false)).await;
+        assert_eq!(
+            array["result"],
+            json!({"type": "array", "value": [
+                {"type": "number", "value": 1},
+                {"type": "number", "value": 2},
+            ]}),
+            "{array}"
+        );
+        let object = bidi.ok("script.evaluate", evaluate("({a: 1})", false)).await;
+        assert_eq!(
+            object["result"],
+            json!({"type": "object", "value": [["a", {"type": "number", "value": 1}]]}),
+            "{object}"
+        );
+        let map = bidi
+            .ok("script.evaluate", evaluate("new Map([['k', [3]]])", false))
+            .await;
+        assert_eq!(
+            map["result"],
+            json!({"type": "map", "value": [
+                ["k", {"type": "array", "value": [{"type": "number", "value": 3}]}],
+            ]}),
+            "{map}"
+        );
+        let awaited = bidi
+            .ok(
+                "script.evaluate",
+                evaluate("new Promise(resolve => resolve(5))", true),
+            )
+            .await;
+        assert_eq!(
+            awaited["result"],
+            json!({"type": "number", "value": 5}),
+            "{awaited}"
+        );
+        let called = bidi
+            .ok(
+                "script.callFunction",
+                json!({
+                    "functionDeclaration": "(items, extra) => items.length + extra.b",
+                    "arguments": [
+                        {"type": "array", "value": [{"type": "number", "value": 1}]},
+                        {"type": "object", "value": [["b", {"type": "number", "value": 1}]]},
+                    ],
+                    "target": target,
+                    "awaitPromise": false,
+                }),
+            )
+            .await;
+        assert_eq!(
+            called["result"],
+            json!({"type": "number", "value": 2}),
+            "{called}"
+        );
+    });
+}
+
+// https://w3c.github.io/webdriver-bidi/#serialize-as-a-remote-value
+// https://w3c.github.io/webdriver-bidi/#command-script-evaluate
+#[test]
+fn bidi_an_awaited_result_that_cannot_be_serialized_returns_an_exception() {
+    let (addr, _fixture) = start(Vec::new());
+    bidi_runtime().block_on(async {
+        let mut bidi = Bidi::connect(&addr).await;
+        let context = bidi.context().await;
+        bidi.navigate(&context, "data:text/html,<p>throwing</p>")
+            .await;
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            bidi.ok(
+                "script.evaluate",
+                json!({
+                    "expression": "new Promise(resolve => setTimeout(() => resolve({ get a() { throw new Error('get'); } }), 100))",
+                    "target": {"context": context},
+                    "awaitPromise": true,
+                    "serializationOptions": {"maxObjectDepth": 1},
+                }),
+            ),
+        )
+        .await
+        .expect("a result that cannot be serialized settles the call");
+        assert_eq!(result["type"], json!("exception"), "{result}");
+        assert_eq!(
+            result["exceptionDetails"]["text"],
+            json!("Error: get"),
+            "{result}"
+        );
+    });
+}
+
+// https://w3c.github.io/webdriver-bidi/#command-script-evaluate
+// https://w3c.github.io/webdriver-bidi/#event-script-realmDestroyed
+#[test]
+fn bidi_an_awaited_script_call_fails_when_its_document_is_replaced() {
+    let (addr, _fixture) = start(Vec::new());
+    bidi_runtime().block_on(async {
+        let mut bidi = Bidi::connect(&addr).await;
+        let context = bidi.context().await;
+        bidi.navigate(&context, "data:text/html,<p>first</p>").await;
+        let pending = bidi
+            .send(
+                "script.evaluate",
+                json!({
+                    "expression": "new Promise(() => {})",
+                    "target": {"context": context},
+                    "awaitPromise": true,
+                }),
+            )
+            .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        bidi.navigate(&context, "data:text/html,<p>second</p>")
+            .await;
+        let reply = tokio::time::timeout(Duration::from_secs(5), bidi.reply(pending))
+            .await
+            .expect("the awaited call ends with its document");
+        assert_eq!(reply["error"], json!("unknown error"), "{reply}");
+    });
 }
 
 // https://w3c.github.io/webdriver-bidi/#command-emulation-setTimezoneOverride

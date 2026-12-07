@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use browser::{FrameId, SerializedOrigin, TabHandle, TabId, UserContextId};
 use serde_json::{Value, json};
+use tokio::sync::oneshot;
 
 use crate::bidi::BidiState;
 use crate::bidi::protocol::event_message;
@@ -37,6 +38,9 @@ pub(crate) struct RealmTarget {
 pub(crate) struct RealmRegistry {
     next: u64,
     documents: HashMap<(TabId, FrameId), DocumentRealms>,
+    // https://w3c.github.io/webdriver-bidi/#command-script-evaluate
+    // https://w3c.github.io/webdriver-bidi/#event-script-realmDestroyed
+    awaiting: HashMap<String, Vec<(u64, oneshot::Sender<()>)>>,
 }
 
 impl RealmRegistry {
@@ -107,10 +111,38 @@ impl RealmRegistry {
         })
     }
 
+    // https://w3c.github.io/webdriver-bidi/#event-script-realmDestroyed
+    pub(crate) fn watch(&mut self, realm: &str, call: u64) -> Option<oneshot::Receiver<()>> {
+        self.resolve(realm)?;
+        let (sender, receiver) = oneshot::channel();
+        self.awaiting
+            .entry(realm.to_owned())
+            .or_default()
+            .push((call, sender));
+        Some(receiver)
+    }
+
+    pub(crate) fn unwatch(&mut self, realm: &str, call: u64) {
+        if let Some(calls) = self.awaiting.get_mut(realm) {
+            calls.retain(|(id, _)| *id != call);
+            if calls.is_empty() {
+                self.awaiting.remove(realm);
+            }
+        }
+    }
+
+    fn forget(&mut self, doc: &DocumentRealms) -> Vec<String> {
+        let ids: Vec<String> = doc.ids().cloned().collect();
+        for id in &ids {
+            self.awaiting.remove(id);
+        }
+        ids
+    }
+
     pub(crate) fn remove_frame(&mut self, tab: TabId, frame: FrameId) -> Vec<String> {
         self.documents
             .remove(&(tab, frame))
-            .map_or_else(Vec::new, |doc| doc.ids().cloned().collect())
+            .map_or_else(Vec::new, |doc| self.forget(&doc))
     }
 
     pub(crate) fn remove_tab(&mut self, tab: TabId) -> Vec<String> {
@@ -124,7 +156,7 @@ impl RealmRegistry {
         let mut out = Vec::new();
         for key in keys {
             if let Some(doc) = self.documents.remove(&key) {
-                out.extend(doc.ids().cloned());
+                out.extend(self.forget(&doc));
             }
         }
         out
@@ -414,5 +446,38 @@ mod tests {
         let other = reg.window(TabId::new(4), FrameId::MAIN).0;
         assert_eq!(reg.remove_tab(tab), vec![child, top]);
         assert!(reg.resolve(&other).is_some());
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-script-evaluate
+    // https://w3c.github.io/webdriver-bidi/#event-script-realmDestroyed
+    #[test]
+    fn awaited_calls_end_when_their_realm_is_destroyed() {
+        let tab = TabId::new(7);
+        let child = FrameId::new(3);
+        let mut reg = RealmRegistry::default();
+        let (top, _) = reg.window(tab, FrameId::MAIN);
+        let (sandbox, _) = reg.sandbox(tab, child, "box");
+        let mut top_call = reg.watch(&top, 1).expect("live realm");
+        let mut finished = reg.watch(&top, 2).expect("live realm");
+        let mut sandbox_call = reg.watch(&sandbox, 3).expect("live realm");
+        assert!(reg.watch("realm-unknown", 4).is_none());
+
+        reg.unwatch(&top, 2);
+        assert!(finished.try_recv().is_err());
+        reg.remove_frame(tab, child);
+        assert!(matches!(
+            sandbox_call.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        ));
+        assert!(matches!(
+            top_call.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        reg.remove_tab(tab);
+        assert!(matches!(
+            top_call.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        ));
+        assert!(reg.watch(&top, 5).is_none());
     }
 }

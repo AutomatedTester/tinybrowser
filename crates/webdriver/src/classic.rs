@@ -949,7 +949,7 @@ async fn wait_for_async(
         .run_until_js_true(browser::RunUntilJsTrueOptions {
             frame: snapshot.frame,
             source: browser::ScriptSource::Browser(&done_expr),
-            timeout: script_timeout,
+            timeout: Some(script_timeout),
         })
         .await;
     match settled {
