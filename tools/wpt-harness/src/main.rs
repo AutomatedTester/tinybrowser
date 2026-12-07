@@ -314,6 +314,12 @@ fn run_pending(
                 let Some(index) = monitor.expired() else {
                     continue;
                 };
+                if index == watchdog::CLOSING {
+                    eprintln!(
+                        "wpt-harness: teardown stopped returning; exiting for the driver to resume"
+                    );
+                    std::process::exit(3);
+                }
                 let case = &cases[index];
                 let outcome = interrupted(case, journal::Stale::TimedOut);
                 if let Some(journal) = journal {
@@ -403,7 +409,10 @@ impl Worker<'_> {
                 break;
             }
         }
+        // https://web-platform-tests.org/running-tests/from-local-system.html — the last file is done, but a session that cannot tear down would still hold the worker: the slot keeps the monitor able to cut it.
+        self.watchdog.enter_close(slot, engine::CLOSE_TIMEOUT * 3);
         session.close();
+        self.watchdog.leave(slot);
     }
 }
 

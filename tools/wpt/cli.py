@@ -1440,11 +1440,31 @@ def run_harness_windows(
                 str(size),
             ],
             journal,
+            window_timeout(size),
         )
         if code != 0:
             return code
         position += size
     return 0
+
+
+# https://web-platform-tests.org/running-tests/from-local-system.html — the harness watchdog's grace after a file's budget, the point where it stops waiting for a turn that will not return. The Rust runner owns the value; the driver copies it because it budgets a whole window in seconds and cannot ask a stopped process.
+WATCHDOG_GRACE = 30
+
+WINDOW_SLACK = 120
+
+
+def window_timeout(files: int) -> float:
+    """Wall clock a window can need with every file inside its own budget.
+
+    A healthy file ends within its budget plus `EXTRA_TIMEOUT`. At most one
+    file's turn stops returning before the harness exits for the driver to
+    resume, and only that file reaches the watchdog grace. A window past this
+    sum has stopped making progress even if its watchdog is stuck, and the
+    journal says which files finished, so cutting it is safe.
+    """
+    longest = max(DEFAULT_TIMEOUT, LONG_TIMEOUT) + EXTRA_TIMEOUT
+    return files * longest + WATCHDOG_GRACE + WINDOW_SLACK
 
 
 def harness_argv_window(argv: list[str]) -> tuple[int, int | None, list[str]]:
@@ -1503,7 +1523,12 @@ def harness_selection_count(
 
 
 def run_harness_supervised(
-    binary: Path, wpt: Path, policy: list[str], argv: list[str], journal: Path
+    binary: Path,
+    wpt: Path,
+    policy: list[str],
+    argv: list[str],
+    journal: Path,
+    timeout: float,
 ) -> int:
     """Runs the harness until every selected file has a verdict.
 
@@ -1536,7 +1561,12 @@ def run_harness_supervised(
         ]
         eprint("wpt: " + " ".join(command))
         try:
-            code = subprocess.run(command, cwd=str(ROOT), check=False).returncode
+            code = subprocess.run(
+                command, cwd=str(ROOT), check=False, timeout=timeout
+            ).returncode
+        except subprocess.TimeoutExpired:
+            # https://web-platform-tests.org/running-tests/from-local-system.html — a process past its whole window is cut the way the harness watchdog cuts a file, and the journal decides what it finished.
+            code = 3
         except OSError as error:
             return die("run in-process", f"cannot run {binary}: {error}")
         if code == 0:

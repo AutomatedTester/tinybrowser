@@ -45,6 +45,9 @@ const IDLE_POLL: Duration = Duration::from_micros(200);
 
 const MAX_SLEEP: Duration = Duration::from_millis(50);
 
+// https://docs.rs/tokio/latest/tokio/runtime/struct.Runtime.html#method.shutdown_timeout — a session owns an OS thread, a renderer carrier, and a blocking pool; teardown bounds each phase so one abandoned task cannot outlive the worker. The browser bounds its own close below this, so this is the last resort and the pool's shutdown gets the same bound.
+pub const CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
+
 pub use wpt_report::Status;
 
 #[derive(Clone, Debug)]
@@ -185,7 +188,11 @@ impl Session {
             manual: _,
         } = engine;
         let _entered = local.enter();
-        let _ = runtime.block_on(local.run_until(browser.close()));
+        runtime.block_on(local.run_until(async {
+            let _ = tokio::time::timeout(CLOSE_TIMEOUT, browser.close()).await;
+        }));
+        // https://docs.rs/tokio/latest/tokio/runtime/struct.Runtime.html#method.shutdown_timeout — a wptserve handler or a body read that never returns only owns a blocking thread; teardown must not wait for the pool's own shutdown.
+        runtime.shutdown_timeout(CLOSE_TIMEOUT);
     }
 }
 
