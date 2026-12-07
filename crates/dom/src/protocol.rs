@@ -481,6 +481,8 @@ pub struct Emulation {
     pub screen_orientation: Option<ScreenOrientation>,
     // https://w3c.github.io/webdriver-bidi/#update-emulated-forced-colors-theme
     pub forced_colors: Option<ForcedColorsTheme>,
+    // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-csp-is-bypassed
+    pub bypass_csp: bool,
 }
 
 // https://w3c.github.io/webdriver-bidi/#geolocation-override
@@ -651,6 +653,14 @@ pub struct PolicyContainer {
     pub cross_origin_isolated: bool,
     // https://wicg.github.io/private-network-access/#ip-address-space
     pub address_space: net::AddressSpace,
+}
+
+impl PolicyContainer {
+    // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-csp-is-bypassed
+    pub fn bypass_csp(&mut self) {
+        self.csp = crate::csp::List::empty();
+        self.sandbox = SandboxFlags::empty();
+    }
 }
 
 // https://drafts.csswg.org/cssom-view/#dom-window-devicepixelratio
@@ -917,6 +927,22 @@ impl ResponseHead {
             bindings: Vec::new(),
             source: ResponseSource::Local { inherited },
         }
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-csp-is-bypassed
+    pub fn bypass_csp(&mut self) {
+        match &mut self.source {
+            ResponseSource::Http(head) => head.policy.bypass_csp(),
+            ResponseSource::Local {
+                inherited: Some(policy),
+            } => policy.bypass_csp(),
+            ResponseSource::Local { inherited: None } => {}
+        }
+    }
+
+    #[must_use]
+    pub fn has_csp(&self) -> bool {
+        !self.source.policy().csp.is_empty() || !self.source.policy().sandbox.is_empty()
     }
 }
 

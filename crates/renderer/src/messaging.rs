@@ -1,6 +1,6 @@
 // https://html.spec.whatwg.org/multipage/web-messaging.html#window-post-message-steps
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::dom::tree::NodeId;
@@ -126,6 +126,8 @@ pub(crate) struct FrameTree {
     popup_sandbox: HashMap<FrameId, SandboxFlags>,
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#resetBCName
     main_auxiliary_with_opener: bool,
+    // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-csp-is-bypassed
+    bypass_csp: HashSet<FrameId>,
 }
 
 impl FrameTree {
@@ -184,6 +186,19 @@ impl FrameTree {
             self.popup_sandbox.remove(&frame);
         } else {
             self.popup_sandbox.insert(frame, sandbox);
+        }
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-csp-is-bypassed
+    pub(crate) fn bypass_csp(&self, frame: FrameId) -> bool {
+        self.bypass_csp.contains(&self.top_level(frame))
+    }
+
+    pub(crate) fn set_bypass_csp(&mut self, top_level: FrameId, bypass: bool) {
+        if bypass {
+            self.bypass_csp.insert(top_level);
+        } else {
+            self.bypass_csp.remove(&top_level);
         }
     }
 
@@ -256,6 +271,7 @@ impl FrameTree {
         self.children.remove(&child);
         self.names.remove(&child);
         self.popup_sandbox.remove(&child);
+        self.bypass_csp.remove(&child);
         Some(origin)
     }
 
@@ -910,6 +926,42 @@ mod tests {
         assert!(!tree.reset_name_on_cross_origin_navigation(FrameId::new(1), false));
         tree.set_name(FrameId::new(1), String::new());
         assert!(!tree.reset_name_on_cross_origin_navigation(FrameId::new(1), false));
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-csp-is-bypassed
+    #[test]
+    fn a_child_frame_reads_its_top_level_bypass_csp_value() {
+        let mut tree = FrameTree::default();
+        let child = FrameId::new(3);
+        let popup = FrameId::new(9);
+        tree.add_container(
+            FrameId::MAIN,
+            child,
+            NodeId {
+                document: 0,
+                node: blitz_traits::node_id::NodeId::default(),
+            },
+            None,
+        );
+        tree.add_auxiliary(FrameId::MAIN, popup, true, SandboxFlags::empty());
+        tree.set_bypass_csp(FrameId::MAIN, true);
+        assert!(tree.bypass_csp(child));
+        assert!(
+            !tree.bypass_csp(popup),
+            "an auxiliary context is its own top-level traversable"
+        );
+        tree.set_bypass_csp(popup, true);
+        assert!(tree.bypass_csp(popup));
+        assert!(
+            tree.bypass_csp(child),
+            "a child frame keeps reading its own top-level traversable"
+        );
+        tree.set_bypass_csp(FrameId::MAIN, false);
+        assert!(!tree.bypass_csp(child));
+        assert!(
+            tree.bypass_csp(popup),
+            "clearing the opener leaves the popup's value alone"
+        );
     }
 
     #[test]

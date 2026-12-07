@@ -4,11 +4,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use browser::{
-    FrameId, FrameInfo, GotoOutcome, RemoteValue, ScreenshotClip, ScreenshotFormat,
-    ScreenshotRequest, TabError, TabEvent, TabHandle, TabId, UserContextId,
+    EmulationUpdate, FrameId, FrameInfo, GotoOutcome, RemoteValue, ScreenshotClip,
+    ScreenshotFormat, ScreenshotRequest, TabError, TabEvent, TabHandle, TabId, UserContextId,
 };
 use serde_json::{Map, Value, json};
 
+use crate::bidi::emulation::{Configuration, resolve_configuration_targets, store_configuration};
 use crate::bidi::protocol::{
     BidiError, BidiResult, optional_bool, optional_str, require_object, require_str, runtime_js,
 };
@@ -1197,23 +1198,22 @@ pub(crate) async fn handle_user_prompt(state: &Arc<BidiState>, params: &Value) -
 // https://w3c.github.io/webdriver-bidi/#command-browsingContext-setBypassCSP
 pub(crate) async fn set_bypass_csp(state: &Arc<BidiState>, params: &Value) -> BidiResult {
     let map = require_object(params, "params")?;
-    match map.get("bypass") {
-        Some(Value::Bool(_) | Value::Null) => {}
+    // https://w3c.github.io/webdriver-bidi/#webdriver-configuration-unset
+    let bypass = match map.get("bypass") {
+        Some(Value::Bool(true)) => Some(true),
+        Some(Value::Null) => None,
         _ => {
-            return Err(BidiError::invalid_argument(
-                "bypass must be a boolean or null",
-            ));
+            return Err(BidiError::invalid_argument("bypass must be true or null"));
         }
-    }
-    if let Some(ctxs) = map.get("contexts").and_then(Value::as_array) {
-        for item in ctxs {
-            let Some(raw) = item.as_str() else {
-                return Err(BidiError::invalid_argument("context must be a string"));
-            };
-            let _ = resolve_context(state, raw).await?;
-        }
-    }
-    Ok(json!({}))
+    };
+    // https://w3c.github.io/webdriver-bidi/#store-webdriver-configuration
+    let targets = resolve_configuration_targets(state, map).await?;
+    store_configuration(
+        state,
+        targets,
+        Configuration::Emulation(EmulationUpdate::BypassCsp(bypass)),
+    )
+    .await
 }
 
 #[cfg(test)]
