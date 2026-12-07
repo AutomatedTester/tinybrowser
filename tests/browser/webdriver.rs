@@ -1202,9 +1202,145 @@ fn bidi_navigate_to_a_fragment_completes_for_every_wait_and_frame() {
     });
 }
 
+// https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationStarted
+#[test]
+fn bidi_a_page_navigation_is_reported_once() {
+    let server = TestServer::start(
+        vec![
+            ("/", ok("text/html", b"<!doctype html><p>a</p>")),
+            ("/b", ok("text/html", b"<!doctype html><p>b</p>")),
+        ],
+        None,
+    );
+    let origin = format!("http://{}", server.address());
+    let (addr, _fixture) = start(Vec::new());
+    bidi_runtime().block_on(async {
+        let mut bidi = Bidi::connect(&addr).await;
+        let main = bidi.context().await;
+        bidi.navigate(&main, &format!("{origin}/")).await;
+        bidi.subscribe(&["browsingContext.navigationStarted"]).await;
+        bidi.ok(
+            "script.evaluate",
+            json!({
+                "expression": "setTimeout(() => { location.href = '/b'; }, 100)",
+                "target": {"context": main},
+                "awaitPromise": false,
+                "resultOwnership": "none",
+            }),
+        )
+        .await;
+        bidi.wait_for_value(&main, "location.pathname", "/b").await;
+        let started = bidi
+            .events(
+                &["browsingContext.navigationStarted"],
+                Duration::from_secs(1),
+            )
+            .await;
+        assert_eq!(started.len(), 1, "{started:?}");
+        assert_eq!(
+            started[0].1["url"],
+            json!(format!("{origin}/b")),
+            "{started:?}"
+        );
+    });
+}
+
+// https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationStarted
+#[test]
+fn bidi_a_second_navigation_to_the_same_url_starts_again() {
+    let server = TestServer::start(
+        vec![
+            ("/", ok("text/html", b"<!doctype html><p>a</p>")),
+            ("/b", ok("text/html", b"<!doctype html><p>b</p>")),
+        ],
+        None,
+    );
+    let origin = format!("http://{}", server.address());
+    let (addr, _fixture) = start(Vec::new());
+    bidi_runtime().block_on(async {
+        let mut bidi = Bidi::connect(&addr).await;
+        let main = bidi.context().await;
+        bidi.navigate(&main, &format!("{origin}/")).await;
+        bidi.subscribe(&["browsingContext.navigationStarted"]).await;
+        bidi.navigate(&main, &format!("{origin}/b")).await;
+        bidi.navigate(&main, &format!("{origin}/b")).await;
+        let started = bidi
+            .events(
+                &["browsingContext.navigationStarted"],
+                Duration::from_secs(1),
+            )
+            .await;
+        assert_eq!(started.len(), 2, "{started:?}");
+        assert_eq!(
+            started[0].1["url"],
+            json!(format!("{origin}/b")),
+            "{started:?}"
+        );
+        assert_eq!(
+            started[1].1["url"],
+            json!(format!("{origin}/b")),
+            "{started:?}"
+        );
+        assert_ne!(
+            started[0].1["navigation"], started[1].1["navigation"],
+            "{started:?}"
+        );
+    });
+}
+
+// https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationAborted
+// https://w3c.github.io/webdriver-bidi/#command-browsingContext-navigate
+#[test]
+fn bidi_a_navigation_aborted_after_commit_returns_the_aborted_url() {
+    let page = b"<!doctype html><script>setTimeout(() => { location.href = '/fast'; }, 300)</script><img src=/held>";
+    let server = TestServer::start(
+        vec![
+            ("/", ok("text/html", page)),
+            ("/fast", ok("text/html", b"<!doctype html><p>fast</p>")),
+            ("/held", ok("image/png", b"held")),
+        ],
+        Some("/held"),
+    );
+    let origin = format!("http://{}", server.address());
+    let (addr, _fixture) = start(Vec::new());
+    bidi_runtime().block_on(async {
+        let mut bidi = Bidi::connect(&addr).await;
+        let main = bidi.context().await;
+        bidi.subscribe(&[
+            "browsingContext.navigationAborted",
+            "browsingContext.navigationFailed",
+        ])
+        .await;
+        let reply = tokio::time::timeout(
+            Duration::from_secs(10),
+            bidi.ok(
+                "browsingContext.navigate",
+                json!({"context": main, "url": format!("{origin}/"), "wait": "complete"}),
+            ),
+        )
+        .await
+        .expect("an aborted navigation must end the wait");
+        assert_eq!(reply["url"], json!(format!("{origin}/")), "{reply}");
+        let ended = bidi
+            .events(
+                &[
+                    "browsingContext.navigationAborted",
+                    "browsingContext.navigationFailed",
+                ],
+                Duration::from_secs(1),
+            )
+            .await;
+        assert_eq!(ended.len(), 1, "{ended:?}");
+        assert_eq!(ended[0].0, "browsingContext.navigationAborted", "{ended:?}");
+        assert_eq!(ended[0].1["url"], json!(format!("{origin}/")), "{ended:?}");
+    });
+    server.release();
+}
+
 struct Bidi {
     socket: BidiSocket,
     next_id: u64,
+    received: Vec<(String, Value)>,
 }
 
 impl Bidi {
@@ -1221,13 +1357,55 @@ impl Bidi {
         let (socket, _response) = tokio_tungstenite::connect_async(url)
             .await
             .expect("bidi websocket");
-        Self { socket, next_id: 1 }
+        Self {
+            socket,
+            next_id: 1,
+            received: Vec::new(),
+        }
+    }
+
+    async fn call(&mut self, method: &str, params: Value) -> Value {
+        use futures_util::{SinkExt as _, StreamExt as _};
+        let id = self.next_id;
+        self.next_id += 1;
+        let payload = json!({"id": id, "method": method, "params": params}).to_string();
+        self.socket
+            .send(tokio_tungstenite::tungstenite::Message::text(payload))
+            .await
+            .expect("send");
+        loop {
+            let message = self.socket.next().await.expect("reply").expect("frame");
+            let tokio_tungstenite::tungstenite::Message::Text(text) = message else {
+                continue;
+            };
+            let reply: Value = serde_json::from_str(&text).expect("bidi reply json");
+            if reply["id"] == json!(id) {
+                return reply;
+            }
+            if let Some(method) = reply["method"].as_str() {
+                self.received
+                    .push((method.to_owned(), reply["params"].clone()));
+            }
+        }
     }
 
     async fn ok(&mut self, method: &str, params: Value) -> Value {
-        let reply = bidi_call(&mut self.socket, &mut self.next_id, method, params).await;
+        let reply = self.call(method, params).await;
         assert!(reply.get("error").is_none(), "{method}: {reply}");
         reply["result"].clone()
+    }
+
+    async fn context(&mut self) -> String {
+        let tree = self.ok("browsingContext.getTree", json!({})).await;
+        tree["contexts"][0]["context"]
+            .as_str()
+            .expect("main context")
+            .to_owned()
+    }
+
+    async fn subscribe(&mut self, methods: &[&str]) {
+        self.ok("session.subscribe", json!({"events": methods}))
+            .await;
     }
 
     async fn user_context(&mut self) -> String {
@@ -1243,6 +1421,31 @@ impl Bidi {
             json!({"context": context, "url": url, "wait": "complete"}),
         )
         .await;
+    }
+
+    async fn events(&mut self, methods: &[&str], quiet: Duration) -> Vec<(String, Value)> {
+        use futures_util::StreamExt as _;
+        let mut events: Vec<(String, Value)> = std::mem::take(&mut self.received)
+            .into_iter()
+            .filter(|(method, _)| methods.contains(&method.as_str()))
+            .collect();
+        loop {
+            match tokio::time::timeout(quiet, self.socket.next()).await {
+                Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text)))) => {
+                    let value: Value = serde_json::from_str(&text).expect("bidi message json");
+                    let Some(method) = value["method"].as_str() else {
+                        continue;
+                    };
+                    if methods.contains(&method) {
+                        events.push((method.to_owned(), value["params"].clone()));
+                    }
+                }
+                Ok(Some(Ok(_))) => {}
+                Ok(Some(Err(error))) => panic!("bidi socket failed: {error}"),
+                Ok(None) | Err(_) => break,
+            }
+        }
+        events
     }
 
     async fn child_context(&mut self, root: &str) -> String {
