@@ -67,7 +67,7 @@ impl<T> Scoped<T> {
 }
 
 // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-media-feature-value
-pub type MediaFeatures = BTreeMap<String, Option<renderer::MediaFeatureValue>>;
+pub type MediaFeatures = BTreeMap<renderer::MediaFeature, renderer::MediaFeatureValue>;
 
 // https://w3c.github.io/webdriver-bidi/#module-emulation
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -85,7 +85,7 @@ pub enum EmulationUpdate {
     // https://w3c.github.io/webdriver-bidi/#command-emulation-setMediaFeaturesOverride
     MediaFeatures(Option<MediaFeatures>),
     // https://w3c.github.io/webdriver-bidi/#command-emulation-setTouchOverride
-    MaxTouchPoints(Option<u64>),
+    MaxTouchPoints(Option<u32>),
 }
 
 // https://w3c.github.io/webdriver-bidi/#webdriver-configuration
@@ -106,7 +106,7 @@ pub struct EmulationConfig {
     // https://w3c.github.io/webdriver-bidi/#media-features-override-configuration
     media_features: Scoped<MediaFeatures>,
     // https://w3c.github.io/webdriver-bidi/#session-emulated-maxtouchpoints
-    max_touch_points: Scoped<u64>,
+    max_touch_points: Scoped<u32>,
 }
 
 impl EmulationConfig {
@@ -151,17 +151,6 @@ impl EmulationConfig {
             .resolve(tab, user_context)
             .copied()
             .unwrap_or(false);
-        // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-media-feature-value
-        let media_features = self
-            .media_features
-            .resolve(tab, user_context)
-            .map(|features| {
-                features
-                    .iter()
-                    .filter_map(|(name, value)| Some((name.clone(), value.clone()?)))
-                    .collect()
-            })
-            .unwrap_or_default();
         renderer::Emulation {
             scripting_disabled,
             geolocation: self.geolocation.resolve(tab, user_context).cloned(),
@@ -172,7 +161,11 @@ impl EmulationConfig {
                 .resolve(tab, user_context)
                 .copied()
                 .unwrap_or(false),
-            media_features,
+            media_features: self
+                .media_features
+                .resolve(tab, user_context)
+                .cloned()
+                .unwrap_or_default(),
             max_touch_points: self.max_touch_points.resolve(tab, user_context).copied(),
         }
     }
@@ -215,6 +208,8 @@ mod tests {
     use super::{EmulationConfig, EmulationUpdate, Scoped, Target};
     use crate::actor::TabId;
     use crate::context::UserContextId;
+    use crate::{MediaFeature, MediaFeatureValue, MediaKeyword};
+    use std::collections::BTreeMap;
 
     fn context_id(name: &str) -> UserContextId {
         UserContextId::parse(name).expect("user context")
@@ -359,5 +354,109 @@ mod tests {
         config.forget_tab(tab);
         config.forget_user_context(&user_context);
         assert_eq!(config.locale(Some(tab), &user_context), None);
+    }
+
+    fn keyword(value: MediaKeyword) -> MediaFeatureValue {
+        MediaFeatureValue::Keyword(value)
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-media-feature-value
+    #[test]
+    fn media_features_shadow_lower_scopes_as_a_whole_map() {
+        let tab = TabId::new(1);
+        let user_context = context_id("work");
+        let mut config = EmulationConfig::default();
+        config.store(
+            Target::Global,
+            EmulationUpdate::MediaFeatures(Some(BTreeMap::from([
+                (MediaFeature::Color, MediaFeatureValue::Integer(8)),
+                (MediaFeature::Monochrome, MediaFeatureValue::Integer(1)),
+            ]))),
+        );
+        config.store(
+            Target::UserContext(user_context.clone()),
+            EmulationUpdate::MediaFeatures(Some(BTreeMap::from([(
+                MediaFeature::Hover,
+                keyword(MediaKeyword::None),
+            )]))),
+        );
+        config.store(
+            Target::Tab(tab),
+            EmulationUpdate::MediaFeatures(Some(BTreeMap::from([(
+                MediaFeature::Color,
+                MediaFeatureValue::Integer(4),
+            )]))),
+        );
+        let resolved = config.resolve(Some(tab), &user_context);
+        assert_eq!(
+            resolved.media_features,
+            BTreeMap::from([(MediaFeature::Color, MediaFeatureValue::Integer(4))]),
+            "the most specific map wins as a whole"
+        );
+
+        config.store(
+            Target::Tab(tab),
+            EmulationUpdate::MediaFeatures(Some(BTreeMap::new())),
+        );
+        assert!(
+            config
+                .resolve(Some(tab), &user_context)
+                .media_features
+                .is_empty(),
+            "an empty map still shadows the less specific scopes"
+        );
+
+        config.store(Target::Tab(tab), EmulationUpdate::MediaFeatures(None));
+        assert_eq!(
+            config.resolve(Some(tab), &user_context).media_features,
+            BTreeMap::from([(MediaFeature::Hover, keyword(MediaKeyword::None))]),
+            "clearing the tab falls through to the user context"
+        );
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-emulated-max-touch-points
+    #[test]
+    fn max_touch_points_fall_back_and_are_forgotten_per_scope() {
+        let tab = TabId::new(1);
+        let user_context = context_id("work");
+        let mut config = EmulationConfig::default();
+        config.store(Target::Global, EmulationUpdate::MaxTouchPoints(Some(6)));
+        config.store(
+            Target::UserContext(user_context.clone()),
+            EmulationUpdate::MaxTouchPoints(Some(5)),
+        );
+        config.store(Target::Tab(tab), EmulationUpdate::MaxTouchPoints(Some(4)));
+        assert_eq!(
+            config.resolve(Some(tab), &user_context).max_touch_points,
+            Some(4)
+        );
+        config.store(Target::Tab(tab), EmulationUpdate::MaxTouchPoints(None));
+        assert_eq!(
+            config.resolve(Some(tab), &user_context).max_touch_points,
+            Some(5)
+        );
+        config.forget_tab(tab);
+        assert_eq!(
+            config.resolve(Some(tab), &user_context).max_touch_points,
+            Some(5)
+        );
+        config.store(
+            Target::UserContext(user_context.clone()),
+            EmulationUpdate::MaxTouchPoints(None),
+        );
+        assert_eq!(
+            config.resolve(Some(tab), &user_context).max_touch_points,
+            Some(6)
+        );
+        config.forget_user_context(&user_context);
+        assert_eq!(
+            config.resolve(Some(tab), &user_context).max_touch_points,
+            Some(6)
+        );
+        config.store(Target::Global, EmulationUpdate::MaxTouchPoints(None));
+        assert_eq!(
+            config.resolve(Some(tab), &user_context).max_touch_points,
+            None
+        );
     }
 }

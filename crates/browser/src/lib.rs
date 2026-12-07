@@ -72,10 +72,11 @@ pub use renderer::{
     AxNode, AxProperty, AxPropertyValue, AxTreeOptions, ConsoleLevel, ContextName,
     DEFAULT_VIEWPORT, DeviceScaleFactor, DomBoxModel, DomNode, DomNodeState, DomRect,
     DomRemoteNode, DomReply, DomRequest, DomStyleSheet, FiniteF64, ForcedColorsTheme, FrameId,
-    GeolocationCoordinates, GeolocationEmulation, MediaFeatureValue, OrientationType, PromptKind,
-    PromptOutcome, RemoteValue, ResourceLimit, ScreenOrientation, ScreenshotClip, ScreenshotFormat,
-    ScreenshotRequest, ScriptFailure, ScriptSource, SerializedOrigin, StackFrame, TabError,
-    TimeZone, Viewport, is_structurally_valid_language_tag,
+    GeolocationCoordinates, GeolocationEmulation, MediaFeature, MediaFeatureValue, MediaKeyword,
+    MediaMatch, OrientationType, PromptKind, PromptOutcome, RemoteValue, ResourceLimit,
+    ScreenOrientation, ScreenshotClip, ScreenshotFormat, ScreenshotRequest, ScriptFailure,
+    ScriptSource, SerializedOrigin, StackFrame, TabError, TimeZone, Viewport,
+    is_structurally_valid_language_tag,
 };
 pub use sandbox::RendererSandbox;
 pub use storage::{OriginStorage, StorageState};

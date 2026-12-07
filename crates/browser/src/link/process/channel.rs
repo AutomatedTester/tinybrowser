@@ -7,7 +7,7 @@ use crate::wire::{MAX_BODY_CHUNK_BYTES, MAX_CONTROL_BYTES};
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const PROTOCOL_VERSION: u8 = 36;
+pub const PROTOCOL_VERSION: u8 = 37;
 
 pub const HEADER_BYTES: usize = 16;
 
@@ -420,8 +420,8 @@ mod tests {
                     forced_colors: Some(renderer::ForcedColorsTheme::Dark),
                     bypass_csp: true,
                     media_features: std::collections::BTreeMap::from([(
-                        "prefers-reduced-motion".to_owned(),
-                        renderer::MediaFeatureValue::Keyword("reduce".to_owned()),
+                        renderer::MediaFeature::PrefersReducedMotion,
+                        renderer::MediaFeatureValue::Keyword(renderer::MediaKeyword::Reduce),
                     )]),
                     max_touch_points: Some(5),
                 },

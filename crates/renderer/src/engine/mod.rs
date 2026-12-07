@@ -2889,9 +2889,11 @@ mod navigator_tests {
 }
 
 #[cfg(test)]
-mod page_emulation_tests {
+mod media_emulation_tests {
     use super::{Engine, FrameId, Mount, ResponseHead};
-    use crate::protocol::{Emulation, MediaFeatureValue, TabState};
+    use crate::protocol::{
+        Emulation, ForcedColorsTheme, MediaFeature, MediaFeatureValue, MediaKeyword, TabState,
+    };
     use crate::test_services::NullServices;
     use std::sync::Arc;
     use url::Url;
@@ -2928,27 +2930,28 @@ mod page_emulation_tests {
         engine.eval_in(FrameId::MAIN, source).expect("evaluate")
     }
 
-    fn overrides(features: &[(&str, MediaFeatureValue)], touch: Option<u64>) -> Emulation {
+    fn overrides(features: &[(MediaFeature, MediaFeatureValue)], touch: Option<u32>) -> Emulation {
         Emulation {
-            media_features: features
-                .iter()
-                .map(|(name, value)| ((*name).to_owned(), value.clone()))
-                .collect(),
+            media_features: features.iter().copied().collect(),
             max_touch_points: touch,
             ..Emulation::default()
         }
     }
 
-    fn keyword(value: &str) -> MediaFeatureValue {
-        MediaFeatureValue::Keyword(value.to_owned())
+    fn keyword(value: MediaKeyword) -> MediaFeatureValue {
+        MediaFeatureValue::Keyword(value)
     }
 
+    // https://w3c.github.io/webdriver-bidi/#command-emulation-setMediaFeaturesOverride
     #[test]
     fn a_mounted_document_reads_the_tab_overrides() {
         let mut engine = engine(overrides(
             &[
-                ("prefers-color-scheme", keyword("light")),
-                ("color", MediaFeatureValue::Integer(8)),
+                (
+                    MediaFeature::PrefersColorScheme,
+                    keyword(MediaKeyword::Light),
+                ),
+                (MediaFeature::Color, MediaFeatureValue::Integer(8)),
             ],
             Some(5),
         ));
@@ -2984,6 +2987,7 @@ mod page_emulation_tests {
         );
     }
 
+    // https://drafts.csswg.org/cssom-view/#evaluate-media-queries-and-report-changes
     #[test]
     fn changing_the_overrides_reports_media_query_changes() {
         let mut engine = engine(Emulation::default());
@@ -2995,7 +2999,10 @@ mod page_emulation_tests {
              list.addEventListener('change', e => seen.push(e.matches)); ''",
         );
         engine.set_emulation(overrides(
-            &[("prefers-reduced-motion", keyword("reduce"))],
+            &[(
+                MediaFeature::PrefersReducedMotion,
+                keyword(MediaKeyword::Reduce),
+            )],
             Some(2),
         ));
         assert_eq!(evaluate(&mut engine, "seen.join()"), "true");
@@ -3003,6 +3010,50 @@ mod page_emulation_tests {
         engine.set_emulation(Emulation::default());
         assert_eq!(evaluate(&mut engine, "seen.join()"), "true,false");
         assert_eq!(evaluate(&mut engine, "navigator.maxTouchPoints"), "0");
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#update-emulated-forced-colors-theme
+    #[test]
+    fn an_explicit_media_feature_override_wins_over_the_forced_colors_theme() {
+        let mut engine = engine(Emulation {
+            forced_colors: Some(ForcedColorsTheme::Light),
+            ..Emulation::default()
+        });
+        assert_eq!(
+            evaluate(
+                &mut engine,
+                "matchMedia('(prefers-color-scheme: light)').matches"
+            ),
+            "true"
+        );
+        engine.set_emulation(Emulation {
+            forced_colors: Some(ForcedColorsTheme::Light),
+            media_features: [(
+                MediaFeature::PrefersColorScheme,
+                keyword(MediaKeyword::Dark),
+            )]
+            .into_iter()
+            .collect(),
+            ..Emulation::default()
+        });
+        assert_eq!(
+            evaluate(
+                &mut engine,
+                "matchMedia('(prefers-color-scheme: light)').matches"
+            ),
+            "false"
+        );
+        assert_eq!(
+            evaluate(
+                &mut engine,
+                "matchMedia('(prefers-color-scheme: dark)').matches"
+            ),
+            "true"
+        );
+        assert_eq!(
+            evaluate(&mut engine, "matchMedia('(forced-colors: active)').matches"),
+            "true"
+        );
     }
 }
 

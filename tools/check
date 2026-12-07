@@ -183,6 +183,17 @@ run_animation_frame_guard() {
   return "$status"
 }
 
+run_media_feature_guard() {
+  local status=0
+  if grep -rnE '__tb(Discrete|Range)MediaFeatures|__tbMediaFeatureOverride' crates/renderer/src/js; then
+    status=1
+  fi
+  if [[ "$status" -ne 0 ]]; then
+    echo "media features: the MediaFeature table lives in crates/dom/src/emulation.rs; the renderer calls host.__tbMatchMediaFeature" >&2
+  fi
+  return "$status"
+}
+
 run_mime_guard() {
   local status=0
   if grep -rnE "\b(content_type|mime|mime_type|supplied)\b[^;]*\.split\(';'\)" \
@@ -201,6 +212,7 @@ case "${1:-clippy}" in
     run_runtime_guard
     run_protocol_core_guard
     run_animation_frame_guard
+    run_media_feature_guard
     run_mime_guard
     run_comments
     run_rust
