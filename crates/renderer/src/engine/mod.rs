@@ -4272,6 +4272,39 @@ mod messaging_tests {
         );
     }
 
+    // https://html.spec.whatwg.org/multipage/nav-history-apis.html#crossoriginpropertyfallback-(-p-)
+    #[test]
+    fn a_cross_origin_window_proxy_is_not_thenable() {
+        let mut engine = engine();
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &mount(
+                    "http://a.test/",
+                    "<!doctype html><iframe sandbox=\"allow-scripts\" srcdoc=\"<p>x</p>\"></iframe>\
+                     <iframe srcdoc=\"<p>y</p>\"></iframe>",
+                ),
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        assert_eq!(
+            engine
+                .eval_in(
+                    FrameId::MAIN,
+                    "const w = frames[0];\
+                     const own = frames[1];\
+                     let doc;\
+                     try { w.document; doc = 'readable'; } catch (e) { doc = e.name; }\
+                     [typeof w.then, typeof w[Symbol.hasInstance],\
+                      typeof w[Symbol.isConcatSpreadable], typeof w[Symbol.toStringTag], doc,\
+                      typeof own[Symbol.toStringTag],\
+                      Object.prototype.toString.call(own)].join()",
+                )
+                .expect("eval"),
+            "undefined,undefined,undefined,undefined,SecurityError,string,[object Window]"
+        );
+    }
+
     #[test]
     fn an_about_blank_navigation_keeps_its_own_history_entry() {
         let mut engine = engine();
