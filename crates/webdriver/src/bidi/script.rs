@@ -21,52 +21,72 @@ struct ResolvedTarget {
     realm: String,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Target<'a> {
+    Context {
+        context: &'a str,
+        sandbox: Option<&'a str>,
+    },
+    Realm(&'a str),
+}
+
+// https://w3c.github.io/webdriver-bidi/#type-script-Target
+fn parse_target(target: &Value) -> Result<Target<'_>, BidiError> {
+    let obj = require_object(target, "target")?;
+    if obj.contains_key("context") {
+        return Ok(Target::Context {
+            context: require_str(obj, "context")?,
+            sandbox: optional_str(obj, "sandbox")?.filter(|name| !name.is_empty()),
+        });
+    }
+    Ok(Target::Realm(require_str(obj, "realm")?))
+}
+
 // https://w3c.github.io/webdriver-bidi/#get-a-realm-from-a-target
 async fn resolve_target(
     state: &Arc<BidiState>,
     target: &Value,
 ) -> Result<ResolvedTarget, BidiError> {
-    let obj = require_object(target, "target")?;
-    if let Some(realm) = optional_str(obj, "realm")? {
-        let found = state.realms.lock().await.resolve(realm);
-        let Some(found) = found else {
-            return Err(BidiError::no_such_frame(format!("unknown realm: {realm}")));
-        };
-        let tab = state
-            .browser
-            .tab(found.tab)
-            .map_err(|_| BidiError::no_such_frame(format!("unknown realm: {realm}")))?;
-        return Ok(ResolvedTarget {
-            tab,
-            frame: found.frame,
-            context: format_context_id(found.tab, found.frame),
-            sandbox: found.sandbox,
-            realm: realm.to_owned(),
-        });
-    }
-    let ctx = require_str(obj, "context")?;
-    let sandbox = optional_str(obj, "sandbox")?
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let (tab, frame) = resolve_context(state, ctx).await?;
-    // https://w3c.github.io/webdriver-bidi/#get-or-create-a-sandbox-realm
-    let (realm, created) = {
-        let mut realms = state.realms.lock().await;
-        match sandbox.as_deref() {
-            Some(name) => realms.sandbox(tab.id(), frame, name),
-            None => realms.window(tab.id(), frame),
+    match parse_target(target)? {
+        Target::Realm(realm) => {
+            let found = state.realms.lock().await.resolve(realm);
+            let Some(found) = found else {
+                return Err(BidiError::no_such_frame(format!("unknown realm: {realm}")));
+            };
+            let tab = state
+                .browser
+                .tab(found.tab)
+                .map_err(|_| BidiError::no_such_frame(format!("unknown realm: {realm}")))?;
+            Ok(ResolvedTarget {
+                tab,
+                frame: found.frame,
+                context: format_context_id(found.tab, found.frame),
+                sandbox: found.sandbox,
+                realm: realm.to_owned(),
+            })
         }
-    };
-    if created {
-        realm::emit_created(state, &tab, frame, &realm, sandbox.as_deref()).await;
+        Target::Context { context, sandbox } => {
+            let (tab, frame) = resolve_context(state, context).await?;
+            // https://w3c.github.io/webdriver-bidi/#get-or-create-a-sandbox-realm
+            let (realm, created) = {
+                let mut realms = state.realms.lock().await;
+                match sandbox {
+                    Some(name) => realms.sandbox(tab.id(), frame, name),
+                    None => realms.window(tab.id(), frame),
+                }
+            };
+            if created {
+                realm::emit_created(state, &tab, frame, &realm, sandbox).await;
+            }
+            Ok(ResolvedTarget {
+                tab,
+                frame,
+                context: context.to_owned(),
+                sandbox: sandbox.map(str::to_owned),
+                realm,
+            })
+        }
     }
-    Ok(ResolvedTarget {
-        tab,
-        frame,
-        context: ctx.to_owned(),
-        sandbox,
-        realm,
-    })
 }
 
 fn validate_ownership(map: &serde_json::Map<String, Value>) -> Result<&'static str, BidiError> {
@@ -722,4 +742,62 @@ pub(crate) async fn get_realms(state: &Arc<BidiState>, params: &Value) -> BidiRe
         }
     }
     Ok(json!({ "realms": realms }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn context_wins_over_realm() {
+        assert_eq!(
+            parse_target(&json!({"context": "ctx-1", "realm": "realm-1"})).expect("target"),
+            Target::Context {
+                context: "ctx-1",
+                sandbox: None
+            }
+        );
+    }
+
+    #[test]
+    fn malformed_realm_is_ignored_when_context_is_present() {
+        assert_eq!(
+            parse_target(&json!({"context": "ctx-1", "realm": 7})).expect("target"),
+            Target::Context {
+                context: "ctx-1",
+                sandbox: None
+            }
+        );
+    }
+
+    #[test]
+    fn non_string_context_does_not_fall_back_to_realm() {
+        let err = parse_target(&json!({"context": 123, "realm": "realm-1"})).expect_err("target");
+        assert_eq!(err.code, "invalid argument");
+    }
+
+    #[test]
+    fn realm_target_without_context_is_a_realm_target() {
+        assert_eq!(
+            parse_target(&json!({"realm": "realm-1"})).expect("target"),
+            Target::Realm("realm-1")
+        );
+    }
+
+    #[test]
+    fn empty_sandbox_is_a_window_realm() {
+        assert_eq!(
+            parse_target(&json!({"context": "ctx-1", "sandbox": ""})).expect("target"),
+            Target::Context {
+                context: "ctx-1",
+                sandbox: None
+            }
+        );
+    }
+
+    #[test]
+    fn missing_context_and_realm_is_invalid() {
+        let err = parse_target(&json!({})).expect_err("target");
+        assert_eq!(err.code, "invalid argument");
+    }
 }
