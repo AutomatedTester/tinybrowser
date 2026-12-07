@@ -118,8 +118,6 @@ async fn record_emulated_user_contexts(state: &Arc<BidiState>, user_contexts: &[
 }
 
 // https://w3c.github.io/webdriver-bidi/#command-emulation-setUserAgentOverride
-// The override replaces only the user agent string. Every other part of the
-// identity stays the one of the user context the navigable belongs to.
 fn emulated_identity(
     browser: &BrowserHandle,
     user_context: &UserContextId,
