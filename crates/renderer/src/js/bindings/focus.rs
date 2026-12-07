@@ -841,14 +841,22 @@ fn show_file_picker(ctx: &Ctx<'_>, node: NodeId) -> Result<()> {
         .borrow()
         .document(node)
         .is_some_and(|parsed| attr(&parsed.document.base, node.node, "multiple").is_some());
-    let host = crate::js::bridge::object(ctx)?;
-    let track: Function = host.get("__tbTrackFilePicker")?;
-    let picker: u64 = track.call((This(host), wrap_node(ctx, node)?))?;
+    let picker = world.borrow_mut().track_file_picker(node);
     let outbox = std::rc::Rc::clone(&world.borrow().outbox);
     outbox
         .borrow_mut()
         .push_back(crate::js::world::RealmRequest::FileDialogOpened { picker, multiple });
     Ok(())
+}
+
+// https://w3c.github.io/webdriver-bidi/#webdriver-bidi-file-dialog-opened
+fn file_picker_element(ctx: Ctx<'_>, picker: u64) -> Result<Value<'_>> {
+    let world = crate::js::bindings::world(&ctx)?;
+    let node = world.borrow().file_picker_node(picker);
+    match node {
+        Some(node) => wrap_node(&ctx, node),
+        None => Ok(Value::new_null(ctx)),
+    }
 }
 
 // https://html.spec.whatwg.org/multipage/input.html#dom-input-showpicker
@@ -930,6 +938,10 @@ pub(crate) fn install_webdriver_bridge(ctx: &Ctx<'_>) -> Result<()> {
     globals.set(
         "__tbShowFilePicker",
         crate::js::host_fn::function(globals.ctx(), 1, wrap_show_file_picker)?,
+    )?;
+    globals.set(
+        "__tbFilePickerElement",
+        crate::js::host_fn::function(globals.ctx(), 1, wrap_file_picker_element)?,
     )?;
     globals.set(
         "__tbSetActive",
@@ -1224,6 +1236,7 @@ crate::js::host_fn::host_fn!(wrap_user_activation_sticky = user_activation_stick
 crate::js::host_fn::host_fn!(wrap_consume_user_activation = consume_user_activation(ctx, ) -> try bool);
 crate::js::host_fn::host_fn!(wrap_webdriver_activate_user = webdriver_activate_user(ctx, ) -> try ());
 crate::js::host_fn::host_fn!(wrap_show_file_picker = show_file_picker_for(ctx, element: Value<'js>) -> try ());
+crate::js::host_fn::host_fn!(wrap_file_picker_element = file_picker_element(ctx, picker: u64) -> try Value<'js>);
 crate::js::host_fn::host_fn!(wrap_set_active = set_active(ctx, element: Value<'js>, active: bool) -> try ());
 crate::js::host_fn::host_fn!(wrap_webdriver_set_active_element = webdriver_set_active_element(ctx, element: Value<'js>) -> try ());
 crate::js::host_fn::host_fn!(wrap_focus_next = focus_next(ctx, backward: bool) -> try ());

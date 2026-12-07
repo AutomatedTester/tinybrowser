@@ -26,6 +26,7 @@ use crate::history::{
 use crate::manager::RendererProcessManager;
 use crate::navigable::NavigableUrl;
 use crate::network::{NavBody, NavOutcome, TabNetworkHandle, dial_failure};
+use crate::prompt::{PromptBehavior, PromptBroker};
 use crate::site::Site;
 
 const EVENT_SUBSCRIBER_CAPACITY: usize = 256;
@@ -847,6 +848,7 @@ impl TabTask {
         partition: PartitionServices,
         renderers: Arc<RendererProcessManager>,
         tabs: TabRegistry,
+        prompts: Arc<PromptBroker>,
         tab: NewTab,
     ) -> Self {
         let network = network.with_tab(id);
@@ -868,6 +870,7 @@ impl TabTask {
             TabEvents {
                 notifier: notifier.clone(),
                 subscribers,
+                prompts,
             },
             tabs,
             tab,
@@ -995,6 +998,8 @@ impl NewTab {
 struct TabEvents {
     notifier: TabNotifier,
     subscribers: exchange::SubscriberProbe<TabEvent>,
+    // https://w3c.github.io/webdriver-bidi/#get-navigables-user-prompt-handler
+    prompts: Arc<PromptBroker>,
 }
 
 // https://html.spec.whatwg.org/multipage/document-lifecycle.html#creating-and-initializing-a-document-object
@@ -1016,6 +1021,8 @@ struct Tab {
     pending_mount: Option<PendingMount>,
     // https://html.spec.whatwg.org/multipage/document-sequences.html#the-rules-for-choosing-a-navigable
     tabs: TabRegistry,
+    // https://w3c.github.io/webdriver-bidi/#get-navigables-user-prompt-handler
+    prompts: Arc<PromptBroker>,
     // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-origin
     document_origin: url::Origin,
     // https://html.spec.whatwg.org/multipage/browsers.html#popup-sandboxing-flag-set
@@ -1082,6 +1089,7 @@ impl Tab {
             crashed: false,
             pending_mount: Some(pending_mount),
             tabs,
+            prompts: events.prompts,
             document_origin: tab.document_origin,
             popup_sandbox: tab.popup_sandbox,
             creator_secure_context: tab.creator_secure_context,
@@ -2283,6 +2291,17 @@ impl Tab {
             multiple,
         })
         .await;
+        // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-file-dialog-opened
+        // https://html.spec.whatwg.org/multipage/input.html#show-the-picker,-if-applicable
+        if self
+            .prompts
+            .file_dialog_behavior(self.id, &self.user_context)
+            .is_some_and(|behavior| behavior != PromptBehavior::Ignore)
+        {
+            let _ = self
+                .renderer_request(RendererCommand::CancelFilePicker { frame, picker })
+                .await;
+        }
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-consoleAPICalled

@@ -48,7 +48,9 @@ pub use referrer::{Referrer, ReferrerClient, ReferrerPolicy, determine_referrer}
 #[cfg(feature = "native")]
 pub use resolve::{InvalidResolveRule, ResolveRule};
 #[cfg(feature = "native")]
-pub use transport::native::{InvalidCa, InvalidProxy, Proxy, TrustedCa};
+pub use transport::native::{
+    InvalidCa, InvalidProxy, Proxy, ProxyRules, SocksProxy, SocksVersion, TrustedCa,
+};
 pub use transport::{HopBudget, Transport, WireBody, WireRequest, WireResponse, buffered_body};
 pub use wildcard::wildcard_matches;
 

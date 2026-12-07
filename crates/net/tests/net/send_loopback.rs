@@ -1220,3 +1220,124 @@ async fn a_trustworthy_hop_carries_the_identity_and_its_hints() {
     );
     server.assert_clean();
 }
+
+// https://www.rfc-editor.org/rfc/rfc1928
+fn socks5_server() -> (
+    std::net::SocketAddr,
+    std::thread::JoinHandle<(String, u16, String)>,
+) {
+    use std::io::Write as _;
+    let listener = TcpListener::bind("127.0.0.1:0").expect("socks bind");
+    let addr = listener.local_addr().expect("socks addr");
+    let handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("socks accept");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("read timeout");
+        let mut greeting = [0u8; 2];
+        stream.read_exact(&mut greeting).expect("greeting");
+        assert_eq!(greeting[0], 5, "SOCKS version");
+        let mut methods = vec![0u8; usize::from(greeting[1])];
+        stream.read_exact(&mut methods).expect("methods");
+        stream.write_all(&[5, 0]).expect("method choice");
+        let mut head = [0u8; 4];
+        stream.read_exact(&mut head).expect("request head");
+        assert_eq!(&head[..3], &[5, 1, 0], "CONNECT request");
+        let host = match head[3] {
+            3 => {
+                let mut len = [0u8; 1];
+                stream.read_exact(&mut len).expect("domain length");
+                let mut name = vec![0u8; usize::from(len[0])];
+                stream.read_exact(&mut name).expect("domain");
+                String::from_utf8(name).expect("utf8 domain")
+            }
+            1 => {
+                let mut ip = [0u8; 4];
+                stream.read_exact(&mut ip).expect("ipv4");
+                std::net::Ipv4Addr::from(ip).to_string()
+            }
+            other => panic!("unexpected address type {other}"),
+        };
+        let mut port = [0u8; 2];
+        stream.read_exact(&mut port).expect("port");
+        stream
+            .write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])
+            .expect("connect reply");
+        let mut request = Vec::new();
+        let mut chunk = [0u8; 1024];
+        while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = stream.read(&mut chunk).expect("http request");
+            assert_ne!(n, 0, "closed before the request head");
+            request.extend_from_slice(&chunk[..n]);
+        }
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            .expect("response");
+        let line = String::from_utf8_lossy(&request)
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_owned();
+        (host, u16::from_be_bytes(port), line)
+    });
+    (addr, handle)
+}
+
+#[tokio::test]
+async fn socks5_proxy_rules_route_plain_http_through_the_proxy() {
+    let (addr, server) = socks5_server();
+    let rules = net::ProxyRules {
+        socks: Some(
+            net::SocksProxy::new(&addr.to_string(), net::SocksVersion::V5).expect("socks proxy"),
+        ),
+        ..net::ProxyRules::default()
+    };
+    let response = Agent::new(
+        AgentOptions {
+            timeout_global: Some(OBSERVE_TIMEOUT),
+            ..AgentOptions::default()
+        },
+        &NativeOptions {
+            proxy_rules: Some(Box::new(rules)),
+            ..NativeOptions::default()
+        },
+    )
+    .send(loopback_request(
+        Method::GET,
+        url::Url::parse("http://origin.test/path").expect("http"),
+    ))
+    .await
+    .expect("request through SOCKS5");
+    assert_eq!(response.status(), 200);
+    let (host, port, line) = server.join().expect("socks server");
+    assert_eq!(host, "origin.test");
+    assert_eq!(port, 80, "plain http defaults to port 80");
+    assert!(line.starts_with("GET /path "), "{line}");
+}
+
+#[tokio::test]
+async fn no_proxy_hosts_bypass_the_proxy_rules() {
+    let server = scripted([b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec()]);
+    let closed = TcpListener::bind("127.0.0.1:0").expect("closed port");
+    let unused = closed.local_addr().expect("closed addr");
+    drop(closed);
+    let rules = net::ProxyRules {
+        http: Some(format!("http://{unused}").parse::<Proxy>().expect("proxy")),
+        bypass: vec!["127.0.0.1".into()],
+        ..net::ProxyRules::default()
+    };
+    let response = Agent::new(
+        AgentOptions {
+            timeout_global: Some(OBSERVE_TIMEOUT),
+            ..AgentOptions::default()
+        },
+        &NativeOptions {
+            proxy_rules: Some(Box::new(rules)),
+            ..NativeOptions::default()
+        },
+    )
+    .send(loopback_request(Method::GET, server.url("/")))
+    .await
+    .expect("noProxy host goes direct");
+    assert_eq!(response.status(), 200);
+}

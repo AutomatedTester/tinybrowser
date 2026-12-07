@@ -1497,6 +1497,19 @@ impl JsRealm {
         })
     }
 
+    // https://html.spec.whatwg.org/multipage/input.html#common-input-element-apis:show-the-picker,-if-applicable
+    pub(crate) fn fire_file_picker_cancel(
+        &self,
+        id: crate::dom::tree::NodeId,
+    ) -> Result<(), JsError> {
+        self.with_budget(None, MicrotaskCheckpoint::Perform, || {
+            self.context.with(|ctx| {
+                bindings::fire_file_picker_cancel(&ctx, id)?;
+                Ok(())
+            })
+        })
+    }
+
     // https://drafts.csswg.org/cssom-view/#run-the-resize-steps
     pub(crate) fn fire_resize(&self) -> Result<(), JsError> {
         self.with_budget(None, MicrotaskCheckpoint::Perform, || {

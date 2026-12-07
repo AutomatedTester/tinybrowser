@@ -94,6 +94,9 @@ fn user_context_error(error: browser::BrowserError, user_context: &UserContextId
         browser::BrowserError::UnknownUserContext => {
             BidiError::no_such_user_context(user_context.as_str())
         }
+        browser::BrowserError::UnsupportedUserContextOption => {
+            BidiError::unsupported_operation(error.to_string())
+        }
         browser::BrowserError::UnknownTab
         | browser::BrowserError::InvalidOrigin
         | browser::BrowserError::InvalidStorageState
@@ -530,6 +533,7 @@ mod tests {
             .create_user_context_with(UserContextOptions {
                 identity: Some(context_identity.clone()),
                 time_zone: None,
+                ..UserContextOptions::default()
             })
             .await
             .expect("user context");

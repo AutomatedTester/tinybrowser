@@ -183,6 +183,30 @@ impl TransportConfig {
     }
 }
 
+impl TransportConfig {
+    // https://w3c.github.io/webdriver-bidi/#command-browser-createUserContext
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn for_user_context(
+        &self,
+        accept_insecure_certs: Option<bool>,
+        proxy: Option<net::ProxyRules>,
+    ) -> Self {
+        match self {
+            Self::Native(native) => {
+                let mut native = native.clone();
+                if let Some(accept) = accept_insecure_certs {
+                    native.accept_invalid_certs = accept;
+                }
+                if let Some(proxy) = proxy {
+                    native.proxy_rules = Some(Box::new(proxy));
+                }
+                Self::Native(native)
+            }
+            Self::Custom(factory) => Self::Custom(Arc::clone(factory)),
+        }
+    }
+}
+
 pub(crate) struct NetworkContext {
     agent: Agent,
     permits: NetworkPermits,

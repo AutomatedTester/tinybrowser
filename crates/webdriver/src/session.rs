@@ -78,7 +78,8 @@ impl Default for MatchedCapabilities {
             implicit_timeout: Some(Duration::ZERO),
             page_load_timeout: Some(DEFAULT_PAGE_LOAD_TIMEOUT),
             script_timeout: Some(DEFAULT_SCRIPT_TIMEOUT),
-            prompt_behavior: PromptBehaviorMap::uniform(PromptBehavior::DismissAndNotify),
+            // https://w3c.github.io/webdriver/#dfn-deserialize-as-an-unhandled-prompt-behavior — an absent capability sets no override, so each prompt type keeps its own fallback
+            prompt_behavior: PromptBehaviorMap::default(),
             prompt_behavior_json: Value::String("dismiss and notify".to_owned()),
             web_socket_url: false,
         }
@@ -582,8 +583,9 @@ pub(crate) fn parse_prompt_behavior(
             "alert" => map.alert = Some(behavior),
             "confirm" => map.confirm = Some(behavior),
             "prompt" => map.prompt = Some(behavior),
+            "beforeUnload" => map.before_unload = Some(behavior),
+            "file" => map.file = Some(behavior),
             "default" => map.default = Some(behavior),
-            "beforeUnload" | "file" => {}
             other => {
                 return Err(CapabilityError::InvalidArgument(format!(
                     "unknown prompt type: {other}"

@@ -68,16 +68,42 @@ impl fmt::Display for UserContextId {
     }
 }
 
+// https://w3c.github.io/webdriver-bidi/#command-browser-createUserContext
 #[derive(Clone, Debug, Default)]
 pub struct UserContextOptions {
     pub identity: Option<net::ValidIdentity>,
     pub time_zone: Option<String>,
+    pub accept_insecure_certs: Option<bool>,
+    #[cfg(not(target_family = "wasm"))]
+    pub proxy: Option<net::ProxyRules>,
+    pub prompt_behavior: Option<crate::prompt::PromptBehaviorMap>,
 }
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ResolvedUserContextOptions {
     pub(crate) identity: Option<net::ValidIdentity>,
     pub(crate) time_zone: Option<renderer::TimeZone>,
+    pub(crate) accept_insecure_certs: Option<bool>,
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) proxy: Option<net::ProxyRules>,
+    pub(crate) prompt_behavior: Option<crate::prompt::PromptBehaviorMap>,
+}
+
+impl ResolvedUserContextOptions {
+    // https://w3c.github.io/webdriver-bidi/#command-browser-createUserContext
+    pub(crate) fn supports_transport(&self, transport: &TransportConfig) -> bool {
+        match transport {
+            #[cfg(not(target_family = "wasm"))]
+            TransportConfig::Native(_) => true,
+            TransportConfig::Custom(_) => {
+                #[cfg(not(target_family = "wasm"))]
+                let proxy_requested = self.proxy.is_some();
+                #[cfg(target_family = "wasm")]
+                let proxy_requested = false;
+                self.accept_insecure_certs != Some(true) && !proxy_requested
+            }
+        }
+    }
 }
 
 // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-addScriptToEvaluateOnNewDocument
@@ -282,6 +308,14 @@ impl BrowserContext {
         }
     }
 
+    // https://w3c.github.io/webdriver-bidi/#command-browser-createUserContext
+    pub(crate) fn supports_user_context_options(
+        &self,
+        options: &ResolvedUserContextOptions,
+    ) -> bool {
+        options.supports_transport(&self.transport)
+    }
+
     pub(crate) fn create_user_context(&self, options: ResolvedUserContextOptions) -> UserContextId {
         let raw = self.next_user_context.fetch_add(1, Ordering::Relaxed);
         let id = UserContextId(format!("user-context-{raw}"));
@@ -292,6 +326,12 @@ impl BrowserContext {
         let mut agent_options = self.base_network.clone();
         agent_options.identity = identity.clone();
         agent_options.cookie_jar = Some(cookies.jar());
+        #[cfg(not(target_family = "wasm"))]
+        let transport = self
+            .transport
+            .for_user_context(options.accept_insecure_certs, options.proxy)
+            .build();
+        #[cfg(target_family = "wasm")]
         let transport = self.transport.build();
         let emulation = Arc::new(ContextEmulation::new(options.time_zone));
         let network = NetworkContext::new(
@@ -588,6 +628,7 @@ mod tests {
         let user_context = context.create_user_context(ResolvedUserContextOptions {
             identity: Some(custom.clone()),
             time_zone: None,
+            ..ResolvedUserContextOptions::default()
         });
 
         assert_eq!(
@@ -617,6 +658,7 @@ mod tests {
         let user_context = context.create_user_context(ResolvedUserContextOptions {
             identity: None,
             time_zone: Some(zone.clone()),
+            ..ResolvedUserContextOptions::default()
         });
 
         assert_eq!(emulation(&context, &user_context).time_zone(), Some(zone));
@@ -636,6 +678,7 @@ mod tests {
         let user_context = context.create_user_context(ResolvedUserContextOptions {
             identity: None,
             time_zone: Some(default.clone()),
+            ..ResolvedUserContextOptions::default()
         });
         let other = context.create_user_context(ResolvedUserContextOptions::default());
 

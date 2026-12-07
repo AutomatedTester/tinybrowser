@@ -129,6 +129,11 @@ pub enum Command {
         frame: FrameId,
         request: renderer::DomRequest,
     },
+    // https://html.spec.whatwg.org/multipage/input.html#common-input-element-apis:show-the-picker,-if-applicable
+    CancelFilePicker {
+        frame: FrameId,
+        picker: u64,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

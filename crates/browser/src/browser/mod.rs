@@ -359,6 +359,9 @@ impl BrowserHandle {
         options: UserContextOptions,
     ) -> Result<UserContextId, BrowserError> {
         let options = resolve_user_context_options(options)?;
+        if !self.context.supports_user_context_options(&options) {
+            return Err(BrowserError::UnsupportedUserContextOption);
+        }
         self.call(|reply| Command::CreateUserContext {
             options: Box::new(options),
             reply,
@@ -756,6 +759,10 @@ fn resolve_user_context_options(
     Ok(ResolvedUserContextOptions {
         identity: options.identity,
         time_zone,
+        accept_insecure_certs: options.accept_insecure_certs,
+        #[cfg(not(target_family = "wasm"))]
+        proxy: options.proxy,
+        prompt_behavior: options.prompt_behavior,
     })
 }
 
@@ -804,6 +811,7 @@ pub enum BrowserError {
     TabIdExhausted,
     TooManyTabs,
     InvalidTimeZone,
+    UnsupportedUserContextOption,
     Stopped,
 }
 
@@ -818,6 +826,9 @@ impl fmt::Display for BrowserError {
             Self::TabIdExhausted => formatter.write_str("tab identity space exhausted"),
             Self::TooManyTabs => formatter.write_str("script-created tab limit reached"),
             Self::InvalidTimeZone => formatter.write_str("invalid time zone identifier"),
+            Self::UnsupportedUserContextOption => {
+                formatter.write_str("user context option is not supported by the transport")
+            }
             Self::Stopped => formatter.write_str("browser stopped"),
         }
     }
@@ -1143,6 +1154,7 @@ mod tests {
             .create_user_context_with(UserContextOptions {
                 identity: Some(custom.clone()),
                 time_zone: None,
+                ..UserContextOptions::default()
             })
             .await
             .expect("user context");
@@ -1163,6 +1175,54 @@ mod tests {
         browser.close().await.expect("close");
     }
 
+    // https://w3c.github.io/webdriver-bidi/#command-browser-createUserContext
+    #[tokio::test]
+    async fn a_custom_transport_rejects_options_it_cannot_apply() {
+        let browser = Browser::new(BrowserOptions {
+            persistence: ProfilePersistence::Memory,
+            transport: TransportConfig::Custom(Arc::new(|| {
+                net::native_transport(&net::NativeOptions::default())
+            })),
+            carrier: Arc::new(NoRenderer),
+            ..BrowserOptions::default()
+        })
+        .expect("test browser");
+        let handle = browser.handle();
+        let rejected = handle
+            .create_user_context_with(UserContextOptions {
+                accept_insecure_certs: Some(true),
+                ..UserContextOptions::default()
+            })
+            .await;
+        assert!(matches!(
+            rejected,
+            Err(BrowserError::UnsupportedUserContextOption)
+        ));
+        let proxy = handle
+            .create_user_context_with(UserContextOptions {
+                proxy: Some(net::ProxyRules::default()),
+                ..UserContextOptions::default()
+            })
+            .await;
+        assert!(matches!(
+            proxy,
+            Err(BrowserError::UnsupportedUserContextOption)
+        ));
+        handle
+            .create_user_context_with(UserContextOptions {
+                accept_insecure_certs: Some(false),
+                ..UserContextOptions::default()
+            })
+            .await
+            .expect("a transport validates certificates by default");
+        assert_eq!(
+            handle.user_contexts().expect("contexts").len(),
+            2,
+            "only the rejected contexts are absent"
+        );
+        browser.close().await.expect("close");
+    }
+
     #[tokio::test]
     async fn an_invalid_time_zone_is_rejected_before_a_context_exists() {
         let browser = browser();
@@ -1172,6 +1232,7 @@ mod tests {
             .create_user_context_with(UserContextOptions {
                 identity: None,
                 time_zone: Some("Mars/Olympus".to_owned()),
+                ..UserContextOptions::default()
             })
             .await;
 

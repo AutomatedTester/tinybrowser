@@ -2,7 +2,9 @@
 
 use std::sync::Arc;
 
-use browser::{FrameId, UserContextId};
+use browser::{FrameId, UserContextId, UserContextOptions};
+#[cfg(not(target_family = "wasm"))]
+use browser::{Proxy, ProxyRules, SocksProxy, SocksVersion};
 use serde_json::{Value, json};
 
 use crate::bidi::BidiState;
@@ -21,27 +23,134 @@ pub(crate) fn close(state: &Arc<BidiState>) -> Value {
 // https://w3c.github.io/webdriver-bidi/#command-browser-createUserContext
 pub(crate) async fn create_user_context(state: &Arc<BidiState>, params: &Value) -> BidiResult {
     let map = require_object(params, "params")?;
-    let _accept_insecure_certs = optional_bool(map, "acceptInsecureCerts")?;
+    let accept_insecure_certs = optional_bool(map, "acceptInsecureCerts")?;
     if let Some(proxy) = map.get("proxy") {
-        validate_proxy_object(proxy).map_err(|err| match err {
-            CapabilityError::InvalidArgument(msg) | CapabilityError::SessionNotCreated(msg) => {
-                BidiError::invalid_argument(msg)
-            }
-        })?;
+        validate_proxy_object(proxy).map_err(capability_error)?;
+        #[cfg(target_family = "wasm")]
+        wasm_proxy(proxy)?;
     }
-    if let Some(prompt_behavior) = map.get("unhandledPromptBehavior") {
-        parse_bidi_prompt_handler(prompt_behavior).map_err(|err| match err {
-            CapabilityError::InvalidArgument(msg) | CapabilityError::SessionNotCreated(msg) => {
-                BidiError::invalid_argument(msg)
-            }
-        })?;
-    }
+    let prompt_behavior = map
+        .get("unhandledPromptBehavior")
+        .map(parse_bidi_prompt_handler)
+        .transpose()
+        .map_err(capability_error)?;
+    let options = UserContextOptions {
+        accept_insecure_certs,
+        prompt_behavior,
+        ..UserContextOptions::default()
+    };
+    #[cfg(not(target_family = "wasm"))]
+    let options = UserContextOptions {
+        proxy: map.get("proxy").map(proxy_rules).transpose()?.flatten(),
+        ..options
+    };
     let id = state
         .browser
-        .create_user_context()
+        .create_user_context_with(options)
         .await
-        .map_err(|err| BidiError::unknown_error(err.to_string()))?;
+        .map_err(user_context_error)?;
     Ok(json!({ "userContext": id.as_str() }))
+}
+
+fn capability_error(err: CapabilityError) -> BidiError {
+    match err {
+        CapabilityError::InvalidArgument(msg) | CapabilityError::SessionNotCreated(msg) => {
+            BidiError::invalid_argument(msg)
+        }
+    }
+}
+
+fn user_context_error(error: browser::BrowserError) -> BidiError {
+    match error {
+        browser::BrowserError::UnsupportedUserContextOption => {
+            BidiError::unsupported_operation(error.to_string())
+        }
+        browser::BrowserError::UnknownTab
+        | browser::BrowserError::UnknownUserContext
+        | browser::BrowserError::InvalidOrigin
+        | browser::BrowserError::InvalidStorageState
+        | browser::BrowserError::PersistFailed
+        | browser::BrowserError::TabIdExhausted
+        | browser::BrowserError::TooManyTabs
+        | browser::BrowserError::InvalidTimeZone
+        | browser::BrowserError::Stopped => BidiError::unknown_error(error.to_string()),
+    }
+}
+
+// https://w3c.github.io/webdriver-bidi/#command-browser-createUserContext
+#[cfg(target_family = "wasm")]
+fn wasm_proxy(value: &Value) -> Result<(), BidiError> {
+    match value.get("proxyType").and_then(Value::as_str) {
+        Some("system" | "direct") => Ok(()),
+        _ => Err(BidiError::unsupported_operation(
+            "this build cannot configure a proxy per user context",
+        )),
+    }
+}
+
+// https://w3c.github.io/webdriver/#proxy
+// https://w3c.github.io/webdriver-bidi/#type-session-ProxyConfiguration — None keeps the browser's own proxy settings.
+#[cfg(not(target_family = "wasm"))]
+fn proxy_rules(value: &Value) -> Result<Option<ProxyRules>, BidiError> {
+    let proxy_type = value
+        .get("proxyType")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    match proxy_type {
+        "system" => Ok(None),
+        "direct" => Ok(Some(ProxyRules::default())),
+        "manual" => {
+            let http_proxy = |field: &str| -> Result<Option<Proxy>, BidiError> {
+                value
+                    .get(field)
+                    .and_then(Value::as_str)
+                    .map(|host| {
+                        format!("http://{host}").parse::<Proxy>().map_err(|_| {
+                            BidiError::unsupported_operation(format!("unsupported {field}: {host}"))
+                        })
+                    })
+                    .transpose()
+            };
+            let socks = match value.get("socksProxy").and_then(Value::as_str) {
+                Some(host) => {
+                    let version = match value.get("socksVersion").and_then(Value::as_u64) {
+                        Some(4) => SocksVersion::V4,
+                        Some(5) => SocksVersion::V5,
+                        other => {
+                            return Err(BidiError::unsupported_operation(format!(
+                                "unsupported socksVersion: {}",
+                                other.map_or_else(|| "none".to_owned(), |v| v.to_string())
+                            )));
+                        }
+                    };
+                    Some(SocksProxy::new(host, version).map_err(|_| {
+                        BidiError::unsupported_operation(format!("unsupported socksProxy: {host}"))
+                    })?)
+                }
+                None => None,
+            };
+            let bypass =
+                value
+                    .get("noProxy")
+                    .and_then(Value::as_array)
+                    .map_or_else(Vec::new, |entries| {
+                        entries
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    });
+            Ok(Some(ProxyRules {
+                http: http_proxy("httpProxy")?,
+                https: http_proxy("sslProxy")?,
+                socks,
+                bypass,
+            }))
+        }
+        other => Err(BidiError::unsupported_operation(format!(
+            "proxyType {other} is not supported"
+        ))),
+    }
 }
 
 // https://w3c.github.io/webdriver-bidi/#command-browser-getUserContexts
