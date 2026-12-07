@@ -356,6 +356,29 @@ pub enum BrowserEvent {
         picker: u64,
         multiple: bool,
     },
+    // https://html.spec.whatwg.org/multipage/workers.html#run-a-worker
+    // https://w3c.github.io/webdriver-bidi/#event-script-realmCreated
+    WorkerStarted(WorkerStart),
+    // https://html.spec.whatwg.org/multipage/workers.html#concept-workerglobalscope-owner-set
+    WorkerOwnerAdded {
+        worker: u64,
+        owner: FrameId,
+    },
+    // https://html.spec.whatwg.org/multipage/workers.html#run-a-worker
+    // https://w3c.github.io/webdriver-bidi/#event-script-realmDestroyed
+    WorkerStopped {
+        worker: u64,
+    },
+}
+
+// https://html.spec.whatwg.org/multipage/workers.html#run-a-worker
+// https://w3c.github.io/webdriver-bidi/#event-script-realmCreated
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerStart {
+    pub worker: u64,
+    pub owner: FrameId,
+    pub url: String,
+    pub shared: bool,
 }
 
 // https://w3c.github.io/webdriver-bidi/#type-script-StackFrame

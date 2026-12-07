@@ -742,7 +742,7 @@ pub use protocol::{
     ScreenshotClip, ScreenshotFormat, ScreenshotRequest, ScriptCookie, ScriptFailure, ScriptSource,
     SerializedOrigin, StackFrame, StorageChange, StorageError, StorageHost, StorageKey,
     StorageKind, StreamId, TabError, TabState, TargetName, TargetOrigin, TimeZone, TimerId,
-    Viewport, WindowId,
+    Viewport, WindowId, WorkerStart,
 };
 pub use remote::RemoteValue;
 pub use storage::PendingStorageEvent;

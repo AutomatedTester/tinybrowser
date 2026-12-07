@@ -114,6 +114,9 @@ fn map_event(event: TabEvent, url: Option<String>) -> Option<FrameEvent> {
         | TabEvent::NavigationResponded { .. }
         | TabEvent::FrameNavigated { .. }
         | TabEvent::FileDialogOpened { .. }
+        | TabEvent::WorkerStarted { .. }
+        | TabEvent::WorkerOwnerAdded { .. }
+        | TabEvent::WorkerStopped { .. }
         | TabEvent::Crashed => return None,
         TabEvent::NavigationStarted {
             url,

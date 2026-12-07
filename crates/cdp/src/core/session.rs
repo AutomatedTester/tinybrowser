@@ -1009,6 +1009,9 @@ impl Session {
             | TabEvent::FetchFailed
             | TabEvent::ScriptFailed
             | TabEvent::FileDialogOpened { .. }
+            | TabEvent::WorkerStarted { .. }
+            | TabEvent::WorkerOwnerAdded { .. }
+            | TabEvent::WorkerStopped { .. }
             | TabEvent::WindowOpened(_)
             | TabEvent::Crashed => {}
             TabEvent::Load => {

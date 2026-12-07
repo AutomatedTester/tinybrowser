@@ -39,6 +39,7 @@ const MAX_CANCELLED_STREAMS: usize = 256;
 
 enum Handled {
     Reply(Reply),
+    Deferred,
     Screenshot(Vec<u8>),
     Render(renderer::RgbaImage),
 }
@@ -652,6 +653,21 @@ impl Session {
             if engine.drain_ready_slice(yield_deadline, script_deadline) {
                 ran = true;
             }
+            for (id, result) in engine.take_worker_script_results() {
+                if !out(Frame::Reply {
+                    id: RequestId::new(id),
+                    body: RendererReply {
+                        assignment: *assignment,
+                        reply: Reply::Value(result),
+                    },
+                }) {
+                    failed = true;
+                    break;
+                }
+            }
+            if failed {
+                break;
+            }
             let generation = self.generations.get(assignment).copied().unwrap_or(0);
             if !publish(*assignment, generation, engine, out, outbox_has_room) {
                 failed = true;
@@ -792,7 +808,7 @@ impl Session {
                 body: RendererReply { assignment, reply },
             });
         };
-        let handled = handle_command(engine, command);
+        let handled = handle_command(engine, id.get(), command);
         // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-consoleAPICalled — publish synchronous renderer events before the command reply so causal order holds on the FIFO wire.
         let generation = self.generations.get(&assignment).copied().unwrap_or(0);
         if !publish(assignment, generation, engine, out, true) {
@@ -803,6 +819,7 @@ impl Session {
                 id,
                 body: RendererReply { assignment, reply },
             }),
+            Handled::Deferred => true,
             Handled::Screenshot(png) => stream_screenshot(out, id, assignment, &png),
             Handled::Render(image) => stream_render(out, id, assignment, &image),
         }
@@ -1077,13 +1094,13 @@ fn applied(apply: impl FnOnce()) -> Handled {
     Handled::Reply(Reply::Unit(Ok(())))
 }
 
-fn handle_command(engine: &mut Engine, command: Command) -> Handled {
+fn handle_command(engine: &mut Engine, id: u64, command: Command) -> Handled {
     match command {
         Command::ExecuteScript {
             frame,
             source,
             timeout_ms,
-        } => execute_script(engine, frame, &source, timeout_ms),
+        } => execute_script(engine, id, frame, &source, timeout_ms),
         Command::Evaluate { frame, source } => {
             Handled::Reply(Reply::Text(engine.eval_in(frame, &source)))
         }
@@ -1114,8 +1131,7 @@ fn handle_command(engine: &mut Engine, command: Command) -> Handled {
             Handled::Reply(Reply::Dom(engine.dom(frame, &request).map(Box::new)))
         }
         Command::WaitForJs { id, frame, source } => {
-            engine.add_js_waiter(id, frame, source);
-            Handled::Reply(Reply::Unit(Ok(())))
+            Handled::Reply(Reply::Unit(engine.add_js_waiter(id, frame, source)))
         }
         Command::CancelWait { id } => applied(|| engine.cancel_js_waiter(id)),
         Command::Screenshot { frame, request } => screenshot(engine, frame, &request),
@@ -1160,11 +1176,18 @@ fn handle_command(engine: &mut Engine, command: Command) -> Handled {
 
 fn execute_script(
     engine: &mut Engine,
+    id: u64,
     frame: FrameId,
     source: &renderer::ScriptSource,
     timeout_ms: Option<u64>,
 ) -> Handled {
     let timeout = timeout_ms.map(Duration::from_millis);
+    if frame.as_worker().is_some() {
+        return match engine.start_worker_execute(id, frame, source.as_ref(), timeout) {
+            Ok(()) => Handled::Deferred,
+            Err(error) => Handled::Reply(Reply::Value(Err(error))),
+        };
+    }
     Handled::Reply(Reply::Value(engine.execute_remote_in(
         frame,
         source.as_ref(),
@@ -1486,6 +1509,89 @@ mod tests {
         execute(&mut session, 2, assignment, "document.title", &mut sink);
         drop(sink);
         assert_string_reply(&out, 2, "stepped");
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-script-evaluate
+    #[test]
+    fn a_worker_script_reply_is_deferred_until_the_worker_answers() {
+        let mut session = session();
+        let assignment = RendererAssignmentId::new(1);
+        let mut out = Vec::new();
+        let answered = std::cell::Cell::new(false);
+        let started = std::cell::Cell::new(None);
+        let request = 3;
+        let mut sink = |message: FromRenderer| {
+            if matches!(&message, Frame::Reply { id, .. } if id.get() == request) {
+                answered.set(true);
+            }
+            if let Frame::Notify(RendererNotice::Events { events, .. }) = &message {
+                for (_, event) in events {
+                    if let renderer::RendererEvent::Browser(
+                        renderer::BrowserEvent::WorkerStarted(start),
+                    ) = event
+                    {
+                        started.set(Some(start.worker));
+                    }
+                }
+            }
+            out.push(message);
+            true
+        };
+        assign(&mut session, 1, &mut sink);
+        mount(
+            &mut session,
+            1,
+            assignment,
+            "https://example.test/worker",
+            "<!doctype html><body>",
+            &mut sink,
+        );
+        pump_until_idle(&mut session, &mut sink);
+        execute(
+            &mut session,
+            2,
+            assignment,
+            "window.w = new Worker('data:text/javascript,self.counter%3D41')",
+            &mut sink,
+        );
+        pump_until_idle(&mut session, &mut sink);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let worker = loop {
+            pump_until_idle(&mut session, &mut sink);
+            if let Some(worker) = started.get() {
+                break worker;
+            }
+            assert!(Instant::now() < deadline, "no worker started");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(session.handle(
+            Some(Frame::Call {
+                id: RequestId::new(request),
+                body: RendererCall::Command {
+                    assignment,
+                    command: Command::ExecuteScript {
+                        frame: FrameId::worker(worker),
+                        source: ScriptSource::BrowserStrict("'w' + (self.counter + 1)".to_owned()),
+                        timeout_ms: Some(5_000),
+                    },
+                },
+            }),
+            &mut sink,
+        ));
+        assert!(
+            !answered.get(),
+            "a worker script must not answer on the renderer thread"
+        );
+        loop {
+            pump_until_idle(&mut session, &mut sink);
+            if answered.get() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the worker reply never arrived");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(sink);
+        assert_string_reply(&out, request, "w42");
     }
 
     #[test]

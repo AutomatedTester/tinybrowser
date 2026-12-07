@@ -33,6 +33,7 @@ mod dials;
 pub(crate) mod dom;
 mod drain;
 mod intern;
+pub(crate) use intern::remote_script_deadline;
 mod load;
 mod modules;
 pub(crate) mod parser;
