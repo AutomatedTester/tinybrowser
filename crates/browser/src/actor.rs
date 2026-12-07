@@ -9,7 +9,7 @@ use crate::SHUTDOWN_TIMEOUT;
 use crate::wire::{Command as RendererCommand, Reply};
 use renderer::{
     BrowserEvent, ConsoleLevel, DialFailure, FrameId, MAX_RESPONSE_BODY_BYTES, Mount, RemoteValue,
-    RendererEvent, ResourceLimit, ResponseHead, TabError,
+    RendererEvent, ResourceLimit, ResponseHead, StackFrame, TabError,
 };
 use rt::{JoinHandle, sleep_until, timeout};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -118,8 +118,13 @@ pub enum TabEvent {
     },
     // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-consoleAPICalled
     Console {
+        frame: FrameId,
         level: ConsoleLevel,
         args: String,
+        // https://w3c.github.io/webdriver-bidi/#type-script-StackTrace
+        stack: Vec<StackFrame>,
+        // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-createIsolatedWorld
+        world: Option<String>,
     },
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-frameAttached
     FrameAttached {
@@ -158,6 +163,8 @@ pub enum TabEvent {
         filename: String,
         line: u32,
         column: u32,
+        // https://w3c.github.io/webdriver-bidi/#type-script-StackTrace
+        stack: Vec<StackFrame>,
     },
     // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#dom-settimeout
     Timer(u64),
@@ -2242,12 +2249,14 @@ impl Tab {
                 .await;
             }
             // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-consoleAPICalled
-            BrowserEvent::Console { level, args } => {
-                self.record_event(TabEvent::Console {
-                    level: *level,
-                    args: args.clone(),
-                })
-                .await;
+            BrowserEvent::Console {
+                level,
+                args,
+                stack,
+                world,
+            } => {
+                self.record_console(frame, *level, args, stack, world.as_deref())
+                    .await;
             }
             // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-exceptionThrown
             BrowserEvent::ExceptionThrown {
@@ -2255,15 +2264,10 @@ impl Tab {
                 filename,
                 line,
                 column,
+                stack,
             } => {
-                self.record_event(TabEvent::ExceptionThrown {
-                    frame,
-                    text: text.clone(),
-                    filename: filename.clone(),
-                    line: *line,
-                    column: *column,
-                })
-                .await;
+                self.record_exception(frame, text, filename, (*line, *column), stack)
+                    .await;
             }
             BrowserEvent::FileDialogOpened { picker, multiple } => {
                 self.record_file_dialog(frame, *picker, *multiple).await;
@@ -2277,6 +2281,45 @@ impl Tab {
             frame,
             picker,
             multiple,
+        })
+        .await;
+    }
+
+    // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-consoleAPICalled
+    async fn record_console(
+        &mut self,
+        frame: FrameId,
+        level: ConsoleLevel,
+        args: &str,
+        stack: &[StackFrame],
+        world: Option<&str>,
+    ) {
+        self.record_event(TabEvent::Console {
+            frame,
+            level,
+            args: args.to_owned(),
+            stack: stack.to_vec(),
+            world: world.map(str::to_owned),
+        })
+        .await;
+    }
+
+    // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-exceptionThrown
+    async fn record_exception(
+        &mut self,
+        frame: FrameId,
+        text: &str,
+        filename: &str,
+        (line, column): (u32, u32),
+        stack: &[StackFrame],
+    ) {
+        self.record_event(TabEvent::ExceptionThrown {
+            frame,
+            text: text.to_owned(),
+            filename: filename.to_owned(),
+            line,
+            column,
+            stack: stack.to_vec(),
         })
         .await;
     }

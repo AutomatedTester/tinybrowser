@@ -2333,7 +2333,12 @@ pub(crate) fn prepare_classic_script(ctx: &Ctx<'_>, id: NodeId) -> Result<()> {
         .document_url
         .to_string();
     // https://html.spec.whatwg.org/multipage/webappapis.html#script-fetch-options
-    let eval_name = format!("{document_url}#inline-script-{id:?}");
+    let eval_name = crate::js::stack_trace::inline_script_name(
+        &world(ctx)?.borrow(),
+        &document_url,
+        id,
+        base_line,
+    );
     record_script_fetch_options(ctx, id, &eval_name)?;
     let mut options = EvalOptions::default();
     options.strict = false;

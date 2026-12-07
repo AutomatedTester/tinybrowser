@@ -148,7 +148,7 @@
       // https://html.spec.whatwg.org/multipage/webappapis.html#report-an-exception
       const { filename, lineno, colno } = details();
       if (typeof host.__tbExceptionThrown === 'function') {
-        host.__tbExceptionThrown(info.message, filename, lineno >>> 0, colno >>> 0);
+        host.__tbExceptionThrown(info.message, filename, lineno >>> 0, colno >>> 0, info.stack);
       }
       if (typeof host.__tbWorkerUnhandled === 'function') {
         host.__tbWorkerUnhandled(info.message, filename, lineno, colno);
@@ -169,7 +169,7 @@
       });
       host.__tbDispatchTrusted(event);
       if (!event.defaultPrevented && typeof host.__tbExceptionThrown === 'function') {
-        host.__tbExceptionThrown(info.message, filename, event.lineno >>> 0, event.colno >>> 0);
+        host.__tbExceptionThrown(info.message, filename, event.lineno >>> 0, event.colno >>> 0, info.stack);
       }
       // https://html.spec.whatwg.org/multipage/workers.html#runtime-script-errors-in-workers
       if (!event.defaultPrevented && typeof host.__tbWorkerUnhandled === 'function') {

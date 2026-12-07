@@ -74,28 +74,77 @@ globalThis.setInterval = function(handler, ms, ...args) {
 };
 globalThis.clearInterval = globalThis.clearTimeout;
 if (typeof globalThis.console === 'undefined') {
+  // https://console.spec.whatwg.org/#console-namespace
   // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-consoleAPICalled
-  const call = (type) => (...parts) => {
+  const now = () => (globalThis.performance && typeof globalThis.performance.now === 'function')
+    ? globalThis.performance.now()
+    : Date.now();
+  // https://console.spec.whatwg.org/#logger
+  const emit = (type, parts) => {
     const args = [];
     for (let index = 0; index < parts.length; index++)
       args[index] = host.remoteObject(parts[index]);
     host.__tbConsoleCall(type, host.apply(host.stringify, null, [args]));
   };
-  const noop = function() {};
+  const call = (type) => (...parts) => emit(type, parts);
+  const labelOf = (label) => label === undefined ? 'default' : String(label);
+  // https://console.spec.whatwg.org/#counting
+  const counts = new Map();
+  // https://console.spec.whatwg.org/#timing
+  const timers = new Map();
+  const elapsed = (label) => {
+    const duration = now() - timers.get(label);
+    return `${label}: ${Number(duration.toFixed(3))} ms`;
+  };
   globalThis.console = {
     log: call('log'), info: call('info'), warn: call('warning'),
     error: call('error'), debug: call('debug'), trace: call('trace'),
-    dir: call('dir'), table: call('table'),
+    dir: call('dir'), dirxml: call('dirxml'), table: call('table'),
     group: call('startGroup'), groupCollapsed: call('startGroupCollapsed'),
     groupEnd: call('endGroup'),
+    // https://console.spec.whatwg.org/#assert
     assert: (condition, ...parts) => {
       if (condition) return;
-      const args = parts.length === 0
-        ? [host.remoteObject('Assertion failed')]
-        : parts.map((part) => host.remoteObject(part));
-      host.__tbConsoleCall('assert', host.apply(host.stringify, null, [args]));
+      emit('assert', parts.length === 0 ? ['Assertion failed'] : parts);
     },
-    time: noop, timeEnd: noop, count: noop,
+    // https://console.spec.whatwg.org/#clear
+    clear: () => emit('clear', []),
+    // https://console.spec.whatwg.org/#count
+    count: (label) => {
+      label = labelOf(label);
+      const count = (counts.get(label) || 0) + 1;
+      counts.set(label, count);
+      emit('count', [`${label}: ${count}`]);
+    },
+    // https://console.spec.whatwg.org/#countreset
+    countReset: (label) => {
+      label = labelOf(label);
+      if (counts.has(label)) counts.set(label, 0);
+      else emit('warning', [`Count for '${label}' does not exist`]);
+    },
+    // https://console.spec.whatwg.org/#time
+    time: (label) => {
+      label = labelOf(label);
+      if (timers.has(label)) emit('warning', [`Timer '${label}' already exists`]);
+      else timers.set(label, now());
+    },
+    // https://console.spec.whatwg.org/#timelog
+    timeLog: (label, ...data) => {
+      label = labelOf(label);
+      if (!timers.has(label)) emit('warning', [`Timer '${label}' does not exist`]);
+      else emit('timeLog', [elapsed(label), ...data]);
+    },
+    // https://console.spec.whatwg.org/#timeend
+    timeEnd: (label) => {
+      label = labelOf(label);
+      if (!timers.has(label)) {
+        emit('warning', [`Timer '${label}' does not exist`]);
+        return;
+      }
+      const text = elapsed(label);
+      timers.delete(label);
+      emit('timeEnd', [text]);
+    },
   };
 }
 // https://html.spec.whatwg.org/multipage/dom.html#dom-document-cookie

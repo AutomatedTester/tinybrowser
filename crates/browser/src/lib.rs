@@ -70,7 +70,7 @@ pub use renderer::{
     DEFAULT_VIEWPORT, DeviceScaleFactor, DomBoxModel, DomNode, DomNodeState, DomRect,
     DomRemoteNode, DomReply, DomRequest, DomStyleSheet, FrameId, PromptKind, PromptOutcome,
     RemoteValue, ResourceLimit, ScreenshotClip, ScreenshotFormat, ScreenshotRequest, ScriptFailure,
-    ScriptSource, SerializedOrigin, TabError, TimeZone, Viewport,
+    ScriptSource, SerializedOrigin, StackFrame, TabError, TimeZone, Viewport,
     is_structurally_valid_language_tag,
 };
 pub use sandbox::RendererSandbox;

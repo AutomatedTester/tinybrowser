@@ -992,7 +992,7 @@ impl Session {
             TabEvent::Binding { name, payload } => {
                 self.push_binding_called(&mut messages, tab_id, &name, &payload, sess);
             }
-            TabEvent::Console { level, args } => {
+            TabEvent::Console { level, args, .. } => {
                 // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-consoleAPICalled
                 self.push_console_called(&mut messages, tab_id, level, &args, timestamp, sess);
             }
@@ -1263,7 +1263,7 @@ impl Session {
         let mut called = json!({
             "method": "Runtime.consoleAPICalled",
             "params": {
-                "type": level.as_str(),
+                "type": console_api_type(level),
                 "args": args,
                 "executionContextId": context,
                 "timestamp": timestamp,
@@ -3577,6 +3577,28 @@ fn push_target_crashed(messages: &mut Vec<Value>, tab_id: TabId, session: Option
         }),
         None,
     );
+}
+
+// https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#type-ConsoleApiType
+fn console_api_type(level: ConsoleLevel) -> &'static str {
+    match level {
+        ConsoleLevel::Log | ConsoleLevel::TimeLog => "log",
+        ConsoleLevel::Debug => "debug",
+        ConsoleLevel::Info => "info",
+        ConsoleLevel::Warning => "warning",
+        ConsoleLevel::Error => "error",
+        ConsoleLevel::Assert => "assert",
+        ConsoleLevel::Trace => "trace",
+        ConsoleLevel::Dir => "dir",
+        ConsoleLevel::DirXml => "dirxml",
+        ConsoleLevel::Table => "table",
+        ConsoleLevel::StartGroup => "startGroup",
+        ConsoleLevel::StartGroupCollapsed => "startGroupCollapsed",
+        ConsoleLevel::EndGroup => "endGroup",
+        ConsoleLevel::Clear => "clear",
+        ConsoleLevel::Count => "count",
+        ConsoleLevel::TimeEnd => "timeEnd",
+    }
 }
 
 fn push_event(messages: &mut Vec<Value>, method: &str, params: &Value, session: Option<&str>) {

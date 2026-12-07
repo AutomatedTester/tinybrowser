@@ -732,9 +732,9 @@ pub use protocol::{
     PolicyContainer, PostedMessage, PromptKind, PromptOutcome, ReferrerRequest, RendererEvent,
     RequestCache, RequestPolicy, ResourceLimit, ResponseBody, ResponseHead, ResponseSource,
     STORAGE_QUOTA_BYTES, SandboxFlags, ScreenshotClip, ScreenshotFormat, ScreenshotRequest,
-    ScriptCookie, ScriptFailure, ScriptSource, SerializedOrigin, StorageChange, StorageError,
-    StorageHost, StorageKey, StorageKind, StreamId, TabError, TabState, TargetName, TargetOrigin,
-    TimeZone, TimerId, Viewport, WindowId,
+    ScriptCookie, ScriptFailure, ScriptSource, SerializedOrigin, StackFrame, StorageChange,
+    StorageError, StorageHost, StorageKey, StorageKind, StreamId, TabError, TabState, TargetName,
+    TargetOrigin, TimeZone, TimerId, Viewport, WindowId,
 };
 pub use remote::RemoteValue;
 pub use storage::PendingStorageEvent;

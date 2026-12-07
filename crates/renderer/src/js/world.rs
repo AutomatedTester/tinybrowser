@@ -1376,6 +1376,10 @@ pub(crate) enum RealmRequest {
     Console {
         level: crate::protocol::ConsoleLevel,
         args: String,
+        // https://w3c.github.io/webdriver-bidi/#type-script-StackTrace
+        stack: Vec<crate::protocol::StackFrame>,
+        // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-createIsolatedWorld
+        world: Option<String>,
     },
     // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-exceptionThrown
     ExceptionThrown {
@@ -1383,6 +1387,8 @@ pub(crate) enum RealmRequest {
         filename: String,
         line: u32,
         column: u32,
+        // https://w3c.github.io/webdriver-bidi/#type-script-StackTrace
+        stack: Vec<crate::protocol::StackFrame>,
     },
     // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-file-dialog-opened
     FileDialogOpened {
@@ -1430,6 +1436,8 @@ pub(crate) struct DocumentState {
     pub(crate) timer_script: Option<ScriptFetchOptions>,
     // https://html.spec.whatwg.org/multipage/webappapis.html#script-fetch-options
     pub(crate) classic_script_options: HashMap<String, ScriptFetchOptions>,
+    // https://w3c.github.io/webdriver-bidi/#type-script-StackFrame
+    pub(crate) inline_script_lines: HashMap<String, u32>,
     // https://html.spec.whatwg.org/multipage/webappapis.html#module-map
     pub(crate) module_map: crate::js::modules::ModuleMap,
     // https://tc39.es/ecma262/#sec-hostresolveimportedmodule
@@ -1550,6 +1558,7 @@ impl DocumentState {
         self.current_script_url = None;
         self.timer_script = None;
         self.classic_script_options.clear();
+        self.inline_script_lines.clear();
         self.module_client_origin = None;
         self.module_credentials = None;
         self.declaring_module = false;
@@ -1815,6 +1824,13 @@ impl World {
 
     pub(crate) fn is_isolated(&self) -> bool {
         self.isolated.is_some()
+    }
+
+    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-createIsolatedWorld
+    pub(crate) fn isolated_name(&self) -> Option<&str> {
+        self.isolated
+            .as_ref()
+            .map(|isolated| isolated.name.as_str())
     }
 
     // https://w3c.github.io/webappsec-csp/#csp-list

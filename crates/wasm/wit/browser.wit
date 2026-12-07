@@ -79,10 +79,15 @@ interface engine {
         assert,
         trace,
         dir,
+        dir-xml,
         table,
         start-group,
         start-group-collapsed,
         end-group,
+        clear,
+        count,
+        time-log,
+        time-end,
     }
 
     record exception {
