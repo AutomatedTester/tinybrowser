@@ -32,6 +32,8 @@ pub enum ReadyState {
 pub struct DocumentLoadState {
     pub ready_state: ReadyState,
     pub url: String,
+    // https://html.spec.whatwg.org/multipage/browsers.html#concept-document-origin
+    pub origin: protocol::SerializedOrigin,
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#event-loops

@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use browser::{FrameId, TabHandle, TabId, UserContextId};
+use browser::{FrameId, SerializedOrigin, TabHandle, TabId, UserContextId};
 use serde_json::{Value, json};
 
 use crate::bidi::BidiState;
@@ -131,22 +131,18 @@ impl RealmRegistry {
     }
 }
 
-fn serialize_origin(url: &str) -> String {
-    url::Url::parse(url).map_or_else(|_| "null".to_owned(), |u| u.origin().ascii_serialization())
-}
-
 // https://w3c.github.io/webdriver-bidi/#get-the-realm-info
 pub(crate) fn window_realm_info(
     tab: TabId,
     frame: FrameId,
     user_context: &UserContextId,
-    url: &str,
+    origin: &SerializedOrigin,
     realm: &str,
     sandbox: Option<&str>,
 ) -> Value {
     let mut info = json!({
         "realm": realm,
-        "origin": serialize_origin(url),
+        "origin": origin.to_string(),
         "type": "window",
         "context": format_context_id(tab, frame),
         "userContext": user_context.as_str(),
@@ -157,10 +153,11 @@ pub(crate) fn window_realm_info(
     info
 }
 
-async fn frame_url(tab: &TabHandle, frame: FrameId) -> String {
-    tab.document_url_in(frame)
+// https://w3c.github.io/webdriver-bidi/#get-the-realm-info
+async fn frame_origin(tab: &TabHandle, frame: FrameId) -> SerializedOrigin {
+    tab.document_origin_in(frame)
         .await
-        .unwrap_or_else(|_| "about:blank".to_owned())
+        .unwrap_or(SerializedOrigin::Opaque)
 }
 
 pub(crate) async fn emit_created(
@@ -170,8 +167,8 @@ pub(crate) async fn emit_created(
     realm: &str,
     sandbox: Option<&str>,
 ) {
-    let url = frame_url(tab, frame).await;
-    let info = window_realm_info(tab.id(), frame, tab.user_context(), &url, realm, sandbox);
+    let origin = frame_origin(tab, frame).await;
+    let info = window_realm_info(tab.id(), frame, tab.user_context(), &origin, realm, sandbox);
     state
         .emit_with_context(
             REALM_CREATED,
@@ -269,22 +266,26 @@ pub(crate) async fn tab_realms(
     tab: &TabHandle,
     only_frame: Option<FrameId>,
 ) -> Vec<Value> {
-    let frames = match only_frame {
-        Some(frame) => vec![(frame, frame_url(tab, frame).await)],
+    let ids = match only_frame {
+        Some(frame) => vec![frame],
         None => tab.frames().await.map_or_else(
             |_| Vec::new(),
-            |frames| frames.into_iter().map(|f| (f.id, f.url)).collect(),
+            |frames| frames.into_iter().map(|f| f.id).collect(),
         ),
     };
+    let mut frames = Vec::with_capacity(ids.len());
+    for frame in ids {
+        frames.push((frame, frame_origin(tab, frame).await));
+    }
     let mut out = Vec::new();
     let mut realms = state.realms.lock().await;
-    for (frame, url) in frames {
+    for (frame, origin) in frames {
         let (window, _) = realms.window(tab.id(), frame);
         out.push(window_realm_info(
             tab.id(),
             frame,
             tab.user_context(),
-            &url,
+            &origin,
             &window,
             None,
         ));
@@ -293,7 +294,7 @@ pub(crate) async fn tab_realms(
                 tab.id(),
                 frame,
                 tab.user_context(),
-                &url,
+                &origin,
                 &id,
                 Some(&name),
             ));
@@ -362,6 +363,32 @@ mod tests {
             })
         );
         assert!(reg.resolve("realm-unknown").is_none());
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#get-the-realm-info
+    #[test]
+    fn realm_info_serializes_the_document_origin() {
+        let user_context = UserContextId::default();
+        let tuple = SerializedOrigin::parse("http://example.com").expect("origin");
+        let info = window_realm_info(
+            TabId::new(1),
+            FrameId::new(2),
+            &user_context,
+            &tuple,
+            "realm-1",
+            None,
+        );
+        assert_eq!(info["origin"], "http://example.com");
+        let info = window_realm_info(
+            TabId::new(1),
+            FrameId::new(2),
+            &user_context,
+            &SerializedOrigin::Opaque,
+            "realm-2",
+            Some("box"),
+        );
+        assert_eq!(info["origin"], "null");
+        assert_eq!(info["sandbox"], "box");
     }
 
     #[test]

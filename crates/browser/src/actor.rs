@@ -323,6 +323,10 @@ enum InspectionCommand {
         frame: FrameId,
         reply: ReplySender<String>,
     },
+    DocumentOrigin {
+        frame: FrameId,
+        reply: ReplySender<renderer::SerializedOrigin>,
+    },
     Frames {
         reply: ReplySender<Vec<FrameInfo>>,
     },
@@ -724,6 +728,15 @@ impl TabHandle {
 
     pub async fn document_url_in(&self, frame: FrameId) -> Result<String, TabError> {
         self.ask(|reply| Command::Inspect(InspectionCommand::DocumentUrl { frame, reply }))
+            .await
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsers.html#concept-document-origin
+    pub async fn document_origin_in(
+        &self,
+        frame: FrameId,
+    ) -> Result<renderer::SerializedOrigin, TabError> {
+        self.ask(|reply| Command::Inspect(InspectionCommand::DocumentOrigin { frame, reply }))
             .await
     }
 
@@ -1575,6 +1588,20 @@ impl Tab {
         result
     }
 
+    // https://html.spec.whatwg.org/multipage/browsers.html#concept-document-origin
+    async fn document_origin_in(
+        &mut self,
+        frame: FrameId,
+    ) -> Result<renderer::SerializedOrigin, TabError> {
+        if self.renderer.is_none() {
+            return unmounted_document_origin(frame, &self.document_origin, self.popup_sandbox);
+        }
+        let reply = self
+            .renderer_request(RendererCommand::DocumentState { frame })
+            .await?;
+        reply_document_state(reply).map(|state| state.origin)
+    }
+
     async fn renderer_document_state(&mut self) -> Option<renderer::DocumentLoadState> {
         self.renderer.as_ref()?;
         let reply = self
@@ -1582,10 +1609,7 @@ impl Tab {
                 frame: FrameId::MAIN,
             })
             .await;
-        let Ok(Reply::DocumentState(Ok(state))) = reply else {
-            return None;
-        };
-        Some(state)
+        reply_document_state(reply.ok()?).ok()
     }
 
     async fn renderer_request_bytes(
@@ -3005,6 +3029,7 @@ impl InspectionCommand {
             Self::DocumentUrl { reply, .. } | Self::DocumentTitle { reply, .. } => {
                 reply.is_closed()
             }
+            Self::DocumentOrigin { reply, .. } => reply.is_closed(),
             Self::Frames { reply } => reply.is_closed(),
             Self::Opener { reply } => reply.is_closed(),
             Self::History { reply } => reply.is_closed(),
@@ -3027,6 +3052,10 @@ impl InspectionCommand {
             Self::DocumentTitle { frame, reply } => {
                 let title = tab.document_title_in(frame).await;
                 let _result = reply.send(Ok(title));
+            }
+            Self::DocumentOrigin { frame, reply } => {
+                let result = tab.document_origin_in(frame).await;
+                let _result = reply.send(result);
             }
             Self::Frames { reply } => {
                 let _result = reply.send(Ok(tab.tabs.frame_snapshot(tab.id)));
@@ -3574,6 +3603,37 @@ fn reply_schedule_state(reply: Reply) -> Result<renderer::ScheduleState, TabErro
     }
 }
 
+fn reply_document_state(reply: Reply) -> Result<renderer::DocumentLoadState, TabError> {
+    match reply {
+        Reply::DocumentState(result) => result,
+        Reply::Unit(_)
+        | Reply::Value(_)
+        | Reply::Text(_)
+        | Reply::Screenshot { .. }
+        | Reply::Rgba { .. }
+        | Reply::Generation(_)
+        | Reply::ContentSize(_)
+        | Reply::ScheduleState(_)
+        | Reply::Dom(_) => Err(TabError::ActorStopped),
+    }
+}
+
+// https://html.spec.whatwg.org/multipage/browsers.html#concept-document-origin
+// https://html.spec.whatwg.org/multipage/browsers.html#sandboxed-origin-browsing-context-flag
+fn unmounted_document_origin(
+    frame: FrameId,
+    document_origin: &url::Origin,
+    popup_sandbox: renderer::SandboxFlags,
+) -> Result<renderer::SerializedOrigin, TabError> {
+    if frame != FrameId::MAIN {
+        return Err(TabError::UnknownFrame { frame: frame.get() });
+    }
+    if popup_sandbox.origin_is_opaque() {
+        return Ok(renderer::SerializedOrigin::Opaque);
+    }
+    Ok(renderer::SerializedOrigin::from(document_origin))
+}
+
 fn reply_dom(reply: Reply) -> Result<renderer::DomReply, TabError> {
     match reply {
         Reply::Dom(result) => result.map(|reply| *reply),
@@ -3597,7 +3657,54 @@ fn millis(duration: Duration) -> u64 {
 mod tests {
     use url::Url;
 
-    use super::{TabId, TabTask, same_document};
+    use super::{TabError, TabId, TabTask, same_document, unmounted_document_origin};
+
+    // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-origin
+    // https://html.spec.whatwg.org/multipage/browsers.html#sandboxed-origin-browsing-context-flag
+    #[test]
+    fn an_unmounted_tab_reports_its_document_origin_instead_of_parsing_about_blank() {
+        let creator = Url::parse("https://creator.test/")
+            .expect("creator url")
+            .origin();
+        assert_eq!(
+            unmounted_document_origin(
+                renderer::FrameId::MAIN,
+                &creator,
+                renderer::SandboxFlags::empty()
+            )
+            .expect("origin")
+            .to_string(),
+            "https://creator.test"
+        );
+        assert_eq!(
+            unmounted_document_origin(
+                renderer::FrameId::MAIN,
+                &creator,
+                renderer::SandboxFlags::parse(Some("allow-scripts"))
+            )
+            .expect("origin")
+            .to_string(),
+            "null"
+        );
+        assert_eq!(
+            unmounted_document_origin(
+                renderer::FrameId::MAIN,
+                &url::Origin::new_opaque(),
+                renderer::SandboxFlags::empty()
+            )
+            .expect("origin")
+            .to_string(),
+            "null"
+        );
+        assert_eq!(
+            unmounted_document_origin(
+                renderer::FrameId::new(2),
+                &creator,
+                renderer::SandboxFlags::empty()
+            ),
+            Err(TabError::UnknownFrame { frame: 2 })
+        );
+    }
 
     #[test]
     fn a_fragment_navigation_still_names_the_loaded_document() {
