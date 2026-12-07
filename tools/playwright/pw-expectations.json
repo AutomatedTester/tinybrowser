@@ -31,10 +31,6 @@
     "expected": "FAIL",
     "reason": "Error: expect(received).toBeTruthy()"
   },
-  "page-basic.spec.ts::page.url should include hashes": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
-  },
   "page-basic.spec.ts::should have sane user agent": {
     "expected": "FAIL",
     "reason": "Error: expect(received).toBe(expected) // Object.is equality"
@@ -222,10 +218,6 @@
   "page-history.spec.ts::page.goBack should work for file urls": {
     "expected": "FAIL",
     "reason": "Error: page.goto: Protocol error (Page.navigate): Cannot navigate to invalid URL"
-  },
-  "page-history.spec.ts::page.goBack should work with HistoryAPI": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
   },
   "page-history.spec.ts::page.goForward during renderer-initiated navigation": {
     "expected": "FAIL",
