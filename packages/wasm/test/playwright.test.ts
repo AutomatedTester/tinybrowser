@@ -21,6 +21,7 @@ import type {
   NodeState,
   RawContext,
   RawEngine,
+  RawGotoOutcome,
   RawIdentitySpec,
   RawInputEvent,
   RawOpenedTab,
@@ -725,7 +726,7 @@ class FakeTab implements RawTab {
     this.#loadPending = true;
   }
 
-  goto(url: string): void {
+  goto(url: string): RawGotoOutcome {
     this.#url = url;
     if (url === "about:blank") this.#document.load("");
     else this.#document.load(this.#state.config.html ?? "fake document");
@@ -738,6 +739,7 @@ class FakeTab implements RawTab {
     if (this.#state.config.navigationError !== undefined) {
       this.#navigationError = this.#state.config.navigationError;
     }
+    return "cross-document";
   }
 
   back(): boolean {
