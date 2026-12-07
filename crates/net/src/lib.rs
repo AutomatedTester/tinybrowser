@@ -37,7 +37,8 @@ pub use fetch::{
     StreamId, cross_origin_credentials,
 };
 pub use identity::{
-    Brand, ClientHints, Identity, IdentitySpec, InvalidIdentity, UserAgent, ValidIdentity,
+    Brand, ClientHints, Identity, IdentitySpec, InvalidIdentity, LanguageTag, UserAgent,
+    ValidIdentity,
 };
 pub use protocol::{
     HeaderError, HeaderMap, InvalidMethod, Method, basic_authorization, combined_header,

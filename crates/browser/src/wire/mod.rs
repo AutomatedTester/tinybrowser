@@ -117,6 +117,10 @@ pub enum Command {
     SetTimeZone {
         time_zone: Option<renderer::TimeZone>,
     },
+    // https://w3c.github.io/webdriver-bidi/#module-emulation
+    SetEmulation {
+        emulation: Box<renderer::Emulation>,
+    },
     ContentSize {
         frame: FrameId,
     },

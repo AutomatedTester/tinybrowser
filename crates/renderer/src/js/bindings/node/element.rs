@@ -39,8 +39,8 @@ use crate::js::world::{NodeReference, SameObject, World};
 use super::JsNode;
 use super::core::{adopt_node, insert_tree_node, insertion_tree_nodes, upgrade_parsed_tree};
 use super::document::{
-    fragment_base_url, html_fragment_context, parse_html_fragment_snapshots, place_adjacent_rest,
-    register_inserted_iframes,
+    fragment_base_url, fragment_scripting_enabled, html_fragment_context,
+    parse_html_fragment_snapshots, place_adjacent_rest, register_inserted_iframes,
 };
 
 include!(concat!(env!("OUT_DIR"), "/Element.rs"));
@@ -108,7 +108,13 @@ pub(super) fn replace_with_markup(
 
     let snapshots = {
         let (base_url, font_ctx) = fragment_base_url(ctx, element);
-        parse_html_fragment_snapshots(markup, &context, &base_url, font_ctx)
+        parse_html_fragment_snapshots(
+            markup,
+            &context,
+            &base_url,
+            font_ctx,
+            fragment_scripting_enabled(ctx),
+        )
     };
 
     let container = element;
@@ -416,7 +422,13 @@ fn insert_html_unsafe(
 ) -> Result<()> {
     let snapshots = {
         let (base_url, font_ctx) = fragment_base_url(ctx, target);
-        parse_html_fragment_snapshots(markup, &point.context, &base_url, font_ctx)
+        parse_html_fragment_snapshots(
+            markup,
+            &point.context,
+            &base_url,
+            font_ctx,
+            fragment_scripting_enabled(ctx),
+        )
     };
     let owner = world_for_node(ctx, point.container)?;
     let world = owner.borrow();
@@ -2551,7 +2563,13 @@ impl JsNode {
         .ok_or_else(|| Exception::throw_type(&ctx, "insertAdjacentHTML requires an element"))?;
         let snapshots = {
             let (base_url, font_ctx) = fragment_base_url(&ctx, element);
-            parse_html_fragment_snapshots(&text.0, &context, &base_url, font_ctx)
+            parse_html_fragment_snapshots(
+                &text.0,
+                &context,
+                &base_url,
+                font_ctx,
+                fragment_scripting_enabled(&ctx),
+            )
         };
         let world = world(&ctx)?;
         let world = world.borrow();
@@ -2660,7 +2678,13 @@ impl JsNode {
         };
         let snapshots = {
             let (base_url, font_ctx) = fragment_base_url(ctx, element);
-            parse_html_fragment_snapshots(&value.0, &context, &base_url, font_ctx)
+            parse_html_fragment_snapshots(
+                &value.0,
+                &context,
+                &base_url,
+                font_ctx,
+                fragment_scripting_enabled(ctx),
+            )
         };
 
         let world = world_rc.borrow();

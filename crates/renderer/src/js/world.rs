@@ -1819,6 +1819,12 @@ impl World {
         self.doc.borrow()
     }
 
+    // https://html.spec.whatwg.org/multipage/webappapis.html#concept-n-noscript
+    // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-scripting-is-enabled
+    pub(crate) fn scripting_disabled(&self) -> bool {
+        self.doc().sandbox.scripts_disabled() || self.runtime.emulation.borrow().scripting_disabled
+    }
+
     pub(crate) fn doc_mut(&self) -> RefMut<'_, DocumentData> {
         self.doc.borrow_mut()
     }

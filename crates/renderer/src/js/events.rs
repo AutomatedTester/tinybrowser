@@ -2248,12 +2248,7 @@ fn call_handler_attribute<'js>(
         return Ok(());
     };
     // https://html.spec.whatwg.org/multipage/browsers.html#sandboxed-scripts-browsing-context-flag
-    if bindings::world(ctx)?
-        .borrow()
-        .doc()
-        .sandbox
-        .scripts_disabled()
-    {
+    if bindings::world(ctx)?.borrow().scripting_disabled() {
         return Ok(());
     }
     let name = handler_attribute_name(typ);
@@ -2336,7 +2331,7 @@ pub(crate) fn current_handler_value<'js>(
                 let document =
                     target.map_or_else(|| world.main_document_id(), |id| Some(id.document_id()));
                 document.is_some_and(|document| world.main_document_id() == Some(document))
-                    && !world.doc().sandbox.scripts_disabled()
+                    && !world.scripting_disabled()
             };
             if !has_context {
                 return Ok(Value::new_null(ctx.clone()));

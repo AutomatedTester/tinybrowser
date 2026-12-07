@@ -9,6 +9,7 @@ use url::Url;
 
 use crate::actor::TabId;
 use crate::broadcast::RendererEventHub;
+use crate::emulation::{EmulationConfig, EmulationUpdate, Target};
 use crate::intercept::NetworkBroker;
 use crate::network::{NetworkContext, TabNetworkHandle, TransportConfig};
 use crate::profile::store::ProfileStorage;
@@ -166,23 +167,60 @@ impl ContextInitScripts {
 }
 
 // https://w3c.github.io/webdriver-bidi/#module-emulation
-#[derive(Default)]
 pub(crate) struct ContextEmulation {
+    // https://w3c.github.io/webdriver-bidi/#type-browser-UserContext
+    user_context: UserContextId,
     // https://tc39.es/ecma262/#sec-systemtimezoneidentifier
     default_time_zone: Option<renderer::TimeZone>,
     // https://w3c.github.io/webdriver-bidi/#timezone-overrides-map
     time_zone: RwLock<Option<renderer::TimeZone>>,
     // https://w3c.github.io/webdriver-bidi/#emulated-user-agent-user-context-user-agent
     identity: RwLock<Option<net::ValidIdentity>>,
+    // https://w3c.github.io/webdriver-bidi/#webdriver-configuration
+    config: Arc<RwLock<EmulationConfig>>,
+}
+
+impl Default for ContextEmulation {
+    fn default() -> Self {
+        Self::new(
+            UserContextId::default_context(),
+            None,
+            Arc::new(RwLock::new(EmulationConfig::default())),
+        )
+    }
 }
 
 impl ContextEmulation {
-    fn new(default_time_zone: Option<renderer::TimeZone>) -> Self {
+    fn new(
+        user_context: UserContextId,
+        default_time_zone: Option<renderer::TimeZone>,
+        config: Arc<RwLock<EmulationConfig>>,
+    ) -> Self {
         Self {
+            user_context,
             default_time_zone,
             time_zone: RwLock::new(None),
             identity: RwLock::new(None),
+            config,
         }
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#get-webdriver-configuration-value
+    #[must_use]
+    pub(crate) fn resolve(&self, tab: Option<TabId>) -> renderer::Emulation {
+        self.config
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .resolve(tab, &self.user_context)
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-emulated-language
+    #[must_use]
+    pub(crate) fn locale(&self, tab: Option<TabId>) -> Option<net::LanguageTag> {
+        self.config
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .locale(tab, &self.user_context)
     }
 
     // https://w3c.github.io/webdriver-bidi/#command-emulation-setTimezoneOverride
@@ -245,6 +283,8 @@ pub(crate) struct BrowserContext {
     ephemeral: RwLock<HashMap<UserContextId, Arc<StoragePartition>>>,
     next_user_context: AtomicU64,
     sessions: Arc<SessionStorage>,
+    // https://w3c.github.io/webdriver-bidi/#webdriver-configuration
+    emulation: Arc<RwLock<EmulationConfig>>,
 }
 
 impl BrowserContext {
@@ -259,7 +299,12 @@ impl BrowserContext {
         let mut default_options = network_options.clone();
         default_options.cookie_jar = Some(cookies.jar());
         let default_transport = transport.build();
-        let emulation = Arc::new(ContextEmulation::default());
+        let config = Arc::new(RwLock::new(EmulationConfig::default()));
+        let emulation = Arc::new(ContextEmulation::new(
+            UserContextId::default_context(),
+            None,
+            Arc::clone(&config),
+        ));
         let network = NetworkContext::new(
             default_options,
             default_transport,
@@ -293,6 +338,7 @@ impl BrowserContext {
             ephemeral: RwLock::new(HashMap::new()),
             next_user_context: AtomicU64::new(1),
             sessions: Arc::new(SessionStorage::default()),
+            emulation: config,
         })
     }
 
@@ -333,7 +379,11 @@ impl BrowserContext {
             .build();
         #[cfg(target_family = "wasm")]
         let transport = self.transport.build();
-        let emulation = Arc::new(ContextEmulation::new(options.time_zone));
+        let emulation = Arc::new(ContextEmulation::new(
+            id.clone(),
+            options.time_zone,
+            Arc::clone(&self.emulation),
+        ));
         let network = NetworkContext::new(
             agent_options,
             transport,
@@ -367,11 +417,19 @@ impl BrowserContext {
         if id.is_default() {
             return false;
         }
-        self.ephemeral
+        let removed = self
+            .ephemeral
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(id)
-            .is_some()
+            .is_some();
+        if removed {
+            self.emulation
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .forget_user_context(id);
+        }
+        removed
     }
 
     #[must_use]
@@ -436,6 +494,36 @@ impl BrowserContext {
             .is_some()
     }
 
+    // https://w3c.github.io/webdriver-bidi/#store-webdriver-configuration
+    #[must_use]
+    pub(crate) fn store_emulation(&self, target: Target, update: EmulationUpdate) -> bool {
+        if let Target::UserContext(context) = &target
+            && !self.has_user_context(context)
+        {
+            return false;
+        }
+        self.emulation
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .store(target, update);
+        true
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#store-webdriver-configuration
+    #[must_use]
+    pub(crate) fn store_locale(&self, target: Target, locale: Option<net::LanguageTag>) -> bool {
+        if let Target::UserContext(context) = &target
+            && !self.has_user_context(context)
+        {
+            return false;
+        }
+        self.emulation
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .store_locale(target, locale);
+        true
+    }
+
     pub(crate) fn add_context_init_script(
         &self,
         context: &UserContextId,
@@ -486,6 +574,10 @@ impl BrowserContext {
 
     pub(crate) fn close_tab(&self, tab: TabId) {
         self.sessions.remove_namespace(tab);
+        self.emulation
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .forget_tab(tab);
     }
 
     pub(crate) async fn persist(&self) -> io::Result<()> {
@@ -589,6 +681,8 @@ mod tests {
     use std::sync::Arc;
 
     use super::{BrowserContext, ContextInitScripts, ResolvedUserContextOptions, UserContextId};
+    use crate::actor::TabId;
+    use crate::emulation::{EmulationUpdate, Target};
     use crate::intercept::NetworkBroker;
     use crate::network::TransportConfig;
     use crate::profile::store::MemoryProfileStorage;
@@ -697,6 +791,118 @@ mod tests {
             emulation(&context, &user_context).time_zone(),
             Some(default),
             "clearing the override restores the context default"
+        );
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#get-webdriver-configuration-value
+    #[test]
+    fn emulation_overrides_follow_the_tab_context_and_global_precedence() {
+        let context = context();
+        let user_context = context.create_user_context(ResolvedUserContextOptions::default());
+        let tab = TabId::new(1);
+        let other = TabId::new(2);
+        let position =
+            renderer::GeolocationEmulation::Position(Box::new(renderer::GeolocationCoordinates {
+                latitude: renderer::FiniteF64::new(4.0).expect("finite"),
+                longitude: renderer::FiniteF64::new(2.0).expect("finite"),
+                accuracy: renderer::FiniteF64::new(1.0).expect("finite"),
+                altitude: None,
+                altitude_accuracy: None,
+                heading: None,
+                speed: None,
+            }));
+        let orientation =
+            renderer::ScreenOrientation::new(renderer::OrientationType::PortraitSecondary, false);
+        assert!(context.store_emulation(
+            Target::Global,
+            EmulationUpdate::Geolocation(Some(position.clone()))
+        ));
+        assert!(context.store_emulation(
+            Target::UserContext(user_context.clone()),
+            EmulationUpdate::ScreenOrientation(Some(orientation))
+        ));
+        assert!(context.store_emulation(
+            Target::Tab(tab),
+            EmulationUpdate::ForcedColors(Some(renderer::ForcedColorsTheme::Dark))
+        ));
+
+        let resolved = emulation(&context, &user_context).resolve(Some(tab));
+        assert_eq!(resolved.geolocation, Some(position.clone()));
+        assert_eq!(resolved.screen_orientation, Some(orientation));
+        assert_eq!(
+            resolved.forced_colors,
+            Some(renderer::ForcedColorsTheme::Dark)
+        );
+        let sibling = emulation(&context, &user_context).resolve(Some(other));
+        assert_eq!(sibling.geolocation, Some(position));
+        assert_eq!(sibling.screen_orientation, Some(orientation));
+        assert_eq!(
+            sibling.forced_colors, None,
+            "a tab override stays with its navigable"
+        );
+
+        context.close_tab(tab);
+        assert_eq!(
+            emulation(&context, &user_context)
+                .resolve(Some(tab))
+                .forced_colors,
+            None,
+            "closing a tab forgets its override"
+        );
+        assert!(context.remove_user_context(&user_context));
+        assert_eq!(
+            emulation(&context, &UserContextId::default_context())
+                .resolve(Some(tab))
+                .screen_orientation,
+            None,
+            "removing a user context forgets its override"
+        );
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#store-webdriver-configuration
+    #[test]
+    fn clearing_a_target_restores_the_value_stored_at_the_scope_below_it() {
+        let context = context();
+        let user_context = context.create_user_context(ResolvedUserContextOptions::default());
+        let tab = TabId::new(1);
+        let global =
+            renderer::ScreenOrientation::new(renderer::OrientationType::LandscapePrimary, false);
+        let inherited =
+            renderer::ScreenOrientation::new(renderer::OrientationType::PortraitPrimary, false);
+        let own =
+            renderer::ScreenOrientation::new(renderer::OrientationType::PortraitSecondary, false);
+        for (target, orientation) in [
+            (Target::Global, global),
+            (Target::UserContext(user_context.clone()), inherited),
+            (Target::Tab(tab), own),
+        ] {
+            assert!(context.store_emulation(
+                target,
+                EmulationUpdate::ScreenOrientation(Some(orientation))
+            ));
+        }
+        let resolved = |tab| {
+            emulation(&context, &user_context)
+                .resolve(Some(tab))
+                .screen_orientation
+        };
+        assert_eq!(resolved(tab), Some(own));
+        assert!(
+            context.store_emulation(Target::Tab(tab), EmulationUpdate::ScreenOrientation(None))
+        );
+        assert_eq!(
+            resolved(tab),
+            Some(inherited),
+            "clearing a tab override falls back to its user context"
+        );
+        assert!(context.store_emulation(
+            Target::UserContext(user_context.clone()),
+            EmulationUpdate::ScreenOrientation(None)
+        ));
+        assert_eq!(
+            resolved(tab),
+            Some(global),
+            "clearing a user context override falls back to the global value"
         );
     }
 

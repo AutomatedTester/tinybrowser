@@ -413,6 +413,34 @@ impl BrowserHandle {
         }
     }
 
+    // https://w3c.github.io/webdriver-bidi/#store-webdriver-configuration
+    pub fn store_emulation(
+        &self,
+        target: crate::Target,
+        update: crate::EmulationUpdate,
+    ) -> Result<(), BrowserError> {
+        self.ensure_open()?;
+        if self.context.store_emulation(target, update) {
+            Ok(())
+        } else {
+            Err(BrowserError::UnknownUserContext)
+        }
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#store-webdriver-configuration
+    pub fn store_locale(
+        &self,
+        target: crate::Target,
+        locale: Option<net::LanguageTag>,
+    ) -> Result<(), BrowserError> {
+        self.ensure_open()?;
+        if self.context.store_locale(target, locale) {
+            Ok(())
+        } else {
+            Err(BrowserError::UnknownUserContext)
+        }
+    }
+
     pub fn add_context_init_script(
         &self,
         user_context: &UserContextId,

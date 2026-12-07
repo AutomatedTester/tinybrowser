@@ -750,6 +750,7 @@ impl Session {
                 | Command::SetViewport { .. }
                 | Command::SetIdentity { .. }
                 | Command::SetTimeZone { .. }
+                | Command::SetEmulation { .. }
                 | Command::ContentSize { .. }
                 | Command::WaitForJs { .. }
                 | Command::CancelWait { .. }
@@ -1049,6 +1050,11 @@ fn stream_error(message: &str) -> TabError {
     }
 }
 
+fn applied(apply: impl FnOnce()) -> Handled {
+    apply();
+    Handled::Reply(Reply::Unit(Ok(())))
+}
+
 fn handle_command(engine: &mut Engine, command: Command) -> Handled {
     match command {
         Command::ExecuteScript {
@@ -1075,21 +1081,13 @@ fn handle_command(engine: &mut Engine, command: Command) -> Handled {
             engine.add_binding(&name, run_immediately);
             Handled::Reply(Reply::Unit(Ok(())))
         }
-        Command::RemoveInitScript { id } => {
-            engine.remove_init_script(id);
-            Handled::Reply(Reply::Unit(Ok(())))
-        }
+        Command::RemoveInitScript { id } => applied(|| engine.remove_init_script(id)),
         Command::SetViewport { frame, viewport } => {
             Handled::Reply(Reply::Unit(engine.set_viewport(frame, viewport)))
         }
-        Command::SetIdentity { identity } => {
-            engine.set_identity(*identity);
-            Handled::Reply(Reply::Unit(Ok(())))
-        }
-        Command::SetTimeZone { time_zone } => {
-            engine.set_time_zone(time_zone);
-            Handled::Reply(Reply::Unit(Ok(())))
-        }
+        Command::SetIdentity { identity } => applied(|| engine.set_identity(*identity)),
+        Command::SetTimeZone { time_zone } => applied(|| engine.set_time_zone(time_zone)),
+        Command::SetEmulation { emulation } => applied(|| engine.set_emulation(*emulation)),
         Command::ContentSize { frame } => {
             Handled::Reply(Reply::ContentSize(engine.content_size(frame)))
         }
@@ -1104,10 +1102,7 @@ fn handle_command(engine: &mut Engine, command: Command) -> Handled {
             engine.add_js_waiter(id, frame, source);
             Handled::Reply(Reply::Unit(Ok(())))
         }
-        Command::CancelWait { id } => {
-            engine.cancel_js_waiter(id);
-            Handled::Reply(Reply::Unit(Ok(())))
-        }
+        Command::CancelWait { id } => applied(|| engine.cancel_js_waiter(id)),
         Command::Screenshot { frame, request } => screenshot(engine, frame, &request),
         Command::Render { frame, request } => render(engine, frame, &request),
         Command::DocumentGeneration { frame } => {

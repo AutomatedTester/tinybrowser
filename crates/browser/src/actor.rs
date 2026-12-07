@@ -257,17 +257,7 @@ enum Command {
         viewport: renderer::Viewport,
         reply: ReplySender<()>,
     },
-    SetIdentity {
-        identity: Option<Box<net::ValidIdentity>>,
-        reply: ReplySender<()>,
-    },
-    SetTimeZone {
-        time_zone: Option<renderer::TimeZone>,
-        reply: ReplySender<()>,
-    },
-    SyncIdentity {
-        reply: ReplySender<()>,
-    },
+    Emulate(EmulationCommand),
     Identity {
         reply: ReplySender<net::ValidIdentity>,
     },
@@ -320,6 +310,25 @@ enum Command {
         reply: ReplySender<Option<renderer::TabState>>,
     },
     Shutdown {
+        reply: ReplySender<()>,
+    },
+}
+
+// https://w3c.github.io/webdriver-bidi/#module-emulation
+enum EmulationCommand {
+    SetIdentity {
+        identity: Option<Box<net::ValidIdentity>>,
+        reply: ReplySender<()>,
+    },
+    SetTimeZone {
+        time_zone: Option<renderer::TimeZone>,
+        reply: ReplySender<()>,
+    },
+    SyncIdentity {
+        reply: ReplySender<()>,
+    },
+    // https://w3c.github.io/webdriver-bidi/#get-webdriver-configuration-value
+    SyncEmulation {
         reply: ReplySender<()>,
     },
 }
@@ -616,9 +625,11 @@ impl TabHandle {
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setUserAgentOverride
     pub async fn set_identity(&self, identity: Option<net::ValidIdentity>) -> Result<(), TabError> {
-        self.ask(|reply| Command::SetIdentity {
-            identity: identity.map(Box::new),
-            reply,
+        self.ask(|reply| {
+            Command::Emulate(EmulationCommand::SetIdentity {
+                identity: identity.map(Box::new),
+                reply,
+            })
         })
         .await
     }
@@ -628,13 +639,20 @@ impl TabHandle {
         &self,
         time_zone: Option<renderer::TimeZone>,
     ) -> Result<(), TabError> {
-        self.ask(|reply| Command::SetTimeZone { time_zone, reply })
+        self.ask(|reply| Command::Emulate(EmulationCommand::SetTimeZone { time_zone, reply }))
             .await
     }
 
     // https://w3c.github.io/webdriver-bidi/#command-emulation-setUserAgentOverride
     pub async fn sync_identity(&self) -> Result<(), TabError> {
-        self.ask(|reply| Command::SyncIdentity { reply }).await
+        self.ask(|reply| Command::Emulate(EmulationCommand::SyncIdentity { reply }))
+            .await
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#get-webdriver-configuration-value
+    pub async fn sync_emulation(&self) -> Result<(), TabError> {
+        self.ask(|reply| Command::Emulate(EmulationCommand::SyncEmulation { reply }))
+            .await
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setUserAgentOverride
@@ -1109,6 +1127,8 @@ impl Tab {
                 secure_context: tab.creator_secure_context,
                 // https://w3c.github.io/webdriver-bidi/#command-emulation-setTimezoneOverride
                 time_zone: tab.time_zone.or_else(|| partition.emulation.time_zone()),
+                // https://w3c.github.io/webdriver-bidi/#get-webdriver-configuration-value
+                emulation: partition.emulation.resolve(Some(id)),
             }),
             url: net::about_blank(),
             space: MainSpace::Inherit,
@@ -1861,7 +1881,13 @@ impl Tab {
             popup_sandbox: self.popup_sandbox,
             secure_context: None,
             time_zone: self.time_zone(),
+            emulation: self.emulation(),
         }
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#get-webdriver-configuration-value
+    fn emulation(&self) -> renderer::Emulation {
+        self.partition.emulation.resolve(Some(self.id))
     }
 
     // https://w3c.github.io/webdriver-bidi/#command-emulation-setTimezoneOverride
@@ -3020,9 +3046,6 @@ impl Command {
             | Command::ImportHistory { reply, .. }
             | Command::RemoveInitScript { reply, .. }
             | Command::SetViewport { reply, .. }
-            | Command::SetIdentity { reply, .. }
-            | Command::SetTimeZone { reply, .. }
-            | Command::SyncIdentity { reply }
             | Command::SetExtraHeaders { reply, .. }
             | Command::AddBinding { reply, .. } => reply.is_closed(),
             Command::Goto { reply, .. } => reply.is_closed(),
@@ -3043,6 +3066,7 @@ impl Command {
                 reply.is_closed()
             }
             Command::Inspect(inspect) => inspect.abandoned(),
+            Command::Emulate(emulate) => emulate.abandoned(),
         }
     }
 
@@ -3101,13 +3125,7 @@ impl Command {
                 viewport,
                 reply,
             } => answer(reply, set_viewport(tab, frame, viewport).await),
-            Command::SetIdentity { identity, reply } => {
-                answer(reply, set_identity(tab, identity.map(|value| *value)).await);
-            }
-            Command::SetTimeZone { time_zone, reply } => {
-                answer(reply, set_time_zone(tab, time_zone).await);
-            }
-            Command::SyncIdentity { reply } => answer(reply, sync_identity(tab).await),
+            Command::Emulate(emulate) => emulate.serve(tab).await,
             Command::Identity { reply } => answer(reply, Ok(tab.network.identity())),
             Command::SetExtraHeaders { headers, reply } => {
                 answer(reply, set_extra_headers(tab, &headers));
@@ -3144,6 +3162,30 @@ impl Command {
             }
         }
         TabOutcome::Continue
+    }
+}
+
+impl EmulationCommand {
+    fn abandoned(&self) -> bool {
+        match self {
+            Self::SetIdentity { reply, .. }
+            | Self::SetTimeZone { reply, .. }
+            | Self::SyncIdentity { reply }
+            | Self::SyncEmulation { reply } => reply.is_closed(),
+        }
+    }
+
+    async fn serve(self, tab: &mut Tab) {
+        match self {
+            Self::SetIdentity { identity, reply } => {
+                answer(reply, set_identity(tab, identity.map(|value| *value)).await);
+            }
+            Self::SetTimeZone { time_zone, reply } => {
+                answer(reply, set_time_zone(tab, time_zone).await);
+            }
+            Self::SyncIdentity { reply } => answer(reply, sync_identity(tab).await),
+            Self::SyncEmulation { reply } => answer(reply, sync_emulation(tab).await),
+        }
     }
 }
 
@@ -3343,6 +3385,22 @@ async fn sync_identity(tab: &mut Tab) -> Result<(), TabError> {
     if tab.renderer.is_some() {
         tab.renderer_request(RendererCommand::SetIdentity {
             identity: Box::new(effective),
+        })
+        .await
+        .and_then(reply_unit)?;
+    }
+    Ok(())
+}
+
+// https://w3c.github.io/webdriver-bidi/#get-webdriver-configuration-value
+async fn sync_emulation(tab: &mut Tab) -> Result<(), TabError> {
+    let emulation = tab.emulation();
+    if let Some(mount) = tab.pending_mount.as_mut() {
+        mount.mount.tab.emulation.clone_from(&emulation);
+    }
+    if tab.renderer.is_some() {
+        tab.renderer_request(RendererCommand::SetEmulation {
+            emulation: Box::new(emulation),
         })
         .await
         .and_then(reply_unit)?;

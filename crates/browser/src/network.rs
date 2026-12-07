@@ -332,6 +332,14 @@ impl TabNetworkHandle {
         if overrides.identity.is_none() {
             overrides.identity = self.emulation.identity();
         }
+        // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-emulated-language
+        if let Some(locale) = self.emulation.locale(self.tab_id) {
+            let base = overrides
+                .identity
+                .take()
+                .unwrap_or_else(|| self.dialer.agent().identity().clone());
+            overrides.identity = Some(base.localized(&locale));
+        }
         overrides
     }
 

@@ -1,0 +1,263 @@
+use std::collections::HashMap;
+
+use crate::actor::TabId;
+use crate::context::UserContextId;
+
+// https://w3c.github.io/webdriver-bidi/#store-webdriver-configuration
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Target {
+    Global,
+    UserContext(UserContextId),
+    Tab(TabId),
+}
+
+// https://w3c.github.io/webdriver-bidi/#get-webdriver-configuration-value
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Scoped<T> {
+    global: Option<T>,
+    user_contexts: HashMap<UserContextId, T>,
+    tabs: HashMap<TabId, T>,
+}
+
+impl<T> Default for Scoped<T> {
+    fn default() -> Self {
+        Self {
+            global: None,
+            user_contexts: HashMap::new(),
+            tabs: HashMap::new(),
+        }
+    }
+}
+
+impl<T> Scoped<T> {
+    // https://w3c.github.io/webdriver-bidi/#store-webdriver-configuration
+    pub(crate) fn store(&mut self, target: Target, value: Option<T>) {
+        match (target, value) {
+            (Target::Global, value) => self.global = value,
+            (Target::UserContext(user_context), Some(value)) => {
+                self.user_contexts.insert(user_context, value);
+            }
+            (Target::UserContext(user_context), None) => {
+                self.user_contexts.remove(&user_context);
+            }
+            (Target::Tab(tab), Some(value)) => {
+                self.tabs.insert(tab, value);
+            }
+            (Target::Tab(tab), None) => {
+                self.tabs.remove(&tab);
+            }
+        }
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#get-webdriver-configuration-value
+    #[must_use]
+    pub(crate) fn resolve(&self, tab: Option<TabId>, user_context: &UserContextId) -> Option<&T> {
+        tab.and_then(|tab| self.tabs.get(&tab))
+            .or_else(|| self.user_contexts.get(user_context))
+            .or(self.global.as_ref())
+    }
+
+    pub(crate) fn forget_tab(&mut self, tab: TabId) {
+        self.tabs.remove(&tab);
+    }
+
+    pub(crate) fn forget_user_context(&mut self, user_context: &UserContextId) {
+        self.user_contexts.remove(user_context);
+    }
+}
+
+// https://w3c.github.io/webdriver-bidi/#module-emulation
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EmulationUpdate {
+    // https://w3c.github.io/webdriver-bidi/#command-emulation-setScriptingEnabled
+    ScriptingDisabled(Option<bool>),
+    // https://w3c.github.io/webdriver-bidi/#command-emulation-setGeolocationOverride
+    Geolocation(Option<renderer::GeolocationEmulation>),
+    // https://w3c.github.io/webdriver-bidi/#command-emulation-setScreenOrientationOverride
+    ScreenOrientation(Option<renderer::ScreenOrientation>),
+    // https://w3c.github.io/webdriver-bidi/#command-emulation-setForcedColorsModeThemeOverride
+    ForcedColors(Option<renderer::ForcedColorsTheme>),
+}
+
+// https://w3c.github.io/webdriver-bidi/#webdriver-configuration
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EmulationConfig {
+    // https://w3c.github.io/webdriver-bidi/#scripting-enabled-overrides-map
+    scripting_disabled: Scoped<bool>,
+    // https://w3c.github.io/webdriver-bidi/#geolocation-override-configuration
+    geolocation: Scoped<renderer::GeolocationEmulation>,
+    // https://w3c.github.io/webdriver-bidi/#screen-orientation-overrides-map
+    screen_orientation: Scoped<renderer::ScreenOrientation>,
+    // https://w3c.github.io/webdriver-bidi/#forced-colors-mode-theme-override-configuration
+    forced_colors: Scoped<renderer::ForcedColorsTheme>,
+    // https://w3c.github.io/webdriver-bidi/#locale-overrides-map
+    locale: Scoped<net::LanguageTag>,
+}
+
+impl EmulationConfig {
+    // https://w3c.github.io/webdriver-bidi/#store-webdriver-configuration
+    pub(crate) fn store(&mut self, target: Target, update: EmulationUpdate) {
+        match update {
+            EmulationUpdate::ScriptingDisabled(disabled) => {
+                self.scripting_disabled.store(target, disabled);
+            }
+            EmulationUpdate::Geolocation(geolocation) => {
+                self.geolocation.store(target, geolocation);
+            }
+            EmulationUpdate::ScreenOrientation(orientation) => {
+                self.screen_orientation.store(target, orientation);
+            }
+            EmulationUpdate::ForcedColors(theme) => self.forced_colors.store(target, theme),
+        }
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#store-webdriver-configuration
+    pub(crate) fn store_locale(&mut self, target: Target, locale: Option<net::LanguageTag>) {
+        self.locale.store(target, locale);
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#get-webdriver-configuration-value
+    #[must_use]
+    pub(crate) fn resolve(
+        &self,
+        tab: Option<TabId>,
+        user_context: &UserContextId,
+    ) -> renderer::Emulation {
+        // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-scripting-is-enabled
+        let scripting_disabled = self
+            .scripting_disabled
+            .resolve(tab, user_context)
+            .copied()
+            .unwrap_or(false);
+        renderer::Emulation {
+            scripting_disabled,
+            geolocation: self.geolocation.resolve(tab, user_context).cloned(),
+            screen_orientation: self.screen_orientation.resolve(tab, user_context).copied(),
+            forced_colors: self.forced_colors.resolve(tab, user_context).copied(),
+        }
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-emulated-language
+    #[must_use]
+    pub(crate) fn locale(
+        &self,
+        tab: Option<TabId>,
+        user_context: &UserContextId,
+    ) -> Option<net::LanguageTag> {
+        self.locale.resolve(tab, user_context).cloned()
+    }
+
+    pub(crate) fn forget_tab(&mut self, tab: TabId) {
+        self.scripting_disabled.forget_tab(tab);
+        self.geolocation.forget_tab(tab);
+        self.screen_orientation.forget_tab(tab);
+        self.forced_colors.forget_tab(tab);
+        self.locale.forget_tab(tab);
+    }
+
+    pub(crate) fn forget_user_context(&mut self, user_context: &UserContextId) {
+        self.scripting_disabled.forget_user_context(user_context);
+        self.geolocation.forget_user_context(user_context);
+        self.screen_orientation.forget_user_context(user_context);
+        self.forced_colors.forget_user_context(user_context);
+        self.locale.forget_user_context(user_context);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EmulationConfig, EmulationUpdate, Scoped, Target};
+    use crate::actor::TabId;
+    use crate::context::UserContextId;
+
+    fn context_id(name: &str) -> UserContextId {
+        UserContextId::parse(name).expect("user context")
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#get-webdriver-configuration-value
+    #[test]
+    fn resolve_prefers_the_tab_then_its_user_context_then_global() {
+        let tab = TabId::new(1);
+        let other = TabId::new(2);
+        let user_context = context_id("work");
+        let mut scoped = Scoped::default();
+        assert_eq!(scoped.resolve(Some(tab), &user_context), None);
+        scoped.store(Target::Global, Some("global"));
+        scoped.store(Target::UserContext(user_context.clone()), Some("context"));
+        scoped.store(Target::Tab(tab), Some("tab"));
+        assert_eq!(scoped.resolve(Some(tab), &user_context), Some(&"tab"));
+        assert_eq!(scoped.resolve(Some(other), &user_context), Some(&"context"));
+        assert_eq!(
+            scoped.resolve(Some(other), &context_id("guest")),
+            Some(&"global")
+        );
+        scoped.store(Target::Tab(tab), None);
+        assert_eq!(scoped.resolve(Some(tab), &user_context), Some(&"context"));
+        scoped.store(Target::UserContext(user_context.clone()), None);
+        assert_eq!(scoped.resolve(Some(tab), &user_context), Some(&"global"));
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#get-webdriver-configuration-value
+    #[test]
+    fn forgetting_a_tab_or_user_context_drops_only_its_own_values() {
+        let tab = TabId::new(1);
+        let user_context = context_id("work");
+        let mut scoped = Scoped::default();
+        scoped.store(Target::Global, Some("global"));
+        scoped.store(Target::UserContext(user_context.clone()), Some("context"));
+        scoped.store(Target::Tab(tab), Some("tab"));
+        scoped.forget_tab(tab);
+        assert_eq!(scoped.resolve(Some(tab), &user_context), Some(&"context"));
+        scoped.forget_user_context(&user_context);
+        assert_eq!(scoped.resolve(Some(tab), &user_context), Some(&"global"));
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-scripting-is-enabled
+    #[test]
+    fn scripting_disabled_resolves_per_navigable_and_can_be_re_enabled() {
+        let tab = TabId::new(1);
+        let user_context = context_id("work");
+        let mut config = EmulationConfig::default();
+        assert!(!config.resolve(Some(tab), &user_context).scripting_disabled);
+        config.store(
+            Target::UserContext(user_context.clone()),
+            EmulationUpdate::ScriptingDisabled(Some(true)),
+        );
+        assert!(config.resolve(Some(tab), &user_context).scripting_disabled);
+        config.store(
+            Target::Tab(tab),
+            EmulationUpdate::ScriptingDisabled(Some(false)),
+        );
+        assert!(!config.resolve(Some(tab), &user_context).scripting_disabled);
+        config.store(Target::Tab(tab), EmulationUpdate::ScriptingDisabled(None));
+        assert!(config.resolve(Some(tab), &user_context).scripting_disabled);
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-emulated-language
+    #[test]
+    fn an_emulated_locale_follows_the_same_precedence() {
+        let tab = TabId::new(1);
+        let user_context = context_id("work");
+        let mut config = EmulationConfig::default();
+        let context_locale = net::LanguageTag::parse("de-DE").expect("locale");
+        let tab_locale = net::LanguageTag::parse("fr-CA").expect("locale");
+        config.store_locale(
+            Target::UserContext(user_context.clone()),
+            Some(context_locale.clone()),
+        );
+        assert_eq!(
+            config.locale(Some(tab), &user_context),
+            Some(context_locale)
+        );
+        config.store_locale(Target::Tab(tab), Some(tab_locale.clone()));
+        assert_eq!(config.locale(Some(tab), &user_context), Some(tab_locale));
+        config.store_locale(Target::Tab(tab), None);
+        assert_eq!(
+            config.locale(Some(tab), &user_context),
+            Some(net::LanguageTag::parse("de-DE").expect("locale"))
+        );
+        config.forget_tab(tab);
+        config.forget_user_context(&user_context);
+        assert_eq!(config.locale(Some(tab), &user_context), None);
+    }
+}

@@ -7,7 +7,7 @@ use crate::wire::{MAX_BODY_CHUNK_BYTES, MAX_CONTROL_BYTES};
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const PROTOCOL_VERSION: u8 = 33;
+pub const PROTOCOL_VERSION: u8 = 34;
 
 pub const HEADER_BYTES: usize = 16;
 
@@ -410,6 +410,15 @@ mod tests {
                 popup_sandbox: renderer::SandboxFlags::parse(Some("allow-scripts allow-popups")),
                 secure_context: Some(false),
                 time_zone: renderer::TimeZone::parse("Asia/Jakarta").ok(),
+                emulation: renderer::Emulation {
+                    scripting_disabled: true,
+                    geolocation: None,
+                    screen_orientation: Some(renderer::ScreenOrientation::new(
+                        renderer::OrientationType::PortraitSecondary,
+                        false,
+                    )),
+                    forced_colors: Some(renderer::ForcedColorsTheme::Dark),
+                },
             };
             let message: crate::wire::ToRenderer = crate::exchange::Frame::Call {
                 id: crate::exchange::RequestId::new(1),

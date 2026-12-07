@@ -26,7 +26,7 @@ pub(crate) enum WriteError {
 pub(crate) fn start(world: &Rc<RefCell<World>>, document: u32) {
     let store = Rc::clone(&world.borrow().runtime.documents);
     // https://html.spec.whatwg.org/multipage/scripting.html#the-noscript-element
-    let scripting_enabled = !world.borrow().doc().sandbox.scripts_disabled();
+    let scripting_enabled = !world.borrow().scripting_disabled();
     let parser = HtmlParser::new(DocumentHandle::new(store, document), scripting_enabled);
     world
         .borrow()
@@ -40,7 +40,7 @@ pub(crate) fn start(world: &Rc<RefCell<World>>, document: u32) {
 fn start_script_created(world: &Rc<RefCell<World>>, document: u32) {
     let store = Rc::clone(&world.borrow().runtime.documents);
     // https://html.spec.whatwg.org/multipage/scripting.html#the-noscript-element
-    let scripting_enabled = !world.borrow().doc().sandbox.scripts_disabled();
+    let scripting_enabled = !world.borrow().scripting_disabled();
     let parser =
         HtmlParser::script_created(DocumentHandle::new(store, document), scripting_enabled);
     world
@@ -354,7 +354,7 @@ fn prepare(world: &Rc<RefCell<World>>, document: u32, node: blitz_traits::node_i
     let node = NodeId { document, node };
     let kind = {
         let world_ref = world.borrow();
-        if world_ref.doc().sandbox.scripts_disabled() {
+        if world_ref.scripting_disabled() {
             return true;
         }
         crate::js::script_at(&world_ref, node)

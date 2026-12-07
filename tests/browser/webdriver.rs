@@ -1528,6 +1528,24 @@ impl Bidi {
             .await;
     }
 
+    async fn evaluate(&mut self, context: &str, expression: &str) -> String {
+        let evaluated = self
+            .ok(
+                "script.evaluate",
+                json!({
+                    "expression": expression,
+                    "target": {"context": context},
+                    "awaitPromise": false,
+                    "resultOwnership": "none",
+                }),
+            )
+            .await;
+        evaluated["result"]["value"]
+            .as_str()
+            .expect("evaluated string")
+            .to_owned()
+    }
+
     async fn emulation_probe(&mut self, context: &str) -> String {
         let evaluated = self
             .ok(
@@ -1667,6 +1685,116 @@ fn bidi_session_end_clears_its_user_context_emulation() {
         assert_eq!(
             second.emulation_probe(&later).await,
             host,
+            "a user context does not carry an ended session's overrides"
+        );
+    });
+}
+
+// https://w3c.github.io/webdriver-bidi/#command-emulation-setLocaleOverride
+// https://w3c.github.io/webdriver-bidi/#command-emulation-setScreenOrientationOverride
+// https://w3c.github.io/webdriver-bidi/#command-emulation-setForcedColorsModeThemeOverride
+// https://w3c.github.io/webdriver-bidi/#command-emulation-setGeolocationOverride
+#[test]
+fn bidi_page_emulation_follows_context_user_context_and_global_overrides() {
+    let server = TestServer::start(
+        vec![
+            ("/", ok("text/html", b"<!doctype html><title>page</title>")),
+            (
+                "/later",
+                ok("text/html", b"<!doctype html><title>later</title>"),
+            ),
+        ],
+        None,
+    );
+    let origin = format!("http://{}", server.address());
+    let probe = "[navigator.language, Intl.DateTimeFormat().resolvedOptions().locale, \
+                 screen.orientation.type, screen.orientation.angle, \
+                 matchMedia('(forced-colors: active)').matches].join(' ')";
+    let (addr, _fixture) = start(Vec::new());
+    bidi_runtime().block_on(async {
+        let mut first = Bidi::connect(&addr).await;
+        let user_context = first.user_context().await;
+        let other_context = first.user_context().await;
+        first
+            .emulate("setLocaleOverride", "locale", json!("de-DE"), "userContexts", &user_context)
+            .await;
+        first
+            .emulate(
+                "setScreenOrientationOverride",
+                "screenOrientation",
+                json!({"natural": "landscape", "type": "portrait-secondary"}),
+                "userContexts",
+                &user_context,
+            )
+            .await;
+        first
+            .ok("emulation.setForcedColorsModeThemeOverride", json!({"theme": "dark"}))
+            .await;
+
+        let later = first
+            .open_tab(&user_context, &format!("{origin}/later"))
+            .await;
+        let outside = first.open_tab(&other_context, &format!("{origin}/")).await;
+        assert_eq!(
+            first.evaluate(&later, probe).await,
+            "de-DE de-DE portrait-secondary 270 true",
+            "a later tab reads its user context and the global overrides"
+        );
+        assert!(
+            server
+                .wait("/later")
+                .to_ascii_lowercase()
+                .contains("accept-language: de-de"),
+            "the navigation request of a later tab carries the emulated locale"
+        );
+        let host = first.evaluate(&outside, probe).await;
+        assert!(
+            !host.contains("de-DE") && !host.contains("portrait-secondary") && host.ends_with("true"),
+            "user context overrides stay inside it, the global one does not: {host}"
+        );
+
+        first
+            .emulate("setLocaleOverride", "locale", json!("fr-CA"), "contexts", &later)
+            .await;
+        first
+            .emulate("setLocaleOverride", "locale", json!("es-ES"), "userContexts", &user_context)
+            .await;
+        let after = first.evaluate(&later, probe).await;
+        assert!(
+            after.starts_with("fr-CA fr-FR"),
+            "a context override outlives a later user context override: {after}"
+        );
+
+        first
+            .ok(
+                "emulation.setGeolocationOverride",
+                json!({"coordinates": {"latitude": 4, "longitude": 2}, "contexts": [later]}),
+            )
+            .await;
+        let position = first
+            .ok(
+                "script.evaluate",
+                json!({
+                    "expression": "new Promise((resolve) => navigator.geolocation.getCurrentPosition(\
+                                   (p) => resolve(p.coords.latitude + ',' + p.coords.longitude + ',' + p.coords.accuracy + ',' + p.coords.altitude), \
+                                   (e) => resolve('error ' + e.code)))",
+                    "target": {"context": later},
+                    "awaitPromise": true,
+                    "resultOwnership": "none",
+                }),
+            )
+            .await;
+        assert_eq!(position["result"]["value"], "4,2,1,null");
+
+        first.ok("session.end", json!({})).await;
+        let mut second = Bidi::connect(&addr).await;
+        let fresh = second.open_tab(&user_context, &format!("{origin}/")).await;
+        let baseline = second.open_tab(&other_context, &format!("{origin}/")).await;
+        let cleared = second.evaluate(&baseline, probe).await;
+        assert!(cleared.ends_with("false"), "session end clears the global override: {cleared}");
+        assert_eq!(
+            second.evaluate(&fresh, probe).await,
+            cleared,
             "a user context does not carry an ended session's overrides"
         );
     });

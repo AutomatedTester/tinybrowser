@@ -7,6 +7,7 @@ mod carrier;
 #[cfg(not(target_family = "wasm"))]
 pub mod child;
 mod context;
+mod emulation;
 mod exchange;
 mod frames;
 mod history;
@@ -39,6 +40,7 @@ pub use browser::{
 };
 pub use carrier::{RendererCarrier, RendererLink};
 pub use context::{DEFAULT_USER_CONTEXT, InitScriptId, UserContextId, UserContextOptions};
+pub use emulation::{EmulationUpdate, Target};
 pub use frames::FrameInfo;
 pub use history::{EntryId, HistoryEntry, HistorySnapshot, ImportedHistoryEntry};
 pub use intercept::{
@@ -53,7 +55,7 @@ pub use manager::{RendererState, SpawnError};
 pub use navigable::NavigableUrl;
 pub use net::{
     Agent, AgentOptions, Brand, Cookie, CookieDomain, CookieFilter, DirectCookie, Identity,
-    IdentitySpec, InvalidIdentity, SameSite, Site, UserAgent, ValidIdentity,
+    IdentitySpec, InvalidIdentity, LanguageTag, SameSite, Site, UserAgent, ValidIdentity,
 };
 #[cfg(not(target_family = "wasm"))]
 pub use net::{
@@ -69,10 +71,11 @@ pub use prompt::{
 pub use renderer::{
     AxNode, AxProperty, AxPropertyValue, AxTreeOptions, ConsoleLevel, ContextName,
     DEFAULT_VIEWPORT, DeviceScaleFactor, DomBoxModel, DomNode, DomNodeState, DomRect,
-    DomRemoteNode, DomReply, DomRequest, DomStyleSheet, FrameId, PromptKind, PromptOutcome,
-    RemoteValue, ResourceLimit, ScreenshotClip, ScreenshotFormat, ScreenshotRequest, ScriptFailure,
-    ScriptSource, SerializedOrigin, StackFrame, TabError, TimeZone, Viewport,
-    is_structurally_valid_language_tag,
+    DomRemoteNode, DomReply, DomRequest, DomStyleSheet, FiniteF64, ForcedColorsTheme, FrameId,
+    GeolocationCoordinates, GeolocationEmulation, OrientationType, PromptKind, PromptOutcome,
+    RemoteValue, ResourceLimit, ScreenOrientation, ScreenshotClip, ScreenshotFormat,
+    ScreenshotRequest, ScriptFailure, ScriptSource, SerializedOrigin, StackFrame, TabError,
+    TimeZone, Viewport, is_structurally_valid_language_tag,
 };
 pub use sandbox::RendererSandbox;
 pub use storage::{OriginStorage, StorageState};

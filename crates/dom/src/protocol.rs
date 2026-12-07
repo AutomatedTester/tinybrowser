@@ -455,6 +455,141 @@ pub struct TabState {
     pub secure_context: Option<bool>,
     // https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setTimezoneOverride
     pub time_zone: Option<TimeZone>,
+    // https://w3c.github.io/webdriver-bidi/#module-emulation
+    pub emulation: Emulation,
+}
+
+// https://w3c.github.io/webdriver-bidi/#get-webdriver-configuration-value
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Emulation {
+    // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-scripting-is-enabled
+    pub scripting_disabled: bool,
+    // https://w3c.github.io/webdriver-bidi/#update-geolocation-override
+    pub geolocation: Option<GeolocationEmulation>,
+    // https://w3c.github.io/webdriver-bidi/#set-emulated-screen-orientation
+    pub screen_orientation: Option<ScreenOrientation>,
+    // https://w3c.github.io/webdriver-bidi/#update-emulated-forced-colors-theme
+    pub forced_colors: Option<ForcedColorsTheme>,
+}
+
+// https://w3c.github.io/webdriver-bidi/#geolocation-override
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GeolocationEmulation {
+    Position(Box<GeolocationCoordinates>),
+    // https://w3c.github.io/geolocation/#dom-geolocationpositionerror-position_unavailable
+    PositionUnavailable,
+}
+
+// https://w3c.github.io/geolocation/#dfn-geolocationcoordinates
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+pub struct FiniteF64(f64);
+
+// https://w3c.github.io/geolocation/#dfn-geolocationcoordinates
+impl Eq for FiniteF64 {}
+
+impl FiniteF64 {
+    #[must_use]
+    pub fn new(value: f64) -> Option<Self> {
+        value.is_finite().then_some(Self(value))
+    }
+
+    #[must_use]
+    pub fn get(self) -> f64 {
+        self.0
+    }
+}
+
+impl<'de> Deserialize<'de> for FiniteF64 {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = f64::deserialize(deserializer)?;
+        Self::new(value).ok_or_else(|| serde::de::Error::custom("a coordinate must be finite"))
+    }
+}
+
+// https://w3c.github.io/geolocation/#coordinates-interface
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GeolocationCoordinates {
+    pub latitude: FiniteF64,
+    pub longitude: FiniteF64,
+    pub accuracy: FiniteF64,
+    pub altitude: Option<FiniteF64>,
+    pub altitude_accuracy: Option<FiniteF64>,
+    pub heading: Option<FiniteF64>,
+    pub speed: Option<FiniteF64>,
+}
+
+// https://w3c.github.io/screen-orientation/#dom-orientationtype
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OrientationType {
+    PortraitPrimary,
+    PortraitSecondary,
+    LandscapePrimary,
+    LandscapeSecondary,
+}
+
+impl OrientationType {
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "portrait-primary" => Some(Self::PortraitPrimary),
+            "portrait-secondary" => Some(Self::PortraitSecondary),
+            "landscape-primary" => Some(Self::LandscapePrimary),
+            "landscape-secondary" => Some(Self::LandscapeSecondary),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PortraitPrimary => "portrait-primary",
+            Self::PortraitSecondary => "portrait-secondary",
+            Self::LandscapePrimary => "landscape-primary",
+            Self::LandscapeSecondary => "landscape-secondary",
+        }
+    }
+}
+
+// https://w3c.github.io/screen-orientation/#dfn-current-orientation-type
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenOrientation {
+    pub kind: OrientationType,
+    pub angle: u16,
+}
+
+impl ScreenOrientation {
+    // https://w3c.github.io/screen-orientation/#dfn-screen-orientation-values-lists
+    #[must_use]
+    pub fn new(kind: OrientationType, natural_portrait: bool) -> Self {
+        let angle = match (natural_portrait, kind) {
+            (true, OrientationType::PortraitPrimary)
+            | (false, OrientationType::LandscapePrimary) => 0,
+            (true, OrientationType::LandscapePrimary)
+            | (false, OrientationType::PortraitPrimary) => 90,
+            (true, OrientationType::PortraitSecondary)
+            | (false, OrientationType::LandscapeSecondary) => 180,
+            (true, OrientationType::LandscapeSecondary)
+            | (false, OrientationType::PortraitSecondary) => 270,
+        };
+        Self { kind, angle }
+    }
+}
+
+// https://drafts.csswg.org/css-color-adjust-1/#enumdef-forcedcolorsmodeautomationtheme
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ForcedColorsTheme {
+    Light,
+    Dark,
+}
+
+impl ForcedColorsTheme {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1875,6 +2010,32 @@ mod target_name_tests {
         assert_eq!(ContextName::parse("_BLANK"), None);
         assert!(TargetName::parse("_self").is_canonical());
         assert!(TargetName::Named(name("frame")).is_canonical());
+    }
+}
+
+#[cfg(test)]
+mod geolocation_coordinate_tests {
+    use super::FiniteF64;
+
+    // https://w3c.github.io/geolocation/#coordinates-interface
+    #[test]
+    fn only_finite_coordinates_are_constructible() {
+        assert!(FiniteF64::new(f64::NAN).is_none());
+        assert!(FiniteF64::new(f64::INFINITY).is_none());
+        assert!(FiniteF64::new(f64::NEG_INFINITY).is_none());
+        let value = FiniteF64::new(-12.5).expect("finite");
+        assert_eq!(value.get(), -12.5);
+        assert_eq!(serde_json::to_string(&value).expect("serialize"), "-12.5");
+        assert_eq!(
+            serde_json::from_str::<FiniteF64>("-12.5")
+                .expect("deserialize")
+                .get(),
+            -12.5
+        );
+        assert!(
+            postcard::from_bytes::<FiniteF64>(&f64::INFINITY.to_le_bytes()).is_err(),
+            "the renderer wire carries a raw f64, so decoding must reject a non-finite value"
+        );
     }
 }
 

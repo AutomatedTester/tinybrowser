@@ -39,10 +39,6 @@
     "expected": "FAIL",
     "reason": "Error: expect(received).toEqual(expected) // deep equality"
   },
-  "page-click.spec.ts::should click a button that is overlaid by a permission popup": {
-    "expected": "FAIL",
-    "reason": "Error: page.evaluate: script: cannot read property 'getCurrentPosition' of undefined |     at <anonymous> (<input>:2:5)"
-  },
   "page-click.spec.ts::should click button inside frameset": {
     "expected": "FAIL",
     "reason": "TypeError: Cannot read properties of null (reading 'click')"

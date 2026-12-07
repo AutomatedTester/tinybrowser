@@ -6,6 +6,7 @@ file.js
 offscreen_canvas.js
 xhr.js
 navigator.js
+geolocation.js
 origin.js
 custom_elements.js
 messaging.js

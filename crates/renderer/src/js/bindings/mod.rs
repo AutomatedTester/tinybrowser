@@ -919,6 +919,18 @@ fn install_host_functions(ctx: &Ctx<'_>) -> Result<()> {
         crate::js::host_fn::function(ctx, 0, wrap_identity)?,
     )?;
     bridge.set(
+        "__tbLanguages",
+        crate::js::host_fn::function(ctx, 0, wrap_languages)?,
+    )?;
+    bridge.set(
+        "__tbFullyActive",
+        crate::js::host_fn::function(ctx, 0, wrap_fully_active)?,
+    )?;
+    bridge.set(
+        "__tbEmulation",
+        crate::js::host_fn::function(ctx, 0, wrap_emulation)?,
+    )?;
+    bridge.set(
         "__tb_deliver_mutations",
         crate::js::host_fn::function(ctx, 0, wrap_deliver_mutations)?,
     )?;
@@ -1158,6 +1170,74 @@ fn identity(ctx: Ctx<'_>) -> Result<Object<'_>> {
         "fullVersionList",
         brand_array(&ctx, &identity.full_version_list)?,
     )?;
+    Ok(object)
+}
+
+// https://html.spec.whatwg.org/multipage/system-state.html#dom-navigator-languages
+// https://w3c.github.io/webdriver-bidi/#webdriver-bidi-emulated-language
+fn languages(ctx: Ctx<'_>) -> Result<Vec<String>> {
+    Ok(world(&ctx)?
+        .borrow()
+        .runtime
+        .identity
+        .borrow()
+        .languages
+        .clone())
+}
+
+// https://html.spec.whatwg.org/multipage/document-sequences.html#fully-active
+fn fully_active(ctx: Ctx<'_>) -> Result<bool> {
+    Ok(world(&ctx)?.borrow().has_browsing_context())
+}
+
+// https://w3c.github.io/webdriver-bidi/#module-emulation
+fn emulation(ctx: Ctx<'_>) -> Result<Object<'_>> {
+    let emulation = world(&ctx)?.borrow().runtime.emulation.borrow().clone();
+    let object = Object::new(ctx.clone())?;
+    object.set("scriptingDisabled", emulation.scripting_disabled)?;
+    let geolocation = match emulation.geolocation {
+        None => Value::new_null(ctx.clone()),
+        Some(crate::protocol::GeolocationEmulation::PositionUnavailable) => {
+            let error = Object::new(ctx.clone())?;
+            error.set("unavailable", true)?;
+            error.into_value()
+        }
+        Some(crate::protocol::GeolocationEmulation::Position(coords)) => {
+            let position = Object::new(ctx.clone())?;
+            position.set("latitude", coords.latitude.get())?;
+            position.set("longitude", coords.longitude.get())?;
+            position.set("accuracy", coords.accuracy.get())?;
+            for (name, value) in [
+                ("altitude", coords.altitude),
+                ("altitudeAccuracy", coords.altitude_accuracy),
+                ("heading", coords.heading),
+                ("speed", coords.speed),
+            ] {
+                let value = match value {
+                    Some(number) => Value::new_float(ctx.clone(), number.get()),
+                    None => Value::new_null(ctx.clone()),
+                };
+                position.set(name, value)?;
+            }
+            position.into_value()
+        }
+    };
+    object.set("geolocation", geolocation)?;
+    let orientation = match emulation.screen_orientation {
+        None => Value::new_null(ctx.clone()),
+        Some(orientation) => {
+            let value = Object::new(ctx.clone())?;
+            value.set("type", orientation.kind.as_str())?;
+            value.set("angle", orientation.angle)?;
+            value.into_value()
+        }
+    };
+    object.set("screenOrientation", orientation)?;
+    let forced_colors = match emulation.forced_colors {
+        Some(theme) => rquickjs::String::from_str(ctx.clone(), theme.as_str())?.into_value(),
+        None => Value::new_null(ctx.clone()),
+    };
+    object.set("forcedColors", forced_colors)?;
     Ok(object)
 }
 
@@ -2265,6 +2345,7 @@ mod realm_tests {
             common,
             engine_id: 0,
             identity: Rc::new(RefCell::new(identity)),
+            emulation: Rc::default(),
             js_runtime: js_runtime.handle(),
             documents: Rc::clone(documents),
             registry: Rc::clone(registry),
@@ -5097,6 +5178,9 @@ mod realm_tests {
 
 crate::js::host_fn::host_fn!(wrap_deliver_mutations = deliver_mutations(ctx) -> try ());
 crate::js::host_fn::host_fn!(wrap_identity = identity(ctx) -> try Object<'js>);
+crate::js::host_fn::host_fn!(wrap_languages = languages(ctx) -> try Vec<String>);
+crate::js::host_fn::host_fn!(wrap_emulation = emulation(ctx) -> try Object<'js>);
+crate::js::host_fn::host_fn!(wrap_fully_active = fully_active(ctx) -> try bool);
 crate::js::host_fn::host_fn!(wrap_viewport_size = viewport_size(ctx) -> Vec<f64>);
 crate::js::host_fn::host_fn!(wrap_device_pixel_ratio = device_pixel_ratio(ctx) -> f64);
 crate::js::host_fn::host_fn!(wrap_resolved_style = resolved_style(ctx, element: Value<'js>, property: rquickjs::String<'js>, pseudo: i32) -> String);

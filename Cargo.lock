@@ -753,6 +753,7 @@ dependencies = [
  "net",
  "parley",
  "percent-encoding",
+ "postcard",
  "rt",
  "secure-context",
  "serde",
