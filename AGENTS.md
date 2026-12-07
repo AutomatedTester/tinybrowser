@@ -84,7 +84,6 @@ Maximize web spec conformance per byte.
 
 ## Pointers
 
-- **Concept owners**: Read `docs/owners.md` before adding a parser, table, or second copy of a concept. It names the one module each belongs to.
 - **Docs style**: Write all technical documentation for AI agents as well as humans in Google Technical Writing style (active voice, condition before action, sentence-case headings, pointer-first references to source files instead of restating them). Follow the four-tier hierarchy: CLI `--help` (`src/cli.rs`) covers only the CLI and links to `https://tinybrowser.ericc.ch/#documentation`; root `README.md` is the concise GitHub overview linking to the website; the website (`apps/website/src/pages/index.astro`) holds the main cheatsheet and links straight to canonical source files; package and app READMEs (`packages/*/README.md`, `apps/*/README.md`) are self-contained and include source pointers.
 - **The gate**: `tools/check clippy` runs on every push
   (`.github/workflows/ci.yml`) and is what a local change must pass.

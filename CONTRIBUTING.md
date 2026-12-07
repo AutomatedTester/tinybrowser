@@ -8,8 +8,7 @@ Thanks for your interest in `tinybrowser`.
 - **No prose comments in source code.** Rust, JS, and Python code allows only `// SAFETY:` invariants and spec or RFC URL citations. `tools/check` enforces this.
 - **Keep the binary small and fast.** Avoid heavy dependencies. Never add a workaround for an upstream engine bug.
 
-Read [AGENTS.md](AGENTS.md) for the full set of engineering invariants. Read
-[docs/owners.md](docs/owners.md) for module ownership.
+Read [AGENTS.md](AGENTS.md) for the full set of engineering invariants.
 
 ## Development setup
 
