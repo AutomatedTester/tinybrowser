@@ -1759,9 +1759,10 @@ fn bidi_page_emulation_follows_context_user_context_and_global_overrides() {
         first
             .emulate("setLocaleOverride", "locale", json!("es-ES"), "userContexts", &user_context)
             .await;
+        let after = first.evaluate(&later, probe).await;
         assert!(
-            first.evaluate(&later, probe).await.starts_with("fr-CA fr-CA"),
-            "a context override outlives a later user context override"
+            after.starts_with("fr-CA fr-FR"),
+            "a context override outlives a later user context override: {after}"
         );
 
         first

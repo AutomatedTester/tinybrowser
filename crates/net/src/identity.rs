@@ -250,6 +250,19 @@ impl ValidIdentity {
         Self::try_from(Identity::chrome()).expect("the built-in chrome identity is valid")
     }
 
+    // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-emulated-language
+    #[must_use]
+    pub fn localized(&self, language: &LanguageTag) -> Self {
+        Self {
+            identity: Identity {
+                languages: vec![language.as_str().to_owned()],
+                ..self.identity.clone()
+            },
+            hints: self.hints.clone(),
+            accept_language: language.header.clone(),
+        }
+    }
+
     #[must_use]
     pub fn hints(&self) -> &ClientHints {
         &self.hints
@@ -338,6 +351,32 @@ fn is_language_tag(tag: &str) -> bool {
         && tag
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+}
+
+// https://httpwg.org/specs/rfc9110.html#field.accept-language
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LanguageTag {
+    tag: String,
+    header: HeaderValue,
+}
+
+impl LanguageTag {
+    pub fn parse(tag: &str) -> Result<Self, InvalidIdentity> {
+        if !is_language_tag(tag) {
+            return Err(InvalidIdentity::Language(tag.to_owned()));
+        }
+        let header =
+            HeaderValue::from_str(tag).map_err(|_| HeaderError::InvalidValue(tag.into()))?;
+        Ok(Self {
+            tag: tag.to_owned(),
+            header,
+        })
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.tag
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

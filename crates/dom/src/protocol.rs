@@ -473,26 +473,49 @@ pub struct Emulation {
 }
 
 // https://w3c.github.io/webdriver-bidi/#geolocation-override
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GeolocationEmulation {
     Position(Box<GeolocationCoordinates>),
     // https://w3c.github.io/geolocation/#dom-geolocationpositionerror-position_unavailable
     PositionUnavailable,
 }
 
-// https://w3c.github.io/webdriver-bidi/#command-emulation-setGeolocationOverride — coordinates are validated finite, so equality is total.
-impl Eq for GeolocationEmulation {}
+// https://w3c.github.io/geolocation/#dfn-geolocationcoordinates
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+pub struct FiniteF64(f64);
+
+// https://w3c.github.io/geolocation/#dfn-geolocationcoordinates
+impl Eq for FiniteF64 {}
+
+impl FiniteF64 {
+    #[must_use]
+    pub fn new(value: f64) -> Option<Self> {
+        value.is_finite().then_some(Self(value))
+    }
+
+    #[must_use]
+    pub fn get(self) -> f64 {
+        self.0
+    }
+}
+
+impl<'de> Deserialize<'de> for FiniteF64 {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = f64::deserialize(deserializer)?;
+        Self::new(value).ok_or_else(|| serde::de::Error::custom("a coordinate must be finite"))
+    }
+}
 
 // https://w3c.github.io/geolocation/#coordinates-interface
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GeolocationCoordinates {
-    pub latitude: f64,
-    pub longitude: f64,
-    pub accuracy: f64,
-    pub altitude: Option<f64>,
-    pub altitude_accuracy: Option<f64>,
-    pub heading: Option<f64>,
-    pub speed: Option<f64>,
+    pub latitude: FiniteF64,
+    pub longitude: FiniteF64,
+    pub accuracy: FiniteF64,
+    pub altitude: Option<FiniteF64>,
+    pub altitude_accuracy: Option<FiniteF64>,
+    pub heading: Option<FiniteF64>,
+    pub speed: Option<FiniteF64>,
 }
 
 // https://w3c.github.io/screen-orientation/#dom-orientationtype
@@ -1987,6 +2010,32 @@ mod target_name_tests {
         assert_eq!(ContextName::parse("_BLANK"), None);
         assert!(TargetName::parse("_self").is_canonical());
         assert!(TargetName::Named(name("frame")).is_canonical());
+    }
+}
+
+#[cfg(test)]
+mod geolocation_coordinate_tests {
+    use super::FiniteF64;
+
+    // https://w3c.github.io/geolocation/#coordinates-interface
+    #[test]
+    fn only_finite_coordinates_are_constructible() {
+        assert!(FiniteF64::new(f64::NAN).is_none());
+        assert!(FiniteF64::new(f64::INFINITY).is_none());
+        assert!(FiniteF64::new(f64::NEG_INFINITY).is_none());
+        let value = FiniteF64::new(-12.5).expect("finite");
+        assert_eq!(value.get(), -12.5);
+        assert_eq!(serde_json::to_string(&value).expect("serialize"), "-12.5");
+        assert_eq!(
+            serde_json::from_str::<FiniteF64>("-12.5")
+                .expect("deserialize")
+                .get(),
+            -12.5
+        );
+        assert!(
+            postcard::from_bytes::<FiniteF64>(&f64::INFINITY.to_le_bytes()).is_err(),
+            "the renderer wire carries a raw f64, so decoding must reject a non-finite value"
+        );
     }
 }
 

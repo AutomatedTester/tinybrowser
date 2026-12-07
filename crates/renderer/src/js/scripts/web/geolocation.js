@@ -103,9 +103,11 @@
   // https://w3c.github.io/geolocation/#dfn-call-back-with-error
   const callBackWithError = (callback, code) => {
     if (callback === null) return;
-    const error = Object.create(GeolocationPositionError.prototype);
-    errorBrand.set(error, { code, message: '' });
-    __tbApply(callback, undefined, [error]);
+    setTimeoutTask(() => {
+      const error = Object.create(GeolocationPositionError.prototype);
+      errorBrand.set(error, { code, message: '' });
+      __tbApply(callback, undefined, [error]);
+    }, 0);
   };
 
   // https://webidl.spec.whatwg.org/#es-callback-function
@@ -134,11 +136,16 @@
 
   // https://w3c.github.io/geolocation/#dfn-acquire-a-position
   // https://w3c.github.io/webdriver-bidi/#set-emulated-position-data
-  const acquirePosition = (state, successCallback, errorCallback, watchId) => {
+  const acquirePosition = (state, successCallback, errorCallback, options, watchId) => {
     const emulated = host.__tbEmulation().geolocation;
     setTimeoutTask(() => {
       if (watchId !== undefined && !state.watchIDs.has(watchId)) return;
-      if (emulated === null || emulated.unavailable === true) {
+      if (emulated === null) {
+        // https://w3c.github.io/geolocation/#dfn-acquire-a-position
+        callBackWithError(errorCallback, options.timeout === 0 ? TIMEOUT : POSITION_UNAVAILABLE);
+        return;
+      }
+      if (emulated.unavailable === true) {
         callBackWithError(errorCallback, POSITION_UNAVAILABLE);
         return;
       }
@@ -147,11 +154,17 @@
   };
 
   // https://w3c.github.io/geolocation/#dfn-request-a-position
-  const requestPosition = (state, successCallback, errorCallback, _options, watchId) => {
+  const requestPosition = (state, successCallback, errorCallback, options, watchId) => {
     // https://w3c.github.io/permissions/#dfn-request-permission-to-use — no permission store exists yet, so it is granted.
-    acquirePosition(state, successCallback, errorCallback, watchId);
+    // https://w3c.github.io/geolocation/#dfn-request-a-position
+    if (!secureContext) {
+      if (watchId !== undefined) state.watchIDs.delete(watchId);
+      callBackWithError(errorCallback, PERMISSION_DENIED);
+      return;
+    }
+    acquirePosition(state, successCallback, errorCallback, options, watchId);
     if (watchId === undefined) return;
-    state.watchers.set(watchId, { successCallback, errorCallback, last: host.__tbEmulation().geolocation });
+    state.watchers.set(watchId, { successCallback, errorCallback, options, last: host.__tbEmulation().geolocation });
   };
 
   const documentFullyActive = host.__tbFullyActive;
@@ -214,7 +227,7 @@
     return true;
   };
 
-  // https://w3c.github.io/geolocation/#dfn-request-a-position — step "wait for a significant change of geographic position".
+  // https://w3c.github.io/geolocation/#dfn-request-a-position
   const previousEmulationChanged = host.__tbEmulationChanged;
   host.__tbEmulationChanged = () => {
     if (previousEmulationChanged !== undefined) previousEmulationChanged();
@@ -222,7 +235,7 @@
     for (const [watchId, watcher] of geolocationState.watchers) {
       if (sameEmulation(watcher.last, current)) continue;
       watcher.last = current;
-      acquirePosition(geolocationState, watcher.successCallback, watcher.errorCallback, watchId);
+      acquirePosition(geolocationState, watcher.successCallback, watcher.errorCallback, watcher.options, watchId);
     }
   };
 

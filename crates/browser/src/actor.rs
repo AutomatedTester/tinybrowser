@@ -327,14 +327,7 @@ enum EmulationCommand {
     SyncIdentity {
         reply: ReplySender<()>,
     },
-    SetLocale {
-        locale: Option<String>,
-        reply: ReplySender<()>,
-    },
-    SetEmulation {
-        update: crate::context::EmulationUpdate,
-        reply: ReplySender<()>,
-    },
+    // https://w3c.github.io/webdriver-bidi/#get-webdriver-configuration-value
     SyncEmulation {
         reply: ReplySender<()>,
     },
@@ -653,21 +646,6 @@ impl TabHandle {
     // https://w3c.github.io/webdriver-bidi/#command-emulation-setUserAgentOverride
     pub async fn sync_identity(&self) -> Result<(), TabError> {
         self.ask(|reply| Command::Emulate(EmulationCommand::SyncIdentity { reply }))
-            .await
-    }
-
-    // https://w3c.github.io/webdriver-bidi/#command-emulation-setLocaleOverride
-    pub async fn set_locale(&self, locale: Option<String>) -> Result<(), TabError> {
-        self.ask(|reply| Command::Emulate(EmulationCommand::SetLocale { locale, reply }))
-            .await
-    }
-
-    // https://w3c.github.io/webdriver-bidi/#store-webdriver-configuration
-    pub async fn set_emulation(
-        &self,
-        update: crate::context::EmulationUpdate,
-    ) -> Result<(), TabError> {
-        self.ask(|reply| Command::Emulate(EmulationCommand::SetEmulation { update, reply }))
             .await
     }
 
@@ -1107,8 +1085,6 @@ struct Tab {
     document_url: Url,
     // https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setDeviceMetricsOverride — override is tab state and outlives the CDP session, unlike Chromium
     viewport: renderer::Viewport,
-    // https://w3c.github.io/webdriver-bidi/#webdriver-configuration-navigables
-    emulation: crate::context::EmulationOverrides,
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-addScriptToEvaluateOnNewDocument
     init_scripts: Vec<(u64, String)>,
     // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-addBinding
@@ -1152,9 +1128,7 @@ impl Tab {
                 // https://w3c.github.io/webdriver-bidi/#command-emulation-setTimezoneOverride
                 time_zone: tab.time_zone.or_else(|| partition.emulation.time_zone()),
                 // https://w3c.github.io/webdriver-bidi/#get-webdriver-configuration-value
-                emulation: partition
-                    .emulation
-                    .resolve(&crate::context::EmulationOverrides::default()),
+                emulation: partition.emulation.resolve(Some(id)),
             }),
             url: net::about_blank(),
             space: MainSpace::Inherit,
@@ -1177,7 +1151,6 @@ impl Tab {
             events_rx: None,
             document_url: net::about_blank(),
             viewport: renderer::DEFAULT_VIEWPORT,
-            emulation: crate::context::EmulationOverrides::default(),
             init_scripts: Vec::new(),
             bindings: Vec::new(),
             next_init_script: 1,
@@ -1914,7 +1887,7 @@ impl Tab {
 
     // https://w3c.github.io/webdriver-bidi/#get-webdriver-configuration-value
     fn emulation(&self) -> renderer::Emulation {
-        self.partition.emulation.resolve(&self.emulation)
+        self.partition.emulation.resolve(Some(self.id))
     }
 
     // https://w3c.github.io/webdriver-bidi/#command-emulation-setTimezoneOverride
@@ -3198,8 +3171,6 @@ impl EmulationCommand {
             Self::SetIdentity { reply, .. }
             | Self::SetTimeZone { reply, .. }
             | Self::SyncIdentity { reply }
-            | Self::SetLocale { reply, .. }
-            | Self::SetEmulation { reply, .. }
             | Self::SyncEmulation { reply } => reply.is_closed(),
         }
     }
@@ -3213,10 +3184,6 @@ impl EmulationCommand {
                 answer(reply, set_time_zone(tab, time_zone).await);
             }
             Self::SyncIdentity { reply } => answer(reply, sync_identity(tab).await),
-            Self::SetLocale { locale, reply } => answer(reply, set_locale(tab, locale).await),
-            Self::SetEmulation { update, reply } => {
-                answer(reply, set_emulation(tab, update).await);
-            }
             Self::SyncEmulation { reply } => answer(reply, sync_emulation(tab).await),
         }
     }
@@ -3423,21 +3390,6 @@ async fn sync_identity(tab: &mut Tab) -> Result<(), TabError> {
         .and_then(reply_unit)?;
     }
     Ok(())
-}
-
-// https://w3c.github.io/webdriver-bidi/#command-emulation-setLocaleOverride
-async fn set_locale(tab: &mut Tab, locale: Option<String>) -> Result<(), TabError> {
-    tab.network.set_locale(locale);
-    sync_identity(tab).await
-}
-
-// https://w3c.github.io/webdriver-bidi/#store-webdriver-configuration
-async fn set_emulation(
-    tab: &mut Tab,
-    update: crate::context::EmulationUpdate,
-) -> Result<(), TabError> {
-    tab.emulation.apply(update);
-    sync_emulation(tab).await
 }
 
 // https://w3c.github.io/webdriver-bidi/#get-webdriver-configuration-value

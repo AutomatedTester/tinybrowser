@@ -1204,9 +1204,9 @@ fn emulation(ctx: Ctx<'_>) -> Result<Object<'_>> {
         }
         Some(crate::protocol::GeolocationEmulation::Position(coords)) => {
             let position = Object::new(ctx.clone())?;
-            position.set("latitude", coords.latitude)?;
-            position.set("longitude", coords.longitude)?;
-            position.set("accuracy", coords.accuracy)?;
+            position.set("latitude", coords.latitude.get())?;
+            position.set("longitude", coords.longitude.get())?;
+            position.set("accuracy", coords.accuracy.get())?;
             for (name, value) in [
                 ("altitude", coords.altitude),
                 ("altitudeAccuracy", coords.altitude_accuracy),
@@ -1214,7 +1214,7 @@ fn emulation(ctx: Ctx<'_>) -> Result<Object<'_>> {
                 ("speed", coords.speed),
             ] {
                 let value = match value {
-                    Some(number) => Value::new_float(ctx.clone(), number),
+                    Some(number) => Value::new_float(ctx.clone(), number.get()),
                     None => Value::new_null(ctx.clone()),
                 };
                 position.set(name, value)?;

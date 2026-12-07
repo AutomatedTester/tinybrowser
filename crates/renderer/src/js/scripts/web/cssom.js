@@ -130,7 +130,7 @@
       const next = currentOrientation();
       if (next.type === state.last.type && next.angle === state.last.angle) return;
       state.last = next;
-      // https://html.spec.whatwg.org/multipage/webappapis.html#update-the-rendering — the change event fires from a task, not from the override.
+      // https://html.spec.whatwg.org/multipage/webappapis.html#update-the-rendering
       setTimeoutTask(() => __tbApply(dispatch, orientation, [new EventCtor('change')]), 0);
     };
     return screen;

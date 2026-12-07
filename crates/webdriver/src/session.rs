@@ -9,7 +9,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use browser::{
     AutomationSession, BrowserHandle, FrameId, PromptBehavior, PromptBehaviorMap, TabHandle, TabId,
-    UserContextId,
+    Target, UserContextId,
 };
 use serde_json::{Map, Value, json};
 
@@ -642,6 +642,8 @@ pub(crate) struct Session {
     pub(crate) permissions: HashMap<String, String>,
     // https://w3c.github.io/webdriver-bidi/#session-emulated-user-agent
     pub(crate) emulated_user_contexts: HashSet<UserContextId>,
+    // https://w3c.github.io/webdriver-bidi/#webdriver-configuration-navigables
+    pub(crate) emulated_tabs: HashSet<TabId>,
     pub(crate) preload_scripts: HashMap<String, PreloadScriptEntry>,
     pub(crate) strict_file_interactability: bool,
 }
@@ -889,6 +891,7 @@ pub(crate) async fn create_session(
             window_rect: [0.0, 0.0, 800.0, 600.0],
             permissions: HashMap::new(),
             emulated_user_contexts: HashSet::new(),
+            emulated_tabs: HashSet::new(),
             preload_scripts: HashMap::new(),
             strict_file_interactability: caps.strict_file_interactability,
         },
@@ -936,6 +939,7 @@ pub(crate) async fn teardown_session(browser: &BrowserHandle, session: Session) 
         automation,
         windows,
         emulated_user_contexts,
+        emulated_tabs,
         ..
     } = session;
     drop(automation);
@@ -947,38 +951,40 @@ pub(crate) async fn teardown_session(browser: &BrowserHandle, session: Session) 
             let _ = browser.close_tab(window.tab.id()).await;
         }
     }
+    // https://w3c.github.io/webdriver-bidi/#webdriver-configuration-navigables
+    for tab in emulated_tabs {
+        clear_emulation(browser, &Target::Tab(tab));
+    }
     for emulated in emulated_user_contexts {
         // https://w3c.github.io/webdriver-bidi/#session-emulated-user-agent
         let _ = browser.set_user_context_identity_override(&emulated, None);
         // https://w3c.github.io/webdriver-bidi/#command-emulation-setTimezoneOverride
         let _ = browser.set_user_context_time_zone(&emulated, None);
-        // https://w3c.github.io/webdriver-bidi/#command-emulation-setLocaleOverride
-        let _ = browser.set_user_context_locale(&emulated, None);
-        for update in cleared_emulation() {
-            let _ = browser.update_user_context_emulation(&emulated, update);
-        }
-        for id in browser.tabs_in(&emulated).unwrap_or_default() {
-            if let Ok(tab) = browser.tab(id) {
-                let _ = tab.sync_identity().await;
-                let _ = tab.sync_emulation().await;
-            }
-        }
+        // https://w3c.github.io/webdriver-bidi/#webdriver-configuration-user-contexts
+        clear_emulation(browser, &Target::UserContext(emulated));
     }
     // https://w3c.github.io/webdriver-bidi/#webdriver-configuration-global
-    for update in cleared_emulation() {
-        let _ = browser.update_global_emulation(update);
-    }
+    clear_emulation(browser, &Target::Global);
     for id in browser.tabs().unwrap_or_default() {
         if let Ok(tab) = browser.tab(id) {
+            let _ = tab.sync_identity().await;
             let _ = tab.sync_emulation().await;
         }
+    }
+}
+
+// https://w3c.github.io/webdriver-bidi/#store-webdriver-configuration
+fn clear_emulation(browser: &BrowserHandle, target: &Target) {
+    let _ = browser.store_locale(target.clone(), None);
+    for update in cleared_emulation() {
+        let _ = browser.store_emulation(target.clone(), update);
     }
 }
 
 // https://w3c.github.io/webdriver-bidi/#module-emulation
 fn cleared_emulation() -> [browser::EmulationUpdate; 4] {
     [
-        browser::EmulationUpdate::ScriptingDisabled(false),
+        browser::EmulationUpdate::ScriptingDisabled(None),
         browser::EmulationUpdate::Geolocation(None),
         browser::EmulationUpdate::ScreenOrientation(None),
         browser::EmulationUpdate::ForcedColors(None),

@@ -41,4 +41,5 @@ webstorage = { workspace = true }
 xml5ever = { workspace = true }
 
 [dev-dependencies]
+postcard = { version = "1.1", default-features = false, features = ["alloc"] }
 serde_json = "1"
