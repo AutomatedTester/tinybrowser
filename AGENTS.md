@@ -85,10 +85,12 @@ Maximize web spec conformance per byte.
 ## Pointers
 
 - **Docs style**: Write all technical documentation for AI agents as well as humans in Google Technical Writing style (active voice, condition before action, sentence-case headings, pointer-first references to source files instead of restating them). Follow the four-tier hierarchy: CLI `--help` (`src/cli.rs`) covers only the CLI and links to `https://tinybrowser.ericc.ch/#documentation`; root `README.md` is the concise GitHub overview linking to the website; the website (`apps/website/src/pages/index.astro`) holds the main cheatsheet and links straight to canonical source files; package and app READMEs (`packages/*/README.md`, `apps/*/README.md`) are self-contained and include source pointers.
-- **The gate**: `tools/check clippy` runs on every push
-  (`.github/workflows/ci.yml`) and is what a local change must pass.
-  `tools/check` uses `nix develop` when available and the installed toolchain
-  otherwise, so the same script runs in CI.
+- **The gate**: `tools/check clippy` is what a local change must pass. It runs
+  `tools/check lint` and then `tools/check rust`. CI
+  (`.github/workflows/ci.yml`) runs `lint` on every push and `rust` when the
+  changed paths reach the engine. `tools/check` uses `nix develop` when
+  available and the installed toolchain otherwise, so the same script runs in
+  CI.
 - **Architecture decisions**: Read `docs/adr/` for hard-to-reverse architectural invariants (IPC boundary, realm-free DOM layer, Rust and JS state ownership, WebIDL codegen funnels, OS-thread dedicated workers, abort-on-panic release profile, one manager with process and embedded carriers).
 - **Engine forks and submodules**: Read `third_party/README.md` for submodule maintenance, fork branches, and update workflows.
 - **Linked worktrees**: Run `tools/worktree-init` after `git worktree add`. It shares submodule objects with the canonical checkout and leaves WPT to the harness's canonical-checkout fallback. See `third_party/README.md`. Do not initialize a linked worktree with a bare `git submodule update --init --recursive`, because it clones object stores and unused upstream test fixtures again.

@@ -6,7 +6,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
 usage() {
-  echo "usage: tools/check [clippy|valgrind [crate...]]" >&2
+  echo "usage: tools/check [clippy|lint|rust|valgrind [crate...]]" >&2
   exit 2
 }
 
@@ -204,20 +204,30 @@ run_mime_guard() {
   return "$status"
 }
 
+run_lint() {
+  tools/webidl/import --check
+  run_crate_boundaries
+  run_buffer_source_guard
+  run_runtime_guard
+  run_protocol_core_guard
+  run_animation_frame_guard
+  run_media_feature_guard
+  run_mime_guard
+  run_comments
+  run_js
+  run_py
+}
+
 case "${1:-clippy}" in
   clippy)
-    tools/webidl/import --check
-    run_crate_boundaries
-    run_buffer_source_guard
-    run_runtime_guard
-    run_protocol_core_guard
-    run_animation_frame_guard
-    run_media_feature_guard
-    run_mime_guard
-    run_comments
+    run_lint
     run_rust
-    run_js
-    run_py
+    ;;
+  lint)
+    run_lint
+    ;;
+  rust)
+    run_rust
     ;;
   valgrind)
     shift
