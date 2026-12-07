@@ -1096,6 +1096,10 @@ async fn dispatch_command(state: &Arc<BidiState>, method: &str, params: &Value) 
         "emulation.setScreenOrientationOverride" => {
             emulation::set_screen_orientation_override(state, params).await
         }
+        "emulation.setMediaFeaturesOverride" => {
+            emulation::set_media_features_override(state, params).await
+        }
+        "emulation.setTouchOverride" => emulation::set_touch_override(state, params).await,
 
         other => Err(BidiError::unknown_command(format!(
             "unknown command: {other}"

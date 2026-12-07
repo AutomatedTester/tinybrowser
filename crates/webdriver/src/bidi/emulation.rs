@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use browser::{
-    BrowserHandle, EmulationUpdate, FrameId, Identity, LanguageTag, TabHandle, Target, UserAgent,
-    UserContextId, ValidIdentity,
+    BrowserHandle, EmulationUpdate, FrameId, Identity, LanguageTag, MediaFeature,
+    MediaFeatureValue, TabHandle, Target, UserAgent, UserContextId, ValidIdentity,
 };
 use serde_json::{Value, json};
 
@@ -597,6 +597,96 @@ pub(crate) async fn set_screen_orientation_override(
     .await
 }
 
+// https://w3c.github.io/webdriver-bidi/#cddl-type-js-uint
+fn js_uint(value: &Value) -> Option<u64> {
+    value
+        .as_u64()
+        .filter(|number| *number <= crate::session::MAX_SAFE_INT)
+}
+
+// https://w3c.github.io/webdriver-bidi/#command-emulation-setMediaFeaturesOverride
+fn parse_media_feature(
+    feature: MediaFeature,
+    value: &Value,
+) -> Result<Option<MediaFeatureValue>, BidiError> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    let parsed = match value {
+        Value::String(keyword) => feature.keyword_value(keyword),
+        _ => js_uint(value).and_then(|number| feature.integer_value(number)),
+    };
+    parsed.map(Some).ok_or_else(|| {
+        BidiError::invalid_argument(format!(
+            "invalid value for media feature {}",
+            feature.as_str()
+        ))
+    })
+}
+
+// https://w3c.github.io/webdriver-bidi/#command-emulation-setTouchOverride
+fn parse_max_touch_points(map: &serde_json::Map<String, Value>) -> Result<Option<u32>, BidiError> {
+    match map.get("maxTouchPoints") {
+        Some(Value::Null) => Ok(None),
+        Some(value) => js_uint(value)
+            .filter(|number| *number >= 1)
+            .map(|number| u32::try_from(number).unwrap_or(u32::MAX))
+            .map(Some)
+            .ok_or_else(|| {
+                BidiError::invalid_argument("maxTouchPoints must be an integer of at least 1")
+            }),
+        None => Err(BidiError::invalid_argument("maxTouchPoints is required")),
+    }
+}
+
+// https://w3c.github.io/webdriver-bidi/#command-emulation-setMediaFeaturesOverride
+pub(crate) async fn set_media_features_override(
+    state: &Arc<BidiState>,
+    params: &Value,
+) -> BidiResult {
+    let map = require_object(params, "params")?;
+    let features = match map.get("features") {
+        Some(Value::Null) => None,
+        Some(Value::Object(entries)) => {
+            let mut features = browser::MediaFeatures::new();
+            for (name, value) in entries {
+                let feature = MediaFeature::parse(name).ok_or_else(|| {
+                    BidiError::invalid_argument(format!("unknown media feature: {name}"))
+                })?;
+                if let Some(value) = parse_media_feature(feature, value)? {
+                    features.insert(feature, value);
+                }
+            }
+            Some(features)
+        }
+        _ => {
+            return Err(BidiError::invalid_argument(
+                "features must be an object or null",
+            ));
+        }
+    };
+    let targets = resolve_configuration_targets(state, map).await?;
+    store_configuration(
+        state,
+        targets,
+        Configuration::Emulation(EmulationUpdate::MediaFeatures(features)),
+    )
+    .await
+}
+
+// https://w3c.github.io/webdriver-bidi/#command-emulation-setTouchOverride
+pub(crate) async fn set_touch_override(state: &Arc<BidiState>, params: &Value) -> BidiResult {
+    let map = require_object(params, "params")?;
+    let max_touch_points = parse_max_touch_points(map)?;
+    let targets = resolve_configuration_targets(state, map).await?;
+    store_configuration(
+        state,
+        targets,
+        Configuration::Emulation(EmulationUpdate::MaxTouchPoints(max_touch_points)),
+    )
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use std::future::Future;
@@ -604,8 +694,8 @@ mod tests {
     use std::pin::Pin;
 
     use browser::{
-        Browser, BrowserOptions, IdentitySpec, ProfilePersistence, RendererCarrier, RendererLink,
-        UserContextOptions,
+        Browser, BrowserOptions, IdentitySpec, MediaKeyword, ProfilePersistence, RendererCarrier,
+        RendererLink, UserContextOptions,
     };
     use tokio::sync::watch;
 
@@ -704,5 +794,52 @@ mod tests {
             .expect_err("removed user context");
         assert_eq!(error.code, "no such user context");
         browser.close().await.expect("close");
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-emulation-setMediaFeaturesOverride
+    #[test]
+    fn media_features_are_parsed_into_the_typed_table() {
+        assert_eq!(
+            parse_media_feature(MediaFeature::Color, &json!(8)).expect("integer"),
+            Some(MediaFeatureValue::Integer(8))
+        );
+        assert_eq!(
+            parse_media_feature(MediaFeature::Color, &json!(null)).expect("null"),
+            None
+        );
+        assert!(parse_media_feature(MediaFeature::Color, &json!("dark")).is_err());
+        assert_eq!(
+            parse_media_feature(MediaFeature::Hover, &json!("hover")).expect("keyword"),
+            Some(MediaFeatureValue::Keyword(MediaKeyword::Hover))
+        );
+        assert!(parse_media_feature(MediaFeature::Hover, &json!(1)).is_err());
+        assert!(parse_media_feature(MediaFeature::Grid, &json!(2)).is_err());
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-emulation-setTouchOverride
+    #[test]
+    fn max_touch_points_are_validated_and_clamped_to_u32() {
+        let map = |value: Value| serde_json::Map::from_iter([("maxTouchPoints".to_owned(), value)]);
+        assert_eq!(
+            parse_max_touch_points(&map(json!(null))).expect("null"),
+            None
+        );
+        assert!(parse_max_touch_points(&map(json!(0))).is_err());
+        assert_eq!(
+            parse_max_touch_points(&map(json!(5))).expect("five"),
+            Some(5)
+        );
+        assert_eq!(
+            parse_max_touch_points(&map(json!(u64::from(u32::MAX) + 1))).expect("clamp"),
+            Some(u32::MAX)
+        );
+        assert_eq!(
+            parse_max_touch_points(&map(json!(crate::session::MAX_SAFE_INT))).expect("safe max"),
+            Some(u32::MAX)
+        );
+        assert!(parse_max_touch_points(&map(json!(-1))).is_err());
+        assert!(parse_max_touch_points(&map(json!(1.5))).is_err());
+        assert!(parse_max_touch_points(&map(json!(crate::session::MAX_SAFE_INT + 1))).is_err());
+        assert!(parse_max_touch_points(&serde_json::Map::new()).is_err());
     }
 }

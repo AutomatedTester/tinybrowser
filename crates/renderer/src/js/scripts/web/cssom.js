@@ -1647,6 +1647,9 @@ let __tbCssomRuleAddress;
     const colon = inner.indexOf(':');
     const name = (colon < 0 ? inner : inner.slice(0, colon)).trim().toLowerCase();
     const value = colon < 0 ? '' : inner.slice(colon + 1).trim().toLowerCase();
+    // https://w3c.github.io/webdriver-bidi/#command-emulation-setMediaFeaturesOverride
+    const overridden = host.__tbMatchMediaFeature(name, value);
+    if (overridden !== undefined) return overridden;
     // https://w3c.github.io/webdriver-bidi/#update-emulated-forced-colors-theme
     const forcedColors = host.__tbEmulation().forcedColors;
     if (name === 'prefers-color-scheme') {

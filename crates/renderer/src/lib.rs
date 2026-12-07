@@ -3,7 +3,8 @@ use std::sync::Arc;
 pub use ::dom::dom;
 pub use ::dom::{
     DocumentLoadState, INVALID_BASE_URL, Parsed, ReadyState, RedirectGate, ScheduleState, csp, css,
-    documents, dom_string, html_parse, integrity_verifies, names, parse_html, protocol, sniff, xml,
+    documents, dom_string, emulation, html_parse, integrity_verifies, names, parse_html, protocol,
+    sniff, xml,
 };
 mod document;
 mod engine;
@@ -729,14 +730,15 @@ pub use protocol::{
     DomStyleSheet, Emulation, EntryId, FiniteF64, ForcedColorsTheme, FrameId, FrameKind,
     GeolocationCoordinates, GeolocationEmulation, HistoryHandling, HistorySnapshot,
     HistoryUpdateKind, HttpHead, LocalWindowInit, MAX_HISTORY_STATE_BYTES, MAX_HISTORY_URL_BYTES,
-    MAX_RESPONSE_BODY_BYTES, MessagingHost, Mount, NameChange, NavigationSource, NetworkHost,
-    OpenedWindow, OpenerPolicy, OrientationType, PolicyContainer, PostedMessage, PromptKind,
-    PromptOutcome, ReferrerRequest, RendererEvent, RequestCache, RequestPolicy, ResourceLimit,
-    ResponseBody, ResponseHead, ResponseSource, STORAGE_QUOTA_BYTES, SandboxFlags,
-    ScreenOrientation, ScreenshotClip, ScreenshotFormat, ScreenshotRequest, ScriptCookie,
-    ScriptFailure, ScriptSource, SerializedOrigin, StackFrame, StorageChange, StorageError,
-    StorageHost, StorageKey, StorageKind, StreamId, TabError, TabState, TargetName, TargetOrigin,
-    TimeZone, TimerId, Viewport, WindowId,
+    MAX_RESPONSE_BODY_BYTES, MediaFeature, MediaFeatureValue, MediaKeyword, MediaMatch,
+    MessagingHost, Mount, NameChange, NavigationSource, NetworkHost, OpenedWindow, OpenerPolicy,
+    OrientationType, PolicyContainer, PostedMessage, PromptKind, PromptOutcome, ReferrerRequest,
+    RendererEvent, RequestCache, RequestPolicy, ResourceLimit, ResponseBody, ResponseHead,
+    ResponseSource, STORAGE_QUOTA_BYTES, SandboxFlags, ScreenOrientation, ScreenshotClip,
+    ScreenshotFormat, ScreenshotRequest, ScriptCookie, ScriptFailure, ScriptSource,
+    SerializedOrigin, StackFrame, StorageChange, StorageError, StorageHost, StorageKey,
+    StorageKind, StreamId, TabError, TabState, TargetName, TargetOrigin, TimeZone, TimerId,
+    Viewport, WindowId,
 };
 pub use remote::RemoteValue;
 pub use storage::PendingStorageEvent;

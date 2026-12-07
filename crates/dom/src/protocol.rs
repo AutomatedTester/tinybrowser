@@ -3,6 +3,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+pub use crate::emulation::{MediaFeature, MediaFeatureValue, MediaKeyword, MediaMatch};
 pub use crate::time_zone::{InvalidTimeZone, TimeZone};
 
 pub use net::fetch::{
@@ -483,6 +484,10 @@ pub struct Emulation {
     pub forced_colors: Option<ForcedColorsTheme>,
     // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-csp-is-bypassed
     pub bypass_csp: bool,
+    // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-media-feature-value
+    pub media_features: std::collections::BTreeMap<MediaFeature, MediaFeatureValue>,
+    // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-emulated-max-touch-points
+    pub max_touch_points: Option<u32>,
 }
 
 // https://w3c.github.io/webdriver-bidi/#geolocation-override
