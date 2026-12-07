@@ -146,6 +146,7 @@ impl Document {
                                 status: 200,
                                 status_text: "OK".to_owned(),
                                 final_url,
+                                final_method: net::Method::GET,
                                 content_type: Some(content_type.clone()),
                                 // https://fetch.spec.whatwg.org/#concept-scheme-fetch
                                 headers: vec![("content-type".to_owned(), content_type)],

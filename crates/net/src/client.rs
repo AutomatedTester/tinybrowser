@@ -566,10 +566,20 @@ impl Agent {
         if let Some(deadline) = request.deadline {
             budget.tighten_global(deadline);
         }
+        // https://fetch.spec.whatwg.org/#http-network-or-cache-fetch — prompted credentials belong to the hop that challenged, never to a later redirect
+        let mut credentials = request.credentials;
 
         loop {
+            let prompted = credentials.take();
             let mut response = self
-                .exchange(&dial, &url, &mut hop, cross_site_redirect, budget.clone())
+                .exchange(
+                    &dial,
+                    &url,
+                    &mut hop,
+                    cross_site_redirect,
+                    budget.clone(),
+                    prompted.as_ref(),
+                )
                 .await?;
             response.redirect_count = followed;
             response.referrer.clone_from(&determined);
@@ -644,6 +654,7 @@ impl Agent {
         hop: &mut Hop,
         cross_site_redirect: bool,
         budget: CallBudget,
+        credentials: Option<&BasicCredentials>,
     ) -> Result<Response, NetError> {
         apply_tainting(dial, url, hop)?;
         if budget.is_expired() {
@@ -674,7 +685,7 @@ impl Agent {
         self.apply_cors_request(dial, hop, &wire, &mut hop_headers, budget.clone())
             .await?;
         self.prepare_outbound(dial.identity, &mut hop_headers, &operation)?;
-        prepare_credentials(dial, url, cross_origin, &mut hop_headers)?;
+        prepare_credentials(dial, url, cross_origin, credentials, &mut hop_headers)?;
         let send_credentials =
             crate::cors::credentials_admitted(dial.cors.credentials, cross_origin);
         let wire_response = self
@@ -705,6 +716,8 @@ impl Agent {
             status_text: reason_phrase(status, http2),
             headers: response_headers,
             final_url: url.clone(),
+            // https://fetch.spec.whatwg.org/#http-redirect-fetch — the method of the hop that produced this response
+            final_method: hop.method.clone(),
             body: RawBody {
                 inner: reader,
                 current: None,
@@ -763,10 +776,19 @@ fn apply_tainting(dial: &Dial<'_>, url: &Url, hop: &mut Hop) -> Result<(), NetEr
     Ok(())
 }
 
+// https://fetch.spec.whatwg.org/#http-network-or-cache-fetch
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BasicCredentials {
+    pub username: String,
+    pub password: String,
+}
+
 pub struct Request {
     pub method: Method,
     pub url: Url,
     pub headers: HeaderMap,
+    // https://fetch.spec.whatwg.org/#http-network-or-cache-fetch
+    pub credentials: Option<BasicCredentials>,
     // https://fetch.spec.whatwg.org/#concept-request-destination
     pub destination: Destination,
     // https://wicg.github.io/private-network-access/#ip-address-space
@@ -796,6 +818,7 @@ impl std::fmt::Debug for Request {
             .field("method", &self.method)
             .field("url", &self.url)
             .field("headers", &self.headers)
+            .field("has_credentials", &self.credentials.is_some())
             .field("destination", &self.destination)
             .field("initiator_space", &self.initiator_space)
             .field("initiator", &self.initiator)
@@ -826,6 +849,7 @@ impl Request {
             method,
             url,
             headers: HeaderMap::new(),
+            credentials: None,
             destination: Destination::Subresource,
             initiator_space: crate::AddressSpace::Public,
             initiator: None,
@@ -1006,10 +1030,15 @@ fn prepare_credentials(
     dial: &Dial<'_>,
     url: &Url,
     cross_origin: bool,
+    credentials: Option<&BasicCredentials>,
     headers: &mut HeaderMap,
 ) -> Result<(), NetError> {
     if crate::cors::credentials_admitted(dial.cors.credentials, cross_origin) {
-        apply_url_credentials(headers, url)?;
+        match credentials {
+            // https://fetch.spec.whatwg.org/#http-network-or-cache-fetch — the prompted credentials replace the rejected header for this hop only
+            Some(credentials) => apply_basic_credentials(headers, credentials)?,
+            None => apply_url_credentials(headers, url)?,
+        }
     } else {
         headers.remove("cookie");
     }
@@ -1272,7 +1301,21 @@ fn apply_url_credentials(headers: &mut HeaderMap, url: &Url) -> Result<(), NetEr
     let password = url
         .password()
         .map_or_default(|password| percent_decode_str(password).decode_utf8_lossy());
-    let value = basic_authorization(&username, &password);
+    apply_basic_credentials(
+        headers,
+        &BasicCredentials {
+            username: username.into_owned(),
+            password: password.into_owned(),
+        },
+    )
+}
+
+// https://www.rfc-editor.org/rfc/rfc7617#section-2
+fn apply_basic_credentials(
+    headers: &mut HeaderMap,
+    credentials: &BasicCredentials,
+) -> Result<(), NetError> {
+    let value = basic_authorization(&credentials.username, &credentials.password);
     let value = HeaderValue::from_str(&value).map_err(|_| NetError::RejectedRequest)?;
     headers.set(header::AUTHORIZATION, value);
     Ok(())
@@ -1471,6 +1514,7 @@ pub struct Response {
     status_text: String,
     headers: HeaderMap,
     final_url: Url,
+    final_method: Method,
     body: RawBody,
     content_encoding: Vec<String>,
     redirect_count: u32,
@@ -1526,6 +1570,11 @@ impl Response {
     #[must_use]
     pub fn final_url(&self) -> &Url {
         &self.final_url
+    }
+
+    #[must_use]
+    pub fn final_method(&self) -> &Method {
+        &self.final_method
     }
 
     #[must_use]

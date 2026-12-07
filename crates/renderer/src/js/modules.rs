@@ -960,6 +960,8 @@ pub(crate) struct ModuleFetchInputs {
     pub(crate) partition_key: Option<String>,
     pub(crate) credentials: net::cors::CredentialsMode,
     cookie_policy: net::SameSiteCookiePolicy,
+    // https://fetch.spec.whatwg.org/#concept-request-traversable-for-user-prompts
+    user_prompts: bool,
 }
 
 impl ModuleFetchInputs {
@@ -981,6 +983,8 @@ impl ModuleFetchInputs {
         module_type: ModuleType,
     ) -> DialRequest {
         let mut request = DialRequest::new(policy, url, &self.initiator);
+        // https://fetch.spec.whatwg.org/#concept-request-traversable-for-user-prompts
+        request.user_prompts = self.user_prompts;
         // https://fetch.spec.whatwg.org/#http-network-or-cache-fetch
         if module_type == ModuleType::Json {
             request
@@ -1119,6 +1123,8 @@ pub(crate) fn module_fetch_inputs(world: &crate::js::World, name: &str) -> Modul
         partition_key,
         credentials,
         cookie_policy: world.doc().same_site_cookie_policy,
+        // https://fetch.spec.whatwg.org/#concept-request-traversable-for-user-prompts
+        user_prompts: !worker || worker_root,
     }
 }
 

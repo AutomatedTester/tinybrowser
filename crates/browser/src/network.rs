@@ -15,8 +15,8 @@ use url::Url;
 
 use crate::actor::{NavigationInitiator, TabId};
 use crate::intercept::{
-    AuthCredentials, AuthOutcome, BeforeRequestAction, NetworkBroker, RequestMeta, ResponseAction,
-    ResponseMeta,
+    AuthCredentials, AuthOutcome, AuthPromptEligibility, BeforeRequestAction, NetworkBroker,
+    RequestMeta, ResponseAction, ResponseMeta,
 };
 use crate::wire::RendererAssignmentId;
 
@@ -401,6 +401,8 @@ impl TabNetworkHandle {
             NavIntercept::Request(prepared) => prepared,
         };
         let target_url = prepared.url.clone();
+        let request_origin =
+            source.map_or_else(url::Origin::new_opaque, |source| source.origin.clone());
         let mut permits = permits;
         loop {
             let request = self.build_nav_request(prepared.clone(), source, deadline);
@@ -428,7 +430,7 @@ impl TabNetworkHandle {
                 started.elapsed()
             );
             match self
-                .finish_nav_response(response, request_meta, permits)
+                .finish_nav_response(response, request_meta, permits, &request_origin)
                 .await?
             {
                 NavStep::Done(outcome) => return Ok(*outcome),
@@ -437,8 +439,10 @@ impl TabNetworkHandle {
                         credentials,
                         request_meta: meta,
                         permits: held,
+                        url,
+                        method,
                     } = *retry;
-                    set_authorization(prepared.headers.get_or_insert_default(), &credentials);
+                    prepared.retry_with_credentials(url, method, credentials);
                     request_meta = meta;
                     permits = held;
                 }
@@ -456,6 +460,7 @@ impl TabNetworkHandle {
             method: Method::GET,
             headers: None,
             body: None,
+            credentials: None,
         };
         let Some(meta) = request_meta else {
             return Ok(NavIntercept::Request(prepared));
@@ -528,6 +533,12 @@ impl TabNetworkHandle {
             navigation,
         );
         request.method = prepared.method;
+        request.credentials = prepared
+            .credentials
+            .map(|credentials| net::BasicCredentials {
+                username: credentials.username,
+                password: credentials.password,
+            });
         request.overrides = self.current_overrides();
         request.owner = self.tab_id().map(TabId::get);
         if let Some(headers) = prepared.headers {
@@ -557,57 +568,21 @@ impl TabNetworkHandle {
         response: net::Response,
         request_meta: Option<RequestMeta>,
         permits: tokio::sync::OwnedSemaphorePermit,
+        request_origin: &url::Origin,
     ) -> Result<NavStep, DialFailure> {
-        let mut status = response.status();
-        // https://html.spec.whatwg.org/multipage/document-lifecycle.html#initialise-the-document-object
-        let net_head = DialHead::internal(&response);
-        let final_url = net_head.final_url().clone();
-        let mut status_text = net_head.status_text().to_owned();
-        let mut headers = net_head.headers().to_vec();
-        let address_space = net_head.address_space();
-        let (head_status, head_url, head_content_type, head_headers) = net_head.into_http_parts();
-        let mut head = renderer::ResponseHead::http(
-            head_status,
-            head_url,
-            head_content_type,
-            &head_headers,
-            address_space,
-        );
-        let mime_type = mime_from_headers(&headers);
+        // https://fetch.spec.whatwg.org/#concept-request-response-tainting
+        let tainting = response.response_type();
+        // https://fetch.spec.whatwg.org/#http-redirect-fetch
+        let final_method = response.final_method().clone();
+        let mut nav = NavResponse::new(&response);
         if let Some(ref meta) = request_meta {
-            let resp_meta = ResponseMeta {
-                url: final_url.clone(),
-                status,
-                status_text: status_text.clone(),
-                headers: headers.clone(),
-                mime_type,
-                from_cache: false,
-            };
-            match self.broker.response_started(meta, &resp_meta).await {
+            match self.broker.response_started(meta, &nav.meta()).await {
                 ResponseAction::Proceed => {}
                 ResponseAction::Modify {
-                    status: new_status,
+                    status,
                     reason_phrase,
-                    headers: new_headers,
-                } => {
-                    if let Some(code) = new_status {
-                        status = code;
-                    }
-                    if let Some(phrase) = reason_phrase {
-                        status_text = phrase;
-                    }
-                    if let Some(hdrs) = new_headers {
-                        headers = hdrs;
-                    }
-                    let ct = net::combined_header_in(&headers, "content-type");
-                    head = renderer::ResponseHead::http(
-                        status,
-                        final_url.clone(),
-                        ct,
-                        &headers,
-                        address_space,
-                    );
-                }
+                    headers,
+                } => nav.apply(status, reason_phrase, headers),
                 ResponseAction::ProvideResponse {
                     status,
                     reason_phrase,
@@ -617,7 +592,7 @@ impl TabNetworkHandle {
                     return Ok(NavStep::Done(Box::new(self.synthetic_nav_outcome(
                         meta.clone(),
                         SyntheticResponse {
-                            url: final_url,
+                            url: nav.final_url,
                             status,
                             reason_phrase,
                             headers,
@@ -627,12 +602,23 @@ impl TabNetworkHandle {
                     ))));
                 }
                 ResponseAction::Fail => {
-                    self.broker.fetch_error(meta, &final_url, "net::ERR_FAILED");
+                    self.broker
+                        .fetch_error(meta, &nav.final_url, "net::ERR_FAILED");
                     return Err(DialFailure::Connect);
                 }
             }
-            let resp_meta = response_meta(&final_url, status, &status_text, &headers);
-            if let Some(step) = self.authenticate_nav_response(meta, &resp_meta).await? {
+            let resp_meta = nav.meta();
+            let eligibility = AuthPromptEligibility::for_response(
+                request_origin,
+                net::cors::CredentialsMode::Include,
+                &resp_meta.url,
+                tainting,
+                true,
+            );
+            if let Some(step) = self
+                .authenticate_nav_response(meta, &resp_meta, eligibility)
+                .await?
+            {
                 drop(response);
                 return Ok(match step {
                     NavAuth::Retry(credentials) => {
@@ -640,6 +626,8 @@ impl TabNetworkHandle {
                             credentials,
                             request_meta,
                             permits,
+                            url: resp_meta.url,
+                            method: final_method,
                         }))
                     }
                     NavAuth::Done(outcome) => NavStep::Done(outcome),
@@ -648,12 +636,12 @@ impl TabNetworkHandle {
         }
         let body = response.into_body().await;
         Ok(NavStep::Done(Box::new(NavOutcome {
-            head,
+            head: nav.head,
             body: NavBody::Stream(body),
-            status,
-            status_text,
-            final_url,
-            headers,
+            status: nav.status,
+            status_text: nav.status_text,
+            final_url: nav.final_url,
+            headers: nav.headers,
             request_meta,
             _permit: Some(permits),
         })))
@@ -663,8 +651,9 @@ impl TabNetworkHandle {
         &self,
         meta: &RequestMeta,
         resp: &ResponseMeta,
+        eligibility: AuthPromptEligibility,
     ) -> Result<Option<NavAuth>, DialFailure> {
-        match self.broker.auth_required(meta, resp).await {
+        match self.broker.auth_required(meta, resp, eligibility).await {
             AuthOutcome::Deliver => Ok(None),
             AuthOutcome::Retry(credentials) => Ok(Some(NavAuth::Retry(credentials))),
             AuthOutcome::ProvideResponse {
@@ -683,10 +672,6 @@ impl TabNetworkHandle {
                     emit_started: false,
                 },
             ))))),
-            AuthOutcome::Fail => {
-                self.broker.fetch_error(meta, &resp.url, "net::ERR_FAILED");
-                Err(DialFailure::Connect)
-            }
         }
     }
 
@@ -728,26 +713,15 @@ impl TabNetworkHandle {
         }
     }
 
-    pub(crate) async fn dial_request(
+    fn begin_dial(
         &self,
         request: &DialRequest,
-        initiator: &url::Origin,
-        initiator_space: net::AddressSpace,
-        owner: RendererAssignmentId,
-        redirect: Option<&net::RequestRedirectGate>,
-    ) -> Result<DialOutcome, DialFailure> {
-        let started = Instant::now();
-        let _keepalive = KeepaliveReservation::acquire(&self.keepalive, request)?;
-        logging::trace!(
-            target: "browser::net",
-            "request start {:?} {}",
-            request.policy.kind(),
-            crate::actor::log_url(&request.url)
-        );
+    ) -> Result<(Option<RequestMeta>, Option<KeepaliveReservation>), DialFailure> {
+        let keepalive = KeepaliveReservation::acquire(&self.keepalive, request)?;
         let tab = self.tab_id();
         let frame = request.frame.unwrap_or(renderer::FrameId::MAIN);
         let is_navigation = request.policy == renderer::RequestPolicy::FrameLoad;
-        let mut request_meta = self.broker.is_active().then(|| RequestMeta {
+        let request_meta = self.broker.is_active().then(|| RequestMeta {
             request_id: self.broker.next_request_id(),
             tab,
             user_context: self.user_context.clone(),
@@ -766,6 +740,25 @@ impl TabNetworkHandle {
             }
             return Err(DialFailure::Cancelled);
         }
+        Ok((request_meta, keepalive))
+    }
+
+    pub(crate) async fn dial_request(
+        &self,
+        request: &DialRequest,
+        initiator: &url::Origin,
+        initiator_space: net::AddressSpace,
+        owner: RendererAssignmentId,
+        redirect: Option<&net::RequestRedirectGate>,
+    ) -> Result<DialOutcome, DialFailure> {
+        let started = Instant::now();
+        let (mut request_meta, _keepalive) = self.begin_dial(request)?;
+        logging::trace!(
+            target: "browser::net",
+            "request start {:?} {}",
+            request.policy.kind(),
+            crate::actor::log_url(&request.url)
+        );
         let modified_request = match self
             .intercept_before_dial(request_meta.as_mut(), request)
             .await?
@@ -783,8 +776,15 @@ impl TabNetworkHandle {
             owner,
         };
         let mut retry: Option<DialRequest> = None;
+        let mut credentials: Option<AuthCredentials> = None;
         loop {
             let current = retry.as_ref().unwrap_or(effective);
+            let basic = credentials
+                .as_ref()
+                .map(|credentials| net::BasicCredentials {
+                    username: credentials.username.clone(),
+                    password: credentials.password.clone(),
+                });
             let result = self
                 .dialer
                 .dial(
@@ -795,7 +795,10 @@ impl TabNetworkHandle {
                         redirect,
                     },
                     owner.get(),
-                    self.current_overrides(),
+                    dial::DialOptions {
+                        overrides: self.current_overrides(),
+                        credentials: basic,
+                    },
                     &admission,
                     &sink,
                 )
@@ -803,13 +806,20 @@ impl TabNetworkHandle {
             let result = match result {
                 Ok(outcome) => {
                     match self
-                        .intercept_dial_response(request_meta.as_ref(), owner, outcome)
+                        .intercept_dial_response(
+                            request_meta.as_ref(),
+                            owner,
+                            outcome,
+                            current,
+                            initiator,
+                        )
                         .await
                     {
                         Ok(DialStep::Done(outcome)) => Ok(*outcome),
-                        Ok(DialStep::RetryWithCredentials(credentials)) => {
+                        Ok(DialStep::RetryWithCredentials(retry_step)) => {
                             let mut next = current.clone();
-                            set_authorization(&mut next.headers, &credentials);
+                            retry_dial_request(&mut next, &retry_step);
+                            credentials = Some(retry_step.credentials.clone());
                             retry = Some(next);
                             continue;
                         }
@@ -896,10 +906,20 @@ impl TabNetworkHandle {
         request_meta: Option<&RequestMeta>,
         owner: RendererAssignmentId,
         mut outcome: DialOutcome,
+        request: &DialRequest,
+        initiator: &url::Origin,
     ) -> Result<DialStep, DialFailure> {
         let Some(meta) = request_meta else {
             return Ok(DialStep::Done(Box::new(outcome)));
         };
+        let eligibility = AuthPromptEligibility::for_response(
+            initiator,
+            request.policy.cors().credentials,
+            &outcome.final_url,
+            outcome.response_type,
+            request.user_prompts,
+        );
+        let final_method = outcome.final_method.clone();
         let mime = mime_from_headers(&outcome.headers);
         let resp_meta = ResponseMeta {
             url: outcome.final_url.clone(),
@@ -911,8 +931,15 @@ impl TabNetworkHandle {
         };
         match self.broker.response_started(meta, &resp_meta).await {
             ResponseAction::Proceed => {
-                self.authenticate_dial_response(meta, owner, outcome, resp_meta)
-                    .await
+                self.authenticate_dial_response(
+                    meta,
+                    owner,
+                    outcome,
+                    resp_meta,
+                    eligibility,
+                    final_method,
+                )
+                .await
             }
             ResponseAction::Modify {
                 status,
@@ -937,8 +964,15 @@ impl TabNetworkHandle {
                     mime_type: mime_from_headers(&outcome.headers),
                     from_cache: false,
                 };
-                self.authenticate_dial_response(meta, owner, outcome, updated)
-                    .await
+                self.authenticate_dial_response(
+                    meta,
+                    owner,
+                    outcome,
+                    updated,
+                    eligibility,
+                    final_method,
+                )
+                .await
             }
             ResponseAction::ProvideResponse {
                 status,
@@ -978,8 +1012,10 @@ impl TabNetworkHandle {
         owner: RendererAssignmentId,
         outcome: DialOutcome,
         resp: ResponseMeta,
+        eligibility: AuthPromptEligibility,
+        final_method: Method,
     ) -> Result<DialStep, DialFailure> {
-        match self.broker.auth_required(meta, &resp).await {
+        match self.broker.auth_required(meta, &resp, eligibility).await {
             AuthOutcome::Deliver => {
                 self.record_dial_completed(meta, &outcome, &resp);
                 Ok(DialStep::Done(Box::new(outcome)))
@@ -988,7 +1024,11 @@ impl TabNetworkHandle {
                 if let ResponseBody::Streamed(stream) = outcome.body {
                     self.cancel_stream(owner, stream);
                 }
-                Ok(DialStep::RetryWithCredentials(credentials))
+                Ok(DialStep::RetryWithCredentials(Box::new(DialRetry {
+                    credentials,
+                    url: resp.url,
+                    method: final_method,
+                })))
             }
             AuthOutcome::ProvideResponse {
                 status,
@@ -1010,14 +1050,6 @@ impl TabNetworkHandle {
                         emit_started: false,
                     },
                 ))))
-            }
-            AuthOutcome::Fail => {
-                if let ResponseBody::Streamed(stream) = outcome.body {
-                    self.cancel_stream(owner, stream);
-                }
-                self.broker
-                    .fetch_error(meta, &outcome.final_url, "net::ERR_FAILED");
-                Err(DialFailure::Connect)
             }
         }
     }
@@ -1061,6 +1093,7 @@ impl TabNetworkHandle {
             status: resp.status,
             status_text: resp.reason_phrase,
             final_url: resp.url,
+            final_method: Method::GET,
             content_type,
             headers: resp.headers,
             body: ResponseBody::Bytes(resp.body),
@@ -1284,22 +1317,6 @@ fn spawn_stream_body(job: StreamJob) -> rt::JoinHandle<()> {
     })
 }
 
-fn response_meta(
-    url: &Url,
-    status: u16,
-    status_text: &str,
-    headers: &[(String, String)],
-) -> ResponseMeta {
-    ResponseMeta {
-        url: url.clone(),
-        status,
-        status_text: status_text.to_owned(),
-        headers: headers.to_vec(),
-        mime_type: mime_from_headers(headers),
-        from_cache: false,
-    }
-}
-
 fn trace_dial_result(
     request: &DialRequest,
     started: Instant,
@@ -1329,11 +1346,74 @@ struct PreparedNavRequest {
     method: Method,
     headers: Option<Vec<(String, String)>>,
     body: Option<Vec<u8>>,
+    credentials: Option<AuthCredentials>,
+}
+
+impl PreparedNavRequest {
+    // https://fetch.spec.whatwg.org/#http-network-or-cache-fetch
+    fn retry_with_credentials(&mut self, url: Url, method: Method, credentials: AuthCredentials) {
+        let bodyless = method != self.method;
+        if bodyless {
+            self.body = None;
+            if let Some(headers) = self.headers.as_mut() {
+                headers.retain(|(name, _)| !is_body_header(name));
+            }
+        }
+        if url.origin() != self.url.origin()
+            && let Some(headers) = self.headers.as_mut()
+        {
+            headers.retain(|(name, _)| !is_origin_bound_header(name));
+        }
+        self.url = url;
+        self.method = method;
+        self.credentials = Some(credentials);
+    }
+}
+
+// https://fetch.spec.whatwg.org/#http-redirect-fetch
+fn is_body_header(name: &str) -> bool {
+    [
+        "content-encoding",
+        "content-language",
+        "content-location",
+        "content-type",
+        "content-length",
+        "transfer-encoding",
+    ]
+    .iter()
+    .any(|header| name.eq_ignore_ascii_case(header))
+}
+
+// https://fetch.spec.whatwg.org/#http-redirect-fetch
+fn is_origin_bound_header(name: &str) -> bool {
+    ["authorization", "cookie", "host"]
+        .iter()
+        .any(|header| name.eq_ignore_ascii_case(header))
+}
+
+// https://fetch.spec.whatwg.org/#http-network-or-cache-fetch
+fn retry_dial_request(request: &mut DialRequest, retry: &DialRetry) {
+    if retry.method != request.method {
+        request.body.clear();
+        request.body_len = 0;
+        request.content_type = None;
+        request.headers.retain(|(name, _)| !is_body_header(name));
+    }
+    request
+        .headers
+        .retain(|(name, _)| !name.eq_ignore_ascii_case("authorization"));
+    if retry.url.origin() != request.url.origin() {
+        request
+            .headers
+            .retain(|(name, _)| !is_origin_bound_header(name));
+    }
+    request.url = retry.url.clone();
+    request.method = retry.method.clone();
 }
 
 enum NavStep {
     Done(Box<NavOutcome>),
-    // https://fetch.spec.whatwg.org/#http-network-or-cache-fetch (the 401 retry)
+    // https://fetch.spec.whatwg.org/#http-network-or-cache-fetch
     RetryWithCredentials(Box<NavRetry>),
 }
 
@@ -1346,15 +1426,78 @@ struct NavRetry {
     credentials: AuthCredentials,
     request_meta: Option<RequestMeta>,
     permits: tokio::sync::OwnedSemaphorePermit,
+    url: Url,
+    method: Method,
 }
 
-// https://fetch.spec.whatwg.org/#http-network-or-cache-fetch
-fn set_authorization(headers: &mut Vec<(String, String)>, credentials: &AuthCredentials) {
-    headers.retain(|(name, _)| !name.eq_ignore_ascii_case("authorization"));
-    headers.push((
-        "Authorization".to_owned(),
-        net::basic_authorization(&credentials.username, &credentials.password),
-    ));
+struct NavResponse {
+    status: u16,
+    status_text: String,
+    headers: Vec<(String, String)>,
+    head: renderer::ResponseHead,
+    final_url: Url,
+    address_space: net::AddressSpace,
+}
+
+impl NavResponse {
+    // https://html.spec.whatwg.org/multipage/document-lifecycle.html#initialise-the-document-object
+    fn new(response: &net::Response) -> Self {
+        let net_head = DialHead::internal(response);
+        let status_text = net_head.status_text().to_owned();
+        let headers = net_head.headers().to_vec();
+        let address_space = net_head.address_space();
+        let (status, final_url, content_type, http_headers) = net_head.into_http_parts();
+        let head = renderer::ResponseHead::http(
+            status,
+            final_url.clone(),
+            content_type,
+            &http_headers,
+            address_space,
+        );
+        Self {
+            status,
+            status_text,
+            headers,
+            head,
+            final_url,
+            address_space,
+        }
+    }
+
+    fn meta(&self) -> ResponseMeta {
+        ResponseMeta {
+            url: self.final_url.clone(),
+            status: self.status,
+            status_text: self.status_text.clone(),
+            headers: self.headers.clone(),
+            mime_type: mime_from_headers(&self.headers),
+            from_cache: false,
+        }
+    }
+
+    fn apply(
+        &mut self,
+        status: Option<u16>,
+        status_text: Option<String>,
+        headers: Option<Vec<(String, String)>>,
+    ) {
+        if let Some(code) = status {
+            self.status = code;
+        }
+        if let Some(phrase) = status_text {
+            self.status_text = phrase;
+        }
+        if let Some(next) = headers {
+            self.headers = next;
+        }
+        self.head = renderer::ResponseHead::http(
+            self.status,
+            self.final_url.clone(),
+            net::combined_header_in(&self.headers, "content-type"),
+            &self.headers,
+            self.address_space,
+        );
+    }
 }
 
 enum NavIntercept {
@@ -1364,7 +1507,13 @@ enum NavIntercept {
 
 enum DialStep {
     Done(Box<DialOutcome>),
-    RetryWithCredentials(AuthCredentials),
+    RetryWithCredentials(Box<DialRetry>),
+}
+
+struct DialRetry {
+    credentials: AuthCredentials,
+    url: Url,
+    method: Method,
 }
 
 enum DialIntercept {
@@ -1410,8 +1559,14 @@ mod tests {
     use dial::dialer::orb_filter;
     use dial::outbound_request;
     use renderer::BodyDelivery;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
 
     use super::*;
+    use crate::automation::AutomationSessionId;
+    use crate::intercept::{
+        AuthAction, InterceptDecision, InterceptPhase, InterceptScope, NetworkEvent,
+    };
     use dial::referrer_authorized;
     use renderer::RequestPolicy;
     use std::time::Duration;
@@ -1466,6 +1621,7 @@ mod tests {
                 status: 200,
                 status_text: "OK".into(),
                 final_url: Url::parse("http://b.test/img").expect("image URL"),
+                final_method: net::Method::GET,
                 content_type: Some(content_type.to_owned()),
                 headers: vec![
                     ("content-type".to_owned(), content_type.to_owned()),
@@ -2173,5 +2329,189 @@ mod tests {
         );
         assert!(insecure_request.headers.get("accept").is_some());
         // https://w3c.github.io/webappsec-fetch-metadata/#fetch-integration
+    }
+
+    struct TestOrigin {
+        url: String,
+        requests: Arc<Mutex<Vec<String>>>,
+        task: rt::JoinHandle<()>,
+    }
+
+    async fn serve(responses: Vec<Vec<u8>>) -> TestOrigin {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("address");
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&requests);
+        let task = rt::spawn(async move {
+            for response in responses {
+                let (mut socket, _) = listener.accept().await.expect("accept");
+                let mut buffer = [0u8; 4096];
+                let read = socket.read(&mut buffer).await.expect("read");
+                log.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buffer[..read]).into_owned());
+                socket.write_all(&response).await.expect("write");
+                socket.shutdown().await.expect("shutdown");
+            }
+        });
+        TestOrigin {
+            url: format!("http://{address}"),
+            requests,
+            task,
+        }
+    }
+
+    fn unauthorized_response() -> Vec<u8> {
+        b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"test\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+    }
+
+    fn ok_response(body: &str) -> Vec<u8> {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    }
+
+    fn redirect_response(location: &str) -> Vec<u8> {
+        format!(
+            "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        .into_bytes()
+    }
+
+    // https://fetch.spec.whatwg.org/#http-network-or-cache-fetch
+    #[tokio::test]
+    async fn a_redirected_challenge_retries_only_the_hop_that_challenged() {
+        let target = serve(vec![unauthorized_response(), ok_response("ok")]).await;
+        let start = serve(vec![redirect_response(&format!("{}/auth", target.url))]).await;
+        let context = context();
+        let broker = Arc::clone(&context.broker);
+        let owner = AutomationSessionId::new(1);
+        broker.add_intercept(
+            owner,
+            vec![InterceptPhase::AuthRequired],
+            InterceptScope::Global,
+            Vec::new(),
+        );
+        let mut events = broker.subscribe();
+        let resolver = rt::spawn(async move {
+            let request_id = loop {
+                match events.recv().await.expect("event") {
+                    NetworkEvent::AuthRequired { request_id, .. } => break request_id,
+                    NetworkEvent::BeforeRequestSent { .. }
+                    | NetworkEvent::ResponseStarted { .. }
+                    | NetworkEvent::ResponseCompleted { .. }
+                    | NetworkEvent::FetchError { .. } => {}
+                }
+            };
+            broker
+                .resolve_intercept(
+                    owner,
+                    request_id,
+                    InterceptDecision::ContinueWithAuth(AuthAction::ProvideCredentials(
+                        AuthCredentials {
+                            username: "user".to_owned(),
+                            password: "password".to_owned(),
+                        },
+                    )),
+                )
+                .expect("resolve");
+        });
+
+        let handle = context.tab_handle();
+        let url = Url::parse(&format!("{}/start", start.url)).expect("start URL");
+        let outcome = rt::timeout(Duration::from_secs(5), handle.navigate(&url, None))
+            .await
+            .expect("the retry finishes")
+            .expect("navigation");
+        assert_eq!(outcome.status, 200);
+        resolver.await.expect("resolver");
+        start.task.await.expect("start server");
+        target.task.await.expect("target server");
+
+        let start_requests = start
+            .requests
+            .lock()
+            .unwrap()
+            .join("\n")
+            .to_ascii_lowercase();
+        assert!(
+            !start_requests.contains("authorization"),
+            "the redirecting origin never sees the challenge credentials"
+        );
+        let target_requests = target.requests.lock().unwrap();
+        assert_eq!(target_requests.len(), 2, "the challenge is retried once");
+        assert!(
+            !target_requests[0]
+                .to_ascii_lowercase()
+                .contains("authorization"),
+            "the challenged request carries no credentials"
+        );
+        assert!(
+            target_requests[1]
+                .to_ascii_lowercase()
+                .contains("authorization: basic dxnlcjpwyxnzd29yza=="),
+            "the retry carries the credentials to the challenged hop"
+        );
+    }
+
+    // https://fetch.spec.whatwg.org/#concept-request-credentials-mode
+    #[tokio::test]
+    async fn omitted_credentials_never_prompt_or_send_authorization() {
+        let server = serve(vec![unauthorized_response()]).await;
+        let context = context();
+        let broker = Arc::clone(&context.broker);
+        let owner = AutomationSessionId::new(1);
+        broker.add_intercept(
+            owner,
+            vec![InterceptPhase::AuthRequired],
+            InterceptScope::Global,
+            Vec::new(),
+        );
+        let mut events = broker.subscribe();
+
+        let url = Url::parse(&format!("{}/auth", server.url)).expect("auth URL");
+        let origin = url.origin();
+        let request = DialRequest::new(
+            RequestPolicy::Fetch(renderer::CorsRequest {
+                mode: renderer::CorsMode::Cors,
+                credentials: net::cors::CredentialsMode::Omit,
+                redirect: net::cors::RedirectMode::Follow,
+            }),
+            &url,
+            &origin,
+        );
+        let outcome = rt::timeout(
+            Duration::from_secs(2),
+            Box::pin(context.tab_handle().dial_request(
+                &request,
+                &origin,
+                net::AddressSpace::Local,
+                RendererAssignmentId::new(1),
+                None,
+            )),
+        )
+        .await
+        .expect("no prompt blocks the dial")
+        .expect("the 401 is delivered");
+        assert_eq!(outcome.status, 401);
+        server.task.await.expect("server");
+
+        assert!(
+            !server
+                .requests
+                .lock()
+                .unwrap()
+                .join("\n")
+                .to_ascii_lowercase()
+                .contains("authorization"),
+            "an omitted credential mode never sends authorization"
+        );
+        let mut prompted = false;
+        while let Ok(event) = events.try_recv() {
+            prompted |= matches!(event, NetworkEvent::AuthRequired { .. });
+        }
+        assert!(!prompted, "an omitted credential mode never prompts");
     }
 }

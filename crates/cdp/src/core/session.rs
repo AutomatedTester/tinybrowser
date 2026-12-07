@@ -2805,7 +2805,7 @@ impl Session {
             NetworkEvent::ResponseCompleted { .. } => {
                 self.push_response_completed(&mut messages, event, timestamp);
             }
-            // CDP has Fetch.authRequired, which is not implemented yet.
+            // https://chromedevtools.github.io/devtools-protocol/tot/Fetch/#event-authRequired
             NetworkEvent::AuthRequired { .. } => {}
             NetworkEvent::FetchError {
                 request_id,

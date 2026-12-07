@@ -108,14 +108,15 @@ pub fn extract_auth_challenges(
     let mut challenges = Vec::new();
     for (name, value) in headers {
         if name.eq_ignore_ascii_case(header_name) {
-            parse_challenges(value, &mut challenges);
+            let first = challenges.len();
+            parse_challenges(value, &mut challenges, first);
         }
     }
     Some(challenges)
 }
 
 // https://www.rfc-editor.org/rfc/rfc9110#name-challenge-and-response
-fn parse_challenges(value: &str, out: &mut Vec<AuthChallenge>) {
+fn parse_challenges(value: &str, out: &mut Vec<AuthChallenge>, first: usize) {
     let mut items = Vec::new();
     let mut current = String::new();
     let mut in_quotes = false;
@@ -170,7 +171,9 @@ fn parse_challenges(value: &str, out: &mut Vec<AuthChallenge>) {
         {
             continue;
         }
-        if let Some(challenge) = out.last_mut() {
+        if out.len() > first
+            && let Some(challenge) = out.last_mut()
+        {
             challenge.realm = unquote(raw.trim_matches([' ', '\t']));
         }
     }
@@ -482,7 +485,38 @@ pub(crate) enum AuthOutcome {
         headers: Vec<(String, String)>,
         body: Vec<u8>,
     },
-    Fail,
+}
+
+// https://fetch.spec.whatwg.org/#http-network-or-cache-fetch
+#[derive(Clone, Copy)]
+pub(crate) struct AuthPromptEligibility {
+    pub(crate) include_credentials: bool,
+    pub(crate) cors_tainted: bool,
+    pub(crate) user_prompts: bool,
+}
+
+impl AuthPromptEligibility {
+    // https://fetch.spec.whatwg.org/#http-network-or-cache-fetch
+    pub(crate) fn for_response(
+        origin: &url::Origin,
+        credentials: net::cors::CredentialsMode,
+        response_url: &Url,
+        tainting: net::cors::ResponseType,
+        user_prompts: bool,
+    ) -> Self {
+        Self {
+            include_credentials: net::cors::credentials_admitted(
+                credentials,
+                *origin != response_url.origin(),
+            ),
+            cors_tainted: tainting == net::cors::ResponseType::Cors,
+            user_prompts,
+        }
+    }
+
+    const fn prompts(self) -> bool {
+        self.include_credentials && !self.cors_tainted && self.user_prompts
+    }
 }
 
 pub(crate) enum BeforeRequestAction {
@@ -518,11 +552,16 @@ pub(crate) enum ResponseAction {
     Fail,
 }
 
+enum PendingDecision {
+    Resolved(InterceptDecision),
+    Unblocked,
+}
+
 struct PendingIntercept {
     tab: Option<TabId>,
     phase: InterceptPhase,
     intercepts: Vec<(InterceptId, AutomationSessionId)>,
-    responder: oneshot::Sender<InterceptDecision>,
+    responder: oneshot::Sender<PendingDecision>,
 }
 
 struct PendingGuard<'a> {
@@ -580,21 +619,23 @@ impl BrokerState {
 fn continue_unblocked(unblocked: Vec<PendingIntercept>) {
     for pending in unblocked {
         let decision = match pending.phase {
-            InterceptPhase::BeforeRequestSent => InterceptDecision::ContinueRequest {
-                url: None,
-                method: None,
-                headers: None,
-                body: None,
-            },
-            InterceptPhase::ResponseStarted => InterceptDecision::ContinueResponse {
-                status: None,
-                reason_phrase: None,
-                headers: None,
-                credentials: None,
-            },
-            InterceptPhase::AuthRequired => {
-                InterceptDecision::ContinueWithAuth(AuthAction::Default)
+            InterceptPhase::BeforeRequestSent => {
+                PendingDecision::Resolved(InterceptDecision::ContinueRequest {
+                    url: None,
+                    method: None,
+                    headers: None,
+                    body: None,
+                })
             }
+            InterceptPhase::ResponseStarted => {
+                PendingDecision::Resolved(InterceptDecision::ContinueResponse {
+                    status: None,
+                    reason_phrase: None,
+                    headers: None,
+                    credentials: None,
+                })
+            }
+            InterceptPhase::AuthRequired => PendingDecision::Unblocked,
         };
         let _ = pending.responder.send(decision);
     }
@@ -779,7 +820,7 @@ impl NetworkBroker {
             return Err(InterceptResolveError::WrongPhase);
         }
         if let Some(pending) = state.pending.remove(&request_id) {
-            let _ = pending.responder.send(decision);
+            let _ = pending.responder.send(PendingDecision::Resolved(decision));
         }
         Ok(())
     }
@@ -831,7 +872,14 @@ impl NetworkBroker {
             removed
         };
         for pending in removed {
-            let _ = pending.responder.send(InterceptDecision::FailRequest);
+            let decision = match pending.phase {
+                // https://fetch.spec.whatwg.org/#http-network-or-cache-fetch
+                InterceptPhase::AuthRequired => PendingDecision::Unblocked,
+                InterceptPhase::BeforeRequestSent | InterceptPhase::ResponseStarted => {
+                    PendingDecision::Resolved(InterceptDecision::FailRequest)
+                }
+            };
+            let _ = pending.responder.send(decision);
         }
     }
 
@@ -907,31 +955,37 @@ impl NetworkBroker {
             return BeforeRequestAction::Proceed;
         };
         match rx.await {
-            Ok(InterceptDecision::ContinueRequest {
+            Ok(PendingDecision::Resolved(InterceptDecision::ContinueRequest {
                 url,
                 method,
                 headers,
                 body,
-            }) => BeforeRequestAction::Continue {
+            })) => BeforeRequestAction::Continue {
                 url,
                 method,
                 headers,
                 body,
             },
-            Ok(InterceptDecision::ProvideResponse {
+            Ok(PendingDecision::Resolved(InterceptDecision::ProvideResponse {
                 status,
                 reason_phrase,
                 headers,
                 body,
-            }) => BeforeRequestAction::ProvideResponse {
+            })) => BeforeRequestAction::ProvideResponse {
                 status,
                 reason_phrase,
                 headers,
                 body,
             },
-            Ok(InterceptDecision::FailRequest) => BeforeRequestAction::Fail,
+            Ok(PendingDecision::Resolved(InterceptDecision::FailRequest)) => {
+                BeforeRequestAction::Fail
+            }
             Ok(
-                InterceptDecision::ContinueResponse { .. } | InterceptDecision::ContinueWithAuth(_),
+                PendingDecision::Resolved(
+                    InterceptDecision::ContinueResponse { .. }
+                    | InterceptDecision::ContinueWithAuth(_),
+                )
+                | PendingDecision::Unblocked,
             )
             | Err(_) => BeforeRequestAction::Proceed,
         }
@@ -1023,30 +1077,34 @@ impl NetworkBroker {
             return ResponseAction::Proceed;
         };
         match rx.await {
-            Ok(InterceptDecision::ContinueResponse {
+            Ok(PendingDecision::Resolved(InterceptDecision::ContinueResponse {
                 status,
                 reason_phrase,
                 headers,
                 ..
-            }) => ResponseAction::Modify {
+            })) => ResponseAction::Modify {
                 status,
                 reason_phrase,
                 headers,
             },
-            Ok(InterceptDecision::ProvideResponse {
+            Ok(PendingDecision::Resolved(InterceptDecision::ProvideResponse {
                 status,
                 reason_phrase,
                 headers,
                 body,
-            }) => ResponseAction::ProvideResponse {
+            })) => ResponseAction::ProvideResponse {
                 status,
                 reason_phrase,
                 headers,
                 body,
             },
-            Ok(InterceptDecision::FailRequest) => ResponseAction::Fail,
+            Ok(PendingDecision::Resolved(InterceptDecision::FailRequest)) => ResponseAction::Fail,
             Ok(
-                InterceptDecision::ContinueRequest { .. } | InterceptDecision::ContinueWithAuth(_),
+                PendingDecision::Resolved(
+                    InterceptDecision::ContinueRequest { .. }
+                    | InterceptDecision::ContinueWithAuth(_),
+                )
+                | PendingDecision::Unblocked,
             )
             | Err(_) => ResponseAction::Proceed,
         }
@@ -1056,10 +1114,7 @@ impl NetworkBroker {
         &self,
         req: &RequestMeta,
         url: &Url,
-    ) -> (
-        Vec<InterceptId>,
-        Option<oneshot::Receiver<InterceptDecision>>,
-    ) {
+    ) -> (Vec<InterceptId>, Option<oneshot::Receiver<PendingDecision>>) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let matched_rules: Vec<(InterceptId, AutomationSessionId)> = state
             .intercepts
@@ -1096,8 +1151,11 @@ impl NetworkBroker {
         &self,
         req: &RequestMeta,
         resp: &ResponseMeta,
+        eligibility: AuthPromptEligibility,
     ) -> AuthOutcome {
+        // https://fetch.spec.whatwg.org/#http-network-or-cache-fetch
         if resp.status != 401
+            || !eligibility.prompts()
             || extract_auth_challenges(resp.status, &resp.headers).is_none_or(|c| c.is_empty())
         {
             return AuthOutcome::Deliver;
@@ -1126,13 +1184,12 @@ impl NetworkBroker {
                 is_blocked,
                 intercepts: matching,
             });
-            // Without an intercept, the user agent would prompt. There is no
-            // prompt, so the 401 response is delivered as is.
+            // https://fetch.spec.whatwg.org/#http-network-or-cache-fetch
             let Some(rx) = rx else {
                 return AuthOutcome::Deliver;
             };
             match rx.await {
-                Ok(
+                Ok(PendingDecision::Resolved(
                     InterceptDecision::ContinueWithAuth(AuthAction::ProvideCredentials(
                         credentials,
                     ))
@@ -1140,21 +1197,20 @@ impl NetworkBroker {
                         credentials: Some(credentials),
                         ..
                     },
-                ) => return AuthOutcome::Retry(credentials),
-                // "default" hands the challenge back to the user agent, which
-                // asks again, so matching intercepts block it again.
-                Ok(
+                )) => return AuthOutcome::Retry(credentials),
+                // https://fetch.spec.whatwg.org/#http-network-or-cache-fetch — UA-defined: "default" re-prompts, so matching intercepts block the challenge again
+                Ok(PendingDecision::Resolved(
                     InterceptDecision::ContinueWithAuth(AuthAction::Default)
                     | InterceptDecision::ContinueResponse {
                         credentials: None, ..
                     },
-                ) => {}
-                Ok(InterceptDecision::ProvideResponse {
+                )) => {}
+                Ok(PendingDecision::Resolved(InterceptDecision::ProvideResponse {
                     status,
                     reason_phrase,
                     headers,
                     body,
-                }) => {
+                })) => {
                     return AuthOutcome::ProvideResponse {
                         status,
                         reason_phrase,
@@ -1162,10 +1218,13 @@ impl NetworkBroker {
                         body,
                     };
                 }
-                Ok(InterceptDecision::FailRequest) => return AuthOutcome::Fail,
                 Ok(
-                    InterceptDecision::ContinueWithAuth(AuthAction::Cancel)
-                    | InterceptDecision::ContinueRequest { .. },
+                    PendingDecision::Resolved(
+                        InterceptDecision::ContinueWithAuth(AuthAction::Cancel)
+                        | InterceptDecision::ContinueRequest { .. }
+                        | InterceptDecision::FailRequest,
+                    )
+                    | PendingDecision::Unblocked,
                 )
                 | Err(_) => return AuthOutcome::Deliver,
             }
@@ -1356,6 +1415,27 @@ mod tests {
         assert_eq!(extract_auth_challenges(401, &[]), Some(Vec::new()));
     }
 
+    #[test]
+    fn a_header_that_starts_with_realm_does_not_borrow_the_previous_challenge() {
+        let headers = vec![
+            (
+                "WWW-Authenticate".to_owned(),
+                r#"Basic realm="first""#.to_owned(),
+            ),
+            (
+                "WWW-Authenticate".to_owned(),
+                r#"realm="wrong", Digest realm="second""#.to_owned(),
+            ),
+        ];
+        assert_eq!(
+            extract_auth_challenges(401, &headers),
+            Some(vec![
+                challenge("Basic", "first"),
+                challenge("Digest", "second"),
+            ])
+        );
+    }
+
     fn unauthorized(url: &str) -> ResponseMeta {
         ResponseMeta {
             url: Url::parse(url).expect("url"),
@@ -1367,6 +1447,14 @@ mod tests {
             )],
             mime_type: "text/plain".to_owned(),
             from_cache: false,
+        }
+    }
+
+    fn eligible() -> AuthPromptEligibility {
+        AuthPromptEligibility {
+            include_credentials: true,
+            cors_tainted: false,
+            user_prompts: true,
         }
     }
 
@@ -1388,7 +1476,7 @@ mod tests {
         let request = meta(5, tab, UserContextId::default_context(), url);
         let pending = rt::spawn(async move {
             broker_task
-                .auth_required(&request, &unauthorized(url))
+                .auth_required(&request, &unauthorized(url), eligible())
                 .await
         });
         let Ok(NetworkEvent::AuthRequired { is_blocked, .. }) = events.recv().await else {
@@ -1401,7 +1489,7 @@ mod tests {
             broker.resolve_intercept(owner, id, InterceptDecision::FailRequest),
             Err(InterceptResolveError::WrongPhase)
         );
-        // "default" asks again, and the intercept blocks the request again.
+        // https://fetch.spec.whatwg.org/#http-network-or-cache-fetch — UA-defined: "default" re-prompts, so matching intercepts block the challenge again
         assert_eq!(
             broker.resolve_intercept(
                 owner,
@@ -1446,7 +1534,9 @@ mod tests {
         let mut events = broker.subscribe();
         let url = "http://example.test/auth";
         let request = meta(6, TabId::new(1), UserContextId::default_context(), url);
-        let outcome = broker.auth_required(&request, &unauthorized(url)).await;
+        let outcome = broker
+            .auth_required(&request, &unauthorized(url), eligible())
+            .await;
         assert!(matches!(outcome, AuthOutcome::Deliver));
         assert!(matches!(
             events.try_recv(),
@@ -1458,7 +1548,80 @@ mod tests {
 
         let mut plain = unauthorized(url);
         plain.headers.clear();
-        let outcome = broker.auth_required(&request, &plain).await;
+        let outcome = broker.auth_required(&request, &plain, eligible()).await;
+        assert!(matches!(outcome, AuthOutcome::Deliver));
+        assert!(events.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn auth_required_does_not_prompt_when_credentials_are_omitted() {
+        let broker = NetworkBroker::new();
+        let mut events = broker.subscribe();
+        let url = "http://example.test/auth";
+        let request = meta(7, TabId::new(1), UserContextId::default_context(), url);
+        let omitted = AuthPromptEligibility {
+            include_credentials: false,
+            ..eligible()
+        };
+        let outcome = broker
+            .auth_required(&request, &unauthorized(url), omitted)
+            .await;
+        assert!(matches!(outcome, AuthOutcome::Deliver));
+        assert!(events.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn auth_required_does_not_prompt_for_workers_or_cors_responses() {
+        let url = "http://example.test/auth";
+        let request = meta(9, TabId::new(1), UserContextId::default_context(), url);
+        let ineligible = [
+            AuthPromptEligibility {
+                user_prompts: false,
+                ..eligible()
+            },
+            AuthPromptEligibility {
+                cors_tainted: true,
+                ..eligible()
+            },
+        ];
+        for eligibility in ineligible {
+            let broker = NetworkBroker::new();
+            let mut events = broker.subscribe();
+            let outcome = broker
+                .auth_required(&request, &unauthorized(url), eligibility)
+                .await;
+            assert!(matches!(outcome, AuthOutcome::Deliver));
+            assert!(events.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn removing_the_intercept_delivers_without_a_second_auth_required() {
+        let broker = std::sync::Arc::new(NetworkBroker::new());
+        let owner = AutomationSessionId::new(1);
+        let url = "http://example.test/auth";
+        let intercept = broker.add_intercept(
+            owner,
+            vec![InterceptPhase::AuthRequired],
+            InterceptScope::Global,
+            Vec::new(),
+        );
+        let mut events = broker.subscribe();
+
+        let broker_task = std::sync::Arc::clone(&broker);
+        let request = meta(8, TabId::new(1), UserContextId::default_context(), url);
+        let pending = rt::spawn(async move {
+            broker_task
+                .auth_required(&request, &unauthorized(url), eligible())
+                .await
+        });
+        let Ok(NetworkEvent::AuthRequired { is_blocked, .. }) = events.recv().await else {
+            panic!("expected authRequired");
+        };
+        assert!(is_blocked);
+
+        assert!(broker.remove_intercept(owner, intercept));
+        let outcome = pending.await.expect("join");
         assert!(matches!(outcome, AuthOutcome::Deliver));
         assert!(events.try_recv().is_err());
     }
