@@ -212,7 +212,7 @@ class TinyBrowserBidiProtocol(WebDriverBidiProtocol):
 # https://github.com/web-platform-tests/wpt/blob/master/tools/wptrunner/wptrunner/executors/executorchrome.py
 class TinyBrowserTestharnessExecutor(WebDriverTestharnessExecutor):
     supports_testdriver = True
-    protocol_cls = TinyBrowserProtocol
+    protocol_cls: type[WebDriverProtocol] = TinyBrowserProtocol
     extra_timeout = EXTRA_TIMEOUT
 
     def __init__(self, *args, **kwargs):
