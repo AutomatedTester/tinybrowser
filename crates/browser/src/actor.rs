@@ -2294,13 +2294,9 @@ impl Tab {
             .file_dialog_behavior(self.id, &self.user_context)
             .is_some_and(|behavior| behavior != PromptBehavior::Ignore)
         {
-            let source = format!(
-                "(() => {{ const element = host.__tbFilePickerElement({picker}); \
-                 if (element) host.__tbDispatchTargetTrusted(element, \
-                 new Event('cancel', {{ bubbles: true }})); }})()"
-            );
-            let _ =
-                execute_script(self, frame, renderer::ScriptSource::Browser(source), None).await;
+            let _ = self
+                .renderer_request(RendererCommand::CancelFilePicker { frame, picker })
+                .await;
         }
     }
 

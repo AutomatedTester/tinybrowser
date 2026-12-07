@@ -1191,16 +1191,6 @@
       host.__tbShowFilePicker(element);
     }
   };
-  // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-file-dialog-opened — UA-defined: the 32 most recent picker ids stay resolvable.
-  const filePickers = new Map();
-  let nextFilePicker = 0;
-  host.__tbTrackFilePicker = element => {
-    nextFilePicker += 1;
-    filePickers.set(nextFilePicker, element);
-    if (filePickers.size > 32) filePickers.delete(filePickers.keys().next().value);
-    return nextFilePicker;
-  };
-  host.__tbFilePickerElement = id => filePickers.get(id) || null;
   Object.defineProperties(globalThis.HTMLInputElement.prototype, {
     showPicker: {
       value: function() { showPicker(this); },

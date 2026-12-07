@@ -989,6 +989,13 @@ impl Engine {
         Ok(())
     }
 
+    // https://html.spec.whatwg.org/multipage/input.html#common-input-element-apis:show-the-picker,-if-applicable
+    pub fn cancel_file_picker(&mut self, frame: FrameId, picker: u64) -> Result<(), TabError> {
+        self.frame_mut(frame)?.cancel_file_picker(picker);
+        self.reconcile_frames();
+        Ok(())
+    }
+
     #[must_use]
     pub fn frame_ids(&self) -> Vec<FrameId> {
         self.frames.keys().copied().collect()
@@ -4207,6 +4214,53 @@ mod messaging_tests {
         assert!(
             matches!(opened.as_slice(), [(_, false)]),
             "showPicker() opens a single-file picker: {opened:?}"
+        );
+    }
+
+    // https://html.spec.whatwg.org/multipage/input.html#common-input-element-apis:show-the-picker,-if-applicable
+    #[test]
+    fn a_dismissed_file_picker_fires_a_trusted_cancel_event() {
+        let mut engine = engine();
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &mount(
+                    "https://example.test/",
+                    "<!doctype html><input id=one type=file>",
+                ),
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        engine
+            .eval_in(
+                FrameId::MAIN,
+                "globalThis.seen = null;\
+                 document.getElementById('one').addEventListener('cancel', event => {\
+                 globalThis.seen = [event.type, event.isTrusted, event.bubbles]; });\
+                 globalThis.Event = function Event() { return { spoofed: true }; };",
+            )
+            .expect("listener");
+        engine.frames[&FrameId::MAIN]
+            .world()
+            .borrow_mut()
+            .activate_user();
+        engine
+            .eval_in(FrameId::MAIN, "document.getElementById('one').click()")
+            .expect("click");
+        let opened = file_dialogs(&mut engine);
+        let [(picker, false)] = opened.as_slice() else {
+            panic!("one single-file picker: {opened:?}");
+        };
+        engine
+            .cancel_file_picker(FrameId::MAIN, *picker)
+            .expect("cancel");
+        let _ready = engine.drain_ready();
+        assert_eq!(
+            engine
+                .eval_in(FrameId::MAIN, "String(globalThis.seen)")
+                .expect("seen"),
+            "cancel,true,true",
+            "the page's Event constructor cannot spoof the browser's cancel event"
         );
     }
 

@@ -60,6 +60,8 @@ pub(crate) enum RealmTask {
     },
     // https://html.spec.whatwg.org/multipage/interactive-elements.html#the-dialog-element:close-event
     DialogClose(NodeId),
+    // https://html.spec.whatwg.org/multipage/input.html#common-input-element-apis:show-the-picker,-if-applicable
+    FilePickerCancel(NodeId),
     // https://html.spec.whatwg.org/multipage/webappapis.html#notify-about-rejected-promises
     RejectionTasks(RealmId),
 }

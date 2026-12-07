@@ -1599,7 +1599,7 @@ async fn forward_network_event(state: &Arc<BidiState>, event: NetworkEvent) {
 
 async fn forward_prompt_event(state: &Arc<BidiState>, event: PromptEvent) {
     match event {
-        PromptEvent::Opened { info, handler } => {
+        PromptEvent::Opened { info, handler, .. } => {
             let mut params = json!({
                 "context": format_context_id(info.tab, info.frame),
                 "handler": handler.as_bidi_str(),

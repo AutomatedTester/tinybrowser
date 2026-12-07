@@ -78,7 +78,7 @@ impl Default for MatchedCapabilities {
             implicit_timeout: Some(Duration::ZERO),
             page_load_timeout: Some(DEFAULT_PAGE_LOAD_TIMEOUT),
             script_timeout: Some(DEFAULT_SCRIPT_TIMEOUT),
-            // https://w3c.github.io/webdriver/#dfn-user-prompt-handler — null until a capability sets it
+            // https://w3c.github.io/webdriver/#dfn-deserialize-as-an-unhandled-prompt-behavior — an absent capability sets no override, so each prompt type keeps its own fallback
             prompt_behavior: PromptBehaviorMap::default(),
             prompt_behavior_json: Value::String("dismiss and notify".to_owned()),
             web_socket_url: false,

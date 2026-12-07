@@ -83,11 +83,27 @@ pub struct UserContextOptions {
 pub(crate) struct ResolvedUserContextOptions {
     pub(crate) identity: Option<net::ValidIdentity>,
     pub(crate) time_zone: Option<renderer::TimeZone>,
-    #[cfg(not(target_family = "wasm"))]
     pub(crate) accept_insecure_certs: Option<bool>,
     #[cfg(not(target_family = "wasm"))]
     pub(crate) proxy: Option<net::ProxyRules>,
     pub(crate) prompt_behavior: Option<crate::prompt::PromptBehaviorMap>,
+}
+
+impl ResolvedUserContextOptions {
+    // https://w3c.github.io/webdriver-bidi/#command-browser-createUserContext
+    pub(crate) fn supports_transport(&self, transport: &TransportConfig) -> bool {
+        match transport {
+            #[cfg(not(target_family = "wasm"))]
+            TransportConfig::Native(_) => true,
+            TransportConfig::Custom(_) => {
+                #[cfg(not(target_family = "wasm"))]
+                let proxy_requested = self.proxy.is_some();
+                #[cfg(target_family = "wasm")]
+                let proxy_requested = false;
+                self.accept_insecure_certs != Some(true) && !proxy_requested
+            }
+        }
+    }
 }
 
 // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-addScriptToEvaluateOnNewDocument
@@ -290,6 +306,14 @@ impl BrowserContext {
                 .get(context)
                 .cloned()
         }
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-browser-createUserContext
+    pub(crate) fn supports_user_context_options(
+        &self,
+        options: &ResolvedUserContextOptions,
+    ) -> bool {
+        options.supports_transport(&self.transport)
     }
 
     pub(crate) fn create_user_context(&self, options: ResolvedUserContextOptions) -> UserContextId {

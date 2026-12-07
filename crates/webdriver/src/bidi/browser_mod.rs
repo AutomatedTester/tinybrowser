@@ -24,13 +24,11 @@ pub(crate) fn close(state: &Arc<BidiState>) -> Value {
 pub(crate) async fn create_user_context(state: &Arc<BidiState>, params: &Value) -> BidiResult {
     let map = require_object(params, "params")?;
     let accept_insecure_certs = optional_bool(map, "acceptInsecureCerts")?;
-    let proxy = match map.get("proxy") {
-        Some(proxy) => {
-            validate_proxy_object(proxy).map_err(capability_error)?;
-            Some(proxy_rules(proxy)?)
-        }
-        None => None,
-    };
+    if let Some(proxy) = map.get("proxy") {
+        validate_proxy_object(proxy).map_err(capability_error)?;
+        #[cfg(target_family = "wasm")]
+        wasm_proxy(proxy)?;
+    }
     let prompt_behavior = map
         .get("unhandledPromptBehavior")
         .map(parse_bidi_prompt_handler)
@@ -43,16 +41,14 @@ pub(crate) async fn create_user_context(state: &Arc<BidiState>, params: &Value) 
     };
     #[cfg(not(target_family = "wasm"))]
     let options = UserContextOptions {
-        proxy: proxy.flatten(),
+        proxy: map.get("proxy").map(proxy_rules).transpose()?.flatten(),
         ..options
     };
-    #[cfg(target_family = "wasm")]
-    let _ = proxy;
     let id = state
         .browser
         .create_user_context_with(options)
         .await
-        .map_err(|err| BidiError::unknown_error(err.to_string()))?;
+        .map_err(user_context_error)?;
     Ok(json!({ "userContext": id.as_str() }))
 }
 
@@ -64,24 +60,36 @@ fn capability_error(err: CapabilityError) -> BidiError {
     }
 }
 
-fn unsupported_proxy(message: impl Into<String>) -> BidiError {
-    BidiError::new("unsupported operation", message)
+fn user_context_error(error: browser::BrowserError) -> BidiError {
+    match error {
+        browser::BrowserError::UnsupportedUserContextOption => {
+            BidiError::unsupported_operation(error.to_string())
+        }
+        browser::BrowserError::UnknownTab
+        | browser::BrowserError::UnknownUserContext
+        | browser::BrowserError::InvalidOrigin
+        | browser::BrowserError::InvalidStorageState
+        | browser::BrowserError::PersistFailed
+        | browser::BrowserError::TabIdExhausted
+        | browser::BrowserError::TooManyTabs
+        | browser::BrowserError::InvalidTimeZone
+        | browser::BrowserError::Stopped => BidiError::unknown_error(error.to_string()),
+    }
 }
 
 // https://w3c.github.io/webdriver-bidi/#command-browser-createUserContext
 #[cfg(target_family = "wasm")]
-fn proxy_rules(value: &Value) -> Result<Option<()>, BidiError> {
+fn wasm_proxy(value: &Value) -> Result<(), BidiError> {
     match value.get("proxyType").and_then(Value::as_str) {
-        Some("system") => Ok(None),
-        _ => Err(unsupported_proxy(
+        Some("system" | "direct") => Ok(()),
+        _ => Err(BidiError::unsupported_operation(
             "this build cannot configure a proxy per user context",
         )),
     }
 }
 
 // https://w3c.github.io/webdriver/#proxy
-// https://w3c.github.io/webdriver-bidi/#type-session-ProxyConfiguration
-// Returns None for "system", which keeps the browser's own proxy settings.
+// https://w3c.github.io/webdriver-bidi/#type-session-ProxyConfiguration — None keeps the browser's own proxy settings.
 #[cfg(not(target_family = "wasm"))]
 fn proxy_rules(value: &Value) -> Result<Option<ProxyRules>, BidiError> {
     let proxy_type = value
@@ -97,9 +105,9 @@ fn proxy_rules(value: &Value) -> Result<Option<ProxyRules>, BidiError> {
                     .get(field)
                     .and_then(Value::as_str)
                     .map(|host| {
-                        format!("http://{host}")
-                            .parse::<Proxy>()
-                            .map_err(|_| unsupported_proxy(format!("unsupported {field}: {host}")))
+                        format!("http://{host}").parse::<Proxy>().map_err(|_| {
+                            BidiError::unsupported_operation(format!("unsupported {field}: {host}"))
+                        })
                     })
                     .transpose()
             };
@@ -109,14 +117,14 @@ fn proxy_rules(value: &Value) -> Result<Option<ProxyRules>, BidiError> {
                         Some(4) => SocksVersion::V4,
                         Some(5) => SocksVersion::V5,
                         other => {
-                            return Err(unsupported_proxy(format!(
+                            return Err(BidiError::unsupported_operation(format!(
                                 "unsupported socksVersion: {}",
                                 other.map_or_else(|| "none".to_owned(), |v| v.to_string())
                             )));
                         }
                     };
                     Some(SocksProxy::new(host, version).map_err(|_| {
-                        unsupported_proxy(format!("unsupported socksProxy: {host}"))
+                        BidiError::unsupported_operation(format!("unsupported socksProxy: {host}"))
                     })?)
                 }
                 None => None,
@@ -139,7 +147,7 @@ fn proxy_rules(value: &Value) -> Result<Option<ProxyRules>, BidiError> {
                 bypass,
             }))
         }
-        other => Err(unsupported_proxy(format!(
+        other => Err(BidiError::unsupported_operation(format!(
             "proxyType {other} is not supported"
         ))),
     }

@@ -1,5 +1,5 @@
 use std::cell::{Cell, Ref, RefCell, RefMut};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::Hash;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
@@ -28,6 +28,8 @@ use crate::protocol::{
 pub(crate) use crate::protocol::PolicyContainer;
 use crate::storage::PendingStorageEvent;
 use crate::{Parsed, ReadyState};
+
+const FILE_PICKER_CAPACITY: usize = 32;
 
 #[derive(Default)]
 pub(crate) struct RealmRegistry {
@@ -1223,6 +1225,9 @@ pub(crate) struct World {
     pub(crate) deliver_mutations_fn: Option<Persistent<Function<'static>>>,
     // https://html.spec.whatwg.org/multipage/structured-data.html#structuredserializeinternal
     pub(crate) shared_buffers: RefCell<SharedBufferState>,
+    // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-file-dialog-opened
+    file_pickers: BTreeMap<u64, NodeId>,
+    next_file_picker: u64,
 }
 
 // https://html.spec.whatwg.org/multipage/structured-data.html#structuredserializeinternal
@@ -1750,6 +1755,8 @@ impl World {
             weak_references: None,
             deliver_mutations_fn: None,
             shared_buffers: RefCell::new(SharedBufferState::default()),
+            file_pickers: BTreeMap::new(),
+            next_file_picker: 0,
         }
     }
 
@@ -1794,6 +1801,8 @@ impl World {
             weak_references: None,
             deliver_mutations_fn: None,
             shared_buffers: RefCell::new(SharedBufferState::default()),
+            file_pickers: BTreeMap::new(),
+            next_file_picker: 0,
         }
     }
 
@@ -3261,6 +3270,32 @@ impl World {
             crate::task_queue::TaskSource::UserInteraction,
             crate::task_queue::RealmTask::DialogClose(id),
         );
+    }
+
+    // https://html.spec.whatwg.org/multipage/input.html#common-input-element-apis:show-the-picker,-if-applicable
+    pub(crate) fn queue_file_picker_cancel(&mut self, id: NodeId) {
+        self.task_sink.push(
+            crate::task_queue::TaskSource::UserInteraction,
+            crate::task_queue::RealmTask::FilePickerCancel(id),
+        );
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-file-dialog-opened — UA-defined: the 32 most recent picker ids stay resolvable.
+    pub(crate) fn track_file_picker(&mut self, node: NodeId) -> u64 {
+        self.next_file_picker = self.next_file_picker.wrapping_add(1);
+        let picker = self.next_file_picker;
+        self.file_pickers.insert(picker, node);
+        while self.file_pickers.len() > FILE_PICKER_CAPACITY {
+            if let Some(oldest) = self.file_pickers.keys().next().copied() {
+                self.file_pickers.remove(&oldest);
+            }
+        }
+        picker
+    }
+
+    #[must_use]
+    pub(crate) fn file_picker_node(&self, picker: u64) -> Option<NodeId> {
+        self.file_pickers.get(&picker).copied()
     }
 
     // https://html.spec.whatwg.org/multipage/webappapis.html#notify-about-rejected-promises

@@ -116,18 +116,18 @@ impl PromptBehaviorMap {
         }
         match kind {
             PromptType::BeforeUnload => PromptBehavior::Accept,
-            // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-file-dialog-opened
-            // Unlike other prompts, a file dialog stays open unless a handler says otherwise.
+            // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-file-dialog-opened — unlike other prompts, a file dialog stays open unless a handler says otherwise.
             PromptType::File => self.fallback_default.unwrap_or(PromptBehavior::Ignore),
-            _ => self
+            PromptType::Alert | PromptType::Confirm | PromptType::Prompt => self
                 .fallback_default
                 .unwrap_or(PromptBehavior::DismissAndNotify),
         }
     }
 
+    // https://w3c.github.io/webdriver/#dfn-get-the-prompt-handler
     #[must_use]
-    pub fn resolve(self, kind: PromptKind) -> Option<PromptBehavior> {
-        Some(self.resolve_type(kind.into()))
+    pub fn resolve(self, kind: PromptKind) -> PromptBehavior {
+        self.resolve_type(kind.into())
     }
 }
 
@@ -153,9 +153,11 @@ pub struct ActivePromptInfo {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PromptEvent {
+    // https://w3c.github.io/webdriver-bidi/#event-browsingContext-userPromptOpened — `held` is true when the prompt stays open until the automation client answers it.
     Opened {
         info: ActivePromptInfo,
         handler: PromptBehavior,
+        held: bool,
     },
     Closed {
         tab: TabId,
@@ -465,6 +467,7 @@ impl PromptBroker {
             let _ = self.events.send(PromptEvent::Opened {
                 info,
                 handler: behavior,
+                held: true,
             });
             return rx.await.unwrap_or(PromptOutcome::Dismissed);
         }
@@ -472,6 +475,7 @@ impl PromptBroker {
         let _ = self.events.send(PromptEvent::Opened {
             info,
             handler: behavior,
+            held: false,
         });
         let accepted = matches!(
             behavior,

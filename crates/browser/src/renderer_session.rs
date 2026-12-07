@@ -759,7 +759,8 @@ impl Session {
                 | Command::HistoryTraverseFrame { .. }
                 | Command::HistoryEvicted { .. }
                 | Command::SetHistory { .. }
-                | Command::StopLoading { .. } => {
+                | Command::StopLoading { .. }
+                | Command::CancelFilePicker { .. } => {
                     Reply::Unit(Err(stream_error("unknown assignment")))
                 }
             };
@@ -1140,6 +1141,10 @@ fn handle_command(engine: &mut Engine, command: Command) -> Handled {
         }
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#stop-document-loading
         Command::StopLoading { frame } => Handled::Reply(Reply::Unit(engine.stop_loading(frame))),
+        // https://html.spec.whatwg.org/multipage/input.html#common-input-element-apis:show-the-picker,-if-applicable
+        Command::CancelFilePicker { frame, picker } => {
+            Handled::Reply(Reply::Unit(engine.cancel_file_picker(frame, picker)))
+        }
     }
 }
 

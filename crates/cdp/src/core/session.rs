@@ -750,7 +750,14 @@ impl Session {
 
     fn start_prompt_job(&mut self, event: PromptEvent) {
         match event {
-            PromptEvent::Opened { info, .. } => {
+            PromptEvent::Opened {
+                info,
+                handler,
+                held,
+            } => {
+                if !held && !handler.notifies() {
+                    return;
+                }
                 let browser = self.browser.clone();
                 let tab = info.tab;
                 self.pending = Some(Box::new(PendingEvent::PromptOpened {
@@ -3640,6 +3647,59 @@ mod tests {
         let outbound = session.take_outbound();
         assert_eq!(outbound.len(), 1, "{outbound:?}");
         serde_json::from_str(&outbound[0]).expect("json reply")
+    }
+
+    fn prompt_opened(handler: PromptBehavior, held: bool) -> PromptEvent {
+        PromptEvent::Opened {
+            info: ActivePromptInfo {
+                tab: TabId::new(1),
+                frame: FrameId::MAIN,
+                kind: browser::PromptKind::Alert,
+                message: "prompt".to_owned(),
+                default_value: None,
+            },
+            handler,
+            held,
+        }
+    }
+
+    // https://w3c.github.io/webdriver/#dfn-handle-any-user-prompts
+    #[tokio::test]
+    async fn an_auto_handled_prompt_publishes_no_opened_event() {
+        let (browser, data_home) = test_browser();
+        let mut session = test_session(&browser);
+        for handler in [PromptBehavior::Accept, PromptBehavior::Dismiss] {
+            session.start_prompt_job(prompt_opened(handler, false));
+            assert!(
+                session.pending.is_none(),
+                "{handler:?} already closed the prompt, so the page keeps running"
+            );
+        }
+        browser.close().await.expect("close");
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    // https://w3c.github.io/webdriver/#dfn-handle-any-user-prompts
+    #[tokio::test]
+    async fn a_held_prompt_publishes_the_opened_event() {
+        let (browser, data_home) = test_browser();
+        let mut session = test_session(&browser);
+        for (handler, held) in [
+            (PromptBehavior::Accept, true),
+            (PromptBehavior::Dismiss, true),
+            (PromptBehavior::Ignore, true),
+            (PromptBehavior::AcceptAndNotify, false),
+            (PromptBehavior::DismissAndNotify, false),
+        ] {
+            session.pending = None;
+            session.start_prompt_job(prompt_opened(handler, held));
+            assert!(
+                session.pending.is_some(),
+                "{handler:?} leaves the prompt open for the page to observe"
+            );
+        }
+        browser.close().await.expect("close");
+        let _ = std::fs::remove_dir_all(data_home);
     }
 
     #[test]

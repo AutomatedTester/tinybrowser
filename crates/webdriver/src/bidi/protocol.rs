@@ -26,6 +26,10 @@ impl BidiError {
         Self::new("no such frame", message)
     }
 
+    pub(crate) fn unsupported_operation(message: impl Into<String>) -> Self {
+        Self::new("unsupported operation", message)
+    }
+
     pub(crate) fn no_such_node(message: impl Into<String>) -> Self {
         Self::new("no such node", message)
     }

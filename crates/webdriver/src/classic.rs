@@ -382,10 +382,7 @@ fn check_unhandled_prompt(snapshot: &WindowSnapshot) -> Result<(), (u16, Value)>
     let Some(info) = broker.active_prompt(snapshot.tab.id()) else {
         return Ok(());
     };
-    let behavior = snapshot
-        .prompt_behavior
-        .resolve(info.kind)
-        .unwrap_or(PromptBehavior::DismissAndNotify);
+    let behavior = snapshot.prompt_behavior.resolve(info.kind);
     match behavior {
         PromptBehavior::Accept => {
             let _ = broker.handle_prompt(snapshot.tab.id(), true, info.default_value);
@@ -934,7 +931,13 @@ async fn wait_for_prompt_opened(
 ) {
     loop {
         match rx.recv().await {
-            Ok(PromptEvent::Opened { info, .. }) if info.tab == tab => return,
+            Ok(PromptEvent::Opened {
+                info,
+                handler,
+                held,
+            }) if info.tab == tab && (held || handler.notifies()) => {
+                return;
+            }
             Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
             Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                 std::future::pending::<()>().await;
@@ -3120,4 +3123,94 @@ pub(crate) fn error(status: u16, err: &str, message: &str) -> (u16, Value) {
         status,
         json!({"value": {"error": err, "message": message, "stacktrace": ""}}),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::Future;
+    use std::task::{Context, Poll, Waker};
+
+    use super::*;
+    use tokio::sync::broadcast;
+
+    fn opened(tab: TabId, handler: PromptBehavior, held: bool) -> PromptEvent {
+        PromptEvent::Opened {
+            info: browser::ActivePromptInfo {
+                tab,
+                frame: FrameId::MAIN,
+                kind: PromptKind::Alert,
+                message: "prompt".to_owned(),
+                default_value: None,
+            },
+            handler,
+            held,
+        }
+    }
+
+    fn wakes(tab: TabId, events: Vec<PromptEvent>) -> bool {
+        let (tx, mut rx) = broadcast::channel(events.len().max(1));
+        for event in events {
+            let _ = tx.send(event);
+        }
+        drop(tx);
+        let mut waiter = std::pin::pin!(wait_for_prompt_opened(&mut rx, tab));
+        let waker = Waker::noop();
+        matches!(
+            waiter.as_mut().poll(&mut Context::from_waker(waker)),
+            Poll::Ready(())
+        )
+    }
+
+    #[test]
+    fn a_held_prompt_wakes_the_command_without_a_notifying_handler() {
+        let tab = TabId::new(1);
+        for handler in [PromptBehavior::Accept, PromptBehavior::Dismiss] {
+            assert!(
+                wakes(tab, vec![opened(tab, handler, true)]),
+                "{handler:?} stays open for the alert API, so the command returns"
+            );
+        }
+    }
+
+    #[test]
+    fn an_auto_handled_prompt_leaves_the_script_running() {
+        let tab = TabId::new(1);
+        assert!(
+            !wakes(
+                tab,
+                vec![
+                    opened(tab, PromptBehavior::Accept, false),
+                    opened(tab, PromptBehavior::Dismiss, false),
+                ]
+            ),
+            "the handler closed the prompt, so execute script waits for its result"
+        );
+    }
+
+    #[test]
+    fn a_prompt_on_another_tab_does_not_wake_the_command() {
+        let tab = TabId::new(1);
+        assert!(
+            !wakes(
+                tab,
+                vec![opened(TabId::new(2), PromptBehavior::Ignore, true)]
+            ),
+            "another tab's prompt is not this command's prompt"
+        );
+    }
+
+    #[test]
+    fn a_notifying_prompt_on_the_tab_wakes_the_command() {
+        let tab = TabId::new(1);
+        for handler in [
+            PromptBehavior::AcceptAndNotify,
+            PromptBehavior::DismissAndNotify,
+            PromptBehavior::Ignore,
+        ] {
+            assert!(
+                wakes(tab, vec![opened(tab, handler, false)]),
+                "{handler:?} notifies the command"
+            );
+        }
+    }
 }

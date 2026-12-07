@@ -262,6 +262,10 @@ impl Document {
                 self.fire_js(|js| js.fire_dialog_close(node));
                 self.adopt_js_work();
             }
+            Task::FilePickerCancel(node) => {
+                self.fire_js(|js| js.fire_file_picker_cancel(node));
+                self.adopt_js_work();
+            }
             Task::RejectionTasks(realm) => {
                 self.fire_realm(realm, |js| {
                     js.fire_rejection_tasks();

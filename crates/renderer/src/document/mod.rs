@@ -144,6 +144,8 @@ enum Task {
     ToggleEvent(crate::dom::tree::NodeId),
     // https://html.spec.whatwg.org/multipage/interactive-elements.html#the-dialog-element:close-event
     DialogClose(crate::dom::tree::NodeId),
+    // https://html.spec.whatwg.org/multipage/input.html#common-input-element-apis:show-the-picker,-if-applicable
+    FilePickerCancel(crate::dom::tree::NodeId),
     // https://html.spec.whatwg.org/multipage/webappapis.html#notify-about-rejected-promises
     RejectionTasks(crate::task_queue::RealmId),
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#fire-a-hashchange-event
@@ -787,6 +789,9 @@ fn document_task_sink(
         }
         crate::task_queue::RealmTask::DialogClose(id) => {
             tasks.push(source, Task::DialogClose(id));
+        }
+        crate::task_queue::RealmTask::FilePickerCancel(id) => {
+            tasks.push(source, Task::FilePickerCancel(id));
         }
         crate::task_queue::RealmTask::RejectionTasks(realm) => {
             tasks.push(source, Task::RejectionTasks(realm));
@@ -2301,6 +2306,14 @@ impl Document {
         // https://html.spec.whatwg.org/multipage/dom.html#current-document-readiness — Chromium completes the document and skips the load event when loading is stopped.
         self.set_ready_state(ReadyState::Complete);
         self.record_event(RendererEvent::Browser(BrowserEvent::LoadStopped));
+    }
+
+    // https://html.spec.whatwg.org/multipage/input.html#common-input-element-apis:show-the-picker,-if-applicable
+    pub(crate) fn cancel_file_picker(&self, picker: u64) {
+        let Some(node) = self.world.borrow().file_picker_node(picker) else {
+            return;
+        };
+        self.world.borrow_mut().queue_file_picker_cancel(node);
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#javascript-protocol

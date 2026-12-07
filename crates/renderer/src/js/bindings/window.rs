@@ -614,6 +614,11 @@ pub(crate) fn fire_dialog_close(ctx: &Ctx<'_>, id: NodeId) -> Result<()> {
     events::fire_trusted(ctx, EventTargetKey::Node(id), "close", false, false)
 }
 
+// https://html.spec.whatwg.org/multipage/input.html#common-input-element-apis:show-the-picker,-if-applicable
+pub(crate) fn fire_file_picker_cancel(ctx: &Ctx<'_>, id: NodeId) -> Result<()> {
+    events::fire_trusted(ctx, EventTargetKey::Node(id), "cancel", true, false)
+}
+
 // https://drafts.csswg.org/cssom-view/#scrolling-events
 pub(crate) fn fire_scroll_event(ctx: &Ctx<'_>, event: blitz_dom::PendingScrollEvent) -> Result<()> {
     let typ = match event.kind {
