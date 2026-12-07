@@ -342,6 +342,13 @@ Classic and BiDi over `run webdriver`), HTTPS (`--ssl-type=openssl`, with WSS
 unrun), and testdriver (click, keys, cookies, and rect). aamtest is a red
 foundation.
 
+Testharness files run over WebDriver Classic. A file that loads
+`testdriver.js?feature=bidi` (or `feature=extensions`, or lives under
+`web-extensions/`) runs over a BiDi session instead, so its `test_driver.bidi`
+calls reach the browser. This copies Chrome's wptrunner rule
+(`browsers/chrome.py`): `TinyBrowser.settings` reports the choice per test, and
+wptrunner relaunches the browser when it changes.
+
 Blocked on engine, not harness: XPath (no `document.evaluate`), PDF printing (no
 backend), per-tab focus and visibility, the BiDi emulation overrides, user
 activation bless (~340), and Web Bluetooth (~350). print-reftest is unregistered.

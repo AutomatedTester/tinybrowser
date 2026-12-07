@@ -13,6 +13,7 @@ from wptrunner.browsers.base import (
 from wptrunner.executors import executor_kwargs as base_executor_kwargs
 from wptrunner.executors.base import PytestExecutor
 from wptrunner.executors.executorwebdriver import (
+    WebDriverBidiProtocol,
     WebDriverCrashtestExecutor,
     WebDriverProtocol,
     WebDriverRefTestExecutor,
@@ -128,6 +129,17 @@ class TinyBrowser(WebDriverBrowser):
             **kwargs,
         )
 
+    # https://github.com/web-platform-tests/wpt/blob/master/tools/wptrunner/wptrunner/browsers/chrome.py
+    def settings(self, test):
+        features = test.testdriver_features or []
+        is_extension_test = "extensions" in features or (
+            test.url is not None and "web-extensions/" in test.url
+        )
+        return {
+            **super().settings(test),
+            "require_webdriver_bidi": "bidi" in features or is_extension_test,
+        }
+
     def make_command(self):
         self._ensure_profile()
         command = [
@@ -182,10 +194,31 @@ class TinyBrowserProtocol(WebDriverProtocol):
     enable_bidi = False
 
 
+def _unique_parts(parts):
+    names = set()
+    unique = []
+    for part in parts:
+        if part.name not in names:
+            names.add(part.name)
+            unique.append(part)
+    return unique
+
+
+# https://github.com/web-platform-tests/wpt/blob/master/tools/wptrunner/wptrunner/executors/executorchrome.py
+class TinyBrowserBidiProtocol(WebDriverBidiProtocol):
+    implements = _unique_parts(WebDriverBidiProtocol.implements)
+
+
+# https://github.com/web-platform-tests/wpt/blob/master/tools/wptrunner/wptrunner/executors/executorchrome.py
 class TinyBrowserTestharnessExecutor(WebDriverTestharnessExecutor):
     supports_testdriver = True
     protocol_cls = TinyBrowserProtocol
     extra_timeout = EXTRA_TIMEOUT
+
+    def __init__(self, *args, **kwargs):
+        if kwargs.get("browser_settings", {}).get("require_webdriver_bidi"):
+            self.protocol_cls = TinyBrowserBidiProtocol
+        super().__init__(*args, **kwargs)
 
 
 class TinyBrowserCrashtestExecutor(WebDriverCrashtestExecutor):
