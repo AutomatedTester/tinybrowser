@@ -86,8 +86,8 @@ Maximize web spec conformance per byte.
 
 - **Docs style**: Write all technical documentation for AI agents as well as humans in Google Technical Writing style (active voice, condition before action, sentence-case headings, pointer-first references to source files instead of restating them). Follow the four-tier hierarchy: CLI `--help` (`src/cli.rs`) covers only the CLI and links to `https://tinybrowser.ericc.ch/#documentation`; root `README.md` is the concise GitHub overview linking to the website; the website (`apps/website/src/pages/index.astro`) holds the main cheatsheet and links straight to canonical source files; package and app READMEs (`packages/*/README.md`, `apps/*/README.md`) are self-contained and include source pointers.
 - **The gate**: `tools/check clippy` is what a local change must pass. It runs
-  `tools/check lint` and then `tools/check rust`. CI
-  (`.github/workflows/ci.yml`) runs `lint` on every push and `rust` when the
+  `tools/check lint` and then `tools/check build`. CI
+  (`.github/workflows/ci.yml`) runs `lint` on every push and `build` when the
   changed paths reach the engine. `tools/check` uses `nix develop` when
   available and the installed toolchain otherwise, so the same script runs in
   CI.

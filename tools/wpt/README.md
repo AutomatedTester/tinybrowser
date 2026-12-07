@@ -272,7 +272,7 @@ phantom fixes.
 
 A pull request to `main` runs the fast tier. Every pull request runs the
 `tools/check lint` gate and packages. When the changed paths reach the engine
-(the `changes` job in `ci.yml` lists them), it also runs the `tools/check rust`
+(the `changes` job in `ci.yml` lists them), it also runs the `tools/check build`
 gate, `cargo test --workspace`, the wasm and Android cross-checks, the blitz
 fork tests, the macOS and Windows sandbox job, and the Playwright upstream
 gate. The fast tier never runs WPT.

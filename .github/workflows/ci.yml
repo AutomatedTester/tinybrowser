@@ -81,7 +81,7 @@ jobs:
           while IFS= read -r f; do
             [[ -z "$f" ]] && continue
             case "$f" in
-              crates/*|src/*|Cargo.toml|Cargo.lock|build.rs|.cargo/*|rust-toolchain.toml|third_party/*|tools/check|tools/playwright/*|.github/actions/*|.github/workflows/ci.yml)
+              crates/*|src/*|Cargo.toml|Cargo.lock|build.rs|.cargo/*|rust-toolchain.toml|third_party/*|tools/check|tools/playwright/*|tools/wpt/*|tools/wpt-report/*|.github/actions/*|.github/workflows/ci.yml)
                 engine=true
                 ;;
             esac
@@ -177,11 +177,11 @@ jobs:
           node-version: "22"
           cache: npm
           cache-dependency-path: tools/playwright/package-lock.json
-      - name: Rust gate
+      - name: Build gate
         env:
           SCCACHE_GHA_ENABLED: "true"
           RUSTC_WRAPPER: "sccache"
-        run: tools/check rust
+        run: tools/check build
       - name: Tests
         env:
           SCCACHE_GHA_ENABLED: "true"
