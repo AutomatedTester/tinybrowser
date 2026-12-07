@@ -284,16 +284,28 @@ never fails the check and never pushes: it publishes into a scratch clone of
 read-only token and no secrets.
 
 A push to `main` runs every suite, publishes the record, and commits it to
-`tinybrowser-dev/tinybrowser-wpt-results`. When the diff names regressions, the
-`wpt recheck` job reruns the regressed harness-lane files twice with this
-commit's `wpt-harness` and twice with the previous scored commit's, then
-classifies each file (`tools/wpt/regression_issue.py`): reproduced, fails at
-both commits, flaky, or not rechecked (WebDriver and test262 lanes). It opens
-the issue labelled `wpt-regression`, or comments on the open one, only when a
-file reproduced or could not be rechecked. Each entry names the file status,
-the regressed subtest count, the CI chunk, and the first failure message. CI
-closes nothing; close the issue when the regressions are fixed. A newer push to `main` cancels the run still in
-progress, so a burst of merges costs one run.
+`tinybrowser-dev/tinybrowser-wpt-results`. When the diff names regressions,
+`wpt score` uploads it as the `wpt-regressions` artifact, even when a newer
+push cancels the run.
+`.github/workflows/wpt-recheck.yml` runs after every `main` CI run, cancelled
+ones included. It reruns the regressed harness-lane files twice with that run's
+`wpt-harness` and twice with the previous scored commit's, and
+`tools/wpt/regression_issue.py` sorts each file:
+
+- Regression: fails 2/2 at the new commit and passes 2/2 at the previous one.
+- Unverified: not rerun, with the reason (WebDriver or test262 lane, more than
+  150 files, or a rerun that produced no result).
+- Flaky: passed at least once in the reruns.
+- Already failing: fails 2/2 at both commits, so the previous CI pass was luck.
+
+Regressions and unverified files open the issue labelled `wpt-regression`, or
+comment on the open one. Flaky and already-failing files update the single
+open `wpt-flaky` issue, a table ranked by how many runs saw each file flip.
+Each entry names the file status, the regressed subtest count, the CI chunk,
+and the first regressed failure message. CI closes nothing; close a regression
+issue when it is fixed, and delete a fixed flake from the `wpt-flaky` data
+line. A newer push to `main` cancels the run still in progress, so a burst of
+merges costs one run.
 
 `workflow_dispatch` on any branch runs every suite like a push to `main` and
 prints the diff against the published `main` baseline in the job summary.

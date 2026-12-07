@@ -3533,9 +3533,13 @@ Reports and diffs:
     Print the harness-lane files of a published regression diff, one WPT path
     per line, for a recheck run.
   regression-issue --diff regressions.json --reports DIR --new REPORT... --old REPORT...
-                   --repo-url URL --run-url URL --out FILE
+                   --repo-url URL --run-url URL --date YYYY-MM-DD
+                   --summary-out FILE --out FILE --flaky-body FILE --flaky-out FILE
     Classify each regressed file from the recheck reports at the new and the
-    previous commit, and write the issue body to FILE when one reproduces.
+    previous commit. Writes the classification to --summary-out, the
+    regression issue body to --out when a file regressed or could not be
+    rerun, and the updated flaky tally (merged from --flaky-body) to
+    --flaky-out when a file was flaky.
   failures [LOG...]
     Print the canonical failure list of a `--score` log, one
     `STATUS PATH :: SUBTEST` line per failing result, sorted and deduplicated.
