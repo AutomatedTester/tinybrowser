@@ -319,6 +319,7 @@ pub(crate) struct RequestMeta {
     pub(crate) url: Url,
     pub(crate) method: String,
     pub(crate) headers: Vec<(String, String)>,
+    pub(crate) cookies: Vec<net::Cookie>,
     pub(crate) resource_type: String,
 }
 
@@ -342,6 +343,7 @@ pub enum NetworkEvent {
         url: String,
         method: String,
         headers: Vec<(String, String)>,
+        request_cookies: Vec<net::Cookie>,
         resource_type: String,
         timestamp_ms: u64,
         is_blocked: bool,
@@ -355,6 +357,7 @@ pub enum NetworkEvent {
         url: String,
         method: String,
         request_headers: Vec<(String, String)>,
+        request_cookies: Vec<net::Cookie>,
         resource_type: String,
         status: u16,
         status_text: String,
@@ -373,6 +376,7 @@ pub enum NetworkEvent {
         url: String,
         method: String,
         request_headers: Vec<(String, String)>,
+        request_cookies: Vec<net::Cookie>,
         resource_type: String,
         status: u16,
         status_text: String,
@@ -390,6 +394,7 @@ pub enum NetworkEvent {
         url: String,
         method: String,
         request_headers: Vec<(String, String)>,
+        request_cookies: Vec<net::Cookie>,
         resource_type: String,
         status: u16,
         status_text: String,
@@ -407,6 +412,7 @@ pub enum NetworkEvent {
         url: String,
         method: String,
         request_headers: Vec<(String, String)>,
+        request_cookies: Vec<net::Cookie>,
         resource_type: String,
         error_text: String,
         timestamp_ms: u64,
@@ -420,11 +426,13 @@ pub enum InterceptDecision {
         method: Option<String>,
         headers: Option<Vec<(String, String)>>,
         body: Option<Vec<u8>>,
+        cookie_header: Option<String>,
     },
     ContinueResponse {
         status: Option<u16>,
         reason_phrase: Option<String>,
         headers: Option<Vec<(String, String)>>,
+        cookies: Option<Vec<String>>,
         credentials: Option<AuthCredentials>,
     },
     ProvideResponse {
@@ -495,6 +503,30 @@ impl AuthPromptEligibility {
     }
 }
 
+// https://w3c.github.io/webdriver-bidi/#update-the-response
+fn with_set_cookies(
+    headers: Option<Vec<(String, String)>>,
+    cookies: Option<Vec<String>>,
+    original: &[(String, String)],
+) -> Option<Vec<(String, String)>> {
+    let Some(cookies) = cookies else {
+        return headers;
+    };
+    let mut list = headers.unwrap_or_else(|| {
+        original
+            .iter()
+            .filter(|(name, _)| !name.eq_ignore_ascii_case("set-cookie"))
+            .cloned()
+            .collect()
+    });
+    list.extend(
+        cookies
+            .into_iter()
+            .map(|value| ("Set-Cookie".to_owned(), value)),
+    );
+    Some(list)
+}
+
 pub(crate) enum BeforeRequestAction {
     Proceed,
     Continue {
@@ -502,6 +534,7 @@ pub(crate) enum BeforeRequestAction {
         method: Option<String>,
         headers: Option<Vec<(String, String)>>,
         body: Option<Vec<u8>>,
+        cookie_header: Option<String>,
     },
     ProvideResponse {
         status: u16,
@@ -601,6 +634,7 @@ fn continue_unblocked(unblocked: Vec<PendingIntercept>) {
                     method: None,
                     headers: None,
                     body: None,
+                    cookie_header: None,
                 })
             }
             InterceptPhase::ResponseStarted => {
@@ -608,6 +642,7 @@ fn continue_unblocked(unblocked: Vec<PendingIntercept>) {
                     status: None,
                     reason_phrase: None,
                     headers: None,
+                    cookies: None,
                     credentials: None,
                 })
             }
@@ -868,6 +903,7 @@ impl NetworkBroker {
             url: meta.url.to_string(),
             method: meta.method.clone(),
             headers: meta.headers.clone(),
+            request_cookies: meta.cookies.clone(),
             resource_type: meta.resource_type.clone(),
             timestamp_ms: now_millis(),
             is_blocked: false,
@@ -922,6 +958,7 @@ impl NetworkBroker {
             url: meta.url.to_string(),
             method: meta.method.clone(),
             headers: meta.headers.clone(),
+            request_cookies: meta.cookies.clone(),
             resource_type: meta.resource_type.clone(),
             timestamp_ms: now_millis(),
             is_blocked,
@@ -936,11 +973,13 @@ impl NetworkBroker {
                 method,
                 headers,
                 body,
+                cookie_header,
             })) => BeforeRequestAction::Continue {
                 url,
                 method,
                 headers,
                 body,
+                cookie_header,
             },
             Ok(PendingDecision::Resolved(InterceptDecision::ProvideResponse {
                 status,
@@ -976,6 +1015,7 @@ impl NetworkBroker {
             url: resp.url.to_string(),
             method: req.method.clone(),
             request_headers: req.headers.clone(),
+            request_cookies: req.cookies.clone(),
             resource_type: req.resource_type.clone(),
             status: resp.status,
             status_text: resp.status_text.clone(),
@@ -1039,6 +1079,7 @@ impl NetworkBroker {
             url: resp.url.to_string(),
             method: req.method.clone(),
             request_headers: req.headers.clone(),
+            request_cookies: req.cookies.clone(),
             resource_type: req.resource_type.clone(),
             status: resp.status,
             status_text: resp.status_text.clone(),
@@ -1057,11 +1098,12 @@ impl NetworkBroker {
                 status,
                 reason_phrase,
                 headers,
+                cookies,
                 ..
             })) => ResponseAction::Modify {
                 status,
                 reason_phrase,
-                headers,
+                headers: with_set_cookies(headers, cookies, &resp.headers),
             },
             Ok(PendingDecision::Resolved(InterceptDecision::ProvideResponse {
                 status,
@@ -1151,6 +1193,7 @@ impl NetworkBroker {
                 url: resp.url.to_string(),
                 method: req.method.clone(),
                 request_headers: req.headers.clone(),
+                request_cookies: req.cookies.clone(),
                 resource_type: req.resource_type.clone(),
                 status: resp.status,
                 status_text: resp.status_text.clone(),
@@ -1221,6 +1264,7 @@ impl NetworkBroker {
             url: resp.url.to_string(),
             method: req.method.clone(),
             request_headers: req.headers.clone(),
+            request_cookies: req.cookies.clone(),
             resource_type: req.resource_type.clone(),
             status: resp.status,
             status_text: resp.status_text.clone(),
@@ -1241,6 +1285,7 @@ impl NetworkBroker {
             url: url.to_string(),
             method: req.method.clone(),
             request_headers: req.headers.clone(),
+            request_cookies: req.cookies.clone(),
             resource_type: req.resource_type.clone(),
             error_text: error_text.to_owned(),
             timestamp_ms: now_millis(),
@@ -1277,6 +1322,7 @@ mod tests {
             url: Url::parse(url).expect("url"),
             method: "GET".to_owned(),
             headers: Vec::new(),
+            cookies: Vec::new(),
             resource_type: "Fetch".to_owned(),
         }
     }
@@ -1306,6 +1352,31 @@ mod tests {
         };
         assert!(port_80.matches(&Url::parse("https://example.test:80/").expect("url")));
         assert!(!port_80.matches(&Url::parse("https://example.test:443/").expect("url")));
+    }
+
+    #[test]
+    fn set_cookies_replace_received_set_cookie_headers_unless_headers_given() {
+        let received = vec![
+            ("Content-Type".to_owned(), "text/html".to_owned()),
+            ("Set-Cookie".to_owned(), "old=1".to_owned()),
+        ];
+        let cookie = || Some(vec!["new=2;Path=/".to_owned()]);
+        assert_eq!(
+            with_set_cookies(None, cookie(), &received),
+            Some(vec![
+                ("Content-Type".to_owned(), "text/html".to_owned()),
+                ("Set-Cookie".to_owned(), "new=2;Path=/".to_owned()),
+            ])
+        );
+        let given = vec![("Set-Cookie".to_owned(), "kept=3".to_owned())];
+        assert_eq!(
+            with_set_cookies(Some(given), cookie(), &received),
+            Some(vec![
+                ("Set-Cookie".to_owned(), "kept=3".to_owned()),
+                ("Set-Cookie".to_owned(), "new=2;Path=/".to_owned()),
+            ])
+        );
+        assert_eq!(with_set_cookies(None, None, &received), None);
     }
 
     #[tokio::test]

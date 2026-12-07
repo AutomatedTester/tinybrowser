@@ -1513,6 +1513,7 @@ fn queue_file_dialog_opened(
     }));
 }
 
+// https://w3c.github.io/webdriver-bidi/#get-the-request-data
 fn bidi_request_data(
     request_id: NetworkRequestId,
     url: &str,
@@ -1520,13 +1521,14 @@ fn bidi_request_data(
     headers: &[(String, String)],
     is_navigation: bool,
     timestamp_ms: u64,
+    cookies: &[browser::Cookie],
 ) -> Value {
     json!({
         "request": request_id.to_string(),
         "url": url,
         "method": method,
         "headers": headers_to_bidi(headers),
-        "cookies": [],
+        "cookies": cookies.iter().map(storage::bidi_cookie_json).collect::<Vec<_>>(),
         "headersSize": headers_byte_size(headers),
         "bodySize": 0,
         "destination": if is_navigation { "document" } else { "" },
@@ -1613,6 +1615,7 @@ async fn forward_before_request_sent(state: &Arc<BidiState>, event: NetworkEvent
         url,
         method,
         headers,
+        request_cookies,
         timestamp_ms,
         is_blocked,
         intercepts,
@@ -1626,7 +1629,7 @@ async fn forward_before_request_sent(state: &Arc<BidiState>, event: NetworkEvent
         "isBlocked": is_blocked,
         "navigation": nav_value(state, is_navigation, tab, frame).await,
         "redirectCount": 0,
-        "request": bidi_request_data(request_id, &url, &method, &headers, is_navigation, timestamp_ms),
+        "request": bidi_request_data(request_id, &url, &method, &headers, is_navigation, timestamp_ms, &request_cookies),
         "timestamp": timestamp_ms,
         "initiator": { "type": "other" },
     });
@@ -1646,6 +1649,7 @@ async fn forward_auth_required(state: &Arc<BidiState>, event: NetworkEvent) {
         url,
         method,
         request_headers,
+        request_cookies,
         status,
         status_text,
         headers,
@@ -1663,7 +1667,7 @@ async fn forward_auth_required(state: &Arc<BidiState>, event: NetworkEvent) {
         "isBlocked": is_blocked,
         "navigation": nav_value(state, is_navigation, tab, frame).await,
         "redirectCount": 0,
-        "request": bidi_request_data(request_id, &url, &method, &request_headers, is_navigation, timestamp_ms),
+        "request": bidi_request_data(request_id, &url, &method, &request_headers, is_navigation, timestamp_ms, &request_cookies),
         "response": bidi_response_data(&url, status, &status_text, false, &headers, &mime_type, 0),
         "timestamp": timestamp_ms,
     });
@@ -1684,6 +1688,7 @@ async fn forward_network_event(state: &Arc<BidiState>, event: NetworkEvent) {
             url,
             method,
             request_headers,
+            request_cookies,
             status,
             status_text,
             headers,
@@ -1699,7 +1704,7 @@ async fn forward_network_event(state: &Arc<BidiState>, event: NetworkEvent) {
                 "isBlocked": is_blocked,
                 "navigation": nav_value(state, is_navigation, tab, frame).await,
                 "redirectCount": 0,
-                "request": bidi_request_data(request_id, &url, &method, &request_headers, is_navigation, timestamp_ms),
+                "request": bidi_request_data(request_id, &url, &method, &request_headers, is_navigation, timestamp_ms, &request_cookies),
                 "response": bidi_response_data(&url, status, &status_text, from_cache, &headers, &mime_type, 0),
                 "timestamp": timestamp_ms,
             });
@@ -1719,6 +1724,7 @@ async fn forward_network_event(state: &Arc<BidiState>, event: NetworkEvent) {
             url,
             method,
             request_headers,
+            request_cookies,
             status,
             status_text,
             headers,
@@ -1733,7 +1739,7 @@ async fn forward_network_event(state: &Arc<BidiState>, event: NetworkEvent) {
                 "isBlocked": false,
                 "navigation": nav_value(state, is_navigation, tab, frame).await,
                 "redirectCount": 0,
-                "request": bidi_request_data(request_id, &url, &method, &request_headers, is_navigation, timestamp_ms),
+                "request": bidi_request_data(request_id, &url, &method, &request_headers, is_navigation, timestamp_ms, &request_cookies),
                 "response": bidi_response_data(&url, status, &status_text, from_cache, &headers, &mime_type, encoded_data_length),
                 "timestamp": timestamp_ms,
             });
@@ -1749,6 +1755,7 @@ async fn forward_network_event(state: &Arc<BidiState>, event: NetworkEvent) {
             url,
             method,
             request_headers,
+            request_cookies,
             error_text,
             timestamp_ms,
             ..
@@ -1758,7 +1765,7 @@ async fn forward_network_event(state: &Arc<BidiState>, event: NetworkEvent) {
                 "isBlocked": false,
                 "navigation": nav_value(state, is_navigation, tab, frame).await,
                 "redirectCount": 0,
-                "request": bidi_request_data(request_id, &url, &method, &request_headers, is_navigation, timestamp_ms),
+                "request": bidi_request_data(request_id, &url, &method, &request_headers, is_navigation, timestamp_ms, &request_cookies),
                 "timestamp": timestamp_ms,
                 "errorText": error_text,
             });
@@ -2051,5 +2058,34 @@ mod tests {
         assert_eq!(ended.len(), 1);
         assert_eq!(ended[0].id, id);
         assert!(navs.discard_where(|_| true).is_empty());
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#event-network-responseCompleted
+    #[test]
+    fn request_data_reports_the_cookies_the_request_sent() {
+        let cookie = browser::Cookie {
+            name: String::new(),
+            value: "nameless".to_owned(),
+            expiry: None,
+            domain: browser::CookieDomain::from_attribute("example.test").expect("domain"),
+            path: "/".to_owned(),
+            created: std::time::SystemTime::UNIX_EPOCH,
+            last_access: std::time::SystemTime::UNIX_EPOCH,
+            secure: false,
+            http_only: false,
+            same_site: browser::SameSite::Default,
+            partition_key: None,
+        };
+        let data = super::bidi_request_data(
+            browser::NetworkRequestId::new(1),
+            "https://example.test/",
+            "GET",
+            &[],
+            false,
+            0,
+            &[cookie],
+        );
+        assert_eq!(data["cookies"][0]["name"], "");
+        assert_eq!(data["cookies"][0]["value"]["value"], "nameless");
     }
 }

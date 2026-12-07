@@ -2602,6 +2602,7 @@ impl Session {
                     method: params.method,
                     headers,
                     body,
+                    cookie_header: None,
                 },
             )
             .map_err(|_| DispatchError::Failed("Invalid InterceptionId.".to_owned()))?;
@@ -2625,6 +2626,7 @@ impl Session {
                     status: params.response_code,
                     reason_phrase: params.response_phrase,
                     headers,
+                    cookies: None,
                     credentials: None,
                 },
             )
