@@ -15,11 +15,11 @@ use url::Url;
 use crate::js::world::World;
 use crate::js::{
     FrameRuntime, JsError, JsFetchId, JsFetchRequest, JsRealm, JsRuntimeHandle, PageTimerId,
-    RealmRequest, SharedJsRuntime, WorkerScriptError,
+    RealmRequest, ScriptValue, SharedJsRuntime, WorkerScriptError,
 };
 use crate::protocol::{
     DialCancellation, DialOutcome, DialRequest, FrameId, PolicyContainer, ReferrerRequest,
-    RequestPolicy, SandboxFlags, TimerId,
+    RequestPolicy, SandboxFlags, ScriptFailure, TabError, TimerId,
 };
 use crate::time_zone::TimeZoneCell;
 use crate::timers::TimerQueue;
@@ -249,6 +249,59 @@ pub(crate) enum WorkerRequest {
         violations: Vec<crate::csp::Violation>,
     },
     Error(Box<WorkerError>),
+    // https://html.spec.whatwg.org/multipage/workers.html#run-a-worker
+    Started {
+        worker: WorkerId,
+        owner: FrameId,
+        url: Url,
+        shared: bool,
+    },
+    // https://w3c.github.io/webdriver-bidi/#command-script-evaluate
+    ExecuteDone {
+        id: u64,
+        result: Result<crate::RemoteValue, TabError>,
+    },
+    // https://w3c.github.io/webdriver-bidi/#command-script-evaluate
+    JsWaiterSettled {
+        id: u64,
+    },
+    // https://html.spec.whatwg.org/multipage/workers.html#run-a-worker
+    Stopped {
+        worker: WorkerId,
+    },
+}
+
+// https://html.spec.whatwg.org/multipage/workers.html#run-a-worker
+struct RunningRealm<'a> {
+    directory: &'a WorkerDirectory,
+    worker: WorkerId,
+}
+
+impl<'a> RunningRealm<'a> {
+    fn start(directory: &'a WorkerDirectory, created: &CreatedWorker) -> Self {
+        directory
+            .runtime
+            .push_worker_request_waking(WorkerRequest::Started {
+                worker: created.id,
+                owner: created.parent,
+                url: created.url.clone(),
+                shared: created.shared,
+            });
+        Self {
+            directory,
+            worker: created.id,
+        }
+    }
+}
+
+impl Drop for RunningRealm<'_> {
+    fn drop(&mut self) {
+        self.directory
+            .runtime
+            .push_worker_request_waking(WorkerRequest::Stopped {
+                worker: self.worker,
+            });
+    }
 }
 
 pub(crate) struct WorkerError {
@@ -309,6 +362,21 @@ pub(crate) enum WorkerCommand {
     },
     CspViolation {
         violations: Vec<crate::csp::Violation>,
+    },
+    // https://w3c.github.io/webdriver-bidi/#command-script-evaluate
+    Execute {
+        id: u64,
+        source: crate::protocol::ScriptSource,
+        deadline: Option<Instant>,
+    },
+    // https://w3c.github.io/webdriver-bidi/#command-script-evaluate
+    AddJsWaiter {
+        id: u64,
+        source: crate::protocol::ScriptSource,
+    },
+    // https://w3c.github.io/webdriver-bidi/#command-script-evaluate
+    CancelJsWaiter {
+        id: u64,
     },
     // https://html.spec.whatwg.org/multipage/workers.html#worker-processing-model
     ScriptLoaded {
@@ -801,17 +869,21 @@ fn run_worker(
         finish_worker_thread(directory, state);
         return;
     };
+    let realm = RunningRealm::start(directory, created);
     let epoch = runtime.common.animation_epoch;
     // https://html.spec.whatwg.org/multipage/workers.html#dom-worker
     worker.drain_until_idle(&state.terminate);
+    worker.settle_waiters();
     for command in deferred {
         if worker.is_closed() || state.terminate.load(Ordering::Acquire) {
             break;
         }
         worker.apply_command(command);
         worker.drain_until_idle(&state.terminate);
+        worker.settle_waiters();
     }
     if worker.is_closed() || state.terminate.load(Ordering::Acquire) {
+        drop(realm);
         finish_worker_thread(directory, state);
         return;
     }
@@ -821,6 +893,7 @@ fn run_worker(
         .store(encode_deadline(next_deadline, epoch), Ordering::Release);
     drop(startup_guard);
     run_worker_loop(&mut worker, &runtime, commands, state, next_deadline, epoch);
+    drop(realm);
     finish_worker_thread(directory, state);
 }
 
@@ -842,6 +915,7 @@ fn run_worker_loop(
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                     let _guard = BusyGuard::acquire(&state.active, &state.wake);
                     worker.drain_until_idle(&state.terminate);
+                    worker.settle_waiters();
                     if worker.is_closed() || state.terminate.load(Ordering::Acquire) {
                         return;
                     }
@@ -868,6 +942,7 @@ fn run_worker_loop(
         }
         worker.apply_command(command);
         worker.drain_until_idle(&state.terminate);
+        worker.settle_waiters();
         if worker.is_closed() || state.terminate.load(Ordering::Acquire) {
             return;
         }
@@ -929,6 +1004,7 @@ struct Worker {
     wake: Arc<tokio::sync::Notify>,
     pending_fetches: Arc<AtomicUsize>,
     fetches: HashMap<JsFetchId, (DialCancellation, PendingFetchGuard)>,
+    waiters: Vec<(u64, crate::protocol::ScriptSource)>,
     closed: bool,
 }
 
@@ -1045,6 +1121,7 @@ impl Worker {
             wake: Arc::clone(&state.wake),
             pending_fetches: Arc::clone(&state.pending_fetches),
             fetches: HashMap::new(),
+            waiters: Vec::new(),
             closed: false,
         })
     }
@@ -1196,6 +1273,23 @@ impl Worker {
             }
             WorkerCommand::NestedLoadFailure { worker } => {
                 let _ = self.deliver_load_failure(WorkerId::new(worker));
+            }
+            WorkerCommand::Execute {
+                id,
+                source,
+                deadline,
+            } => {
+                let result = self.execute_remote(source.as_ref(), deadline);
+                self.world
+                    .borrow()
+                    .runtime
+                    .push_worker_request_waking(WorkerRequest::ExecuteDone { id, result });
+            }
+            WorkerCommand::AddJsWaiter { id, source } => {
+                self.waiters.push((id, source));
+            }
+            WorkerCommand::CancelJsWaiter { id } => {
+                self.waiters.retain(|(waiter, _)| *waiter != id);
             }
             WorkerCommand::ScriptLoaded { .. } | WorkerCommand::Wake | WorkerCommand::Terminate => {
             }
@@ -1394,6 +1488,44 @@ impl Worker {
         if let Err(error) = self.js.deliver_port_close(endpoint) {
             self.report_error(&error);
         }
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-script-evaluate
+    fn execute_remote(
+        &mut self,
+        source: crate::ScriptSource<&str>,
+        deadline: Option<Instant>,
+    ) -> Result<crate::RemoteValue, TabError> {
+        let value = self
+            .js
+            .eval_value_deadline(source, deadline)
+            .map_err(TabError::from);
+        self.adopt_js_work();
+        value.and_then(remote_value)
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-script-evaluate
+    fn settle_waiters(&mut self) {
+        if self.waiters.is_empty() {
+            return;
+        }
+        let waiters = std::mem::take(&mut self.waiters);
+        let mut pending = Vec::with_capacity(waiters.len());
+        for (id, source) in waiters {
+            let settled = matches!(
+                self.js.eval_value_deadline(source.as_ref(), None),
+                Ok(ScriptValue::Bool(true))
+            );
+            if settled {
+                self.world
+                    .borrow()
+                    .runtime
+                    .push_worker_request_waking(WorkerRequest::JsWaiterSettled { id });
+            } else {
+                pending.push((id, source));
+            }
+        }
+        self.waiters = pending;
     }
 
     fn report_error(&mut self, error: &JsError) {
@@ -1694,6 +1826,34 @@ fn response_csp(headers: &[(String, String)]) -> crate::csp::List {
         enforce: net::combined_header_in(headers, "content-security-policy").as_deref(),
         report_only: net::combined_header_in(headers, "content-security-policy-report-only")
             .as_deref(),
+    })
+}
+
+// https://w3c.github.io/webdriver-bidi/#type-script-RemoteValue
+fn remote_value(value: ScriptValue) -> Result<crate::RemoteValue, TabError> {
+    Ok(match value {
+        ScriptValue::Undefined => crate::RemoteValue::Undefined,
+        ScriptValue::Null => crate::RemoteValue::Null,
+        ScriptValue::Bool(flag) => crate::RemoteValue::Bool(flag),
+        ScriptValue::Number(number) => crate::RemoteValue::Number(number),
+        ScriptValue::String(text) => crate::RemoteValue::String(text),
+        ScriptValue::List(items) => crate::RemoteValue::List(
+            items
+                .into_iter()
+                .map(remote_value)
+                .collect::<Result<_, _>>()?,
+        ),
+        ScriptValue::Map(entries) => crate::RemoteValue::Map(
+            entries
+                .into_iter()
+                .map(|(key, item)| remote_value(item).map(|item| (key, item)))
+                .collect::<Result<_, _>>()?,
+        ),
+        ScriptValue::Node(_) => {
+            return Err(TabError::Script(ScriptFailure::Engine {
+                message: "a worker global has no nodes".into(),
+            }));
+        }
     })
 }
 

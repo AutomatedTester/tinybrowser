@@ -368,7 +368,8 @@ const __tbBidi = (() => {
       out.value = { __proto__: null, context: __TB_CONTEXT_ID_PREFIX__ + remoteTab };
       return out;
     }
-    if (value === globalThis) {
+    // https://w3c.github.io/webdriver-bidi/#serialize-as-a-remote-value — a worker's globalThis has no document, so it is not a WindowProxy.
+    if (value === globalThis && typeof globalThis.document === 'object') {
       const out = remote('window', handle);
       out.value = { __proto__: null, context: contextId };
       return out;

@@ -1464,6 +1464,9 @@ async fn forward_nav_tab_event(
         | TabEvent::Binding { .. }
         | TabEvent::NavigationRequested { .. }
         | TabEvent::FileDialogOpened { .. }
+        | TabEvent::WorkerStarted { .. }
+        | TabEvent::WorkerOwnerAdded { .. }
+        | TabEvent::WorkerStopped { .. }
         | TabEvent::NavigationResponded { .. }
         | TabEvent::NavigationStarted { .. }
         | TabEvent::HistoryUpdated { .. }
@@ -1570,6 +1573,15 @@ async fn forward_tab_event(
                 multiple,
             },
         ),
+        TabEvent::WorkerStarted { frame, start } => {
+            realm::on_worker_started(state, tab, frame, start).await;
+        }
+        TabEvent::WorkerOwnerAdded { worker, owner, .. } => {
+            realm::on_worker_owner_added(state, tab, worker, owner).await;
+        }
+        TabEvent::WorkerStopped { worker, .. } => {
+            realm::on_worker_stopped(state, tab, worker).await;
+        }
         TabEvent::NavigationRequested { .. }
         | TabEvent::NavigationResponded { .. }
         | TabEvent::NavigationStarted { .. }

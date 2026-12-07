@@ -174,7 +174,7 @@ pub(crate) async fn evaluate(state: &Arc<BidiState>, params: &Value) -> BidiResu
          const slot = {{ __proto__: null, done: false, result: null }};\n\
          host.__tbBidiSlots[{slot_id}] = slot;\n\
          // https://w3c.github.io/webdriver-bidi/#command-script-evaluate\n\
-         if ({user_activation}) host.__tbWebDriverActivateUser();\n\
+         if ({user_activation} && host.__tbWebDriverActivateUser) host.__tbWebDriverActivateUser();\n\
          const contextId = {};\n\
          const realmId = {};\n\
          const ownership = {};\n\
@@ -261,7 +261,7 @@ pub(crate) async fn call_function(state: &Arc<BidiState>, params: &Value) -> Bid
          const slot = {{ __proto__: null, done: false, result: null }};\n\
          host.__tbBidiSlots[{slot_id}] = slot;\n\
          // https://w3c.github.io/webdriver-bidi/#command-script-callFunction\n\
-         if ({user_activation}) host.__tbWebDriverActivateUser();\n\
+         if ({user_activation} && host.__tbWebDriverActivateUser) host.__tbWebDriverActivateUser();\n\
          const contextId = {};\n\
          const realmId = {};\n\
          const ownership = {};\n\
@@ -899,9 +899,6 @@ pub(crate) async fn get_realms(state: &Arc<BidiState>, params: &Value) -> BidiRe
             "invalid realm type: {t}"
         )));
     }
-    if filter_type.is_some_and(|t| t != "window") {
-        return Ok(json!({ "realms": [] }));
-    }
     let mut realms = Vec::new();
     if let Some(ctx) = filter_ctx {
         let (tab, frame) = resolve_context(state, ctx).await?;
@@ -912,6 +909,9 @@ pub(crate) async fn get_realms(state: &Arc<BidiState>, params: &Value) -> BidiRe
                 realms.extend(realm::tab_realms(state, &tab, None).await);
             }
         }
+    }
+    if let Some(t) = filter_type {
+        realms.retain(|info| info.get("type").and_then(Value::as_str) == Some(t));
     }
     Ok(json!({ "realms": realms }))
 }

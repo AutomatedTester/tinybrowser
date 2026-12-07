@@ -2045,6 +2045,101 @@ fn bidi_an_awaited_script_call_fails_when_its_document_is_replaced() {
     });
 }
 
+// https://w3c.github.io/webdriver-bidi/#command-script-evaluate
+// https://w3c.github.io/webdriver-bidi/#event-script-realmDestroyed
+#[test]
+fn bidi_a_worker_awaiting_a_promise_settles_when_the_page_terminates_it() {
+    let page = "data:text/html,<p>worker</p><script>\
+        window.w = new Worker('data:text/javascript,' + encodeURIComponent(\
+          'self.postMessage(1); self.answer = new Promise(() => {})'));\
+        window.hit = false;\
+        w.onmessage = () => { window.hit = true };\
+        </script>";
+    let (addr, _fixture) = start(Vec::new());
+    bidi_runtime().block_on(async {
+        let mut bidi = Bidi::connect(&addr).await;
+        bidi.subscribe(&["script.realmDestroyed"]).await;
+        let context = bidi.context().await;
+        bidi.navigate(&context, page).await;
+        let worker_info = loop {
+            let realms = bidi
+                .ok("script.getRealms", json!({"type": "dedicated-worker"}))
+                .await;
+            if let Some(info) = realms["realms"]
+                .as_array()
+                .and_then(|realms| realms.first().cloned())
+            {
+                break info;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        let worker = worker_info["realm"].as_str().expect("realm").to_owned();
+        assert_eq!(
+            worker_info["type"],
+            json!("dedicated-worker"),
+            "{worker_info}"
+        );
+        assert_eq!(
+            worker_info["owners"].as_array().map(Vec::len),
+            Some(1),
+            "a dedicated worker is owned by the realm that created it: {worker_info}"
+        );
+        let in_context = bidi
+            .ok("script.getRealms", json!({"context": context}))
+            .await;
+        assert!(
+            in_context["realms"]
+                .as_array()
+                .is_some_and(|realms| realms.iter().any(|info| info["realm"] == json!(worker))),
+            "the creating context lists its worker: {in_context}"
+        );
+
+        let pending = bidi
+            .send(
+                "script.evaluate",
+                json!({
+                    "expression": "self.answer",
+                    "target": {"realm": worker},
+                    "awaitPromise": true,
+                    "resultOwnership": "none",
+                }),
+            )
+            .await;
+        bidi.wait_for_value(&context, "String(hit)", "true").await;
+        bidi.ok(
+            "script.evaluate",
+            json!({
+                "expression": "w.terminate()",
+                "target": {"context": context},
+                "awaitPromise": false,
+            }),
+        )
+        .await;
+        let reply = tokio::time::timeout(Duration::from_secs(5), bidi.reply(pending))
+            .await
+            .expect("terminating a worker ends its awaited call");
+        assert_eq!(reply["error"], json!("unknown error"), "{reply}");
+        let events = bidi
+            .events(&["script.realmDestroyed"], Duration::from_millis(500))
+            .await;
+        assert!(
+            events
+                .iter()
+                .any(|(_, params)| params["realm"] == json!(worker)),
+            "the stopped worker's realm is destroyed: {events:?}"
+        );
+        let after = bidi
+            .ok("script.getRealms", json!({"context": context}))
+            .await;
+        assert!(
+            !after["realms"]
+                .as_array()
+                .is_some_and(|realms| realms.iter().any(|info| info["realm"] == json!(worker))),
+            "a stopped worker leaves its creating context: {after}"
+        );
+    });
+}
+
 // https://w3c.github.io/webdriver-bidi/#command-emulation-setTimezoneOverride
 // https://w3c.github.io/webdriver-bidi/#command-emulation-setUserAgentOverride
 #[test]

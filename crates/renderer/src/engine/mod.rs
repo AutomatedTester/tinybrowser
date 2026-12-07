@@ -47,6 +47,11 @@ struct SharedRealm {
     owners: Vec<(FrameId, WorkerId)>,
 }
 
+struct PendingWorkerScript {
+    worker: WorkerId,
+    deadline: Option<Instant>,
+}
+
 #[derive(Default)]
 struct PendingWork {
     removed_containers: Vec<crate::dom::tree::NodeId>,
@@ -109,6 +114,14 @@ pub struct Engine {
     js_waiters: Vec<JsWaiter>,
     // https://html.spec.whatwg.org/multipage/workers.html#shared-worker-creation-steps
     shared_workers: HashMap<SharedWorkerKey, SharedRealm>,
+    // https://w3c.github.io/webdriver-bidi/#event-script-realmCreated
+    worker_documents: HashMap<WorkerId, FrameId>,
+    // https://w3c.github.io/webdriver-bidi/#event-script-realmCreated
+    worker_event_frames: HashMap<WorkerId, FrameId>,
+    // https://w3c.github.io/webdriver-bidi/#command-script-evaluate
+    pending_worker_scripts: BTreeMap<u64, PendingWorkerScript>,
+    worker_script_results: Vec<(u64, Result<RemoteValue, TabError>)>,
+    worker_waiters_settled: Vec<u64>,
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-captureScreenshot
     scene: crate::render::ScenePainter,
     // https://html.spec.whatwg.org/multipage/webappapis.html#rendering-opportunity
@@ -209,6 +222,11 @@ impl Engine {
             deferred_events: Vec::new(),
             js_waiters: Vec::new(),
             shared_workers: HashMap::new(),
+            worker_documents: HashMap::new(),
+            worker_event_frames: HashMap::new(),
+            pending_worker_scripts: BTreeMap::new(),
+            worker_script_results: Vec::new(),
+            worker_waiters_settled: Vec::new(),
             scene: crate::render::ScenePainter::new(),
             last_rendering,
         }
@@ -308,6 +326,11 @@ impl Engine {
             deferred_events: Vec::new(),
             js_waiters: Vec::new(),
             shared_workers: HashMap::new(),
+            worker_documents: HashMap::new(),
+            worker_event_frames: HashMap::new(),
+            pending_worker_scripts: BTreeMap::new(),
+            worker_script_results: Vec::new(),
+            worker_waiters_settled: Vec::new(),
             scene: crate::render::ScenePainter::new(),
             last_rendering,
         }
@@ -354,10 +377,87 @@ impl Engine {
                 } => {
                     self.push_worker_message(parent, worker, message);
                 }
+                WorkerRequest::Started {
+                    worker,
+                    owner,
+                    url,
+                    shared,
+                } => {
+                    self.record_worker_started(worker, owner, &url, shared);
+                }
+                WorkerRequest::ExecuteDone { id, result } => {
+                    self.finish_worker_script(id, result);
+                }
+                WorkerRequest::JsWaiterSettled { id } => {
+                    self.js_waiters.retain(|waiter| waiter.id != id);
+                    self.worker_waiters_settled.push(id);
+                }
+                WorkerRequest::Stopped { worker } => {
+                    self.record_worker_stopped(worker);
+                }
             }
         }
         self.prune_shared_workers();
         applied
+    }
+
+    // https://html.spec.whatwg.org/multipage/workers.html#run-a-worker
+    // https://w3c.github.io/webdriver-bidi/#event-script-realmCreated
+    fn record_worker_started(&mut self, worker: WorkerId, owner: FrameId, url: &Url, shared: bool) {
+        // https://html.spec.whatwg.org/multipage/workers.html#concept-workerglobalscope-owner-set — a nested worker inherits its parent worker's documents; a shared worker is owned by the document that constructed it.
+        let document = match owner.as_worker() {
+            Some(raw) => match self.worker_documents.get(&WorkerId::new(raw)) {
+                Some(&document) => document,
+                None => return,
+            },
+            None => owner,
+        };
+        if !self.frames.contains_key(&document) {
+            return;
+        }
+        // https://html.spec.whatwg.org/multipage/workers.html#concept-workerglobalscope-owner-set
+        if !shared {
+            self.worker_documents.insert(worker, document);
+        }
+        self.worker_event_frames.insert(worker, document);
+        self.pending_events.push((
+            document,
+            BrowserEvent::WorkerStarted(crate::protocol::WorkerStart {
+                worker: worker.get(),
+                owner,
+                url: url.to_string(),
+                shared,
+            }),
+        ));
+    }
+
+    // https://html.spec.whatwg.org/multipage/workers.html#concept-workerglobalscope-owner-set
+    fn record_worker_owner_added(&mut self, worker: WorkerId, owner: FrameId) {
+        self.pending_events.push((
+            owner,
+            BrowserEvent::WorkerOwnerAdded {
+                worker: worker.get(),
+                owner,
+            },
+        ));
+    }
+
+    // https://html.spec.whatwg.org/multipage/workers.html#run-a-worker
+    // https://w3c.github.io/webdriver-bidi/#event-script-realmDestroyed
+    fn record_worker_stopped(&mut self, worker: WorkerId) {
+        let frame = self
+            .worker_event_frames
+            .remove(&worker)
+            .unwrap_or(FrameId::MAIN);
+        self.worker_documents.remove(&worker);
+        self.fail_worker_scripts(worker);
+        self.settle_worker_waiters(worker);
+        self.pending_events.push((
+            frame,
+            BrowserEvent::WorkerStopped {
+                worker: worker.get(),
+            },
+        ));
     }
 
     // https://html.spec.whatwg.org/multipage/workers.html#dom-sharedworker
@@ -386,8 +486,17 @@ impl Engine {
                     self.push_worker_load_failed(created.parent, created.id);
                     return;
                 }
+                let mut newly_owned = false;
                 if let Some(realm) = self.shared_workers.get_mut(&key) {
+                    newly_owned = !realm
+                        .owners
+                        .iter()
+                        .any(|(frame, _)| *frame == created.parent);
                     realm.owners.push((created.parent, created.id));
+                }
+                if newly_owned {
+                    // https://html.spec.whatwg.org/multipage/workers.html#concept-workerglobalscope-owner-set
+                    self.record_worker_owner_added(id, created.parent);
                 }
                 // https://html.spec.whatwg.org/multipage/web-messaging.html#transfer-receiving-steps
                 Self::route_endpoints(&self.runtime.shared, &[endpoint], FrameId::worker(id.get()));
@@ -460,11 +569,113 @@ impl Engine {
                 .lock()
                 .close_frame_ports(FrameId::worker(id.get()));
         }
-        let frames: Vec<FrameId> = self.frames.keys().copied().collect();
-        for realm in self.shared_workers.values_mut() {
-            realm
-                .owners
-                .retain(|(frame, _)| frames.contains(frame) || frame.as_worker().is_some());
+    }
+
+    // https://html.spec.whatwg.org/multipage/document-lifecycle.html#unload-a-document
+    fn release_frame_workers(&mut self, frame: FrameId) {
+        // https://html.spec.whatwg.org/multipage/workers.html#concept-workerglobalscope-owner-set — a nested worker inherits its parent's document, so every worker of this document shares its id.
+        let doomed: Vec<WorkerId> = self
+            .worker_documents
+            .iter()
+            .filter(|(_, document)| **document == frame)
+            .map(|(worker, _)| *worker)
+            .collect();
+        for worker in doomed {
+            self.terminate_worker(worker);
+        }
+        self.release_shared_owners(frame);
+    }
+
+    fn terminate_worker(&mut self, worker: WorkerId) {
+        self.worker_documents.remove(&worker);
+        self.fail_worker_scripts(worker);
+        self.settle_worker_waiters(worker);
+        self.runtime.worker_dir.terminate(worker);
+    }
+
+    // https://html.spec.whatwg.org/multipage/workers.html#dom-sharedworkerglobalscope-close
+    fn release_shared_owners(&mut self, frame: FrameId) {
+        let mut doomed = Vec::new();
+        for (key, realm) in &mut self.shared_workers {
+            realm.owners.retain(|(owner, _)| *owner != frame);
+            if realm.owners.is_empty() && !realm.options.extended_lifetime {
+                doomed.push((key.clone(), realm.id));
+            }
+        }
+        for (key, id) in doomed {
+            self.shared_workers.remove(&key);
+            self.runtime.worker_dir.terminate(id);
+        }
+    }
+
+    fn fail_worker_scripts(&mut self, worker: WorkerId) {
+        let failed: Vec<u64> = self
+            .pending_worker_scripts
+            .iter()
+            .filter(|(_, script)| script.worker == worker)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in failed {
+            self.pending_worker_scripts.remove(&id);
+            self.worker_script_results.push((
+                id,
+                Err(TabError::UnknownFrame {
+                    frame: FrameId::worker(worker.get()).get(),
+                }),
+            ));
+        }
+    }
+
+    fn settle_worker_waiters(&mut self, worker: WorkerId) {
+        let frame = FrameId::worker(worker.get());
+        let mut settled = Vec::new();
+        self.js_waiters.retain(|waiter| {
+            if waiter.frame == frame {
+                settled.push(waiter.id);
+                false
+            } else {
+                true
+            }
+        });
+        self.worker_waiters_settled.extend(settled);
+    }
+
+    fn finish_worker_script(&mut self, id: u64, result: Result<RemoteValue, TabError>) {
+        let Some(script) = self.pending_worker_scripts.remove(&id) else {
+            return;
+        };
+        let expired = script
+            .deadline
+            .is_some_and(|deadline| self.runtime.now() >= deadline);
+        let result = if expired {
+            Err(TabError::Script(
+                crate::protocol::ScriptFailure::Interrupted,
+            ))
+        } else {
+            result
+        };
+        self.worker_script_results.push((id, result));
+    }
+
+    fn expire_worker_scripts(&mut self) {
+        if self.pending_worker_scripts.is_empty() {
+            return;
+        }
+        let now = self.runtime.now();
+        let expired: Vec<u64> = self
+            .pending_worker_scripts
+            .iter()
+            .filter(|(_, script)| script.deadline.is_some_and(|deadline| now >= deadline))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in expired {
+            self.pending_worker_scripts.remove(&id);
+            self.worker_script_results.push((
+                id,
+                Err(TabError::Script(
+                    crate::protocol::ScriptFailure::Interrupted,
+                )),
+            ));
         }
     }
 
@@ -955,6 +1166,7 @@ impl Engine {
                 .clone_from(&mount.tab.emulation);
         }
         self.remove_descendants(frame);
+        self.release_frame_workers(frame);
         self.frame_mut(frame)?.mount(mount);
         self.reconcile_frames();
         Ok(())
@@ -982,6 +1194,7 @@ impl Engine {
                 .clone_from(&tab.emulation);
         }
         self.remove_descendants(frame);
+        self.release_frame_workers(frame);
         let document = self.frame_mut(frame)?;
         // https://w3c.github.io/hr-time/#dfn-time-origin
         if frame == FrameId::MAIN {
@@ -1047,6 +1260,45 @@ impl Engine {
         let result = self.frame_mut(frame)?.execute_remote(source, timeout);
         self.reconcile_frames();
         result
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-script-evaluate
+    pub fn start_worker_execute(
+        &mut self,
+        id: u64,
+        frame: FrameId,
+        source: crate::ScriptSource<&str>,
+        timeout: Option<Duration>,
+    ) -> Result<(), TabError> {
+        let raw = frame
+            .as_worker()
+            .ok_or(TabError::UnknownFrame { frame: frame.get() })?;
+        if !matches!(
+            source,
+            crate::ScriptSource::Browser(_) | crate::ScriptSource::BrowserStrict(_)
+        ) {
+            return Err(TabError::UnknownFrame { frame: frame.get() });
+        }
+        let worker = WorkerId::new(raw);
+        let deadline = timeout.map(crate::document::remote_script_deadline);
+        if !self.runtime.worker_dir.send(
+            worker,
+            WorkerCommand::Execute {
+                id,
+                source: source.into_owned(),
+                deadline,
+            },
+        ) {
+            return Err(TabError::UnknownFrame { frame: frame.get() });
+        }
+        self.pending_worker_scripts
+            .insert(id, PendingWorkerScript { worker, deadline });
+        Ok(())
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-script-evaluate
+    pub fn take_worker_script_results(&mut self) -> Vec<(u64, Result<RemoteValue, TabError>)> {
+        std::mem::take(&mut self.worker_script_results)
     }
 
     pub fn set_viewport(&mut self, frame: FrameId, viewport: Viewport) -> Result<(), TabError> {
@@ -1354,27 +1606,60 @@ impl Engine {
             .collect())
     }
 
+    // https://w3c.github.io/webdriver-bidi/#command-script-evaluate
     pub fn add_js_waiter(
         &mut self,
         id: u64,
         frame: FrameId,
         source: crate::protocol::ScriptSource,
-    ) {
+    ) -> Result<(), TabError> {
+        if let Some(raw) = frame.as_worker() {
+            if !matches!(
+                source,
+                crate::ScriptSource::Browser(_) | crate::ScriptSource::BrowserStrict(_)
+            ) {
+                return Err(TabError::UnknownFrame { frame: frame.get() });
+            }
+            if !self.runtime.worker_dir.send(
+                WorkerId::new(raw),
+                WorkerCommand::AddJsWaiter {
+                    id,
+                    source: source.clone(),
+                },
+            ) {
+                return Err(TabError::UnknownFrame { frame: frame.get() });
+            }
+        }
         self.js_waiters.push(JsWaiter { id, frame, source });
+        Ok(())
     }
 
     pub fn cancel_js_waiter(&mut self, id: u64) {
+        let frame = self
+            .js_waiters
+            .iter()
+            .find(|waiter| waiter.id == id)
+            .map(|waiter| waiter.frame);
+        if let Some(raw) = frame.and_then(FrameId::as_worker) {
+            self.runtime
+                .worker_dir
+                .send(WorkerId::new(raw), WorkerCommand::CancelJsWaiter { id });
+        }
         self.js_waiters.retain(|waiter| waiter.id != id);
     }
 
     pub fn settle_js_waiters(&mut self) -> Vec<u64> {
+        let mut settled = std::mem::take(&mut self.worker_waiters_settled);
         if self.js_waiters.is_empty() {
-            return Vec::new();
+            return settled;
         }
         let waiters = std::mem::take(&mut self.js_waiters);
-        let mut settled = Vec::new();
         let mut pending = Vec::with_capacity(waiters.len());
         for waiter in waiters {
+            if waiter.frame.as_worker().is_some() {
+                pending.push(waiter);
+                continue;
+            }
             let hit = matches!(
                 self.execute_remote_in(waiter.frame, waiter.source.as_ref(), None),
                 Ok(RemoteValue::Bool(true))
@@ -1408,6 +1693,7 @@ impl Engine {
         // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#dom-iframe-contentdocument
         // https://html.spec.whatwg.org/multipage/webappapis.html#task-queue
         let _turn = self.runtime.open_turn(script_deadline);
+        self.expire_worker_scripts();
         self.reconcile_frames();
         let mut steps = 0_usize;
         loop {
@@ -1675,6 +1961,11 @@ impl Engine {
                     .filter_map(|worker| worker.next_deadline(epoch))
                     .min()
             }))
+            .chain(
+                self.pending_worker_scripts
+                    .values()
+                    .filter_map(|script| script.deadline),
+            )
             .min()
     }
 
@@ -1804,6 +2095,7 @@ impl Engine {
 
     // https://fetch.spec.whatwg.org/#keepalive-flag
     fn drop_frame_document(&mut self, frame: FrameId) {
+        self.release_frame_workers(frame);
         if let Some(mut document) = self.frames.remove(&frame) {
             document.flush_keepalive_fetches();
         }
@@ -4507,6 +4799,418 @@ mod messaging_tests {
                 _ => None,
             })
             .collect()
+    }
+
+    fn next_worker_event(engine: &mut Engine) -> (FrameId, crate::protocol::BrowserEvent) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let _ready = engine.drain_ready();
+            let found = engine
+                .take_browser_events()
+                .expect("events")
+                .into_iter()
+                .find(|(_, event)| {
+                    matches!(
+                        event,
+                        crate::protocol::BrowserEvent::WorkerStarted(_)
+                            | crate::protocol::BrowserEvent::WorkerStopped { .. }
+                    )
+                });
+            if let Some(event) = found {
+                return event;
+            }
+            assert!(std::time::Instant::now() < deadline, "no worker event");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    fn start_worker_script(
+        engine: &mut Engine,
+        worker: u64,
+        source: &str,
+    ) -> Result<crate::RemoteValue, crate::TabError> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        engine.start_worker_execute(
+            id,
+            FrameId::worker(worker),
+            crate::ScriptSource::Browser(source),
+            None,
+        )?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let _ready = engine.drain_ready();
+            if let Some((_, result)) = engine
+                .take_worker_script_results()
+                .into_iter()
+                .find(|(reply, _)| *reply == id)
+            {
+                return result;
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(crate::TabError::Script(
+                    crate::protocol::ScriptFailure::Interrupted,
+                ));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    fn worker_events_for(
+        engine: &mut Engine,
+        window: std::time::Duration,
+    ) -> Vec<crate::protocol::BrowserEvent> {
+        let deadline = std::time::Instant::now() + window;
+        let mut out = Vec::new();
+        while std::time::Instant::now() < deadline {
+            let _ready = engine.drain_ready();
+            for (_, event) in engine.take_browser_events().expect("events") {
+                if matches!(
+                    event,
+                    crate::protocol::BrowserEvent::WorkerStarted(_)
+                        | crate::protocol::BrowserEvent::WorkerOwnerAdded { .. }
+                        | crate::protocol::BrowserEvent::WorkerStopped { .. }
+                ) {
+                    out.push(event);
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        out
+    }
+
+    // https://html.spec.whatwg.org/multipage/workers.html#run-a-worker
+    // https://w3c.github.io/webdriver-bidi/#event-script-realmCreated
+    // https://w3c.github.io/webdriver-bidi/#event-script-realmDestroyed
+    #[test]
+    fn a_dedicated_worker_reports_its_realm_and_runs_browser_script() {
+        let mut engine = engine();
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &mount("https://example.test/", "<!doctype html><body>"),
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        let _events = engine.take_browser_events();
+        engine
+            .eval_in(
+                FrameId::MAIN,
+                "window.w = new Worker(URL.createObjectURL(new Blob(['self.counter = 41'])))",
+            )
+            .expect("spawn");
+        let (
+            frame,
+            crate::protocol::BrowserEvent::WorkerStarted(crate::protocol::WorkerStart {
+                worker,
+                owner,
+                url,
+                shared,
+            }),
+        ) = next_worker_event(&mut engine)
+        else {
+            panic!("the first worker event is its start");
+        };
+        assert_eq!(
+            frame, owner,
+            "a dedicated worker's events belong to the creating document"
+        );
+        assert_eq!(
+            owner,
+            FrameId::MAIN,
+            "the creating document owns the worker"
+        );
+        assert!(url.starts_with("blob:"), "the worker script URL: {url}");
+        assert!(!shared, "a dedicated worker");
+        let value =
+            start_worker_script(&mut engine, worker, "self.counter + 1").expect("worker script");
+        assert_eq!(
+            value,
+            crate::RemoteValue::Number(42.0),
+            "runs in the worker global"
+        );
+        assert!(
+            engine
+                .start_worker_execute(
+                    9_999_999,
+                    FrameId::worker(worker),
+                    crate::ScriptSource::Page("1"),
+                    None
+                )
+                .is_err(),
+            "only browser script reaches a worker"
+        );
+        engine
+            .eval_in(FrameId::MAIN, "w.terminate()")
+            .expect("terminate");
+        assert_eq!(
+            next_worker_event(&mut engine).1,
+            crate::protocol::BrowserEvent::WorkerStopped { worker },
+            "terminating the worker reports its realm gone"
+        );
+        assert!(
+            start_worker_script(&mut engine, worker, "1").is_err(),
+            "a stopped worker runs no script"
+        );
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-script-evaluate
+    #[test]
+    fn a_worker_promise_settles_without_blocking_the_main_thread() {
+        let mut engine = engine();
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &mount("https://example.test/", "<!doctype html><body>"),
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        let _events = engine.take_browser_events();
+        engine
+            .eval_in(
+                FrameId::MAIN,
+                "window.w = new Worker(URL.createObjectURL(new Blob([\
+                 'self.ready = false; setTimeout(() => { self.ready = true; self.answer = 42 }, 20)'])))",
+            )
+            .expect("spawn");
+        let (
+            _,
+            crate::protocol::BrowserEvent::WorkerStarted(crate::protocol::WorkerStart {
+                worker,
+                ..
+            }),
+        ) = next_worker_event(&mut engine)
+        else {
+            panic!("the first worker event is its start");
+        };
+        let started = std::time::Instant::now();
+        assert!(
+            engine
+                .add_js_waiter(
+                    1,
+                    FrameId::worker(worker),
+                    crate::ScriptSource::Browser("self.ready".to_owned())
+                )
+                .is_ok(),
+            "the waiter reaches the worker"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(500),
+            "registering a worker waiter must not block the renderer main thread"
+        );
+        assert_eq!(
+            engine.eval_in(FrameId::MAIN, "1 + 1").expect("main thread"),
+            "2",
+            "the renderer main thread keeps running while the worker awaits its timer"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let _ready = engine.drain_ready();
+            if engine.settle_js_waiters().contains(&1) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the worker promise never settled"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(
+            start_worker_script(&mut engine, worker, "self.answer").expect("worker script"),
+            crate::RemoteValue::Number(42.0),
+            "the awaited worker promise resolved"
+        );
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-script-evaluate
+    #[test]
+    fn terminating_a_worker_settles_its_pending_waiter() {
+        let mut engine = engine();
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &mount("https://example.test/", "<!doctype html><body>"),
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        let _events = engine.take_browser_events();
+        engine
+            .eval_in(
+                FrameId::MAIN,
+                "window.w = new Worker(URL.createObjectURL(new Blob(['self.ready = false'])))",
+            )
+            .expect("spawn");
+        let (
+            _,
+            crate::protocol::BrowserEvent::WorkerStarted(crate::protocol::WorkerStart {
+                worker,
+                ..
+            }),
+        ) = next_worker_event(&mut engine)
+        else {
+            panic!("the first worker event is its start");
+        };
+        engine
+            .add_js_waiter(
+                7,
+                FrameId::worker(worker),
+                crate::ScriptSource::Browser("self.ready".to_owned()),
+            )
+            .expect("a live worker waiter");
+        engine
+            .eval_in(FrameId::MAIN, "w.terminate()")
+            .expect("terminate");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let _ready = engine.drain_ready();
+            if engine.settle_js_waiters().contains(&7) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "a terminated worker left its waiter hanging"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            start_worker_script(&mut engine, worker, "1").is_err(),
+            "a stopped worker runs no script"
+        );
+    }
+
+    // https://html.spec.whatwg.org/multipage/document-lifecycle.html#unload-a-document
+    #[test]
+    fn navigating_the_creating_document_stops_its_dedicated_worker() {
+        let mut engine = engine();
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &mount("https://example.test/", "<!doctype html><body>"),
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        let _events = engine.take_browser_events();
+        engine
+            .eval_in(
+                FrameId::MAIN,
+                "window.w = new Worker(URL.createObjectURL(new Blob(['self.value = 1'])))",
+            )
+            .expect("spawn");
+        let (
+            _,
+            crate::protocol::BrowserEvent::WorkerStarted(crate::protocol::WorkerStart {
+                worker,
+                ..
+            }),
+        ) = next_worker_event(&mut engine)
+        else {
+            panic!("the first worker event is its start");
+        };
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &mount("https://example.test/", "<!doctype html><body>next"),
+            )
+            .expect("navigate");
+        assert_eq!(
+            next_worker_event(&mut engine).1,
+            crate::protocol::BrowserEvent::WorkerStopped { worker },
+            "navigating the creating document stops its dedicated worker"
+        );
+        assert!(
+            start_worker_script(&mut engine, worker, "self.value").is_err(),
+            "a worker of a replaced document runs no script"
+        );
+    }
+
+    // https://html.spec.whatwg.org/multipage/workers.html#shared-worker-creation-steps
+    #[test]
+    fn navigating_a_shared_workers_creator_keeps_it_alive_for_another_frame() {
+        let mut engine = engine();
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &mount(
+                    "https://example.test/",
+                    "<!doctype html><body><iframe srcdoc=\"<body>child</body>\"></iframe>",
+                ),
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        let _events = engine.take_browser_events();
+        let child = engine
+            .frame_ids()
+            .into_iter()
+            .find(|frame| *frame != FrameId::MAIN)
+            .expect("the iframe");
+        engine
+            .eval_in(
+                FrameId::MAIN,
+                "window.sharedUrl = URL.createObjectURL(new Blob([\
+                 'self.onconnect = e => { e.ports[0].start(); e.ports[0].postMessage(7) }']))",
+            )
+            .expect("worker script");
+        engine
+            .eval_in(
+                child,
+                "window.sw = new SharedWorker(parent.sharedUrl, 'shared')",
+            )
+            .expect("the child creates the shared worker");
+        let (
+            owner_frame,
+            crate::protocol::BrowserEvent::WorkerStarted(crate::protocol::WorkerStart {
+                worker,
+                shared,
+                ..
+            }),
+        ) = next_worker_event(&mut engine)
+        else {
+            panic!("the first worker event is its start");
+        };
+        assert_eq!(owner_frame, child, "the creating document owns the worker");
+        assert!(shared, "a shared worker");
+        engine
+            .eval_in(
+                FrameId::MAIN,
+                "window.sw = new SharedWorker(window.sharedUrl, 'shared')",
+            )
+            .expect("the main frame joins the shared worker");
+        let _ready = engine.drain_ready();
+        let _events = engine.take_browser_events();
+        engine
+            .eval_in(
+                FrameId::MAIN,
+                "document.querySelector('iframe').srcdoc = '<body>moved</body>'",
+            )
+            .expect("navigate the creator");
+        let events = worker_events_for(&mut engine, std::time::Duration::from_millis(200));
+        assert!(
+            !events.iter().any(|event| matches!(
+                event,
+                crate::protocol::BrowserEvent::WorkerStopped { worker: stopped } if *stopped == worker
+            )),
+            "the shared worker outlives its creating document: {events:?}"
+        );
+        assert_eq!(
+            start_worker_script(&mut engine, worker, "1").expect("live shared worker"),
+            crate::RemoteValue::Number(1.0),
+            "another frame still holds the shared worker"
+        );
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &mount("https://example.test/", "<!doctype html><body>next"),
+            )
+            .expect("navigate the last owner");
+        assert_eq!(
+            next_worker_event(&mut engine).1,
+            crate::protocol::BrowserEvent::WorkerStopped { worker },
+            "the last owner going away stops the shared worker"
+        );
+        assert!(
+            start_worker_script(&mut engine, worker, "1").is_err(),
+            "a stopped shared worker runs no script"
+        );
     }
 
     // https://html.spec.whatwg.org/multipage/input.html#show-the-picker,-if-applicable

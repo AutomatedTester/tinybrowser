@@ -194,6 +194,24 @@ pub enum TabEvent {
         picker: u64,
         multiple: bool,
     },
+    // https://html.spec.whatwg.org/multipage/workers.html#run-a-worker
+    // https://w3c.github.io/webdriver-bidi/#event-script-realmCreated
+    WorkerStarted {
+        frame: FrameId,
+        start: renderer::WorkerStart,
+    },
+    // https://html.spec.whatwg.org/multipage/workers.html#concept-workerglobalscope-owner-set
+    WorkerOwnerAdded {
+        frame: FrameId,
+        worker: u64,
+        owner: FrameId,
+    },
+    // https://html.spec.whatwg.org/multipage/workers.html#run-a-worker
+    // https://w3c.github.io/webdriver-bidi/#event-script-realmDestroyed
+    WorkerStopped {
+        frame: FrameId,
+        worker: u64,
+    },
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#window-open-steps
     WindowOpened(u64),
     // https://chromedevtools.github.io/devtools-protocol/tot/Inspector/#event-targetCrashed
@@ -2498,16 +2516,7 @@ impl Tab {
                     .await;
             }
             BrowserEvent::MainNavigationStarted { url } => {
-                if let Ok(url) = Url::parse(url) {
-                    let url = url.to_string();
-                    if !self.main_navigation_reports.report(&url) {
-                        self.record_event(TabEvent::NavigationBegan {
-                            frame: FrameId::MAIN,
-                            url,
-                        })
-                        .await;
-                    }
-                }
+                self.handle_main_navigation_started(url).await;
             }
             BrowserEvent::FrameAdded { url, entry } => {
                 self.handle_frame_added(frame, url, *entry).await;
@@ -2519,11 +2528,7 @@ impl Tab {
                 handling,
                 kind,
             } => {
-                let kind = match *kind {
-                    HistoryUpdateKind::Fragment => SameDocumentKind::Fragment,
-                    HistoryUpdateKind::HistoryUpdate => SameDocumentKind::HistoryUpdate,
-                };
-                self.apply_history_update(frame, url, state.as_deref(), *handling, kind)
+                self.handle_history_updated(frame, url, state.as_deref(), *handling, *kind)
                     .await;
             }
             BrowserEvent::HistoryTraversal { delta } => {
@@ -2577,7 +2582,57 @@ impl Tab {
             BrowserEvent::FileDialogOpened { picker, multiple } => {
                 self.record_file_dialog(frame, *picker, *multiple).await;
             }
+            BrowserEvent::WorkerStarted(start) => {
+                let start = start.clone();
+                self.record_event(TabEvent::WorkerStarted { frame, start })
+                    .await;
+            }
+            BrowserEvent::WorkerOwnerAdded { worker, owner } => {
+                self.record_event(TabEvent::WorkerOwnerAdded {
+                    frame,
+                    worker: *worker,
+                    owner: *owner,
+                })
+                .await;
+            }
+            BrowserEvent::WorkerStopped { worker } => {
+                let worker = *worker;
+                self.record_event(TabEvent::WorkerStopped { frame, worker })
+                    .await;
+            }
         }
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
+    async fn handle_main_navigation_started(&mut self, url: &str) {
+        let Ok(url) = Url::parse(url) else {
+            return;
+        };
+        let url = url.to_string();
+        if !self.main_navigation_reports.report(&url) {
+            self.record_event(TabEvent::NavigationBegan {
+                frame: FrameId::MAIN,
+                url,
+            })
+            .await;
+        }
+    }
+
+    // https://html.spec.whatwg.org/multipage/nav-history-apis.html#history-update-steps
+    async fn handle_history_updated(
+        &mut self,
+        frame: FrameId,
+        url: &str,
+        state: Option<&str>,
+        handling: renderer::HistoryHandling,
+        kind: HistoryUpdateKind,
+    ) {
+        let kind = match kind {
+            HistoryUpdateKind::Fragment => SameDocumentKind::Fragment,
+            HistoryUpdateKind::HistoryUpdate => SameDocumentKind::HistoryUpdate,
+        };
+        self.apply_history_update(frame, url, state, handling, kind)
+            .await;
     }
 
     // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-file-dialog-opened

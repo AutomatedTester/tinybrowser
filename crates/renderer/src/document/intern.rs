@@ -5,7 +5,7 @@ use crate::protocol::TabError;
 
 const MAX_REMOTE_SCRIPT_TIMEOUT: Duration = Duration::from_hours(24);
 
-fn remote_script_deadline(timeout: Duration) -> WallClock {
+pub(crate) fn remote_script_deadline(timeout: Duration) -> WallClock {
     WallClock::now()
         .checked_add(timeout.min(MAX_REMOTE_SCRIPT_TIMEOUT))
         .unwrap_or_else(WallClock::now)
