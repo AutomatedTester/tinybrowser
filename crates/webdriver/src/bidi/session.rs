@@ -2,10 +2,11 @@
 
 use std::sync::Arc;
 
-use browser::{TabId, UserContextId};
+use browser::{FrameInfo, TabId, UserContextId};
 use serde_json::{Value, json};
 
-use crate::bidi::protocol::{BidiError, BidiResult, require_object};
+use crate::bidi::browsing_context::navigable_info;
+use crate::bidi::protocol::{BidiError, BidiResult, event_message, require_object};
 use crate::bidi::{BidiState, is_known_event_or_module};
 use crate::session::{CapabilityError, parse_context_id, process_capabilities};
 
@@ -70,15 +71,23 @@ pub(crate) async fn subscribe(state: &Arc<BidiState>, params: &Value) -> BidiRes
     let subscribes_log = crate::bidi::expand_events(&events)
         .iter()
         .any(|e| e == "log.entryAdded");
-    let realm_tabs_before = realm_created_tabs(state).await;
+    let context_tabs_before = enabled_tabs(state, CONTEXT_CREATED).await;
+    let realm_tabs_before = enabled_tabs(state, REALM_CREATED).await;
     state.subscriptions.lock().await.subscribe(
         subscription_id.clone(),
         &events,
         contexts.as_deref(),
         user_contexts.as_deref(),
     );
+    // https://w3c.github.io/webdriver-bidi/#command-session-subscribe — subscribe steps run in priority order: contextCreated (1), then realmCreated (2).
+    let new_context_tabs: Vec<TabId> = enabled_tabs(state, CONTEXT_CREATED)
+        .await
+        .into_iter()
+        .filter(|tab| !context_tabs_before.contains(tab))
+        .collect();
+    emit_existing_contexts(state, &new_context_tabs).await;
     // https://w3c.github.io/webdriver-bidi/#event-script-realmCreated
-    let newly_enabled: Vec<TabId> = realm_created_tabs(state)
+    let newly_enabled: Vec<TabId> = enabled_tabs(state, REALM_CREATED)
         .await
         .into_iter()
         .filter(|tab| !realm_tabs_before.contains(tab))
@@ -110,8 +119,34 @@ pub(crate) async fn subscribe(state: &Arc<BidiState>, params: &Value) -> BidiRes
     Ok(json!({ "subscription": subscription_id }))
 }
 
+const CONTEXT_CREATED: &str = "browsingContext.contextCreated";
+const REALM_CREATED: &str = "script.realmCreated";
+
+// https://w3c.github.io/webdriver-bidi/#ref-for-remote-end-subscribe-steps
+// https://w3c.github.io/webdriver-bidi/#recursively-emit-context-created-events
+async fn emit_existing_contexts(state: &Arc<BidiState>, tabs: &[TabId]) {
+    for &tab_id in tabs {
+        let Ok(tab) = state.browser.tab(tab_id) else {
+            continue;
+        };
+        let Ok(frames) = tab.frames().await else {
+            continue;
+        };
+        let opener = state.browser.original_opener(tab_id);
+        let user_context = tab.user_context().as_str();
+        let mut stack: Vec<&FrameInfo> = frames.iter().filter(|f| f.parent.is_none()).collect();
+        stack.reverse();
+        while let Some(frame) = stack.pop() {
+            let info = navigable_info(tab_id, user_context, opener, frame, &frames, Some(0), 0);
+            let _ = state.out_tx.send(event_message(CONTEXT_CREATED, &info));
+            let children = frames.iter().filter(|f| f.parent == Some(frame.id));
+            stack.extend(children.rev());
+        }
+    }
+}
+
 // https://w3c.github.io/webdriver-bidi/#set-of-top-level-traversables-for-which-an-event-is-enabled
-async fn realm_created_tabs(state: &Arc<BidiState>) -> Vec<TabId> {
+async fn enabled_tabs(state: &Arc<BidiState>, event: &str) -> Vec<TabId> {
     let tabs = state.browser.tabs().unwrap_or_default();
     let subscriptions = state.subscriptions.lock().await;
     tabs.into_iter()
@@ -121,7 +156,7 @@ async fn realm_created_tabs(state: &Arc<BidiState>) -> Vec<TabId> {
                 .tab(tab)
                 .ok()
                 .map(|h| h.user_context().clone());
-            subscriptions.matches("script.realmCreated", Some(tab), user_context.as_ref())
+            subscriptions.matches(event, Some(tab), user_context.as_ref())
         })
         .collect()
 }

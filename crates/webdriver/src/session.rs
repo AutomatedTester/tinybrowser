@@ -958,19 +958,25 @@ pub(crate) async fn teardown_session(browser: &BrowserHandle, session: Session) 
     }
 }
 
+// https://w3c.github.io/webdriver-bidi/#type-browsingContext-BrowsingContext
+pub(crate) const TAB_HANDLE_PREFIX: &str = "t";
+
 #[must_use]
 pub(crate) fn tab_handle_id(id: TabId) -> String {
-    format!("t{}", id.get())
+    format!("{TAB_HANDLE_PREFIX}{}", id.get())
 }
 
 #[must_use]
 pub(crate) fn parse_context_id(raw: &str) -> Option<(TabId, FrameId)> {
     if let Some((tab_part, frame_part)) = raw.split_once(':') {
-        let tab = tab_part.strip_prefix('t')?.parse::<u64>().ok()?;
+        let tab = tab_part
+            .strip_prefix(TAB_HANDLE_PREFIX)?
+            .parse::<u64>()
+            .ok()?;
         let frame = frame_part.strip_prefix('f')?.parse::<u64>().ok()?;
         Some((TabId::new(tab), FrameId::new(frame)))
     } else {
-        let tab = raw.strip_prefix('t')?.parse::<u64>().ok()?;
+        let tab = raw.strip_prefix(TAB_HANDLE_PREFIX)?.parse::<u64>().ok()?;
         Some((TabId::new(tab), FrameId::MAIN))
     }
 }
@@ -980,6 +986,6 @@ pub(crate) fn format_context_id(tab: TabId, frame: FrameId) -> String {
     if frame == FrameId::MAIN {
         tab_handle_id(tab)
     } else {
-        format!("t{}:f{}", tab.get(), frame.get())
+        format!("{}:f{}", tab_handle_id(tab), frame.get())
     }
 }

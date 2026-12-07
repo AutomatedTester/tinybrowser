@@ -36,6 +36,8 @@ struct TabRecord {
     user_context: UserContextId,
     opener: Option<TabId>,
     opener_frame: Option<renderer::FrameId>,
+    // https://w3c.github.io/webdriver-bidi/#original-opener
+    original_opener: Option<(TabId, renderer::FrameId)>,
     names: TabNames,
     frames: crate::frames::FrameTree,
     script_created: bool,
@@ -345,11 +347,14 @@ impl TabRegistry {
     }
 
     pub(super) fn ids_in(&self, user_context: &UserContextId) -> Vec<TabId> {
-        self.lock()
+        let mut ids: Vec<TabId> = self
+            .lock()
             .iter()
             .filter(|(_, record)| record.is_live() && &record.user_context == user_context)
             .map(|(id, _)| *id)
-            .collect()
+            .collect();
+        ids.sort_unstable();
+        ids
     }
 
     pub(crate) fn ancestor_origins(
@@ -451,6 +456,22 @@ impl TabRegistry {
         true
     }
 
+    pub(crate) fn take_detached_frame(
+        &self,
+        tab: TabId,
+        frame: renderer::FrameId,
+    ) -> Option<Vec<FrameInfo>> {
+        self.lock()
+            .get_mut(&tab)
+            .and_then(|record| record.frames.take_detached(frame))
+    }
+
+    pub(crate) fn detach_frames(&self, tab: TabId) {
+        if let Some(record) = self.lock().get_mut(&tab) {
+            record.frames.detach_children();
+        }
+    }
+
     pub(crate) fn clear_frames(&self, tab: TabId) {
         if let Some(record) = self.lock().get_mut(&tab) {
             record.frames.clear();
@@ -486,11 +507,14 @@ impl TabRegistry {
     }
 
     pub(super) fn ids(&self) -> Vec<TabId> {
-        self.lock()
+        let mut ids: Vec<TabId> = self
+            .lock()
             .iter()
             .filter(|(_, record)| record.is_live())
             .map(|(id, _)| *id)
-            .collect()
+            .collect();
+        ids.sort_unstable();
+        ids
     }
 
     fn insert(&self, id: TabId, task: TabTask) {
@@ -513,6 +537,17 @@ impl TabRegistry {
         let record = records.entry(id).or_default();
         record.opener = Some(opener);
         record.opener_frame = Some(frame);
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#original-opener
+    fn set_original_opener(&self, id: TabId, opener: TabId, frame: renderer::FrameId) {
+        self.lock().entry(id).or_default().original_opener = Some((opener, frame));
+    }
+
+    pub(crate) fn original_opener(&self, id: TabId) -> Option<(TabId, renderer::FrameId)> {
+        self.lock()
+            .get(&id)
+            .and_then(|record| record.original_opener)
     }
 
     pub(crate) fn opener_frame(&self, id: TabId) -> Option<renderer::FrameId> {
@@ -640,6 +675,7 @@ impl BrowserTask {
         self.next_tab = raw.checked_add(1);
         let id = TabId::new(raw);
         let opener = tab.opener;
+        let original_opener = tab.original_opener;
         self.context.create_tab(id);
         self.tabs.set_user_context(id, user_context.clone());
         self.tabs.insert_name(id, tab.name.as_ref());
@@ -653,6 +689,9 @@ impl BrowserTask {
         );
         if let (Some(opener), Some(frame)) = (tab.opener, tab.opener_frame) {
             self.tabs.set_opener(id, opener, frame);
+        }
+        if let Some((opener, frame)) = original_opener {
+            self.tabs.set_original_opener(id, opener, frame);
         }
         let task = TabTask::spawn(
             id,
@@ -668,12 +707,15 @@ impl BrowserTask {
             tab: id,
             user_context,
             opener,
+            original_opener,
         });
         Ok(handle)
     }
 
     fn close_tab(&mut self, id: TabId) -> Result<(), BrowserError> {
         let user_context = self.tabs.user_context(id);
+        let original_opener = self.tabs.original_opener(id);
+        let frames = self.tabs.frame_snapshot(id);
         let Some(mut task) = self.tabs.remove(id) else {
             return Err(BrowserError::UnknownTab);
         };
@@ -684,6 +726,8 @@ impl BrowserTask {
         let _ = self.lifecycle.send(BrowserLifecycleEvent::TabClosed {
             tab: id,
             user_context,
+            original_opener,
+            frames,
         });
         Ok(())
     }
@@ -733,6 +777,8 @@ impl BrowserTask {
             name: target.new_context_name().cloned(),
             opener: opener_tab,
             opener_frame: opener_tab.map(|_| source_frame),
+            // https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-top-level-traversable — openerNavigableForWebDriver is the source navigable even with noopener.
+            original_opener: source.map(|tab| (tab, source_frame)),
             popup_sandbox,
             // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-origin
             document_origin: initiator.origin.clone(),
@@ -1272,5 +1318,125 @@ mod tests {
             Some(net::AddressSpace::Public),
             "a local child inherits its parent, not the tab's main document"
         );
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#event-browsingContext-contextDestroyed
+    #[tokio::test]
+    async fn taking_a_detached_parent_consumes_the_descendants_it_reports() {
+        let tabs = TabRegistry::new();
+        let tab = TabId::new(43);
+        tabs.add_fixture(tab);
+        let main = renderer::FrameId::MAIN;
+        let child = renderer::FrameId::new(2);
+        let grandchild = renderer::FrameId::new(3);
+        for (frame, parent, url) in [
+            (child, main, "https://child.example/"),
+            (grandchild, child, "https://grandchild.example/"),
+        ] {
+            assert!(tabs.register_frame(
+                tab,
+                frame,
+                parent,
+                renderer::FrameKind::Child,
+                renderer::SandboxFlags::empty(),
+            ));
+            tabs.commit_child_frame(
+                tab,
+                frame,
+                &url::Url::parse(url).expect("url"),
+                renderer::SandboxFlags::empty(),
+                net::AddressSpace::Public,
+            );
+        }
+        assert!(tabs.remove_frame(tab, child));
+        let detached = tabs
+            .take_detached_frame(tab, child)
+            .expect("the destroyed child was detached");
+        let summary: Vec<_> = detached
+            .iter()
+            .map(|info| (info.id, info.parent, info.url.as_str()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (child, Some(main), "https://child.example/"),
+                (grandchild, Some(child), "https://grandchild.example/"),
+            ]
+        );
+        assert_eq!(
+            tabs.take_detached_frame(tab, child),
+            None,
+            "taking the same frame twice must not report it twice"
+        );
+        assert_eq!(
+            tabs.take_detached_frame(tab, grandchild),
+            None,
+            "a descendant reported under its parent must not be reported alone"
+        );
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#event-browsingContext-contextDestroyed
+    #[tokio::test]
+    async fn clearing_the_frame_tree_forgets_detached_frames() {
+        let tabs = TabRegistry::new();
+        let tab = TabId::new(44);
+        tabs.add_fixture(tab);
+        let main = renderer::FrameId::MAIN;
+        let child = renderer::FrameId::new(2);
+        assert!(tabs.register_frame(
+            tab,
+            child,
+            main,
+            renderer::FrameKind::Child,
+            renderer::SandboxFlags::empty(),
+        ));
+        assert!(tabs.remove_frame(tab, child));
+        tabs.clear_frames(tab);
+        assert_eq!(
+            tabs.take_detached_frame(tab, child),
+            None,
+            "a cleared frame tree must not retain detached frames"
+        );
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#event-browsingContext-contextDestroyed
+    #[tokio::test]
+    async fn detaching_children_keeps_their_info_for_the_destroyed_event() {
+        let tabs = TabRegistry::new();
+        let tab = TabId::new(45);
+        tabs.add_fixture(tab);
+        let main = renderer::FrameId::MAIN;
+        let child = renderer::FrameId::new(2);
+        assert!(tabs.register_frame(
+            tab,
+            child,
+            main,
+            renderer::FrameKind::Child,
+            renderer::SandboxFlags::empty(),
+        ));
+        tabs.commit_child_frame(
+            tab,
+            child,
+            &url::Url::parse("https://child.example/").expect("url"),
+            renderer::SandboxFlags::empty(),
+            net::AddressSpace::Public,
+        );
+        tabs.detach_frames(tab);
+        let detached = tabs
+            .take_detached_frame(tab, child)
+            .expect("a main-frame mount keeps the old children until their event");
+        assert_eq!(detached.len(), 1);
+        assert_eq!(detached[0].parent, Some(main));
+        assert_eq!(detached[0].url, "https://child.example/");
+    }
+
+    #[tokio::test]
+    async fn tab_ids_are_listed_in_creation_order() {
+        let tabs = TabRegistry::new();
+        for raw in [9, 3, 27, 1, 14] {
+            tabs.add_fixture(TabId::new(raw));
+        }
+        let ids: Vec<u64> = tabs.ids().into_iter().map(TabId::get).collect();
+        assert_eq!(ids, vec![1, 3, 9, 14, 27]);
     }
 }

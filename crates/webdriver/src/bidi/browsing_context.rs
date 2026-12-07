@@ -11,8 +11,7 @@ use serde_json::{Map, Value, json};
 
 use crate::bidi::BidiState;
 use crate::bidi::protocol::{
-    BIDI_RUNTIME_JS, BidiError, BidiResult, optional_bool, optional_str, require_object,
-    require_str,
+    BidiError, BidiResult, optional_bool, optional_str, require_object, require_str, runtime_js,
 };
 use crate::navigation::{self, ReadinessError};
 use crate::session::{format_context_id, parse_context_id};
@@ -172,7 +171,7 @@ pub(crate) async fn get_tree(state: &Arc<BidiState>, params: &Value) -> BidiResu
     let root = optional_str(map, "root")?;
     let contexts = if let Some(root_id) = root {
         let (tab, frame) = resolve_context(state, root_id).await?;
-        vec![build_tree_info(&tab, frame, max_depth, 0).await?]
+        vec![build_tree_info(state, &tab, frame, max_depth, 0).await?]
     } else {
         let ids = state
             .browser
@@ -181,7 +180,7 @@ pub(crate) async fn get_tree(state: &Arc<BidiState>, params: &Value) -> BidiResu
         let mut out = Vec::with_capacity(ids.len());
         for id in ids {
             if let Ok(tab) = state.browser.tab(id) {
-                out.push(build_tree_info(&tab, FrameId::MAIN, max_depth, 0).await?);
+                out.push(build_tree_info(state, &tab, FrameId::MAIN, max_depth, 0).await?);
             }
         }
         out
@@ -190,6 +189,7 @@ pub(crate) async fn get_tree(state: &Arc<BidiState>, params: &Value) -> BidiResu
 }
 
 async fn build_tree_info(
+    state: &Arc<BidiState>,
     tab: &TabHandle,
     root: FrameId,
     max_depth: Option<usize>,
@@ -199,21 +199,22 @@ async fn build_tree_info(
         .frames()
         .await
         .map_err(|err| BidiError::unknown_error(err.to_string()))?;
-    let opener = tab.opener().await.ok().flatten();
     let tab_id = tab.id();
+    let opener = state.browser.original_opener(tab_id);
     let uc = tab.user_context().as_str();
     let Some(node) = frames.iter().find(|f| f.id == root) else {
         return Err(BidiError::no_such_frame("frame not found"));
     };
-    Ok(build_frame_json(
+    Ok(navigable_info(
         tab_id, uc, opener, node, &frames, max_depth, depth,
     ))
 }
 
-fn build_frame_json(
+// https://w3c.github.io/webdriver-bidi/#get-the-navigable-info — depth 0 is the root, which carries its parent id; max_depth None is no limit.
+pub(crate) fn navigable_info(
     tab_id: TabId,
     user_context: &str,
-    opener: Option<TabId>,
+    original_opener: Option<(TabId, FrameId)>,
     frame: &FrameInfo,
     all: &[FrameInfo],
     max_depth: Option<usize>,
@@ -226,7 +227,7 @@ fn build_frame_json(
             .iter()
             .filter(|f| f.parent == Some(frame.id))
             .map(|child| {
-                build_frame_json(tab_id, user_context, None, child, all, max_depth, depth + 1)
+                navigable_info(tab_id, user_context, None, child, all, max_depth, depth + 1)
             })
             .collect();
         Value::Array(kids)
@@ -245,10 +246,13 @@ fn build_frame_json(
         );
     }
     obj.insert("userContext".into(), json!(user_context));
+    // https://w3c.github.io/webdriver-bidi/#original-opener
     obj.insert(
         "originalOpener".into(),
-        match opener {
-            Some(op) if frame.id == FrameId::MAIN => json!(format_context_id(op, FrameId::MAIN)),
+        match original_opener {
+            Some((tab, opener_frame)) if frame.id == FrameId::MAIN => {
+                json!(format_context_id(tab, opener_frame))
+            }
             _ => Value::Null,
         },
     );
@@ -688,8 +692,9 @@ async fn resolve_element_clip(
         .get("sharedId")
         .and_then(Value::as_str)
         .ok_or_else(|| BidiError::invalid_argument("sharedId is required"))?;
+    let runtime = runtime_js();
     let script = format!(
-        "(() => {{ {BIDI_RUNTIME_JS}\n\
+        "(() => {{ {runtime}\n\
          const el = __tbBidi.st.sharedById[{}];\n\
          if (!el || typeof el.getBoundingClientRect !== 'function') return null;\n\
          const r = el.getBoundingClientRect();\n\
@@ -808,8 +813,9 @@ fn build_locate_nodes_script(
     max_node_count: Option<u64>,
     ser_opts: &Value,
 ) -> String {
+    let runtime = runtime_js();
     format!(
-        "(() => {{ {BIDI_RUNTIME_JS}\n\
+        "(() => {{ {runtime}\n\
          const contextId = {};\n\
          const locator = {};\n\
          const startNodes = {};\n\
@@ -985,4 +991,45 @@ pub(crate) async fn set_bypass_csp(state: &Arc<BidiState>, params: &Value) -> Bi
         }
     }
     Ok(json!({}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(id: u64, parent: Option<u64>, url: &str) -> FrameInfo {
+        FrameInfo {
+            id: FrameId::new(id),
+            parent: parent.map(FrameId::new),
+            url: url.to_owned(),
+            name: None,
+        }
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#get-the-navigable-info
+    #[test]
+    fn navigable_info_reports_original_opener_and_full_tree() {
+        let tab = TabId::new(7);
+        let opener = Some((TabId::new(3), FrameId::MAIN));
+        let frames = [
+            frame(0, None, "https://a.test/"),
+            frame(2, Some(0), "https://b.test/"),
+            frame(4, Some(2), "https://c.test/"),
+        ];
+        let info = navigable_info(tab, "default", opener, &frames[0], &frames, None, 0);
+        assert_eq!(info["context"], "t7");
+        assert_eq!(info["originalOpener"], "t3");
+        assert_eq!(info["parent"], Value::Null);
+        assert_eq!(info["clientWindow"], "t7");
+        let child = &info["children"][0];
+        assert_eq!(child["context"], "t7:f2");
+        assert!(child.get("parent").is_none());
+        assert_eq!(child["originalOpener"], Value::Null);
+        assert_eq!(child["children"][0]["url"], "https://c.test/");
+
+        let shallow = navigable_info(tab, "default", opener, &frames[1], &frames, Some(0), 0);
+        assert_eq!(shallow["children"], Value::Null);
+        assert_eq!(shallow["parent"], "t7");
+        assert_eq!(shallow["originalOpener"], Value::Null);
+    }
 }

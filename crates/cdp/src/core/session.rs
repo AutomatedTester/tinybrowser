@@ -2751,6 +2751,7 @@ impl Session {
                             tab,
                             user_context,
                             opener: None,
+                            original_opener: None,
                         }));
                 }
             }
