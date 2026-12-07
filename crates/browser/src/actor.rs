@@ -2714,35 +2714,8 @@ async fn coordinator_loop(
                     tab.handle_navigation(epoch, result).await;
                 }
             }
-            Wake::Renderer(Some(RendererWake::WaiterSettled(id))) => {
-                settle_waiter(&server, &mut waiters, id).await;
-            }
-            Wake::Renderer(Some(RendererWake::Events(generation, events))) => {
-                if generation == tab.mount_generation {
-                    for (frame, event) in events {
-                        let navigated = matches!(
-                            event,
-                            RendererEvent::Browser(BrowserEvent::Navigated { .. })
-                        );
-                        tab.handle_renderer_event(frame, &event).await;
-                        if navigated {
-                            resolve_frame_waiters(&mut tab, &server, &mut waiters, frame).await;
-                        }
-                    }
-                }
-            }
-            Wake::Renderer(None) => {
-                let loading = tab.waiting_for_load();
-                tab.mark_crashed().await;
-                if loading {
-                    tab.cancel_dial();
-                    tab.nav = None;
-                    tab.traversal = None;
-                    tab.navigation_failed = true;
-                    tab.record_event(TabEvent::NavigationFailed(NavigationFailure::Failed))
-                        .await;
-                }
-                fail_waiters(&mut tab, &server, &mut waiters, &TabError::RendererCrashed).await;
+            Wake::Renderer(wake) => {
+                handle_renderer_wake(&mut tab, &server, &mut waiters, wake).await;
             }
             Wake::Delivery(Some(message)) => {
                 let _result = tab.deliver_window_message(message).await;
@@ -2785,6 +2758,68 @@ fn next_waiter_deadline(waiters: &[Waiter]) -> Option<Instant> {
     waiters.iter().map(|waiter| waiter.deadline).min()
 }
 
+async fn handle_renderer_wake(
+    tab: &mut Tab,
+    server: &TabServer,
+    waiters: &mut Vec<Waiter>,
+    wake: Option<RendererWake>,
+) {
+    match wake {
+        Some(RendererWake::WaiterSettled(id)) => {
+            settle_waiter(server, waiters, id).await;
+        }
+        Some(RendererWake::Events(generation, events)) => {
+            if generation == tab.mount_generation {
+                for (frame, event) in events {
+                    let navigated = matches!(
+                        event,
+                        RendererEvent::Browser(BrowserEvent::Navigated { .. })
+                    );
+                    tab.handle_renderer_event(frame, &event).await;
+                    if navigated {
+                        resolve_frame_waiters(tab, server, waiters, frame).await;
+                    }
+                }
+            }
+        }
+        None => {
+            let loading = tab.waiting_for_load();
+            tab.mark_crashed().await;
+            if loading {
+                tab.cancel_dial();
+                tab.nav = None;
+                tab.traversal = None;
+                tab.navigation_failed = true;
+                tab.record_event(TabEvent::NavigationFailed(NavigationFailure::Failed))
+                    .await;
+            }
+            fail_waiters(tab, server, waiters, &TabError::RendererCrashed).await;
+        }
+    }
+}
+
+// https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-consoleAPICalled — drain already-queued renderer wakes before replying so TabEvents precede the command ack.
+async fn drain_renderer_events(tab: &mut Tab, server: &TabServer, waiters: &mut Vec<Waiter>) {
+    for _ in 0..EVENT_SUBSCRIBER_CAPACITY {
+        let next = match tab.events_rx.as_mut() {
+            Some(receiver) => match receiver.try_recv() {
+                Ok(wake) => Some(Some(wake)),
+                Err(mpsc::error::TryRecvError::Empty) => None,
+                Err(mpsc::error::TryRecvError::Disconnected) => Some(None),
+            },
+            None => None,
+        };
+        let Some(wake) = next else {
+            break;
+        };
+        let crashed = wake.is_none();
+        handle_renderer_wake(tab, server, waiters, wake).await;
+        if crashed {
+            break;
+        }
+    }
+}
+
 async fn handle_command(
     tab: &mut Tab,
     server: &TabServer,
@@ -2797,6 +2832,9 @@ async fn handle_command(
     } else {
         command.serve(ServeContext { tab, waiters, id }).await
     };
+    if !matches!(outcome, TabOutcome::Retained | TabOutcome::Shutdown) {
+        drain_renderer_events(tab, server, waiters).await;
+    }
     if !matches!(outcome, TabOutcome::Retained) {
         let _ack = server.reply(id, ()).await;
     }

@@ -561,24 +561,8 @@ impl Session {
                     Err((assignment, error)) => reply_result(out, id, (assignment, Err(error))),
                 }
             }
-            Some(Frame::RequestEnd { id, error: None }) => {
-                if self.responses.is_cancelled(id) {
-                    true
-                } else {
-                    let result = self.responses.finish(id, &mut self.engines);
-                    reply_result(out, id, result)
-                }
-            }
-            Some(Frame::RequestEnd {
-                id,
-                error: Some(error),
-            }) => {
-                if self.responses.is_cancelled(id) {
-                    true
-                } else {
-                    let result = self.responses.abort(id, &error, &mut self.engines);
-                    reply_result(out, id, result)
-                }
+            Some(Frame::RequestEnd { id, error }) => {
+                self.handle_request_end(out, id, error.as_deref())
             }
             Some(Frame::Notify(HostNotice::StorageEvent {
                 origin,
@@ -678,6 +662,31 @@ impl Session {
         }
     }
 
+    fn handle_request_end(
+        &mut self,
+        out: &mut impl FnMut(FromRenderer) -> bool,
+        id: RequestId,
+        error: Option<&str>,
+    ) -> bool {
+        if self.responses.is_cancelled(id) {
+            return true;
+        }
+        let result = match error {
+            None => {
+                let result = self.responses.finish(id, &mut self.engines);
+                if let Some(engine) = self.engines.get_mut(&result.0) {
+                    let generation = self.generations.get(&result.0).copied().unwrap_or(0);
+                    if !publish(result.0, generation, engine, out, true) {
+                        return false;
+                    }
+                }
+                result
+            }
+            Some(error) => self.responses.abort(id, error, &mut self.engines),
+        };
+        reply_result(out, id, result)
+    }
+
     fn handle_response_start(
         &mut self,
         out: &mut impl FnMut(FromRenderer) -> bool,
@@ -759,7 +768,13 @@ impl Session {
                 body: RendererReply { assignment, reply },
             });
         };
-        match handle_command(engine, command) {
+        let handled = handle_command(engine, command);
+        // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-consoleAPICalled — publish synchronous renderer events before the command reply so causal order holds on the FIFO wire.
+        let generation = self.generations.get(&assignment).copied().unwrap_or(0);
+        if !publish(assignment, generation, engine, out, true) {
+            return false;
+        }
+        match handled {
             Handled::Reply(reply) => out(Frame::Reply {
                 id,
                 body: RendererReply { assignment, reply },
@@ -1499,6 +1514,52 @@ mod tests {
                 encoded.len()
             );
         }
+    }
+
+    #[test]
+    fn synchronous_script_events_precede_the_command_reply() {
+        let mut session = session();
+        let assignment = RendererAssignmentId::new(1);
+        let mut setup = Vec::new();
+        let mut setup_sink = |message| {
+            setup.push(message);
+            true
+        };
+        assign(&mut session, 1, &mut setup_sink);
+        mount(
+            &mut session,
+            1,
+            assignment,
+            "https://example.test/console",
+            "<!doctype html><title>console</title>",
+            &mut setup_sink,
+        );
+        drop(setup_sink);
+        let mut out = Vec::new();
+        let mut sink = |message| {
+            out.push(message);
+            true
+        };
+        execute(
+            &mut session,
+            2,
+            assignment,
+            "console.log('press'); 'done'",
+            &mut sink,
+        );
+        drop(sink);
+        let events_index = out
+            .iter()
+            .position(|message| matches!(message, Frame::Notify(RendererNotice::Events { .. })))
+            .expect("console events published before reply");
+        let reply_index = out
+            .iter()
+            .position(|message| matches!(message, Frame::Reply { id, .. } if id.get() == 2))
+            .expect("command reply");
+        assert!(
+            events_index < reply_index,
+            "renderer events must precede the command reply: {out:?}"
+        );
     }
 
     #[test]

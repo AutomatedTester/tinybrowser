@@ -427,6 +427,9 @@ impl Session {
         self.finish_pending().await;
         let outcome = self.dispatch_text(text).await;
         if !outcome.deferred {
+            if !outcome.close {
+                self.drain_ready_events().await;
+            }
             self.events.push(outcome.reply);
         }
         self.flush_events();
@@ -474,7 +477,9 @@ impl Session {
                     Wake::Subscription(tab, session, event)
                 }
                 work = next_work(&mut self.pending) => Wake::Work(work),
-                (index, reply) = next_deferred(&mut self.deferred) => Wake::Deferred(index, reply),
+                (index, reply) = next_deferred(&mut self.deferred), if self.pending.is_none() && self.jobs.is_empty() => {
+                    Wake::Deferred(index, reply)
+                }
             };
             match wake {
                 Wake::Lifecycle(Ok(event)) => self.jobs.push_back(EventJob::Lifecycle(event)),
@@ -513,9 +518,108 @@ impl Session {
                 Wake::Work(work) => self.apply_work(work),
                 Wake::Deferred(index, reply) => {
                     drop(self.deferred.remove(index));
+                    self.drain_ready_events().await;
                     self.events.push(reply);
                 }
             }
+        }
+    }
+
+    // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-consoleAPICalled — flush queued tab and browser events before a command reply leaves the session.
+    async fn drain_ready_events(&mut self) {
+        self.drain_ready_channels();
+        self.finish_pending().await;
+    }
+
+    fn drain_ready_channels(&mut self) {
+        const MAX_DRAIN_PER_CHANNEL: usize = 256;
+        for _ in 0..MAX_DRAIN_PER_CHANNEL {
+            match self.lifecycle.try_recv() {
+                Ok(event) => self.jobs.push_back(EventJob::Lifecycle(event)),
+                Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
+                    logging::warn!(
+                        target: "cdp",
+                        "lifecycle broadcast lagged by {skipped} events; resyncing targets"
+                    );
+                    self.resync_lifecycle_tabs();
+                }
+                Err(broadcast::error::TryRecvError::Empty) => break,
+                Err(broadcast::error::TryRecvError::Closed) => {
+                    self.phase = Phase::Finished;
+                    break;
+                }
+            }
+        }
+        if let Some(mut network_rx) = self.network_rx.take() {
+            let mut closed = false;
+            for _ in 0..MAX_DRAIN_PER_CHANNEL {
+                match network_rx.try_recv() {
+                    Ok(event) => {
+                        let messages = self.handle_network_event(event);
+                        self.events.extend(messages);
+                    }
+                    Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
+                        logging::warn!(
+                            target: "cdp",
+                            "network broadcast lagged by {skipped} events"
+                        );
+                    }
+                    Err(broadcast::error::TryRecvError::Empty) => break,
+                    Err(broadcast::error::TryRecvError::Closed) => {
+                        closed = true;
+                        break;
+                    }
+                }
+            }
+            if !closed {
+                self.network_rx = Some(network_rx);
+            }
+        }
+        if let Some(mut prompt_rx) = self.prompt_rx.take() {
+            let mut closed = false;
+            for _ in 0..MAX_DRAIN_PER_CHANNEL {
+                match prompt_rx.try_recv() {
+                    Ok(event) => self.jobs.push_back(EventJob::Prompt(event)),
+                    Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
+                        logging::warn!(
+                            target: "cdp",
+                            "prompt broadcast lagged by {skipped} events"
+                        );
+                    }
+                    Err(broadcast::error::TryRecvError::Empty) => break,
+                    Err(broadcast::error::TryRecvError::Closed) => {
+                        closed = true;
+                        break;
+                    }
+                }
+            }
+            if !closed {
+                self.prompt_rx = Some(prompt_rx);
+            }
+        }
+        let mut ended = Vec::new();
+        for (index, subscription) in self.subscriptions.iter_mut().enumerate() {
+            for _ in 0..MAX_DRAIN_PER_CHANNEL {
+                match subscription.events.try_recv() {
+                    Ok(event) => {
+                        let timestamp = self.clock_origin.elapsed().as_secs_f64();
+                        self.jobs.push_back(EventJob::Tab {
+                            tab: subscription.tab.clone(),
+                            session: subscription.session.clone(),
+                            event,
+                            timestamp,
+                        });
+                    }
+                    Err(mpsc::error::TryRecvError::Empty) => break,
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        ended.push(index);
+                        break;
+                    }
+                }
+            }
+        }
+        for index in ended.into_iter().rev() {
+            self.subscriptions.remove(index);
         }
     }
 
@@ -1969,11 +2073,13 @@ impl Session {
         Ok(json!({}))
     }
 
+    // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-enable
     async fn runtime_enable(
         &mut self,
         tab: &TabHandle,
         session: Option<&str>,
     ) -> Result<Value, DispatchError> {
+        self.subscribe_tab(tab, session)?;
         let url = tab.document_url().await.unwrap_or_default();
         let mut events = Vec::new();
         self.replace_frame_contexts(&mut events, tab.id(), FrameId::MAIN, &url, session);
@@ -3514,6 +3620,7 @@ mod tests {
             persistence: ProfilePersistence::File {
                 data_home: Some(data_home.clone()),
             },
+            carrier: Arc::new(browser::EmbeddedCarrier::new()),
             ..BrowserOptions::default()
         })
         .expect("test browser");
@@ -3656,6 +3763,106 @@ mod tests {
 
         assert_eq!(flow, Flow::CloseBrowser);
         assert_eq!(reply(&mut session), json!({"id": 9, "result": {}}));
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    #[tokio::test]
+    async fn console_event_precedes_key_press_and_evaluate_replies() {
+        let (browser, data_home) = test_browser();
+        let mut session = test_session(&browser);
+        let tab = browser.handle().create_tab().await.expect("tab");
+        tab.load_html(r#"<!doctype html><input onkeypress="console.log('press')">"#)
+            .await
+            .expect("load html");
+        tab.execute_browser_script("document.querySelector('input').focus()")
+            .await
+            .expect("focus");
+        let session_id = session.mint(Target::Page(tab));
+
+        let enable = json!({
+            "id": 1,
+            "method": "Runtime.enable",
+            "params": {},
+            "sessionId": session_id,
+        });
+        session.handle(&enable.to_string()).await;
+        let _ = session.take_outbound();
+
+        let key_down = json!({
+            "id": 2,
+            "method": "Input.dispatchKeyEvent",
+            "params": {
+                "type": "keyDown",
+                "key": "Enter",
+                "code": "Enter",
+                "windowsVirtualKeyCode": 13,
+                "text": "\r",
+            },
+            "sessionId": session_id,
+        });
+        session.handle(&key_down.to_string()).await;
+        let messages = session
+            .take_outbound()
+            .into_iter()
+            .map(|text| serde_json::from_str::<Value>(&text).expect("json"))
+            .collect::<Vec<_>>();
+        let console_index = messages
+            .iter()
+            .position(|msg| {
+                msg.get("method").and_then(Value::as_str) == Some("Runtime.consoleAPICalled")
+                    && msg["params"]["args"][0]["value"] == json!("press")
+            })
+            .expect("Runtime.consoleAPICalled for key press");
+        let reply_index = messages
+            .iter()
+            .position(|msg| msg.get("id") == Some(&json!(2)))
+            .expect("Input.dispatchKeyEvent reply");
+        assert!(
+            console_index < reply_index,
+            "console event must precede Input.dispatchKeyEvent reply: {messages:?}"
+        );
+
+        let evaluate = json!({
+            "id": 3,
+            "method": "Runtime.evaluate",
+            "params": {"expression": "console.log('eval'); 42"},
+            "sessionId": session_id,
+        });
+        session.handle(&evaluate.to_string()).await;
+        let mut eval_messages = session
+            .take_outbound()
+            .into_iter()
+            .map(|text| serde_json::from_str::<Value>(&text).expect("json"))
+            .collect::<Vec<_>>();
+        while !eval_messages
+            .iter()
+            .any(|msg| msg.get("id") == Some(&json!(3)))
+        {
+            session.wait().await;
+            eval_messages.extend(
+                session
+                    .take_outbound()
+                    .into_iter()
+                    .map(|text| serde_json::from_str::<Value>(&text).expect("json")),
+            );
+        }
+        let eval_console_index = eval_messages
+            .iter()
+            .position(|msg| {
+                msg.get("method").and_then(Value::as_str) == Some("Runtime.consoleAPICalled")
+                    && msg["params"]["args"][0]["value"] == json!("eval")
+            })
+            .expect("Runtime.consoleAPICalled for evaluate");
+        let eval_reply_index = eval_messages
+            .iter()
+            .position(|msg| msg.get("id") == Some(&json!(3)))
+            .expect("Runtime.evaluate reply");
+        assert!(
+            eval_console_index < eval_reply_index,
+            "console event must precede Runtime.evaluate reply: {eval_messages:?}"
+        );
+
+        browser.close().await.expect("close");
         let _ = std::fs::remove_dir_all(data_home);
     }
 }

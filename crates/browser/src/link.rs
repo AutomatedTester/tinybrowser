@@ -467,8 +467,37 @@ async fn reader_task(
                 }
             }
         }
-        if failure.router.route(message).is_err() {
-            break;
+        // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-consoleAPICalled — deliver renderer events synchronously in reader order before the following reply wakes callers.
+        match message {
+            Frame::Notify(RendererNotice::Events {
+                assignment,
+                generation,
+                events,
+            }) => {
+                if route_events(
+                    &failure.registry,
+                    failure.renderer,
+                    assignment,
+                    generation,
+                    events,
+                )
+                .is_err()
+                {
+                    break;
+                }
+            }
+            Frame::Notify(RendererNotice::WaiterSettled { assignment, id }) => {
+                if route_waiter_settled(&failure.registry, failure.renderer, assignment, id)
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            other => {
+                if failure.router.route(other).is_err() {
+                    break;
+                }
+            }
         }
     }
     if let Some(ready_tx) = ready {
@@ -484,15 +513,12 @@ async fn service_task(mut server: BrowserServiceServer, context: ServiceContext)
                 id,
                 body: BrowserCall { assignment, call },
             } => route_service_call(&context, id, assignment, call).await,
-            ServerInput::Notify(RendererNotice::Events {
-                assignment,
-                generation,
-                events,
-            }) => route_events(&context, assignment, generation, events),
-            ServerInput::Notify(RendererNotice::WaiterSettled { assignment, id }) => {
-                route_waiter_settled(&context, assignment, id)
-            }
-            ServerInput::Notify(RendererNotice::Ready | RendererNotice::StartupFailed { .. })
+            ServerInput::Notify(
+                RendererNotice::Events { .. }
+                | RendererNotice::WaiterSettled { .. }
+                | RendererNotice::Ready
+                | RendererNotice::StartupFailed { .. },
+            )
             | ServerInput::RequestChunk
             | ServerInput::RequestEnd
             | ServerInput::Cancel { .. } => Err(RendererViolation),
@@ -505,12 +531,13 @@ async fn service_task(mut server: BrowserServiceServer, context: ServiceContext)
 }
 
 fn route_events(
-    context: &ServiceContext,
+    registry: &AssignmentRegistry,
+    renderer: RendererId,
     assignment: RendererAssignmentId,
     generation: u64,
     events: Vec<(FrameId, RendererEvent)>,
 ) -> Result<(), RendererViolation> {
-    let Some(assignment) = live_assignment(context, assignment)? else {
+    let Some(assignment) = live_assignment(registry, renderer, assignment)? else {
         return Ok(());
     };
     if assignment.publish_events(generation, events) {
@@ -521,11 +548,12 @@ fn route_events(
 }
 
 fn route_waiter_settled(
-    context: &ServiceContext,
+    registry: &AssignmentRegistry,
+    renderer: RendererId,
     assignment: RendererAssignmentId,
     id: u64,
 ) -> Result<(), RendererViolation> {
-    if let Some(assignment) = live_assignment(context, assignment)?
+    if let Some(assignment) = live_assignment(registry, renderer, assignment)?
         && assignment.publish_waiter_settled(id)
     {
         return Err(RendererViolation);
@@ -534,15 +562,15 @@ fn route_waiter_settled(
 }
 
 fn live_assignment(
-    context: &ServiceContext,
+    registry: &AssignmentRegistry,
+    renderer: RendererId,
     assignment: RendererAssignmentId,
 ) -> Result<Option<Arc<Assignment>>, RendererViolation> {
-    let Some(assignment) = context
-        .registry
+    let Some(assignment) = registry
         .resolve(assignment)
-        .filter(|assignment| assignment.hosted_by(context.renderer))
+        .filter(|assignment| assignment.hosted_by(renderer))
     else {
-        return if context.registry.was_released(assignment) {
+        return if registry.was_released(assignment) {
             Ok(None)
         } else {
             Err(RendererViolation)
