@@ -8,6 +8,7 @@ pub use ::dom::{
 mod document;
 mod engine;
 mod js;
+mod locale;
 mod messaging;
 mod remote;
 mod render;
@@ -21,6 +22,7 @@ mod window_features;
 mod worker;
 
 pub use engine::{DEFAULT_VIEWPORT, Engine, EngineGroup, decode_data_url, decode_data_url_bounded};
+pub use locale::is_structurally_valid_language_tag;
 pub use render::RgbaImage;
 
 static BUILTIN_FALLBACK_FONT: &[u8] = include_bytes!("../assets/fallback-sans.woff2");

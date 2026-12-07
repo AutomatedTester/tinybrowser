@@ -71,6 +71,7 @@ pub use renderer::{
     DomRemoteNode, DomReply, DomRequest, DomStyleSheet, FrameId, PromptKind, PromptOutcome,
     RemoteValue, ResourceLimit, ScreenshotClip, ScreenshotFormat, ScreenshotRequest, ScriptFailure,
     ScriptSource, SerializedOrigin, TabError, TimeZone, Viewport,
+    is_structurally_valid_language_tag,
 };
 pub use sandbox::RendererSandbox;
 pub use storage::{OriginStorage, StorageState};

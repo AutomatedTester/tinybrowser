@@ -5104,3 +5104,98 @@ mod local_popup_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod frame_container_tests {
+    use super::{Engine, FrameId, Mount, ResponseHead};
+    use crate::test_services::NullServices;
+    use std::sync::Arc;
+    use url::Url;
+
+    // https://html.spec.whatwg.org/multipage/document-sequences.html#nav-container
+    #[test]
+    fn a_frames_container_is_its_element_across_reordered_and_closed_frames() {
+        let mut engine = Engine::new(
+            Arc::new(NullServices::default()),
+            Arc::new(crate::js::Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+        );
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &Mount {
+                    head: ResponseHead::local(
+                        Url::parse("https://example.test/frames").expect("URL"),
+                        Some("text/html".to_owned()),
+                        None,
+                    ),
+                    tab: crate::protocol::TabState::default(),
+                    body: br#"<!doctype html><body>
+                        <div id="first"></div><div id="second"></div>
+                        <script>
+                          const early = document.createElement('iframe');
+                          early.id = 'early';
+                          document.body.appendChild(early);
+                          const late = document.createElement('iframe');
+                          late.id = 'late';
+                          document.getElementById('first').appendChild(late);
+                          document.body.prepend(late);
+                          const closed = document.createElement('iframe');
+                          closed.id = 'closed';
+                          document.getElementById('second')
+                            .attachShadow({ mode: 'closed' })
+                            .appendChild(closed);
+                        </script></body>"#
+                        .to_vec(),
+                },
+            )
+            .expect("mount");
+        let _ = engine.drain_ready();
+        assert_eq!(
+            engine
+                .eval_in(FrameId::MAIN, "document.querySelectorAll('iframe').length")
+                .expect("evaluate"),
+            "2",
+            "page script cannot see the iframe inside the closed shadow root"
+        );
+        let children = engine
+            .runtime
+            .shared
+            .lock()
+            .tree
+            .children(FrameId::MAIN)
+            .to_vec();
+        assert_eq!(children.len(), 3);
+        let mut containers: Vec<String> = children
+            .iter()
+            .map(|&frame| {
+                let source = format!("host.__tbFrameContainer({}).id", frame.get());
+                match engine
+                    .execute_remote_in(FrameId::MAIN, crate::ScriptSource::Browser(&source), None)
+                    .expect("frame container")
+                {
+                    crate::RemoteValue::String(id) => id,
+                    other => panic!("expected a container id, got {other:?}"),
+                }
+            })
+            .collect();
+        for &frame in &children {
+            let source = format!(
+                "host.__tbFrameOwner(host.__tbFrameContainer({}))",
+                frame.get()
+            );
+            match engine
+                .execute_remote_in(FrameId::MAIN, crate::ScriptSource::Browser(&source), None)
+                .expect("frame owner")
+            {
+                crate::RemoteValue::Number(owner) => {
+                    assert_eq!(owner, crate::js::js_number(frame.get()));
+                }
+                other => panic!("expected a frame id, got {other:?}"),
+            }
+        }
+        containers.sort();
+        assert_eq!(containers, ["closed", "early", "late"]);
+    }
+}

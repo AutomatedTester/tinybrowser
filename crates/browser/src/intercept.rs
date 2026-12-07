@@ -74,7 +74,6 @@ pub enum InterceptPhase {
 // https://w3c.github.io/webdriver-bidi/#type-network-UrlPattern
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UrlPattern {
-    String(String),
     Pattern {
         protocol: Option<String>,
         hostname: Option<String>,
@@ -90,7 +89,6 @@ impl UrlPattern {
     #[must_use]
     pub fn matches(&self, url: &Url) -> bool {
         match self {
-            Self::String(expected) => url_matches_string_pattern(expected, url),
             Self::Pattern {
                 protocol,
                 hostname,
@@ -98,63 +96,41 @@ impl UrlPattern {
                 pathname,
                 search,
             } => {
-                if let Some(proto) = protocol {
-                    let expected = proto.trim_end_matches(':');
-                    if !url.scheme().eq_ignore_ascii_case(expected) {
-                        return false;
-                    }
+                if let Some(proto) = protocol
+                    && url.scheme() != proto
+                {
+                    return false;
                 }
-                if let Some(host) = hostname {
-                    let actual = url.host_str().unwrap_or_default();
-                    if !actual.eq_ignore_ascii_case(host) {
-                        return false;
-                    }
+                if let Some(host) = hostname
+                    && url.host_str().unwrap_or_default() != host
+                {
+                    return false;
                 }
                 if let Some(port_pattern) = port {
-                    let actual = url
-                        .port_or_known_default()
-                        .map_or_default(|p| p.to_string());
-                    if port_pattern.is_empty() {
-                        if url.port().is_some() {
-                            return false;
-                        }
-                    } else if actual != *port_pattern {
-                        return false;
-                    }
-                }
-                if let Some(path_pattern) = pathname {
-                    let matched = if path_pattern.starts_with('/') {
-                        url.path() == path_pattern
-                    } else {
-                        url.path().trim_start_matches('/') == path_pattern
+                    let actual = match url.port() {
+                        Some(p) => Some(p.to_string()),
+                        None if url.port_or_known_default().is_some() => Some(String::new()),
+                        None => None,
                     };
-                    if !matched {
+                    if actual.as_deref() != Some(port_pattern.as_str()) {
                         return false;
                     }
                 }
-                if let Some(search_pattern) = search {
-                    let expected = search_pattern.strip_prefix('?').unwrap_or(search_pattern);
-                    let actual = url.query().unwrap_or_default();
-                    if actual != expected {
-                        return false;
-                    }
+                if let Some(path_pattern) = pathname
+                    && url.path() != path_pattern
+                {
+                    return false;
+                }
+                if let Some(search_pattern) = search
+                    && url.query().unwrap_or_default() != search_pattern
+                {
+                    return false;
                 }
                 true
             }
             Self::Wildcard(pattern) => wildcard_matches(pattern, url.as_str()),
         }
     }
-}
-
-fn url_matches_string_pattern(pattern: &str, url: &Url) -> bool {
-    let mut normalized = url.clone();
-    normalized.set_fragment(None);
-    if let Ok(parsed) = Url::parse(pattern) {
-        let mut expected = parsed;
-        expected.set_fragment(None);
-        return normalized == expected;
-    }
-    wildcard_matches(pattern, normalized.as_str())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -959,6 +935,33 @@ mod tests {
             headers: Vec::new(),
             resource_type: "Fetch".to_owned(),
         }
+    }
+
+    #[test]
+    fn empty_port_pattern_matches_only_the_default_port() {
+        let any_default = UrlPattern::Pattern {
+            protocol: None,
+            hostname: None,
+            port: Some(String::new()),
+            pathname: None,
+            search: None,
+        };
+        assert!(any_default.matches(&Url::parse("https://example.test:443/").expect("url")));
+        assert!(!any_default.matches(&Url::parse("https://example.test:8443/").expect("url")));
+        assert!(!any_default.matches(&Url::parse("foo://example.test/").expect("url")));
+    }
+
+    #[test]
+    fn an_explicit_port_pattern_matches_only_that_port() {
+        let port_80 = UrlPattern::Pattern {
+            protocol: None,
+            hostname: Some("example.test".to_owned()),
+            port: Some("80".to_owned()),
+            pathname: None,
+            search: None,
+        };
+        assert!(port_80.matches(&Url::parse("https://example.test:80/").expect("url")));
+        assert!(!port_80.matches(&Url::parse("https://example.test:443/").expect("url")));
     }
 
     #[tokio::test]

@@ -754,44 +754,33 @@ async fn switch_to_frame(sessions: &Mutex<Sessions>, session: &str, body: &str) 
              if(el===null)return -1;\
              const tag=el.tagName?el.tagName.toUpperCase():'';\
              if(tag!=='IFRAME'&&tag!=='FRAME')return -2;\
-             const frames=Array.from(document.querySelectorAll('iframe,frame'));\
-             return frames.indexOf(el);\
+             return host.__tbFrameOwner(el);\
              }})()"
         );
-        let idx = match exec_in_frame(&snapshot, &script).await {
+        match exec_in_frame(&snapshot, &script).await {
             Ok(RemoteValue::Number(n)) => {
                 #[expect(
                     clippy::cast_possible_truncation,
-                    reason = "frame index is a small non-negative integer or sentinel -1/-2"
+                    reason = "frame index is a small non-negative integer or sentinel -1/-2/-3"
                 )]
                 let i = n as i64;
-                if i == -1 {
-                    return error(404, "no such element", "element not found");
+                match i {
+                    -1 => return error(404, "no such element", "element not found"),
+                    -2 => return error(400, "no such frame", "element is not a frame"),
+                    -3 => {
+                        return error(
+                            400,
+                            "no such frame",
+                            "frame element has no browsing context",
+                        );
+                    }
+                    i if i < 0 => {
+                        return error(400, "no such frame", "failed to locate frame element");
+                    }
+                    i => FrameId::new(u64::try_from(i).unwrap_or(u64::MAX)),
                 }
-                if i < 0 {
-                    return error(400, "no such frame", "element is not a frame");
-                }
-                usize::try_from(i).unwrap_or(usize::MAX)
             }
             _ => return error(400, "no such frame", "failed to locate frame element"),
-        };
-        let Ok(frames) = snapshot.tab.frames().await else {
-            return error(500, "unknown error", "failed to inspect frames");
-        };
-        let children: Vec<FrameId> = frames
-            .into_iter()
-            .filter(|f| f.parent == Some(snapshot.frame))
-            .map(|f| f.id)
-            .collect();
-        match children.get(idx) {
-            Some(frame) => *frame,
-            None => {
-                return error(
-                    400,
-                    "no such frame",
-                    "frame element has no browsing context",
-                );
-            }
         }
     } else {
         return error(

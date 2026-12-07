@@ -88,25 +88,218 @@ pub(crate) async fn add_intercept(state: &Arc<BidiState>, params: &Value) -> Bid
     Ok(json!({ "intercept": id.to_string() }))
 }
 
-fn parse_url_pattern(val: &Value) -> Result<UrlPattern, BidiError> {
-    let obj = require_object(val, "urlPattern")?;
-    let typ = require_str(obj, "type")?;
-    match typ {
-        "string" => {
-            let pattern = require_str(obj, "pattern")?;
-            Ok(UrlPattern::String(pattern.to_owned()))
+// https://w3c.github.io/webdriver-bidi/#unescape-url-pattern
+fn unescape_url_pattern(pattern: &str) -> Result<String, BidiError> {
+    let mut result = String::with_capacity(pattern.len());
+    let mut escaped = false;
+    for c in pattern.chars() {
+        if !escaped {
+            if matches!(c, '(' | ')' | '*' | '{' | '}') {
+                return Err(BidiError::invalid_argument(format!(
+                    "unescaped {c:?} in URL pattern"
+                )));
+            }
+            if c == '\\' {
+                escaped = true;
+                continue;
+            }
         }
-        "pattern" => Ok(UrlPattern::Pattern {
-            protocol: optional_str(obj, "protocol")?.map(str::to_owned),
-            hostname: optional_str(obj, "hostname")?.map(str::to_owned),
-            port: optional_str(obj, "port")?.map(str::to_owned),
-            pathname: optional_str(obj, "pathname")?.map(str::to_owned),
-            search: optional_str(obj, "search")?.map(str::to_owned),
-        }),
+        result.push(c);
+        escaped = false;
+    }
+    Ok(result)
+}
+
+fn is_special_scheme(scheme: &str) -> bool {
+    matches!(scheme, "ftp" | "file" | "http" | "https" | "ws" | "wss")
+}
+
+fn push_pattern_protocol(
+    obj: &serde_json::Map<String, Value>,
+    url: &mut String,
+) -> Result<(), BidiError> {
+    let Some(raw) = optional_str(obj, "protocol")? else {
+        url.push_str("http");
+        return Ok(());
+    };
+    if raw.is_empty() {
+        return Err(BidiError::invalid_argument("protocol must not be empty"));
+    }
+    let protocol = unescape_url_pattern(raw)?;
+    if !protocol
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    {
+        return Err(BidiError::invalid_argument(format!(
+            "invalid protocol: {raw}"
+        )));
+    }
+    url.push_str(&protocol);
+    Ok(())
+}
+
+fn push_pattern_hostname(
+    obj: &serde_json::Map<String, Value>,
+    scheme: &str,
+    url: &mut String,
+) -> Result<(), BidiError> {
+    let Some(raw) = optional_str(obj, "hostname")? else {
+        if scheme != "file" {
+            url.push_str("placeholder");
+        }
+        return Ok(());
+    };
+    if raw.is_empty() {
+        return Err(BidiError::invalid_argument("hostname must not be empty"));
+    }
+    if scheme == "file" {
+        return Err(BidiError::invalid_argument(
+            "hostname is not allowed for file URLs",
+        ));
+    }
+    let hostname = unescape_url_pattern(raw)?;
+    let mut inside_brackets = false;
+    for c in hostname.chars() {
+        if matches!(c, '/' | '?' | '#') || (!inside_brackets && c == ':') {
+            return Err(BidiError::invalid_argument(format!(
+                "invalid hostname: {raw}"
+            )));
+        }
+        if c == '[' {
+            inside_brackets = true;
+        } else if c == ']' {
+            inside_brackets = false;
+        }
+    }
+    url.push_str(&hostname);
+    Ok(())
+}
+
+fn push_pattern_port(
+    obj: &serde_json::Map<String, Value>,
+    url: &mut String,
+) -> Result<Option<u16>, BidiError> {
+    let Some(raw) = optional_str(obj, "port")? else {
+        return Ok(None);
+    };
+    if raw.is_empty() {
+        return Err(BidiError::invalid_argument("port must not be empty"));
+    }
+    let port = unescape_url_pattern(raw)?;
+    url.push(':');
+    if !port.chars().all(|c| c.is_ascii_digit()) {
+        return Err(BidiError::invalid_argument(format!("invalid port: {raw}")));
+    }
+    let number = port
+        .parse::<u16>()
+        .map_err(|_| BidiError::invalid_argument(format!("invalid port: {raw}")))?;
+    url.push_str(&port);
+    Ok(Some(number))
+}
+
+fn push_pattern_pathname(
+    obj: &serde_json::Map<String, Value>,
+    url: &mut String,
+) -> Result<(), BidiError> {
+    let Some(raw) = optional_str(obj, "pathname")? else {
+        return Ok(());
+    };
+    let pathname = unescape_url_pattern(raw)?;
+    if !pathname.starts_with('/') {
+        url.push('/');
+    }
+    if pathname.contains(['?', '#']) {
+        return Err(BidiError::invalid_argument(format!(
+            "invalid pathname: {raw}"
+        )));
+    }
+    url.push_str(&pathname);
+    Ok(())
+}
+
+fn push_pattern_search(
+    obj: &serde_json::Map<String, Value>,
+    url: &mut String,
+) -> Result<(), BidiError> {
+    let Some(raw) = optional_str(obj, "search")? else {
+        return Ok(());
+    };
+    let search = unescape_url_pattern(raw)?;
+    if !search.starts_with('?') {
+        url.push('?');
+    }
+    if search.contains('#') {
+        return Err(BidiError::invalid_argument(format!(
+            "invalid search: {raw}"
+        )));
+    }
+    url.push_str(&search);
+    Ok(())
+}
+
+// https://w3c.github.io/webdriver-bidi/#parse-url-pattern
+fn pattern_url(
+    typ: &str,
+    obj: &serde_json::Map<String, Value>,
+) -> Result<(String, Option<u16>), BidiError> {
+    match typ {
+        "string" => Ok((unescape_url_pattern(require_str(obj, "pattern")?)?, None)),
+        "pattern" => {
+            let mut url = String::new();
+            push_pattern_protocol(obj, &mut url)?;
+            let scheme = url.to_ascii_lowercase();
+            url.push(':');
+            if is_special_scheme(&scheme) {
+                url.push_str("//");
+            }
+            push_pattern_hostname(obj, &scheme, &mut url)?;
+            let port = push_pattern_port(obj, &mut url)?;
+            push_pattern_pathname(obj, &mut url)?;
+            push_pattern_search(obj, &mut url)?;
+            Ok((url, port))
+        }
         other => Err(BidiError::invalid_argument(format!(
             "invalid urlPattern type: {other}"
         ))),
     }
+}
+
+// https://w3c.github.io/webdriver-bidi/#parse-url-pattern
+fn parse_url_pattern(val: &Value) -> Result<UrlPattern, BidiError> {
+    let obj = require_object(val, "urlPattern")?;
+    let typ = require_str(obj, "type")?;
+    let (pattern_url, pattern_port) = pattern_url(typ, obj)?;
+    let url = url::Url::parse(&pattern_url)
+        .map_err(|e| BidiError::invalid_argument(format!("invalid URL pattern: {e}")))?;
+    let has = |key: &str| typ == "string" || obj.contains_key(key);
+    // https://w3c.github.io/webdriver-bidi/#parse-url-pattern — the current step maps an omitted-protocol default port to "", which makes port "80" match any special scheme's default; keep the literal port instead.
+    let has_protocol = typ == "string" || obj.contains_key("protocol");
+    let port = if has("port") {
+        match url.port() {
+            Some(port) => Some(port.to_string()),
+            None if url.port_or_known_default().is_some() => {
+                if has_protocol {
+                    Some(String::new())
+                } else {
+                    pattern_port.map(|port| port.to_string())
+                }
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
+    Ok(UrlPattern::Pattern {
+        protocol: has("protocol").then(|| url.scheme().to_owned()),
+        hostname: if has("hostname") {
+            url.host_str().map(str::to_owned)
+        } else {
+            None
+        },
+        port,
+        pathname: (has("pathname") && !url.path().is_empty()).then(|| url.path().to_owned()),
+        search: has("search").then(|| url.query().unwrap_or_default().to_owned()),
+    })
 }
 
 // https://w3c.github.io/webdriver-bidi/#command-network-removeIntercept
@@ -778,4 +971,96 @@ pub(crate) async fn get_data(state: &Arc<BidiState>, params: &Value) -> BidiResu
     }
     drop(collectors);
     Ok(encode_network_bytes(&bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(val: &Value) -> Result<UrlPattern, BidiError> {
+        parse_url_pattern(val)
+    }
+
+    fn pattern(
+        protocol: Option<&str>,
+        hostname: Option<&str>,
+        port: Option<&str>,
+        pathname: Option<&str>,
+        search: Option<&str>,
+    ) -> UrlPattern {
+        UrlPattern::Pattern {
+            protocol: protocol.map(str::to_owned),
+            hostname: hostname.map(str::to_owned),
+            port: port.map(str::to_owned),
+            pathname: pathname.map(str::to_owned),
+            search: search.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn string_pattern_parses_every_component() {
+        assert_eq!(
+            parse(&json!({"type": "string", "pattern": "HTTPS://Example.com:443/a?b#c"})).ok(),
+            Some(pattern(
+                Some("https"),
+                Some("example.com"),
+                Some(""),
+                Some("/a"),
+                Some("b")
+            ))
+        );
+    }
+
+    #[test]
+    fn pattern_keeps_only_given_components() {
+        assert_eq!(
+            parse(&json!({"type": "pattern", "hostname": "example.com", "port": "8080"})).ok(),
+            Some(pattern(None, Some("example.com"), Some("8080"), None, None))
+        );
+        assert_eq!(
+            parse(&json!({"type": "pattern", "protocol": "file", "pathname": "x"})).ok(),
+            Some(pattern(Some("file"), None, None, Some("/x"), None))
+        );
+        assert_eq!(
+            parse(&json!({"type": "pattern", "pathname": "\\*"})).ok(),
+            Some(pattern(None, None, None, Some("/*"), None))
+        );
+    }
+
+    #[test]
+    fn an_omitted_protocol_keeps_the_literal_port() {
+        assert_eq!(
+            parse(&json!({"type": "pattern", "port": "80"})).ok(),
+            Some(pattern(None, None, Some("80"), None, None))
+        );
+        assert_eq!(
+            parse(&json!({"type": "pattern", "protocol": "http", "port": "80"})).ok(),
+            Some(pattern(Some("http"), None, Some(""), None, None))
+        );
+        assert_eq!(
+            parse(&json!({"type": "pattern", "protocol": "https", "port": "443"})).ok(),
+            Some(pattern(Some("https"), None, Some(""), None, None))
+        );
+    }
+
+    #[test]
+    fn invalid_patterns_are_rejected() {
+        for val in [
+            json!({"type": "string", "pattern": "foo"}),
+            json!({"type": "string", "pattern": "*"}),
+            json!({"type": "string", "pattern": "https://example.com:port/"}),
+            json!({"type": "pattern", "protocol": ""}),
+            json!({"type": "pattern", "protocol": "http:"}),
+            json!({"type": "pattern", "protocol": "file", "hostname": "example.com"}),
+            json!({"type": "pattern", "hostname": "abc:com"}),
+            json!({"type": "pattern", "hostname": "{"}),
+            json!({"type": "pattern", "port": "65536"}),
+            json!({"type": "pattern", "port": "-1"}),
+            json!({"type": "pattern", "pathname": "path?"}),
+            json!({"type": "pattern", "search": "search#"}),
+        ] {
+            assert!(parse(&val).is_err(), "{val} should be rejected");
+        }
+        assert!(parse(&json!({"type": "pattern", "hostname": "[::1]"})).is_ok());
+    }
 }
