@@ -382,6 +382,12 @@ fn new_navigation_id() -> String {
     crate::session::random_id().unwrap_or_else(|_| "nav-1".to_owned())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TabAttach {
+    Created,
+    Existing,
+}
+
 pub(crate) struct BidiState {
     pub(crate) sessions: Arc<Mutex<Sessions>>,
     pub(crate) browser: BrowserHandle,
@@ -474,7 +480,7 @@ impl BidiState {
         }
     }
 
-    pub(crate) fn attach_tab(self: &Arc<Self>, tab_id: TabId) {
+    pub(crate) fn attach_tab(self: &Arc<Self>, tab_id: TabId, attach: TabAttach) {
         {
             let attached = lock(&self.attached_tabs);
             if attached.contains_key(&tab_id) {
@@ -500,6 +506,9 @@ impl BidiState {
         lock(&self.attaching_tabs).remove(&tab_id);
         let state = Arc::clone(self);
         lock(&self.pending_tasks).push(Box::pin(async move {
+            if attach == TabAttach::Existing {
+                realm::register_existing(&state, &tab).await;
+            }
             forward_tab_events(&state, tab_id, tab, rx, cancel_rx).await;
             lock(&state.attached_tabs).remove(&tab_id);
         }));
@@ -508,7 +517,7 @@ impl BidiState {
     pub(crate) fn attach_all_existing_tabs(self: &Arc<Self>) {
         if let Ok(ids) = self.browser.tabs() {
             for id in ids {
-                self.attach_tab(id);
+                self.attach_tab(id, TabAttach::Existing);
             }
         }
     }
@@ -558,7 +567,7 @@ fn lifecycle_task(
                     user_context,
                     opener,
                 } => {
-                    state.attach_tab(tab);
+                    state.attach_tab(tab, TabAttach::Created);
                     let info = json!({
                         "context": format_context_id(tab, FrameId::MAIN),
                         "url": "about:blank",
