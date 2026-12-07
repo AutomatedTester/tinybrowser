@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use renderer::{
     BrowsingContextHost, DialCancellation, DialCompletion, DialRequest, Engine, EngineGroup,
-    FrameId, MAX_RESPONSE_BODY_BYTES, MessagingHost, NetworkHost, Stop, StorageChange,
+    EntryId, FrameId, MAX_RESPONSE_BODY_BYTES, MessagingHost, NetworkHost, Stop, StorageChange,
     StorageError, StorageHost, StorageKind, TURN_SCRIPT_BUDGET, TabError,
 };
 use tokio::sync::Notify;
@@ -1039,11 +1039,7 @@ fn handle_command(engine: &mut Engine, command: Command) -> Handled {
             frame,
             source,
             timeout_ms,
-        } => {
-            let timeout = timeout_ms.map(Duration::from_millis);
-            let value = engine.execute_remote_in(frame, source.as_ref(), timeout);
-            Handled::Reply(Reply::Value(value))
-        }
+        } => execute_script(engine, frame, &source, timeout_ms),
         Command::Evaluate { frame, source } => {
             Handled::Reply(Reply::Text(engine.eval_in(frame, &source)))
         }
@@ -1118,14 +1114,7 @@ fn handle_command(engine: &mut Engine, command: Command) -> Handled {
             history,
             same_document,
             reload,
-        } => Handled::Reply(Reply::Unit(engine.traverse_frame_history(
-            frame,
-            entry,
-            &url,
-            &history,
-            same_document,
-            reload,
-        ))),
+        } => traverse_frame(engine, frame, entry, &url, &history, same_document, reload),
         Command::HistoryEvicted { entries } => {
             engine.evict_history_entries(&entries);
             Handled::Reply(Reply::Unit(Ok(())))
@@ -1137,6 +1126,39 @@ fn handle_command(engine: &mut Engine, command: Command) -> Handled {
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#stop-document-loading
         Command::StopLoading { frame } => Handled::Reply(Reply::Unit(engine.stop_loading(frame))),
     }
+}
+
+fn execute_script(
+    engine: &mut Engine,
+    frame: FrameId,
+    source: &renderer::ScriptSource,
+    timeout_ms: Option<u64>,
+) -> Handled {
+    let timeout = timeout_ms.map(Duration::from_millis);
+    Handled::Reply(Reply::Value(engine.execute_remote_in(
+        frame,
+        source.as_ref(),
+        timeout,
+    )))
+}
+
+fn traverse_frame(
+    engine: &mut Engine,
+    frame: FrameId,
+    entry: EntryId,
+    url: &str,
+    history: &renderer::HistorySnapshot,
+    same_document: bool,
+    reload: bool,
+) -> Handled {
+    Handled::Reply(Reply::Unit(engine.traverse_frame_history(
+        frame,
+        entry,
+        url,
+        history,
+        same_document,
+        reload,
+    )))
 }
 
 fn screenshot(
@@ -1254,14 +1276,14 @@ fn publish(
         let Ok(events) = engine.take_renderer_events() else {
             return false;
         };
-        if !events.is_empty()
-            && !out(Frame::Notify(RendererNotice::Events {
+        for events in crate::wire::event_batches(events) {
+            if !out(Frame::Notify(RendererNotice::Events {
                 assignment,
                 generation,
                 events,
-            }))
-        {
-            return false;
+            })) {
+                return false;
+            }
         }
     }
     for id in settled {
@@ -1430,6 +1452,53 @@ mod tests {
         execute(&mut session, 2, assignment, "document.title", &mut sink);
         drop(sink);
         assert_string_reply(&out, 2, "stepped");
+    }
+
+    #[test]
+    fn a_console_flood_publishes_bounded_event_frames() {
+        let mut session = session();
+        let assignment = RendererAssignmentId::new(1);
+        let mut out = Vec::new();
+        let mut sink = |message| {
+            out.push(message);
+            true
+        };
+        assign(&mut session, 1, &mut sink);
+        mount(
+            &mut session,
+            1,
+            assignment,
+            "https://example.test/flood",
+            "<!doctype html><script>for (let i = 0; i < 200; i++) console.log('x'.repeat(100000));</script>",
+            &mut sink,
+        );
+        pump_until_idle(&mut session, &mut sink);
+        drop(sink);
+        let frames = out
+            .iter()
+            .filter_map(|message| match message {
+                Frame::Notify(RendererNotice::Events { events, .. }) => Some(events.len()),
+                Frame::Call { .. }
+                | Frame::Reply { .. }
+                | Frame::Notify(_)
+                | Frame::RequestChunk { .. }
+                | Frame::RequestEnd { .. }
+                | Frame::ResponseChunk { .. }
+                | Frame::Cancel { .. } => None,
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            frames.len() > 1,
+            "a 20 MB console flood must split across control frames, got {frames:?}"
+        );
+        for message in &out {
+            let encoded = postcard::to_allocvec(message).expect("encoded frame");
+            assert!(
+                encoded.len() <= crate::wire::MAX_CONTROL_BYTES,
+                "a published control frame encodes to {} bytes",
+                encoded.len()
+            );
+        }
     }
 
     #[test]

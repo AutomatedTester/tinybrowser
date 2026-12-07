@@ -3,15 +3,13 @@ use std::io;
 #[cfg(not(target_family = "wasm"))]
 use std::io::{Read, Write};
 
-use crate::wire::MAX_BODY_CHUNK_BYTES;
+use crate::wire::{MAX_BODY_CHUNK_BYTES, MAX_CONTROL_BYTES};
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const PROTOCOL_VERSION: u8 = 28;
+pub const PROTOCOL_VERSION: u8 = 29;
 
 pub const HEADER_BYTES: usize = 16;
-
-pub const MAX_CONTROL_BYTES: usize = 16 * 1024 * 1024;
 
 const KIND_CONTROL: u8 = 0;
 const KIND_REQUEST_CHUNK: u8 = 1;
