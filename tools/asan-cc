@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# https://doc.rust-lang.org/cargo/reference/environment-variables.html#environment-variables-cargo-sets-for-build-scripts
+if [[ "${CARGO_CFG_SANITIZE:-}" == *address* ]]; then
+  exec cc -fsanitize=address -fno-omit-frame-pointer "$@"
+fi
+exec cc "$@"

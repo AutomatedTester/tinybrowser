@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Workspace checks: WebIDL freshness, comments, clippy, JS syntax + oxlint,
-# Python stack, and optional Valgrind.
+# Python stack, AddressSanitizer, and optional Valgrind.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
 usage() {
-  echo "usage: tools/check [clippy|lint|build|valgrind [crate...]]" >&2
+  echo "usage: tools/check [clippy|lint|build|asan [crate...]|valgrind [crate...]]" >&2
   exit 2
 }
 
@@ -96,9 +96,30 @@ run_py() {
   uvx "$TY_PIN" check --project tools/wpt tools/wpt/cli.py tools/wpt/regression_issue.py tools/wpt/results.py tools/wpt/wpt_profile.py tools/wpt/tinybrowser_wpt.py
 }
 
+# https://doc.rust-lang.org/beta/unstable-book/compiler-flags/sanitizer.html
+asan_test() {
+  local leaks="$1"
+  shift
+  run_tool env \
+    RUSTFLAGS="-Zsanitizer=address -Cforce-frame-pointers=yes" \
+    CC_x86_64_unknown_linux_gnu="$ROOT/tools/asan-cc" \
+    ASAN_OPTIONS="detect_leaks=$leaks:detect_stack_use_after_return=1:check_initialization_order=1:strict_init_order=1:strict_string_checks=1:detect_invalid_pointer_pairs=1:abort_on_error=1:halt_on_error=1:allow_addr2line=1" \
+    LSAN_OPTIONS="suppressions=$ROOT/tools/lsan.supp:print_suppressions=0:use_unaligned=1" \
+    cargo test --target x86_64-unknown-linux-gnu --no-fail-fast "$@"
+}
+
+# https://github.com/google/sanitizers/wiki/AddressSanitizerLeakSanitizer
+asan_workspace() {
+  local status=0
+  asan_test 1 --workspace --exclude tinybrowser --lib --bins --tests || status=1
+  asan_test 1 -p tinybrowser --lib --bins || status=1
+  asan_test 0 -p tinybrowser --test browser || status=1
+  return "$status"
+}
+
 valgrind_test() {
   nix develop --command env \
-    CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="valgrind --error-exitcode=1 --track-origins=yes" \
+    CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="valgrind --error-exitcode=1 --track-origins=yes --leak-check=full --show-leak-kinds=definite,indirect --errors-for-leak-kinds=definite,indirect" \
     cargo test --target x86_64-unknown-linux-gnu "$@"
 }
 
@@ -232,6 +253,15 @@ case "${1:-clippy}" in
     ;;
   build)
     run_build
+    ;;
+  asan)
+    shift
+    if [ "$#" -eq 0 ]; then
+      asan_workspace
+    else
+      mapfile -t args < <(crate_args "$@")
+      asan_test 1 "${args[@]}" --lib --bins --tests
+    fi
     ;;
   valgrind)
     shift

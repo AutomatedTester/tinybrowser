@@ -249,8 +249,7 @@ mod tests {
 
     #[test]
     fn sandbox_blocks_child_process_creation_in_child() {
-        const CHILD_ENV: &str = "TINYBROWSER_WINDOWS_SANDBOX_TEST_CHILD";
-        if std::env::var_os(CHILD_ENV).is_some() {
+        if super::super::in_test_child() {
             let _font_dirs = renderer::preload_system_fonts();
             engage().expect("windows sandbox engage");
             assert!(
@@ -272,21 +271,16 @@ mod tests {
             );
             return;
         }
-        let mut child = std::process::Command::new(std::env::current_exe().expect("test exe"))
-            .arg("--exact")
-            .arg("child::sandbox::windows::tests::sandbox_blocks_child_process_creation_in_child")
-            .env(CHILD_ENV, "1")
-            .spawn()
-            .expect("spawn sandbox child");
-        let _job = ProcessJob::assign(
-            child.as_raw_handle(),
-            crate::sandbox::RendererSandbox::Enabled,
-        )
-        .expect("assign child to parent job");
-        let status = child.wait().expect("wait sandbox child");
-        assert!(
-            status.success(),
-            "windows sandbox child test failed: {status}"
+        super::super::run_in_test_child(
+            module_path!(),
+            "sandbox_blocks_child_process_creation_in_child",
+            |child| {
+                ProcessJob::assign(
+                    child.as_raw_handle(),
+                    crate::sandbox::RendererSandbox::Enabled,
+                )
+                .expect("assign child to parent job")
+            },
         );
     }
 }

@@ -236,8 +236,12 @@ fn a_wedged_renderer_is_interrupted_and_the_tab_recovers() {
     );
     let address = server.address();
 
+    let request_timeout = Duration::from_secs(2);
     let mut fixture = Fixture::new("tinybrowser-renderer-timeout");
-    fixture.spawn_daemon_with_env("TINYBROWSER_RENDERER_REQUEST_TIMEOUT_MS", "500");
+    fixture.spawn_daemon_with_env(
+        "TINYBROWSER_RENDERER_REQUEST_TIMEOUT_MS",
+        &request_timeout.as_millis().to_string(),
+    );
     let _ = fixture.wait_json();
     let mut client = fixture.connect();
     let target = create(&mut client);
@@ -255,12 +259,12 @@ fn a_wedged_renderer_is_interrupted_and_the_tab_recovers() {
     let blocked = eval(&mut client, &target, "(() => { while(true){} })()");
     assert!(blocked.is_err(), "wedged eval must fail: {blocked:?}");
     assert!(
-        started.elapsed() >= Duration::from_millis(400),
+        started.elapsed() + Duration::from_millis(100) >= request_timeout,
         "eval returned before the request deadline: {:?}",
         started.elapsed()
     );
     assert!(
-        started.elapsed() < Duration::from_secs(5),
+        started.elapsed() < request_timeout + Duration::from_secs(3),
         "wedged eval did not time out: {:?}",
         started.elapsed()
     );

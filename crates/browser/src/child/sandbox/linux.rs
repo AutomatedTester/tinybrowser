@@ -394,8 +394,7 @@ mod tests {
 
     #[test]
     fn sandbox_blocks_filesystem_network_and_exec_in_child() {
-        const CHILD_ENV: &str = "TINYBROWSER_SANDBOX_TEST_CHILD";
-        if std::env::var_os(CHILD_ENV).is_some() {
+        if super::super::in_test_child() {
             let font_dirs = renderer::preload_system_fonts();
             let had_fonts = renderer::Fonts::default().has_families();
             engage(&font_dirs).expect("sandbox engage");
@@ -437,14 +436,10 @@ mod tests {
             assert_eq!(exec_err.kind(), io::ErrorKind::PermissionDenied);
             return;
         }
-        let status = std::process::Command::new(std::env::current_exe().expect("test exe"))
-            .arg("--exact")
-            .arg(
-                "child::sandbox::linux::tests::sandbox_blocks_filesystem_network_and_exec_in_child",
-            )
-            .env(CHILD_ENV, "1")
-            .status()
-            .expect("spawn sandbox child");
-        assert!(status.success(), "sandbox child test failed: {status}");
+        super::super::run_in_test_child(
+            module_path!(),
+            "sandbox_blocks_filesystem_network_and_exec_in_child",
+            |_| (),
+        );
     }
 }

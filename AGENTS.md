@@ -9,7 +9,7 @@ Maximize web spec conformance per byte.
 - Breaking changes, churn, and rewrites are always welcome. When code fights you, zoom out and fix the architectural design. Do not work or patch around it.
 - Simplicity is not brevity. A naive short version that skips edge cases is simplistic, not simple. Write the obvious version, even when it takes more lines, and never drop a spec branch or an error path to keep a change small.
 - No lint silencing. Fix the underlying design flaw instead of suppressing compiler or lint diagnostics.
-- Handwritten `unsafe` is prohibited unless runtime safety is proven (`// SAFETY:` invariant, Miri and valgrind checks via `tools/check`) and no safe alternative is as simple, clear, or fast.
+- Handwritten `unsafe` is prohibited unless runtime safety is proven (`// SAFETY:` invariant, `tools/check asan` in CI and `tools/check valgrind` locally) and no safe alternative is as simple, clear, or fast.
 - Let upstream bugs fail honestly. Never build tinybrowser workarounds for upstream engine bugs; track gaps as GitHub issues.
 - Keep feedback loop fast. Cargo tests cover tinybrowser internals only (`cargo test --workspace`); never test web-platform spec conformance in cargo tests. Run the smallest slice that answers the question (single files or directories, never full suites). Never run long or whole-suite test runs without explicit approval.
 - A WPT timeout is a failure. The harness budget (`tools/wpt/timeouts.py`) is the speed standard, so a test that cannot finish inside it is too slow and is a work item. Profile and fix the slow path; never raise a budget, pass `--skip-timeout`, or exclude a directory to hide a hang.
