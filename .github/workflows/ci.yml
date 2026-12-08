@@ -11,7 +11,7 @@ on:
       harness-chunks:
         description: In-process chunk jobs; each runs 12 shards on 3 harness processes.
         type: string
-        default: "5"
+        default: "6"
       webdriver-chunks:
         description: WebDriver chunk jobs; harness + webdriver must total <= 20.
         type: string
@@ -35,9 +35,10 @@ concurrency:
 
 env:
   CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
   CARGO_PROFILE_WPT_DEBUG: "line-tables-only"
   OPENSSL_NO_VENDOR: "1"
-  WPT_HARNESS_CHUNKS: ${{ inputs.harness-chunks || '5' }}
+  WPT_HARNESS_CHUNKS: ${{ inputs.harness-chunks || '6' }}
   WPT_WEBDRIVER_CHUNKS: ${{ inputs.webdriver-chunks || '4' }}
   WPT_SHARDS_PER_CHUNK: "12"
   WPT_TEST_TYPES: ${{ inputs.test-types || 'testharness crashtest reftest wdspec' }}
@@ -158,7 +159,8 @@ jobs:
       - name: Lint gate
         run: tools/check lint
 
-  check:
+  check-build:
+    name: build gate
     needs: [changes]
     if: ${{ github.event.action != 'labeled' && needs.changes.outputs.engine == 'true' }}
     runs-on: ubuntu-24.04
@@ -169,24 +171,43 @@ jobs:
         with:
           apt: libssl-dev pkg-config
           components: rust-src clippy rustfmt
-          targets: wasm32-wasip2
-          submodules: wpt
-      - uses: astral-sh/setup-uv@v10.3.3
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: npm
-          cache-dependency-path: tools/playwright/package-lock.json
       - name: Build gate
         env:
           SCCACHE_GHA_ENABLED: "true"
           RUSTC_WRAPPER: "sccache"
         run: tools/check build
+
+  check-tests:
+    name: workspace tests
+    needs: [changes]
+    if: ${{ github.event.action != 'labeled' && needs.changes.outputs.engine == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/build-env
+        with:
+          apt: libssl-dev pkg-config
+          components: rust-src
+          submodules: wpt
       - name: Tests
         env:
           SCCACHE_GHA_ENABLED: "true"
           RUSTC_WRAPPER: "sccache"
         run: cargo test --workspace
+
+  check-cross:
+    name: wasm & android
+    needs: [changes]
+    if: ${{ github.event.action != 'labeled' && needs.changes.outputs.engine == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/build-env
+        with:
+          apt: libssl-dev pkg-config
+          targets: wasm32-wasip2
       - name: Wasm component
         env:
           SCCACHE_GHA_ENABLED: "true"
@@ -213,29 +234,27 @@ jobs:
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$toolchain/aarch64-linux-android24-clang"
           export ANDROID_NDK_ROOT="$ndk_root"
           cargo check -p browser --features vendored-tls --target aarch64-linux-android
-      - name: Playwright internal bridge
-        env:
-          SCCACHE_GHA_ENABLED: "true"
-          RUSTC_WRAPPER: "sccache"
-        run: tools/playwright/run internal-bridge.spec.js
 
-  wasm-core:
-    name: wasm-core
-    needs: [changes]
+  check-playwright-bridge:
+    name: playwright internal bridge
+    needs: [changes, build-browser-wpt]
     if: ${{ github.event.action != 'labeled' && needs.changes.outputs.engine == 'true' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
-      - uses: ./.github/actions/build-env
+      - uses: actions/download-artifact@v8
         with:
-          apt: libssl-dev pkg-config
-          targets: wasm32-wasip2
-      - name: Manager and automation cores for wasm
-        env:
-          SCCACHE_GHA_ENABLED: "true"
-          RUSTC_WRAPPER: "sccache"
-        run: cargo check -p browser -p cdp -p webdriver --no-default-features --target wasm32-wasip2
+          name: tinybrowser-wpt
+      - name: Make the binary executable
+        run: chmod +x tinybrowser-wpt
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: tools/playwright/package-lock.json
+      - name: Playwright internal bridge
+        run: TINYBROWSER_BINARY="$PWD/tinybrowser-wpt" tools/playwright/run internal-bridge.spec.js
 
   asan:
     name: asan
@@ -243,8 +262,6 @@ jobs:
     if: ${{ github.event.action != 'labeled' && needs.changes.outputs.engine == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
-    env:
-      CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/build-env
@@ -264,8 +281,6 @@ jobs:
     if: ${{ github.event.action != 'labeled' && needs.changes.outputs.engine == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-    env:
-      CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/build-env
@@ -310,34 +325,56 @@ jobs:
         shell: bash
         run: cargo test -p browser -- child::sandbox --nocapture
 
+  build-browser-wpt:
+    name: build tinybrowser (wpt)
+    needs: [changes]
+    if: ${{ (github.event.action != 'labeled' && needs.changes.outputs.engine == 'true') || needs.changes.outputs.wpt == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/build-env
+        with:
+          apt: libfontconfig1-dev libssl-dev pkg-config
+      - name: Build
+        env:
+          SCCACHE_GHA_ENABLED: "true"
+          RUSTC_WRAPPER: "sccache"
+        run: |
+          cargo build --profile wpt --locked -p tinybrowser
+          cp "$(./tools/binary-path --profile wpt tinybrowser)" tinybrowser-wpt
+          ls -l tinybrowser-wpt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: tinybrowser-wpt
+          path: tinybrowser-wpt
+          retention-days: 7
+
   playwright:
     name: playwright
-    needs: [changes]
+    needs: [changes, build-browser-wpt]
     if: ${{ github.event.action != 'labeled' && needs.changes.outputs.engine == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
-      - uses: ./.github/actions/build-env
+      - uses: actions/download-artifact@v8
         with:
-          apt: libssl-dev pkg-config
-      - name: Build tinybrowser
-        env:
-          SCCACHE_GHA_ENABLED: "true"
-          RUSTC_WRAPPER: "sccache"
-        run: cargo build --profile wpt -p tinybrowser
+          name: tinybrowser-wpt
+      - name: Make the binary executable
+        run: chmod +x tinybrowser-wpt
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
       - name: Setup upstream Playwright
         run: node tools/playwright/upstream-setup.mjs
       - name: Run upstream Playwright gate
-        run: TINYBROWSER_BINARY="$PWD/target/wpt/tinybrowser" node tools/playwright/upstream-run.mjs
+        run: TINYBROWSER_BINARY="$PWD/tinybrowser-wpt" node tools/playwright/upstream-run.mjs
 
   wpt-plan:
     name: wpt plan
-    needs: [changes, check, playwright]
-    if: ${{ !cancelled() && needs.changes.outputs.wpt == 'true' && (needs.check.result == 'success' || needs.check.result == 'skipped') && (needs.playwright.result == 'success' || needs.playwright.result == 'skipped') }}
+    needs: [changes]
+    if: ${{ needs.changes.outputs.wpt == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     outputs:
@@ -358,10 +395,21 @@ jobs:
       - uses: actions/checkout@v7
       - name: WPT checkout (pinned, shallow)
         run: git submodule update --init --depth 1 third_party/wpt
+      - name: WPT revision
+        id: wpt
+        run: echo "rev=$(git -C third_party/wpt rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v6
+        id: manifest-cache
+        with:
+          path: third_party/wpt/MANIFEST.json
+          key: wpt-manifest-${{ runner.os }}-${{ steps.wpt.outputs.rev }}
       - uses: astral-sh/setup-uv@v10.3.3
+        if: ${{ steps.manifest-cache.outputs.cache-hit != 'true' }}
       - name: WPT manifest (built once for every chunk)
+        if: ${{ steps.manifest-cache.outputs.cache-hit != 'true' }}
+        run: python3 tools/wpt/cli.py manifest
+      - name: Stage the manifest artifact
         run: |
-          python3 tools/wpt/cli.py manifest
           mkdir -p wpt-manifest
           cp third_party/wpt/MANIFEST.json wpt-manifest/
       - uses: actions/upload-artifact@v7
@@ -370,36 +418,12 @@ jobs:
           path: wpt-manifest/
           retention-days: 3
 
-  wpt-build:
-    name: wpt build ${{ matrix.name }}
-    needs: [changes, check, playwright]
-    if: ${{ !cancelled() && needs.changes.outputs.wpt == 'true' && (needs.check.result == 'success' || needs.check.result == 'skipped') && (needs.playwright.result == 'success' || needs.playwright.result == 'skipped') }}
+  wpt-build-harness:
+    name: wpt build harness
+    needs: [changes]
+    if: ${{ needs.changes.outputs.wpt == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: browser
-            package: tinybrowser
-            binary: tinybrowser
-            output: tinybrowser-wpt
-            artifact: tinybrowser-wpt
-          - name: harness
-            package: wpt-harness
-            binary: wpt-harness
-            output: wpt-harness
-            artifact: wpt-harness-bin
-          - name: fast
-            package: wpt-fast
-            binary: wpt-fast
-            output: wpt-fast
-            artifact: wpt-fast-bin
-          - name: report
-            package: wpt-report
-            binary: wpt-report
-            output: wpt-report
-            artifact: wpt-report-bin
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/build-env
@@ -410,27 +434,54 @@ jobs:
           SCCACHE_GHA_ENABLED: "true"
           RUSTC_WRAPPER: "sccache"
         run: |
-          cargo build --profile wpt --locked -p "${{ matrix.package }}"
-          cp "$(./tools/binary-path --profile wpt "${{ matrix.binary }}")" \
-            "${{ matrix.output }}"
-          ls -l "${{ matrix.output }}"
+          cargo build --profile wpt --locked -p wpt-harness
+          cp "$(./tools/binary-path --profile wpt wpt-harness)" wpt-harness
+          ls -l wpt-harness
       - name: Check runtime libraries
-        if: ${{ matrix.name == 'harness' }}
         run: |
-          missing="$(ldd "${{ matrix.output }}" | grep 'not found' || true)"
+          missing="$(ldd wpt-harness | grep 'not found' || true)"
           if [[ -n "$missing" ]]; then
             echo "::error::missing runtime libraries in the runner image:"$'\n'"$missing"
             exit 1
           fi
       - uses: actions/upload-artifact@v7
         with:
-          name: ${{ matrix.artifact }}
-          path: ${{ matrix.output }}
+          name: wpt-harness-bin
+          path: wpt-harness
+          retention-days: 7
+
+  wpt-build-tools:
+    name: wpt build tools
+    needs: [changes]
+    if: ${{ needs.changes.outputs.wpt == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/build-env
+      - name: Build
+        env:
+          SCCACHE_GHA_ENABLED: "true"
+          RUSTC_WRAPPER: "sccache"
+        run: |
+          cargo build --profile wpt --locked -p wpt-fast -p wpt-report
+          cp "$(./tools/binary-path --profile wpt wpt-fast)" wpt-fast
+          cp "$(./tools/binary-path --profile wpt wpt-report)" wpt-report
+          ls -l wpt-fast wpt-report
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wpt-fast-bin
+          path: wpt-fast
+          retention-days: 7
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wpt-report-bin
+          path: wpt-report
           retention-days: 7
 
   wpt-harness:
     name: wpt harness chunk ${{ matrix.chunk }}
-    needs: [wpt-plan, wpt-build]
+    needs: [wpt-plan, wpt-build-harness, wpt-build-tools]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
@@ -503,7 +554,7 @@ jobs:
 
   wpt-webdriver:
     name: wpt webdriver chunk ${{ matrix.chunk }}
-    needs: [wpt-plan, wpt-build]
+    needs: [wpt-plan, build-browser-wpt]
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     strategy:
@@ -583,7 +634,7 @@ jobs:
 
   wpt-test262:
     name: wpt test262
-    needs: [wpt-build]
+    needs: [wpt-build-tools]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -613,7 +664,7 @@ jobs:
 
   wpt-score:
     name: wpt score
-    needs: [wpt-plan, wpt-harness, wpt-webdriver, wpt-test262]
+    needs: [wpt-plan, wpt-build-tools, wpt-harness, wpt-webdriver, wpt-test262]
     if: ${{ !cancelled() && needs.wpt-harness.result != 'skipped' }}
     permissions:
       contents: read

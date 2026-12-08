@@ -22,6 +22,11 @@ pub(crate) const ELEMENT_KEY: &str = "element-6066-11e4-a52e-4f735466cecf";
 pub(crate) const SHADOW_KEY: &str = "shadow-6066-11e4-a52e-4f735466cecf";
 const WINDOW_KEY: &str = "window-fcc6-11e5-b4f8-330a88ab9d7f";
 const FRAME_KEY: &str = "frame-075b-4da1-b6ba-e579c2d3230a";
+const REPLY_OK: &str = "ok";
+const REPLY_WAIT: &str = "wait";
+const REPLY_STALE: &str = "stale";
+const REPLY_FAILED: &str = "failed";
+const REPLY_LOST: &str = "lost";
 
 pub(crate) async fn dispatch(
     method: &str,
@@ -850,19 +855,16 @@ async fn execute(
         (slot_id, handles)
     };
     let started = Instant::now();
-    let wrapped = match wrap_script(
-        script,
-        args_val,
-        asynchronous,
-        slot_id,
-        &snapshot,
-        &known_handles,
-    ) {
+    let wrapped = if asynchronous {
+        wrap_async(script, args_val, slot_id, &snapshot, &known_handles)
+    } else {
+        wrap_sync(script, args_val, slot_id, &snapshot, &known_handles)
+    };
+    let wrapped = match wrapped {
         Ok(code) => code,
         Err(reply) => return reply,
     };
     let mut prompt_rx = snapshot.browser.prompt_broker().subscribe();
-    let tab_id = snapshot.tab.id();
     let exec_result = {
         let exec_fut = snapshot.tab.execute_script(browser::ExecuteScriptOptions {
             frame: snapshot.frame,
@@ -871,7 +873,7 @@ async fn execute(
         });
         tokio::select! {
             res = exec_fut => Some(res),
-            () = wait_for_prompt_opened(&mut prompt_rx, tab_id) => None,
+            () = wait_for_prompt_opened(&mut prompt_rx, snapshot.tab.id()) => None,
         }
     };
     let Some(exec_result) = exec_result else {
@@ -879,49 +881,31 @@ async fn execute(
     };
     match exec_result {
         Err(err) => script_error(&err),
-        Ok(_) if asynchronous => {
-            tokio::select! {
-                res = wait_for_async(
-                    &snapshot,
-                    slot_id,
-                    remaining_opt(started, snapshot.script_timeout),
-                ) => res,
-                () = wait_for_prompt_opened(&mut prompt_rx, tab_id) => ok(Value::Null),
+        Ok(_) if asynchronous => wait_for_script(&snapshot, slot_id, started, &mut prompt_rx).await,
+        Ok(reply) => match sync_reply(reply) {
+            Some(SyncReply::Value(value)) => {
+                ok(encode_scoped(&value, &snapshot.handle, snapshot.frame))
             }
-        }
-        Ok(value) => {
-            let check = format!(
-                "(host.__tbWdSlots && host.__tbWdSlots[{slot_id}] && host.__tbWdSlots[{slot_id}].wait === true)"
-            );
-            match exec_in_frame(&snapshot, &check).await {
-                Ok(RemoteValue::Bool(true)) => {
-                    tokio::select! {
-                        res = wait_for_async(
-                            &snapshot,
-                            slot_id,
-                            remaining_opt(started, snapshot.script_timeout),
-                        ) => res,
-                        () = wait_for_prompt_opened(&mut prompt_rx, tab_id) => ok(Value::Null),
-                    }
-                }
-                Ok(_) => {
-                    let stale_check = format!(
-                        "(host.__tbWdSlots && host.__tbWdSlots[{slot_id}] && host.__tbWdSlots[{slot_id}].stale === true)"
-                    );
-                    let is_stale = matches!(
-                        exec_in_frame(&snapshot, &stale_check).await,
-                        Ok(RemoteValue::Bool(true))
-                    );
-                    let cleanup = format!("host.__tbWdSlots && delete host.__tbWdSlots[{slot_id}]");
-                    let _ = exec_in_frame(&snapshot, &cleanup).await;
-                    if is_stale {
-                        return error(404, "stale element reference", "stale element argument");
-                    }
-                    ok(encode_scoped(&value, &snapshot.handle, snapshot.frame))
-                }
-                Err(err) => script_error(&err),
+            Some(SyncReply::Stale) => {
+                error(404, "stale element reference", "stale element argument")
             }
-        }
+            Some(SyncReply::Wait) => {
+                wait_for_script(&snapshot, slot_id, started, &mut prompt_rx).await
+            }
+            None => error(500, "unknown error", "the script reply was not recognised"),
+        },
+    }
+}
+
+async fn wait_for_script(
+    snapshot: &WindowSnapshot,
+    slot_id: u64,
+    started: Instant,
+    prompt_rx: &mut tokio::sync::broadcast::Receiver<PromptEvent>,
+) -> (u16, Value) {
+    tokio::select! {
+        res = wait_for_async(snapshot, slot_id, remaining_opt(started, snapshot.script_timeout)) => res,
+        () = wait_for_prompt_opened(prompt_rx, snapshot.tab.id()) => ok(Value::Null),
     }
 }
 
@@ -969,51 +953,47 @@ async fn wait_for_async(
         })
         .await;
     match settled {
+        Ok(true) => {}
         Ok(false) => {
             let cleanup = format!("host.__tbWdSlots && delete host.__tbWdSlots[{slot_id}]");
             let _ = exec_in_frame(snapshot, &cleanup).await;
             return error(500, "script timeout", "script timeout");
         }
-        Ok(true) => {}
         Err(err) => return error(500, "unknown error", &err.to_string()),
     }
-    let stale_expr = format!(
-        "Boolean(host.__tbWdSlots && host.__tbWdSlots[{slot_id}] && host.__tbWdSlots[{slot_id}].stale === true)"
+    let ok_tag = json!(REPLY_OK);
+    let stale_tag = json!(REPLY_STALE);
+    let failed_tag = json!(REPLY_FAILED);
+    let lost_tag = json!(REPLY_LOST);
+    let reply_expr = format!(
+        "(() => {{\n\
+           const slots = host.__tbWdSlots;\n\
+           const slot = slots && slots[{slot_id}];\n\
+           if (!slot) return [{lost_tag}];\n\
+           const isStale = slot.stale === true;\n\
+           const isFailed = slot.failed === true;\n\
+           const message = isFailed ? String(slot.error) : '';\n\
+           const value = slot.value;\n\
+           if (slots) delete slots[{slot_id}];\n\
+           if (isStale) return [{stale_tag}];\n\
+           if (isFailed) return [{failed_tag}, message];\n\
+           return [{ok_tag}, value];\n\
+         }})()"
     );
-    if matches!(
-        exec_in_frame(snapshot, &stale_expr).await,
-        Ok(RemoteValue::Bool(true))
-    ) {
-        let cleanup = format!("host.__tbWdSlots && delete host.__tbWdSlots[{slot_id}]");
-        let _ = exec_in_frame(snapshot, &cleanup).await;
-        return error(404, "stale element reference", "stale element argument");
-    }
-    let failed_expr = format!(
-        "Boolean(host.__tbWdSlots && host.__tbWdSlots[{slot_id}] && host.__tbWdSlots[{slot_id}].failed === true)"
-    );
-    match exec_in_frame(snapshot, &failed_expr).await {
-        Ok(RemoteValue::Bool(true)) => {
-            let err_expr = format!("String(host.__tbWdSlots[{slot_id}].error)");
-            let message = match exec_in_frame(snapshot, &err_expr).await {
-                Ok(RemoteValue::String(text)) => text,
-                Ok(_) => "javascript error".to_owned(),
-                Err(err) => return script_error(&err),
-            };
-            let cleanup = format!("host.__tbWdSlots && delete host.__tbWdSlots[{slot_id}]");
-            let _ = exec_in_frame(snapshot, &cleanup).await;
-            return error(500, "javascript error", &message);
-        }
-        Ok(_) => {}
-        Err(err) => return script_error(&err),
-    }
-    let val_expr = format!("host.__tbWdSlots[{slot_id}].value");
-    let result = match exec_in_frame(snapshot, &val_expr).await {
-        Ok(value) => ok(encode_scoped(&value, &snapshot.handle, snapshot.frame)),
+    match exec_in_frame(snapshot, &reply_expr).await {
         Err(err) => script_error(&err),
-    };
-    let cleanup = format!("host.__tbWdSlots && delete host.__tbWdSlots[{slot_id}]");
-    let _ = exec_in_frame(snapshot, &cleanup).await;
-    result
+        Ok(reply) => match async_reply(reply) {
+            Some(AsyncReply::Value(value)) => {
+                ok(encode_scoped(&value, &snapshot.handle, snapshot.frame))
+            }
+            Some(AsyncReply::Stale) => {
+                error(404, "stale element reference", "stale element argument")
+            }
+            Some(AsyncReply::Failed(message)) => error(500, "javascript error", &message),
+            Some(AsyncReply::Lost) => error(500, "javascript error", "the script state was lost"),
+            None => error(500, "unknown error", "the script reply was not recognised"),
+        },
+    }
 }
 
 fn script_error(err: &TabError) -> (u16, Value) {
@@ -1106,10 +1086,61 @@ fn prepare_script_args(
     }
 }
 
+#[derive(Debug, PartialEq)]
+enum SyncReply {
+    Value(RemoteValue),
+    Wait,
+    Stale,
+}
+
+#[derive(Debug, PartialEq)]
+enum AsyncReply {
+    Value(RemoteValue),
+    Stale,
+    Failed(String),
+    Lost,
+}
+
+fn sync_reply(reply: RemoteValue) -> Option<SyncReply> {
+    let (tag, payload) = reply_parts(reply)?;
+    match (tag.as_str(), payload) {
+        (REPLY_OK, Some(value)) => Some(SyncReply::Value(value)),
+        (REPLY_WAIT, None) => Some(SyncReply::Wait),
+        (REPLY_STALE, None) => Some(SyncReply::Stale),
+        _ => None,
+    }
+}
+
+fn async_reply(reply: RemoteValue) -> Option<AsyncReply> {
+    let (tag, payload) = reply_parts(reply)?;
+    match (tag.as_str(), payload) {
+        (REPLY_OK, Some(value)) => Some(AsyncReply::Value(value)),
+        (REPLY_STALE, None) => Some(AsyncReply::Stale),
+        (REPLY_FAILED, Some(RemoteValue::String(message))) => Some(AsyncReply::Failed(message)),
+        (REPLY_LOST, None) => Some(AsyncReply::Lost),
+        _ => None,
+    }
+}
+
+fn reply_parts(reply: RemoteValue) -> Option<(String, Option<RemoteValue>)> {
+    let RemoteValue::List(items) = reply else {
+        return None;
+    };
+    let mut items = items.into_iter();
+    let RemoteValue::String(tag) = items.next()? else {
+        return None;
+    };
+    let payload = items.next();
+    if items.next().is_some() {
+        return None;
+    }
+    Some((tag, payload))
+}
+
 fn wd_script_setup(slot_id: u64, handle_json: &Value) -> String {
     format!(
         "if (!host.__tbWdSlots) host.__tbWdSlots = Object.create(null);\n\
-         const slot = {{ __proto__: null, value: undefined, error: undefined, failed: false, done: false, wait: false, stale: false }};\n\
+         const slot = {{ __proto__: null, value: undefined, error: undefined, failed: false, done: false, stale: false }};\n\
          host.__tbWdSlots[{slot_id}] = slot;\n\
          function revive(v) {{\n\
            if (v === null || typeof v !== 'object') return v;\n\
@@ -1161,10 +1192,9 @@ fn wd_script_setup(slot_id: u64, handle_json: &Value) -> String {
     )
 }
 
-fn wrap_script(
+fn wrap_sync(
     script: &str,
     args: &Value,
-    asynchronous: bool,
     slot_id: u64,
     snapshot: &WindowSnapshot,
     known_handles: &[String],
@@ -1174,57 +1204,84 @@ fn wrap_script(
     let handle_json = json!(snapshot.handle);
     let function = Value::String(format!("(function() {{\n{script}\n}})")).to_string();
     let setup = wd_script_setup(slot_id, &handle_json);
-    if asynchronous {
-        Ok(format!(
-            "(() => {{ {setup}\n\
-             let args;\n\
-             try {{ args = revive({args_json}); }} catch (_) {{ return null; }}\n\
-             args[args.length] = function(v) {{\n\
-               if (slot.done) return;\n\
+    let ok_tag = json!(REPLY_OK);
+    let wait_tag = json!(REPLY_WAIT);
+    let stale_tag = json!(REPLY_STALE);
+    Ok(format!(
+        "(function() {{ {setup}\n\
+         let args;\n\
+         try {{ args = revive({args_json}); }}\n\
+         catch (e) {{\n\
+           delete host.__tbWdSlots[{slot_id}];\n\
+           if (slot.stale) return [{stale_tag}];\n\
+           throw e;\n\
+         }}\n\
+         let result;\n\
+         try {{\n\
+           result = host.apply(host.evaluatePage({function}), null, args);\n\
+           if (result && typeof result.then === 'function') {{\n\
+             result.then(function(v) {{\n\
                try {{ slot.value = wdClone(v, new Set()); }} catch (e) {{ slot.failed = true; slot.error = String(e && e.message ? e.message : e); }}\n\
                slot.done = true;\n\
-             }};\n\
-             try {{\n\
-               const r = host.apply(host.evaluatePage({function}), null, args);\n\
-               if (r && typeof r.then === 'function') {{\n\
-                 r.then(undefined, function(e) {{\n\
-                   if (slot.done) return;\n\
-                   slot.failed = true;\n\
-                   slot.error = e == null ? 'undefined' : (e && e.message ? String(e.message) : String(e));\n\
-                   slot.done = true;\n\
-                 }});\n\
-               }}\n\
-             }} catch (e) {{\n\
-               if (!slot.done) {{\n\
-                 slot.failed = true;\n\
-                 slot.error = e == null ? 'undefined' : (e && e.message ? String(e.message) : String(e));\n\
-                 slot.done = true;\n\
-               }}\n\
-             }}\n\
-             }})()"
-        ))
-    } else {
-        Ok(format!(
-            "(function() {{ {setup}\n\
-               let args;\n\
-               try {{ args = revive({args_json}); }} catch (_) {{ return null; }}\n\
-               var result = host.apply(host.evaluatePage({function}), null, args);\n\
-               if (result && typeof result.then === 'function') {{\n\
-                 result.then(function(v) {{\n\
-                   try {{ slot.value = wdClone(v, new Set()); }} catch (e) {{ slot.failed = true; slot.error = String(e && e.message ? e.message : e); }}\n\
-                   slot.done = true;\n\
-                 }}, function(e) {{\n\
-                   slot.failed = true;\n\
-                   slot.error = e == null ? 'undefined' : (e && e.message ? String(e.message) : String(e));\n\
-                   slot.done = true;\n\
-                 }});\n\
-                 slot.wait = true;\n\
-                 return null;\n\
-               }}\n\
-               return wdClone(result, new Set());\n\
-             }})()"
-        ))
-    }
+             }}, function(e) {{\n\
+               slot.failed = true;\n\
+               slot.error = e == null ? 'undefined' : (e && e.message ? String(e.message) : String(e));\n\
+               slot.done = true;\n\
+             }});\n\
+             return [{wait_tag}];\n\
+           }}\n\
+         }} catch (e) {{ delete host.__tbWdSlots[{slot_id}]; throw e; }}\n\
+         delete host.__tbWdSlots[{slot_id}];\n\
+         return [{ok_tag}, wdClone(result, new Set())];\n\
+         }})()"
+    ))
+}
+
+fn wrap_async(
+    script: &str,
+    args: &Value,
+    slot_id: u64,
+    snapshot: &WindowSnapshot,
+    known_handles: &[String],
+) -> Result<String, (u16, Value)> {
+    let prepared = prepare_script_args(args, snapshot, known_handles)?;
+    let args_json = prepared.to_string();
+    let handle_json = json!(snapshot.handle);
+    let function = Value::String(format!("(function() {{\n{script}\n}})")).to_string();
+    let setup = wd_script_setup(slot_id, &handle_json);
+    Ok(format!(
+        "(() => {{ {setup}\n\
+         let args;\n\
+         try {{ args = revive({args_json}); }}\n\
+         catch (e) {{\n\
+           if (slot.stale) return;\n\
+           delete host.__tbWdSlots[{slot_id}];\n\
+           throw e;\n\
+         }}\n\
+         args[args.length] = function(v) {{\n\
+           if (slot.done) return;\n\
+           try {{ slot.value = wdClone(v, new Set()); }} catch (e) {{ slot.failed = true; slot.error = String(e && e.message ? e.message : e); }}\n\
+           slot.done = true;\n\
+         }};\n\
+         try {{\n\
+           const r = host.apply(host.evaluatePage({function}), null, args);\n\
+           if (r && typeof r.then === 'function') {{\n\
+             r.then(undefined, function(e) {{\n\
+               if (slot.done) return;\n\
+               slot.failed = true;\n\
+               slot.error = e == null ? 'undefined' : (e && e.message ? String(e.message) : String(e));\n\
+               slot.done = true;\n\
+             }});\n\
+           }}\n\
+         }} catch (e) {{\n\
+           if (!slot.done) {{\n\
+             slot.failed = true;\n\
+             slot.error = e == null ? 'undefined' : (e && e.message ? String(e.message) : String(e));\n\
+             slot.done = true;\n\
+           }}\n\
+         }}\n\
+         }})()"
+    ))
 }
 
 fn format_element_id(handle: &str, frame: FrameId, remote: u64) -> String {
@@ -3212,5 +3269,83 @@ mod tests {
                 "{handler:?} notifies the command"
             );
         }
+    }
+
+    fn tagged(tag: &str, payload: Option<RemoteValue>) -> RemoteValue {
+        let mut items = vec![RemoteValue::String(tag.to_owned())];
+        items.extend(payload);
+        RemoteValue::List(items)
+    }
+
+    #[test]
+    fn a_sync_ok_reply_carries_the_script_value() {
+        assert_eq!(
+            sync_reply(tagged(REPLY_OK, Some(RemoteValue::Bool(true)))),
+            Some(SyncReply::Value(RemoteValue::Bool(true)))
+        );
+    }
+
+    #[test]
+    fn a_sync_wait_or_stale_reply_carries_no_payload() {
+        assert_eq!(sync_reply(tagged(REPLY_WAIT, None)), Some(SyncReply::Wait));
+        assert_eq!(
+            sync_reply(tagged(REPLY_STALE, None)),
+            Some(SyncReply::Stale)
+        );
+        assert_eq!(
+            sync_reply(tagged(REPLY_WAIT, Some(RemoteValue::Null))),
+            None
+        );
+        assert_eq!(
+            sync_reply(tagged(REPLY_STALE, Some(RemoteValue::Null))),
+            None
+        );
+    }
+
+    #[test]
+    fn an_unreadable_sync_reply_decodes_to_no_outcome() {
+        assert_eq!(sync_reply(RemoteValue::Null), None);
+        assert_eq!(sync_reply(tagged("unknown", None)), None);
+        assert_eq!(sync_reply(tagged(REPLY_OK, None)), None);
+        assert_eq!(
+            sync_reply(RemoteValue::List(vec![
+                RemoteValue::String(REPLY_OK.to_owned()),
+                RemoteValue::Null,
+                RemoteValue::Null,
+            ])),
+            None
+        );
+        assert_eq!(
+            sync_reply(tagged(REPLY_FAILED, Some(RemoteValue::Null))),
+            None
+        );
+    }
+
+    #[test]
+    fn an_async_failure_reply_carries_its_message() {
+        assert_eq!(
+            async_reply(tagged(
+                REPLY_FAILED,
+                Some(RemoteValue::String("boom".to_owned()))
+            )),
+            Some(AsyncReply::Failed("boom".to_owned()))
+        );
+        assert_eq!(
+            async_reply(tagged(REPLY_FAILED, Some(RemoteValue::Null))),
+            None
+        );
+    }
+
+    #[test]
+    fn an_async_lost_reply_is_distinct_from_a_script_value() {
+        assert_eq!(
+            async_reply(tagged(REPLY_LOST, None)),
+            Some(AsyncReply::Lost)
+        );
+        assert_eq!(
+            async_reply(tagged(REPLY_LOST, Some(RemoteValue::Null))),
+            None
+        );
+        assert_eq!(async_reply(tagged(REPLY_OK, None)), None);
     }
 }

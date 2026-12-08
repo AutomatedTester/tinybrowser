@@ -32,6 +32,7 @@ const WEB_PREFIX: &str = "(function(){";
 const WEB_SUFFIX: &str = "})();";
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=PROFILE");
     let mut contracts = generate_bindings();
     let root = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR is set"));
     let out = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR is set")).join("js_blobs");
@@ -135,8 +136,13 @@ fn main() {
 }
 
 fn compress(bytes: &[u8]) -> Vec<u8> {
+    let quality = if env::var("PROFILE").as_deref() == Ok("release") {
+        11
+    } else {
+        1
+    };
     let params = brotli::enc::BrotliEncoderParams {
-        quality: 11,
+        quality,
         lgwin: 22,
         ..brotli::enc::BrotliEncoderParams::default()
     };
