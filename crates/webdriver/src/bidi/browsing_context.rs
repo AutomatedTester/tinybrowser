@@ -281,7 +281,7 @@ pub(crate) async fn navigate(state: &Arc<BidiState>, params: &Value) -> BidiResu
     }
     let (tab, frame) = resolve_context(state, ctx).await?;
     let base_str = tab
-        .document_url_in(frame)
+        .document_url(frame)
         .await
         .unwrap_or_else(|_| "about:blank".to_owned());
     let resolved = url::Url::parse(url_spec)
@@ -350,7 +350,7 @@ pub(crate) async fn navigate(state: &Arc<BidiState>, params: &Value) -> BidiResu
             Some(url) => url,
             None if wait == "none" => resolved.to_string(),
             None => tab
-                .document_url_in(frame)
+                .document_url(frame)
                 .await
                 .unwrap_or_else(|_| resolved.to_string()),
         }
@@ -446,7 +446,7 @@ pub(crate) async fn reload(state: &Arc<BidiState>, params: &Value) -> BidiResult
     }
     let (tab, frame) = resolve_context(state, ctx).await?;
     let url = tab
-        .document_url_in(frame)
+        .document_url(frame)
         .await
         .map_err(|err| BidiError::unknown_error(err.to_string()))?;
     let (nav_id, ended) = state
@@ -481,7 +481,7 @@ pub(crate) async fn reload(state: &Arc<BidiState>, params: &Value) -> BidiResult
     let final_url = match aborted? {
         Some(url) => url,
         None => tab
-            .document_url_in(frame)
+            .document_url(frame)
             .await
             .map_err(|err| BidiError::unknown_error(err.to_string()))?,
     };
@@ -853,7 +853,7 @@ pub(crate) async fn capture_screenshot(state: &Arc<BidiState>, params: &Value) -
     let viewport = tab.viewport().await.unwrap_or(browser::DEFAULT_VIEWPORT);
     let (vw, vh) = (viewport.width, viewport.height);
     let (vw, vh) = if origin == "document" {
-        if let Ok((cw, ch)) = tab.content_size().await {
+        if let Ok((cw, ch)) = tab.content_size(FrameId::MAIN).await {
             #[expect(
                 clippy::cast_possible_truncation,
                 clippy::cast_sign_loss,
@@ -870,7 +870,7 @@ pub(crate) async fn capture_screenshot(state: &Arc<BidiState>, params: &Value) -
         (vw, vh)
     };
     let bytes = tab
-        .screenshot_frame(
+        .screenshot(
             frame,
             ScreenshotRequest {
                 viewport_width: vw,

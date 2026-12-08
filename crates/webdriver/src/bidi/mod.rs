@@ -1355,7 +1355,7 @@ async fn forward_nav_tab_event(
         TabEvent::Navigated => (
             "browsingContext.navigationCommitted",
             FrameId::MAIN,
-            tab.document_url().await.unwrap_or_default(),
+            tab.document_url(FrameId::MAIN).await.unwrap_or_default(),
             NavStage::Committed,
         ),
         TabEvent::SameDocumentNavigation {
@@ -1377,19 +1377,19 @@ async fn forward_nav_tab_event(
         TabEvent::DomContentLoaded => (
             "browsingContext.domContentLoaded",
             FrameId::MAIN,
-            tab.document_url().await.unwrap_or_default(),
+            tab.document_url(FrameId::MAIN).await.unwrap_or_default(),
             NavStage::DomContentLoaded,
         ),
         TabEvent::Load => (
             "browsingContext.load",
             FrameId::MAIN,
-            tab.document_url().await.unwrap_or_default(),
+            tab.document_url(FrameId::MAIN).await.unwrap_or_default(),
             NavStage::Loaded,
         ),
         TabEvent::NavigationFailed(_) => (
             "browsingContext.navigationFailed",
             FrameId::MAIN,
-            tab.document_url().await.unwrap_or_default(),
+            tab.document_url(FrameId::MAIN).await.unwrap_or_default(),
             NavStage::Failed,
         ),
         TabEvent::FrameNavigated { frame, url, .. } => (

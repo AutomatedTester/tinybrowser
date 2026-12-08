@@ -944,7 +944,7 @@ async fn frame_tree(tab: &TabHandle, with_resources: bool) -> Result<Value, Disp
         }));
     }
     let url = tab
-        .document_url()
+        .document_url(FrameId::MAIN)
         .await
         .map_err(|error| DispatchError::Failed(error.to_string()))?;
     let mut node = json!({
@@ -968,7 +968,7 @@ async fn layout_metrics(tab: &TabHandle) -> Result<Value, DispatchError> {
         .await
         .map_err(|error| DispatchError::Failed(error.to_string()))?;
     let (content_width, content_height) = tab
-        .content_size()
+        .content_size(FrameId::MAIN)
         .await
         .map_err(|error| DispatchError::Failed(error.to_string()))?;
     let width = f64::from(viewport.width);
@@ -1102,9 +1102,13 @@ pub(crate) async fn runtime_release_object_group(
         "__ARGS__",
         &json!({"objectGroup": params.object_group}).to_string(),
     );
-    tab.execute_browser_script(&script)
-        .await
-        .map_err(|error| DispatchError::Failed(error.to_string()))?;
+    tab.execute_script(browser::ExecuteScriptOptions {
+        frame: FrameId::MAIN,
+        source: browser::ScriptSource::Browser(&script),
+        timeout: None,
+    })
+    .await
+    .map_err(|error| DispatchError::Failed(error.to_string()))?;
     Ok(json!({}))
 }
 
@@ -1564,14 +1568,18 @@ async fn run_actions(tab: &TabHandle, actions: &Value) -> Result<Value, Dispatch
         "(function(){{return host.__tbWebDriverActions({});}})()",
         serde_json::to_string(sources).unwrap_or_else(|_| "[]".to_owned())
     );
-    tab.execute_browser_script(&script)
-        .await
-        .map_err(|error| DispatchError::Failed(error.to_string()))?;
+    tab.execute_script(browser::ExecuteScriptOptions {
+        frame: FrameId::MAIN,
+        source: browser::ScriptSource::Browser(&script),
+        timeout: None,
+    })
+    .await
+    .map_err(|error| DispatchError::Failed(error.to_string()))?;
     Ok(json!({}))
 }
 
 async fn dom_request(tab: &TabHandle, request: DomRequest) -> Result<DomReply, DispatchError> {
-    tab.dom(request)
+    tab.dom(FrameId::MAIN, request)
         .await
         .map_err(|error| DispatchError::Failed(error.to_string()))
 }
@@ -1917,7 +1925,11 @@ async fn run_dom_mutation(
         json_string(&object_id),
     );
     let reply = tab
-        .execute_browser_script(&script)
+        .execute_script(browser::ExecuteScriptOptions {
+            frame: FrameId::MAIN,
+            source: browser::ScriptSource::Browser(&script),
+            timeout: None,
+        })
         .await
         .map_err(|error| DispatchError::Failed(error.to_string()))?;
     if !matches!(reply, RemoteValue::Bool(true)) {
@@ -2317,7 +2329,7 @@ pub(crate) async fn capture_screenshot(
     };
     let frame = requested_frame(tab, params.frame_id.as_deref())?;
     let png = tab
-        .screenshot_frame(frame, request)
+        .screenshot(frame, request)
         .await
         .map_err(|error| DispatchError::Failed(error.to_string()))?;
     Ok(json!({"data": BASE64_STANDARD.encode(&png)}))
@@ -2602,10 +2614,10 @@ pub(crate) async fn target_info(
     let (url, title, opener) = match browser.tab(id) {
         Ok(tab) => {
             let url = tab
-                .document_url()
+                .document_url(FrameId::MAIN)
                 .await
                 .unwrap_or_else(|_| "about:blank".into());
-            let title = tab.document_title().await.unwrap_or_default();
+            let title = tab.document_title(FrameId::MAIN).await.unwrap_or_default();
             let opener = tab.opener().await.ok().flatten();
             (url, title, opener)
         }

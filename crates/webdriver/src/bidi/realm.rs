@@ -155,7 +155,7 @@ pub(crate) fn window_realm_info(
 
 // https://w3c.github.io/webdriver-bidi/#get-the-realm-info
 async fn frame_origin(tab: &TabHandle, frame: FrameId) -> SerializedOrigin {
-    tab.document_origin_in(frame)
+    tab.document_origin(frame)
         .await
         .unwrap_or(SerializedOrigin::Opaque)
 }

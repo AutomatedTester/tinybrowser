@@ -1,4 +1,4 @@
-use browser::{BrowserHandle, TabId};
+use browser::{BrowserHandle, FrameId, TabId};
 
 pub struct TargetEntry {
     pub id: TabId,
@@ -12,10 +12,10 @@ pub async fn page_targets(browser: &BrowserHandle) -> Vec<TargetEntry> {
     for id in browser.all_tabs().unwrap_or_default() {
         let (url, title) = match browser.tab(id) {
             Ok(tab) => (
-                tab.document_url()
+                tab.document_url(FrameId::MAIN)
                     .await
                     .unwrap_or_else(|_| "about:blank".into()),
-                tab.document_title().await.unwrap_or_default(),
+                tab.document_title(FrameId::MAIN).await.unwrap_or_default(),
             ),
             Err(_) => ("about:blank".into(), String::new()),
         };

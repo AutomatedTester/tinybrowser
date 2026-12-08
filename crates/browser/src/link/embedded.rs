@@ -694,13 +694,15 @@ mod tests {
                 ];
                 for (source, expected) in cases {
                     assert_eq!(
-                        tab.evaluate(source).await.expect(source),
+                        tab.evaluate_text(FrameId::MAIN, source)
+                            .await
+                            .expect(source),
                         expected,
                         "{source} coerces with ToString"
                     );
                 }
                 assert_eq!(
-                    tab.evaluate_in(FrameId::MAIN, "document.title")
+                    tab.evaluate_text(FrameId::MAIN, "document.title")
                         .await
                         .expect("title"),
                     "a",
@@ -744,7 +746,7 @@ mod tests {
                 ))
                 .await
                 .expect("viewport");
-                let frame = tab.render().await.expect("render");
+                let frame = tab.render(FrameId::MAIN).await.expect("render");
                 assert_eq!(frame.width, 64, "render uses the tab viewport width");
                 assert_eq!(frame.height, 48, "render uses the tab viewport height");
                 assert_eq!(
@@ -764,7 +766,7 @@ mod tests {
                 ))
                 .await
                 .expect("large viewport");
-                let large = tab.render().await.expect("streamed render");
+                let large = tab.render(FrameId::MAIN).await.expect("streamed render");
                 assert_eq!(
                     large.pixels.len(),
                     2100 * 2000 * 4,
@@ -908,7 +910,7 @@ mod tests {
                     .expect("reload generation");
                 assert!(reloaded > first, "reload remounts the document");
                 assert_eq!(
-                    tab.document_url().await.expect("reload url"),
+                    tab.document_url(FrameId::MAIN).await.expect("reload url"),
                     "https://example.test/a#first",
                     "reload keeps the fragment"
                 );
@@ -936,7 +938,7 @@ mod tests {
                 .await
                 .expect("the fragment navigation is reported");
                 assert_eq!(
-                    tab.document_url().await.expect("fragment url"),
+                    tab.document_url(FrameId::MAIN).await.expect("fragment url"),
                     "https://example.test/a#second"
                 );
                 assert_eq!(

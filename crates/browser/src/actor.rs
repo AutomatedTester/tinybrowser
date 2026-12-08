@@ -605,22 +605,8 @@ impl TabHandle {
         .await
     }
 
-    pub async fn execute_browser_script(&self, source: &str) -> Result<RemoteValue, TabError> {
-        self.execute_script(ExecuteScriptOptions {
-            frame: FrameId::MAIN,
-            source: renderer::ScriptSource::Browser(source),
-            timeout: None,
-        })
-        .await
-    }
-
     // https://tc39.es/ecma262/#sec-tostring
-    pub async fn evaluate(&self, source: &str) -> Result<String, TabError> {
-        self.evaluate_in(FrameId::MAIN, source).await
-    }
-
-    // https://tc39.es/ecma262/#sec-tostring
-    pub async fn evaluate_in(&self, frame: FrameId, source: &str) -> Result<String, TabError> {
+    pub async fn evaluate_text(&self, frame: FrameId, source: &str) -> Result<String, TabError> {
         self.ask(|reply| {
             Command::Evaluate(EvaluateCommand {
                 frame,
@@ -649,11 +635,7 @@ impl TabHandle {
         .await
     }
 
-    pub async fn content_size(&self) -> Result<(f32, f32), TabError> {
-        self.content_size_in(FrameId::MAIN).await
-    }
-
-    pub async fn content_size_in(&self, frame: FrameId) -> Result<(f32, f32), TabError> {
+    pub async fn content_size(&self, frame: FrameId) -> Result<(f32, f32), TabError> {
         self.ask(|reply| Command::ContentSize { frame, reply })
             .await
     }
@@ -668,11 +650,7 @@ impl TabHandle {
         self.closed.load(Ordering::Acquire) || self.client.is_closed()
     }
 
-    pub async fn dom(&self, request: renderer::DomRequest) -> Result<renderer::DomReply, TabError> {
-        self.dom_in(FrameId::MAIN, request).await
-    }
-
-    pub async fn dom_in(
+    pub async fn dom(
         &self,
         frame: FrameId,
         request: renderer::DomRequest,
@@ -777,13 +755,6 @@ impl TabHandle {
 
     pub async fn screenshot(
         &self,
-        request: renderer::ScreenshotRequest,
-    ) -> Result<Vec<u8>, TabError> {
-        self.screenshot_frame(FrameId::MAIN, request).await
-    }
-
-    pub async fn screenshot_frame(
-        &self,
         frame: FrameId,
         request: renderer::ScreenshotRequest,
     ) -> Result<Vec<u8>, TabError> {
@@ -795,12 +766,8 @@ impl TabHandle {
         .await
     }
 
-    pub async fn render(&self) -> Result<crate::wire::RgbaFrame, TabError> {
-        self.ask(|reply| Command::Render {
-            frame: FrameId::MAIN,
-            reply,
-        })
-        .await
+    pub async fn render(&self, frame: FrameId) -> Result<crate::wire::RgbaFrame, TabError> {
+        self.ask(|reply| Command::Render { frame, reply }).await
     }
 
     pub async fn document_generation(&self, frame: FrameId) -> Result<u64, TabError> {
@@ -831,17 +798,13 @@ impl TabHandle {
         .await
     }
 
-    pub async fn document_url(&self) -> Result<String, TabError> {
-        self.document_url_in(FrameId::MAIN).await
-    }
-
-    pub async fn document_url_in(&self, frame: FrameId) -> Result<String, TabError> {
+    pub async fn document_url(&self, frame: FrameId) -> Result<String, TabError> {
         self.ask(|reply| Command::Inspect(InspectionCommand::DocumentUrl { frame, reply }))
             .await
     }
 
     // https://html.spec.whatwg.org/multipage/browsers.html#concept-document-origin
-    pub async fn document_origin_in(
+    pub async fn document_origin(
         &self,
         frame: FrameId,
     ) -> Result<renderer::SerializedOrigin, TabError> {
@@ -849,11 +812,7 @@ impl TabHandle {
             .await
     }
 
-    pub async fn document_title(&self) -> Result<String, TabError> {
-        self.document_title_in(FrameId::MAIN).await
-    }
-
-    pub async fn document_title_in(&self, frame: FrameId) -> Result<String, TabError> {
+    pub async fn document_title(&self, frame: FrameId) -> Result<String, TabError> {
         self.ask(|reply| Command::Inspect(InspectionCommand::DocumentTitle { frame, reply }))
             .await
     }
@@ -1298,7 +1257,7 @@ impl Tab {
             }
             return Err(error);
         }
-        let title = self.document_title().await;
+        let title = self.document_title(FrameId::MAIN).await;
         self.history.set_current_title(title);
         Ok(())
     }
@@ -1421,17 +1380,13 @@ impl Tab {
             self.history = history;
         }
         self.advance_document_url(url.into_url())?;
-        let title = self.document_title().await;
+        let title = self.document_title(FrameId::MAIN).await;
         self.history.set_current_title(title);
         self.record_event(TabEvent::Navigated).await;
         Ok(())
     }
 
-    async fn document_title(&mut self) -> String {
-        self.document_title_in(FrameId::MAIN).await
-    }
-
-    async fn document_title_in(&mut self, frame: FrameId) -> String {
+    async fn document_title(&mut self, frame: FrameId) -> String {
         if self.renderer.is_none() {
             return String::new();
         }
@@ -1990,7 +1945,7 @@ impl Tab {
             return false;
         }
         self.navigation_failed = false;
-        let title = self.document_title().await;
+        let title = self.document_title(FrameId::MAIN).await;
         self.history.set_current_title(title);
         true
     }
@@ -2372,7 +2327,7 @@ impl Tab {
             self.navigation_failed = true;
             return None;
         }
-        let title = self.document_title().await;
+        let title = self.document_title(FrameId::MAIN).await;
         self.history.set_current_title(title);
         Some(body)
     }
@@ -3393,7 +3348,7 @@ impl InspectionCommand {
                 let _result = reply.send(result);
             }
             Self::DocumentTitle { frame, reply } => {
-                let title = tab.document_title_in(frame).await;
+                let title = tab.document_title(frame).await;
                 let _result = reply.send(Ok(title));
             }
             Self::DocumentOrigin { frame, reply } => {

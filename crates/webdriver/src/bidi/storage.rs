@@ -55,7 +55,7 @@ async fn resolve_partition(
         "context" => {
             let ctx = require_str(obj, "context")?;
             let (tab, frame) = resolve_context(state, ctx).await?;
-            let url = tab.document_url_in(frame).await.unwrap_or_default();
+            let url = tab.document_url(frame).await.unwrap_or_default();
             let source_origin = url::Url::parse(&url).ok().and_then(|u| {
                 matches!(u.scheme(), "http" | "https").then(|| u.origin().ascii_serialization())
             });

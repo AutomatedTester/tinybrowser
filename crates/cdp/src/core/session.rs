@@ -676,8 +676,14 @@ impl Session {
                     session,
                     timestamp,
                     url: Box::pin(async move {
-                        let url = page.document_url().await.unwrap_or_default();
-                        let _ = page.execute_browser_script(RUNTIME_CLEAR_HANDLES).await;
+                        let url = page.document_url(FrameId::MAIN).await.unwrap_or_default();
+                        let _ = page
+                            .execute_script(ExecuteScriptOptions {
+                                frame: FrameId::MAIN,
+                                source: browser::ScriptSource::Browser(RUNTIME_CLEAR_HANDLES),
+                                timeout: None,
+                            })
+                            .await;
                         url
                     }),
                 })
@@ -687,7 +693,9 @@ impl Session {
                 Some(PendingEvent::SameDocument {
                     tab,
                     session,
-                    url: Box::pin(async move { page.document_url().await.unwrap_or_default() }),
+                    url: Box::pin(async move {
+                        page.document_url(FrameId::MAIN).await.unwrap_or_default()
+                    }),
                 })
             }
             TabEvent::DocumentOpened => {
@@ -696,7 +704,9 @@ impl Session {
                     tab,
                     session,
                     timestamp,
-                    url: Box::pin(async move { page.document_url().await.unwrap_or_default() }),
+                    url: Box::pin(async move {
+                        page.document_url(FrameId::MAIN).await.unwrap_or_default()
+                    }),
                 })
             }
             event => {
@@ -769,7 +779,7 @@ impl Session {
                     info,
                     url: Box::pin(async move {
                         match browser.tab(tab) {
-                            Ok(tab) => tab.document_url().await.unwrap_or_default(),
+                            Ok(tab) => tab.document_url(FrameId::MAIN).await.unwrap_or_default(),
                             Err(_) => String::new(),
                         }
                     }),
@@ -2025,7 +2035,7 @@ impl Session {
         let params: params::GetCookies = params.parse()?;
         let urls: Vec<String> = match params.urls {
             Some(list) => list,
-            None => vec![tab.document_url().await.unwrap_or_default()],
+            None => vec![tab.document_url(FrameId::MAIN).await.unwrap_or_default()],
         };
         let mut seen = HashSet::new();
         let mut cookies = Vec::new();
@@ -2060,7 +2070,7 @@ impl Session {
         params: params::RawParams<'_>,
     ) -> Result<Value, DispatchError> {
         let param: params::CookieParam = params.parse()?;
-        let current_url = tab.document_url().await.ok();
+        let current_url = tab.document_url(FrameId::MAIN).await.ok();
         let success = set_cdp_cookies(
             &self.browser,
             tab.user_context(),
@@ -2076,7 +2086,7 @@ impl Session {
         params: params::RawParams<'_>,
     ) -> Result<Value, DispatchError> {
         let params: params::SetCookies = params.parse()?;
-        let current_url = tab.document_url().await.ok();
+        let current_url = tab.document_url(FrameId::MAIN).await.ok();
         set_cdp_cookies(
             &self.browser,
             tab.user_context(),
@@ -2093,7 +2103,7 @@ impl Session {
         session: Option<&str>,
     ) -> Result<Value, DispatchError> {
         self.subscribe_tab(tab, session)?;
-        let url = tab.document_url().await.unwrap_or_default();
+        let url = tab.document_url(FrameId::MAIN).await.unwrap_or_default();
         let mut events = Vec::new();
         self.replace_frame_contexts(&mut events, tab.id(), FrameId::MAIN, &url, session);
         let frames = tab.frames().await.unwrap_or_default();
@@ -2694,7 +2704,14 @@ impl Session {
             "(() => {{ try {{ new Function({}); return ''; }} catch (e) {{ return String(e && e.message ? e.message : e); }} }})()",
             json_string(&format!("{}\n", params.expression))
         );
-        match tab.execute_browser_script(&check).await {
+        match tab
+            .execute_script(ExecuteScriptOptions {
+                frame: FrameId::MAIN,
+                source: browser::ScriptSource::Browser(&check),
+                timeout: None,
+            })
+            .await
+        {
             Ok(RemoteValue::String(err)) if !err.is_empty() => {
                 let exception_id = self.next_exception_id();
                 Ok(json!({
@@ -3888,9 +3905,13 @@ mod tests {
         tab.load_html(r#"<!doctype html><input onkeypress="console.log('press')">"#)
             .await
             .expect("load html");
-        tab.execute_browser_script("document.querySelector('input').focus()")
-            .await
-            .expect("focus");
+        tab.execute_script(ExecuteScriptOptions {
+            frame: FrameId::MAIN,
+            source: browser::ScriptSource::Browser("document.querySelector('input').focus()"),
+            timeout: None,
+        })
+        .await
+        .expect("focus");
         let session_id = session.mint(Target::Page(tab));
 
         let enable = json!({

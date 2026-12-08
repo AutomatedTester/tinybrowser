@@ -132,7 +132,7 @@ async fn collect_frame(
         max_nodes: Some(budget),
     };
     let reply = tab
-        .dom_in(
+        .dom(
             frame,
             DomRequest::GetFullAxTree {
                 options: request_options,
@@ -250,7 +250,7 @@ async fn ax_node_inner(tab: &TabHandle, handle: NodeHandle) -> Result<AxNode, Do
     ensure_dom_open(tab)?;
     let frame = check_handle(tab, &handle).await?;
     let reply = tab
-        .dom_in(frame, DomRequest::GetAxNode { node: handle.node })
+        .dom(frame, DomRequest::GetAxNode { node: handle.node })
         .await
         .map_err(engine_error)?;
     let DomReply::AxNode { node } = reply else {
@@ -282,7 +282,7 @@ async fn node_box_inner(tab: &TabHandle, handle: NodeHandle) -> Result<Option<Re
     ensure_dom_open(tab)?;
     let frame = check_handle(tab, &handle).await?;
     let reply = tab
-        .dom_in(frame, DomRequest::GetViewportBox { node: handle.node })
+        .dom(frame, DomRequest::GetViewportBox { node: handle.node })
         .await
         .map_err(engine_error)?;
     let DomReply::ViewportBox { rect } = reply else {
@@ -305,7 +305,7 @@ async fn node_quads_inner(tab: &TabHandle, handle: NodeHandle) -> Result<Vec<Rec
     ensure_dom_open(tab)?;
     let frame = check_handle(tab, &handle).await?;
     let reply = tab
-        .dom_in(frame, DomRequest::GetViewportQuads { node: handle.node })
+        .dom(frame, DomRequest::GetViewportQuads { node: handle.node })
         .await
         .map_err(engine_error)?;
     let DomReply::ViewportQuads { quads } = reply else {
@@ -327,7 +327,7 @@ async fn node_state_inner(tab: &TabHandle, handle: NodeHandle) -> Result<NodeSta
     ensure_dom_open(tab)?;
     let frame = check_handle(tab, &handle).await?;
     let reply = tab
-        .dom_in(frame, DomRequest::GetNodeState { node: handle.node })
+        .dom(frame, DomRequest::GetNodeState { node: handle.node })
         .await
         .map_err(engine_error)?;
     let DomReply::NodeState { state } = reply else {
@@ -372,7 +372,7 @@ async fn node_attributes_inner(
     ensure_dom_open(tab)?;
     let frame = check_handle(tab, &handle).await?;
     let reply = match tab
-        .dom_in(frame, DomRequest::GetAttributes { node: handle.node })
+        .dom(frame, DomRequest::GetAttributes { node: handle.node })
         .await
     {
         Ok(reply) => reply,
@@ -411,7 +411,7 @@ async fn scroll_into_view_inner(tab: &TabHandle, handle: NodeHandle) -> Result<(
     let frame = check_handle(tab, &handle).await?;
     ensure_node(tab, frame, &handle).await?;
     let reply = tab
-        .dom_in(
+        .dom(
             frame,
             DomRequest::ScrollIntoViewIfNeeded { node: handle.node },
         )
@@ -435,7 +435,7 @@ async fn focus_node_inner(
     let frame = check_handle(tab, &handle).await?;
     let generation = handle.document_generation;
     let reply = tab
-        .dom_in(frame, DomRequest::FocusNode { node: handle.node })
+        .dom(frame, DomRequest::FocusNode { node: handle.node })
         .await
         .map_err(engine_error)?;
     let DomReply::Focused { node_id } = reply else {
@@ -467,7 +467,7 @@ async fn hit_test_inner(tab: &TabHandle, x: f64, y: f64) -> Result<Option<NodeHa
         .await
         .map_err(|error| error.to_string())?;
     let reply = tab
-        .dom_in(FrameId::MAIN, DomRequest::GetNodeForLocation { x, y })
+        .dom(FrameId::MAIN, DomRequest::GetNodeForLocation { x, y })
         .await
         .map_err(|error| error.to_string())?;
     let DomReply::NodeForLocation { node_id } = reply else {
@@ -516,7 +516,7 @@ async fn query(
             .await
             .map_err(engine_error)?;
         let reply = tab
-            .dom_in(FrameId::MAIN, DomRequest::GetDocument)
+            .dom(FrameId::MAIN, DomRequest::GetDocument)
             .await
             .map_err(engine_error)?;
         let DomReply::Document { root } = reply else {
@@ -537,7 +537,7 @@ async fn query(
             selector: selector.to_owned(),
         }
     };
-    let reply = tab.dom_in(frame, request).await.map_err(engine_error)?;
+    let reply = tab.dom(frame, request).await.map_err(engine_error)?;
     let ids = match reply {
         DomReply::NodeId { node_id } => vec![node_id],
         DomReply::NodeIds { node_ids } => node_ids,
@@ -568,7 +568,7 @@ async fn check_handle(tab: &TabHandle, handle: &NodeHandle) -> Result<FrameId, D
 
 async fn ensure_node(tab: &TabHandle, frame: FrameId, handle: &NodeHandle) -> Result<(), DomError> {
     let reply = tab
-        .dom_in(frame, DomRequest::GetNodeState { node: handle.node })
+        .dom(frame, DomRequest::GetNodeState { node: handle.node })
         .await
         .map_err(engine_error)?;
     let DomReply::NodeState { state } = reply else {

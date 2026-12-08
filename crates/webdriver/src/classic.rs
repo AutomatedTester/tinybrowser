@@ -584,7 +584,7 @@ async fn current_url(sessions: &Mutex<Sessions>, session: &str) -> (u16, Value) 
         Ok(snapshot) => snapshot,
         Err(reply) => return reply,
     };
-    match snapshot.tab.document_url().await {
+    match snapshot.tab.document_url(FrameId::MAIN).await {
         Ok(url) => ok(json!(url)),
         Err(err) => error(500, "unknown error", &err.to_string()),
     }
@@ -596,7 +596,7 @@ async fn get_title(sessions: &Mutex<Sessions>, session: &str) -> (u16, Value) {
         Ok(snapshot) => snapshot,
         Err(reply) => return reply,
     };
-    match snapshot.tab.document_title().await {
+    match snapshot.tab.document_title(FrameId::MAIN).await {
         Ok(title) => ok(json!(title)),
         Err(err) => error(500, "unknown error", &err.to_string()),
     }
@@ -639,7 +639,7 @@ async fn take_screenshot(sessions: &Mutex<Sessions>, session: &str) -> (u16, Val
         format: ScreenshotFormat::Png,
         omit_background: false,
     };
-    match snapshot.tab.screenshot(request).await {
+    match snapshot.tab.screenshot(FrameId::MAIN, request).await {
         Ok(png) => ok(json!(crate::session::encode_base64(&png))),
         Err(err) => error(500, "unable to capture screen", &err.to_string()),
     }
@@ -705,7 +705,7 @@ async fn take_element_screenshot(
         format: ScreenshotFormat::Png,
         omit_background: false,
     };
-    match snapshot.tab.screenshot_frame(snapshot.frame, request).await {
+    match snapshot.tab.screenshot(snapshot.frame, request).await {
         Ok(png) => ok(json!(crate::session::encode_base64(&png))),
         Err(err) => error(500, "unable to capture screen", &err.to_string()),
     }
@@ -2614,7 +2614,7 @@ async fn send_alert_text(sessions: &Mutex<Sessions>, session: &str, body: &str) 
 async fn context_url(snapshot: &WindowSnapshot) -> Result<url::Url, (u16, Value)> {
     let spec = snapshot
         .tab
-        .document_url_in(snapshot.frame)
+        .document_url(snapshot.frame)
         .await
         .map_err(|err| error(500, "unknown error", &err.to_string()))?;
     url::Url::parse(&spec).map_err(|err| error(500, "unknown error", &err.to_string()))

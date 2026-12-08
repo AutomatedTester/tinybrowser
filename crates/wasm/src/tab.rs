@@ -83,7 +83,7 @@ impl Tab {
                 });
             }
             let url = if matches!(event, TabEvent::Navigated) {
-                runtime::drive_sync(self.handle.document_url())
+                runtime::drive_sync(self.handle.document_url(FrameId::MAIN))
                     .ok()
                     .and_then(Result::ok)
             } else {
@@ -276,7 +276,8 @@ impl GuestTab for Tab {
 
     fn url(&self) -> Result<String, String> {
         self.ensure_open()?;
-        runtime::drive_sync(self.handle.document_url())?.map_err(|error| error.to_string())
+        runtime::drive_sync(self.handle.document_url(FrameId::MAIN))?
+            .map_err(|error| error.to_string())
     }
 
     fn last_response(&self) -> Option<NavigationResponse> {
@@ -307,7 +308,8 @@ impl GuestTab for Tab {
 
     fn eval(&self, source: String) -> Result<String, String> {
         self.ensure_open()?;
-        runtime::drive_sync(self.handle.evaluate(&source))?.map_err(|error| error.to_string())
+        runtime::drive_sync(self.handle.evaluate_text(FrameId::MAIN, &source))?
+            .map_err(|error| error.to_string())
     }
 
     fn eval_bounded(&self, source: String, timeout_ms: u64) -> Result<String, String> {
@@ -324,7 +326,7 @@ impl GuestTab for Tab {
 
     fn eval_in(&self, frame: u64, source: String) -> Result<String, String> {
         self.ensure_open()?;
-        runtime::drive_sync(self.handle.evaluate_in(FrameId::new(frame), &source))?
+        runtime::drive_sync(self.handle.evaluate_text(FrameId::new(frame), &source))?
             .map_err(|error| error.to_string())
     }
 
@@ -354,9 +356,8 @@ impl GuestTab for Tab {
 
     fn content_size(&self, frame: u64) -> Result<ContentSize, String> {
         self.ensure_open()?;
-        let (width, height) =
-            runtime::drive_sync(self.handle.content_size_in(FrameId::new(frame)))?
-                .map_err(|error| error.to_string())?;
+        let (width, height) = runtime::drive_sync(self.handle.content_size(FrameId::new(frame)))?
+            .map_err(|error| error.to_string())?;
         Ok(ContentSize {
             width: f64::from(width),
             height: f64::from(height),
@@ -429,8 +430,12 @@ impl GuestTab for Tab {
     ) -> Result<(), String> {
         self.ensure_open()?;
         let script = input::upload_script(&selector, &files, append)?;
-        let value = runtime::drive_sync(self.handle.execute_browser_script(&script))?
-            .map_err(|error| error.to_string())?;
+        let value = runtime::drive_sync(self.handle.execute_script(ExecuteScriptOptions {
+            frame: FrameId::MAIN,
+            source: ScriptSource::Browser(&script),
+            timeout: None,
+        }))?
+        .map_err(|error| error.to_string())?;
         match value {
             RemoteValue::String(status) if status == "ok" => Ok(()),
             RemoteValue::String(status) => Err(format!("set-file-input: {status}")),
@@ -474,7 +479,7 @@ impl GuestTab for Tab {
             width: clip.width,
             height: clip.height,
         });
-        runtime::drive_sync(self.handle.screenshot_frame(
+        runtime::drive_sync(self.handle.screenshot(
             FrameId::new(request.frame),
             renderer::ScreenshotRequest {
                 viewport_width: request.width,
@@ -490,9 +495,13 @@ impl GuestTab for Tab {
     fn dispatch_input(&self, event: InputEvent) -> Result<(), String> {
         self.ensure_open()?;
         let script = input::action_script(&event)?;
-        runtime::drive_sync(self.handle.execute_browser_script(&script))?
-            .map(|_| ())
-            .map_err(|error| error.to_string())
+        runtime::drive_sync(self.handle.execute_script(ExecuteScriptOptions {
+            frame: FrameId::MAIN,
+            source: ScriptSource::Browser(&script),
+            timeout: None,
+        }))?
+        .map(|_| ())
+        .map_err(|error| error.to_string())
     }
 
     fn set_identity(&self, value: Option<WireIdentitySpec>) -> Result<(), String> {
@@ -549,7 +558,7 @@ impl GuestTab for Tab {
             runtime::drive_sync(self.handle.viewport())?.map_err(|error| error.to_string())?;
         runtime::drive_sync(self.handle.set_viewport(original.with_size(width, height)))?
             .map_err(|error| error.to_string())?;
-        let rendered = runtime::drive_sync(self.handle.render());
+        let rendered = runtime::drive_sync(self.handle.render(FrameId::MAIN));
         let _ = runtime::drive_sync(self.handle.set_viewport(original));
         let frame = rendered?.map_err(|error| error.to_string())?;
         Ok(RenderedFrame {
@@ -576,15 +585,16 @@ impl GuestTab for Tab {
 
     fn title(&self) -> Result<String, String> {
         self.ensure_open()?;
-        runtime::drive_sync(self.handle.document_title())?.map_err(|error| error.to_string())
+        runtime::drive_sync(self.handle.document_title(FrameId::MAIN))?
+            .map_err(|error| error.to_string())
     }
 
     fn text(&self) -> Result<String, String> {
         self.ensure_open()?;
-        runtime::drive_sync(
-            self.handle
-                .evaluate("document.body === null ? '' : document.body.innerText"),
-        )?
+        runtime::drive_sync(self.handle.evaluate_text(
+            FrameId::MAIN,
+            "document.body === null ? '' : document.body.innerText",
+        ))?
         .map_err(|error| error.to_string())
     }
 
@@ -619,7 +629,7 @@ impl GuestTab for Tab {
             .entries()
             .get(history.current_index())
             .map_or_default(|entry| entry.url().to_string());
-        let url = runtime::drive_sync(self.handle.document_url())
+        let url = runtime::drive_sync(self.handle.document_url(FrameId::MAIN))
             .ok()
             .and_then(Result::ok)
             .filter(|url| !url.is_empty())

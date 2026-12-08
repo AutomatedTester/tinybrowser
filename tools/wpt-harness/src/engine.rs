@@ -8,7 +8,7 @@ use browser::{
     Browser, BrowserOptions, EmbeddedCarrier, Profile, ProfilePersistence, RendererCallPolicy,
     TabError, TabEvent, TabHandle, TransportFactory,
 };
-use renderer::RemoteValue;
+use renderer::{FrameId, RemoteValue};
 use serde_json::Value;
 use url::Url;
 
@@ -450,7 +450,7 @@ async fn open(tab: &TabHandle, run: &Run) -> Result<(), Failure> {
 async fn run_testharness(tab: &TabHandle, run: &Run) -> Result<Completed, Failure> {
     open(tab, run).await?;
     loop {
-        let result = run.within(tab.evaluate(POLL)).await?;
+        let result = run.within(tab.evaluate_text(FrameId::MAIN, POLL)).await?;
         if !result.is_empty() {
             return parse_result(&result);
         }
@@ -476,7 +476,7 @@ async fn run_crashtest(tab: &TabHandle, run: &Run) -> Result<Completed, Failure>
             continue;
         }
         let loaded = run
-            .within(tab.evaluate("String(document.readyState === 'complete')"))
+            .within(tab.evaluate_text(FrameId::MAIN, "String(document.readyState === 'complete')"))
             .await?;
         if loaded != "true" {
             advance_crashtest_deadline(run, schedule).await?;
@@ -484,11 +484,10 @@ async fn run_crashtest(tab: &TabHandle, run: &Run) -> Result<Completed, Failure>
         }
         if root_is_waiting(tab, run).await? {
             if !rendered {
-                run.within(
-                    tab.evaluate(
-                        "document.documentElement.dispatchEvent(new Event('TestRendered', {bubbles: true}))",
-                    ),
-                )
+                run.within(tab.evaluate_text(
+                    FrameId::MAIN,
+                    "document.documentElement.dispatchEvent(new Event('TestRendered', {bubbles: true}))",
+                ))
                 .await?;
                 rendered = true;
                 continue;
@@ -574,7 +573,7 @@ async fn run_reftest(tab: &TabHandle, run: &Run, case: &TestCase) -> Result<Comp
 }
 
 async fn render_image(tab: &TabHandle, run: &Run) -> Result<renderer::RgbaImage, Failure> {
-    let frame = run.within(tab.render()).await?;
+    let frame = run.within(tab.render(FrameId::MAIN)).await?;
     Ok(renderer::RgbaImage {
         width: frame.width,
         height: frame.height,
@@ -584,8 +583,12 @@ async fn render_image(tab: &TabHandle, run: &Run) -> Result<renderer::RgbaImage,
 
 async fn has_pending_frame_callbacks(tab: &TabHandle, run: &Run) -> bool {
     matches!(
-        run.within(tab.execute_browser_script("String(host.__tbPendingFrameCallbacks())"))
-            .await,
+        run.within(tab.execute_script(browser::ExecuteScriptOptions {
+            frame: FrameId::MAIN,
+            source: browser::ScriptSource::Browser("String(host.__tbPendingFrameCallbacks())"),
+            timeout: None,
+        }))
+        .await,
         Ok(RemoteValue::String(count)) if count != "0"
     )
 }
@@ -594,9 +597,10 @@ async fn has_pending_frame_callbacks(tab: &TabHandle, run: &Run) -> bool {
 async fn root_is_waiting(tab: &TabHandle, run: &Run) -> Result<bool, Failure> {
     for class in ["test-wait", "reftest-wait"] {
         let waiting = run
-            .within(tab.evaluate(&format!(
-                "String(document.documentElement.classList.contains({class:?}))"
-            )))
+            .within(tab.evaluate_text(
+                FrameId::MAIN,
+                &format!("String(document.documentElement.classList.contains({class:?}))"),
+            ))
             .await?;
         if waiting == "true" {
             return Ok(true);
@@ -617,8 +621,11 @@ async fn settle(tab: &TabHandle, run: &Run, fire_test_rendered: bool) -> Result<
             continue;
         }
         if fire_test_rendered && !rendered {
-            run.within(tab.evaluate("document.dispatchEvent(new Event('TestRendered'))"))
-                .await?;
+            run.within(tab.evaluate_text(
+                FrameId::MAIN,
+                "document.dispatchEvent(new Event('TestRendered'))",
+            ))
+            .await?;
             rendered = true;
             continue;
         }
