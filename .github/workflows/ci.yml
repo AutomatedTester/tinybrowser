@@ -46,7 +46,7 @@ env:
 
 jobs:
   changes:
-    name: changes
+    name: detect changes
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -92,7 +92,7 @@ jobs:
           echo "engine=$engine wpt=$wpt"
 
   packages:
-    name: packages
+    name: js packages, executor & website
     if: ${{ github.event.action != 'labeled' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -144,7 +144,7 @@ jobs:
         run: bun run check:ci
 
   lint:
-    name: lint
+    name: lint (idl, comments, js, python)
     if: ${{ github.event.action != 'labeled' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -160,7 +160,7 @@ jobs:
         run: tools/check lint
 
   check-build:
-    name: build gate
+    name: rust clippy & fmt
     needs: [changes]
     if: ${{ github.event.action != 'labeled' && needs.changes.outputs.engine == 'true' }}
     runs-on: ubuntu-24.04
@@ -178,7 +178,7 @@ jobs:
         run: tools/check build
 
   check-tests:
-    name: workspace tests
+    name: rust tests
     needs: [changes]
     if: ${{ github.event.action != 'labeled' && needs.changes.outputs.engine == 'true' }}
     runs-on: ubuntu-24.04
@@ -197,7 +197,7 @@ jobs:
         run: cargo test --workspace
 
   check-cross:
-    name: wasm & android
+    name: cross-compile (wasm, android)
     needs: [changes]
     if: ${{ github.event.action != 'labeled' && needs.changes.outputs.engine == 'true' }}
     runs-on: ubuntu-24.04
@@ -236,7 +236,7 @@ jobs:
           cargo check -p browser --features vendored-tls --target aarch64-linux-android
 
   check-playwright-bridge:
-    name: playwright internal bridge
+    name: "playwright: bridge isolation"
     needs: [changes, build-browser-wpt]
     if: ${{ github.event.action != 'labeled' && needs.changes.outputs.engine == 'true' }}
     runs-on: ubuntu-24.04
@@ -257,7 +257,7 @@ jobs:
         run: TINYBROWSER_BINARY="$PWD/tinybrowser-wpt" tools/playwright/run internal-bridge.spec.js
 
   asan:
-    name: asan
+    name: rust tests (asan & lsan)
     needs: [changes]
     if: ${{ github.event.action != 'labeled' && needs.changes.outputs.engine == 'true' }}
     runs-on: ubuntu-24.04
@@ -276,7 +276,7 @@ jobs:
         run: tools/check asan
 
   blitz-fork-tests:
-    name: blitz fork tests
+    name: third_party/blitz tests
     needs: [changes]
     if: ${{ github.event.action != 'labeled' && needs.changes.outputs.engine == 'true' }}
     runs-on: ubuntu-24.04
@@ -326,7 +326,7 @@ jobs:
         run: cargo test -p browser -- child::sandbox --nocapture
 
   build-browser-wpt:
-    name: build tinybrowser (wpt)
+    name: "build: tinybrowser (wpt & playwright)"
     needs: [changes]
     if: ${{ (github.event.action != 'labeled' && needs.changes.outputs.engine == 'true') || needs.changes.outputs.wpt == 'true' }}
     runs-on: ubuntu-24.04
@@ -351,7 +351,7 @@ jobs:
           retention-days: 7
 
   playwright:
-    name: playwright
+    name: "playwright: upstream suite"
     needs: [changes, build-browser-wpt]
     if: ${{ github.event.action != 'labeled' && needs.changes.outputs.engine == 'true' }}
     runs-on: ubuntu-24.04
@@ -372,7 +372,7 @@ jobs:
         run: TINYBROWSER_BINARY="$PWD/tinybrowser-wpt" node tools/playwright/upstream-run.mjs
 
   wpt-plan:
-    name: wpt plan
+    name: "wpt: plan & manifest"
     needs: [changes]
     if: ${{ needs.changes.outputs.wpt == 'true' }}
     runs-on: ubuntu-24.04
@@ -419,7 +419,7 @@ jobs:
           retention-days: 3
 
   wpt-build-harness:
-    name: wpt build harness
+    name: "build: wpt in-process harness"
     needs: [changes]
     if: ${{ needs.changes.outputs.wpt == 'true' }}
     runs-on: ubuntu-24.04
@@ -451,7 +451,7 @@ jobs:
           retention-days: 7
 
   wpt-build-tools:
-    name: wpt build tools
+    name: "build: test262 (js-only) & report tools"
     needs: [changes]
     if: ${{ needs.changes.outputs.wpt == 'true' }}
     runs-on: ubuntu-24.04
@@ -480,7 +480,7 @@ jobs:
           retention-days: 7
 
   wpt-harness:
-    name: wpt harness chunk ${{ matrix.chunk }}
+    name: "wpt: in-process #${{ matrix.chunk }}"
     needs: [wpt-plan, wpt-build-harness, wpt-build-tools]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -553,7 +553,7 @@ jobs:
           retention-days: 3
 
   wpt-webdriver:
-    name: wpt webdriver chunk ${{ matrix.chunk }}
+    name: "wpt: webdriver #${{ matrix.chunk }}"
     needs: [wpt-plan, build-browser-wpt]
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -633,7 +633,7 @@ jobs:
           retention-days: 3
 
   wpt-test262:
-    name: wpt test262
+    name: "wpt: test262 (js-only)"
     needs: [wpt-build-tools]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -663,7 +663,7 @@ jobs:
           retention-days: 7
 
   wpt-score:
-    name: wpt score
+    name: "wpt: score & publish"
     needs: [wpt-plan, wpt-build-tools, wpt-harness, wpt-webdriver, wpt-test262]
     if: ${{ !cancelled() && needs.wpt-harness.result != 'skipped' }}
     permissions:
