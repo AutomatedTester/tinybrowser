@@ -1,15 +1,18 @@
 // https://www.rfc-editor.org/rfc/rfc6455#section-4.2.1
 
 use std::future::Future;
+use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use bytes::Bytes;
 use http::{HeaderValue, Method, StatusCode, header};
 use http_body_util::Full;
-use hyper::upgrade::Upgraded;
+use hyper::upgrade::{OnUpgrade, Upgraded};
 use hyper_util::rt::TokioIo;
 use sha1::{Digest as _, Sha1};
+use tokio::task::JoinSet;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 
@@ -21,6 +24,7 @@ pub use tokio_tungstenite::tungstenite::{Error as WsError, Message as WsMessage}
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_FRAME_BYTES: usize = 1024 * 1024;
+const SOCKET_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn websocket_config() -> WebSocketConfig {
     WebSocketConfig::default()
@@ -52,25 +56,77 @@ pub fn is_upgrade_request(request: &Request) -> bool {
         })
 }
 
-pub fn upgrade<F, Fut>(request: Request, handler: F) -> Response
-where
-    F: FnOnce(WebSocket) -> Fut + Send + 'static,
-    Fut: Future<Output = ()> + Send + 'static,
-{
-    let key = match upgrade_key(&request) {
-        Ok(key) => key,
-        Err(rejection) => return rejection_response(rejection),
-    };
+pub struct PendingUpgrade {
+    response: Response,
+    upgraded: OnUpgrade,
+}
+
+impl PendingUpgrade {
+    #[must_use]
+    pub fn into_parts(self) -> (Response, OnUpgrade) {
+        (self.response, self.upgraded)
+    }
+}
+
+pub fn upgrade(request: Request) -> Result<PendingUpgrade, Box<Response>> {
+    let key = upgrade_key(&request).map_err(|rejection| Box::new(rejection_response(rejection)))?;
     let accept = accept_key(&key);
     let upgraded = hyper::upgrade::on(request);
-    tokio::spawn(async move {
-        let Ok(io) = upgraded.await else { return };
-        let config = websocket_config();
-        let socket =
-            WebSocketStream::from_raw_socket(TokioIo::new(io), Role::Server, Some(config)).await;
-        handler(socket).await;
-    });
-    switching_protocols(accept)
+    Ok(PendingUpgrade {
+        response: switching_protocols(accept),
+        upgraded,
+    })
+}
+
+pub async fn accept(upgraded: OnUpgrade) -> Option<WebSocket> {
+    let io = upgraded.await.ok()?;
+    let config = websocket_config();
+    Some(WebSocketStream::from_raw_socket(TokioIo::new(io), Role::Server, Some(config)).await)
+}
+
+pub struct SocketTasks {
+    tasks: Mutex<JoinSet<()>>,
+}
+
+impl SocketTasks {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            tasks: Mutex::new(JoinSet::new()),
+        }
+    }
+
+    pub fn spawn<F>(&self, future: F)
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let mut tasks = self.lock();
+        while tasks.try_join_next().is_some() {}
+        tasks.spawn(future);
+    }
+
+    pub async fn shutdown(&self) {
+        let mut tasks = std::mem::take(&mut *self.lock());
+        if tokio::time::timeout(SOCKET_DRAIN_TIMEOUT, async {
+            while tasks.join_next().await.is_some() {}
+        })
+        .await
+        .is_err()
+        {
+            tasks.abort_all();
+            while tasks.join_next().await.is_some() {}
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, JoinSet<()>> {
+        self.tasks.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Default for SocketTasks {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 fn upgrade_key(request: &Request) -> Result<String, HandshakeRejection> {

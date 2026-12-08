@@ -17,7 +17,7 @@ pub mod time_zone;
 pub mod xml;
 pub mod xpath;
 
-pub use protocol::FrameKind;
+pub use protocol::{FrameKind, NoBrowsingContextHost, NoNetwork};
 
 pub const INVALID_BASE_URL: &str = "http://invalid/";
 

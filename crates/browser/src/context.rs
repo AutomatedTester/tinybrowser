@@ -475,8 +475,12 @@ impl BrowserContext {
     pub(crate) fn set_user_context_time_zone(
         &self,
         context: &UserContextId,
-        time_zone: Option<renderer::TimeZone>,
+        time_zone: renderer::Override<renderer::TimeZone>,
     ) -> bool {
+        let time_zone = match time_zone {
+            renderer::Override::Set(time_zone) => Some(time_zone),
+            renderer::Override::Clear => None,
+        };
         self.partition(context)
             .map(|partition| partition.services.emulation.set_time_zone(time_zone))
             .is_some()
@@ -487,8 +491,12 @@ impl BrowserContext {
     pub(crate) fn set_user_context_identity_override(
         &self,
         context: &UserContextId,
-        identity: Option<net::ValidIdentity>,
+        identity: renderer::Override<net::ValidIdentity>,
     ) -> bool {
+        let identity = match identity {
+            renderer::Override::Set(identity) => Some(identity),
+            renderer::Override::Clear => None,
+        };
         self.partition(context)
             .map(|partition| partition.services.emulation.set_identity(identity))
             .is_some()
@@ -776,7 +784,12 @@ mod tests {
         });
         let other = context.create_user_context(ResolvedUserContextOptions::default());
 
-        assert!(context.set_user_context_time_zone(&user_context, Some(emulated.clone())));
+        assert!(
+            context.set_user_context_time_zone(
+                &user_context,
+                renderer::Override::Set(emulated.clone())
+            )
+        );
         assert_eq!(
             emulation(&context, &user_context).time_zone(),
             Some(emulated)
@@ -786,7 +799,7 @@ mod tests {
             None,
             "an override stays inside its user context"
         );
-        assert!(context.set_user_context_time_zone(&user_context, None));
+        assert!(context.set_user_context_time_zone(&user_context, renderer::Override::Clear));
         assert_eq!(
             emulation(&context, &user_context).time_zone(),
             Some(default),
@@ -915,7 +928,10 @@ mod tests {
         let before = context.tab_network(&user_context).expect("network");
         let base = before.identity();
 
-        assert!(context.set_user_context_identity_override(&user_context, Some(custom.clone())));
+        assert!(context.set_user_context_identity_override(
+            &user_context,
+            renderer::Override::Set(custom.clone())
+        ));
         let after = context.tab_network(&user_context).expect("network");
         assert_eq!(after.identity(), custom, "a later tab reads the override");
         assert_eq!(before.identity(), custom, "an existing tab reads it too");
@@ -934,7 +950,9 @@ mod tests {
         after.set_identity(None);
         assert_eq!(after.identity(), custom);
 
-        assert!(context.set_user_context_identity_override(&user_context, None));
+        assert!(
+            context.set_user_context_identity_override(&user_context, renderer::Override::Clear)
+        );
         assert_eq!(after.identity(), base);
     }
 
@@ -942,8 +960,8 @@ mod tests {
     fn a_missing_user_context_takes_no_emulation_override() {
         let context = context();
         let missing = UserContextId::parse("user-context-999").expect("user context id");
-        assert!(!context.set_user_context_time_zone(&missing, None));
-        assert!(!context.set_user_context_identity_override(&missing, None));
+        assert!(!context.set_user_context_time_zone(&missing, renderer::Override::Clear));
+        assert!(!context.set_user_context_identity_override(&missing, renderer::Override::Clear));
     }
 
     #[test]

@@ -223,6 +223,38 @@ impl NetworkHost for NullServices {
         completion(Err(DialFailure::Connect));
         Box::new(|| {})
     }
+
+    fn dial_blocking(
+        &self,
+        request: DialRequest,
+        timeout: std::time::Duration,
+    ) -> Result<crate::protocol::DialOutcome, DialFailure> {
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        let cancel = self.start_dial(
+            request,
+            Box::new(move |outcome| {
+                let _ = send.send(outcome);
+            }),
+        );
+        if let Ok(outcome) = receive.recv_timeout(timeout) {
+            outcome
+        } else {
+            cancel();
+            Err(DialFailure::Timeout)
+        }
+    }
+
+    fn dial_read(&self, stream: crate::protocol::StreamId) -> Result<Option<Vec<u8>>, DialFailure> {
+        crate::protocol::NoNetwork.dial_read(stream)
+    }
+
+    fn cancel_stream(&self, stream: crate::protocol::StreamId) {
+        crate::protocol::NoNetwork.cancel_stream(stream);
+    }
+
+    fn dial_sync(&self, request: DialRequest) -> Result<crate::protocol::DialOutcome, DialFailure> {
+        crate::protocol::NoNetwork.dial_sync(request)
+    }
 }
 
 impl StorageHost for NullServices {
@@ -383,6 +415,16 @@ impl StorageHost for NullServices {
 }
 
 impl BrowsingContextHost for NullServices {
+    fn user_prompt(
+        &self,
+        frame: FrameId,
+        kind: crate::protocol::PromptKind,
+        message: &str,
+        default_value: Option<&str>,
+    ) -> crate::protocol::PromptOutcome {
+        crate::protocol::NoBrowsingContextHost.user_prompt(frame, kind, message, default_value)
+    }
+
     fn window_open(
         &self,
         _url: Option<&Url>,
@@ -408,6 +450,24 @@ impl BrowsingContextHost for NullServices {
         Some(std::sync::Arc::new(Self::default()))
     }
 
+    fn opens_window_as_tab(&self) -> bool {
+        crate::protocol::NoBrowsingContextHost.opens_window_as_tab()
+    }
+
+    fn frame_created(
+        &self,
+        frame: FrameId,
+        parent: FrameId,
+        kind: crate::protocol::FrameKind,
+        sandbox: crate::protocol::SandboxFlags,
+    ) {
+        crate::protocol::NoBrowsingContextHost.frame_created(frame, parent, kind, sandbox);
+    }
+
+    fn frame_destroyed(&self, frame: FrameId) {
+        crate::protocol::NoBrowsingContextHost.frame_destroyed(frame);
+    }
+
     fn navigate_named(
         &self,
         _name: &crate::protocol::ContextName,
@@ -416,6 +476,10 @@ impl BrowsingContextHost for NullServices {
         _source: &crate::protocol::NavigationSource,
     ) -> Option<crate::protocol::WindowId> {
         None
+    }
+
+    fn navigate_top_level(&self, url: &Url, source: &crate::protocol::NavigationSource) -> bool {
+        crate::protocol::NoBrowsingContextHost.navigate_top_level(url, source)
     }
 
     fn set_window_name(&self, _change: crate::protocol::NameChange) {}

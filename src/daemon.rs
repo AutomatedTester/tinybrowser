@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use browser::{
     AgentOptions, Browser, BrowserError, BrowserHandle, BrowserOpenError, BrowserOptions,
-    NativeOptions, ProcessCarrier, Profile, ProfileName, ProfilePersistence, RendererSandbox,
-    RendererState, TabError, TransportConfig, private_fs,
+    NativeOptions, ProcessCarrier, Profile, ProfileName, ProfilePersistence, RendererCallPolicy,
+    RendererSandbox, RendererState, TabError, TransportConfig, private_fs,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -389,6 +389,7 @@ async fn serve_inner(
         network,
         transport: TransportConfig::Native(native),
         carrier: Arc::new(ProcessCarrier::new(sandbox)),
+        renderer_call_policy: RendererCallPolicy::from_env(),
     })?;
     let result = start_serving(&browser, &runtime, &listener, profile, handshake, signals).await;
     remove_endpoint(&runtime);
@@ -900,7 +901,10 @@ async fn serve_http(
         cdp: cdp::Router::new(browser.clone(), bound, shutdown.clone()),
         webdriver: webdriver::Router::with_endpoint(browser.clone(), bound, shutdown.clone()),
     };
-    server::serve(listener, shutdown, router, serve_request).await
+    let result = server::serve(listener, shutdown, router.clone(), serve_request).await;
+    router.cdp.shutdown().await;
+    router.webdriver.shutdown().await;
+    result
 }
 
 #[cfg(unix)]

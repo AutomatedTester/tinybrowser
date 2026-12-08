@@ -13,7 +13,7 @@ use browser::BrowserHandle;
 use futures_util::{SinkExt as _, StreamExt as _};
 use http::{HeaderValue, Method, StatusCode, header};
 use serde_json::json;
-use server::ws::{WebSocket, WsMessage};
+use server::ws::{SocketTasks, WebSocket, WsMessage};
 use server::{Request, Response, Shutdown};
 
 use crate::core::{Core, Endpoint, UploadFuture, Uploads};
@@ -84,6 +84,7 @@ impl Uploads for NativeUploads {
 pub struct Router {
     core: Arc<Core>,
     shutdown: Shutdown,
+    sockets: Arc<SocketTasks>,
 }
 
 impl Router {
@@ -104,11 +105,22 @@ impl Router {
         Self {
             core: Arc::new(Core::new(browser, endpoint, Arc::new(NativeUploads))),
             shutdown,
+            sockets: Arc::new(SocketTasks::new()),
         }
     }
 
     pub async fn handle(&self, request: Request) -> Response {
-        serve_request(request, Arc::clone(&self.core), self.shutdown.clone()).await
+        serve_request(
+            request,
+            Arc::clone(&self.core),
+            self.shutdown.clone(),
+            &self.sockets,
+        )
+        .await
+    }
+
+    pub async fn shutdown(&self) {
+        self.sockets.shutdown().await;
     }
 }
 
@@ -116,13 +128,23 @@ pub async fn serve(listener: &TcpListener, browser: &BrowserHandle) -> io::Resul
     let bound = listener.local_addr().ok();
     let shutdown = Shutdown::new();
     let router = Router::with_endpoint(browser.clone(), bound, shutdown.clone());
-    server::serve(listener, shutdown, router, |request, router| async move {
-        router.handle(request).await
-    })
-    .await
+    let result = server::serve(
+        listener,
+        shutdown,
+        router.clone(),
+        |request, router| async move { router.handle(request).await },
+    )
+    .await;
+    router.shutdown().await;
+    result
 }
 
-async fn serve_request(request: Request, core: Arc<Core>, shutdown: Shutdown) -> Response {
+async fn serve_request(
+    request: Request,
+    core: Arc<Core>,
+    shutdown: Shutdown,
+    sockets: &SocketTasks,
+) -> Response {
     if !server::is_loopback_host(&request) {
         return with_no_cache(server::text(
             StatusCode::FORBIDDEN,
@@ -170,10 +192,17 @@ async fn serve_request(request: Request, core: Arc<Core>, shutdown: Shutdown) ->
                 }),
             ));
         }
-        let shutdown = shutdown.clone();
-        return server::ws::upgrade(request, move |socket| async move {
+        let (response, upgraded) = match server::ws::upgrade(request) {
+            Ok(pending) => pending.into_parts(),
+            Err(response) => return *response,
+        };
+        sockets.spawn(async move {
+            let Some(socket) = server::ws::accept(upgraded).await else {
+                return;
+            };
             serve_websocket(socket, core, initial_session, shutdown).await;
         });
+        return response;
     }
 
     if matches!(

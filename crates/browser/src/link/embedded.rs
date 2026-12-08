@@ -423,6 +423,7 @@ mod tests {
     use crate::browser::{Browser, BrowserOptions};
     use crate::carrier::{RendererCarrier, RendererLink};
     use crate::exchange::{Frame, RequestId};
+    use crate::link::RendererCallPolicy;
     use crate::network::TransportConfig;
     use crate::profile::{Profile, ProfilePersistence};
     use crate::prompt::{PromptHandler, PromptRequest};
@@ -449,6 +450,7 @@ mod tests {
             network: net::AgentOptions::default(),
             transport: transport(),
             carrier,
+            renderer_call_policy: RendererCallPolicy::default(),
         })
         .expect("browser opens")
     }
@@ -530,6 +532,7 @@ mod tests {
                         network: net::AgentOptions::default(),
                         transport,
                         carrier: Arc::new(EmbeddedCarrier::new()),
+                        renderer_call_policy: RendererCallPolicy::default(),
                     })
                     .expect("browser opens");
                     let handle = browser.handle();

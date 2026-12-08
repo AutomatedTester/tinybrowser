@@ -25,9 +25,9 @@ pub use client::{
 pub use client::{NativeOptions, ProxyConfig, native_transport};
 pub use cookies::{
     Cookie, CookieDomain, CookieFilter, CookieJar, CookieKey, CookieOp, CookieState, DirectCookie,
-    InitiatorKind, RetrievalKind, SameSite, SameSiteCookiePolicy, ScriptCookieWrite,
-    ScriptLifetime, Site, is_public_suffix, origins_same_site, schemeful_same_site, site,
-    site_for_origin, unix_millis,
+    InitiatorKind, MethodSafety, RedirectContext, RetrievalKind, SameSite, SameSiteCookiePolicy,
+    ScriptCookieWrite, ScriptLifetime, Site, is_public_suffix, origins_same_site,
+    schemeful_same_site, site, site_for_origin, unix_millis,
 };
 pub use csp::{CspHeaders, RedirectGate, RequestCheck, integrity_verifies};
 pub use error::{NetError, TimeoutKind, TransportError};

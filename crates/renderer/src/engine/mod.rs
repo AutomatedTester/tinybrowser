@@ -9,11 +9,12 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 use url::Url;
 
 use crate::RemoteValue;
-use crate::document::{CreatedFrame, Document, WindowMessage, about_blank};
+use crate::document::{CreatedFrame, Document, EventOverflow, WindowMessage, about_blank};
 use crate::js::FrameRuntime;
 use crate::js::Stop;
 use crate::js::world::same_document_url;
@@ -125,6 +126,18 @@ enum NavOutcome {
     Loaded,
     KeptDocument,
     Fragment,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ScriptInstallTiming {
+    OnlyNextDocument,
+    AlsoCurrentDocument,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Override<T> {
+    Set(T),
+    Clear,
 }
 
 impl Engine {
@@ -933,7 +946,10 @@ impl Engine {
                 .borrow_mut()
                 .clone_from(&mount.head.init_scripts);
             self.bindings.borrow_mut().clone_from(&mount.head.bindings);
-            self.set_time_zone(mount.tab.time_zone.clone());
+            self.set_time_zone(match &mount.tab.time_zone {
+                Some(zone) => Override::Set(zone.clone()),
+                None => Override::Clear,
+            });
             self.runtime
                 .emulation
                 .borrow_mut()
@@ -955,7 +971,10 @@ impl Engine {
             self.init_scripts
                 .borrow_mut()
                 .clone_from(&head.init_scripts);
-            self.set_time_zone(tab.time_zone.clone());
+            self.set_time_zone(match &tab.time_zone {
+                Some(zone) => Override::Set(zone.clone()),
+                None => Override::Clear,
+            });
             self.runtime
                 .emulation
                 .borrow_mut()
@@ -1050,10 +1069,14 @@ impl Engine {
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setTimezoneOverride
     // https://tc39.es/ecma262/#sec-systemtimezoneidentifier
-    pub fn set_time_zone(&mut self, zone: Option<crate::protocol::TimeZone>) {
-        self.runtime
-            .js_runtime
-            .set_time_zone(zone.unwrap_or_else(crate::protocol::TimeZone::host));
+    pub fn set_time_zone(&mut self, override_: Override<crate::protocol::TimeZone>) {
+        match override_ {
+            Override::Set(zone) => self.runtime.js_runtime.set_time_zone(zone),
+            Override::Clear => self
+                .runtime
+                .js_runtime
+                .set_time_zone(crate::protocol::TimeZone::host()),
+        }
     }
 
     // https://w3c.github.io/webdriver-bidi/#module-emulation
@@ -1072,9 +1095,9 @@ impl Engine {
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-addScriptToEvaluateOnNewDocument
-    pub fn add_init_script(&mut self, id: u64, source: &str, run_immediately: bool) {
+    pub fn add_init_script(&mut self, id: u64, source: &str, timing: ScriptInstallTiming) {
         self.init_scripts.borrow_mut().push((id, source.to_owned()));
-        if !run_immediately {
+        if timing == ScriptInstallTiming::OnlyNextDocument {
             return;
         }
         let frames: Vec<FrameId> = self.frames.keys().copied().collect();
@@ -1092,11 +1115,11 @@ impl Engine {
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-addBinding
-    pub fn add_binding(&mut self, name: &str, run_immediately: bool) {
+    pub fn add_binding(&mut self, name: &str, timing: ScriptInstallTiming) {
         if !self.bindings.borrow().iter().any(|binding| binding == name) {
             self.bindings.borrow_mut().push(name.to_owned());
         }
-        if !run_immediately {
+        if timing == ScriptInstallTiming::OnlyNextDocument {
             return;
         }
         let frames: Vec<FrameId> = self.frames.keys().copied().collect();
@@ -1266,14 +1289,10 @@ impl Engine {
         crop(image, request, viewport.device_scale_factor.get())
     }
 
-    pub fn take_events(&mut self) -> Result<Vec<(FrameId, RendererEvent)>, TabError> {
+    pub fn take_events(&mut self) -> Result<Vec<(FrameId, RendererEvent)>, EventOverflow> {
         let mut events = Vec::new();
         for (&frame, document) in &mut self.frames {
-            let pending = document
-                .take_events()
-                .map_err(|()| TabError::RendererUnavailable {
-                    message: "the retained event limit was exceeded".into(),
-                })?;
+            let pending = document.take_events()?;
             events.extend(pending.into_iter().map(|(seq, event)| (seq, frame, event)));
         }
         events.sort_by_key(|(seq, _, _)| *seq);
@@ -1290,7 +1309,7 @@ impl Engine {
             || self.frames.values().any(Document::has_pending_events)
     }
 
-    pub fn take_renderer_events(&mut self) -> Result<Vec<(FrameId, RendererEvent)>, TabError> {
+    pub fn take_renderer_events(&mut self) -> Result<Vec<(FrameId, RendererEvent)>, EventOverflow> {
         let mut out: Vec<(FrameId, RendererEvent)> = std::mem::take(&mut self.pending_events)
             .into_iter()
             .map(|(frame, event)| (frame, RendererEvent::Browser(event)))
@@ -1315,7 +1334,7 @@ impl Engine {
         Ok(out)
     }
 
-    pub fn take_browser_events(&mut self) -> Result<Vec<(FrameId, BrowserEvent)>, TabError> {
+    pub fn take_browser_events(&mut self) -> Result<Vec<(FrameId, BrowserEvent)>, EventOverflow> {
         Ok(self
             .take_renderer_events()?
             .into_iter()
@@ -3060,7 +3079,7 @@ mod media_emulation_tests {
 
 #[cfg(test)]
 mod time_zone_tests {
-    use super::{Engine, FrameId, Mount, ResponseHead};
+    use super::{Engine, FrameId, Mount, Override, ResponseHead};
     use crate::TimeZone;
     use crate::test_services::NullServices;
     use std::sync::Arc;
@@ -3142,7 +3161,7 @@ mod time_zone_tests {
             "globalThis.f = Intl.DateTimeFormat('en-US', \
              {year: 'numeric', month: '2-digit', day: '2-digit'}); ''",
         );
-        engine.set_time_zone(Some(zone("America/New_York")));
+        engine.set_time_zone(Override::Set(zone("America/New_York")));
         assert_eq!(
             evaluate(
                 &mut engine,

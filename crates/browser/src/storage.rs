@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use net::{
-    Cookie, CookieFilter, CookieJar, CookieOp, DirectCookie, InitiatorKind, RetrievalKind,
-    SameSiteCookiePolicy, ScriptCookieWrite, Site,
+    Cookie, CookieFilter, CookieJar, CookieOp, DirectCookie, InitiatorKind, MethodSafety,
+    RedirectContext, RetrievalKind, SameSiteCookiePolicy, ScriptCookieWrite, Site,
 };
 use renderer::ScriptCookie;
 use rt::Clock;
@@ -142,9 +142,9 @@ impl CookieStore {
             now: self.clock.now(),
             kind,
             initiator_kind: InitiatorKind::Fetch,
-            method_is_safe: true,
+            method_safety: MethodSafety::Safe,
             initiator: Some(origin),
-            cross_site_redirect: false,
+            redirect_context: RedirectContext::FirstParty,
             same_site_policy: SameSiteCookiePolicy::All,
             partition_key: partition_key.and_then(Site::parse),
         }
@@ -152,7 +152,7 @@ impl CookieStore {
 
     pub(crate) fn cookies_for(&self, url: &Url, partition_key: Option<&str>) -> String {
         let origin = url.origin();
-        self.lock().cookie_string(&self.fetch_op(
+        self.lock().cookie_header_and_touch(&self.fetch_op(
             url,
             &origin,
             RetrievalKind::NonHttp,
@@ -175,7 +175,12 @@ impl CookieStore {
     ) -> Vec<ScriptCookie> {
         let origin = url.origin();
         self.lock()
-            .records_for(&self.fetch_op(url, &origin, RetrievalKind::NonHttp, partition_key))
+            .records_for_and_touch(&self.fetch_op(
+                url,
+                &origin,
+                RetrievalKind::NonHttp,
+                partition_key,
+            ))
             .into_iter()
             .map(|record| ScriptCookie::from_record(&record))
             .collect()
@@ -188,7 +193,7 @@ impl CookieStore {
         partition_key: Option<&str>,
     ) {
         let origin = url.origin();
-        self.lock().store_script(
+        self.lock().store_cookie_store_write(
             write,
             &self.fetch_op(url, &origin, RetrievalKind::NonHttp, partition_key),
         );
@@ -197,7 +202,7 @@ impl CookieStore {
     pub(crate) fn cookie_records(&self, url: &Url) -> Vec<Cookie> {
         let origin = url.origin();
         self.lock()
-            .records_for(&self.fetch_op(url, &origin, RetrievalKind::Http, None))
+            .records_for_and_touch(&self.fetch_op(url, &origin, RetrievalKind::Http, None))
     }
 
     pub(crate) fn add_cookie(&self, cookie: &str, url: &Url) -> bool {

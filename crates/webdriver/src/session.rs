@@ -8,8 +8,8 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use browser::{
-    AutomationSession, BrowserHandle, FrameId, PromptBehavior, PromptBehaviorMap, TabHandle, TabId,
-    Target, UserContextId,
+    AutomationSession, BrowserHandle, FrameId, Override, PromptBehavior, PromptBehaviorMap,
+    TabHandle, TabId, Target, UserContextId,
 };
 use serde_json::{Map, Value, json};
 
@@ -957,9 +957,9 @@ pub(crate) async fn teardown_session(browser: &BrowserHandle, session: Session) 
     }
     for emulated in emulated_user_contexts {
         // https://w3c.github.io/webdriver-bidi/#session-emulated-user-agent
-        let _ = browser.set_user_context_identity_override(&emulated, None);
+        let _ = browser.set_user_context_identity_override(&emulated, Override::Clear);
         // https://w3c.github.io/webdriver-bidi/#command-emulation-setTimezoneOverride
-        let _ = browser.set_user_context_time_zone(&emulated, None);
+        let _ = browser.set_user_context_time_zone(&emulated, Override::Clear);
         // https://w3c.github.io/webdriver-bidi/#webdriver-configuration-user-contexts
         clear_emulation(browser, &Target::UserContext(emulated));
     }

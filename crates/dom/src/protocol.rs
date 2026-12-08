@@ -136,6 +136,7 @@ pub enum TabError {
     ActorStopped,
     RendererCrashed,
     RendererUnavailable { message: String },
+    RequestTimedOut { elapsed: std::time::Duration },
     ResourceLimit { resource: ResourceLimit },
     Render { message: String },
     Dom { message: String },
@@ -153,6 +154,13 @@ impl fmt::Display for TabError {
             Self::RendererCrashed => f.write_str("renderer crashed"),
             Self::RendererUnavailable { message } => {
                 write!(f, "renderer unavailable: {message}")
+            }
+            Self::RequestTimedOut { elapsed } => {
+                write!(
+                    f,
+                    "renderer request timed out after {}ms",
+                    elapsed.as_millis()
+                )
             }
             Self::ResourceLimit { resource } => write!(f, "resource limit reached: {resource}"),
             Self::Render { message } => write!(f, "render: {message}"),
@@ -1269,6 +1277,30 @@ pub type DialCancellation = Box<dyn FnOnce() + Send + 'static>;
 pub trait NetworkHost: Send + Sync + 'static {
     fn start_dial(&self, request: DialRequest, completion: DialCompletion) -> DialCancellation;
 
+    fn clock(&self) -> rt::Clock;
+
+    fn dial_blocking(
+        &self,
+        request: DialRequest,
+        timeout: std::time::Duration,
+    ) -> Result<DialOutcome, DialFailure>;
+
+    fn dial_read(&self, stream: StreamId) -> Result<Option<Vec<u8>>, DialFailure>;
+
+    fn cancel_stream(&self, stream: StreamId);
+
+    // https://xhr.spec.whatwg.org/#the-send(
+    fn dial_sync(&self, request: DialRequest) -> Result<DialOutcome, DialFailure>;
+}
+
+pub struct NoNetwork;
+
+impl NetworkHost for NoNetwork {
+    fn start_dial(&self, _request: DialRequest, completion: DialCompletion) -> DialCancellation {
+        completion(Err(DialFailure::Connect));
+        Box::new(|| {})
+    }
+
     fn clock(&self) -> rt::Clock {
         rt::Clock::default()
     }
@@ -1568,13 +1600,11 @@ pub trait BrowsingContextHost: Send + Sync + 'static {
     // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#simple-dialogs
     fn user_prompt(
         &self,
-        _frame: FrameId,
-        _kind: PromptKind,
-        _message: &str,
-        _default_value: Option<&str>,
-    ) -> PromptOutcome {
-        PromptOutcome::Dismissed
-    }
+        frame: FrameId,
+        kind: PromptKind,
+        message: &str,
+        default_value: Option<&str>,
+    ) -> PromptOutcome;
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#window-open-steps
     // https://html.spec.whatwg.org/multipage/browsers.html#popup-sandboxing-flag-set
     // https://w3c.github.io/webappsec-referrer-policy/#determine-requests-referrer
@@ -1585,6 +1615,68 @@ pub trait BrowsingContextHost: Send + Sync + 'static {
         opener: OpenerPolicy,
         source: &NavigationSource,
     ) -> Option<OpenedWindow>;
+
+    fn for_assignment(&self, assignment: u64) -> Option<std::sync::Arc<dyn BrowserServices>>;
+
+    // https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-auxiliary-browsing-context
+    fn opens_window_as_tab(&self) -> bool;
+
+    // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-creation-sandboxing-flags
+    fn frame_created(
+        &self,
+        frame: FrameId,
+        parent: FrameId,
+        kind: crate::FrameKind,
+        sandbox: SandboxFlags,
+    );
+
+    fn frame_destroyed(&self, frame: FrameId);
+
+    // https://html.spec.whatwg.org/multipage/document-sequences.html#the-rules-for-choosing-a-navigable
+    fn navigate_named(
+        &self,
+        name: &ContextName,
+        url: Option<&Url>,
+        opener: OpenerPolicy,
+        source: &NavigationSource,
+    ) -> Option<WindowId>;
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
+    fn navigate_top_level(&self, url: &Url, source: &NavigationSource) -> bool;
+
+    // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-name
+    fn set_window_name(&self, change: NameChange);
+
+    fn window_close(&self, window: WindowId);
+
+    fn window_opener(&self) -> Option<WindowId>;
+
+    fn window_post_message(&self, window: WindowId, message: PostedMessage);
+}
+
+pub struct NoBrowsingContextHost;
+
+impl BrowsingContextHost for NoBrowsingContextHost {
+    // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#simple-dialogs
+    fn user_prompt(
+        &self,
+        _frame: FrameId,
+        _kind: PromptKind,
+        _message: &str,
+        _default_value: Option<&str>,
+    ) -> PromptOutcome {
+        PromptOutcome::Dismissed
+    }
+
+    fn window_open(
+        &self,
+        _url: Option<&Url>,
+        _target: &TargetName,
+        _opener: OpenerPolicy,
+        _source: &NavigationSource,
+    ) -> Option<OpenedWindow> {
+        None
+    }
 
     fn for_assignment(&self, _assignment: u64) -> Option<std::sync::Arc<dyn BrowserServices>> {
         None
@@ -1610,11 +1702,13 @@ pub trait BrowsingContextHost: Send + Sync + 'static {
     // https://html.spec.whatwg.org/multipage/document-sequences.html#the-rules-for-choosing-a-navigable
     fn navigate_named(
         &self,
-        name: &ContextName,
-        url: Option<&Url>,
-        opener: OpenerPolicy,
-        source: &NavigationSource,
-    ) -> Option<WindowId>;
+        _name: &ContextName,
+        _url: Option<&Url>,
+        _opener: OpenerPolicy,
+        _source: &NavigationSource,
+    ) -> Option<WindowId> {
+        None
+    }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
     fn navigate_top_level(&self, _url: &Url, _source: &NavigationSource) -> bool {
@@ -1622,13 +1716,15 @@ pub trait BrowsingContextHost: Send + Sync + 'static {
     }
 
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-name
-    fn set_window_name(&self, change: NameChange);
+    fn set_window_name(&self, _change: NameChange) {}
 
-    fn window_close(&self, window: WindowId);
+    fn window_close(&self, _window: WindowId) {}
 
-    fn window_opener(&self) -> Option<WindowId>;
+    fn window_opener(&self) -> Option<WindowId> {
+        None
+    }
 
-    fn window_post_message(&self, window: WindowId, message: PostedMessage);
+    fn window_post_message(&self, _window: WindowId, _message: PostedMessage) {}
 }
 
 pub trait MessagingHost: Send + Sync + 'static {

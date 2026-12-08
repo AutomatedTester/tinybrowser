@@ -54,6 +54,35 @@ pub(crate) enum CreatedFrame {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EventOverflow {
+    pub dropped: usize,
+}
+
+impl std::fmt::Display for EventOverflow {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "the retained event queue dropped {} event(s)",
+            self.dropped
+        )
+    }
+}
+
+impl std::error::Error for EventOverflow {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LoadCheck {
+    EndOfTask,
+    AfterDocumentClose,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ParserDrive {
+    Continue,
+    FinishInput,
+}
+
 const MAX_PENDING_JS_FETCHES: usize = 256;
 const MAX_PENDING_EVENTS: usize = 2048;
 
@@ -589,7 +618,7 @@ pub(crate) struct Document {
     refresh: RefreshState,
     event_seq: Rc<std::cell::Cell<u64>>,
     events: Vec<(u64, RendererEvent)>,
-    events_overflowed: bool,
+    events_dropped: usize,
     js: Option<crate::js::JsRealm>,
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-createIsolatedWorld
     isolated_js: HashMap<crate::task_queue::RealmId, (Rc<RefCell<World>>, crate::js::JsRealm)>,
@@ -879,7 +908,7 @@ impl Document {
             refresh: RefreshState::default(),
             event_seq: Rc::clone(&runtime.event_seq),
             events: Vec::new(),
-            events_overflowed: false,
+            events_dropped: 0,
             js: None,
             isolated_js: HashMap::new(),
             isolated_names: HashMap::new(),
@@ -1966,10 +1995,11 @@ impl Document {
         !self.events.is_empty()
     }
 
-    pub(crate) fn take_events(&mut self) -> Result<Vec<(u64, RendererEvent)>, ()> {
-        if std::mem::take(&mut self.events_overflowed) {
+    pub(crate) fn take_events(&mut self) -> Result<Vec<(u64, RendererEvent)>, EventOverflow> {
+        let dropped = std::mem::take(&mut self.events_dropped);
+        if dropped > 0 {
             self.events.clear();
-            return Err(());
+            return Err(EventOverflow { dropped });
         }
         Ok(std::mem::take(&mut self.events))
     }
@@ -2250,18 +2280,15 @@ impl Document {
     }
 
     // https://html.spec.whatwg.org/multipage/parsing.html#the-input-stream
-    fn drive_parser_in_turn(&self, document: u32, close_input: bool) -> self::parser::Drive {
+    fn drive_parser_in_turn(&self, document: u32, drive: ParserDrive) -> self::parser::Drive {
         let world = &self.world;
-        let drive = || {
-            if close_input {
-                self::parser::close_input(world, document)
-            } else {
-                self::parser::drive(world, document)
-            }
+        let run = || match drive {
+            ParserDrive::Continue => self::parser::drive(world, document),
+            ParserDrive::FinishInput => self::parser::close_input(world, document),
         };
         match self.js.as_ref() {
-            Some(js) => js.with_parser_turn(drive),
-            None => drive(),
+            Some(js) => js.with_parser_turn(run),
+            None => run(),
         }
     }
 
@@ -2270,7 +2297,7 @@ impl Document {
         if self.js.is_none() && !self.ensure_js_ok() {
             return;
         }
-        let outcome = self.drive_parser_in_turn(document, false);
+        let outcome = self.drive_parser_in_turn(document, ParserDrive::Continue);
         self.adopt_js_work();
         self.deliver_mutations();
         if outcome == self::parser::Drive::Finished {
@@ -2287,7 +2314,7 @@ impl Document {
         self.parser_eof = true;
         if let Some(document) = self.streaming_document() {
             if self::parser::network_open(&self.world, document) {
-                let outcome = self.drive_parser_in_turn(document, true);
+                let outcome = self.drive_parser_in_turn(document, ParserDrive::FinishInput);
                 self.adopt_js_work();
                 self.deliver_mutations();
                 if outcome == self::parser::Drive::Finished {
@@ -2304,7 +2331,7 @@ impl Document {
         self.parser_eof = true;
         if let Some(document) = self.streaming_document() {
             if self::parser::network_open(&self.world, document) {
-                let outcome = self.drive_parser_in_turn(document, true);
+                let outcome = self.drive_parser_in_turn(document, ParserDrive::FinishInput);
                 self.adopt_js_work();
                 if outcome == self::parser::Drive::Finished {
                     self.finish_streaming_document(document);
@@ -4787,23 +4814,24 @@ impl Document {
         if let Some(document) = pending_end {
             self.finish_streaming_document(document);
         }
-        self.check_load_inner(true)
+        self.check_load_inner(LoadCheck::AfterDocumentClose)
     }
 
     // https://html.spec.whatwg.org/multipage/parsing.html#the-end
     fn check_load_after_task(&mut self) -> bool {
-        self.check_load_inner(false)
+        self.check_load_inner(LoadCheck::EndOfTask)
     }
 
     // https://html.spec.whatwg.org/multipage/parsing.html#the-end
-    fn check_load_inner(&mut self, resolve_layout: bool) -> bool {
+    fn check_load_inner(&mut self, check: LoadCheck) -> bool {
         self.pump_blitz_messages();
-        if resolve_layout {
+        match check {
             // https://html.spec.whatwg.org/multipage/images.html#update-the-image-data
-            self.settle_blitz_layout();
-        } else {
-            self.blitz_shell.take_redraw();
-            self.drain_image_settlements();
+            LoadCheck::AfterDocumentClose => self.settle_blitz_layout(),
+            LoadCheck::EndOfTask => {
+                self.blitz_shell.take_redraw();
+                self.drain_image_settlements();
+            }
         }
         self.drain_blitz_fetches();
         if !self.world.borrow().doc().parser_active {
@@ -4830,7 +4858,7 @@ impl Document {
         if self.parser_end_waiting {
             return false;
         }
-        if !resolve_layout
+        if check == LoadCheck::EndOfTask
             && self
                 .world
                 .borrow()
@@ -5182,7 +5210,7 @@ impl Document {
     pub(in crate::document) fn record_event(&mut self, event: RendererEvent) {
         if self.events.len() >= MAX_PENDING_EVENTS && !evict_oldest_diagnostic(&mut self.events) {
             if !event.is_diagnostic() {
-                self.events_overflowed = true;
+                self.events_dropped += 1;
             }
             return;
         }
@@ -5402,7 +5430,7 @@ mod tests {
         let _ready = engine.drain_ready();
         let events = engine
             .take_browser_events()
-            .expect("a console flood must not trip events_overflowed");
+            .expect("a console flood must not drop retained events");
         assert!(
             events.iter().any(|(_, event)| *event == BrowserEvent::Load),
             "the load event must survive a console flood that fills the retained event queue: {events:?}"

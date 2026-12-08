@@ -9,7 +9,8 @@ use crate::SHUTDOWN_TIMEOUT;
 use crate::wire::{Command as RendererCommand, Reply};
 use renderer::{
     BrowserEvent, ConsoleLevel, DialFailure, FrameId, HistoryUpdateKind, MAX_RESPONSE_BODY_BYTES,
-    Mount, RemoteValue, RendererEvent, ResourceLimit, ResponseHead, StackFrame, TabError,
+    Mount, Override, RemoteValue, RendererEvent, ResourceLimit, ResponseHead, ScriptInstallTiming,
+    StackFrame, TabError,
 };
 use rt::{JoinHandle, sleep_until, timeout};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -250,13 +251,13 @@ enum Command {
     Evaluate(EvaluateCommand),
     AddInitScript {
         source: String,
-        run_immediately: bool,
+        timing: ScriptInstallTiming,
         reply: ReplySender<u64>,
     },
     // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-addBinding
     AddBinding {
         name: String,
-        run_immediately: bool,
+        timing: ScriptInstallTiming,
         reply: ReplySender<()>,
     },
     RemoveInitScript {
@@ -635,21 +636,27 @@ impl TabHandle {
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setUserAgentOverride
-    pub async fn set_identity(&self, identity: Option<net::ValidIdentity>) -> Result<(), TabError> {
-        self.ask(|reply| {
-            Command::Emulate(EmulationCommand::SetIdentity {
-                identity: identity.map(Box::new),
-                reply,
-            })
-        })
-        .await
+    pub async fn set_identity(
+        &self,
+        identity: Override<net::ValidIdentity>,
+    ) -> Result<(), TabError> {
+        let identity = match identity {
+            Override::Set(identity) => Some(Box::new(identity)),
+            Override::Clear => None,
+        };
+        self.ask(|reply| Command::Emulate(EmulationCommand::SetIdentity { identity, reply }))
+            .await
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setTimezoneOverride
     pub async fn set_time_zone(
         &self,
-        time_zone: Option<renderer::TimeZone>,
+        time_zone: Override<renderer::TimeZone>,
     ) -> Result<(), TabError> {
+        let time_zone = match time_zone {
+            Override::Set(time_zone) => Some(time_zone),
+            Override::Clear => None,
+        };
         self.ask(|reply| Command::Emulate(EmulationCommand::SetTimeZone { time_zone, reply }))
             .await
     }
@@ -680,11 +687,11 @@ impl TabHandle {
     pub async fn add_init_script(
         &self,
         source: String,
-        run_immediately: bool,
+        timing: ScriptInstallTiming,
     ) -> Result<u64, TabError> {
         self.ask(|reply| Command::AddInitScript {
             source,
-            run_immediately,
+            timing,
             reply,
         })
         .await
@@ -696,10 +703,14 @@ impl TabHandle {
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-addBinding
-    pub async fn add_binding(&self, name: &str, run_immediately: bool) -> Result<(), TabError> {
+    pub async fn add_binding(
+        &self,
+        name: &str,
+        timing: ScriptInstallTiming,
+    ) -> Result<(), TabError> {
         self.ask(|reply| Command::AddBinding {
             name: name.to_owned(),
-            run_immediately,
+            timing,
             reply,
         })
         .await
@@ -1669,14 +1680,17 @@ impl Tab {
             return Err(TabError::ActorStopped);
         };
         let result = renderer.request(command).await;
-        if matches!(
-            result,
-            Err(TabError::ActorStopped | TabError::RendererUnavailable { .. })
-        ) {
-            self.mark_crashed().await;
-            return Err(TabError::RendererCrashed);
+        match result {
+            Err(TabError::ActorStopped | TabError::RendererUnavailable { .. }) => {
+                self.mark_crashed().await;
+                Err(TabError::RendererCrashed)
+            }
+            Err(TabError::RequestTimedOut { elapsed }) => {
+                self.mark_crashed().await;
+                Err(TabError::RequestTimedOut { elapsed })
+            }
+            other => other,
         }
-        result
     }
 
     // https://html.spec.whatwg.org/multipage/browsers.html#concept-document-origin
@@ -1717,14 +1731,17 @@ impl Tab {
             return Err(TabError::ActorStopped);
         };
         let result = renderer.request_bytes(command).await;
-        if matches!(
-            result,
-            Err(TabError::ActorStopped | TabError::RendererUnavailable { .. })
-        ) {
-            self.mark_crashed().await;
-            return Err(TabError::RendererCrashed);
+        match result {
+            Err(TabError::ActorStopped | TabError::RendererUnavailable { .. }) => {
+                self.mark_crashed().await;
+                Err(TabError::RendererCrashed)
+            }
+            Err(TabError::RequestTimedOut { elapsed }) => {
+                self.mark_crashed().await;
+                Err(TabError::RequestTimedOut { elapsed })
+            }
+            other => other,
         }
-        result
     }
 
     async fn renderer_request_rgba(
@@ -1741,14 +1758,17 @@ impl Tab {
             return Err(TabError::ActorStopped);
         };
         let result = renderer.request_rgba(command).await;
-        if matches!(
-            result,
-            Err(TabError::ActorStopped | TabError::RendererUnavailable { .. })
-        ) {
-            self.mark_crashed().await;
-            return Err(TabError::RendererCrashed);
+        match result {
+            Err(TabError::ActorStopped | TabError::RendererUnavailable { .. }) => {
+                self.mark_crashed().await;
+                Err(TabError::RendererCrashed)
+            }
+            Err(TabError::RequestTimedOut { elapsed }) => {
+                self.mark_crashed().await;
+                Err(TabError::RequestTimedOut { elapsed })
+            }
+            other => other,
         }
-        result
     }
 
     async fn mount_virtual(&mut self) -> Result<(), TabError> {
@@ -3147,15 +3167,15 @@ impl Command {
             Command::Evaluate(evaluate) => evaluate.serve(tab).await,
             Command::AddInitScript {
                 source,
-                run_immediately,
+                timing,
                 reply,
-            } => answer(reply, add_init_script(tab, source, run_immediately).await),
+            } => answer(reply, add_init_script(tab, source, timing).await),
             // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-addBinding
             Command::AddBinding {
                 name,
-                run_immediately,
+                timing,
                 reply,
-            } => answer(reply, add_binding(tab, name, run_immediately).await),
+            } => answer(reply, add_binding(tab, name, timing).await),
             Command::RemoveInitScript { id: script, reply } => {
                 answer(reply, remove_init_script(tab, script).await);
             }
@@ -3345,20 +3365,16 @@ async fn evaluate(tab: &mut Tab, frame: FrameId, source: String) -> Result<Strin
 async fn add_init_script(
     tab: &mut Tab,
     source: String,
-    run_immediately: bool,
+    timing: ScriptInstallTiming,
 ) -> Result<u64, TabError> {
     let id = tab.next_init_script;
     tab.next_init_script = tab.next_init_script.wrapping_add(1);
     tab.init_scripts.push((id, source.clone()));
     if tab.renderer.is_some() {
-        tab.renderer_request(RendererCommand::AddInitScript {
-            id,
-            source,
-            run_immediately,
-        })
-        .await
-        .and_then(reply_unit)
-        .map(|()| id)
+        tab.renderer_request(RendererCommand::AddInitScript { id, source, timing })
+            .await
+            .and_then(reply_unit)
+            .map(|()| id)
     } else {
         Ok(id)
     }
@@ -3376,23 +3392,24 @@ async fn remove_init_script(tab: &mut Tab, id: u64) -> Result<(), TabError> {
 }
 
 // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-addBinding
-async fn add_binding(tab: &mut Tab, name: String, run_immediately: bool) -> Result<(), TabError> {
+async fn add_binding(
+    tab: &mut Tab,
+    name: String,
+    timing: ScriptInstallTiming,
+) -> Result<(), TabError> {
     if !tab.bindings.contains(&name) {
         tab.bindings.push(name.clone());
     }
-    if run_immediately && tab.crashed {
+    if timing == ScriptInstallTiming::AlsoCurrentDocument && tab.crashed {
         return Err(TabError::RendererCrashed);
     }
-    if run_immediately && tab.renderer.is_none() {
+    if timing == ScriptInstallTiming::AlsoCurrentDocument && tab.renderer.is_none() {
         tab.mount_virtual().await?;
     }
     if tab.renderer.is_some() {
-        tab.renderer_request(RendererCommand::AddBinding {
-            name,
-            run_immediately,
-        })
-        .await
-        .and_then(reply_unit)
+        tab.renderer_request(RendererCommand::AddBinding { name, timing })
+            .await
+            .and_then(reply_unit)
     } else {
         Ok(())
     }
@@ -3457,6 +3474,7 @@ async fn set_time_zone(
         pending.mount.tab.time_zone.clone_from(&time_zone);
     }
     if tab.renderer.is_some() {
+        let time_zone = time_zone.map_or(Override::Clear, Override::Set);
         tab.renderer_request(RendererCommand::SetTimeZone { time_zone })
             .await
             .and_then(reply_unit)?;

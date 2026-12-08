@@ -244,17 +244,29 @@ impl fmt::Debug for CookieJar {
     }
 }
 
+// https://www.rfc-editor.org/rfc/rfc9110#section-9.2.1
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MethodSafety {
+    Safe,
+    Unsafe,
+}
+
+// https://httpwg.org/http-extensions/draft-ietf-httpbis-rfc6265bis.html#name-same-site-requests
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RedirectContext {
+    FirstParty,
+    CrossSite,
+}
+
 #[derive(Clone)]
 pub struct CookieOp<'a> {
     pub url: &'a Url,
     pub now: SystemTime,
     pub kind: RetrievalKind,
     pub initiator_kind: InitiatorKind,
-    // https://www.rfc-editor.org/rfc/rfc9110#section-9.2.1
-    pub method_is_safe: bool,
-    // https://httpwg.org/http-extensions/draft-ietf-httpbis-rfc6265bis.html#name-same-site-requests
+    pub method_safety: MethodSafety,
     pub initiator: Option<&'a Origin>,
-    pub cross_site_redirect: bool,
+    pub redirect_context: RedirectContext,
     pub same_site_policy: SameSiteCookiePolicy,
     // https://github.com/privacycg/CHIPS#algorithm
     pub partition_key: Option<Site>,
@@ -283,8 +295,12 @@ impl CookieJar {
     }
 
     // https://cookiestore.spec.whatwg.org/#set-a-cookie
-    pub fn store_script(&mut self, write: &ScriptCookieWrite, op: &CookieOp<'_>) -> bool {
-        self.store_write(write.clone().into_write(), op)
+    pub fn store_cookie_store_write(
+        &mut self,
+        write: &ScriptCookieWrite,
+        op: &CookieOp<'_>,
+    ) -> bool {
+        self.store_write(write.clone().into_cookie_store_write(), op)
     }
 
     fn store_write(&mut self, write: CookieWrite, op: &CookieOp<'_>) -> bool {
@@ -346,13 +362,16 @@ impl CookieJar {
         matched
     }
 
-    pub fn cookie_string(&mut self, op: &CookieOp<'_>) -> String {
+    pub fn cookie_header_and_touch(&mut self, op: &CookieOp<'_>) -> String {
         let matched = self.sorted_matches(op);
         cookie_header(matched.iter().map(|&index| &self.cookies[index]))
     }
 
     // https://w3c.github.io/webdriver-bidi/#event-network-beforeRequestSent
-    pub fn cookie_header_and_records(&mut self, op: &CookieOp<'_>) -> (String, Vec<Cookie>) {
+    pub fn cookie_header_and_records_and_touch(
+        &mut self,
+        op: &CookieOp<'_>,
+    ) -> (String, Vec<Cookie>) {
         let matched = self.sorted_matches(op);
         let header = cookie_header(matched.iter().map(|&index| &self.cookies[index]));
         let records = matched
@@ -365,7 +384,7 @@ impl CookieJar {
     // https://w3c.github.io/webdriver/#get-all-cookies
     // https://cookiestore.spec.whatwg.org/#query-cookies
     // https://httpwg.org/http-extensions/draft-ietf-httpbis-rfc6265bis.html#section-5.4
-    pub fn records_for(&mut self, op: &CookieOp<'_>) -> Vec<Cookie> {
+    pub fn records_for_and_touch(&mut self, op: &CookieOp<'_>) -> Vec<Cookie> {
         self.evict_expired(op.now);
         let Some(host) = canonicalize_host(op.url) else {
             return Vec::new();
@@ -716,7 +735,7 @@ impl ScriptCookieWrite {
         })
     }
 
-    fn into_write(self) -> CookieWrite {
+    fn into_cookie_store_write(self) -> CookieWrite {
         let (expiry, max_age) = match self.lifetime {
             Some(ScriptLifetime::Expiry(time)) => (Some(time), None),
             Some(ScriptLifetime::MaxAge(seconds)) => (None, Some(seconds)),
@@ -1260,7 +1279,7 @@ fn samesite_allows(same_site: SameSite, context: SiteContext) -> bool {
 impl CookieOp<'_> {
     // https://httpwg.org/http-extensions/draft-ietf-httpbis-rfc6265bis.html#name-same-site-and-cross-site
     fn site_context(&self) -> SiteContext {
-        if self.cross_site_redirect {
+        if self.redirect_context == RedirectContext::CrossSite {
             return SiteContext::CrossSite;
         }
         if self.initiator_kind == InitiatorKind::Fetch
@@ -1274,7 +1293,9 @@ impl CookieOp<'_> {
             Some(from) => {
                 if origins_same_site(from, &self.url.origin()) {
                     SiteContext::SameSite
-                } else if self.initiator_kind == InitiatorKind::Navigation && self.method_is_safe {
+                } else if self.initiator_kind == InitiatorKind::Navigation
+                    && self.method_safety == MethodSafety::Safe
+                {
                     SiteContext::SafeNavigation
                 } else {
                     SiteContext::CrossSite
@@ -1680,8 +1701,9 @@ mod tests {
 
     use super::{
         Cookie, CookieDomain, CookieFilter, CookieJar, CookieOp, DirectCookie, InitiatorKind,
-        MAX_LIFETIME, RetrievalKind, SameSite, SameSiteCookiePolicy, ScriptCookieWrite,
-        ScriptLifetime, Site, schemeful_same_site, site, site_for_origin, unix_millis,
+        MAX_LIFETIME, MethodSafety, RedirectContext, RetrievalKind, SameSite, SameSiteCookiePolicy,
+        ScriptCookieWrite, ScriptLifetime, Site, schemeful_same_site, site, site_for_origin,
+        unix_millis,
     };
     const NOW: u64 = 1_791_763_200;
     const DAY: Duration = Duration::from_hours(24);
@@ -1715,9 +1737,9 @@ mod tests {
             now,
             kind,
             initiator_kind: InitiatorKind::Navigation,
-            method_is_safe: true,
+            method_safety: MethodSafety::Safe,
             initiator: None,
-            cross_site_redirect: false,
+            redirect_context: RedirectContext::FirstParty,
             same_site_policy: crate::SameSiteCookiePolicy::All,
             partition_key: None,
         }
@@ -1740,13 +1762,16 @@ mod tests {
         let mut jar = CookieJar::default();
         assert!(jar.store("a=1; Path=/; Secure", &http(&site, at(NOW))));
         let first = jar
-            .records_for(&http(&site, at(NOW + 10)))
+            .records_for_and_touch(&http(&site, at(NOW + 10)))
             .into_iter()
             .next()
             .expect("cookie stored");
-        assert_eq!(jar.cookie_string(&http(&site, at(NOW + 20))), "a=1");
+        assert_eq!(
+            jar.cookie_header_and_touch(&http(&site, at(NOW + 20))),
+            "a=1"
+        );
         let later = jar
-            .records_for(&http(&site, at(NOW + 20)))
+            .records_for_and_touch(&http(&site, at(NOW + 20)))
             .into_iter()
             .next()
             .expect("cookie still stored");
@@ -1756,7 +1781,7 @@ mod tests {
 
         assert!(jar.store("a=2; Path=/; Secure", &http(&site, at(NOW))));
         let changed = jar
-            .records_for(&http(&site, at(NOW)))
+            .records_for_and_touch(&http(&site, at(NOW)))
             .into_iter()
             .next()
             .expect("cookie replaced");
@@ -1773,7 +1798,7 @@ mod tests {
             "a=domain; Path=/; Secure; Domain=example.com",
             &http(&site, at(NOW))
         ));
-        let records = jar.records_for(&http(&site, at(NOW)));
+        let records = jar.records_for_and_touch(&http(&site, at(NOW)));
         assert_eq!(records.len(), 2);
         assert_ne!(records[0].key(), records[1].key());
     }
@@ -1785,7 +1810,8 @@ mod tests {
         let mut jar = CookieJar::default();
         assert!(jar.store("x=root; Path=/; Secure", &http(&root, at(NOW))));
         assert!(jar.store("x=deep; Path=/dir; Secure", &http(&root, at(NOW + 1))));
-        let records = jar.records_for(&http(&url("https://example.com/dir/page"), at(NOW + 2)));
+        let records =
+            jar.records_for_and_touch(&http(&url("https://example.com/dir/page"), at(NOW + 2)));
         assert_eq!(
             records
                 .iter()
@@ -1804,14 +1830,14 @@ mod tests {
             &partitioned(&site, at(NOW), "https://a.test"),
         ));
         assert_eq!(
-            jar.cookie_string(&partitioned(&site, at(NOW), "https://a.test")),
+            jar.cookie_header_and_touch(&partitioned(&site, at(NOW), "https://a.test")),
             "__Host-p=1"
         );
         assert_eq!(
-            jar.cookie_string(&partitioned(&site, at(NOW), "https://b.test")),
+            jar.cookie_header_and_touch(&partitioned(&site, at(NOW), "https://b.test")),
             ""
         );
-        assert_eq!(jar.cookie_string(&http(&site, at(NOW))), "");
+        assert_eq!(jar.cookie_header_and_touch(&http(&site, at(NOW))), "");
     }
 
     #[test]
@@ -1827,7 +1853,7 @@ mod tests {
             &http(&site, at(NOW)),
         ));
         assert_eq!(
-            jar.cookie_string(&partitioned(&site, at(NOW), "https://a.test")),
+            jar.cookie_header_and_touch(&partitioned(&site, at(NOW), "https://a.test")),
             ""
         );
     }
@@ -1845,11 +1871,11 @@ mod tests {
             &partitioned(&site, at(NOW), "https://b.test"),
         ));
         assert_eq!(
-            jar.cookie_string(&partitioned(&site, at(NOW), "https://a.test")),
+            jar.cookie_header_and_touch(&partitioned(&site, at(NOW), "https://a.test")),
             "__Host-p=a"
         );
         assert_eq!(
-            jar.cookie_string(&partitioned(&site, at(NOW), "https://b.test")),
+            jar.cookie_header_and_touch(&partitioned(&site, at(NOW), "https://b.test")),
             "__Host-p=b"
         );
         assert!(jar.store(
@@ -1857,11 +1883,11 @@ mod tests {
             &partitioned(&site, at(NOW), "https://a.test"),
         ));
         assert_eq!(
-            jar.cookie_string(&partitioned(&site, at(NOW), "https://a.test")),
+            jar.cookie_header_and_touch(&partitioned(&site, at(NOW), "https://a.test")),
             ""
         );
         assert_eq!(
-            jar.cookie_string(&partitioned(&site, at(NOW), "https://b.test")),
+            jar.cookie_header_and_touch(&partitioned(&site, at(NOW), "https://b.test")),
             "__Host-p=b"
         );
     }
@@ -1872,11 +1898,11 @@ mod tests {
         let mut jar = CookieJar::default();
         assert!(jar.store("plain=1; Path=/", &http(&site, at(NOW))));
         assert_eq!(
-            jar.cookie_string(&partitioned(&site, at(NOW), "https://a.test")),
+            jar.cookie_header_and_touch(&partitioned(&site, at(NOW), "https://a.test")),
             "plain=1"
         );
         assert_eq!(
-            jar.cookie_string(&partitioned(&site, at(NOW), "https://b.test")),
+            jar.cookie_header_and_touch(&partitioned(&site, at(NOW), "https://b.test")),
             "plain=1"
         );
     }
@@ -1888,7 +1914,10 @@ mod tests {
         let mut jar = CookieJar::default();
         assert!(jar.store("a=1; Secure; Max-Age=1", &http(&secure, at(NOW))));
         assert!(jar.store("a=2", &http(&plain, at(NOW + 2))));
-        assert_eq!(jar.cookie_string(&http(&plain, at(NOW + 2))), "a=2");
+        assert_eq!(
+            jar.cookie_header_and_touch(&http(&plain, at(NOW + 2))),
+            "a=2"
+        );
     }
 
     #[test]
@@ -1898,7 +1927,7 @@ mod tests {
         assert!(jar.store("h=1; HttpOnly; Max-Age=1", &http(&page, at(NOW))));
         let script = op(&page, at(NOW + 2), RetrievalKind::NonHttp);
         assert!(jar.store("h=2", &script.clone()));
-        assert_eq!(jar.cookie_string(&script), "h=2");
+        assert_eq!(jar.cookie_header_and_touch(&script), "h=2");
     }
 
     #[test]
@@ -1908,7 +1937,10 @@ mod tests {
         assert!(jar.store("x=1; Max-Age=2", &http(&page, at(NOW))));
         assert!(jar.store("y=1", &http(&page, at(NOW + 1))));
         assert!(jar.store("x=2", &http(&page, at(NOW + 3))));
-        assert_eq!(jar.cookie_string(&http(&page, at(NOW + 3))), "y=1; x=2");
+        assert_eq!(
+            jar.cookie_header_and_touch(&http(&page, at(NOW + 3))),
+            "y=1; x=2"
+        );
     }
 
     #[test]
@@ -1947,7 +1979,7 @@ mod tests {
         let page = url("https://a.www.ck/");
         assert!(jar.store("a=1; Domain=www.ck", &http(&page, at(NOW))));
         assert_eq!(
-            jar.cookie_string(&http(&url("https://b.www.ck/"), at(NOW))),
+            jar.cookie_header_and_touch(&http(&url("https://b.www.ck/"), at(NOW))),
             "a=1"
         );
     }
@@ -2012,7 +2044,7 @@ mod tests {
         let mut jar = CookieJar::default();
         assert!(jar.store("a=1", &http(&page, at(NOW))));
         assert!(jar.store("a=1; Max-Age=-99999999999999999999", &http(&page, at(NOW))));
-        assert_eq!(jar.cookie_string(&http(&page, at(NOW))), "");
+        assert_eq!(jar.cookie_header_and_touch(&http(&page, at(NOW))), "");
     }
 
     #[test]
@@ -2038,11 +2070,15 @@ mod tests {
         ] {
             let mut jar = CookieJar::default();
             assert!(jar.store(line, &http(&page, at(NOW))), "{line}");
-            let records = jar.records_for(&http(&page, at(NOW)));
+            let records = jar.records_for_and_touch(&http(&page, at(NOW)));
             assert_eq!(records.len(), 1, "{line}");
             assert!(records[0].domain.is_host_only(), "{line}");
             assert_eq!(records[0].domain.host(), "sub.example.com", "{line}");
-            assert_eq!(jar.cookie_string(&http(&child, at(NOW))), "", "{line}");
+            assert_eq!(
+                jar.cookie_header_and_touch(&http(&child, at(NOW))),
+                "",
+                "{line}"
+            );
         }
     }
 
@@ -2089,7 +2125,7 @@ mod tests {
             &http(&page, at(NOW))
         ));
         assert_eq!(jar.snapshot(), [] as [Cookie; 0]);
-        assert_eq!(jar.cookie_string(&http(&page, at(NOW))), "a=1");
+        assert_eq!(jar.cookie_header_and_touch(&http(&page, at(NOW))), "a=1");
     }
 
     #[test]
@@ -2101,7 +2137,7 @@ mod tests {
             "a=1; Expires=Mon, 01 Jan 1601 00:00:00 GMT",
             &http(&page, at(NOW))
         ));
-        assert_eq!(jar.cookie_string(&http(&page, at(NOW))), "");
+        assert_eq!(jar.cookie_header_and_touch(&http(&page, at(NOW))), "");
     }
 
     #[test]
@@ -2113,7 +2149,7 @@ mod tests {
             &http(&page, at(NOW))
         ));
         assert_eq!(jar.snapshot(), [] as [Cookie; 0]);
-        assert_eq!(jar.cookie_string(&http(&page, at(NOW))), "a=1");
+        assert_eq!(jar.cookie_header_and_touch(&http(&page, at(NOW))), "a=1");
     }
 
     #[test]
@@ -2133,7 +2169,7 @@ mod tests {
         assert!(jar.store("a=1; Secure", &http(&secure, at(NOW))));
         assert!(!jar.store("a=2", &http(&plain, at(NOW))));
         assert!(jar.store("a=3", &http(&secure, at(NOW))));
-        assert_eq!(jar.cookie_string(&http(&plain, at(NOW))), "a=3");
+        assert_eq!(jar.cookie_header_and_touch(&http(&plain, at(NOW))), "a=3");
     }
 
     fn record(name: &str, value: &str) -> Cookie {
@@ -2155,7 +2191,7 @@ mod tests {
     fn restored(records: Vec<Cookie>) -> String {
         let mut jar = CookieJar::default();
         jar.restore(records, at(NOW));
-        jar.cookie_string(&http(&url("https://example.com/a/b"), at(NOW)))
+        jar.cookie_header_and_touch(&http(&url("https://example.com/a/b"), at(NOW)))
     }
 
     #[test]
@@ -2215,7 +2251,10 @@ mod tests {
 
         let mut restored = CookieJar::default();
         restored.restore(records, at(NOW));
-        assert_eq!(restored.cookie_string(&http(&page, at(NOW))), "a=1");
+        assert_eq!(
+            restored.cookie_header_and_touch(&http(&page, at(NOW))),
+            "a=1"
+        );
     }
 
     #[test]
@@ -2230,7 +2269,10 @@ mod tests {
 
         let mut restored = CookieJar::default();
         restored.restore(records, at(NOW));
-        assert_eq!(restored.cookie_string(&http(&page, at(NOW))), "a=1");
+        assert_eq!(
+            restored.cookie_header_and_touch(&http(&page, at(NOW))),
+            "a=1"
+        );
     }
 
     #[test]
@@ -2239,7 +2281,10 @@ mod tests {
         let mut jar = CookieJar::default();
         assert!(jar.store("a=1; Secure; Max-Age=1", &http(&page, at(NOW))));
         jar.restore(vec![record("a", "2")], at(NOW + 2));
-        assert_eq!(jar.cookie_string(&http(&page, at(NOW + 2))), "a=2");
+        assert_eq!(
+            jar.cookie_header_and_touch(&http(&page, at(NOW + 2))),
+            "a=2"
+        );
     }
 
     #[test]
@@ -2325,7 +2370,7 @@ mod tests {
         let mut jar = CookieJar::default();
         assert!(jar.store("a=1; Secure; Max-Age=60", &http(&page, at(NOW))));
         jar.restore(vec![record("a", "2")], at(NOW));
-        assert_eq!(jar.cookie_string(&http(&page, at(NOW))), "a=1");
+        assert_eq!(jar.cookie_header_and_touch(&http(&page, at(NOW))), "a=1");
         jar.restore(
             vec![Cookie {
                 secure: true,
@@ -2333,7 +2378,7 @@ mod tests {
             }],
             at(NOW),
         );
-        assert_eq!(jar.cookie_string(&http(&page, at(NOW))), "a=3");
+        assert_eq!(jar.cookie_header_and_touch(&http(&page, at(NOW))), "a=3");
     }
 
     #[test]
@@ -2342,13 +2387,19 @@ mod tests {
         let other = url("https://other.test/").origin();
         let mut jar = CookieJar::default();
         assert!(jar.store("lax=1; SameSite=Lax", &http(&page, at(NOW))));
-        let cross_site = |method_is_safe| CookieOp {
+        let cross_site = |method_safety| CookieOp {
             initiator: Some(&other),
-            method_is_safe,
+            method_safety,
             ..http(&page, at(NOW))
         };
-        assert_eq!(jar.cookie_string(&cross_site(true)), "lax=1");
-        assert_eq!(jar.cookie_string(&cross_site(false)), "");
+        assert_eq!(
+            jar.cookie_header_and_touch(&cross_site(MethodSafety::Safe)),
+            "lax=1"
+        );
+        assert_eq!(
+            jar.cookie_header_and_touch(&cross_site(MethodSafety::Unsafe)),
+            ""
+        );
     }
 
     // https://httpwg.org/http-extensions/draft-ietf-httpbis-rfc6265bis.html#name-same-site-and-cross-site
@@ -2369,7 +2420,7 @@ mod tests {
                 ..http(&page, at(NOW))
             };
             assert_eq!(
-                jar.cookie_string(&request),
+                jar.cookie_header_and_touch(&request),
                 "strict=1",
                 "{initiator:?} is same-site with the target"
             );
@@ -2383,7 +2434,7 @@ mod tests {
                 ..http(&page, at(NOW))
             };
             assert_eq!(
-                jar.cookie_string(&request),
+                jar.cookie_header_and_touch(&request),
                 "",
                 "{}",
                 initiator.ascii_serialization()
@@ -2403,7 +2454,7 @@ mod tests {
             ("https://example.com.evil.test/", ""),
         ] {
             assert_eq!(
-                jar.cookie_string(&http(&url(host), at(NOW))),
+                jar.cookie_header_and_touch(&http(&url(host), at(NOW))),
                 expected,
                 "{host}"
             );
@@ -2421,7 +2472,7 @@ mod tests {
         ] {
             jar.clear();
             assert!(jar.store("a=1", &http(&url(request), at(NOW))), "{request}");
-            let records = jar.records_for(&http(&url(request), at(NOW)));
+            let records = jar.records_for_and_touch(&http(&url(request), at(NOW)));
             assert_eq!(records[0].path, path, "{request}");
         }
     }
@@ -2457,7 +2508,7 @@ mod tests {
         let mut jar = CookieJar::default();
         assert!(jar.store("s=1; Secure", &http(&page, at(NOW))));
         fill(&mut jar, &page, (0..50).map(|i| format!("n{i}")), 1);
-        let header = jar.cookie_string(&http(&page, at(NOW + 100)));
+        let header = jar.cookie_header_and_touch(&http(&page, at(NOW + 100)));
         assert_eq!(header.split("; ").count(), 50);
         assert!(header.starts_with("s=1; n1=1"), "{header}");
     }
@@ -2468,9 +2519,9 @@ mod tests {
         let mut jar = CookieJar::default();
         fill(&mut jar, &page, (0..50).map(|i| format!("c{i}")), 0);
         assert!(jar.store("c0=2", &http(&page, at(NOW + 50))));
-        jar.cookie_string(&http(&page, at(NOW + 60)));
+        jar.cookie_header_and_touch(&http(&page, at(NOW + 60)));
         assert!(jar.store("c50=1", &http(&page, at(NOW + 61))));
-        let header = jar.cookie_string(&http(&page, at(NOW + 62)));
+        let header = jar.cookie_header_and_touch(&http(&page, at(NOW + 62)));
         assert!(!header.contains("c0="), "{header}");
         assert!(header.starts_with("c1=1; "), "{header}");
     }
@@ -2489,10 +2540,10 @@ mod tests {
         assert!(jar.store("extra=1", &http(&pages[1], at(NOW + 100))));
         let counts: Vec<usize> = pages
             .iter()
-            .map(|page| jar.records_for(&http(page, at(NOW + 100))).len())
+            .map(|page| jar.records_for_and_touch(&http(page, at(NOW + 100))).len())
             .collect();
         assert_eq!(counts, [50, 50, 50]);
-        let b = jar.cookie_string(&http(&pages[1], at(NOW + 100)));
+        let b = jar.cookie_header_and_touch(&http(&pages[1], at(NOW + 100)));
         assert!(!b.contains("k0="), "{b}");
         assert!(b.contains("extra=1"), "{b}");
     }
@@ -2512,19 +2563,22 @@ mod tests {
             now: at(NOW + 1),
             kind: RetrievalKind::Http,
             initiator_kind: InitiatorKind::Fetch,
-            method_is_safe: true,
+            method_safety: MethodSafety::Safe,
             initiator: Some(&bank_origin),
-            cross_site_redirect: false,
+            redirect_context: RedirectContext::FirstParty,
             same_site_policy: crate::SameSiteCookiePolicy::All,
             partition_key: Site::parse("https://attacker.example"),
         };
-        assert_eq!(jar.cookie_string(&embedded_fetch.clone()), "n=1");
+        assert_eq!(jar.cookie_header_and_touch(&embedded_fetch.clone()), "n=1");
 
         let first_party_fetch = CookieOp {
             partition_key: Site::parse("https://bank.example"),
             ..embedded_fetch
         };
-        assert_eq!(jar.cookie_string(&first_party_fetch), "s=1; l=1; n=1");
+        assert_eq!(
+            jar.cookie_header_and_touch(&first_party_fetch),
+            "s=1; l=1; n=1"
+        );
     }
 
     // https://httpwg.org/http-extensions/draft-ietf-httpbis-rfc6265bis.html#name-same-site-and-cross-site
@@ -2552,19 +2606,22 @@ mod tests {
             now: at(NOW + 1),
             kind: RetrievalKind::Http,
             initiator_kind: InitiatorKind::Fetch,
-            method_is_safe: true,
+            method_safety: MethodSafety::Safe,
             initiator: Some(&bank_origin),
-            cross_site_redirect: false,
+            redirect_context: RedirectContext::FirstParty,
             same_site_policy: SameSiteCookiePolicy::All,
             partition_key: Site::parse("https://bank.example"),
         };
-        assert_eq!(jar.cookie_string(&first_party.clone()), "d=1; l=1; n=1");
+        assert_eq!(
+            jar.cookie_header_and_touch(&first_party.clone()),
+            "d=1; l=1; n=1"
+        );
 
         let third_party = CookieOp {
             partition_key: Site::parse("https://attacker.example"),
             ..first_party
         };
-        assert_eq!(jar.cookie_string(&third_party), "n=1");
+        assert_eq!(jar.cookie_header_and_touch(&third_party), "n=1");
     }
 
     // https://privacycg.github.io/saa-non-cookie-storage/#shared-worker
@@ -2588,7 +2645,7 @@ mod tests {
             }
         ));
         assert_eq!(
-            jar.cookie_string(&CookieOp {
+            jar.cookie_header_and_touch(&CookieOp {
                 same_site_policy: policy,
                 ..http(&page, at(NOW))
             }),
@@ -2602,7 +2659,7 @@ mod tests {
             }
         ));
         assert_eq!(
-            jar.cookie_string(&CookieOp {
+            jar.cookie_header_and_touch(&CookieOp {
                 same_site_policy: policy,
                 ..http(&page, at(NOW))
             }),
@@ -2626,13 +2683,13 @@ mod tests {
             )
             .expect("valid script write")
         };
-        assert!(jar.store_script(
+        assert!(jar.store_cookie_store_write(
             &write(unix_millis(1_000).map(ScriptLifetime::Expiry)),
             &http(&page, at(NOW))
         ));
-        assert_eq!(jar.cookie_string(&http(&page, at(NOW))), "");
+        assert_eq!(jar.cookie_header_and_touch(&http(&page, at(NOW))), "");
         let far = unix_millis(i64::MAX).expect("in range");
-        assert!(jar.store_script(
+        assert!(jar.store_cookie_store_write(
             &write(Some(ScriptLifetime::Expiry(far))),
             &http(&page, at(NOW))
         ));
@@ -2648,18 +2705,18 @@ mod tests {
         cookie.secure = true;
         cookie.partition_key = top;
         jar.restore(vec![cookie], at(NOW));
-        assert_eq!(jar.records_for(&http(&page, at(NOW))).len(), 0);
+        assert_eq!(jar.records_for_and_touch(&http(&page, at(NOW))).len(), 0);
         assert_eq!(
-            jar.records_for(&partitioned(&page, at(NOW), "https://top.example"))
+            jar.records_for_and_touch(&partitioned(&page, at(NOW), "https://top.example"))
                 .len(),
             1
         );
         assert_eq!(
-            jar.cookie_string(&partitioned(&page, at(NOW), "https://top.example")),
+            jar.cookie_header_and_touch(&partitioned(&page, at(NOW), "https://top.example")),
             "a=1"
         );
         assert_eq!(
-            jar.cookie_string(&partitioned(&page, at(NOW), "https://other.example")),
+            jar.cookie_header_and_touch(&partitioned(&page, at(NOW), "https://other.example")),
             ""
         );
     }
@@ -2670,7 +2727,7 @@ mod tests {
         let mut jar = CookieJar::default();
         assert!(jar.store("a=1", &http(&page, at(NOW))));
         assert!(jar.store("a=2", &http(&page, at(NOW))));
-        assert_eq!(jar.cookie_string(&http(&page, at(NOW))), "a=2");
+        assert_eq!(jar.cookie_header_and_touch(&http(&page, at(NOW))), "a=2");
     }
 
     fn plain_direct(name: &str, value: &str) -> DirectCookie {

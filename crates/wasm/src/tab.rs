@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use browser::{
     AutomationSession, BrowserHandle, ExecuteScriptOptions, FrameInfo, ImportedHistoryEntry,
-    NavigableUrl, TabEvent, TabHandle,
+    NavigableUrl, Override, ScriptInstallTiming, TabEvent, TabHandle,
 };
 use renderer::{FrameId, HistoryHandling, RemoteValue, ScriptSource};
 
@@ -285,10 +285,13 @@ impl GuestTab for Tab {
     }
 
     fn add_init_script(&self, script: String) -> u64 {
-        runtime::drive_sync(self.handle.add_init_script(script, false))
-            .ok()
-            .and_then(Result::ok)
-            .unwrap_or_default()
+        runtime::drive_sync(
+            self.handle
+                .add_init_script(script, ScriptInstallTiming::OnlyNextDocument),
+        )
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default()
     }
 
     fn remove_init_script(&self, id: u64) {
@@ -296,7 +299,10 @@ impl GuestTab for Tab {
     }
 
     fn add_binding(&self, name: String) {
-        let _ = runtime::drive_sync(self.handle.add_binding(&name, true));
+        let _ = runtime::drive_sync(
+            self.handle
+                .add_binding(&name, ScriptInstallTiming::AlsoCurrentDocument),
+        );
     }
 
     fn eval(&self, source: String) -> Result<String, String> {
@@ -492,7 +498,11 @@ impl GuestTab for Tab {
     fn set_identity(&self, value: Option<WireIdentitySpec>) -> Result<(), String> {
         self.ensure_open()?;
         let identity = value.map(crate::identity::valid).transpose()?;
-        runtime::drive_sync(self.handle.set_identity(identity))?.map_err(|error| error.to_string())
+        runtime::drive_sync(
+            self.handle
+                .set_identity(identity.map_or(Override::Clear, Override::Set)),
+        )?
+        .map_err(|error| error.to_string())
     }
 
     fn user_agent(&self) -> String {

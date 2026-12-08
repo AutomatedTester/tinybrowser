@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::future::Future;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -31,13 +32,30 @@ pub(crate) mod embedded;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) mod process;
 
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+pub const DEFAULT_RENDERER_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
-fn request_timeout() -> Duration {
-    std::env::var_os("TINYBROWSER_RENDERER_REQUEST_TIMEOUT_MS")
-        .and_then(|value| value.to_str()?.parse::<u64>().ok())
-        .filter(|millis| *millis > 0)
-        .map_or(REQUEST_TIMEOUT, Duration::from_millis)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RendererCallPolicy {
+    pub request_timeout: Duration,
+}
+
+impl Default for RendererCallPolicy {
+    fn default() -> Self {
+        Self {
+            request_timeout: DEFAULT_RENDERER_REQUEST_TIMEOUT,
+        }
+    }
+}
+
+impl RendererCallPolicy {
+    #[must_use]
+    pub fn from_env() -> Self {
+        let request_timeout = std::env::var_os("TINYBROWSER_RENDERER_REQUEST_TIMEOUT_MS")
+            .and_then(|value| value.to_str()?.parse::<u64>().ok())
+            .filter(|millis| *millis > 0)
+            .map_or(DEFAULT_RENDERER_REQUEST_TIMEOUT, Duration::from_millis);
+        Self { request_timeout }
+    }
 }
 
 const MAX_RENDERER_STREAM_BYTES: usize = 64 * 1024 * 1024;
@@ -74,6 +92,7 @@ pub(crate) struct RendererHandle {
     pub(crate) lock: Arc<Mutex<Option<RendererLock>>>,
     pub(crate) assignments: AtomicUsize,
     events: Mutex<Option<EventSubscription>>,
+    policy: RendererCallPolicy,
     _slot: tokio::sync::OwnedSemaphorePermit,
 }
 
@@ -95,12 +114,7 @@ impl ResponseWriter {
     }
 
     async fn send(&self, payload: Vec<u8>) -> Result<(), TabError> {
-        if let Ok(result) = timeout(request_timeout(), self.upload.write(payload)).await {
-            result.map_err(|_| TabError::ActorStopped)
-        } else {
-            self.process.interrupt();
-            Err(TabError::ActorStopped)
-        }
+        self.process.bounded(self.upload.write(payload)).await
     }
 
     pub(crate) async fn finish(self) -> Result<Reply, TabError> {
@@ -109,12 +123,7 @@ impl ResponseWriter {
             process,
             upload,
         } = self;
-        let response = if let Ok(result) = timeout(request_timeout(), upload.finish()).await {
-            result.map_err(|_| TabError::ActorStopped)?
-        } else {
-            process.interrupt();
-            return Err(TabError::ActorStopped);
-        };
+        let response = process.bounded(upload.finish()).await?;
         decode_reply(assignment, response)
     }
 
@@ -124,19 +133,31 @@ impl ResponseWriter {
             process,
             upload,
         } = self;
-        let response = if let Ok(result) =
-            timeout(request_timeout(), upload.abort(format!("{failure:?}"))).await
-        {
-            result.map_err(|_| TabError::ActorStopped)?
-        } else {
-            process.interrupt();
-            return Err(TabError::ActorStopped);
-        };
+        let response = process
+            .bounded(upload.abort(format!("{failure:?}")))
+            .await?;
         decode_reply(assignment, response)
     }
 }
 
 impl RendererHandle {
+    async fn bounded<T>(
+        &self,
+        future: impl Future<Output = Result<T, exchange::Error>>,
+    ) -> Result<T, TabError> {
+        let started = Instant::now();
+        match timeout(self.policy.request_timeout, future).await {
+            Ok(Ok(value)) => Ok(value),
+            Ok(Err(_)) => Err(TabError::ActorStopped),
+            Err(_) => {
+                self.interrupt();
+                Err(TabError::RequestTimedOut {
+                    elapsed: started.elapsed(),
+                })
+            }
+        }
+    }
+
     pub(crate) fn bind(
         &self,
         target: &RendererLock,
@@ -197,20 +218,12 @@ impl RendererHandle {
         assignment: RendererAssignmentId,
         command: RendererCommand,
     ) -> Result<Reply, TabError> {
-        let response = if let Ok(result) = timeout(
-            request_timeout(),
-            self.client.call(RendererCall::Command {
+        let response = self
+            .bounded(self.client.call(RendererCall::Command {
                 assignment,
                 command,
-            }),
-        )
-        .await
-        {
-            result.map_err(|_| TabError::ActorStopped)?
-        } else {
-            self.interrupt();
-            return Err(TabError::ActorStopped);
-        };
+            }))
+            .await?;
         decode_reply(assignment, response)
     }
 
@@ -219,23 +232,15 @@ impl RendererHandle {
         assignment: RendererAssignmentId,
         command: RendererCommand,
     ) -> Result<Vec<u8>, TabError> {
-        let (response, bytes) = if let Ok(result) = timeout(
-            request_timeout(),
-            self.client.call_download(
+        let (response, bytes) = self
+            .bounded(self.client.call_download(
                 RendererCall::Command {
                     assignment,
                     command,
                 },
                 MAX_RENDERER_STREAM_BYTES,
-            ),
-        )
-        .await
-        {
-            result.map_err(|_| TabError::ActorStopped)?
-        } else {
-            self.interrupt();
-            return Err(TabError::ActorStopped);
-        };
+            ))
+            .await?;
         match decode_reply(assignment, response)? {
             Reply::Screenshot {
                 result: Ok(expected),
@@ -255,23 +260,15 @@ impl RendererHandle {
         assignment: RendererAssignmentId,
         command: RendererCommand,
     ) -> Result<crate::wire::RgbaFrame, TabError> {
-        let (response, bytes) = if let Ok(result) = timeout(
-            request_timeout(),
-            self.client.call_download(
+        let (response, bytes) = self
+            .bounded(self.client.call_download(
                 RendererCall::Command {
                     assignment,
                     command,
                 },
                 MAX_RENDERER_STREAM_BYTES,
-            ),
-        )
-        .await
-        {
-            result.map_err(|_| TabError::ActorStopped)?
-        } else {
-            self.interrupt();
-            return Err(TabError::ActorStopped);
-        };
+            ))
+            .await?;
         match decode_reply(assignment, response)? {
             Reply::Rgba { result: Ok(size) } => {
                 let expected = usize::try_from(size.width)
@@ -327,18 +324,12 @@ impl RendererHandle {
             head: mount.head.clone(),
             tab: mount.tab.clone(),
         });
-        let upload = if let Ok(result) = timeout(
-            request_timeout(),
-            self.client
-                .begin_upload(RendererCall::Response { response: start }),
-        )
-        .await
-        {
-            result.map_err(|_| TabError::ActorStopped)?
-        } else {
-            self.interrupt();
-            return Err(TabError::ActorStopped);
-        };
+        let upload = self
+            .bounded(
+                self.client
+                    .begin_upload(RendererCall::Response { response: start }),
+            )
+            .await?;
         Ok(ResponseWriter {
             assignment,
             process: Arc::clone(self),
@@ -2374,6 +2365,7 @@ pub(crate) struct RendererServices {
     pub(crate) registry: Arc<AssignmentRegistry>,
     pub(crate) tabs: TabRegistry,
     pub(crate) carrier: Arc<dyn RendererCarrier>,
+    pub(crate) policy: RendererCallPolicy,
 }
 
 pub(crate) async fn spawn_process(
@@ -2390,6 +2382,7 @@ pub(crate) async fn spawn_process(
         registry,
         tabs,
         carrier,
+        policy,
     } = services;
     let prompt = carrier.prompt_handler();
     let (kill, kill_rx) = watch::channel(false);
@@ -2460,6 +2453,7 @@ pub(crate) async fn spawn_process(
         lock,
         assignments: AtomicUsize::new(0),
         events: Mutex::new(events),
+        policy,
         _slot: slot,
     })
 }

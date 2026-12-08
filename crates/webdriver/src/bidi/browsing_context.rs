@@ -5,7 +5,8 @@ use std::time::Duration;
 
 use browser::{
     EmulationUpdate, FrameId, FrameInfo, GotoOutcome, RemoteValue, ScreenshotClip,
-    ScreenshotFormat, ScreenshotRequest, TabError, TabEvent, TabHandle, TabId, UserContextId,
+    ScreenshotFormat, ScreenshotRequest, ScriptInstallTiming, TabError, TabEvent, TabHandle, TabId,
+    UserContextId,
 };
 use serde_json::{Map, Value, json};
 
@@ -118,7 +119,10 @@ async fn apply_session_preload_scripts(state: &Arc<BidiState>, tab: &TabHandle) 
             continue;
         }
         let code = format!("(({}\n)())", entry.function_declaration);
-        if let Ok(init_id) = tab.add_init_script(code, false).await {
+        if let Ok(init_id) = tab
+            .add_init_script(code, ScriptInstallTiming::OnlyNextDocument)
+            .await
+        {
             added.push((script_id, init_id));
         }
     }

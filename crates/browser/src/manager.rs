@@ -12,7 +12,9 @@ use crate::assignment::{Assignment, AssignmentRegistry};
 use crate::browser::TabRegistry;
 use crate::carrier::RendererCarrier;
 use crate::context::{PartitionServices, UserContextId};
-use crate::link::{RendererHandle, RendererLock, RendererServices, spawn_process};
+use crate::link::{
+    RendererCallPolicy, RendererHandle, RendererLock, RendererServices, spawn_process,
+};
 use crate::network::TabNetworkHandle;
 use crate::site::Site;
 use crate::storage::SessionStorage;
@@ -107,6 +109,7 @@ struct ManagerInner {
     spare_gen: watch::Sender<u64>,
     fonts: RegisteredFonts,
     live: Mutex<Vec<Weak<RendererHandle>>>,
+    policy: RendererCallPolicy,
 }
 
 struct ManagerState {
@@ -135,6 +138,7 @@ impl RendererProcessManager {
         identity: net::ValidIdentity,
         clock: rt::Clock,
         carrier: Arc<dyn RendererCarrier>,
+        policy: RendererCallPolicy,
     ) -> Self {
         let (releases, release_rx) = mpsc::unbounded_channel();
         let (spare_gen, _spare_gen_rx) = watch::channel(0);
@@ -153,6 +157,7 @@ impl RendererProcessManager {
             spare_gen,
             fonts: RegisteredFonts::default(),
             live: Mutex::new(Vec::new()),
+            policy,
         });
         rt::spawn(release_loop(Arc::downgrade(&inner), release_rx));
         Self { inner }
@@ -531,6 +536,7 @@ async fn spawn_slot(
                 registry: Arc::clone(&inner.registry),
                 tabs: inner.tabs.clone(),
                 carrier: Arc::clone(&inner.carrier),
+                policy: inner.policy,
             },
             slot,
         )

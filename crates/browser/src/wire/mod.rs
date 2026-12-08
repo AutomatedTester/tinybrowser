@@ -95,12 +95,12 @@ pub enum Command {
         id: u64,
         source: String,
         // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-addScriptToEvaluateOnNewDocument
-        run_immediately: bool,
+        timing: renderer::ScriptInstallTiming,
     },
     // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-addBinding
     AddBinding {
         name: String,
-        run_immediately: bool,
+        timing: renderer::ScriptInstallTiming,
     },
     RemoveInitScript {
         id: u64,
@@ -115,7 +115,7 @@ pub enum Command {
     },
     // https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setTimezoneOverride
     SetTimeZone {
-        time_zone: Option<renderer::TimeZone>,
+        time_zone: renderer::Override<renderer::TimeZone>,
     },
     // https://w3c.github.io/webdriver-bidi/#module-emulation
     SetEmulation {

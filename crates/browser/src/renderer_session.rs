@@ -365,6 +365,10 @@ impl BrowsingContextHost for HostServices {
         )))
     }
 
+    fn opens_window_as_tab(&self) -> bool {
+        renderer::protocol::NoBrowsingContextHost.opens_window_as_tab()
+    }
+
     fn navigate_named(
         &self,
         name: &renderer::ContextName,
@@ -705,7 +709,9 @@ impl Session {
             );
         };
         if response.frame == FrameId::MAIN {
-            let _ = engine.take_browser_events();
+            if let Err(overflow) = engine.take_browser_events() {
+                logging::error!(target: "browser::renderer", "retained renderer events overflowed: {overflow}");
+            }
             self.generations
                 .insert(response.assignment, response.generation);
         }
@@ -1065,20 +1071,13 @@ fn handle_command(engine: &mut Engine, command: Command) -> Handled {
         Command::Evaluate { frame, source } => {
             Handled::Reply(Reply::Text(engine.eval_in(frame, &source)))
         }
-        Command::AddInitScript {
-            id,
-            source,
-            run_immediately,
-        } => {
-            engine.add_init_script(id, &source, run_immediately);
+        Command::AddInitScript { id, source, timing } => {
+            engine.add_init_script(id, &source, timing);
             Handled::Reply(Reply::Unit(Ok(())))
         }
         // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-addBinding
-        Command::AddBinding {
-            name,
-            run_immediately,
-        } => {
-            engine.add_binding(&name, run_immediately);
+        Command::AddBinding { name, timing } => {
+            engine.add_binding(&name, timing);
             Handled::Reply(Reply::Unit(Ok(())))
         }
         Command::RemoveInitScript { id } => applied(|| engine.remove_init_script(id)),
@@ -1288,8 +1287,12 @@ fn publish(
 ) -> bool {
     let settled = engine.settle_js_waiters();
     if outbox_has_room {
-        let Ok(events) = engine.take_renderer_events() else {
-            return false;
+        let events = match engine.take_renderer_events() {
+            Ok(events) => events,
+            Err(overflow) => {
+                logging::error!(target: "browser::renderer", "retained renderer events overflowed: {overflow}");
+                return false;
+            }
         };
         for events in crate::wire::event_batches(events) {
             if !out(Frame::Notify(RendererNotice::Events {

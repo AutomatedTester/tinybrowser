@@ -10,7 +10,7 @@ use browser::{BrowserHandle, TabHandle, TabId};
 use futures_util::{SinkExt as _, StreamExt as _};
 use http::{Method, StatusCode};
 use serde_json::{Value, json};
-use server::ws::{WebSocket, WsError, WsMessage};
+use server::ws::{SocketTasks, WebSocket, WsError, WsMessage};
 use server::{Request, Response, Shutdown};
 use tungstenite::client::IntoClientRequest;
 use tungstenite::protocol::{Message, WebSocket as ClientSocket};
@@ -21,6 +21,7 @@ use crate::core::{FileReadError, FileReader, Flow, Session, page_targets};
 #[derive(Clone)]
 pub struct Router {
     state: AppState,
+    sockets: Arc<SocketTasks>,
 }
 
 impl Router {
@@ -32,11 +33,16 @@ impl Router {
                 bound,
                 stop: shutdown,
             },
+            sockets: Arc::new(SocketTasks::new()),
         }
     }
 
     pub async fn handle(&self, request: Request) -> Response {
-        serve_request(request, self.state.clone()).await
+        serve_request(request, self.state.clone(), &self.sockets).await
+    }
+
+    pub async fn shutdown(&self) {
+        self.sockets.shutdown().await;
     }
 }
 
@@ -44,13 +50,18 @@ pub async fn serve(listener: &TcpListener, browser: &BrowserHandle) -> io::Resul
     let bound = listener.local_addr()?;
     let shutdown = Shutdown::new();
     let router = Router::new(browser.clone(), bound, shutdown.clone());
-    server::serve(listener, shutdown, router, |request, router| async move {
-        router.handle(request).await
-    })
-    .await
+    let result = server::serve(
+        listener,
+        shutdown,
+        router.clone(),
+        |request, router| async move { router.handle(request).await },
+    )
+    .await;
+    router.shutdown().await;
+    result
 }
 
-async fn serve_request(request: Request, state: AppState) -> Response {
+async fn serve_request(request: Request, state: AppState, sockets: &SocketTasks) -> Response {
     if !server::is_loopback_host(&request) {
         return status_response(StatusCode::FORBIDDEN, "non-loopback Host header rejected");
     }
@@ -65,9 +76,9 @@ async fn serve_request(request: Request, state: AppState) -> Response {
     match route {
         "/json/version" => get_only(&request, json_route(&version_json(&state))),
         "/json" | "/json/list" => get_only(&request, json_route(&list_json(&state).await)),
-        "/devtools/browser" => upgrade_route(request, state, None),
+        "/devtools/browser" => upgrade_route(request, state, sockets, None),
         _ => match route.strip_prefix("/devtools/page/") {
-            Some(raw) => upgrade_route(request, state, Some(raw.to_owned())),
+            Some(raw) => upgrade_route(request, state, sockets, Some(raw.to_owned())),
             None => status_response(StatusCode::NOT_FOUND, "not found"),
         },
     }
@@ -94,7 +105,12 @@ fn route_path(path: &str) -> &str {
 }
 
 // https://www.rfc-editor.org/rfc/rfc6455#section-4.2.1
-fn upgrade_route(request: Request, state: AppState, raw: Option<String>) -> Response {
+fn upgrade_route(
+    request: Request,
+    state: AppState,
+    sockets: &SocketTasks,
+    raw: Option<String>,
+) -> Response {
     let tab = if let Some(raw) = raw {
         let Ok(id) = raw.parse::<u64>() else {
             return status_response(StatusCode::BAD_REQUEST, "invalid page target");
@@ -106,7 +122,17 @@ fn upgrade_route(request: Request, state: AppState, raw: Option<String>) -> Resp
     } else {
         None
     };
-    server::ws::upgrade(request, move |socket| run_socket(socket, state, tab))
+    let (response, upgraded) = match server::ws::upgrade(request) {
+        Ok(pending) => pending.into_parts(),
+        Err(response) => return *response,
+    };
+    sockets.spawn(async move {
+        let Some(socket) = server::ws::accept(upgraded).await else {
+            return;
+        };
+        run_socket(socket, state, tab).await;
+    });
+    response
 }
 
 fn status_response(status: StatusCode, message: &'static str) -> Response {

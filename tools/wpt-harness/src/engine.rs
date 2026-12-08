@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use browser::{
-    Browser, BrowserOptions, EmbeddedCarrier, Profile, ProfilePersistence, TabError, TabEvent,
-    TabHandle, TransportFactory,
+    Browser, BrowserOptions, EmbeddedCarrier, Profile, ProfilePersistence, RendererCallPolicy,
+    TabError, TabEvent, TabHandle, TransportFactory,
 };
 use renderer::RemoteValue;
 use serde_json::Value;
@@ -214,6 +214,7 @@ impl Session {
                     },
                     transport: browser::TransportConfig::Custom(factory),
                     carrier: Arc::new(EmbeddedCarrier::new().with_turn_budget(turn_budget)),
+                    renderer_call_policy: RendererCallPolicy::default(),
                 })
                 .map_err(|error| Failure::Error(format!("browser: {error}")))
             }))?

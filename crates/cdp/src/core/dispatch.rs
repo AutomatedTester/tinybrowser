@@ -6,8 +6,8 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use browser::{
     AxNode, AxPropertyValue, AxTreeOptions, BrowserHandle, Cookie, CookieDomain, CookieFilter,
     DEFAULT_VIEWPORT, DeviceScaleFactor, DirectCookie, DomNode, DomReply, DomRequest, FrameId,
-    FrameInfo, GotoOutcome, RemoteValue, SameSite, ScreenshotFormat, ScreenshotRequest, TabError,
-    TabEvent, TabHandle, TabId, UserContextId, Viewport,
+    FrameInfo, GotoOutcome, Override, RemoteValue, SameSite, ScreenshotFormat, ScreenshotRequest,
+    ScriptInstallTiming, TabError, TabEvent, TabHandle, TabId, UserContextId, Viewport,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -1161,8 +1161,13 @@ fn emulated_media_is_default(params: &crate::core::params::SetEmulatedMedia) -> 
 
 async fn add_init_script(params: RawParams<'_>, tab: &TabHandle) -> Result<Value, DispatchError> {
     let params: crate::core::params::AddInitScript = params.parse()?;
+    let timing = if params.run_immediately.unwrap_or(false) {
+        ScriptInstallTiming::AlsoCurrentDocument
+    } else {
+        ScriptInstallTiming::OnlyNextDocument
+    };
     let id = tab
-        .add_init_script(params.source, params.run_immediately.unwrap_or(false))
+        .add_init_script(params.source, timing)
         .await
         .map_err(|error| DispatchError::Failed(error.to_string()))?;
     Ok(json!({"identifier": id.to_string()}))
@@ -1189,7 +1194,7 @@ pub(crate) async fn add_binding(
     tab: &TabHandle,
 ) -> Result<Value, DispatchError> {
     let params: crate::core::params::AddBinding = params.parse()?;
-    tab.add_binding(&params.name, true)
+    tab.add_binding(&params.name, ScriptInstallTiming::AlsoCurrentDocument)
         .await
         .map_err(|error| DispatchError::Failed(error.to_string()))?;
     Ok(json!({}))
@@ -1302,7 +1307,7 @@ async fn set_user_agent_override(
             .map_err(|error| DispatchError::InvalidParams(error.to_string()))?;
         Some(valid)
     };
-    tab.set_identity(override_identity)
+    tab.set_identity(override_identity.map_or(Override::Clear, Override::Set))
         .await
         .map_err(|error| DispatchError::Failed(error.to_string()))?;
     Ok(json!({}))
@@ -1314,7 +1319,7 @@ async fn set_timezone_override(
     tab: &TabHandle,
 ) -> Result<Value, DispatchError> {
     let params: crate::core::params::SetTimezoneOverride = params.parse()?;
-    tab.set_time_zone(params.timezone_id)
+    tab.set_time_zone(params.timezone_id.map_or(Override::Clear, Override::Set))
         .await
         .map_err(|error| DispatchError::Failed(error.to_string()))?;
     Ok(json!({}))

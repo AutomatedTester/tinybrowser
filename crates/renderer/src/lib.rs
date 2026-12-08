@@ -22,7 +22,11 @@ mod timers;
 mod window_features;
 mod worker;
 
-pub use engine::{DEFAULT_VIEWPORT, Engine, EngineGroup, decode_data_url, decode_data_url_bounded};
+pub use document::EventOverflow;
+pub use engine::{
+    DEFAULT_VIEWPORT, Engine, EngineGroup, Override, ScriptInstallTiming, decode_data_url,
+    decode_data_url_bounded,
+};
 pub use locale::is_structurally_valid_language_tag;
 pub use render::RgbaImage;
 

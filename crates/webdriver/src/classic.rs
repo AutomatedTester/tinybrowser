@@ -1001,6 +1001,7 @@ fn script_error(err: &TabError) -> (u16, Value) {
         TabError::Script(ScriptFailure::Interrupted) => {
             error(500, "script timeout", "script timeout")
         }
+        TabError::RequestTimedOut { .. } => error(500, "timeout", &err.to_string()),
         TabError::ActorStopped
         | TabError::RendererCrashed
         | TabError::RendererUnavailable { .. } => error(500, "unknown error", &err.to_string()),

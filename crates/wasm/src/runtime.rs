@@ -9,7 +9,7 @@ use std::time::Instant;
 use browser::PromptRequest;
 use browser::{
     Browser, BrowserHandle, BrowserOptions, EmbeddedCarrier, Profile, ProfilePersistence,
-    TransportConfig,
+    RendererCallPolicy, TransportConfig,
 };
 use net::Transport;
 use renderer::{PromptKind, PromptOutcome};
@@ -50,6 +50,7 @@ fn open_browser() -> Result<Browser, String> {
         network: net::AgentOptions::default(),
         transport: factory,
         carrier: Arc::new(EmbeddedCarrier::new().with_prompt_handler(prompt)),
+        renderer_call_policy: RendererCallPolicy::default(),
     })
     .map_err(|error| error.to_string())?;
     drive_sync(browser.handle().ensure_renderer_ready())

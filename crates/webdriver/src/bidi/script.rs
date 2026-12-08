@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use browser::{FrameId, RemoteValue, TabHandle, TabId, UserContextId};
+use browser::{FrameId, RemoteValue, ScriptInstallTiming, TabHandle, TabId, UserContextId};
 use serde_json::{Value, json};
 
 use crate::bidi::browsing_context::resolve_context;
@@ -141,7 +141,12 @@ pub(crate) async fn evaluate(state: &Arc<BidiState>, params: &Value) -> BidiResu
         sandbox,
         realm: realm_id,
     } = resolve_target(state, target).await?;
-    let _ = tab.add_binding(BIDI_CHANNEL_BINDING, true).await;
+    let _ = tab
+        .add_binding(
+            BIDI_CHANNEL_BINDING,
+            ScriptInstallTiming::AlsoCurrentDocument,
+        )
+        .await;
 
     let slot_id = {
         let mut guard = state.sessions.lock().await;
@@ -222,7 +227,12 @@ pub(crate) async fn call_function(state: &Arc<BidiState>, params: &Value) -> Bid
         sandbox,
         realm: realm_id,
     } = resolve_target(state, target).await?;
-    let _ = tab.add_binding(BIDI_CHANNEL_BINDING, true).await;
+    let _ = tab
+        .add_binding(
+            BIDI_CHANNEL_BINDING,
+            ScriptInstallTiming::AlsoCurrentDocument,
+        )
+        .await;
 
     let slot_id = {
         let mut guard = state.sessions.lock().await;
@@ -581,7 +591,10 @@ pub(crate) async fn add_preload_script(state: &Arc<BidiState>, params: &Value) -
             {
                 continue;
             }
-            if let Ok(init_id) = tab.add_init_script(wrapped.clone(), false).await {
+            if let Ok(init_id) = tab
+                .add_init_script(wrapped.clone(), ScriptInstallTiming::OnlyNextDocument)
+                .await
+            {
                 tab_script_ids.push((tab_id, init_id));
             }
         }

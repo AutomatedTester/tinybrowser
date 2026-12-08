@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use browser::{
     BrowserHandle, EmulationUpdate, FrameId, LanguageTag, MediaFeature, MediaFeatureValue,
-    TabHandle, Target, UserAgent, UserContextId, ValidIdentity,
+    Override, TabHandle, Target, UserAgent, UserContextId, ValidIdentity,
 };
 use serde_json::{Value, json};
 
@@ -265,7 +265,9 @@ pub(crate) async fn set_user_agent_override(state: &Arc<BidiState>, params: &Val
                 overrides.push((tab, identity));
             }
             for (tab, identity) in overrides {
-                let _ = tab.set_identity(identity).await;
+                let _ = tab
+                    .set_identity(identity.map_or(Override::Clear, Override::Set))
+                    .await;
             }
         }
         Targets::UserContexts(user_contexts) => {
@@ -281,7 +283,10 @@ pub(crate) async fn set_user_agent_override(state: &Arc<BidiState>, params: &Val
             for (user_context, identity) in overrides {
                 state
                     .browser
-                    .set_user_context_identity_override(&user_context, identity)
+                    .set_user_context_identity_override(
+                        &user_context,
+                        identity.map_or(Override::Clear, Override::Set),
+                    )
                     .map_err(|error| user_context_error(error, &user_context))?;
                 for tab in tabs_in(state, &user_context) {
                     let _ = tab.sync_identity().await;
@@ -336,7 +341,10 @@ pub(crate) async fn set_timezone_override(state: &Arc<BidiState>, params: &Value
             for user_context in user_contexts {
                 state
                     .browser
-                    .set_user_context_time_zone(&user_context, time_zone.clone())
+                    .set_user_context_time_zone(
+                        &user_context,
+                        time_zone.clone().map_or(Override::Clear, Override::Set),
+                    )
                     .map_err(|error| user_context_error(error, &user_context))?;
                 tabs.extend(tabs_in(state, &user_context));
             }
@@ -345,7 +353,10 @@ pub(crate) async fn set_timezone_override(state: &Arc<BidiState>, params: &Value
     };
     let mut failure = None;
     for tab in tabs {
-        if let Err(error) = tab.set_time_zone(time_zone.clone()).await {
+        if let Err(error) = tab
+            .set_time_zone(time_zone.clone().map_or(Override::Clear, Override::Set))
+            .await
+        {
             failure.get_or_insert(error);
         }
     }

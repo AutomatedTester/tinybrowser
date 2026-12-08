@@ -16,7 +16,10 @@ use crate::transport::native::{HttpEngine, Proxy, ProxyRules, TrustedCa};
 use crate::transport::{CallBudget, HopBudget, Transport, WireBody, WireRequest, WireResponse};
 use async_compression::tokio::bufread::{BrotliDecoder, DeflateDecoder, GzipDecoder, ZlibDecoder};
 use bytes::Bytes;
-use cookies::{CookieJar, CookieOp, InitiatorKind, RetrievalKind, SameSiteCookiePolicy, Site};
+use cookies::{
+    CookieJar, CookieOp, InitiatorKind, MethodSafety, RedirectContext, RetrievalKind,
+    SameSiteCookiePolicy, Site,
+};
 use http::header::{self, HeaderName, HeaderValue};
 use http_body::Body as _;
 use percent_encoding::percent_decode_str;
@@ -214,9 +217,9 @@ impl Agent {
             now: self.clock.now(),
             kind,
             initiator_kind: InitiatorKind::Fetch,
-            method_is_safe: true,
+            method_safety: MethodSafety::Safe,
             initiator: Some(origin),
-            cross_site_redirect: false,
+            redirect_context: RedirectContext::FirstParty,
             same_site_policy: SameSiteCookiePolicy::All,
             partition_key: partition_key.and_then(Site::parse),
         }
@@ -225,7 +228,7 @@ impl Agent {
     #[must_use]
     pub fn cookies_for_partition(&self, uri: &Url, partition_key: Option<&str>) -> String {
         let origin = uri.origin();
-        self.jar().cookie_string(&self.fetch_op(
+        self.jar().cookie_header_and_touch(&self.fetch_op(
             uri,
             &origin,
             RetrievalKind::NonHttp,
@@ -259,7 +262,7 @@ impl Agent {
         partition_key: Option<&str>,
     ) {
         let origin = uri.origin();
-        self.jar().store_script(
+        self.jar().store_cookie_store_write(
             write,
             &self.fetch_op(uri, &origin, RetrievalKind::NonHttp, partition_key),
         );
@@ -291,8 +294,12 @@ impl Agent {
         partition_key: Option<&str>,
     ) -> Vec<crate::Cookie> {
         let origin = uri.origin();
-        self.jar()
-            .records_for(&self.fetch_op(uri, &origin, RetrievalKind::Http, partition_key))
+        self.jar().records_for_and_touch(&self.fetch_op(
+            uri,
+            &origin,
+            RetrievalKind::Http,
+            partition_key,
+        ))
     }
 
     // https://cookiestore.spec.whatwg.org/#query-cookies
@@ -303,8 +310,12 @@ impl Agent {
         partition_key: Option<&str>,
     ) -> Vec<crate::Cookie> {
         let origin = uri.origin();
-        self.jar()
-            .records_for(&self.fetch_op(uri, &origin, RetrievalKind::NonHttp, partition_key))
+        self.jar().records_for_and_touch(&self.fetch_op(
+            uri,
+            &origin,
+            RetrievalKind::NonHttp,
+            partition_key,
+        ))
     }
 
     // https://w3c.github.io/webdriver/#get-all-cookies
@@ -322,7 +333,7 @@ impl Agent {
     #[must_use]
     pub fn outbound_cookie_header(&self, request: &Request) -> Option<String> {
         let operation = self.request_cookie_operation(request, &request.url)?;
-        let cookie = self.jar().cookie_string(&operation);
+        let cookie = self.jar().cookie_header_and_touch(&operation);
         (!cookie.is_empty()).then_some(cookie)
     }
 
@@ -330,7 +341,7 @@ impl Agent {
     #[must_use]
     pub fn outbound_cookies(&self, request: &Request) -> Option<(String, Vec<crate::Cookie>)> {
         let operation = self.request_cookie_operation(request, &request.url)?;
-        let (cookie, records) = self.jar().cookie_header_and_records(&operation);
+        let (cookie, records) = self.jar().cookie_header_and_records_and_touch(&operation);
         (!cookie.is_empty()).then_some((cookie, records))
     }
 
@@ -379,9 +390,17 @@ impl Agent {
             } else {
                 InitiatorKind::Fetch
             },
-            method_is_safe: context.method.is_safe(),
+            method_safety: if context.method.is_safe() {
+                MethodSafety::Safe
+            } else {
+                MethodSafety::Unsafe
+            },
             initiator: context.initiator,
-            cross_site_redirect: context.cross_site_redirect,
+            redirect_context: if context.cross_site_redirect {
+                RedirectContext::CrossSite
+            } else {
+                RedirectContext::FirstParty
+            },
             same_site_policy: context.same_site_policy,
             partition_key: context.partition_key.and_then(Site::parse),
         }
@@ -394,7 +413,7 @@ impl Agent {
         operation: &CookieOp<'_>,
     ) -> Result<(), NetError> {
         headers.remove("cookie");
-        let cookie = self.jar().cookie_string(operation);
+        let cookie = self.jar().cookie_header_and_touch(operation);
         if !cookie.is_empty() {
             let value = HeaderValue::from_str(&cookie).map_err(|_| NetError::RejectedRequest)?;
             headers.set(header::COOKIE, value);

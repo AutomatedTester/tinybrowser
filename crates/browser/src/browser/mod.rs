@@ -18,6 +18,7 @@ use crate::context::{
     BrowserContext, InitScriptId, ResolvedUserContextOptions, UserContextId, UserContextOptions,
 };
 use crate::intercept::NetworkBroker;
+use crate::link::RendererCallPolicy;
 use crate::manager::{RendererProcessManager, RendererState, SpawnError};
 use crate::network::TransportConfig;
 #[cfg(not(target_family = "wasm"))]
@@ -63,6 +64,7 @@ pub struct BrowserOptions {
     pub network: net::AgentOptions,
     pub transport: TransportConfig,
     pub carrier: Arc<dyn RendererCarrier>,
+    pub renderer_call_policy: RendererCallPolicy,
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -76,6 +78,7 @@ impl Default for BrowserOptions {
             carrier: Arc::new(crate::link::process::ProcessCarrier::new(
                 RendererSandbox::Enabled,
             )),
+            renderer_call_policy: RendererCallPolicy::default(),
         }
     }
 }
@@ -87,6 +90,7 @@ impl fmt::Debug for BrowserOptions {
             .field("profile", &self.profile)
             .field("persistence", &self.persistence)
             .field("network", &self.network)
+            .field("renderer_call_policy", &self.renderer_call_policy)
             .finish_non_exhaustive()
     }
 }
@@ -183,6 +187,7 @@ impl Browser {
         let store = open_profile_storage(&options)?;
         let transport = options.transport.clone();
         let carrier = Arc::clone(&options.carrier);
+        let renderer_call_policy = options.renderer_call_policy;
         let network_broker = Arc::new(NetworkBroker::new());
         let prompt_broker = Arc::new(PromptBroker::new());
         let context = Arc::new(
@@ -219,6 +224,7 @@ impl Browser {
             (*identity).clone(),
             context.clock(),
             carrier,
+            renderer_call_policy,
         ));
         let _ = renderers_slot.set(Arc::downgrade(&renderers));
         renderers.warm_spare();
@@ -384,7 +390,7 @@ impl BrowserHandle {
     pub fn set_user_context_time_zone(
         &self,
         user_context: &UserContextId,
-        time_zone: Option<renderer::TimeZone>,
+        time_zone: renderer::Override<renderer::TimeZone>,
     ) -> Result<(), BrowserError> {
         self.ensure_open()?;
         if self
@@ -401,7 +407,7 @@ impl BrowserHandle {
     pub fn set_user_context_identity_override(
         &self,
         user_context: &UserContextId,
-        identity: Option<net::ValidIdentity>,
+        identity: renderer::Override<net::ValidIdentity>,
     ) -> Result<(), BrowserError> {
         self.ensure_open()?;
         if self
