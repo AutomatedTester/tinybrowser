@@ -250,6 +250,7 @@ jobs:
       - uses: ./.github/actions/build-env
         with:
           apt: libssl-dev pkg-config
+          submodules: wpt
           cache: asan
       - name: AddressSanitizer and LeakSanitizer
         env:
