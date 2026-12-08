@@ -93,7 +93,6 @@ pub struct Session {
     response_body_order: VecDeque<String>,
     next_loader: u64,
     next_context: u64,
-    next_evaluation: u64,
 }
 
 struct TabSubscription {
@@ -424,7 +423,6 @@ impl Session {
             response_body_order: VecDeque::new(),
             next_loader: 1,
             next_context: 1000,
-            next_evaluation: 1,
         }
     }
 
@@ -3129,8 +3127,9 @@ impl Session {
             allow_unsafe_eval,
         };
         if return_by_value || await_promise {
-            let evaluation = self.next_evaluation;
-            self.next_evaluation = self.next_evaluation.saturating_add(1);
+            static NEXT_EVALUATION: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(1);
+            let evaluation = NEXT_EVALUATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let eval_id = json_string(&evaluation.to_string());
             let make = if return_by_value {
                 "host.remoteObject(v, { __proto__: null, returnByValue: true })".to_owned()
@@ -3240,6 +3239,9 @@ impl Session {
         if let RemoteValue::String(text) = value
             && let Ok(parsed) = serde_json::from_str::<Value>(&text)
         {
+            if parsed.get("destroyed").and_then(Value::as_bool) == Some(true) {
+                return Err(exception_text_reply("execution context was destroyed"));
+            }
             if parsed.get("pending").and_then(Value::as_bool) == Some(true) {
                 return Ok(None);
             }
@@ -3257,7 +3259,7 @@ impl Session {
         timeout: Duration,
         id: &str,
     ) -> Result<Value, Value> {
-        let ready = format!("Boolean(host.__tbHasEvaluation({id}))");
+        let ready = format!("!host.__tbEvaluationPending({id})");
         // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-callFunctionOn
         let mut events = tab.subscribe().ok();
         let run = tab.run_until_js_true(RunUntilJsTrueOptions {
@@ -3286,7 +3288,7 @@ impl Session {
                     .execute_script(ExecuteScriptOptions {
                         frame,
                         source: browser::ScriptSource::Browser(&format!(
-                            "(() => {{ host.__tbTakeEvaluation({id}); }})()"
+                            "(() => {{ host.__tbCancelEvaluation({id}); }})()"
                         )),
                         timeout: None,
                     })
@@ -3978,6 +3980,65 @@ mod tests {
         assert!(
             eval_console_index < eval_reply_index,
             "console event must precede Runtime.evaluate reply: {eval_messages:?}"
+        );
+
+        browser.close().await.expect("close");
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_orphaned_evaluation_fails_immediately_when_the_document_is_replaced() {
+        let (browser, data_home) = test_browser();
+        let mut session = test_session(&browser);
+        let tab = browser
+            .handle()
+            .create_tab(&UserContextId::default_context())
+            .await
+            .expect("tab");
+        tab.load_html("<!doctype html><p>initial</p>")
+            .await
+            .expect("initial load");
+        let session_id = session.mint(Target::Page(tab.clone()));
+
+        let evaluate = json!({
+            "id": 1,
+            "method": "Runtime.evaluate",
+            "params": {
+                "expression": "new Promise(() => {})",
+                "returnByValue": true,
+                "awaitPromise": true,
+                "timeout": 30000,
+            },
+            "sessionId": session_id,
+        });
+        let initial = parsed(session.handle(&evaluate.to_string()).await.messages);
+        assert!(
+            !initial.iter().any(|msg| msg.get("id") == Some(&json!(1))),
+            "unresolved promise must defer before document replacement: {initial:?}"
+        );
+
+        tab.load_html("<!doctype html><p>replaced</p>")
+            .await
+            .expect("replacement load");
+
+        let started = std::time::Instant::now();
+        let mut messages: Vec<Value> = Vec::new();
+        while !messages.iter().any(|msg| msg.get("id") == Some(&json!(1))) {
+            messages.extend(parsed(session.wait().await));
+        }
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "orphaned evaluation must not wait for awaitPromise timeout: {elapsed:?}"
+        );
+        let reply = messages
+            .iter()
+            .find(|msg| msg.get("id") == Some(&json!(1)))
+            .expect("Runtime.evaluate reply");
+        assert_eq!(
+            reply["result"]["exceptionDetails"]["text"],
+            json!("execution context was destroyed"),
+            "unexpected reply: {reply:?}"
         );
 
         browser.close().await.expect("close");

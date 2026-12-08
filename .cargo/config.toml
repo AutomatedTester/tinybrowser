@@ -1,6 +1,4 @@
 [env]
-RUST_TEST_THREADS = "1"
-
 # QuickJS-ng is the only C compiled in the graph (rquickjs-sys via cc). C
 # unwind tables serve backtraces only: nothing unwinds (release panics abort;
 # QuickJS-ng uses setjmp instead of exceptions), so drop them (about 53 KB).

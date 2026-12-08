@@ -1151,6 +1151,11 @@ impl DocumentData {
     }
 }
 
+pub(crate) enum EvaluationSlot {
+    Pending,
+    Complete(String),
+}
+
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#window
 pub(crate) struct WindowData {
     pub(crate) frame: FrameId,
@@ -1162,7 +1167,7 @@ pub(crate) struct WindowData {
     pub(crate) viewport: Cell<crate::protocol::Viewport>,
     pub(crate) frame_host: Option<FrameHost>,
     // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-evaluate — replies live outside the realm: a document.open() step replaces it mid-evaluation.
-    pub(crate) evaluation_replies: Rc<RefCell<HashMap<String, String>>>,
+    pub(crate) evaluation_replies: Rc<RefCell<HashMap<String, EvaluationSlot>>>,
     pub(crate) events: EventTargetState,
     // https://html.spec.whatwg.org/multipage/interaction.html#dom-click
     pub(crate) clicks_in_progress: HashSet<NodeId>,

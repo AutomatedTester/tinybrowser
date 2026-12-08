@@ -2313,42 +2313,79 @@ impl JsRealm {
         ctx: &Ctx<'_>,
         world: &Rc<RefCell<World>>,
     ) -> Result<(), JsError> {
-        let complete_world = Rc::clone(world);
+        let begin_world = Rc::clone(world);
         bridge::object(ctx)?.set(
-            "__tbCompleteEvaluation",
-            Func::from(move |id: String, text: String| {
-                complete_world
+            "__tbBeginEvaluation",
+            Func::from(move |id: String| {
+                begin_world
                     .borrow()
                     .win()
                     .evaluation_replies
                     .borrow_mut()
-                    .insert(id, text);
+                    .insert(id, world::EvaluationSlot::Pending);
             }),
         )?;
 
-        let has_world = Rc::clone(world);
+        let complete_world = Rc::clone(world);
         bridge::object(ctx)?.set(
-            "__tbHasEvaluation",
-            Func::from(move |id: String| {
-                has_world
+            "__tbCompleteEvaluation",
+            Func::from(move |id: String, text: String| {
+                if let Some(slot) = complete_world
                     .borrow()
                     .win()
                     .evaluation_replies
-                    .borrow()
-                    .contains_key(&id)
+                    .borrow_mut()
+                    .get_mut(&id)
+                {
+                    *slot = world::EvaluationSlot::Complete(text);
+                }
+            }),
+        )?;
+
+        let pending_world = Rc::clone(world);
+        bridge::object(ctx)?.set(
+            "__tbEvaluationPending",
+            Func::from(move |id: String| {
+                matches!(
+                    pending_world
+                        .borrow()
+                        .win()
+                        .evaluation_replies
+                        .borrow()
+                        .get(&id),
+                    Some(world::EvaluationSlot::Pending)
+                )
             }),
         )?;
 
         let take_world = Rc::clone(world);
         bridge::object(ctx)?.set(
             "__tbTakeEvaluation",
-            Func::from(move |id: String| -> Option<String> {
-                take_world
+            Func::from(move |id: String| -> String {
+                let world = take_world.borrow();
+                let win = world.win();
+                let mut replies = win.evaluation_replies.borrow_mut();
+                match replies.remove(&id) {
+                    Some(world::EvaluationSlot::Complete(text)) => text,
+                    Some(world::EvaluationSlot::Pending) => {
+                        replies.insert(id, world::EvaluationSlot::Pending);
+                        r#"{"pending":true}"#.to_owned()
+                    }
+                    None => r#"{"destroyed":true}"#.to_owned(),
+                }
+            }),
+        )?;
+
+        let cancel_world = Rc::clone(world);
+        bridge::object(ctx)?.set(
+            "__tbCancelEvaluation",
+            Func::from(move |id: String| {
+                cancel_world
                     .borrow()
                     .win()
                     .evaluation_replies
                     .borrow_mut()
-                    .remove(&id)
+                    .remove(&id);
             }),
         )?;
 

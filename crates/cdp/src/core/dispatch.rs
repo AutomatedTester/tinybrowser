@@ -2502,7 +2502,9 @@ pub(crate) const RUNTIME_SCHEDULE: &str = r#"(() => {
     host.__tbCompleteEvaluation(id, text);
   };
   const id = __ID__;
-  Promise.resolve((__SOURCE__)).then(
+  const promise = Promise.resolve((__SOURCE__));
+  host.__tbBeginEvaluation(id);
+  promise.then(
     (v) => settle(id, () => (__MAKE__)),
     (e) => settle(id, () => ({ __proto__: null, error: String((e && e.message) || e) })),
   );
@@ -2516,12 +2518,7 @@ pub(crate) const RUNTIME_HANDLE: &str = r#"(() => {
 })()"#;
 
 // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-evaluate — replies live outside the realm: a document.open() step replaces it mid-evaluation.
-pub(crate) const RUNTIME_READ: &str = r"(() => {
-  const text = host.__tbTakeEvaluation(__ID__);
-  return (text === null || text === undefined)
-    ? host.stringify({ __proto__: null, pending: true })
-    : text;
-})()";
+pub(crate) const RUNTIME_READ: &str = "host.__tbTakeEvaluation(__ID__)";
 
 pub(crate) const RUNTIME_RELEASE: &str = r#"(() => {
   const args = __ARGS__;
