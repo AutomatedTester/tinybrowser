@@ -1,0 +1,145 @@
+name: Opt-level sweep
+
+on:
+  workflow_dispatch:
+    inputs:
+      runs:
+        description: Timed renders per card and variant.
+        default: "21"
+
+concurrency:
+  group: opt-sweep-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  GEIST_VERSION: 1.9.2
+
+jobs:
+  baseline:
+    name: baseline build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/build-env
+        with:
+          apt: libssl-dev pkg-config
+          targets: wasm32-wasip2
+          cache: opt-sweep
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - name: Bun cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-
+      - name: Install
+        run: bun install --frozen-lockfile
+      - name: Build
+        env:
+          SCCACHE_GHA_ENABLED: "true"
+          RUSTC_WRAPPER: sccache
+        run: tools/opt-sweep/build.sh baseline/sizes.json
+      - name: Keep the package
+        run: cp -r packages/wasm/dist baseline/dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: baseline
+          path: baseline
+          retention-days: 7
+
+  variant:
+    name: ${{ matrix.group }} at ${{ matrix.level }}
+    needs: [baseline]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [tiny-skia, png, quickjs, blur]
+        level: ["2", "3", "s", "z"]
+        include:
+          - group: profile
+            level: "s"
+          - group: profile
+            level: "z"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/build-env
+        with:
+          apt: libssl-dev pkg-config
+          targets: wasm32-wasip2
+          cache: opt-sweep
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - name: Bun cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-
+      - name: Install
+        run: bun install --frozen-lockfile
+      - name: Build
+        env:
+          SCCACHE_GHA_ENABLED: "true"
+          RUSTC_WRAPPER: sccache
+        run: |
+          set -euo pipefail
+          mapfile -t args < <(tools/opt-sweep/config.sh "${{ matrix.group }}" "${{ matrix.level }}")
+          printf '%s\n' "${args[@]}"
+          tools/opt-sweep/build.sh result/head-sizes.json "${args[@]}"
+      - uses: actions/download-artifact@v8
+        with:
+          name: baseline
+          path: baseline
+      - name: Font
+        run: |
+          set -euo pipefail
+          npm pack "geist@${GEIST_VERSION}" --silent
+          tar -xzf "geist-${GEIST_VERSION}.tgz" package/dist/fonts/geist-sans/Geist-Regular.ttf
+      - name: Benchmark
+        run: |
+          set -euo pipefail
+          cp baseline/sizes.json result/base-sizes.json
+          node tools/opt-sweep/bench.mjs \
+            --font package/dist/fonts/geist-sans/Geist-Regular.ttf \
+            --runs "${{ inputs.runs }}" \
+            --out result/bench.json \
+            base=baseline/dist head=packages/wasm/dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: result-${{ matrix.group }}-${{ matrix.level }}
+          path: result
+          retention-days: 30
+
+  report:
+    name: report
+    needs: [variant]
+    if: ${{ always() && needs.variant.result != 'skipped' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: result-*
+          path: results
+      - name: Summary
+        run: node tools/opt-sweep/report.mjs results | tee -a "$GITHUB_STEP_SUMMARY"
