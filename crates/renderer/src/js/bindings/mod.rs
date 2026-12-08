@@ -2597,6 +2597,41 @@ mod realm_tests {
     }
 
     #[test]
+    fn dropping_a_realm_releases_the_requests_it_queued() {
+        let services: Arc<dyn BrowserServices> = Arc::new(NullServices::default());
+        let shared = SharedJsRuntime::default();
+        let stop = Arc::new(Stop::new());
+        let documents = Rc::new(RefCell::new(crate::documents::DocumentStore::default()));
+        let registry = Rc::new(RefCell::new(crate::js::RealmRegistry::default()));
+        let world = world_with_document(
+            &shared,
+            &services,
+            &documents,
+            &registry,
+            "https://a.test/",
+            "<!doctype html><p></p>",
+        );
+        let weak = Rc::downgrade(&world);
+        let realm = JsRealm::new(&shared.handle(), world, stop).expect("realm");
+        realm
+            .eval(
+                "import('https://a.test/m.js').catch(() => {});\
+                 fetch('https://a.test/x').catch(() => {});",
+            )
+            .expect("queue requests");
+        assert!(
+            weak.upgrade().expect("world").borrow().has_outbox_work(),
+            "the import and fetch are queued, not yet adopted"
+        );
+        drop(realm);
+        shared.collect();
+        assert!(
+            weak.upgrade().is_none(),
+            "a queued request must not keep the closed realm's world alive"
+        );
+    }
+
+    #[test]
     fn canvas_serialization_converts_options_in_rust() {
         let services: Arc<dyn BrowserServices> = Arc::new(NullServices::default());
         let shared = SharedJsRuntime::default();

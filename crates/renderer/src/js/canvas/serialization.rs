@@ -230,14 +230,9 @@ fn to_blob<'js>(
         None => Value::new_null(ctx.clone()),
         Some(bytes) => blob_value(&ctx, format.mime(), bytes)?,
     };
-    let callback = Persistent::save(&ctx, callback);
-    let blob = Persistent::save(&ctx, blob);
-    let task = Function::new(ctx.clone(), move |ctx: Ctx<'_>| -> Result<()> {
-        let callback = callback.clone().restore(&ctx)?;
-        let blob = blob.clone().restore(&ctx)?;
-        callback.call::<_, Value>((blob,))?;
-        Ok(())
-    })?;
+    let task: Function = crate::js::bridge::object(&ctx)?
+        .get::<_, Function>("__tbCanvasBlobTask")?
+        .call((callback, blob))?;
     let schedule = world(&ctx)?
         .borrow()
         .pristine_set_timeout

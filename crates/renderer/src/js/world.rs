@@ -1653,7 +1653,6 @@ impl Drop for World {
     fn drop(&mut self) {
         if self.isolated.is_none() {
             self.unload_object_urls_for_frame();
-            self.clear_outbox();
         }
     }
 }
@@ -3824,6 +3823,7 @@ impl World {
                 .borrow_mut()
                 .reactions
                 .forget_frame(frame);
+            self.clear_outbox();
         }
         self.pristine_number = None;
         self.pristine_boolean = None;

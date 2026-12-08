@@ -7,6 +7,10 @@ host.__tb_intervals = Object.create(null);
 host.__tb_fetchCbs = Object.create(null);
 host.__tb_fetchSeq = 0;
 let __tbTimerNesting = 0;
+// https://html.spec.whatwg.org/multipage/canvas.html#dom-canvas-toblob
+host.__tbCanvasBlobTask = (callback, blob) => () => {
+  __tbApply(callback, undefined, [blob]);
+};
 globalThis.clearTimeout = function(id) {
   host.__tb_timeouts[id] = function() {};
   delete host.__tb_intervals[id];

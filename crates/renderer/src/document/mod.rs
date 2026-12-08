@@ -2532,12 +2532,6 @@ impl Document {
     }
 
     fn close_js_realms(&mut self) {
-        self.js = None;
-        for (_, (world, realm)) in self.isolated_js.drain() {
-            drop(realm);
-            world.borrow_mut().realm_context = None;
-        }
-        self.isolated_names.clear();
         self.world
             .borrow()
             .doc
@@ -2545,7 +2539,9 @@ impl Document {
             .state
             .module_map
             .clear();
-        self.world.borrow_mut().realm_context = None;
+        self.js = None;
+        self.isolated_js.clear();
+        self.isolated_names.clear();
     }
 
     fn reset_js_realm(&mut self) {

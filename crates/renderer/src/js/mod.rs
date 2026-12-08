@@ -3370,6 +3370,9 @@ impl Drop for JsRealm {
         world.forget_owned_documents();
         world.clear_listeners();
         world.release_host_primitives();
+        let context = world.realm_context.take();
+        drop(world);
+        drop(context);
     }
 }
 
