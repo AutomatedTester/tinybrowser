@@ -206,14 +206,27 @@ panic = "abort"
 # bytes are never produced. The panic hook still runs (see logging).
 rustflags = ["-C", "force-unwind-tables=no"]
 
-# Canvas and text rasterization run through `tiny-skia`'s scalar pipelines. At
-# `opt-level = "z"` a measured canvas scene went 5.5 ms -> 44.7 ms (8.1x), so
-# these two crates take the speed setting while every other crate stays
-# size-optimized. Measured cost: +96,608 B in the release binary.
+# Per-crate levels come from `.github/workflows/opt-sweep.yml` (run
+# 48084509420, 1200x630 cards rendered by the wasm build). Every other crate
+# stays at "z".
+#
+# Canvas and text rasterization run through `tiny-skia`'s pipelines. At "z"
+# the cards rendered 8-108% slower than at 3; at 2 they matched 3 and the
+# release binary was 19,264 B smaller. Cost of 2 over "z": +86,304 B.
 [profile.release.package.tiny-skia]
-opt-level = 3
+opt-level = 2
 [profile.release.package.tiny-skia-path]
-opt-level = 3
+opt-level = 2
+
+# Screenshot PNG encoding runs once per pixel. At "s" every card rendered
+# 2-11% faster than at "z", for -672 B native and +851 B gzipped wasm; 3 was
+# within 3 points of "s" and cost +7,328 B.
+[profile.release.package.png]
+opt-level = "s"
+[profile.release.package.fdeflate]
+opt-level = "s"
+[profile.release.package.simd-adler32]
+opt-level = "s"
 
 # `[unstable] build-std` applies to every profile. In dev/test that means std
 # is built at `opt-level = 0` instead of the toolchain's release-optimized
