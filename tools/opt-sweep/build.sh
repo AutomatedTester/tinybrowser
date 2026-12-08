@@ -2,6 +2,7 @@
 set -euo pipefail
 out=$(realpath -m "$1")
 shift
+mkdir -p "$(dirname "$out")"
 root=$(git rev-parse --show-toplevel)
 cd "$root"
 cargo build --release --locked "$@"
