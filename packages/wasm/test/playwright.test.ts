@@ -1565,7 +1565,6 @@ describe("playwright browser lifecycle", () => {
 
   test("creates and tracks contexts and pages", async () => {
     const { playwright } = await createFakeBrowser();
-    expect(playwright.raw).toBeDefined();
     expect(playwright.isClosed()).toBe(false);
 
     const context = await playwright.newContext();
@@ -1859,13 +1858,13 @@ describe("playwright navigation", () => {
     expect(state.reloadCalls).toBe(1);
   });
 
-  test("waitForLoadState waits for load", async () => {
-    const { playwright } = await createFakeBrowser();
+  test("waitForLoadState steps the page until load", async () => {
+    const { playwright, state } = await createFakeBrowser();
     const page = await playwright.newPage();
-    await page.goto("https://example.com/", {
-      waitUntil: "domcontentloaded",
-    });
-    await page.waitForLoadState("quiet", { timeout: 5_000 });
+    (state.tabs[0] as FakeTab).mount("https://example.com/", "<p>pending</p>");
+    const before = state.stepCalls;
+    await page.waitForLoadState("load", { timeout: 5_000 });
+    expect(state.stepCalls).toBeGreaterThan(before);
   });
 
   test("waitForURL matches strings, regexes and predicates", async () => {

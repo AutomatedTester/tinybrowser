@@ -1549,3 +1549,59 @@ describe("live Wasm time zone", () => {
     });
   });
 });
+
+const RENDER_HTML = `<!doctype html>
+<body style="margin:0;width:400px;height:200px;background:linear-gradient(135deg,#1e3a8a,#7c3aed)">
+<h1 id="title">card</h1>
+<script>
+  requestAnimationFrame(() => {});
+  setTimeout(() => {}, 100000);
+  addEventListener("click", () => {});
+  new MutationObserver(() => {}).observe(document.body, { childList: true });
+  new Promise(() => {}).then(() => {});
+</script>
+<script type="module" src="data:text/javascript,("></script>
+<script type="module">
+  import data from "data:application/json,{}" with { type: "json" };
+  document.getElementById("title").textContent = "module ran";
+</script>
+</body>`;
+
+describe("live Wasm memory", () => {
+  test("rendering in a fresh context and disposing it returns the memory", async () => {
+    const memories: WebAssembly.Memory[] = [];
+    const browser = await createTinyBrowser({
+      instantiate: (getCoreModule, imports) =>
+        instantiate(getCoreModule, imports, async (core, coreImports) => {
+          const instance = await WebAssembly.instantiate(core, coreImports);
+          for (const value of Object.values(instance.exports)) {
+            if (value instanceof WebAssembly.Memory) memories.push(value);
+          }
+          return instance;
+        }),
+      module: createNodeModuleLoader(join(WASM_DIRECTORY, "tinybrowser.core.wasm")),
+      wasi: createNodeWasi(),
+      transport: createNodeTransport(),
+    });
+    const bytes = () => memories.reduce((total, memory) => total + memory.buffer.byteLength, 0);
+    const render = async () => {
+      const context = browser.createContext();
+      const tab = context.openTab();
+      tab.setViewport(400, 200);
+      await tab.mount("https://card.test/", RENDER_HTML, { waitUntil: "load" });
+      expect(tab.eval("document.getElementById('title').textContent")).toBe("module ran");
+      await tab.screenshot({ width: 400, height: 200 });
+      tab.dispose();
+      context.dispose();
+    };
+    try {
+      expect(memories.length).toBeGreaterThan(0);
+      for (let warmup = 0; warmup < 3; warmup += 1) await render();
+      const before = bytes();
+      for (let round = 0; round < 20; round += 1) await render();
+      expect(bytes() - before).toBeLessThan(4 * 1024 * 1024);
+    } finally {
+      browser.dispose();
+    }
+  }, 120_000);
+});

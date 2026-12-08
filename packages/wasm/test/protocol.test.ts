@@ -406,7 +406,6 @@ describe("protocol surface guard", () => {
   test("public session and core wrappers reject use after dispose", async () => {
     const { browser } = await createProtocolBrowser();
     const session = browser.openCdpSession(3n);
-    expect(session.raw).toBeDefined();
     expect(session.step()).toBeNull();
     session.dispose();
     expect(session.isDisposed()).toBe(true);

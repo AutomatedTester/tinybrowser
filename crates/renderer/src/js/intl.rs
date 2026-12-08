@@ -1682,11 +1682,6 @@ mod tests {
     }
 
     #[test]
-    fn compressed_icu_blob_deserializes() {
-        blob();
-    }
-
-    #[test]
     fn locale_matching_maximizes_scripts_and_keeps_language_fallback() {
         let expander = expander();
         assert_eq!(

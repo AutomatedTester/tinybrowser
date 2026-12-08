@@ -3411,7 +3411,7 @@ mod messaging_tests {
 
     #[test]
     fn a_drain_advances_running_css_animations() {
-        let mut engine = engine();
+        let (mut engine, clock) = clocked_engine();
         engine
             .mount_frame(
                 FrameId::MAIN,
@@ -3429,9 +3429,8 @@ mod messaging_tests {
                 ),
             )
             .expect("mount");
-        let _ = engine
-            .drain_ready_until(std::time::Instant::now() + std::time::Duration::from_millis(50));
-        std::thread::sleep(std::time::Duration::from_millis(200));
+        let _ = engine.drain_ready();
+        clock.advance_ms(200);
         let before = engine
             .eval_in(FrameId::MAIN, "__log.join(',')")
             .expect("log");
@@ -3439,8 +3438,7 @@ mod messaging_tests {
             !before.contains("animationend"),
             "event before a pump: {before}"
         );
-        let _ = engine
-            .drain_ready_until(std::time::Instant::now() + std::time::Duration::from_millis(50));
+        let _ = engine.drain_ready();
         assert_eq!(
             engine
                 .eval_in(
