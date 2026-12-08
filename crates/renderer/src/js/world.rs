@@ -33,7 +33,6 @@ const FILE_PICKER_CAPACITY: usize = 32;
 
 #[derive(Default)]
 pub(crate) struct RealmRegistry {
-    pub(crate) realm_contexts: Vec<usize>,
     pub(crate) attributes: AttributeRegistry,
     pub(crate) observers: super::observers::MutationObservers,
     pub(crate) reactions: super::reactions::CustomElementReactions,
@@ -684,8 +683,6 @@ impl RealmRegistry {
     }
 
     pub(crate) fn clear(&mut self) {
-        super::bindings::forget_registry_contexts(&self.realm_contexts);
-        self.realm_contexts.clear();
         self.attributes.clear();
         self.reactions.clear();
         self.private_slots = None;

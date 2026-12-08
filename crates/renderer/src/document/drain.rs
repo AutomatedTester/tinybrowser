@@ -117,6 +117,7 @@ impl Document {
         self.decoder = None;
         self.shared.lock().close_frame_ports(self.frame);
         self.world.borrow_mut().forget_owned_documents();
+        self.close_js_realms();
     }
 
     pub(crate) fn waiting_for_load(&self) -> bool {

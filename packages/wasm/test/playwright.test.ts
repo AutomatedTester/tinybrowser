@@ -48,6 +48,7 @@ import type {
   PlaywrightBrowser,
   PlaywrightPage,
 } from "../src/playwright.js";
+import { resourceDispose } from "../src/types.js";
 
 function identityUserAgent(identity: RawIdentitySpec | undefined): string {
   if (identity === undefined) return "tinybrowser";
@@ -1199,7 +1200,7 @@ class FakeTab implements RawTab {
     return false;
   }
 
-  [Symbol.dispose](): void {}
+  [resourceDispose](): void {}
 
   #recordResponse(url: string): void {
     if (url === "about:blank") {
@@ -1421,7 +1422,7 @@ class FakeContext implements RawContext {
     return new BigUint64Array();
   }
 
-  [Symbol.dispose](): void {}
+  [resourceDispose](): void {}
 }
 
 interface FakeState {

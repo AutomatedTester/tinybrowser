@@ -13,6 +13,7 @@ import {
   type Transport,
 } from "../src/index";
 import { createMockEngine, createMockState } from "./mock-engine";
+import { resourceDispose } from "../src/types";
 
 interface ProtocolState {
   cdpTargets: Array<bigint | undefined>;
@@ -72,7 +73,7 @@ class FakeCdpSession implements RawCdpSession {
     return this.stepResult;
   }
 
-  [Symbol.dispose](): void {
+  [resourceDispose](): void {
     this.disposed = true;
     this.state.cdpDisposed += 1;
   }
@@ -135,7 +136,7 @@ class FakeWebDriverCore implements RawWebDriverCore {
     return undefined;
   }
 
-  [Symbol.dispose](): void {
+  [resourceDispose](): void {
     this.disposed = true;
     this.state.webDriverDisposed += 1;
   }

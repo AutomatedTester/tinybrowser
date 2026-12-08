@@ -5,7 +5,7 @@ pub(crate) use self::task::{TabNames, TabRegistry};
 use std::fmt;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use url::Url;
@@ -119,7 +119,7 @@ pub struct BrowserHandle {
     closed: watch::Receiver<bool>,
     context: Arc<BrowserContext>,
     tabs: TabRegistry,
-    renderers: Arc<OnceLock<Arc<RendererProcessManager>>>,
+    renderers: Arc<OnceLock<Weak<RendererProcessManager>>>,
     // https://wicg.github.io/ua-client-hints/#http-ua-hints
     identity: Arc<net::ValidIdentity>,
     lifecycle: broadcast::Sender<BrowserLifecycleEvent>,
@@ -220,7 +220,7 @@ impl Browser {
             context.clock(),
             carrier,
         ));
-        let _ = renderers_slot.set(Arc::clone(&renderers));
+        let _ = renderers_slot.set(Arc::downgrade(&renderers));
         renderers.warm_spare();
         let task = BrowserTask::new(
             commands_rx,
@@ -278,6 +278,7 @@ impl BrowserHandle {
         self.ensure_open()?;
         self.renderers
             .get()
+            .and_then(Weak::upgrade)
             .ok_or(BrowserError::Stopped)?
             .register_font(bytes);
         Ok(())
@@ -485,7 +486,7 @@ impl BrowserHandle {
         if self.is_closed() {
             return Err(stopped());
         }
-        let Some(renderers) = self.renderers.get() else {
+        let Some(renderers) = self.renderers.get().and_then(Weak::upgrade) else {
             return Err(stopped());
         };
         renderers.ensure_ready().await.map_err(io::Error::from)
@@ -495,7 +496,7 @@ impl BrowserHandle {
         if self.is_closed() {
             return RendererState::Failed(SpawnError::Stopped);
         }
-        let Some(renderers) = self.renderers.get() else {
+        let Some(renderers) = self.renderers.get().and_then(Weak::upgrade) else {
             return RendererState::Failed(SpawnError::Stopped);
         };
         renderers.health().await
@@ -1122,7 +1123,7 @@ mod tests {
             .expect("default partition");
         let events = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&events);
-        partition.events.subscribe(Box::new(move |event| {
+        let _subscription = partition.events.subscribe(Box::new(move |event| {
             if let ContextEvent::Storage(event) = event {
                 sink.lock().expect("events").push(event.kind);
             }

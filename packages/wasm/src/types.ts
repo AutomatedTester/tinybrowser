@@ -693,3 +693,8 @@ export class BrowserDisposedError extends Error {
     this.name = "BrowserDisposedError";
   }
 }
+
+const nativeDispose: symbol | undefined = Symbol.dispose;
+
+export const resourceDispose: typeof Symbol.dispose = (nativeDispose ??
+  Symbol.for("dispose")) as typeof Symbol.dispose;

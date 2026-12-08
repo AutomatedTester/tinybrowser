@@ -910,6 +910,14 @@ impl Document {
         Rc::clone(&self.world)
     }
 
+    #[cfg(test)]
+    pub(crate) fn isolated_worlds(&self) -> Vec<std::rc::Weak<RefCell<World>>> {
+        self.isolated_js
+            .values()
+            .map(|(world, _)| Rc::downgrade(world))
+            .collect()
+    }
+
     // https://html.spec.whatwg.org/multipage/webstorage.html#the-localstorage-attribute
     pub(crate) fn storage_key(&self) -> Option<crate::protocol::StorageKey> {
         self.world.borrow().storage_origin()
@@ -2523,6 +2531,16 @@ impl Document {
         self.record_event(RendererEvent::Browser(BrowserEvent::DocumentOpened));
     }
 
+    fn close_js_realms(&mut self) {
+        self.js = None;
+        for (_, (world, realm)) in self.isolated_js.drain() {
+            drop(realm);
+            world.borrow_mut().realm_context = None;
+        }
+        self.isolated_names.clear();
+        self.world.borrow_mut().realm_context = None;
+    }
+
     fn reset_js_realm(&mut self) {
         // https://html.spec.whatwg.org/multipage/webappapis.html#concept-task-runnable
         for task in self.tasks.take_all() {
@@ -2591,12 +2609,9 @@ impl Document {
         self.timers.retain(|_, handle| handle.is_none());
         self.js_timers.clear();
         self.toggles.clear();
-        self.js = None;
-        self.isolated_js.clear();
-        self.isolated_names.clear();
+        self.close_js_realms();
         // https://html.spec.whatwg.org/multipage/window-object.html#windowproxy-set
         self.world.borrow_mut().await_proxy_sets_replay();
-        self.world.borrow_mut().realm_context = None;
         self.init_scripts_deferred = false;
         self.active_parse = None;
         self.stream_guard = None;

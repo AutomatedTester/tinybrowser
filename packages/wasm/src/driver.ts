@@ -7,7 +7,7 @@ import {
   tabStateToWit,
 } from "./state.js";
 import { CdpAdapter, CdpSession } from "./cdp.js";
-import { BrowserDisposedError, DomNodeError } from "./types.js";
+import { BrowserDisposedError, DomNodeError, resourceDispose } from "./types.js";
 import type {
   AxNode,
   AxTree,
@@ -768,7 +768,7 @@ export class BrowserContext {
     this.#disposed = true;
     for (const tab of [...this.#tabs]) tab.dispose();
     this.#tabs.clear();
-    this.raw[Symbol.dispose]?.();
+    this.raw[resourceDispose]?.();
     this.#onDispose();
   }
 
@@ -1273,7 +1273,7 @@ export class BrowserTab {
     if (this.#disposed) return;
     this.#disposed = true;
     this.#bridge.cancelOwner(this.#owner);
-    this.raw[Symbol.dispose]?.();
+    this.raw[resourceDispose]?.();
     this.#onDispose();
   }
 

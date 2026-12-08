@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use crate::SHUTDOWN_TIMEOUT;
 use crate::actor::TabId;
 use crate::assignment::{Assignment, AssignmentRegistry};
-use crate::broadcast::{BroadcastMessage, ContextEvent, StorageBroadcast};
+use crate::broadcast::{BroadcastMessage, ContextEvent, EventSubscription, StorageBroadcast};
 use crate::browser::TabRegistry;
 use crate::carrier::{FRAME_CAPACITY, RendererCarrier};
 use crate::context::{PartitionServices, UserContextId};
@@ -73,6 +73,7 @@ pub(crate) struct RendererHandle {
     tasks: Mutex<Vec<JoinHandle<()>>>,
     pub(crate) lock: Arc<Mutex<Option<RendererLock>>>,
     pub(crate) assignments: AtomicUsize,
+    events: Mutex<Option<EventSubscription>>,
     _slot: tokio::sync::OwnedSemaphorePermit,
 }
 
@@ -156,13 +157,14 @@ impl RendererHandle {
             }
         };
         if bound_fresh {
-            subscribe_renderer_events(
+            let subscription = subscribe_renderer_events(
                 partition,
                 &self.client,
                 &self.kill,
                 self.id,
                 Arc::clone(registry),
             );
+            *self.events.lock().unwrap_or_else(PoisonError::into_inner) = Some(subscription);
         }
         Ok(())
     }
@@ -2331,7 +2333,7 @@ fn subscribe_renderer_events(
     kill: &watch::Sender<bool>,
     renderer: RendererId,
     registry: Arc<AssignmentRegistry>,
-) {
+) -> EventSubscription {
     let client = client.clone();
     let kill = kill.clone();
     partition.events.subscribe(Box::new(move |event| {
@@ -2362,7 +2364,7 @@ fn subscribe_renderer_events(
             let _result = kill.send(true);
             false
         }
-    }));
+    }))
 }
 
 pub(crate) struct RendererServices {
@@ -2400,12 +2402,13 @@ pub(crate) async fn spawn_process(
         services: services_install,
     } = carrier.spawn(kill_rx).await?;
     let (client, server, router) = exchange::endpoint(to_renderer, FRAME_CAPACITY);
-    let lock = match bound {
+    let (lock, events) = match bound {
         Some((lock, partition)) => {
-            subscribe_renderer_events(&partition, &client, &kill, id, Arc::clone(&registry));
-            Some(lock)
+            let subscription =
+                subscribe_renderer_events(&partition, &client, &kill, id, Arc::clone(&registry));
+            (Some(lock), Some(subscription))
         }
-        None => None,
+        None => (None, None),
     };
     let alive = Arc::new(AtomicBool::new(true));
     let (ready_tx, ready_rx) = oneshot::channel();
@@ -2457,6 +2460,7 @@ pub(crate) async fn spawn_process(
         tasks: Mutex::new(tasks),
         lock,
         assignments: AtomicUsize::new(0),
+        events: Mutex::new(events),
         _slot: slot,
     })
 }

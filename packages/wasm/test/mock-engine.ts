@@ -35,6 +35,7 @@ import type {
   WitStorageState,
   WitTabState,
 } from "../src/types";
+import { resourceDispose } from "../src/types";
 
 function identityUserAgent(identity: RawIdentitySpec | undefined): string {
   if (identity === undefined) return "tinybrowser";
@@ -583,7 +584,7 @@ export class MockTab implements RawTab {
     this.#startFetch(true);
   }
 
-  [Symbol.dispose](): void {}
+  [resourceDispose](): void {}
 
   #throwDom(): void {
     const payload = this.state.domError;
@@ -759,7 +760,7 @@ export class MockContext implements RawContext {
     );
   }
 
-  [Symbol.dispose](): void {}
+  [resourceDispose](): void {}
 }
 
 export function createMockState(scenario: MockScenario = {}): MockState {

@@ -3,7 +3,7 @@ import type {
   WebDriverHttpResult,
   WebDriverOutbound,
 } from "./protocol.js";
-import { BrowserDisposedError } from "./types.js";
+import { BrowserDisposedError, resourceDispose } from "./types.js";
 import type {
   RawWebDriverCore,
   WebDriverClassicResult,
@@ -100,7 +100,7 @@ export class WebDriverCore {
   dispose(): void {
     if (this.#disposed) return;
     this.#disposed = true;
-    this.raw[Symbol.dispose]?.();
+    this.raw[resourceDispose]?.();
   }
 
   isDisposed(): boolean {

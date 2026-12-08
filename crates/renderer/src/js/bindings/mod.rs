@@ -101,7 +101,6 @@ fn register_world(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) {
             .borrow_mut()
             .insert(context, Rc::downgrade(&registry));
     });
-    registry.borrow_mut().realm_contexts.push(context);
     REALM_WORLDS.with(|worlds| {
         worlds
             .borrow_mut()
@@ -116,12 +115,11 @@ pub(crate) fn forget_world(context: &rquickjs::Context) {
     });
 }
 
-pub(crate) fn forget_registry_contexts(contexts: &[usize]) {
+pub(crate) fn forget_registry(registry: &Rc<RefCell<RealmRegistry>>) {
     REALM_REGISTRIES.with(|registries| {
-        let mut registries = registries.borrow_mut();
-        for context in contexts {
-            registries.remove(context);
-        }
+        registries.borrow_mut().retain(|_, entry| {
+            entry.strong_count() > 0 && !std::ptr::eq(entry.as_ptr(), Rc::as_ptr(registry))
+        });
     });
 }
 
@@ -2344,6 +2342,41 @@ fn in_shadow_tree(base: &blitz_dom::BaseDocument, node: crate::dom::tree::BlitzI
         current = tree.parent;
     }
     false
+}
+
+#[cfg(test)]
+mod registry_tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use super::{REALM_REGISTRIES, RealmRegistry, forget_registry};
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#integration-with-the-javascript-agent-cluster-construct
+    #[test]
+    fn forgetting_a_registry_keeps_the_realms_of_other_registries() {
+        let dropped = Rc::new(RefCell::new(RealmRegistry::default()));
+        let live = Rc::new(RefCell::new(RealmRegistry::default()));
+        let gone = Rc::downgrade(&Rc::new(RefCell::new(RealmRegistry::default())));
+        let keys = [usize::MAX - 2, usize::MAX - 1, usize::MAX];
+        REALM_REGISTRIES.with(|registries| {
+            let mut registries = registries.borrow_mut();
+            registries.insert(keys[0], Rc::downgrade(&dropped));
+            registries.insert(keys[1], Rc::downgrade(&live));
+            registries.insert(keys[2], gone);
+        });
+        forget_registry(&dropped);
+        let kept: Vec<bool> = REALM_REGISTRIES.with(|registries| {
+            let mut registries = registries.borrow_mut();
+            keys.iter()
+                .map(|key| registries.remove(key).is_some())
+                .collect()
+        });
+        assert_eq!(
+            kept,
+            vec![false, true, false],
+            "only the live registry's realm stays"
+        );
+    }
 }
 
 #[cfg(test)]

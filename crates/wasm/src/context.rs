@@ -61,6 +61,12 @@ impl Context {
     }
 }
 
+impl Drop for Context {
+    fn drop(&mut self) {
+        let _ = runtime::drive_sync(self.browser.remove_user_context(&self.id));
+    }
+}
+
 impl GuestContext for Context {
     fn new(identity: Option<WireIdentitySpec>, time_zone: Option<String>) -> Result<Self, String> {
         let identity = identity.map(crate::identity::valid).transpose()?;

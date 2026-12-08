@@ -1,5 +1,5 @@
 import type { CdpCoreAdapter, CdpOutboundMessage } from "./protocol.js";
-import { BrowserDisposedError } from "./types.js";
+import { BrowserDisposedError, resourceDispose } from "./types.js";
 import type { EngineProtocol, RawCdpSession } from "./types.js";
 
 const MAX_TAB_ID = 0xffff_ffff_ffff_ffffn;
@@ -50,7 +50,7 @@ export class CdpSession {
   dispose(): void {
     if (this.#disposed) return;
     this.#disposed = true;
-    this.raw[Symbol.dispose]?.();
+    this.raw[resourceDispose]?.();
   }
 
   isDisposed(): boolean {

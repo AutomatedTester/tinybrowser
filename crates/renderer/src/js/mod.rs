@@ -642,6 +642,10 @@ thread_local! {
     static ENTRY_WORLDS: RefCell<Vec<Weak<RefCell<World>>>> = const { RefCell::new(Vec::new()) };
 }
 
+pub(crate) fn forget_registry(registry: &Rc<RefCell<RealmRegistry>>) {
+    bindings::forget_registry(registry);
+}
+
 // https://html.spec.whatwg.org/multipage/webappapis.html#entry-realm
 pub(crate) fn entry_world() -> Option<Rc<RefCell<World>>> {
     ENTRY_WORLDS.with(|worlds| worlds.borrow().last().and_then(Weak::upgrade))

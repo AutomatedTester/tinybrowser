@@ -84,6 +84,7 @@ impl EngineGroup {
 impl Drop for EngineGroup {
     fn drop(&mut self) {
         if Rc::strong_count(&self.registry) == 1 {
+            crate::js::forget_registry(&self.registry);
             self.registry.borrow_mut().clear();
             self.js_runtime.collect();
         }
@@ -4759,6 +4760,143 @@ mod messaging_tests {
             }
         }
         panic!("a timer scheduled in the isolated world must fire in that world");
+    }
+
+    fn mount_with_isolated_world(engine: &mut Engine, url: &str) {
+        engine
+            .mount_frame(FrameId::MAIN, &mount(url, "<!doctype html><p>one</p>"))
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        engine
+            .execute_remote_in(
+                FrameId::MAIN,
+                crate::ScriptSource::Isolated {
+                    world: "probe",
+                    source: "document.querySelectorAll('p').length",
+                },
+                None,
+            )
+            .expect("isolated query");
+    }
+
+    fn worlds(engine: &Engine) -> Vec<std::rc::Weak<std::cell::RefCell<crate::js::World>>> {
+        let document = engine.frames.get(&FrameId::MAIN).expect("main frame");
+        let mut worlds = document.isolated_worlds();
+        worlds.push(std::rc::Rc::downgrade(&document.world()));
+        worlds
+    }
+
+    // https://html.spec.whatwg.org/multipage/document-lifecycle.html#destroy-a-document
+    #[test]
+    fn releasing_the_engine_frees_every_realm_world() {
+        let mut engine = engine();
+        mount_with_isolated_world(&mut engine, "https://example.test/release");
+        let worlds = worlds(&engine);
+        assert_eq!(worlds.len(), 2, "the main and the isolated world");
+        engine.release();
+        drop(engine);
+        assert!(
+            worlds.iter().all(|world| world.upgrade().is_none()),
+            "a released tab's realms must not keep their worlds alive"
+        );
+    }
+
+    // https://html.spec.whatwg.org/multipage/document-lifecycle.html#destroy-a-document
+    #[test]
+    fn releasing_the_engine_frees_a_world_whose_page_holds_callbacks() {
+        let pages = [
+            ("animation frame", "requestAnimationFrame(() => {});"),
+            ("timeout", "setTimeout(() => {}, 100000);"),
+            ("interval", "setInterval(() => {}, 100000);"),
+            ("listener", "addEventListener('click', () => {});"),
+            ("pending promise", "new Promise(() => {}).then(() => {});"),
+            ("dynamic import", "import('/module.js').catch(() => {});"),
+            ("pending fetch", "fetch('/data').catch(() => {});"),
+            (
+                "mutation observer",
+                "new MutationObserver(() => {}).observe(document.documentElement, { childList: true });",
+            ),
+            (
+                "resize observer",
+                "new ResizeObserver(() => {}).observe(document.documentElement);",
+            ),
+            (
+                "intersection observer",
+                "new IntersectionObserver(() => {}).observe(document.documentElement);",
+            ),
+            (
+                "custom element",
+                "customElements.define('x-probe', class extends HTMLElement {});",
+            ),
+            (
+                "message port",
+                "const channel = new MessageChannel(); channel.port1.onmessage = () => {};",
+            ),
+            (
+                "broadcast channel",
+                "new BroadcastChannel('probe').onmessage = () => {};",
+            ),
+            (
+                "abort signal",
+                "AbortSignal.timeout(100000).onabort = () => {};",
+            ),
+        ];
+        let module = "<script type=module>globalThis.ran = true;</script>";
+        let mut leaked = Vec::new();
+        for (name, source) in pages
+            .iter()
+            .map(|(name, source)| {
+                (
+                    *name,
+                    format!("<!doctype html><script>{source} globalThis.ran = true;</script>"),
+                )
+            })
+            .chain(std::iter::once(("module script", module.to_owned())))
+        {
+            let mut engine = engine();
+            engine
+                .mount_frame(FrameId::MAIN, &mount("https://example.test/page", &source))
+                .expect("mount");
+            let _ready = engine.drain_ready();
+            assert_eq!(
+                engine
+                    .eval_in(FrameId::MAIN, "String(globalThis.ran)")
+                    .expect("probe"),
+                "true",
+                "the {name} page ran its script"
+            );
+            let world = std::rc::Rc::downgrade(
+                &engine
+                    .frames
+                    .get(&FrameId::MAIN)
+                    .expect("main frame")
+                    .world(),
+            );
+            engine.release();
+            drop(engine);
+            if world.upgrade().is_some() {
+                leaked.push(name);
+            }
+        }
+        assert!(leaked.is_empty(), "released worlds still alive: {leaked:?}");
+    }
+
+    // https://html.spec.whatwg.org/multipage/document-lifecycle.html#destroy-a-document
+    #[test]
+    fn navigating_frees_the_previous_isolated_world() {
+        let mut engine = engine();
+        mount_with_isolated_world(&mut engine, "https://example.test/first");
+        let isolated = engine
+            .frames
+            .get(&FrameId::MAIN)
+            .expect("main frame")
+            .isolated_worlds();
+        assert_eq!(isolated.len(), 1, "the isolated world");
+        mount_with_isolated_world(&mut engine, "https://example.test/second");
+        assert!(
+            isolated[0].upgrade().is_none(),
+            "a navigated-away isolated realm must not keep its world alive"
+        );
     }
 
     // https://dom.spec.whatwg.org/#concept-event-dispatch

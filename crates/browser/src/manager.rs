@@ -542,6 +542,7 @@ async fn spawn_slot(
             bytes: bytes.to_vec(),
         });
     }
+    live.retain(|candidate| candidate.strong_count() > 0);
     live.push(Arc::downgrade(&process));
     drop(live);
     Ok(Some(process))
