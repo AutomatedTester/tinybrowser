@@ -669,7 +669,7 @@ impl BidiState {
     }
 
     pub(crate) fn attach_all_existing_tabs(self: &Arc<Self>) {
-        if let Ok(ids) = self.browser.tabs() {
+        if let Ok(ids) = self.browser.all_tabs() {
             for id in ids {
                 self.attach_tab(id, TabAttach::Existing);
             }

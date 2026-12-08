@@ -9,7 +9,7 @@ pub struct TargetEntry {
 
 pub async fn page_targets(browser: &BrowserHandle) -> Vec<TargetEntry> {
     let mut targets = Vec::new();
-    for id in browser.tabs().unwrap_or_default() {
+    for id in browser.all_tabs().unwrap_or_default() {
         let (url, title) = match browser.tab(id) {
             Ok(tab) => (
                 tab.document_url()

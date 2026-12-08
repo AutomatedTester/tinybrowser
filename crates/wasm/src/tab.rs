@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use browser::{
     AutomationSession, BrowserHandle, ExecuteScriptOptions, FrameInfo, ImportedHistoryEntry,
-    NavigableUrl, Override, ScriptInstallTiming, TabEvent, TabHandle,
+    NavigableUrl, Override, ScriptInstallTiming, TabEvent, TabHandle, UserContextId,
 };
 use renderer::{FrameId, HistoryHandling, RemoteValue, ScriptSource};
 
@@ -210,7 +210,7 @@ impl GuestTab for Tab {
     fn new(url: String, html: String) -> Result<Self, String> {
         let parsed = url::Url::parse(&url).map_err(|_| format!("invalid url: {url}"))?;
         let browser = runtime::handle()?;
-        let handle = runtime::drive_sync(browser.create_tab())?;
+        let handle = runtime::drive_sync(browser.create_tab(&UserContextId::default_context()))?;
         let handle = handle.map_err(|error| error.to_string())?;
         let tab = Self::new(handle, browser);
         tab.mount_initial(parsed, html)?;

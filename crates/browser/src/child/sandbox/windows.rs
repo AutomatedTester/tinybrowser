@@ -253,7 +253,7 @@ mod tests {
             let _font_dirs = renderer::preload_system_fonts();
             engage().expect("windows sandbox engage");
             assert!(
-                renderer::Fonts::default().has_families(),
+                renderer::Fonts::system().has_families(),
                 "system fonts must resolve inside windows sandbox"
             );
             let thread_result = std::thread::spawn(|| 42usize)

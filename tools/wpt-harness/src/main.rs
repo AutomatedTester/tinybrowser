@@ -302,7 +302,7 @@ fn run_pending(
             std::process::exit(2);
         }
     };
-    if renderer::Fonts::default().register_font(ahem) == 0 {
+    if renderer::Fonts::system().register_font(ahem) == 0 {
         eprintln!("wpt-harness: fonts/Ahem.ttf contains no font family");
         std::process::exit(2);
     }

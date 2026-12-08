@@ -578,7 +578,7 @@ pub(crate) async fn add_preload_script(state: &Arc<BidiState>, params: &Value) -
     let script_id = random_id().unwrap_or_else(|_| "preload-1".to_owned());
     let wrapped = format!("(({fn_decl}\n)())");
     let mut tab_script_ids = Vec::new();
-    let target_tabs = state.browser.tabs().unwrap_or_default();
+    let target_tabs = state.browser.all_tabs().unwrap_or_default();
     for tab_id in target_tabs {
         if let Some(ref ctxs) = contexts
             && !ctxs.contains(&tab_id)
@@ -714,7 +714,7 @@ pub(crate) async fn get_realms(state: &Arc<BidiState>, params: &Value) -> BidiRe
     if let Some(ctx) = filter_ctx {
         let (tab, frame) = resolve_context(state, ctx).await?;
         realms.extend(realm::tab_realms(state, &tab, Some(frame)).await);
-    } else if let Ok(ids) = state.browser.tabs() {
+    } else if let Ok(ids) = state.browser.all_tabs() {
         for id in ids {
             if let Ok(tab) = state.browser.tab(id) {
                 realms.extend(realm::tab_realms(state, &tab, None).await);

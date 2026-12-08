@@ -81,7 +81,7 @@ pub(crate) async fn create(state: &Arc<BidiState>, params: &Value) -> BidiResult
     };
     let tab = state
         .browser
-        .create_tab_in(user_context.clone())
+        .create_tab(&user_context)
         .await
         .map_err(|err| BidiError::unknown_error(err.to_string()))?;
     let _ = tab.load_html("<!doctype html><title></title>").await;
@@ -180,7 +180,7 @@ pub(crate) async fn get_tree(state: &Arc<BidiState>, params: &Value) -> BidiResu
     } else {
         let ids = state
             .browser
-            .tabs()
+            .all_tabs()
             .map_err(|err| BidiError::unknown_error(err.to_string()))?;
         let mut out = Vec::with_capacity(ids.len());
         for id in ids {
@@ -630,7 +630,7 @@ pub(crate) async fn set_viewport(state: &Arc<BidiState>, params: &Value) -> Bidi
                 return Err(BidiError::no_such_user_context(raw));
             }
             if (viewport.is_some() || device_scale_factor.is_some())
-                && let Ok(tabs) = state.browser.tabs_in(&uc)
+                && let Ok(tabs) = state.browser.tabs(&uc)
             {
                 for id in tabs {
                     if let Ok(tab) = state.browser.tab(id) {

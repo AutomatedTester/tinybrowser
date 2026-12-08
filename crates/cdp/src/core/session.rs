@@ -1559,7 +1559,7 @@ impl Session {
         self.auto_attach = auto_attach;
         self.auto_attach_reply_to = session.map(str::to_owned);
         if auto_attach {
-            for id in self.browser.tabs().unwrap_or_default() {
+            for id in self.browser.all_tabs().unwrap_or_default() {
                 if self.auto_attached_tabs.contains(&id) {
                     continue;
                 }
@@ -1587,7 +1587,7 @@ impl Session {
             None
         };
         if params.discover {
-            for id in self.browser.tabs().unwrap_or_default() {
+            for id in self.browser.all_tabs().unwrap_or_default() {
                 let context_id = self.context_of(id);
                 let info = target_info(&self.browser, id, &context_id).await;
                 self.push_session_event(
@@ -1723,20 +1723,20 @@ impl Session {
             Handler::Accept(reason) => accept(reason, params).map(DispatchResult::Immediate),
             Handler::ClearBrowserCookies => {
                 self.browser
-                    .clear_cookies_in(&target_uc)
+                    .clear_cookies(&target_uc)
                     .map_err(|error| DispatchError::Failed(error.to_string()))?;
                 Ok(DispatchResult::Immediate(json!({})))
             }
             Handler::ClearBrowserCache => {
                 self.browser
-                    .clear_cache_in(&target_uc)
+                    .clear_cache(&target_uc)
                     .map_err(|error| DispatchError::Failed(error.to_string()))?;
                 Ok(DispatchResult::Immediate(json!({})))
             }
             Handler::SetCacheDisabled => {
                 let params: params::SetCacheDisabled = params.parse()?;
                 self.browser
-                    .set_cache_disabled_in(&target_uc, params.cache_disabled)
+                    .set_cache_disabled(&target_uc, params.cache_disabled)
                     .map_err(|error| DispatchError::Failed(error.to_string()))?;
                 Ok(DispatchResult::Immediate(json!({})))
             }
@@ -1790,7 +1790,7 @@ impl Session {
                     self.resolve_user_context(params.browser_context_id.as_deref(), fallback)?;
                 let records = self
                     .browser
-                    .all_cookie_records_in(&uc)
+                    .all_cookie_records(&uc)
                     .map_err(|error| DispatchError::Failed(error.to_string()))?;
                 let cookies: Vec<Value> = records.iter().map(cdp_cookie_json).collect();
                 Ok(json!({ "cookies": cookies }))
@@ -1807,7 +1807,7 @@ impl Session {
                 let uc =
                     self.resolve_user_context(params.browser_context_id.as_deref(), fallback)?;
                 self.browser
-                    .clear_cookies_in(&uc)
+                    .clear_cookies(&uc)
                     .map_err(|error| DispatchError::Failed(error.to_string()))?;
                 Ok(json!({}))
             }
@@ -2033,7 +2033,7 @@ impl Session {
             let Ok(parsed) = url::Url::parse(&raw) else {
                 continue;
             };
-            if let Ok(records) = self.browser.cookie_records_in(tab.user_context(), &parsed) {
+            if let Ok(records) = self.browser.cookie_records(tab.user_context(), &parsed) {
                 for rec in records {
                     let key = (rec.name.clone(), rec.domain.clone(), rec.path.clone());
                     if seen.insert(key) {
@@ -2048,7 +2048,7 @@ impl Session {
     fn network_get_all_cookies(&self, tab: &TabHandle) -> Result<Value, DispatchError> {
         let records = self
             .browser
-            .all_cookie_records_in(tab.user_context())
+            .all_cookie_records(tab.user_context())
             .map_err(|err| DispatchError::Failed(err.to_string()))?;
         let cookies: Vec<Value> = records.iter().map(cdp_cookie_json).collect();
         Ok(json!({ "cookies": cookies }))
@@ -2279,7 +2279,7 @@ impl Session {
         let url = params.url.as_str();
         let tab = self
             .browser
-            .create_tab_in(uc)
+            .create_tab(&uc)
             .await
             .map_err(|err| DispatchError::Failed(err.to_string()))?;
         let open_result = if url.is_empty() || url == "about:blank" {
@@ -2318,7 +2318,7 @@ impl Session {
                 "cannot dispose default browser context".to_owned(),
             ));
         }
-        let tabs = self.browser.tabs_in(&uc).unwrap_or_default();
+        let tabs = self.browser.tabs(&uc).unwrap_or_default();
         for id in tabs {
             let _ = self.close_tab_id(id, session).await;
         }
@@ -2410,7 +2410,7 @@ impl Session {
         let mut target_infos = Vec::new();
         for id in self
             .browser
-            .tabs()
+            .all_tabs()
             .map_err(|error| DispatchError::Failed(error.to_string()))?
         {
             let context_id = self.context_of(id);
@@ -2740,7 +2740,7 @@ impl Session {
     }
 
     fn resync_lifecycle_tabs(&mut self) {
-        let Ok(live) = self.browser.tabs() else {
+        let Ok(live) = self.browser.all_tabs() else {
             return;
         };
         let live_set: HashSet<TabId> = live.iter().copied().collect();
@@ -3633,7 +3633,9 @@ fn format_runtime_result(parsed: &Value, return_by_value: bool) -> Value {
 mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use browser::{Browser, BrowserOptions, ProfilePersistence};
+    use browser::{
+        Browser, BrowserOptions, Profile, ProfilePersistence, RendererCallPolicy, TransportConfig,
+    };
 
     use super::*;
     use crate::core::files::FileReadError;
@@ -3658,11 +3660,14 @@ mod tests {
             TEST_DIR.fetch_add(1, Ordering::Relaxed)
         ));
         let browser = Browser::new(BrowserOptions {
+            profile: Profile::default(),
             persistence: ProfilePersistence::File {
                 data_home: Some(data_home.clone()),
             },
+            network: net::AgentOptions::default(),
+            transport: TransportConfig::Native(net::NativeOptions::default()),
             carrier: Arc::new(browser::EmbeddedCarrier::new()),
-            ..BrowserOptions::default()
+            renderer_call_policy: RendererCallPolicy::default(),
         })
         .expect("test browser");
         (browser, data_home)
@@ -3779,7 +3784,11 @@ mod tests {
     async fn page_params_are_parsed_at_the_boundary() {
         let (browser, data_home) = test_browser();
         let mut session = test_session(&browser);
-        let tab = browser.handle().create_tab().await.expect("tab");
+        let tab = browser
+            .handle()
+            .create_tab(&UserContextId::default_context())
+            .await
+            .expect("tab");
         let session_id = session.mint(Target::Page(tab));
 
         let default_media = json!({
@@ -3871,7 +3880,11 @@ mod tests {
     async fn console_event_precedes_key_press_and_evaluate_replies() {
         let (browser, data_home) = test_browser();
         let mut session = test_session(&browser);
-        let tab = browser.handle().create_tab().await.expect("tab");
+        let tab = browser
+            .handle()
+            .create_tab(&UserContextId::default_context())
+            .await
+            .expect("tab");
         tab.load_html(r#"<!doctype html><input onkeypress="console.log('press')">"#)
             .await
             .expect("load html");

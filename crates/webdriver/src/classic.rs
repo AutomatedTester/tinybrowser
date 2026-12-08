@@ -2656,7 +2656,7 @@ async fn get_cookies(sessions: &Mutex<Sessions>, session: &str) -> (u16, Value) 
     };
     match snapshot
         .browser
-        .cookie_records_in(snapshot.tab.user_context(), &url)
+        .cookie_records(snapshot.tab.user_context(), &url)
     {
         Ok(records) => ok(json!(records.iter().map(cookie_json).collect::<Vec<_>>())),
         Err(err) => error(500, "unknown error", &err.to_string()),
@@ -2675,7 +2675,7 @@ async fn get_named_cookie(sessions: &Mutex<Sessions>, session: &str, name: &str)
     };
     match snapshot
         .browser
-        .cookie_records_in(snapshot.tab.user_context(), &url)
+        .cookie_records(snapshot.tab.user_context(), &url)
     {
         Ok(records) => match records.iter().find(|record| record.name == name) {
             Some(record) => ok(cookie_json(record)),
@@ -2814,7 +2814,7 @@ async fn add_cookie(sessions: &Mutex<Sessions>, session: &str, body: &str) -> (u
     };
     match snapshot
         .browser
-        .set_direct_cookie_in(snapshot.tab.user_context(), &direct)
+        .set_direct_cookie(snapshot.tab.user_context(), &direct)
     {
         Ok(true) => ok(Value::Null),
         Ok(false) => error(500, "unable to set cookie", "the cookie was rejected"),
@@ -2838,7 +2838,7 @@ async fn delete_named_cookie(
     };
     match snapshot
         .browser
-        .delete_cookies_for_url_in(snapshot.tab.user_context(), &url, Some(name))
+        .delete_cookies_for_url(snapshot.tab.user_context(), &url, Some(name))
     {
         Ok(_) => ok(Value::Null),
         Err(err) => error(500, "unknown error", &err.to_string()),
@@ -2857,7 +2857,7 @@ async fn delete_cookies(sessions: &Mutex<Sessions>, session: &str) -> (u16, Valu
     };
     match snapshot
         .browser
-        .delete_cookies_for_url_in(snapshot.tab.user_context(), &url, None)
+        .delete_cookies_for_url(snapshot.tab.user_context(), &url, None)
     {
         Ok(_) => ok(Value::Null),
         Err(err) => error(500, "unknown error", &err.to_string()),

@@ -5311,6 +5311,7 @@ mod tests {
             Arc::new(crate::js::Stop::new()),
             Arc::new(tokio::sync::Notify::new()),
             net::ValidIdentity::default(),
+            &crate::Fonts::system(),
         );
         engine
             .mount_frame(
@@ -5362,6 +5363,7 @@ mod tests {
             Arc::new(crate::js::Stop::new()),
             Arc::new(tokio::sync::Notify::new()),
             net::ValidIdentity::default(),
+            &crate::Fonts::system(),
         );
         engine
             .mount_frame(
@@ -5407,6 +5409,7 @@ mod tests {
             Arc::new(crate::js::Stop::new()),
             Arc::new(tokio::sync::Notify::new()),
             net::ValidIdentity::default(),
+            &crate::Fonts::system(),
         );
         let body = format!(
             "<!doctype html><title>flood</title>\
@@ -5445,6 +5448,7 @@ mod tests {
             Arc::new(crate::js::Stop::new()),
             Arc::new(tokio::sync::Notify::new()),
             net::ValidIdentity::default(),
+            &crate::Fonts::system(),
         );
         let body = "<!doctype html><title>stack</title>\
              <script>\
@@ -5495,6 +5499,7 @@ mod tests {
             Arc::new(crate::js::Stop::new()),
             Arc::new(tokio::sync::Notify::new()),
             net::ValidIdentity::default(),
+            &crate::Fonts::system(),
         );
         let body = "<!doctype html><title>throw</title>\
              <script>\
@@ -5584,6 +5589,7 @@ mod tests {
             Arc::new(crate::js::Stop::new()),
             Arc::new(tokio::sync::Notify::new()),
             net::ValidIdentity::default(),
+            &crate::Fonts::system(),
         );
         let mount = |body: &str| Mount {
             head: ResponseHead::local(
@@ -5632,6 +5638,7 @@ mod tests {
             Arc::new(crate::js::Stop::new()),
             Arc::new(tokio::sync::Notify::new()),
             net::ValidIdentity::default(),
+            &crate::Fonts::system(),
         );
         let mount = |body: &str| Mount {
             head: ResponseHead::local(
@@ -5691,6 +5698,7 @@ mod tests {
             Arc::new(crate::js::Stop::new()),
             Arc::new(tokio::sync::Notify::new()),
             net::ValidIdentity::default(),
+            &crate::Fonts::system(),
         );
         let head = ResponseHead::local(
             "https://example.test/page".parse().expect("URL"),
@@ -5730,6 +5738,7 @@ mod tests {
             Arc::new(crate::js::Stop::new()),
             Arc::new(tokio::sync::Notify::new()),
             net::ValidIdentity::default(),
+            &crate::Fonts::system(),
         );
         let tab = TabState {
             popup_sandbox: crate::protocol::SandboxFlags::parse(Some("")),
@@ -5786,6 +5795,7 @@ mod tests {
             Arc::new(crate::js::Stop::new()),
             Arc::new(tokio::sync::Notify::new()),
             net::ValidIdentity::default(),
+            &crate::Fonts::system(),
         );
         let head = ResponseHead::local(
             "https://example.test/page".parse().expect("URL"),
@@ -5876,6 +5886,7 @@ mod tests {
             Arc::new(crate::js::Stop::new()),
             Arc::new(tokio::sync::Notify::new()),
             net::ValidIdentity::default(),
+            &crate::Fonts::system(),
         );
         let head = ResponseHead::local(
             "https://example.test/page".parse().expect("URL"),
@@ -5924,6 +5935,7 @@ mod tests {
             Arc::new(crate::js::Stop::new()),
             Arc::new(tokio::sync::Notify::new()),
             net::ValidIdentity::default(),
+            &crate::Fonts::system(),
         );
         engine
             .mount_frame(
@@ -5957,6 +5969,7 @@ mod tests {
             Arc::new(crate::js::Stop::new()),
             Arc::new(tokio::sync::Notify::new()),
             net::ValidIdentity::default(),
+            &crate::Fonts::system(),
         );
         engine
             .mount_frame(
@@ -5992,6 +6005,7 @@ mod tests {
             Arc::new(crate::js::Stop::new()),
             Arc::new(tokio::sync::Notify::new()),
             net::ValidIdentity::default(),
+            &crate::Fonts::system(),
         );
         let body = "<!doctype html><script>\
              window.__runs = 0;\
@@ -6047,6 +6061,7 @@ mod tests {
             Arc::new(crate::js::Stop::new()),
             Arc::new(tokio::sync::Notify::new()),
             net::ValidIdentity::default(),
+            &crate::Fonts::system(),
         );
         engine
             .mount_frame(
@@ -6086,6 +6101,7 @@ mod tests {
             Arc::new(crate::js::Stop::new()),
             Arc::new(tokio::sync::Notify::new()),
             net::ValidIdentity::default(),
+            &crate::Fonts::system(),
         );
         engine
             .mount_frame(
@@ -6124,6 +6140,7 @@ mod tests {
             Arc::new(crate::js::Stop::new()),
             Arc::new(tokio::sync::Notify::new()),
             net::ValidIdentity::default(),
+            &crate::Fonts::system(),
         );
         engine
             .mount_frame(
@@ -6165,6 +6182,7 @@ mod tests {
             Arc::new(crate::js::Stop::new()),
             Arc::new(tokio::sync::Notify::new()),
             net::ValidIdentity::default(),
+            &crate::Fonts::system(),
         );
         engine
             .mount_frame(
@@ -6205,6 +6223,7 @@ mod tests {
             Arc::new(crate::js::Stop::new()),
             Arc::new(tokio::sync::Notify::new()),
             net::ValidIdentity::default(),
+            &crate::Fonts::system(),
         );
         engine
             .mount_frame(
@@ -6256,6 +6275,7 @@ mod tests {
             Arc::new(crate::js::Stop::new()),
             Arc::new(tokio::sync::Notify::new()),
             net::ValidIdentity::default(),
+            &crate::Fonts::system(),
         );
         engine
             .mount_frame(
@@ -6289,6 +6309,7 @@ mod tests {
             Arc::new(crate::js::Stop::new()),
             Arc::new(tokio::sync::Notify::new()),
             net::ValidIdentity::default(),
+            &crate::Fonts::system(),
         );
         engine
             .mount_frame(
@@ -6334,6 +6355,7 @@ mod tests {
             Arc::new(crate::js::Stop::new()),
             Arc::new(tokio::sync::Notify::new()),
             net::ValidIdentity::default(),
+            &crate::Fonts::system(),
         );
         engine
             .mount_frame(
@@ -6383,6 +6405,7 @@ mod tests {
             Arc::new(crate::js::Stop::new()),
             Arc::new(tokio::sync::Notify::new()),
             net::ValidIdentity::default(),
+            &crate::Fonts::system(),
         );
         engine
             .mount_frame(
@@ -6427,6 +6450,7 @@ mod tests {
             Arc::new(crate::js::Stop::new()),
             Arc::new(tokio::sync::Notify::new()),
             net::ValidIdentity::default(),
+            &crate::Fonts::system(),
         );
         engine
             .mount_frame(
@@ -6471,6 +6495,7 @@ mod tests {
             Arc::new(crate::js::Stop::new()),
             Arc::new(tokio::sync::Notify::new()),
             net::ValidIdentity::default(),
+            &crate::Fonts::system(),
         );
         engine
             .mount_frame(
@@ -6510,6 +6535,7 @@ mod tests {
             Arc::new(crate::js::Stop::new()),
             Arc::new(tokio::sync::Notify::new()),
             net::ValidIdentity::default(),
+            &crate::Fonts::system(),
         );
         engine
             .mount_frame(
@@ -6558,6 +6584,7 @@ mod tests {
             Arc::new(crate::js::Stop::new()),
             Arc::new(tokio::sync::Notify::new()),
             net::ValidIdentity::default(),
+            &crate::Fonts::system(),
         );
         engine
             .mount_frame(
@@ -6595,6 +6622,7 @@ mod tests {
             Arc::new(crate::js::Stop::new()),
             Arc::new(tokio::sync::Notify::new()),
             net::ValidIdentity::default(),
+            &crate::Fonts::system(),
         );
         engine
             .mount_frame(
@@ -6632,6 +6660,7 @@ mod tests {
             Arc::new(crate::js::Stop::new()),
             Arc::new(tokio::sync::Notify::new()),
             net::ValidIdentity::default(),
+            &crate::Fonts::system(),
         );
         let body = format!(
             "<!doctype html>\
@@ -6684,6 +6713,7 @@ mod tests {
             Arc::new(crate::js::Stop::new()),
             Arc::new(tokio::sync::Notify::new()),
             net::ValidIdentity::default(),
+            &crate::Fonts::system(),
         );
         engine
             .mount_frame(
@@ -6729,6 +6759,7 @@ mod tests {
             Arc::new(crate::js::Stop::new()),
             Arc::new(tokio::sync::Notify::new()),
             net::ValidIdentity::default(),
+            &crate::Fonts::system(),
         );
         engine
             .mount_frame(

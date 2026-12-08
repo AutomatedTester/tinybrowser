@@ -264,7 +264,7 @@ impl Engine {
                 .await
                 .map_err(|error| Failure::Error(format!("browser context: {error}")))?;
             let tab = handle
-                .create_tab_in(context.clone())
+                .create_tab(&context)
                 .await
                 .map_err(|error| Failure::Error(format!("browser tab: {error}")))?;
             let run = Run {

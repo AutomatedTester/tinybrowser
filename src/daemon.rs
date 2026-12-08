@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use browser::{
     AgentOptions, Browser, BrowserError, BrowserHandle, BrowserOpenError, BrowserOptions,
     NativeOptions, ProcessCarrier, Profile, ProfileName, ProfilePersistence, RendererCallPolicy,
-    RendererSandbox, RendererState, TabError, TransportConfig, private_fs,
+    RendererSandbox, RendererState, TabError, TransportConfig, UserContextId, private_fs,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -391,6 +391,7 @@ async fn serve_inner(
         carrier: Arc::new(ProcessCarrier::new(sandbox)),
         renderer_call_policy: RendererCallPolicy::from_env(),
     })?;
+    browser.handle().warm_spare_renderer();
     let result = start_serving(&browser, &runtime, &listener, profile, handshake, signals).await;
     remove_endpoint(&runtime);
     let close = browser.close().await.map_err(DaemonError::from);
@@ -412,7 +413,7 @@ async fn start_serving(
         .map_err(DaemonError::Renderer)?;
     let initial = browser
         .handle()
-        .create_tab()
+        .create_tab(&UserContextId::default_context())
         .await
         .map_err(DaemonError::CreateTab)?;
     initial

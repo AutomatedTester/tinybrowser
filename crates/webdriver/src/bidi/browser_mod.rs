@@ -197,7 +197,7 @@ pub(crate) async fn remove_user_context(state: &Arc<BidiState>, params: &Value) 
 pub(crate) async fn get_client_windows(state: &Arc<BidiState>) -> BidiResult {
     let ids = state
         .browser
-        .tabs()
+        .all_tabs()
         .map_err(|err| BidiError::unknown_error(err.to_string()))?;
     let mut windows = Vec::with_capacity(ids.len());
     for (idx, id) in ids.into_iter().enumerate() {

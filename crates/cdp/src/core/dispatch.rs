@@ -2118,7 +2118,7 @@ pub(crate) fn set_cdp_cookies(
     for param in cookies {
         let direct = cookie_param_to_direct(param, fallback_url)?;
         let stored = browser
-            .set_direct_cookie_in(user_context, &direct)
+            .set_direct_cookie(user_context, &direct)
             .map_err(|error| DispatchError::Failed(error.to_string()))?;
         all_ok &= stored;
     }
@@ -2144,7 +2144,7 @@ pub(crate) fn delete_cdp_cookies(
         ..CookieFilter::default()
     };
     browser
-        .delete_cookies_in(user_context, &filter)
+        .delete_cookies(user_context, &filter)
         .map_err(|error| DispatchError::Failed(error.to_string()))?;
     Ok(())
 }

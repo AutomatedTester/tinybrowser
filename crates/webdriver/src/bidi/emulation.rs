@@ -93,7 +93,7 @@ pub(crate) async fn resolve_configuration_targets(
 fn tabs_in(state: &Arc<BidiState>, user_context: &UserContextId) -> Vec<TabHandle> {
     state
         .browser
-        .tabs_in(user_context)
+        .tabs(user_context)
         .unwrap_or_default()
         .into_iter()
         .filter_map(|id| state.browser.tab(id).ok())
@@ -122,7 +122,7 @@ fn user_context_error(error: browser::BrowserError, user_context: &UserContextId
 fn all_tabs(state: &Arc<BidiState>) -> Vec<TabHandle> {
     state
         .browser
-        .tabs()
+        .all_tabs()
         .unwrap_or_default()
         .into_iter()
         .filter_map(|id| state.browser.tab(id).ok())
@@ -705,8 +705,9 @@ mod tests {
     use std::pin::Pin;
 
     use browser::{
-        Browser, BrowserOptions, IdentitySpec, MediaKeyword, ProfilePersistence, RendererCarrier,
-        RendererLink, UserContextOptions,
+        AgentOptions, Browser, BrowserOptions, IdentitySpec, MediaKeyword, NativeOptions, Profile,
+        ProfilePersistence, RendererCallPolicy, RendererCarrier, RendererLink, TransportConfig,
+        UserContextOptions,
     };
     use tokio::sync::watch;
 
@@ -744,9 +745,12 @@ mod tests {
     #[tokio::test]
     async fn a_user_agent_override_keeps_the_user_context_identity() {
         let browser = Browser::new(BrowserOptions {
+            profile: Profile::default(),
             persistence: ProfilePersistence::Memory,
+            network: AgentOptions::default(),
+            transport: TransportConfig::Native(NativeOptions::default()),
             carrier: Arc::new(NoRenderer),
-            ..BrowserOptions::default()
+            renderer_call_policy: RendererCallPolicy::default(),
         })
         .expect("test browser");
         let handle = browser.handle();
@@ -791,9 +795,12 @@ mod tests {
     #[tokio::test]
     async fn a_user_agent_override_for_an_unknown_user_context_fails() {
         let browser = Browser::new(BrowserOptions {
+            profile: Profile::default(),
             persistence: ProfilePersistence::Memory,
+            network: AgentOptions::default(),
+            transport: TransportConfig::Native(NativeOptions::default()),
             carrier: Arc::new(NoRenderer),
-            ..BrowserOptions::default()
+            renderer_call_policy: RendererCallPolicy::default(),
         })
         .expect("test browser");
         let handle = browser.handle();

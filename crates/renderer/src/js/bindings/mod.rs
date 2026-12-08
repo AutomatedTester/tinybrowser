@@ -2418,7 +2418,7 @@ mod realm_tests {
             identity.clone(),
             Arc::new(tokio::sync::Notify::new()),
             Arc::new(Stop::new()),
-            crate::Fonts::default().into_font_context(),
+            crate::Fonts::system().into_font_context(),
         ));
         let worker_dir = Arc::new(crate::worker::WorkerDirectory::new(
             Arc::clone(&common),
@@ -2437,7 +2437,7 @@ mod realm_tests {
             turn_deadline: Rc::new(std::cell::Cell::new(None)),
             event_seq: Rc::new(std::cell::Cell::new(0)),
             worker_dir,
-            font_ctx: crate::Fonts::default().into_font_context(),
+            font_ctx: crate::Fonts::system().into_font_context(),
         };
         let mut world = World::new(
             Url::parse(url).expect("test url"),
@@ -2449,7 +2449,7 @@ mod realm_tests {
         let id = world.replace_document(crate::parse_html(
             html,
             blitz_dom::DocumentConfig {
-                font_ctx: Some(crate::Fonts::default().into_font_context()),
+                font_ctx: Some(crate::Fonts::system().into_font_context()),
                 ..blitz_dom::DocumentConfig::default()
             },
         ));
@@ -4025,8 +4025,13 @@ mod realm_tests {
         let services: Arc<dyn BrowserServices> = Arc::new(NullServices::default());
         let stop = Arc::new(Stop::new());
         let wake = Arc::new(tokio::sync::Notify::new());
-        let mut engine =
-            crate::engine::Engine::new(services, stop, wake, net::ValidIdentity::default());
+        let mut engine = crate::engine::Engine::new(
+            services,
+            stop,
+            wake,
+            net::ValidIdentity::default(),
+            &crate::Fonts::system(),
+        );
         let html = "<script>globalThis.__n = 0; for (let i = 0; i < 4; i++) setTimeout(() => { globalThis.__n++; for (;;) {} }, 0);</script>";
         engine
             .mount_frame(
@@ -4075,6 +4080,7 @@ mod realm_tests {
             Arc::new(Stop::new()),
             Arc::new(tokio::sync::Notify::new()),
             net::ValidIdentity::default(),
+            &crate::Fonts::system(),
         );
         let html = "<script>globalThis.__n = 0; for (let i = 0; i < 4; i++) setTimeout(() => { globalThis.__n++; for (;;) {} }, 0);</script>";
         engine
@@ -4171,6 +4177,7 @@ mod realm_tests {
             Arc::new(Stop::new()),
             Arc::new(tokio::sync::Notify::new()),
             net::ValidIdentity::default(),
+            &crate::Fonts::system(),
         );
         mount_html(
             &mut engine,
@@ -4194,6 +4201,7 @@ mod realm_tests {
             Arc::new(Stop::new()),
             Arc::new(tokio::sync::Notify::new()),
             net::ValidIdentity::default(),
+            &crate::Fonts::system(),
         );
         mount_html(
             &mut engine,
@@ -4225,6 +4233,7 @@ mod realm_tests {
             Arc::new(Stop::new()),
             Arc::new(tokio::sync::Notify::new()),
             net::ValidIdentity::default(),
+            &crate::Fonts::system(),
         );
         mount_html(
             &mut engine,
@@ -4251,6 +4260,7 @@ mod realm_tests {
             Arc::new(Stop::new()),
             Arc::new(tokio::sync::Notify::new()),
             net::ValidIdentity::default(),
+            &crate::Fonts::system(),
         );
         mount_html(
             &mut engine,
@@ -4278,6 +4288,7 @@ mod realm_tests {
             Arc::new(Stop::new()),
             Arc::new(tokio::sync::Notify::new()),
             net::ValidIdentity::default(),
+            &crate::Fonts::system(),
         );
         mount_html(
             &mut engine,
@@ -4301,6 +4312,7 @@ mod realm_tests {
             Arc::new(Stop::new()),
             Arc::new(tokio::sync::Notify::new()),
             net::ValidIdentity::default(),
+            &crate::Fonts::system(),
         );
         mount_html(
             &mut engine,
@@ -4324,6 +4336,7 @@ mod realm_tests {
             Arc::new(Stop::new()),
             Arc::new(tokio::sync::Notify::new()),
             net::ValidIdentity::default(),
+            &crate::Fonts::system(),
         );
         mount_html(
             &mut engine,
@@ -4450,6 +4463,7 @@ mod realm_tests {
             Arc::new(Stop::new()),
             Arc::new(tokio::sync::Notify::new()),
             net::ValidIdentity::default(),
+            &crate::Fonts::system(),
         );
         mount_html(
             &mut engine,
@@ -4469,6 +4483,7 @@ mod realm_tests {
             Arc::new(Stop::new()),
             Arc::new(tokio::sync::Notify::new()),
             net::ValidIdentity::default(),
+            &crate::Fonts::system(),
         );
         mount_html(
             &mut engine,
@@ -4487,6 +4502,7 @@ mod realm_tests {
             Arc::new(Stop::new()),
             Arc::new(tokio::sync::Notify::new()),
             net::ValidIdentity::default(),
+            &crate::Fonts::system(),
         );
         mount_html(
             &mut engine,
@@ -4507,6 +4523,7 @@ mod realm_tests {
             Arc::new(Stop::new()),
             Arc::new(tokio::sync::Notify::new()),
             net::ValidIdentity::default(),
+            &crate::Fonts::system(),
         );
         mount_html(&mut engine, "<p>ok</p>");
         let leaked = engine
@@ -4526,6 +4543,7 @@ mod realm_tests {
             Arc::new(Stop::new()),
             Arc::new(tokio::sync::Notify::new()),
             net::ValidIdentity::default(),
+            &crate::Fonts::system(),
         );
         let mount = crate::Mount {
             head: crate::ResponseHead::local(
@@ -4582,6 +4600,7 @@ mod realm_tests {
             Arc::new(Stop::new()),
             Arc::new(tokio::sync::Notify::new()),
             net::ValidIdentity::default(),
+            &crate::Fonts::system(),
         );
         let mount = crate::Mount {
             head: crate::ResponseHead::local(
@@ -4669,6 +4688,7 @@ mod realm_tests {
             Arc::new(Stop::new()),
             Arc::new(tokio::sync::Notify::new()),
             net::ValidIdentity::default(),
+            &crate::Fonts::system(),
         );
         let mount = crate::Mount {
             head: crate::ResponseHead::local(
@@ -4748,6 +4768,7 @@ mod realm_tests {
             Arc::new(Stop::new()),
             Arc::new(tokio::sync::Notify::new()),
             net::ValidIdentity::default(),
+            &crate::Fonts::system(),
         );
         mount_html(
             &mut engine,
@@ -4783,6 +4804,7 @@ mod realm_tests {
             Arc::new(Stop::new()),
             Arc::new(tokio::sync::Notify::new()),
             net::ValidIdentity::default(),
+            &crate::Fonts::system(),
         );
         mount_html(
             &mut engine,
@@ -4829,6 +4851,7 @@ mod realm_tests {
             Arc::new(Stop::new()),
             Arc::new(tokio::sync::Notify::new()),
             net::ValidIdentity::default(),
+            &crate::Fonts::system(),
         );
         mount_html(
             &mut engine,

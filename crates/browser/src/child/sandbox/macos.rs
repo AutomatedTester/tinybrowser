@@ -77,7 +77,7 @@ mod tests {
             let _font_dirs = renderer::preload_system_fonts();
             engage().expect("seatbelt engage");
             assert!(
-                renderer::Fonts::default().has_families(),
+                renderer::Fonts::system().has_families(),
                 "system fonts must resolve inside seatbelt"
             );
             let thread_result = std::thread::spawn(|| 42usize)

@@ -90,20 +90,6 @@ pub enum ProfilePersistence {
     Memory,
 }
 
-#[cfg(not(target_family = "wasm"))]
-impl Default for ProfilePersistence {
-    fn default() -> Self {
-        Self::File { data_home: None }
-    }
-}
-
-#[cfg(target_family = "wasm")]
-impl Default for ProfilePersistence {
-    fn default() -> Self {
-        Self::Memory
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProfileError {
     InvalidName,

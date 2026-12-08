@@ -42,7 +42,7 @@ impl Guest for Component {
     type WebdriverCore = WebdriverCore;
 
     fn register_font(data: Vec<u8>) -> u32 {
-        let count = renderer::Fonts::default().register_fallback_font(data.clone());
+        let count = renderer::Fonts::system().register_fallback_font(data.clone());
         if count == 0 {
             return 0;
         }

@@ -147,16 +147,6 @@ impl Engine {
         stop: Arc<Stop>,
         wake: Arc<Notify>,
         identity: net::ValidIdentity,
-    ) -> Self {
-        Self::with_fonts(services, stop, wake, identity, &crate::Fonts::default())
-    }
-
-    #[must_use]
-    pub fn with_fonts(
-        services: Arc<dyn BrowserServices>,
-        stop: Arc<Stop>,
-        wake: Arc<Notify>,
-        identity: net::ValidIdentity,
         fonts: &crate::Fonts,
     ) -> Self {
         let group = EngineGroup::new(fonts);
@@ -2873,6 +2863,7 @@ mod navigator_tests {
             Arc::new(crate::js::Stop::new()),
             Arc::new(tokio::sync::Notify::new()),
             identity,
+            &crate::Fonts::system(),
         );
         engine
             .mount_frame(
@@ -2924,6 +2915,7 @@ mod media_emulation_tests {
             Arc::new(crate::js::Stop::new()),
             Arc::new(tokio::sync::Notify::new()),
             net::ValidIdentity::default(),
+            &crate::Fonts::system(),
         );
         engine
             .mount_frame(
@@ -3095,6 +3087,7 @@ mod time_zone_tests {
             Arc::new(crate::js::Stop::new()),
             Arc::new(tokio::sync::Notify::new()),
             net::ValidIdentity::default(),
+            &crate::Fonts::system(),
         );
         engine
             .mount_frame(
@@ -3303,6 +3296,7 @@ mod messaging_tests {
             Arc::new(crate::js::Stop::new()),
             Arc::new(tokio::sync::Notify::new()),
             net::ValidIdentity::default(),
+            &crate::Fonts::system(),
         )
     }
 
@@ -3315,6 +3309,7 @@ mod messaging_tests {
             Arc::new(crate::js::Stop::new()),
             Arc::new(tokio::sync::Notify::new()),
             net::ValidIdentity::default(),
+            &crate::Fonts::system(),
         );
         (engine, clock)
     }
@@ -4075,6 +4070,7 @@ mod messaging_tests {
             Arc::new(crate::js::Stop::new()),
             Arc::new(tokio::sync::Notify::new()),
             net::ValidIdentity::default(),
+            &crate::Fonts::system(),
         );
         engine
             .mount_frame(
@@ -5566,7 +5562,7 @@ mod local_popup_tests {
     // https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-auxiliary-browsing-context
     #[test]
     fn a_same_site_popup_shares_the_openers_javascript_runtime() {
-        let group = EngineGroup::new(&crate::Fonts::default());
+        let group = EngineGroup::new(&crate::Fonts::system());
         let tab = crate::protocol::TabState {
             id: Some(crate::protocol::WindowId::new(2)),
             name: crate::protocol::ContextName::parse("peer"),
@@ -5631,6 +5627,7 @@ mod frame_container_tests {
             Arc::new(crate::js::Stop::new()),
             Arc::new(tokio::sync::Notify::new()),
             net::ValidIdentity::default(),
+            &crate::Fonts::system(),
         );
         engine
             .mount_frame(
@@ -5727,6 +5724,7 @@ mod emulation_tests {
             Arc::new(crate::js::Stop::new()),
             Arc::new(tokio::sync::Notify::new()),
             net::ValidIdentity::default(),
+            &crate::Fonts::system(),
         );
         engine
             .mount_frame(

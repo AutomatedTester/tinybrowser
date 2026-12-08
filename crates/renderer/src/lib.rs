@@ -64,9 +64,10 @@ pub struct Fonts {
     builtin_fallback: Option<parley::fontique::FamilyId>,
 }
 
-#[cfg(not(target_os = "linux"))]
-impl Default for Fonts {
-    fn default() -> Self {
+impl Fonts {
+    #[cfg(not(target_os = "linux"))]
+    #[must_use]
+    pub fn system() -> Self {
         let mut font_ctx = parley::FontContext::default();
         font_ctx.collection.make_shared();
         let builtin_fallback = if font_ctx.collection.family_ids().next().is_none() {
@@ -79,21 +80,20 @@ impl Default for Fonts {
             builtin_fallback,
         }
     }
-}
 
-#[cfg(target_os = "linux")]
-static LINUX_SYSTEM_FONTS: std::sync::OnceLock<(Fonts, Vec<std::path::PathBuf>)> =
-    std::sync::OnceLock::new();
-
-#[cfg(target_os = "linux")]
-impl Default for Fonts {
-    fn default() -> Self {
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub fn system() -> Self {
         LINUX_SYSTEM_FONTS
             .get_or_init(load_linux_system_fonts)
             .0
             .clone()
     }
 }
+
+#[cfg(target_os = "linux")]
+static LINUX_SYSTEM_FONTS: std::sync::OnceLock<(Fonts, Vec<std::path::PathBuf>)> =
+    std::sync::OnceLock::new();
 
 #[cfg(target_os = "linux")]
 #[must_use]
@@ -112,7 +112,7 @@ pub fn preload_system_fonts() -> Vec<std::path::PathBuf> {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = Fonts::default();
+        let _ = Fonts::system();
         Vec::new()
     }
 }
@@ -771,8 +771,8 @@ mod shared_font_tests {
     }
 
     #[test]
-    fn a_clone_sees_fonts_registered_after_default() {
-        let mut fonts = Fonts::default();
+    fn a_clone_sees_fonts_registered_after_system() {
+        let mut fonts = Fonts::system();
         let mut clone = fonts.clone();
         assert!(
             clone
@@ -795,8 +795,8 @@ mod shared_font_tests {
     }
 
     #[test]
-    fn a_clone_sees_fallback_fonts_registered_after_default() {
-        let mut fonts = Fonts::default();
+    fn a_clone_sees_fallback_fonts_registered_after_system() {
+        let mut fonts = Fonts::system();
         let mut clone = fonts.clone();
         assert!(
             clone
@@ -851,7 +851,7 @@ mod shared_font_tests {
 mod tests {
     #[test]
     fn linux_system_fonts_configure_script_fallbacks() {
-        let mut fonts = super::Fonts::default();
+        let mut fonts = super::Fonts::system();
         let installed: Vec<(parley::fontique::FamilyId, String)> = fonts
             .ctx
             .collection

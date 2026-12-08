@@ -519,7 +519,7 @@ pub(crate) struct Session {
 
 impl Session {
     pub(crate) fn new(stop: Arc<Stop>, wake: Arc<Notify>, client: Arc<dyn HostClient>) -> Self {
-        let fonts = renderer::Fonts::default();
+        let fonts = renderer::Fonts::system();
         Self {
             group: EngineGroup::new(&fonts),
             fonts,

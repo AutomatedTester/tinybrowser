@@ -396,11 +396,11 @@ mod tests {
     fn sandbox_blocks_filesystem_network_and_exec_in_child() {
         if super::super::in_test_child() {
             let font_dirs = renderer::preload_system_fonts();
-            let had_fonts = renderer::Fonts::default().has_families();
+            let had_fonts = renderer::Fonts::system().has_families();
             engage(&font_dirs).expect("sandbox engage");
             if had_fonts {
                 assert!(
-                    renderer::Fonts::default().has_families(),
+                    renderer::Fonts::system().has_families(),
                     "preloaded system fonts must resolve inside the sandbox"
                 );
             }

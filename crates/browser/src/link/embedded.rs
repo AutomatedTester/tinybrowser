@@ -425,6 +425,7 @@ mod tests {
     use crate::actor::{ExecuteScriptOptions, GotoOutcome, RunUntilJsTrueOptions, TabEvent};
     use crate::browser::{Browser, BrowserOptions};
     use crate::carrier::{RendererCarrier, RendererLink};
+    use crate::context::UserContextId;
     use crate::exchange::{Frame, Queue, RequestId};
     use crate::link::RendererCallPolicy;
     use crate::network::TransportConfig;
@@ -539,9 +540,9 @@ mod tests {
                     })
                     .expect("browser opens");
                     let handle = browser.handle();
-                    let first = handle.create_tab().await.expect("first tab");
+                    let first = handle.create_tab(&UserContextId::default_context()).await.expect("first tab");
                     first.goto("https://example.test/a").await.expect("first page");
-                    let second = handle.create_tab().await.expect("second tab");
+                    let second = handle.create_tab(&UserContextId::default_context()).await.expect("second tab");
                     second.goto("https://example.test/b").await.expect("second page");
 
                     second
@@ -675,7 +676,11 @@ mod tests {
             Duration::from_secs(60),
             local.run_until(async {
                 let browser = open(Arc::new(EmbeddedCarrier::new()));
-                let tab = browser.handle().create_tab().await.expect("tab");
+                let tab = browser
+                    .handle()
+                    .create_tab(&UserContextId::default_context())
+                    .await
+                    .expect("tab");
                 tab.goto("https://example.test/a")
                     .await
                     .expect("first page");
@@ -721,7 +726,10 @@ mod tests {
             local.run_until(async {
                 let browser = open(Arc::new(EmbeddedCarrier::new()));
                 let handle = browser.handle();
-                let tab = handle.create_tab().await.expect("tab");
+                let tab = handle
+                    .create_tab(&UserContextId::default_context())
+                    .await
+                    .expect("tab");
                 tab.goto("https://example.test/a")
                     .await
                     .expect("first page");
@@ -815,7 +823,11 @@ mod tests {
                 let browser = open(Arc::new(
                     EmbeddedCarrier::new().with_prompt_handler(handler),
                 ));
-                let tab = browser.handle().create_tab().await.expect("tab");
+                let tab = browser
+                    .handle()
+                    .create_tab(&UserContextId::default_context())
+                    .await
+                    .expect("tab");
                 tab.goto("https://example.test/a").await.expect("page");
 
                 let answer = tab
@@ -861,7 +873,11 @@ mod tests {
             Duration::from_secs(60),
             local.run_until(async {
                 let browser = open(Arc::new(EmbeddedCarrier::new()));
-                let tab = browser.handle().create_tab().await.expect("tab");
+                let tab = browser
+                    .handle()
+                    .create_tab(&UserContextId::default_context())
+                    .await
+                    .expect("tab");
                 assert_eq!(
                     tab.goto("https://example.test/a#first")
                         .await
@@ -945,7 +961,11 @@ mod tests {
             Duration::from_secs(60),
             local.run_until(async {
                 let browser = open(Arc::new(EmbeddedCarrier::new()));
-                let tab = browser.handle().create_tab().await.expect("tab");
+                let tab = browser
+                    .handle()
+                    .create_tab(&UserContextId::default_context())
+                    .await
+                    .expect("tab");
                 tab.goto("https://example.test/a")
                     .await
                     .expect("first page");

@@ -674,7 +674,7 @@ pub(crate) fn set_cache_behavior(state: &Arc<BidiState>, params: &Value) -> Bidi
                 .map_err(|_| BidiError::no_such_frame(raw))?;
             let _ = state
                 .browser
-                .set_cache_disabled_in(tab.user_context(), disabled);
+                .set_cache_disabled(tab.user_context(), disabled);
         }
     } else {
         for uc in state
@@ -682,7 +682,7 @@ pub(crate) fn set_cache_behavior(state: &Arc<BidiState>, params: &Value) -> Bidi
             .user_contexts()
             .unwrap_or_else(|_| vec![UserContextId::default_context()])
         {
-            let _ = state.browser.set_cache_disabled_in(&uc, disabled);
+            let _ = state.browser.set_cache_disabled(&uc, disabled);
         }
     }
     Ok(json!({}))
@@ -781,7 +781,7 @@ async fn resolve_optional_scope(
             if !known.contains(&uc) {
                 return Err(BidiError::no_such_user_context(raw));
             }
-            if let Ok(ids) = state.browser.tabs_in(&uc) {
+            if let Ok(ids) = state.browser.tabs(&uc) {
                 for id in ids {
                     if let Ok(tab) = state.browser.tab(id) {
                         tabs.push(tab);
@@ -792,7 +792,7 @@ async fn resolve_optional_scope(
         }
         Ok((CollectorScope::UserContexts(ucs), tabs))
     } else {
-        if let Ok(ids) = state.browser.tabs() {
+        if let Ok(ids) = state.browser.all_tabs() {
             for id in ids {
                 if let Ok(tab) = state.browser.tab(id) {
                     tabs.push(tab);

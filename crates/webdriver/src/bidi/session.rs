@@ -147,7 +147,7 @@ async fn emit_existing_contexts(state: &Arc<BidiState>, tabs: &[TabId]) {
 
 // https://w3c.github.io/webdriver-bidi/#set-of-top-level-traversables-for-which-an-event-is-enabled
 async fn enabled_tabs(state: &Arc<BidiState>, event: &str) -> Vec<TabId> {
-    let tabs = state.browser.tabs().unwrap_or_default();
+    let tabs = state.browser.all_tabs().unwrap_or_default();
     let subscriptions = state.subscriptions.lock().await;
     tabs.into_iter()
         .filter(|&tab| {
@@ -244,7 +244,7 @@ fn parse_optional_contexts(
     if arr.is_empty() {
         return Err(BidiError::invalid_argument("contexts must not be empty"));
     }
-    let live_tabs = state.browser.tabs().unwrap_or_default();
+    let live_tabs = state.browser.all_tabs().unwrap_or_default();
     let mut out = Vec::with_capacity(arr.len());
     for item in arr {
         let Some(raw) = item.as_str() else {

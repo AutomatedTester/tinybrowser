@@ -248,7 +248,7 @@ pub(crate) async fn get_cookies(state: &Arc<BidiState>, params: &Value) -> BidiR
     }
     let records = state
         .browser
-        .matching_cookie_records_in(&partition.user_context, &filter)
+        .matching_cookie_records(&partition.user_context, &filter)
         .map_err(|err| BidiError::unknown_error(err.to_string()))?;
     let cookies: Vec<Value> = records.iter().map(bidi_cookie_json).collect();
     Ok(json!({
@@ -286,7 +286,7 @@ pub(crate) async fn set_cookie(state: &Arc<BidiState>, params: &Value) -> BidiRe
     };
     let stored = state
         .browser
-        .set_direct_cookie_in(
+        .set_direct_cookie(
             &partition.user_context,
             &DirectCookie {
                 name,
@@ -323,7 +323,7 @@ pub(crate) async fn delete_cookies(state: &Arc<BidiState>, params: &Value) -> Bi
     }
     let _ = state
         .browser
-        .delete_cookies_in(&partition.user_context, &filter)
+        .delete_cookies(&partition.user_context, &filter)
         .map_err(|err| BidiError::unknown_error(err.to_string()))?;
     Ok(json!({ "partitionKey": partition.key_json() }))
 }

@@ -98,7 +98,7 @@ impl GuestContext for Context {
 
     fn open_tab(&self, url: String, html: String) -> Result<ExportTab, String> {
         let parsed = url::Url::parse(&url).map_err(|_| format!("invalid url: {url}"))?;
-        let handle = runtime::drive_sync(self.browser.create_tab_in(self.id.clone()))?;
+        let handle = runtime::drive_sync(self.browser.create_tab(&self.id))?;
         let handle = handle.map_err(|error| error.to_string())?;
         self.known_tabs.borrow_mut().insert(handle.id().get());
         let tab = Tab::new(handle, self.browser.clone());
@@ -108,7 +108,7 @@ impl GuestContext for Context {
 
     fn cookies(&self) -> Vec<Cookie> {
         self.browser
-            .all_cookie_records_in(&self.id)
+            .all_cookie_records(&self.id)
             .unwrap_or_default()
             .into_iter()
             .map(crate::cookie_from_record)
@@ -116,7 +116,7 @@ impl GuestContext for Context {
     }
 
     fn export_storage_state(&self) -> StorageState {
-        let Ok(state) = self.browser.export_storage_state_in(&self.id) else {
+        let Ok(state) = self.browser.export_storage_state(&self.id) else {
             return StorageState {
                 cookies: Vec::new(),
                 local_storage: Vec::new(),
@@ -181,7 +181,7 @@ impl GuestContext for Context {
         }
         let local_storage = crate::storage_rows_from(state.local_storage);
         let indexed_db = crate::storage_rows_from(state.indexed_db);
-        runtime::drive_sync(self.browser.import_storage_state_in(
+        runtime::drive_sync(self.browser.import_storage_state(
             &self.id,
             browser::StorageState {
                 cookies,
@@ -195,17 +195,17 @@ impl GuestContext for Context {
     fn set_cookie(&self, url: String, header: String) -> Result<bool, String> {
         let parsed = url::Url::parse(&url).map_err(|_| format!("invalid url: {url}"))?;
         self.browser
-            .add_cookie_in(&self.id, &header, &parsed)
+            .add_cookie(&self.id, &header, &parsed)
             .map_err(|error| error.to_string())
     }
 
     fn clear_cookies(&self) {
-        let _ = self.browser.clear_cookies_in(&self.id);
+        let _ = self.browser.clear_cookies(&self.id);
     }
 
     fn local_storage(&self, origin: String) -> Vec<StorageEntry> {
         self.browser
-            .local_storage_in(&self.id, &origin)
+            .local_storage(&self.id, &origin)
             .unwrap_or_default()
             .into_iter()
             .map(|(key, value)| StorageEntry { key, value })
@@ -213,7 +213,7 @@ impl GuestContext for Context {
     }
 
     fn clear_local_storage(&self, origin: String) {
-        let _ = self.browser.clear_local_storage_in(&self.id, &origin);
+        let _ = self.browser.clear_local_storage(&self.id, &origin);
     }
 
     fn add_init_script(&self, script: String) -> u64 {
@@ -229,11 +229,11 @@ impl GuestContext for Context {
     }
 
     fn clear_cache(&self) {
-        let _ = self.browser.clear_cache_in(&self.id);
+        let _ = self.browser.clear_cache(&self.id);
     }
 
     fn set_cache_disabled(&self, disabled: bool) {
-        let _ = self.browser.set_cache_disabled_in(&self.id, disabled);
+        let _ = self.browser.set_cache_disabled(&self.id, disabled);
     }
 
     fn take_opened_tabs(&self) -> Vec<OpenedTab> {

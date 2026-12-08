@@ -28,8 +28,6 @@ use crate::profile::disk::ProfileStore;
 use crate::profile::store::{MemoryProfileStorage, ProfileStorage};
 use crate::profile::{Profile, ProfilePersistence};
 use crate::prompt::PromptBroker;
-#[cfg(not(target_family = "wasm"))]
-use crate::sandbox::RendererSandbox;
 use crate::storage::{
     OriginStorage, StorageState, changed_origins, group_origin_rows, origin_storage_rows,
 };
@@ -65,22 +63,6 @@ pub struct BrowserOptions {
     pub transport: TransportConfig,
     pub carrier: Arc<dyn RendererCarrier>,
     pub renderer_call_policy: RendererCallPolicy,
-}
-
-#[cfg(not(target_family = "wasm"))]
-impl Default for BrowserOptions {
-    fn default() -> Self {
-        Self {
-            profile: Profile::default(),
-            persistence: ProfilePersistence::default(),
-            network: net::AgentOptions::default(),
-            transport: TransportConfig::Native(net::NativeOptions::default()),
-            carrier: Arc::new(crate::link::process::ProcessCarrier::new(
-                RendererSandbox::Enabled,
-            )),
-            renderer_call_policy: RendererCallPolicy::default(),
-        }
-    }
 }
 
 impl fmt::Debug for BrowserOptions {
@@ -227,7 +209,6 @@ impl Browser {
             renderer_call_policy,
         ));
         let _ = renderers_slot.set(Arc::downgrade(&renderers));
-        renderers.warm_spare();
         let task = BrowserTask::new(
             commands_rx,
             closed_tx,
@@ -316,27 +297,23 @@ impl BrowserHandle {
         rx.await.map_err(|_| BrowserError::Stopped)
     }
 
-    pub async fn create_tab(&self) -> Result<TabHandle, BrowserError> {
-        self.create_tab_in(UserContextId::default_context()).await
-    }
-
-    pub async fn create_tab_in(
+    pub async fn create_tab(
         &self,
-        user_context: UserContextId,
+        user_context: &UserContextId,
     ) -> Result<TabHandle, BrowserError> {
         self.call(|reply| Command::CreateTab {
-            user_context,
+            user_context: user_context.clone(),
             reply,
         })
         .await?
     }
 
-    pub fn tabs(&self) -> Result<Vec<TabId>, BrowserError> {
+    pub fn all_tabs(&self) -> Result<Vec<TabId>, BrowserError> {
         self.ensure_open()?;
         Ok(self.tabs.ids())
     }
 
-    pub fn tabs_in(&self, user_context: &UserContextId) -> Result<Vec<TabId>, BrowserError> {
+    pub fn tabs(&self, user_context: &UserContextId) -> Result<Vec<TabId>, BrowserError> {
         self.ensure_open()?;
         Ok(self.tabs.ids_in(user_context))
     }
@@ -498,6 +475,12 @@ impl BrowserHandle {
         renderers.ensure_ready().await.map_err(io::Error::from)
     }
 
+    pub fn warm_spare_renderer(&self) {
+        if let Some(renderers) = self.renderers.get().and_then(Weak::upgrade) {
+            renderers.warm_spare();
+        }
+    }
+
     pub async fn renderer_health(&self) -> RendererState {
         if self.is_closed() {
             return RendererState::Failed(SpawnError::Stopped);
@@ -508,11 +491,7 @@ impl BrowserHandle {
         renderers.health().await
     }
 
-    pub fn cookie_records(&self, url: &Url) -> Result<Vec<net::Cookie>, BrowserError> {
-        self.cookie_records_in(&UserContextId::default_context(), url)
-    }
-
-    pub fn cookie_records_in(
+    pub fn cookie_records(
         &self,
         user_context: &UserContextId,
         url: &Url,
@@ -521,7 +500,7 @@ impl BrowserHandle {
         Ok(self.context.cookie_records(user_context, url))
     }
 
-    pub fn all_cookie_records_in(
+    pub fn all_cookie_records(
         &self,
         user_context: &UserContextId,
     ) -> Result<Vec<net::Cookie>, BrowserError> {
@@ -529,7 +508,7 @@ impl BrowserHandle {
         Ok(self.context.all_cookie_records(user_context))
     }
 
-    pub fn matching_cookie_records_in(
+    pub fn matching_cookie_records(
         &self,
         user_context: &UserContextId,
         filter: &net::CookieFilter,
@@ -538,17 +517,13 @@ impl BrowserHandle {
         Ok(self.context.matching_cookie_records(user_context, filter))
     }
 
-    pub fn clear_cookies(&self) -> Result<(), BrowserError> {
-        self.clear_cookies_in(&UserContextId::default_context())
-    }
-
-    pub fn clear_cookies_in(&self, user_context: &UserContextId) -> Result<(), BrowserError> {
+    pub fn clear_cookies(&self, user_context: &UserContextId) -> Result<(), BrowserError> {
         self.ensure_open()?;
         self.context.clear_cookies(user_context);
         Ok(())
     }
 
-    pub fn local_storage_in(
+    pub fn local_storage(
         &self,
         user_context: &UserContextId,
         origin: &str,
@@ -562,7 +537,7 @@ impl BrowserHandle {
         Ok(partition.local_storage.sorted_entries(&key))
     }
 
-    pub fn clear_local_storage_in(
+    pub fn clear_local_storage(
         &self,
         user_context: &UserContextId,
         origin: &str,
@@ -616,7 +591,7 @@ impl BrowserHandle {
         Ok(())
     }
 
-    pub fn export_storage_state_in(
+    pub fn export_storage_state(
         &self,
         user_context: &UserContextId,
     ) -> Result<StorageState, BrowserError> {
@@ -632,7 +607,7 @@ impl BrowserHandle {
         })
     }
 
-    pub async fn import_storage_state_in(
+    pub async fn import_storage_state(
         &self,
         user_context: &UserContextId,
         state: StorageState,
@@ -672,21 +647,13 @@ impl BrowserHandle {
         Ok(())
     }
 
-    pub fn clear_cache(&self) -> Result<(), BrowserError> {
-        self.clear_cache_in(&UserContextId::default_context())
-    }
-
-    pub fn clear_cache_in(&self, user_context: &UserContextId) -> Result<(), BrowserError> {
+    pub fn clear_cache(&self, user_context: &UserContextId) -> Result<(), BrowserError> {
         self.ensure_open()?;
         self.context.clear_cache(user_context);
         Ok(())
     }
 
-    pub fn set_cache_disabled(&self, disabled: bool) -> Result<(), BrowserError> {
-        self.set_cache_disabled_in(&UserContextId::default_context(), disabled)
-    }
-
-    pub fn set_cache_disabled_in(
+    pub fn set_cache_disabled(
         &self,
         user_context: &UserContextId,
         disabled: bool,
@@ -696,11 +663,7 @@ impl BrowserHandle {
         Ok(())
     }
 
-    pub fn add_cookie(&self, cookie: &str, url: &Url) -> Result<bool, BrowserError> {
-        self.add_cookie_in(&UserContextId::default_context(), cookie, url)
-    }
-
-    pub fn add_cookie_in(
+    pub fn add_cookie(
         &self,
         user_context: &UserContextId,
         cookie: &str,
@@ -710,7 +673,7 @@ impl BrowserHandle {
         Ok(self.context.add_cookie(user_context, cookie, url))
     }
 
-    pub fn set_direct_cookie_in(
+    pub fn set_direct_cookie(
         &self,
         user_context: &UserContextId,
         cookie: &net::DirectCookie,
@@ -719,7 +682,7 @@ impl BrowserHandle {
         Ok(self.context.set_direct_cookie(user_context, cookie))
     }
 
-    pub fn delete_cookies_in(
+    pub fn delete_cookies(
         &self,
         user_context: &UserContextId,
         filter: &net::CookieFilter,
@@ -728,7 +691,7 @@ impl BrowserHandle {
         Ok(self.context.delete_cookies(user_context, filter))
     }
 
-    pub fn delete_cookies_for_url_in(
+    pub fn delete_cookies_for_url(
         &self,
         user_context: &UserContextId,
         url: &Url,
@@ -892,9 +855,10 @@ mod tests {
     use crate::broadcast::ContextEvent;
     use crate::carrier::{RendererCarrier, RendererLink};
     use crate::intercept::NetworkBroker;
+    use crate::link::RendererCallPolicy;
     use crate::network::TransportConfig;
-    use crate::profile::ProfilePersistence;
     use crate::profile::store::MemoryProfileStorage;
+    use crate::profile::{Profile, ProfilePersistence};
     use crate::prompt::PromptBroker;
     use crate::storage::{OriginStorage, StorageState};
 
@@ -975,7 +939,7 @@ mod tests {
 
         assert_eq!(
             handle
-                .local_storage_in(&context, "https://app.test")
+                .local_storage(&context, "https://app.test")
                 .expect("entries"),
             vec![
                 ("a".to_owned(), "1".to_owned()),
@@ -983,11 +947,11 @@ mod tests {
             ]
         );
         handle
-            .clear_local_storage_in(&context, "https://app.test")
+            .clear_local_storage(&context, "https://app.test")
             .expect("clear");
         assert_eq!(
             handle
-                .local_storage_in(&context, "https://app.test")
+                .local_storage(&context, "https://app.test")
                 .expect("entries"),
             Vec::new()
         );
@@ -1038,11 +1002,11 @@ mod tests {
         let context = UserContextId::default_context();
         let state = sample_state();
         handle
-            .import_storage_state_in(&context, state.clone())
+            .import_storage_state(&context, state.clone())
             .await
             .expect("import");
         assert_eq!(
-            handle.export_storage_state_in(&context).expect("export"),
+            handle.export_storage_state(&context).expect("export"),
             state
         );
     }
@@ -1053,10 +1017,10 @@ mod tests {
         let context = UserContextId::default_context();
         let state = sample_state();
         handle
-            .import_storage_state_in(&context, state.clone())
+            .import_storage_state(&context, state.clone())
             .await
             .expect("import");
-        let before = handle.export_storage_state_in(&context).expect("export");
+        let before = handle.export_storage_state(&context).expect("export");
 
         let mut broken_origin = state.clone();
         broken_origin.local_storage.push(OriginStorage {
@@ -1064,26 +1028,22 @@ mod tests {
             entries: vec![("x".to_owned(), "1".to_owned())],
         });
         assert_eq!(
-            handle
-                .import_storage_state_in(&context, broken_origin)
-                .await,
+            handle.import_storage_state(&context, broken_origin).await,
             Err(BrowserError::InvalidOrigin)
         );
         assert_eq!(
-            handle.export_storage_state_in(&context).expect("export"),
+            handle.export_storage_state(&context).expect("export"),
             before
         );
 
         let mut broken_cookie = state;
         broken_cookie.cookies = vec![cookie("bad;name", "1")];
         assert_eq!(
-            handle
-                .import_storage_state_in(&context, broken_cookie)
-                .await,
+            handle.import_storage_state(&context, broken_cookie).await,
             Err(BrowserError::InvalidStorageState)
         );
         assert_eq!(
-            handle.export_storage_state_in(&context).expect("export"),
+            handle.export_storage_state(&context).expect("export"),
             before
         );
     }
@@ -1099,21 +1059,21 @@ mod tests {
         };
         state.cookies.push(expired);
         handle
-            .import_storage_state_in(&context, state)
+            .import_storage_state(&context, state)
             .await
             .expect("an expired cookie is dropped, not rejected");
-        let exported = handle.export_storage_state_in(&context).expect("export");
+        let exported = handle.export_storage_state(&context).expect("export");
         assert_eq!(exported.cookies.len(), 1, "the expired cookie was dropped");
         assert_eq!(exported.cookies[0].name, "sid");
 
         let mut malformed = sample_state();
         malformed.cookies = vec![cookie("bad;name", "1")];
         assert_eq!(
-            handle.import_storage_state_in(&context, malformed).await,
+            handle.import_storage_state(&context, malformed).await,
             Err(BrowserError::InvalidStorageState)
         );
         assert_eq!(
-            handle.export_storage_state_in(&context).expect("export"),
+            handle.export_storage_state(&context).expect("export"),
             exported,
             "the rejected import did not mutate the store"
         );
@@ -1138,7 +1098,7 @@ mod tests {
         let key = StorageKey::parse("https://app.test").expect("origin");
         let _ = partition.local_storage.set(&key, "a", "1");
         handle
-            .clear_local_storage_in(&context, "https://app.test")
+            .clear_local_storage(&context, "https://app.test")
             .expect("clear local");
 
         let tab = TabId::new(7);
@@ -1168,10 +1128,12 @@ mod tests {
 
     fn browser() -> Browser {
         Browser::new(BrowserOptions {
+            profile: Profile::default(),
             persistence: ProfilePersistence::Memory,
+            network: net::AgentOptions::default(),
             transport: TransportConfig::Native(net::NativeOptions::default()),
             carrier: Arc::new(NoRenderer),
-            ..BrowserOptions::default()
+            renderer_call_policy: RendererCallPolicy::default(),
         })
         .expect("test browser")
     }
@@ -1214,12 +1176,14 @@ mod tests {
     #[tokio::test]
     async fn a_custom_transport_rejects_options_it_cannot_apply() {
         let browser = Browser::new(BrowserOptions {
+            profile: Profile::default(),
             persistence: ProfilePersistence::Memory,
+            network: net::AgentOptions::default(),
             transport: TransportConfig::Custom(Arc::new(|| {
                 net::native_transport(&net::NativeOptions::default())
             })),
             carrier: Arc::new(NoRenderer),
-            ..BrowserOptions::default()
+            renderer_call_policy: RendererCallPolicy::default(),
         })
         .expect("test browser");
         let handle = browser.handle();

@@ -735,9 +735,9 @@ impl Sessions {
             return;
         };
         let ids = if found.owns_user_context {
-            browser.tabs_in(&found.user_context)
+            browser.tabs(&found.user_context)
         } else {
-            browser.tabs()
+            browser.all_tabs()
         };
         let Ok(ids) = ids else {
             return;
@@ -777,7 +777,7 @@ pub(crate) async fn blank_window(
     user_context: UserContextId,
 ) -> Result<TabHandle, String> {
     let tab = browser
-        .create_tab_in(user_context)
+        .create_tab(&user_context)
         .await
         .map_err(|err| err.to_string())?;
     if let Err(error) = tab.load_html("<!doctype html><title></title>").await {
@@ -919,7 +919,7 @@ async fn build_session_tabs(
     }
     let user_context = UserContextId::default_context();
     let mut tabs = Vec::new();
-    if let Ok(ids) = browser.tabs() {
+    if let Ok(ids) = browser.all_tabs() {
         for tab_id in ids {
             if let Ok(tab) = browser.tab(tab_id) {
                 tabs.push(tab);
@@ -946,7 +946,7 @@ pub(crate) async fn teardown_session(browser: &BrowserHandle, session: Session) 
     if owns_user_context {
         let _ = browser.remove_user_context(&user_context).await;
     } else {
-        let _ = browser.clear_cookies_in(&user_context);
+        let _ = browser.clear_cookies(&user_context);
         for window in windows.into_values() {
             let _ = browser.close_tab(window.tab.id()).await;
         }
@@ -965,7 +965,7 @@ pub(crate) async fn teardown_session(browser: &BrowserHandle, session: Session) 
     }
     // https://w3c.github.io/webdriver-bidi/#webdriver-configuration-global
     clear_emulation(browser, &Target::Global);
-    for id in browser.tabs().unwrap_or_default() {
+    for id in browser.all_tabs().unwrap_or_default() {
         if let Ok(tab) = browser.tab(id) {
             let _ = tab.sync_identity().await;
             let _ = tab.sync_emulation().await;

@@ -143,6 +143,7 @@ mod tests {
             Arc::new(crate::js::Stop::new()),
             Arc::new(tokio::sync::Notify::new()),
             net::ValidIdentity::default(),
+            &crate::Fonts::system(),
         )
     }
 
@@ -155,6 +156,7 @@ mod tests {
             Arc::new(crate::js::Stop::new()),
             Arc::new(tokio::sync::Notify::new()),
             net::ValidIdentity::default(),
+            &crate::Fonts::system(),
         );
         (engine, clock)
     }
@@ -326,6 +328,7 @@ mod tests {
             Arc::new(crate::js::Stop::new()),
             Arc::new(tokio::sync::Notify::new()),
             net::ValidIdentity::default(),
+            &crate::Fonts::system(),
         );
         mount(
             &mut engine,
@@ -385,6 +388,7 @@ mod tests {
             Arc::new(crate::js::Stop::new()),
             Arc::new(tokio::sync::Notify::new()),
             net::ValidIdentity::default(),
+            &crate::Fonts::system(),
         );
         mount(
             &mut engine,
@@ -423,6 +427,7 @@ mod tests {
             Arc::new(crate::js::Stop::new()),
             Arc::new(tokio::sync::Notify::new()),
             net::ValidIdentity::default(),
+            &crate::Fonts::system(),
         );
         mount(
             &mut engine,
@@ -738,6 +743,7 @@ mod tests {
             Arc::new(crate::js::Stop::new()),
             Arc::new(tokio::sync::Notify::new()),
             net::ValidIdentity::default(),
+            &crate::Fonts::system(),
         );
         mount(
             &mut engine,
