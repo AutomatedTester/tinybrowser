@@ -113,7 +113,7 @@ asan_workspace() {
   local status=0
   asan_test 1 --workspace --exclude tinybrowser --lib --bins --tests || status=1
   asan_test 1 -p tinybrowser --lib --bins || status=1
-  asan_test 0 -p tinybrowser --test browser || status=1
+  asan_test 0 -p tinybrowser --test browser -- --test-threads=2 || status=1
   return "$status"
 }
 

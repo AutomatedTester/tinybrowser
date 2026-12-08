@@ -2,7 +2,7 @@ name: WPT recheck
 
 on:
   workflow_run:
-    workflows: [CI]
+    workflows: [WPT]
     types: [completed]
     branches: [main]
 
@@ -124,12 +124,14 @@ jobs:
           rerun new new-2
           baseline=""
           if [[ -n "$PREVIOUS" ]]; then
-            for run in $(gh run list --repo "$REPO" --workflow ci.yml --commit "$PREVIOUS" --event push \
-              --json databaseId --jq '.[].databaseId' || true); do
-              if gh run download "$run" --repo "$REPO" -n wpt-harness-bin -D old; then
-                baseline="$run"
-                break
-              fi
+            for workflow in wpt.yml ci.yml; do
+              for run in $(gh run list --repo "$REPO" --workflow "$workflow" --commit "$PREVIOUS" --event push \
+                --json databaseId --jq '.[].databaseId' || true); do
+                if gh run download "$run" --repo "$REPO" -n wpt-harness-bin -D old; then
+                  baseline="$run"
+                  break 2
+                fi
+              done
             done
           fi
           if [[ -n "$baseline" ]]; then

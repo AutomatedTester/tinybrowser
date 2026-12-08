@@ -94,5 +94,5 @@ Maximize web spec conformance per byte.
 - **Architecture decisions**: Read `docs/adr/` for hard-to-reverse architectural invariants (IPC boundary, realm-free DOM layer, Rust and JS state ownership, WebIDL codegen funnels, OS-thread dedicated workers, abort-on-panic release profile, one manager with process and embedded carriers).
 - **Engine forks and submodules**: Read `third_party/README.md` for submodule maintenance, fork branches, and update workflows.
 - **Linked worktrees**: Run `tools/worktree-init` after `git worktree add`. It shares submodule objects with the canonical checkout and leaves WPT to the harness's canonical-checkout fallback. See `third_party/README.md`. Do not initialize a linked worktree with a bare `git submodule update --init --recursive`, because it clones object stores and unused upstream test fixtures again.
-- **WPT and conformance harness**: Read `tools/wpt/README.md` for test runners, scoring, and failure diffing. Check `.github/workflows/ci.yml` runs (`gh run list --workflow=ci.yml`) for regressions.
+- **WPT and conformance harness**: Read `tools/wpt/README.md` for test runners, scoring, and failure diffing. Check `.github/workflows/wpt.yml` runs (`gh run list --workflow=wpt.yml`) for regressions.
 - **Priorities and gaps**: Read `docs/priorities.md` for ranked tiers. Open engine and feature gaps live in GitHub issues.

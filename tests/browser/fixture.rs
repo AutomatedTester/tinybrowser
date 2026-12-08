@@ -512,11 +512,13 @@ impl Fixture {
     }
 
     pub fn new(prefix: &str) -> Self {
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("time")
             .as_nanos();
-        let root = std::env::temp_dir().join(format!("{prefix}-{stamp}"));
+        let root = std::env::temp_dir().join(format!("{prefix}-{stamp}-{id}"));
         let runtime = root.join("run");
         let data = root.join("data");
         std::fs::create_dir_all(&runtime).expect("runtime");

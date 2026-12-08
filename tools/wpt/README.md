@@ -266,29 +266,30 @@ older point then cannot show a fall that only changed the denominator. A WPT pin
 bump makes the diff incomparable, and publish says so instead of reporting
 phantom fixes.
 
-## CI tiers
+## CI workflows
 
-`.github/workflows/ci.yml` runs three tiers.
+Four workflows split fast feedback, conformance, and platform checks:
 
-A pull request to `main` runs the fast tier. Every pull request runs the
-`tools/check lint` gate and packages. When the changed paths reach the engine
-(the `changes` job in `ci.yml` lists them), it also runs the `tools/check build`
-gate, `cargo test --workspace`, the wasm and Android cross-checks, the blitz
-fork tests, the macOS and Windows sandbox job, and the Playwright upstream
-gate. The fast tier never runs WPT.
+- `.github/workflows/ci.yml` runs on every push to `main` and every pull
+  request: `tools/check lint` and JS packages always run; when changed paths
+  reach the engine (listed in the `changes` job), it also runs `tools/check build`,
+  `cargo test --workspace`, wasm and Android cross-checks, ASan/LSan, and
+  Playwright. `third_party/blitz tests` runs when the Blitz submodule,
+  `Cargo.lock`, or CI config changes.
+- `.github/workflows/sandbox.yml` runs macOS and Windows clippy plus
+  `child::sandbox` tests on platform-sensitive path changes and nightly.
+- `.github/workflows/wpt.yml` runs the full WPT suite on pushes to `main` that
+  touch engine or WPT paths, on pull requests carrying the `full-wpt` label
+  (create it once with `gh label create full-wpt` if missing), and on
+  `workflow_dispatch`. On pull requests and manual dispatches, the job summary
+  holds the regression summary against the published history without pushing
+  (pull requests from forks get a read-only token and no secrets).
 
-Add the `full-wpt` label to a pull request to run the WPT stage too; create it
-once with `gh label create full-wpt` if the repository lacks it. The job
-summary holds the regression summary against the published history. The report
-never fails the check and never pushes: it publishes into a scratch clone of
-`tinybrowser-dev/tinybrowser-wpt-results`. Pull requests from forks get a
-read-only token and no secrets.
-
-A push to `main` runs every suite, publishes the record, and commits it to
+On pushes to `main`, `wpt.yml` publishes the record to
 `tinybrowser-dev/tinybrowser-wpt-results`. When the diff names regressions,
-`wpt score` uploads it as the `wpt-regressions` artifact, even when a newer
-push cancels the run.
-`.github/workflows/wpt-recheck.yml` runs after every `main` CI run, cancelled
+`wpt: score & publish` uploads it as the `wpt-regressions` artifact, even when
+a newer push cancels the run.
+`.github/workflows/wpt-recheck.yml` runs after every `main` WPT run, cancelled
 ones included. It reruns the regressed harness-lane files twice with that run's
 `wpt-harness` and twice with the previous scored commit's, and
 `tools/wpt/regression_issue.py` sorts each file:
@@ -317,7 +318,7 @@ To land several pull requests at once, merge them onto an integration branch
 and dispatch CI on that branch:
 
 ```sh
-gh workflow run ci.yml --ref integration-wave
+gh workflow run wpt.yml --ref integration-wave
 ```
 
 Read the regression diff in the run summary. Bisect only when the diff shows a

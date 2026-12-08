@@ -1,0 +1,557 @@
+name: WPT
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "crates/**"
+      - "src/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "build.rs"
+      - ".cargo/**"
+      - "rust-toolchain.toml"
+      - "third_party/**"
+      - "tools/binary-path"
+      - "tools/wpt/**"
+      - "tools/wpt-fast/**"
+      - "tools/wpt-harness/**"
+      - "tools/wpt-report/**"
+      - ".github/actions/**"
+      - ".github/workflows/wpt.yml"
+  pull_request:
+    branches: [main]
+    types: [labeled, synchronize, reopened]
+  workflow_dispatch:
+    inputs:
+      harness-chunks:
+        description: In-process chunk jobs; each runs 12 shards on 3 harness processes.
+        type: string
+        default: "6"
+      webdriver-chunks:
+        description: WebDriver chunk jobs; harness + webdriver must total <= 20.
+        type: string
+        default: "4"
+      test-types:
+        description: Space-separated wptrunner test types for the WebDriver lane; stays last (nargs).
+        type: string
+        default: "testharness crashtest reftest wdspec"
+      exclude:
+        description: Space-separated upstream --exclude values for the WebDriver lane.
+        type: string
+        default: "worker"
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: wpt-${{ github.ref }}${{ github.event.action == 'labeled' && github.event.label.name != 'full-wpt' && format('-ignore-{0}', github.run_id) || '' }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
+  CARGO_PROFILE_WPT_DEBUG: "line-tables-only"
+  OPENSSL_NO_VENDOR: "1"
+  WPT_HARNESS_CHUNKS: ${{ inputs.harness-chunks || '6' }}
+  WPT_WEBDRIVER_CHUNKS: ${{ inputs.webdriver-chunks || '4' }}
+  WPT_SHARDS_PER_CHUNK: "12"
+  WPT_TEST_TYPES: ${{ inputs.test-types || 'testharness crashtest reftest wdspec' }}
+  WPT_EXCLUDE: ${{ inputs.exclude || 'worker' }}
+
+jobs:
+  wpt-plan:
+    name: "wpt: plan & manifest"
+    if: ${{ github.event_name != 'pull_request' || (contains(github.event.pull_request.labels.*.name, 'full-wpt') && (github.event.action != 'labeled' || github.event.label.name == 'full-wpt')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      harness: ${{ steps.plan.outputs.harness }}
+      webdriver: ${{ steps.plan.outputs.webdriver }}
+    steps:
+      - id: plan
+        name: Build the chunk lists
+        run: |
+          set -euo pipefail
+          total=$(( WPT_HARNESS_CHUNKS + WPT_WEBDRIVER_CHUNKS ))
+          if (( total > 20 )); then
+            echo "::error::harness + webdriver chunks is $total; the repository limit is 20"
+            exit 1
+          fi
+          echo "harness=[$(seq -s, 1 "$WPT_HARNESS_CHUNKS")]" >> "$GITHUB_OUTPUT"
+          echo "webdriver=[$(seq -s, 1 "$WPT_WEBDRIVER_CHUNKS")]" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v7
+      - name: WPT checkout (pinned, shallow)
+        run: git submodule update --init --depth 1 third_party/wpt
+      - name: WPT revision
+        id: wpt
+        run: echo "rev=$(git -C third_party/wpt rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v6
+        id: manifest-cache
+        with:
+          path: third_party/wpt/MANIFEST.json
+          key: wpt-manifest-${{ runner.os }}-${{ steps.wpt.outputs.rev }}
+      - uses: astral-sh/setup-uv@v10.3.3
+        if: ${{ steps.manifest-cache.outputs.cache-hit != 'true' }}
+      - name: WPT manifest (built once for every chunk)
+        if: ${{ steps.manifest-cache.outputs.cache-hit != 'true' }}
+        run: python3 tools/wpt/cli.py manifest
+      - name: Stage the manifest artifact
+        run: |
+          mkdir -p wpt-manifest
+          cp third_party/wpt/MANIFEST.json wpt-manifest/
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wpt-manifest
+          path: wpt-manifest/
+          retention-days: 3
+
+  build-browser-wpt:
+    name: "build: tinybrowser (wpt)"
+    if: ${{ github.event_name != 'pull_request' || (contains(github.event.pull_request.labels.*.name, 'full-wpt') && (github.event.action != 'labeled' || github.event.label.name == 'full-wpt')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/build-env
+        with:
+          apt: libfontconfig1-dev libssl-dev pkg-config
+      - name: Build
+        env:
+          SCCACHE_GHA_ENABLED: "true"
+          RUSTC_WRAPPER: "sccache"
+        run: |
+          cargo build --profile wpt --locked -p tinybrowser
+          cp "$(./tools/binary-path --profile wpt tinybrowser)" tinybrowser-wpt
+          ls -l tinybrowser-wpt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: tinybrowser-wpt
+          path: tinybrowser-wpt
+          retention-days: 7
+
+  wpt-build-harness:
+    name: "build: wpt in-process harness"
+    if: ${{ github.event_name != 'pull_request' || (contains(github.event.pull_request.labels.*.name, 'full-wpt') && (github.event.action != 'labeled' || github.event.label.name == 'full-wpt')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/build-env
+        with:
+          apt: libfontconfig1-dev libssl-dev pkg-config
+      - name: Build
+        env:
+          SCCACHE_GHA_ENABLED: "true"
+          RUSTC_WRAPPER: "sccache"
+        run: |
+          cargo build --profile wpt --locked -p wpt-harness
+          cp "$(./tools/binary-path --profile wpt wpt-harness)" wpt-harness
+          ls -l wpt-harness
+      - name: Check runtime libraries
+        run: |
+          missing="$(ldd wpt-harness | grep 'not found' || true)"
+          if [[ -n "$missing" ]]; then
+            echo "::error::missing runtime libraries in the runner image:"$'\n'"$missing"
+            exit 1
+          fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wpt-harness-bin
+          path: wpt-harness
+          retention-days: 7
+
+  wpt-build-tools:
+    name: "build: test262 (js-only) & report tools"
+    if: ${{ github.event_name != 'pull_request' || (contains(github.event.pull_request.labels.*.name, 'full-wpt') && (github.event.action != 'labeled' || github.event.label.name == 'full-wpt')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/build-env
+      - name: Build
+        env:
+          SCCACHE_GHA_ENABLED: "true"
+          RUSTC_WRAPPER: "sccache"
+        run: |
+          cargo build --profile wpt --locked -p wpt-fast -p wpt-report
+          cp "$(./tools/binary-path --profile wpt wpt-fast)" wpt-fast
+          cp "$(./tools/binary-path --profile wpt wpt-report)" wpt-report
+          ls -l wpt-fast wpt-report
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wpt-fast-bin
+          path: wpt-fast
+          retention-days: 7
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wpt-report-bin
+          path: wpt-report
+          retention-days: 7
+
+  wpt-harness:
+    name: "wpt: in-process #${{ matrix.chunk }}"
+    needs: [wpt-plan, wpt-build-harness, wpt-build-tools]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        chunk: ${{ fromJSON(needs.wpt-plan.outputs.harness) }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: WPT checkout (pinned, shallow)
+        run: git submodule update --init --depth 1 third_party/wpt
+      - uses: astral-sh/setup-uv@v10.3.3
+      - name: WPT revision
+        id: wpt
+        run: echo "rev=$(git -C third_party/wpt rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v6
+        with:
+          path: third_party/wpt/_venv3
+          key: wpt-venv-${{ runner.os }}-${{ steps.wpt.outputs.rev }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: wpt-harness-bin
+      - uses: actions/download-artifact@v8
+        with:
+          name: wpt-report-bin
+          path: bin
+      - uses: actions/download-artifact@v8
+        with:
+          name: wpt-manifest
+          path: wpt-manifest
+      - name: Shared manifest
+        run: |
+          if [[ -f wpt-manifest/MANIFEST.json ]]; then
+            cp wpt-manifest/MANIFEST.json third_party/wpt/MANIFEST.json
+          else
+            echo "::error::no shared manifest; the plan job did not upload one"
+            exit 1
+          fi
+      - name: Run chunk ${{ matrix.chunk }}
+        env:
+          REPORT: ${{ github.workspace }}/wpt-report-harness-${{ matrix.chunk }}.json
+          RAW: ${{ github.workspace }}/wpt-harness-${{ matrix.chunk }}.log
+          WPT_REPORT_BIN: ${{ github.workspace }}/bin/wpt-report
+        run: |
+          set -euo pipefail
+          chmod +x wpt-harness bin/wpt-report
+          first=$(( (${{ matrix.chunk }} - 1) * WPT_SHARDS_PER_CHUNK + 1 ))
+          last=$(( ${{ matrix.chunk }} * WPT_SHARDS_PER_CHUNK ))
+          python3 tools/wpt/cli.py run in-process / \
+            --fast-binary "$PWD/wpt-harness" \
+            --jobs 1 \
+            --workers 3 \
+            --shards "$(( WPT_HARNESS_CHUNKS * WPT_SHARDS_PER_CHUNK ))" \
+            --shard "$first-$last" \
+            --report "$REPORT" 2>&1 | tee "$RAW"
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: wpt-report-harness-${{ matrix.chunk }}
+          path: wpt-report-harness-${{ matrix.chunk }}.json
+          if-no-files-found: error
+          retention-days: 7
+      - name: Raw log
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: wpt-raw-harness-${{ matrix.chunk }}
+          path: wpt-harness-${{ matrix.chunk }}.log
+          if-no-files-found: ignore
+          retention-days: 3
+
+  wpt-webdriver:
+    name: "wpt: webdriver #${{ matrix.chunk }}"
+    needs: [wpt-plan, build-browser-wpt]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        chunk: ${{ fromJSON(needs.wpt-plan.outputs.webdriver) }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: WPT checkout (pinned, shallow)
+        run: git submodule update --init --depth 1 third_party/wpt
+      - uses: astral-sh/setup-uv@v10.3.3
+      - name: WPT revision
+        id: wpt
+        run: echo "rev=$(git -C third_party/wpt rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v6
+        with:
+          path: third_party/wpt/_venv3
+          key: wpt-venv-${{ runner.os }}-${{ steps.wpt.outputs.rev }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: tinybrowser-wpt
+      - uses: actions/download-artifact@v8
+        with:
+          name: wpt-manifest
+          path: wpt-manifest
+      - name: Shared manifest
+        run: |
+          if [[ -f wpt-manifest/MANIFEST.json ]]; then
+            cp wpt-manifest/MANIFEST.json third_party/wpt/MANIFEST.json
+          else
+            echo "::error::no shared manifest; the plan job did not upload one"
+            exit 1
+          fi
+      - name: Run chunk ${{ matrix.chunk }}
+        env:
+          BINARY: ${{ github.workspace }}/tinybrowser-wpt
+          REPORT: ${{ github.workspace }}/wpt-report-webdriver-${{ matrix.chunk }}.json
+          RAW: ${{ github.workspace }}/wpt-report-webdriver-${{ matrix.chunk }}.raw.log
+        run: |
+          set -euo pipefail
+          chmod +x "$BINARY"
+          excludes=()
+          for value in $WPT_EXCLUDE; do excludes+=("--exclude=$value"); done
+          types=()
+          for value in $WPT_TEST_TYPES; do types+=("$value"); done
+          if (( ${#types[@]} == 0 )); then
+            echo "::error::test-types is empty; nothing would run"
+            exit 1
+          fi
+          python3 tools/wpt/cli.py run webdriver --binary "$BINARY" \
+            --exclude-in-process \
+            --shard "${{ matrix.chunk }}" \
+            --shards "$WPT_WEBDRIVER_CHUNKS" \
+            -- \
+            --no-manifest-update \
+            --log-wptreport "$REPORT" \
+            --log-raw "$RAW" \
+            --no-fail-on-unexpected \
+            --processes 4 \
+            "${excludes[@]}" \
+            --test-types "${types[@]}"
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: wpt-report-webdriver-${{ matrix.chunk }}
+          path: wpt-report-webdriver-${{ matrix.chunk }}.json
+          if-no-files-found: error
+          retention-days: 7
+      - name: Raw log (partial chunks still explain themselves)
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: wpt-raw-webdriver-${{ matrix.chunk }}
+          path: wpt-report-webdriver-${{ matrix.chunk }}.raw.log
+          if-no-files-found: ignore
+          retention-days: 3
+
+  wpt-test262:
+    name: "wpt: test262 (js-only)"
+    needs: [wpt-build-tools]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: WPT checkout (pinned, shallow)
+        run: git submodule update --init --depth 1 third_party/wpt
+      - uses: actions/download-artifact@v8
+        with:
+          name: wpt-fast-bin
+      - name: Run test262
+        env:
+          REPORT: ${{ github.workspace }}/wpt-report-test262.json
+        run: |
+          set -euo pipefail
+          chmod +x wpt-fast
+          python3 tools/wpt/cli.py run test262 \
+            --fast-binary "$PWD/wpt-fast" \
+            --jobs 4 \
+            --report "$REPORT"
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: wpt-report-test262
+          path: wpt-report-test262.json
+          if-no-files-found: error
+          retention-days: 7
+
+  wpt-score:
+    name: "wpt: score & publish"
+    needs: [wpt-plan, wpt-build-tools, wpt-harness, wpt-webdriver, wpt-test262]
+    if: ${{ !cancelled() && needs.wpt-harness.result != 'skipped' }}
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: wpt-report-bin
+          path: bin
+      - name: Stage wpt-report binary
+        run: |
+          chmod +x bin/wpt-report
+          echo "WPT_REPORT_BIN=$PWD/bin/wpt-report" >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: wpt-report-*
+          path: reports
+          merge-multiple: true
+      - name: Corpus counts
+        run: |
+          set -euo pipefail
+          revision=$(python3 - <<'PY'
+          import glob, json
+          for path in sorted(glob.glob("reports/*.json")):
+              try:
+                  with open(path) as handle:
+                      data = json.load(handle)
+              except (OSError, ValueError):
+                  continue
+              revision = (data.get("run_info") or {}).get("revision")
+              if revision:
+                  print(revision)
+                  break
+          PY
+          )
+          if [[ -z "$revision" ]]; then
+            echo "::error::no WPT revision in the reports; the pinned corpus cannot be selected"
+            exit 1
+          fi
+          corpus="tools/wpt/corpus/$revision.json.gz"
+          if [[ ! -s "$corpus" ]]; then
+            echo "::error::missing pinned corpus for $revision (expected $corpus);"
+            echo "generate and commit it with: uv run python tools/wpt/cli.py corpus --revision $revision"
+            exit 1
+          fi
+          cp "$corpus" corpus.json.gz
+      - name: Merge chunk reports
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          reports=(reports/*.json)
+          expected=$(( WPT_HARNESS_CHUNKS + WPT_WEBDRIVER_CHUNKS + 1 ))
+          echo "downloaded ${#reports[@]}/$expected chunk reports"
+          if (( ${#reports[@]} == 0 )); then
+            echo "::error::no chunk reports to merge"
+            exit 1
+          fi
+          corpus_args=()
+          if [[ -s corpus.json.gz ]]; then
+            corpus_args=(--corpus corpus.json.gz)
+          else
+            echo "::error::the pinned corpus was not staged"
+            exit 1
+          fi
+          python3 tools/wpt/cli.py merge --strict-skips "${reports[@]}" \
+            --out merged.json --summary-out run.json \
+            --product-revision "$GITHUB_SHA" "${corpus_args[@]}" | tee summary.txt
+          if (( ${#reports[@]} != expected )); then
+            echo "::error::incomplete run: ${#reports[@]} of $expected chunk reports"
+            exit 1
+          fi
+      - name: Run page summary
+        if: ${{ !cancelled() && hashFiles('summary.txt') != '' }}
+        run: |
+          {
+            printf '## WPT — harness %s + webdriver %s chunks (webdriver test types: %s, exclude: %s)\n' \
+              "$WPT_HARNESS_CHUNKS" "$WPT_WEBDRIVER_CHUNKS" "$WPT_TEST_TYPES" "${WPT_EXCLUDE:-none}"
+            echo
+            echo '```'
+            cat summary.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: wpt-merged
+          path: |
+            merged.json
+            run.json
+            corpus.json.gz
+            summary.txt
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Regression report against the published history (report only)
+        if: ${{ !cancelled() && (github.event_name != 'push' || github.ref != 'refs/heads/main') }}
+        run: |
+          set -uo pipefail
+          if [[ ! -f run.json ]]; then
+            echo "::warning::no run.json (the merge did not finish); skipping the regression report"
+            exit 0
+          fi
+          scratch="$RUNNER_TEMP/wpt-results"
+          rm -rf "$scratch"
+          if ! git clone --quiet --depth 1 \
+            https://github.com/tinybrowser-dev/tinybrowser-wpt-results.git "$scratch"; then
+            echo "::warning::could not clone the WPT results history; skipping the regression report"
+            exit 0
+          fi
+          set +e
+          publish="$(python3 tools/wpt/cli.py publish \
+            --record run.json --data "$scratch" --sha "$GITHUB_SHA" 2>&1)"
+          publish_status=$?
+          set -e
+          report=""
+          if [[ "$publish_status" -eq 0 ]]; then
+            report="$(python3 tools/wpt/cli.py summary --data "$scratch" 2>&1)"
+          fi
+          {
+            echo
+            echo "## WPT regressions (report only, not a check result)"
+            echo
+            echo '```'
+            if [[ -n "$publish" ]]; then
+              printf '%s\n' "$publish"
+            fi
+            if [[ -n "$report" ]]; then
+              printf '%s\n' "$report"
+            fi
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/create-github-app-token@v3
+        id: app-token
+        if: ${{ !cancelled() && github.ref == 'refs/heads/main' && github.event_name == 'push' }}
+        continue-on-error: true
+        with:
+          client-id: ${{ vars.WPT_APP_CLIENT_ID }}
+          private-key: ${{ secrets.WPT_APP_PRIVATE_KEY }}
+          owner: tinybrowser-dev
+          repositories: tinybrowser-wpt-results
+      - name: Publish run record
+        id: publish
+        if: ${{ steps.app-token.outcome == 'success' }}
+        env:
+          TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          set -euo pipefail
+          if [[ ! -f run.json ]]; then
+            echo "::warning::no run.json (the merge did not finish); skipping the history publish"
+            exit 0
+          fi
+          if [[ -z "${TOKEN}" ]]; then
+            echo "::warning::the GitHub App returned no token; skipping the history publish"
+            exit 0
+          fi
+          git clone --depth 1 \
+            "https://x-access-token:${TOKEN}@github.com/tinybrowser-dev/tinybrowser-wpt-results.git" \
+            results
+          python3 tools/wpt/cli.py publish \
+            --record run.json --data results --sha "$GITHUB_SHA"
+          python3 tools/wpt/cli.py summary --data results >> "$GITHUB_STEP_SUMMARY"
+          cd results
+          if [[ -z "$(git status --porcelain)" ]]; then
+            echo "no change to publish"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit --amend -m "wpt: ${GITHUB_SHA:0:8}"
+          git push --force origin HEAD:main
+      - uses: actions/upload-artifact@v7
+        if: ${{ always() && steps.publish.outcome == 'success' && hashFiles('results/regressions.json') != '' }}
+        with:
+          name: wpt-regressions
+          path: results/regressions.json
+          if-no-files-found: error
+          retention-days: 7
