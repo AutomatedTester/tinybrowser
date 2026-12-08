@@ -16,12 +16,12 @@ use std::time::Instant;
 use renderer::{DialCancellation, DialCompletion, DialRequest, Stop};
 use tokio::sync::Notify;
 
-use crate::exchange::{self, BlockingClient, Frame, RequestId};
+use crate::exchange::{self, BlockingClient, Frame, Lane as _, Queue, RequestId};
 use crate::link::process::channel::{FrameKind, decode_control, read_frame, write_frame};
-use crate::renderer_session::{HostClient, Session};
+use crate::renderer_session::{BrowserToRenderer, HostClient, RendererToBrowser, Session};
 use crate::wire::{
     BrowserCall, FromRenderer, HostNotice, NetworkCall, RendererAssignmentId, RendererNotice,
-    RendererReply, ServiceCall, ServiceReply, ToRenderer,
+    ServiceCall, ServiceReply, ToRenderer,
 };
 
 pub fn serve(sandbox: RendererSandbox) -> io::Result<()> {
@@ -91,12 +91,12 @@ async fn serve_async(
             writer_stop.request();
             writer_wake.notify_one();
             let shutdown = Frame::Notify(HostNotice::Shutdown);
-            let _ = writer_commands.try_send(shutdown);
+            let _ = writer_commands.try_send(shutdown, Queue::Data);
         }
         result
     });
     let client = Arc::new(BlockingClient::new(out_tx.clone()));
-    let _ready = out_tx.try_send(Frame::Notify(RendererNotice::Ready));
+    let _ready = out_tx.try_send(Frame::Notify(RendererNotice::Ready), Queue::Data);
     logging::info!(target: "renderer", "ready");
     let reader_client = Arc::clone(&client);
     let reader_stop = Arc::clone(&stop);
@@ -174,7 +174,7 @@ fn read_messages(
                 Frame::Notify(HostNotice::Hello { identity }) => {
                     greeted = true;
                     if command_tx
-                        .try_send(Frame::Notify(HostNotice::Hello { identity }))
+                        .try_send(Frame::Notify(HostNotice::Hello { identity }), Queue::Data)
                         .is_err()
                     {
                         break;
@@ -198,7 +198,7 @@ fn read_messages(
     stop.request();
     wake.notify_one();
     client.close();
-    let _result = command_tx.try_send(Frame::Notify(HostNotice::Shutdown));
+    let _result = command_tx.try_send(Frame::Notify(HostNotice::Shutdown), Queue::Data);
     status
 }
 
@@ -213,7 +213,7 @@ fn route_message(
             false
         }
         Frame::Notify(HostNotice::Shutdown) => {
-            let _result = command_tx.try_send(message);
+            let _result = command_tx.try_send(message, Queue::Data);
             false
         }
         Frame::Reply { id, body } => {
@@ -221,9 +221,12 @@ fn route_message(
             true
         }
         Frame::Notify(HostNotice::StorageEvent { .. } | HostNotice::BroadcastMessage { .. }) => {
-            command_tx.try_send_lossy(message).is_ok()
+            command_tx.try_send_lossy(message, Queue::Data).is_ok()
         }
-        _ => command_tx.try_send(message).is_ok(),
+        _ => {
+            let queue = message.queue();
+            command_tx.try_send(message, queue).is_ok()
+        }
     }
 }
 
@@ -245,8 +248,7 @@ fn write_messages(
     Ok(())
 }
 
-pub(crate) type ServiceClient =
-    BlockingClient<BrowserCall, RendererReply, RendererNotice, ServiceReply>;
+pub(crate) type ServiceClient = BlockingClient<RendererToBrowser, BrowserToRenderer>;
 
 struct ProcessHostClient {
     client: Arc<ServiceClient>,
@@ -260,7 +262,9 @@ impl ProcessHostClient {
 
 impl HostClient for ProcessHostClient {
     fn call(&self, assignment: RendererAssignmentId, call: ServiceCall) -> Option<ServiceReply> {
-        self.client.call(BrowserCall { assignment, call }).ok()
+        self.client
+            .call(BrowserCall { assignment, call }, Queue::Data)
+            .ok()
     }
 
     fn start_dial(
@@ -274,6 +278,7 @@ impl HostClient for ProcessHostClient {
                 assignment,
                 call: ServiceCall::Network(NetworkCall::Dial(Box::new(request))),
             },
+            Queue::Data,
             move |reply| match reply {
                 Ok(ServiceReply::Dial(outcome)) => completion(*outcome),
                 Ok(_) | Err(_) => completion(Err(renderer::DialFailure::Connect)),
@@ -287,6 +292,7 @@ impl HostClient for ProcessHostClient {
                         assignment,
                         call: ServiceCall::Network(NetworkCall::CancelDial { id }),
                     },
+                    Queue::Data,
                     |_| {},
                 );
             }
@@ -302,7 +308,10 @@ async fn run(
     wake: Arc<Notify>,
 ) {
     let mut session = Session::new(Arc::clone(stop), Arc::clone(&wake), client);
-    let mut out = |message| outbox.try_send(message).is_ok();
+    let mut out = |message: FromRenderer| {
+        let queue = message.queue();
+        outbox.try_send(message, queue).is_ok()
+    };
     loop {
         if stop.is_set() {
             stop.request();

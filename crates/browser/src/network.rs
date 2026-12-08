@@ -1,12 +1,10 @@
 use std::collections::HashMap;
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use dial::body::{BodyEvent, BodyMode, BodyReader};
-use dial::{Admission, BodySink, DialHead, Dialer, HttpCache, StreamInput, StreamStart};
+use dial::{Admission, BodyStream, DialDelivery, DialHead, Dialer, HttpCache, StreamInput};
 use net::{Agent, AgentOptions, Method, Request, Transport};
 use renderer::{DialFailure, DialKind, DialOutcome, DialRequest, ResponseBody, StreamId};
 use tokio::sync::Semaphore;
@@ -85,17 +83,12 @@ struct TabAdmission<'a> {
 impl Admission for TabAdmission<'_> {
     type Permit = DialPermits;
 
-    fn acquire(
-        &self,
-        deadline: Instant,
-    ) -> Pin<Box<dyn Future<Output = Result<DialPermits, DialFailure>> + Send + '_>> {
-        Box::pin(async move {
-            let global = TabNetworkHandle::acquire(self.global, deadline).await?;
-            let tab = TabNetworkHandle::acquire(self.tab, deadline).await?;
-            Ok(DialPermits {
-                _global: global,
-                _tab: tab,
-            })
+    async fn acquire(&self, deadline: Instant) -> Result<DialPermits, DialFailure> {
+        let global = TabNetworkHandle::acquire(self.global, deadline).await?;
+        let tab = TabNetworkHandle::acquire(self.tab, deadline).await?;
+        Ok(DialPermits {
+            _global: global,
+            _tab: tab,
         })
     }
 }
@@ -105,16 +98,26 @@ struct TabBodySink<'a> {
     owner: RendererAssignmentId,
 }
 
-impl BodySink<DialPermits> for TabBodySink<'_> {
-    fn start_stream(&self, input: StreamInput<'_, DialPermits>) -> StreamStart<DialPermits> {
-        StreamStart::Streamed(Box::new(self.handle.start_stream(
+fn dial_delivery<'a>(
+    delivery: renderer::BodyDelivery,
+    sink: &'a TabBodySink<'a>,
+) -> DialDelivery<'a, DialPermits> {
+    match delivery {
+        renderer::BodyDelivery::Buffer => DialDelivery::Buffered,
+        renderer::BodyDelivery::Stream => DialDelivery::Streamed(sink),
+    }
+}
+
+impl BodyStream<DialPermits> for TabBodySink<'_> {
+    fn start(&self, input: StreamInput<'_, DialPermits>) -> DialOutcome {
+        self.handle.start_stream(
             input.request,
             input.sent,
             input.initiator,
             self.owner,
             *input.response,
             input.permit,
-        )))
+        )
     }
 }
 
@@ -884,18 +887,20 @@ impl TabNetworkHandle {
                     username: credentials.username.clone(),
                     password: credentials.password.clone(),
                 });
+            let options = dial::DialOptions {
+                overrides: self.current_overrides(),
+                credentials: basic,
+            };
+            let delivery = dial_delivery(current.delivery, &sink);
             let result = self
                 .dialer
                 .dial(
                     current,
                     dial_initiator,
                     owner.get(),
-                    dial::DialOptions {
-                        overrides: self.current_overrides(),
-                        credentials: basic,
-                    },
+                    options,
                     &admission,
-                    &sink,
+                    delivery,
                 )
                 .await;
             let result = match result {
@@ -1314,7 +1319,7 @@ impl TabNetworkHandle {
         permits: DialPermits,
     ) -> DialOutcome {
         let cache = self.dialer.cache();
-        let head = DialHead::read(request, &response);
+        let head = DialHead::for_policy(request.policy, &response);
         let opaque = head.null_body();
         let mut outcome = head.into_outcome(ResponseBody::Bytes(Vec::new()));
         // https://www.rfc-editor.org/rfc/rfc9111#section-4.4

@@ -13,11 +13,27 @@ use url::Url;
 use crate::exchange::{Frame, RequestId};
 use crate::wire::MAX_BODY_CHUNK_BYTES;
 use crate::wire::{
-    BodyChunk, BrowsingContextCall, Command, FromRenderer, HostNotice, MessagingCall, NetworkCall,
-    RendererAssignmentId, RendererCall, RendererNotice, RendererReply, Reply, ResponseStart,
-    ServiceCall, ServiceReply, StorageCall, ToRenderer,
+    BodyChunk, BrowserCall, BrowsingContextCall, Command, FromRenderer, HostNotice, MessagingCall,
+    NetworkCall, RendererAssignmentId, RendererCall, RendererNotice, RendererReply, Reply,
+    ResponseStart, ServiceCall, ServiceReply, StorageCall, ToRenderer,
 };
 use renderer::{OpenerPolicy, WindowId};
+
+pub(crate) struct BrowserToRenderer;
+
+impl crate::exchange::Direction for BrowserToRenderer {
+    type Call = RendererCall;
+    type Reply = ServiceReply;
+    type Notice = HostNotice;
+}
+
+pub(crate) struct RendererToBrowser;
+
+impl crate::exchange::Direction for RendererToBrowser {
+    type Call = BrowserCall;
+    type Reply = RendererReply;
+    type Notice = RendererNotice;
+}
 
 const MAX_CANCELLED_STREAMS: usize = 256;
 

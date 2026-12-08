@@ -9,7 +9,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::watch;
 
 use crate::carrier::{FRAME_CAPACITY, RendererCarrier, RendererLink};
-use crate::exchange::{self, Frame, RequestId};
+use crate::exchange::{self, Frame, Lane, RequestId};
 use crate::sandbox::RendererSandbox;
 use crate::wire::{FromRenderer, ToRenderer};
 
@@ -158,7 +158,8 @@ async fn read_frames(
                 bytes: std::mem::take(&mut buffer),
             },
         };
-        if frames.send(message).await.is_err() {
+        let queue = message.queue();
+        if frames.send(message, queue).await.is_err() {
             break;
         }
     }

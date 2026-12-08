@@ -12,9 +12,9 @@ use crate::broadcast::{BroadcastMessage, ContextEvent, EventSubscription, Storag
 use crate::browser::TabRegistry;
 use crate::carrier::{FRAME_CAPACITY, RendererCarrier};
 use crate::context::{PartitionServices, UserContextId};
-use crate::exchange::{self, Frame, RequestId, ServerInput};
+use crate::exchange::{self, Frame, Queue, RequestId, ServerInput};
 use crate::manager::RendererId;
-use crate::renderer_session::SyncServiceHost;
+use crate::renderer_session::{BrowserToRenderer, RendererToBrowser, SyncServiceHost};
 use crate::site::Site;
 use crate::storage::SessionStorage;
 use crate::wire::{
@@ -69,13 +69,11 @@ const SYNC_HOST_CALL_TIMEOUT: Duration = Duration::from_secs(10);
 #[cfg(not(target_family = "wasm"))]
 const SYNC_HOST_CALL_POLL: Duration = Duration::from_millis(2);
 
-type RendererClient =
-    exchange::Client<RendererCall, ServiceReply, HostNotice, RendererReply, RendererNotice>;
-type BrowserServiceServer =
-    exchange::Server<RendererCall, ServiceReply, HostNotice, BrowserCall, RendererNotice>;
-type BrowserServiceResponder = exchange::Responder<RendererCall, ServiceReply, HostNotice>;
-type RendererRouter = exchange::Router<BrowserCall, RendererReply, RendererNotice>;
-type ResponseUpload = exchange::Upload<RendererCall, ServiceReply, HostNotice, RendererReply>;
+type RendererClient = exchange::Client<BrowserToRenderer, RendererToBrowser>;
+type BrowserServiceServer = exchange::Server<BrowserToRenderer, RendererToBrowser>;
+type BrowserServiceResponder = exchange::Responder<BrowserToRenderer>;
+type RendererRouter = exchange::Router<RendererToBrowser>;
+type ResponseUpload = exchange::Upload<BrowserToRenderer, RendererToBrowser>;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct RendererLock {
@@ -192,13 +190,13 @@ impl RendererHandle {
 
     pub(crate) async fn assign_notify(&self, assignment: RendererAssignmentId) -> io::Result<()> {
         self.client
-            .notify(HostNotice::Assign { assignment })
+            .notify(HostNotice::Assign { assignment }, Queue::Data)
             .await
             .map_err(|_| io::Error::other("renderer stopped"))
     }
 
     pub(crate) fn notify_lossy(&self, notice: HostNotice) -> bool {
-        self.client.try_notify_lossy(notice).is_ok()
+        self.client.try_notify_lossy(notice, Queue::Data).is_ok()
     }
 
     pub(crate) fn try_notify_release(&self, assignment: RendererAssignmentId) {
@@ -206,10 +204,10 @@ impl RendererHandle {
         if rt::available() {
             let client = self.client.clone();
             rt::spawn(async move {
-                let _ = client.notify(notice).await;
+                let _ = client.notify(notice, Queue::Data).await;
             });
         } else {
-            let _ = self.client.try_notify_lossy(notice);
+            let _ = self.client.try_notify_lossy(notice, Queue::Data);
         }
     }
 
@@ -219,10 +217,13 @@ impl RendererHandle {
         command: RendererCommand,
     ) -> Result<Reply, TabError> {
         let response = self
-            .bounded(self.client.call(RendererCall::Command {
-                assignment,
-                command,
-            }))
+            .bounded(self.client.call(
+                RendererCall::Command {
+                    assignment,
+                    command,
+                },
+                Queue::Data,
+            ))
             .await?;
         decode_reply(assignment, response)
     }
@@ -239,6 +240,7 @@ impl RendererHandle {
                     command,
                 },
                 MAX_RENDERER_STREAM_BYTES,
+                Queue::Data,
             ))
             .await?;
         match decode_reply(assignment, response)? {
@@ -267,6 +269,7 @@ impl RendererHandle {
                     command,
                 },
                 MAX_RENDERER_STREAM_BYTES,
+                Queue::Data,
             ))
             .await?;
         match decode_reply(assignment, response)? {
@@ -327,7 +330,7 @@ impl RendererHandle {
         let upload = self
             .bounded(
                 self.client
-                    .begin_upload(RendererCall::Response { response: start }),
+                    .begin_upload(RendererCall::Response { response: start }, Queue::Data),
             )
             .await?;
         Ok(ResponseWriter {
@@ -342,7 +345,7 @@ impl RendererHandle {
     }
 
     pub(crate) fn request_shutdown(&self) {
-        let _result = self.client.try_notify(HostNotice::Shutdown);
+        let _result = self.client.try_notify(HostNotice::Shutdown, Queue::Data);
     }
 
     pub(crate) async fn shutdown(&self) {
@@ -891,11 +894,16 @@ fn commit_frame_load(
         if matches!(head.status, 204 | 205 | 304) {
             return true;
         }
-        tabs.commit_main_document(
-            tab,
-            &head.final_url,
-            crate::frames::MainSpace::Set(head.address_space),
-        );
+        if tabs
+            .commit_main_document(
+                tab,
+                &head.final_url,
+                crate::frames::MainSpace::Set(head.address_space),
+            )
+            .is_err()
+        {
+            return false;
+        }
         return true;
     }
     let ancestors = tabs.ancestor_origins(tab, frame);
@@ -906,8 +914,8 @@ fn commit_frame_load(
         return false;
     }
     let csp = renderer::SandboxFlags::from_csp_headers(&head.headers);
-    tabs.commit_child_frame(tab, frame, &head.final_url, csp, head.address_space);
-    true
+    tabs.commit_child_frame(tab, frame, &head.final_url, csp, head.address_space)
+        .is_ok()
 }
 
 fn route_dial_call(
@@ -978,7 +986,7 @@ fn route_dial_call(
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&id);
         if responder
-            .reply(id, ServiceReply::Dial(Box::new(outcome)))
+            .reply(id, ServiceReply::Dial(Box::new(outcome)), Queue::Data)
             .await
             .is_err()
         {
@@ -1509,7 +1517,13 @@ async fn route_window_call(
         }
         BrowsingContextCall::WindowName { change } => {
             // https://html.spec.whatwg.org/multipage/document-sequences.html#the-rules-for-choosing-a-navigable
-            context.tabs.rename(assignment.tab, change);
+            match context.tabs.rename(assignment.tab, change) {
+                Ok(())
+                | Err(
+                    crate::browser::RegistryError::UnknownTab(_)
+                    | crate::browser::RegistryError::TabClosed(_),
+                ) => {}
+            }
             send_reply(&context.responder, id, ServiceReply::Unit).await?;
         }
         BrowsingContextCall::NavigateNamed {
@@ -1559,20 +1573,7 @@ async fn route_window_call(
             send_reply(&context.responder, id, ServiceReply::Window(opener)).await?;
         }
         BrowsingContextCall::WindowMessage { window, message } => {
-            if !context.tabs.allows_message_origin(
-                assignment.tab,
-                &assignment.site,
-                &message.origin,
-            ) {
-                return Err(RendererViolation);
-            }
-            let target = TabId::new(window.get());
-            if message_related(context, assignment, target) {
-                let _queued = context
-                    .tabs
-                    .deliver(target, crate::actor::RemoteWindowMessage { message });
-            }
-            send_reply(&context.responder, id, ServiceReply::Unit).await?;
+            route_window_message(context, assignment, id, window, message).await?;
         }
         BrowsingContextCall::UserPrompt {
             frame,
@@ -1592,6 +1593,28 @@ async fn route_window_call(
         }
     }
     Ok(())
+}
+
+async fn route_window_message(
+    context: &ServiceContext,
+    assignment: &Assignment,
+    id: RequestId,
+    window: renderer::WindowId,
+    message: renderer::PostedMessage,
+) -> Result<(), RendererViolation> {
+    if !context
+        .tabs
+        .allows_message_origin(assignment.tab, &assignment.site, &message.origin)
+    {
+        return Err(RendererViolation);
+    }
+    let target = TabId::new(window.get());
+    if message_related(context, assignment, target) {
+        let _queued = context
+            .tabs
+            .deliver(target, crate::actor::RemoteWindowMessage { message });
+    }
+    send_reply(&context.responder, id, ServiceReply::Unit).await
 }
 
 async fn route_navigate_top_level(
@@ -1636,7 +1659,7 @@ fn spawn_user_prompt(
             .open_prompt(tab, &user_context, frame, kind, message, default_value)
             .await;
         if responder
-            .reply(id, ServiceReply::Prompt(outcome))
+            .reply(id, ServiceReply::Prompt(outcome), Queue::Data)
             .await
             .is_err()
         {
@@ -1654,11 +1677,16 @@ async fn route_frame_created(
     kind: renderer::FrameKind,
     sandbox: renderer::SandboxFlags,
 ) -> Result<(), RendererViolation> {
-    if !context
+    match context
         .tabs
         .register_frame(assignment.tab, frame, parent, kind, sandbox)
     {
-        return Err(RendererViolation);
+        Ok(false) => return Err(RendererViolation),
+        Ok(true)
+        | Err(
+            crate::browser::RegistryError::UnknownTab(_)
+            | crate::browser::RegistryError::TabClosed(_),
+        ) => {}
     }
     send_reply(&context.responder, id, ServiceReply::Unit).await
 }
@@ -1669,10 +1697,14 @@ async fn route_frame_destroyed(
     id: RequestId,
     frame: FrameId,
 ) -> Result<(), RendererViolation> {
-    if !context.tabs.remove_frame(assignment.tab, frame) {
-        return Err(RendererViolation);
+    match context.tabs.remove_frame(assignment.tab, frame) {
+        Ok(true) => assignment.refresh_grants(&context.tabs),
+        Ok(false) => return Err(RendererViolation),
+        Err(
+            crate::browser::RegistryError::UnknownTab(_)
+            | crate::browser::RegistryError::TabClosed(_),
+        ) => {}
     }
-    assignment.refresh_grants(&context.tabs);
     send_reply(&context.responder, id, ServiceReply::Unit).await
 }
 
@@ -2128,6 +2160,45 @@ impl ServiceContext {
         }
     }
 
+    fn sync_frame_created(
+        &self,
+        assignment: &Assignment,
+        frame: FrameId,
+        parent: FrameId,
+        kind: renderer::FrameKind,
+        sandbox: renderer::SandboxFlags,
+    ) -> Option<ServiceReply> {
+        match self
+            .tabs
+            .register_frame(assignment.tab, frame, parent, kind, sandbox)
+        {
+            Ok(true)
+            | Err(
+                crate::browser::RegistryError::UnknownTab(_)
+                | crate::browser::RegistryError::TabClosed(_),
+            ) => Some(ServiceReply::Unit),
+            Ok(false) => None,
+        }
+    }
+
+    fn sync_frame_destroyed(
+        &self,
+        assignment: &Assignment,
+        frame: FrameId,
+    ) -> Option<ServiceReply> {
+        match self.tabs.remove_frame(assignment.tab, frame) {
+            Ok(true) => {
+                assignment.refresh_grants(&self.tabs);
+                Some(ServiceReply::Unit)
+            }
+            Err(
+                crate::browser::RegistryError::UnknownTab(_)
+                | crate::browser::RegistryError::TabClosed(_),
+            ) => Some(ServiceReply::Unit),
+            Ok(false) => None,
+        }
+    }
+
     fn sync_window_call(
         &self,
         assignment: &Arc<Assignment>,
@@ -2135,7 +2206,13 @@ impl ServiceContext {
     ) -> Option<ServiceReply> {
         match call {
             BrowsingContextCall::WindowName { change } => {
-                self.tabs.rename(assignment.tab, change);
+                match self.tabs.rename(assignment.tab, change) {
+                    Ok(())
+                    | Err(
+                        crate::browser::RegistryError::UnknownTab(_)
+                        | crate::browser::RegistryError::TabClosed(_),
+                    ) => {}
+                }
                 Some(ServiceReply::Unit)
             }
             BrowsingContextCall::NavigateTopLevel { url, source } => {
@@ -2186,17 +2263,9 @@ impl ServiceContext {
                 parent,
                 kind,
                 sandbox,
-            } => self
-                .tabs
-                .register_frame(assignment.tab, frame, parent, kind, sandbox)
-                .then_some(ServiceReply::Unit),
+            } => self.sync_frame_created(assignment, frame, parent, kind, sandbox),
             BrowsingContextCall::FrameDestroyed { frame } => {
-                if self.tabs.remove_frame(assignment.tab, frame) {
-                    assignment.refresh_grants(&self.tabs);
-                    Some(ServiceReply::Unit)
-                } else {
-                    None
-                }
+                self.sync_frame_destroyed(assignment, frame)
             }
             BrowsingContextCall::WindowClose { window } => {
                 let target = TabId::new(window.get());
@@ -2312,7 +2381,7 @@ async fn send_reply(
     reply: ServiceReply,
 ) -> Result<(), RendererViolation> {
     responder
-        .reply(id, reply)
+        .reply(id, reply, Queue::Data)
         .await
         .map_err(|_| RendererViolation)
 }
@@ -2348,7 +2417,7 @@ fn subscribe_renderer_events(
                 source: Some(message.source),
             },
         };
-        if client.try_notify_lossy(notice).is_ok() {
+        if client.try_notify_lossy(notice, Queue::Data).is_ok() {
             true
         } else {
             let _result = kill.send(true);
@@ -2464,9 +2533,12 @@ async fn complete_handshake(
     ready_rx: oneshot::Receiver<Result<(), String>>,
 ) -> io::Result<()> {
     client
-        .notify(HostNotice::Hello {
-            identity: Box::new(identity),
-        })
+        .notify(
+            HostNotice::Hello {
+                identity: Box::new(identity),
+            },
+            Queue::Data,
+        )
         .await
         .map_err(|_| io::Error::other("renderer handshake failed: channel closed"))?;
     match timeout(HANDSHAKE_TIMEOUT, ready_rx).await {
@@ -2986,10 +3058,11 @@ mod tests {
 
     // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks
     // https://wicg.github.io/private-network-access/#integration-with-html
-    #[test]
-    fn a_cross_site_final_url_never_commits_the_main_document() {
+    #[tokio::test]
+    async fn a_cross_site_final_url_never_commits_the_main_document() {
         let tabs = TabRegistry::new();
         let tab = TabId::new(1);
+        tabs.add_fixture(tab);
         let site =
             crate::site::Site::for_url(&Url::parse("https://public.example/").expect("site URL"))
                 .expect("site");

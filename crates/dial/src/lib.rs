@@ -6,7 +6,7 @@ pub mod cache;
 pub mod dialer;
 
 pub use dialer::{
-    Admission, BodySink, BufferedOnly, DialOptions, Dialer, StreamInput, StreamStart, Unlimited,
+    Admission, BodyStream, DialDelivery, DialOptions, Dialer, StreamInput, Unlimited,
 };
 
 fn document_url(origin: &url::Origin) -> Option<Url> {
@@ -126,15 +126,6 @@ impl DialHead {
     }
 
     #[must_use]
-    pub fn read(request: &DialRequest, response: &net::Response) -> Self {
-        if request.policy.exposes_response() {
-            Self::filtered(response)
-        } else {
-            Self::internal(response)
-        }
-    }
-
-    #[must_use]
     pub fn null_body(&self) -> bool {
         self.null_body
     }
@@ -143,6 +134,15 @@ impl DialHead {
     #[must_use]
     pub fn address_space(&self) -> net::AddressSpace {
         self.address_space
+    }
+
+    #[must_use]
+    pub fn for_policy(policy: net::RequestPolicy, response: &net::Response) -> Self {
+        if policy.exposes_response() {
+            Self::filtered(response)
+        } else {
+            Self::internal(response)
+        }
     }
 
     #[must_use]

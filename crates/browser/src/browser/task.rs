@@ -1,11 +1,12 @@
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 use tokio::sync::{broadcast, mpsc, watch};
 use url::Url;
 
-use crate::actor::{NewTab, RemoteWindowMessage, TabHandle, TabId, TabTask};
+use crate::actor::{NewTab, RemoteWindowMessage, RendererAdoption, TabHandle, TabId, TabTask};
 use crate::context::{BrowserContext, UserContextId};
 use crate::frames::FrameInfo;
 use crate::intercept::NetworkBroker;
@@ -30,7 +31,6 @@ impl TabNames {
     }
 }
 
-#[derive(Default)]
 struct TabRecord {
     task: Option<TabTask>,
     user_context: UserContextId,
@@ -46,8 +46,100 @@ struct TabRecord {
 }
 
 impl TabRecord {
+    fn new(user_context: UserContextId) -> Self {
+        Self {
+            task: None,
+            user_context,
+            opener: None,
+            opener_frame: None,
+            original_opener: None,
+            names: TabNames::default(),
+            frames: crate::frames::FrameTree::default(),
+            script_created: false,
+            time_zone: None,
+        }
+    }
+
     fn is_live(&self) -> bool {
         self.task.is_some()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RegistryError {
+    UnknownTab(TabId),
+    TabClosed(TabId),
+}
+
+impl fmt::Display for RegistryError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownTab(id) => write!(formatter, "tab {id} is not registered"),
+            Self::TabClosed(id) => write!(formatter, "tab {id} has no live task"),
+        }
+    }
+}
+
+impl std::error::Error for RegistryError {}
+
+impl From<RegistryError> for renderer::TabError {
+    fn from(error: RegistryError) -> Self {
+        logging::debug!(target: "browser::tab", "tab registry write failed: {error}");
+        Self::ActorStopped
+    }
+}
+
+impl From<RegistryError> for BrowserError {
+    fn from(error: RegistryError) -> Self {
+        logging::debug!(target: "browser::tabs", "tab registry write failed: {error}");
+        Self::UnknownTab
+    }
+}
+
+fn record_mut(
+    records: &mut HashMap<TabId, TabRecord>,
+    id: TabId,
+) -> Result<&mut TabRecord, RegistryError> {
+    records.get_mut(&id).ok_or(RegistryError::UnknownTab(id))
+}
+
+fn live_record_mut(
+    records: &mut HashMap<TabId, TabRecord>,
+    id: TabId,
+) -> Result<&mut TabRecord, RegistryError> {
+    match records.get_mut(&id) {
+        Some(record) if record.is_live() => Ok(record),
+        Some(_) => Err(RegistryError::TabClosed(id)),
+        None => Err(RegistryError::UnknownTab(id)),
+    }
+}
+
+pub(crate) struct NameCommit {
+    tabs: TabRegistry,
+    id: TabId,
+    previous: TabNames,
+    installed: TabNames,
+    accepted: bool,
+}
+
+impl NameCommit {
+    pub(crate) fn accept(mut self) {
+        self.accepted = true;
+    }
+}
+
+impl Drop for NameCommit {
+    fn drop(&mut self) {
+        if self.accepted {
+            return;
+        }
+        let mut records = self.tabs.lock();
+        let Some(record) = records.get_mut(&self.id).filter(|record| record.is_live()) else {
+            return;
+        };
+        if record.names == self.installed {
+            record.names = self.previous.clone();
+        }
     }
 }
 
@@ -87,16 +179,23 @@ impl TabRegistry {
             .map(|(id, _)| *id)
     }
 
-    pub(crate) fn insert_name(&self, id: TabId, name: Option<&renderer::ContextName>) {
+    pub(crate) fn insert_name(
+        &self,
+        id: TabId,
+        name: Option<&renderer::ContextName>,
+    ) -> Result<(), RegistryError> {
         let mut records = self.lock();
-        records.entry(id).or_default().names = TabNames::from_name(name);
+        record_mut(&mut records, id)?.names = TabNames::from_name(name);
+        Ok(())
     }
 
-    pub(crate) fn rename(&self, id: TabId, change: renderer::NameChange) {
+    pub(crate) fn rename(
+        &self,
+        id: TabId,
+        change: renderer::NameChange,
+    ) -> Result<(), RegistryError> {
         let mut records = self.lock();
-        let Some(record) = records.get_mut(&id).filter(|r| r.is_live()) else {
-            return;
-        };
+        let record = live_record_mut(&mut records, id)?;
         match change {
             renderer::NameChange::Assigned(name) => {
                 record.names = TabNames::from_name(name.as_ref());
@@ -106,6 +205,7 @@ impl TabRegistry {
                 record.names.live = None;
             }
         }
+        Ok(())
     }
 
     pub(crate) fn settle_document_name(
@@ -113,44 +213,35 @@ impl TabRegistry {
         id: TabId,
         outgoing: Option<&renderer::ContextName>,
         name: Option<renderer::ContextName>,
-    ) {
+    ) -> Result<(), RegistryError> {
         let mut records = self.lock();
-        let Some(record) = records.get_mut(&id).filter(|r| r.is_live()) else {
-            return;
-        };
+        let record = live_record_mut(&mut records, id)?;
         if record.names.document.as_ref() != outgoing {
-            return;
+            return Ok(());
         }
         record.names.document = name;
+        Ok(())
     }
 
-    pub(crate) fn install_commit(
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#resetBCName
+    pub(crate) fn commit_name(
         &self,
         id: TabId,
         name: Option<&renderer::ContextName>,
-    ) -> Option<TabNames> {
-        let mut records = self.lock();
-        let record = records.get_mut(&id).filter(|r| r.is_live())?;
-        let previous = std::mem::replace(&mut record.names, TabNames::from_name(name));
-        Some(previous)
-    }
-
-    pub(crate) fn restore_commit(
-        &self,
-        id: TabId,
-        previous: Option<TabNames>,
-        installed: &TabNames,
-    ) {
-        let Some(previous) = previous else {
-            return;
+    ) -> Result<NameCommit, RegistryError> {
+        let installed = TabNames::from_name(name);
+        let previous = {
+            let mut records = self.lock();
+            let record = live_record_mut(&mut records, id)?;
+            std::mem::replace(&mut record.names, installed.clone())
         };
-        let mut records = self.lock();
-        let Some(record) = records.get_mut(&id).filter(|r| r.is_live()) else {
-            return;
-        };
-        if &record.names == installed {
-            record.names = previous;
-        }
+        Ok(NameCommit {
+            tabs: self.clone(),
+            id,
+            previous,
+            installed,
+            accepted: false,
+        })
     }
 
     pub(crate) fn name(&self, id: TabId) -> Option<renderer::ContextName> {
@@ -167,8 +258,10 @@ impl TabRegistry {
     }
 
     #[cfg(test)]
-    fn add_fixture(&self, id: TabId) {
-        self.insert(id, TabTask::fixture(id));
+    pub(crate) fn add_fixture(&self, id: TabId) {
+        self.create(id, UserContextId::default_context());
+        self.attach(id, TabTask::fixture(id))
+            .expect("a fixture tab is registered");
     }
 
     pub(crate) fn tab(&self, id: TabId) -> Option<TabHandle> {
@@ -189,12 +282,16 @@ impl TabRegistry {
     }
 
     // https://html.spec.whatwg.org/multipage/browsers.html#popup-sandboxing-flag-set
-    pub(crate) fn set_sandbox(&self, id: TabId, sandbox: renderer::SandboxFlags) {
-        self.lock()
-            .entry(id)
-            .or_default()
+    pub(crate) fn set_sandbox(
+        &self,
+        id: TabId,
+        sandbox: renderer::SandboxFlags,
+    ) -> Result<(), RegistryError> {
+        let mut records = self.lock();
+        record_mut(&mut records, id)?
             .frames
             .set_popup_sandbox(sandbox);
+        Ok(())
     }
 
     #[cfg(test)]
@@ -219,12 +316,10 @@ impl TabRegistry {
         parent: renderer::FrameId,
         kind: renderer::FrameKind,
         reported: renderer::SandboxFlags,
-    ) -> bool {
-        self.lock()
-            .entry(tab)
-            .or_default()
+    ) -> Result<bool, RegistryError> {
+        Ok(record_mut(&mut self.lock(), tab)?
             .frames
-            .register(frame, parent, kind, reported)
+            .register(frame, parent, kind, reported))
     }
 
     pub(crate) fn frame_sandbox(
@@ -240,8 +335,10 @@ impl TabRegistry {
         }
     }
 
-    pub(crate) fn set_main_url(&self, tab: TabId, url: String) {
-        self.lock().entry(tab).or_default().frames.set_main_url(url);
+    pub(crate) fn set_main_url(&self, tab: TabId, url: String) -> Result<(), RegistryError> {
+        let mut records = self.lock();
+        record_mut(&mut records, tab)?.frames.set_main_url(url);
+        Ok(())
     }
 
     #[cfg(test)]
@@ -260,12 +357,12 @@ impl TabRegistry {
         tab: TabId,
         url: &url::Url,
         space: crate::frames::MainSpace,
-    ) {
-        self.lock()
-            .entry(tab)
-            .or_default()
+    ) -> Result<(), RegistryError> {
+        let mut records = self.lock();
+        record_mut(&mut records, tab)?
             .frames
             .commit_main_document(url, space);
+        Ok(())
     }
 
     pub(crate) fn main_document(&self, tab: TabId) -> crate::frames::MainDocument {
@@ -274,12 +371,16 @@ impl TabRegistry {
             .map_or_default(|record| record.frames.main_document())
     }
 
-    pub(crate) fn restore_main_document(&self, tab: TabId, main: crate::frames::MainDocument) {
-        self.lock()
-            .entry(tab)
-            .or_default()
+    pub(crate) fn restore_main_document(
+        &self,
+        tab: TabId,
+        main: crate::frames::MainDocument,
+    ) -> Result<(), RegistryError> {
+        let mut records = self.lock();
+        record_mut(&mut records, tab)?
             .frames
             .restore_main_document(main);
+        Ok(())
     }
 
     // https://wicg.github.io/private-network-access/#integration-with-fetch
@@ -295,10 +396,17 @@ impl TabRegistry {
             })
     }
 
-    pub(crate) fn set_child_frame_url(&self, tab: TabId, frame: renderer::FrameId, url: String) {
-        if let Some(record) = self.lock().get_mut(&tab) {
-            record.frames.set_child_url(frame, url);
-        }
+    pub(crate) fn set_child_frame_url(
+        &self,
+        tab: TabId,
+        frame: renderer::FrameId,
+        url: String,
+    ) -> Result<(), RegistryError> {
+        let mut records = self.lock();
+        record_mut(&mut records, tab)?
+            .frames
+            .set_child_url(frame, url);
+        Ok(())
     }
 
     pub(crate) fn frame_parent(
@@ -331,8 +439,9 @@ impl TabRegistry {
             })
     }
 
-    fn set_user_context(&self, tab: TabId, user_context: UserContextId) {
-        self.lock().entry(tab).or_default().user_context = user_context;
+    fn create(&self, tab: TabId, user_context: UserContextId) {
+        let previous = self.lock().insert(tab, TabRecord::new(user_context));
+        debug_assert!(previous.is_none(), "tab {tab} is registered twice");
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setTimezoneOverride
@@ -342,8 +451,14 @@ impl TabRegistry {
             .and_then(|record| record.time_zone.clone())
     }
 
-    pub(crate) fn set_time_zone(&self, tab: TabId, time_zone: Option<renderer::TimeZone>) {
-        self.lock().entry(tab).or_default().time_zone = time_zone;
+    pub(crate) fn set_time_zone(
+        &self,
+        tab: TabId,
+        time_zone: Option<renderer::TimeZone>,
+    ) -> Result<(), RegistryError> {
+        let mut records = self.lock();
+        record_mut(&mut records, tab)?.time_zone = time_zone;
+        Ok(())
     }
 
     pub(super) fn ids_in(&self, user_context: &UserContextId) -> Vec<TabId> {
@@ -367,12 +482,14 @@ impl TabRegistry {
             .map_or_default(|record| record.frames.ancestor_origins(frame))
     }
 
-    pub(crate) fn reset_main_sandbox(&self, tab: TabId, csp: renderer::SandboxFlags) {
-        self.lock()
-            .entry(tab)
-            .or_default()
-            .frames
-            .reset_main_csp(csp);
+    pub(crate) fn reset_main_sandbox(
+        &self,
+        tab: TabId,
+        csp: renderer::SandboxFlags,
+    ) -> Result<(), RegistryError> {
+        let mut records = self.lock();
+        record_mut(&mut records, tab)?.frames.reset_main_csp(csp);
+        Ok(())
     }
 
     // https://w3c.github.io/webappsec-csp/#sandbox
@@ -383,10 +500,12 @@ impl TabRegistry {
         url: &url::Url,
         csp: renderer::SandboxFlags,
         space: net::AddressSpace,
-    ) {
-        if let Some(record) = self.lock().get_mut(&tab) {
-            record.frames.commit_child(frame, url, csp, space);
-        }
+    ) -> Result<(), RegistryError> {
+        let mut records = self.lock();
+        record_mut(&mut records, tab)?
+            .frames
+            .commit_child(frame, url, csp, space);
+        Ok(())
     }
 
     // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks
@@ -446,36 +565,38 @@ impl TabRegistry {
         }
     }
 
-    pub(crate) fn remove_frame(&self, tab: TabId, frame: renderer::FrameId) -> bool {
+    pub(crate) fn remove_frame(
+        &self,
+        tab: TabId,
+        frame: renderer::FrameId,
+    ) -> Result<bool, RegistryError> {
+        let mut records = self.lock();
+        let record = record_mut(&mut records, tab)?;
         if frame == renderer::FrameId::MAIN {
-            return false;
+            return Ok(false);
         }
-        if let Some(record) = self.lock().get_mut(&tab) {
-            return record.frames.remove(frame);
-        }
-        true
+        Ok(record.frames.remove(frame))
     }
 
     pub(crate) fn take_detached_frame(
         &self,
         tab: TabId,
         frame: renderer::FrameId,
-    ) -> Option<Vec<FrameInfo>> {
-        self.lock()
-            .get_mut(&tab)
-            .and_then(|record| record.frames.take_detached(frame))
+    ) -> Result<Option<Vec<FrameInfo>>, RegistryError> {
+        let mut records = self.lock();
+        Ok(record_mut(&mut records, tab)?.frames.take_detached(frame))
     }
 
-    pub(crate) fn detach_frames(&self, tab: TabId) {
-        if let Some(record) = self.lock().get_mut(&tab) {
-            record.frames.detach_children();
-        }
+    pub(crate) fn detach_frames(&self, tab: TabId) -> Result<(), RegistryError> {
+        let mut records = self.lock();
+        record_mut(&mut records, tab)?.frames.detach_children();
+        Ok(())
     }
 
-    pub(crate) fn clear_frames(&self, tab: TabId) {
-        if let Some(record) = self.lock().get_mut(&tab) {
-            record.frames.clear();
-        }
+    pub(crate) fn clear_frames(&self, tab: TabId) -> Result<(), RegistryError> {
+        let mut records = self.lock();
+        record_mut(&mut records, tab)?.frames.clear();
+        Ok(())
     }
 
     pub(crate) fn deliver(&self, id: TabId, message: RemoteWindowMessage) -> bool {
@@ -517,8 +638,10 @@ impl TabRegistry {
         ids
     }
 
-    fn insert(&self, id: TabId, task: TabTask) {
-        self.lock().entry(id).or_default().task = Some(task);
+    fn attach(&self, id: TabId, task: TabTask) -> Result<(), RegistryError> {
+        let mut records = self.lock();
+        record_mut(&mut records, id)?.task = Some(task);
+        Ok(())
     }
 
     fn remove(&self, id: TabId) -> Option<TabTask> {
@@ -532,16 +655,29 @@ impl TabRegistry {
             .collect()
     }
 
-    fn set_opener(&self, id: TabId, opener: TabId, frame: renderer::FrameId) {
+    fn set_opener(
+        &self,
+        id: TabId,
+        opener: TabId,
+        frame: renderer::FrameId,
+    ) -> Result<(), RegistryError> {
         let mut records = self.lock();
-        let record = records.entry(id).or_default();
+        let record = record_mut(&mut records, id)?;
         record.opener = Some(opener);
         record.opener_frame = Some(frame);
+        Ok(())
     }
 
     // https://w3c.github.io/webdriver-bidi/#original-opener
-    fn set_original_opener(&self, id: TabId, opener: TabId, frame: renderer::FrameId) {
-        self.lock().entry(id).or_default().original_opener = Some((opener, frame));
+    fn set_original_opener(
+        &self,
+        id: TabId,
+        opener: TabId,
+        frame: renderer::FrameId,
+    ) -> Result<(), RegistryError> {
+        let mut records = self.lock();
+        record_mut(&mut records, id)?.original_opener = Some((opener, frame));
+        Ok(())
     }
 
     pub(crate) fn original_opener(&self, id: TabId) -> Option<(TabId, renderer::FrameId)> {
@@ -555,8 +691,10 @@ impl TabRegistry {
     }
 
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#script-closable
-    fn mark_script_created(&self, id: TabId) {
-        self.lock().entry(id).or_default().script_created = true;
+    fn mark_script_created(&self, id: TabId) -> Result<(), RegistryError> {
+        let mut records = self.lock();
+        record_mut(&mut records, id)?.script_created = true;
+        Ok(())
     }
 
     pub(crate) fn is_script_created(&self, id: TabId) -> bool {
@@ -684,21 +822,21 @@ impl BrowserTask {
         let opener = tab.opener;
         let original_opener = tab.original_opener;
         self.context.create_tab(id);
-        self.tabs.set_user_context(id, user_context.clone());
-        self.tabs.insert_name(id, tab.name.as_ref());
-        self.tabs.set_sandbox(id, tab.popup_sandbox);
-        self.tabs.set_time_zone(id, tab.time_zone.clone());
+        self.tabs.create(id, user_context.clone());
+        self.tabs.insert_name(id, tab.name.as_ref())?;
+        self.tabs.set_sandbox(id, tab.popup_sandbox)?;
+        self.tabs.set_time_zone(id, tab.time_zone.clone())?;
         // https://wicg.github.io/private-network-access/#integration-with-html
         self.tabs.commit_main_document(
             id,
             &net::about_blank(),
             crate::frames::MainSpace::Set(tab.initial_space),
-        );
+        )?;
         if let (Some(opener), Some(frame)) = (tab.opener, tab.opener_frame) {
-            self.tabs.set_opener(id, opener, frame);
+            self.tabs.set_opener(id, opener, frame)?;
         }
         if let Some((opener, frame)) = original_opener {
-            self.tabs.set_original_opener(id, opener, frame);
+            self.tabs.set_original_opener(id, opener, frame)?;
         }
         let task = TabTask::spawn(
             id,
@@ -710,7 +848,9 @@ impl BrowserTask {
             tab,
         );
         let handle = task.handle.clone();
-        self.tabs.insert(id, task);
+        self.tabs
+            .attach(id, task)
+            .expect("the tab was registered before its task spawned");
         let _ = self.lifecycle.send(BrowserLifecycleEvent::TabCreated {
             tab: id,
             user_context,
@@ -797,7 +937,7 @@ impl BrowserTask {
             initial_space,
         })?;
         let id = handle.id();
-        self.tabs.mark_script_created(id);
+        self.tabs.mark_script_created(id)?;
         if let Some(opener_tab) = opener_tab {
             self.context.copy_session(opener_tab, id);
         }
@@ -854,8 +994,13 @@ impl BrowserTask {
             partition,
         );
         let navigates = url.is_some_and(|url| url.as_str() != "about:blank");
+        let adoption = if navigates {
+            RendererAdoption::Navigating
+        } else {
+            RendererAdoption::InitialBlank
+        };
         let tab = handle
-            .adopt_renderer(Arc::clone(&assignment), navigates)
+            .adopt_renderer(Arc::clone(&assignment), adoption)
             .await
             .ok()
             .flatten()?;
@@ -900,17 +1045,34 @@ mod tests {
         renderer::ContextName::parse(raw).expect("a test name is non-empty")
     }
 
+    fn register(
+        tabs: &TabRegistry,
+        tab: TabId,
+        frame: renderer::FrameId,
+        parent: renderer::FrameId,
+        kind: renderer::FrameKind,
+        sandbox: renderer::SandboxFlags,
+    ) -> bool {
+        tabs.register_frame(tab, frame, parent, kind, sandbox)
+            .expect("a fixture tab registers frames")
+    }
+
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#resetBCName
-    #[test]
-    fn a_cleared_name_is_no_name() {
+    #[tokio::test]
+    async fn a_cleared_name_is_no_name() {
         let tabs = TabRegistry::new();
         let opener = TabId::new(1);
         let popup = TabId::new(2);
-        tabs.set_opener(popup, opener, renderer::FrameId::MAIN);
-        tabs.insert_name(popup, Some(&name("peer")));
+        tabs.add_fixture(opener);
+        tabs.add_fixture(popup);
+        tabs.set_opener(popup, opener, renderer::FrameId::MAIN)
+            .expect("a registered tab accepts an opener");
+        tabs.insert_name(popup, Some(&name("peer")))
+            .expect("a registered tab accepts a name");
         assert_eq!(tabs.name(popup), Some(name("peer")));
         assert_eq!(tabs.find_by_name(opener, &name("peer")), Some(popup));
-        tabs.insert_name(popup, None);
+        tabs.insert_name(popup, None)
+            .expect("a registered tab accepts a cleared name");
         assert_eq!(tabs.name(popup), None);
         assert_eq!(tabs.find_by_name(opener, &name("peer")), None);
     }
@@ -921,11 +1083,13 @@ mod tests {
         let tabs = TabRegistry::new();
         let tab = TabId::new(1);
         tabs.add_fixture(tab);
-        tabs.rename(tab, renderer::NameChange::Assigned(Some(name("peer"))));
+        tabs.rename(tab, renderer::NameChange::Assigned(Some(name("peer"))))
+            .expect("a live tab accepts a rename");
         assert_eq!(tabs.name(tab), Some(name("peer")));
         assert_eq!(tabs.document_name(tab), Some(name("peer")));
 
-        tabs.rename(tab, renderer::NameChange::Reset);
+        tabs.rename(tab, renderer::NameChange::Reset)
+            .expect("a live tab accepts a reset");
         assert_eq!(tabs.name(tab), None);
         assert_eq!(
             tabs.document_name(tab),
@@ -933,7 +1097,8 @@ mod tests {
             "the document being left keeps its own name"
         );
 
-        tabs.rename(tab, renderer::NameChange::Assigned(None));
+        tabs.rename(tab, renderer::NameChange::Assigned(None))
+            .expect("a live tab accepts a cleared rename");
         assert_eq!(tabs.name(tab), None);
         assert_eq!(tabs.document_name(tab), None);
     }
@@ -943,33 +1108,52 @@ mod tests {
         let tabs = TabRegistry::new();
         let tab = TabId::new(1);
         tabs.add_fixture(tab);
-        tabs.rename(tab, renderer::NameChange::Assigned(Some(name("old"))));
+        tabs.rename(tab, renderer::NameChange::Assigned(Some(name("old"))))
+            .expect("a live tab accepts a rename");
 
-        let previous = tabs.install_commit(tab, None).expect("live tab");
-        assert_eq!(previous.document, Some(name("old")));
-        tabs.settle_document_name(tab, Some(&name("old")), None);
+        let names = tabs.commit_name(tab, None).expect("live tab");
+        assert_eq!(tabs.name(tab), None);
+        tabs.settle_document_name(tab, Some(&name("old")), None)
+            .expect("a live tab settles its document name");
         assert_eq!(tabs.document_name(tab), None);
+        names.accept();
 
-        tabs.rename(tab, renderer::NameChange::Assigned(Some(name("new"))));
-        tabs.settle_document_name(tab, Some(&name("old")), None);
+        tabs.rename(tab, renderer::NameChange::Assigned(Some(name("new"))))
+            .expect("a live tab accepts a rename");
+        tabs.settle_document_name(tab, Some(&name("old")), None)
+            .expect("a live tab settles its document name");
         assert_eq!(tabs.document_name(tab), Some(name("new")));
     }
 
     #[tokio::test]
-    async fn a_failed_mount_restores_the_names_it_replaced() {
+    async fn an_unaccepted_name_commit_restores_the_names_it_replaced() {
         let tabs = TabRegistry::new();
         let tab = TabId::new(1);
         tabs.add_fixture(tab);
-        let installed = super::TabNames::from_name(Some(&name("kept")));
-        let previous = tabs.install_commit(tab, Some(&name("kept")));
-        assert_eq!(previous, Some(super::TabNames::default()));
-        tabs.restore_commit(tab, previous, &installed);
+        let names = tabs
+            .commit_name(tab, Some(&name("kept")))
+            .expect("live tab");
+        assert_eq!(tabs.name(tab), Some(name("kept")));
+        drop(names);
         assert_eq!(tabs.name(tab), None);
 
-        let previous = tabs.install_commit(tab, Some(&name("kept")));
-        tabs.rename(tab, renderer::NameChange::Assigned(Some(name("newer"))));
-        tabs.restore_commit(tab, previous, &installed);
-        assert_eq!(tabs.name(tab), Some(name("newer")));
+        let names = tabs
+            .commit_name(tab, Some(&name("kept")))
+            .expect("live tab");
+        tabs.rename(tab, renderer::NameChange::Assigned(Some(name("newer"))))
+            .expect("a live tab accepts a rename");
+        drop(names);
+        assert_eq!(
+            tabs.name(tab),
+            Some(name("newer")),
+            "a script rename after the commit is not rolled back"
+        );
+
+        let names = tabs
+            .commit_name(tab, Some(&name("kept")))
+            .expect("live tab");
+        names.accept();
+        assert_eq!(tabs.name(tab), Some(name("kept")));
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#resetBCName
@@ -980,45 +1164,63 @@ mod tests {
         let popup = TabId::new(2);
         tabs.add_fixture(opener);
         tabs.add_fixture(popup);
-        tabs.set_opener(popup, opener, renderer::FrameId::MAIN);
-        tabs.insert_name(popup, Some(&name("peer")));
+        tabs.set_opener(popup, opener, renderer::FrameId::MAIN)
+            .expect("a registered tab accepts an opener");
+        tabs.insert_name(popup, Some(&name("peer")))
+            .expect("a registered tab accepts a name");
         assert_eq!(tabs.find_by_name(opener, &name("peer")), Some(popup));
 
         let _task = tabs.remove(popup).expect("live tab");
         assert_eq!(tabs.name(popup), None);
-        tabs.rename(popup, renderer::NameChange::Assigned(Some(name("peer"))));
+        assert_eq!(
+            tabs.rename(popup, renderer::NameChange::Assigned(Some(name("peer")))),
+            Err(super::RegistryError::UnknownTab(popup))
+        );
+        assert_eq!(
+            tabs.settle_document_name(popup, None, Some(name("peer"))),
+            Err(super::RegistryError::UnknownTab(popup))
+        );
+        assert_eq!(
+            tabs.commit_name(popup, Some(&name("peer"))).err(),
+            Some(super::RegistryError::UnknownTab(popup))
+        );
         assert_eq!(tabs.name(popup), None);
-        tabs.settle_document_name(popup, None, Some(name("peer")));
-        assert_eq!(tabs.name(popup), None);
-        assert_eq!(tabs.install_commit(popup, Some(&name("peer"))), None);
         assert_eq!(tabs.find_by_name(opener, &name("peer")), None);
     }
 
     // https://html.spec.whatwg.org/multipage/document-sequences.html#the-rules-for-choosing-a-navigable
-    #[test]
-    fn a_name_is_found_through_the_opener_chain_only() {
+    #[tokio::test]
+    async fn a_name_is_found_through_the_opener_chain_only() {
         let tabs = TabRegistry::new();
         let opener = TabId::new(1);
         let stranger = TabId::new(2);
         let popup = TabId::new(3);
-        tabs.set_opener(popup, opener, renderer::FrameId::MAIN);
-        tabs.insert_name(popup, Some(&name("peer")));
+        tabs.add_fixture(opener);
+        tabs.add_fixture(stranger);
+        tabs.add_fixture(popup);
+        tabs.set_opener(popup, opener, renderer::FrameId::MAIN)
+            .expect("a registered tab accepts an opener");
+        tabs.insert_name(popup, Some(&name("peer")))
+            .expect("a registered tab accepts a name");
         assert_eq!(tabs.find_by_name(opener, &name("peer")), Some(popup));
         assert_eq!(tabs.find_by_name(popup, &name("peer")), Some(popup));
         assert_eq!(tabs.find_by_name(stranger, &name("peer")), None);
     }
 
     // https://html.spec.whatwg.org/multipage/browsers.html#popup-sandboxing-flag-set
-    #[test]
-    fn a_tab_keeps_its_popup_sandbox_until_it_closes() {
+    #[tokio::test]
+    async fn a_tab_keeps_its_popup_sandbox_until_it_closes() {
         let tabs = TabRegistry::new();
         let plain = TabId::new(1);
         let sandboxed = TabId::new(2);
+        tabs.add_fixture(plain);
+        tabs.add_fixture(sandboxed);
         assert!(!tabs.sandbox(sandboxed).blocks_navigation());
         tabs.set_sandbox(
             sandboxed,
             renderer::SandboxFlags::parse(Some("allow-scripts allow-popups")),
-        );
+        )
+        .expect("a fixture tab accepts a sandbox");
         assert!(tabs.sandbox(sandboxed).blocks_navigation());
         assert!(tabs.sandbox(sandboxed).origin_is_opaque());
         assert!(!tabs.sandbox(plain).blocks_navigation());
@@ -1028,15 +1230,18 @@ mod tests {
 
     // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-creation-sandboxing-flags
     // https://w3c.github.io/webappsec-csp/#sandbox
-    #[test]
-    fn a_browser_owns_each_frames_sandbox_set() {
+    #[tokio::test]
+    async fn a_browser_owns_each_frames_sandbox_set() {
         let tabs = TabRegistry::new();
         let tab = TabId::new(1);
+        tabs.add_fixture(tab);
         let main = renderer::FrameId::MAIN;
         let child = renderer::FrameId::new(7);
-        tabs.set_sandbox(tab, renderer::SandboxFlags::empty());
+        tabs.set_sandbox(tab, renderer::SandboxFlags::empty())
+            .expect("a fixture tab accepts a sandbox");
 
-        assert!(tabs.register_frame(
+        assert!(register(
+            &tabs,
             tab,
             child,
             main,
@@ -1048,26 +1253,39 @@ mod tests {
             Some(renderer::SandboxFlags::empty())
         );
 
-        assert!(!tabs.register_frame(
+        assert!(!register(
+            &tabs,
             tab,
             main,
             main,
             renderer::FrameKind::Child,
             renderer::SandboxFlags::empty(),
         ));
-        assert!(!tabs.register_frame(
+        assert!(!register(
+            &tabs,
             tab,
             child,
             main,
             renderer::FrameKind::Child,
             renderer::SandboxFlags::parse(Some("")),
         ));
-        assert!(!tabs.remove_frame(tab, main));
+        assert!(
+            !tabs
+                .remove_frame(tab, main)
+                .expect("a live tab reports frame removal")
+        );
 
         let sandboxed =
             renderer::SandboxFlags::parse(Some("allow-scripts allow-popups allow-same-origin"));
         let restricted = renderer::FrameId::new(11);
-        assert!(tabs.register_frame(tab, restricted, main, renderer::FrameKind::Child, sandboxed,));
+        assert!(register(
+            &tabs,
+            tab,
+            restricted,
+            main,
+            renderer::FrameKind::Child,
+            sandboxed,
+        ));
         let active = tabs.frame_sandbox(tab, restricted).expect("restricted");
         assert!(active.blocks_navigation());
         assert!(
@@ -1076,7 +1294,8 @@ mod tests {
         );
 
         let grandchild = renderer::FrameId::new(8);
-        assert!(tabs.register_frame(
+        assert!(register(
+            &tabs,
             tab,
             grandchild,
             restricted,
@@ -1089,18 +1308,47 @@ mod tests {
             &url::Url::parse("https://child.example/").expect("url"),
             renderer::SandboxFlags::parse(Some("allow-scripts allow-popups")),
             net::AddressSpace::Public,
-        );
+        )
+        .expect("a fixture tab commits child frames");
         let active = tabs.frame_sandbox(tab, grandchild).expect("grandchild");
         assert!(active.blocks_navigation(), "the parent flag survives");
         assert!(active.origin_is_opaque(), "the CSP removed same-origin");
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-creation-sandboxing-flags
+    #[tokio::test]
+    async fn an_escaping_popup_starts_unsandboxed_and_clear_frames_keeps_main() {
+        let tabs = TabRegistry::new();
+        let tab = TabId::new(1);
+        tabs.add_fixture(tab);
+        let main = renderer::FrameId::MAIN;
+        let child = renderer::FrameId::new(7);
+        tabs.set_sandbox(tab, renderer::SandboxFlags::empty())
+            .expect("a fixture tab accepts a sandbox");
+        assert!(register(
+            &tabs,
+            tab,
+            child,
+            main,
+            renderer::FrameKind::Child,
+            renderer::SandboxFlags::empty(),
+        ));
 
         let escaping = renderer::SandboxFlags::parse(Some(
             "allow-scripts allow-popups allow-popups-to-escape-sandbox",
         ));
         let opener = renderer::FrameId::new(9);
-        assert!(tabs.register_frame(tab, opener, main, renderer::FrameKind::Child, escaping,));
+        assert!(register(
+            &tabs,
+            tab,
+            opener,
+            main,
+            renderer::FrameKind::Child,
+            escaping,
+        ));
         let auxiliary = renderer::FrameId::new(10);
-        assert!(tabs.register_frame(
+        assert!(register(
+            &tabs,
             tab,
             auxiliary,
             opener,
@@ -1114,8 +1362,10 @@ mod tests {
             "the escaping popup starts unsandboxed"
         );
 
-        tabs.reset_main_sandbox(tab, renderer::SandboxFlags::parse(Some("allow-scripts")));
-        tabs.clear_frames(tab);
+        tabs.reset_main_sandbox(tab, renderer::SandboxFlags::parse(Some("allow-scripts")))
+            .expect("a fixture tab resets its main sandbox");
+        tabs.clear_frames(tab)
+            .expect("a fixture tab clears its frames");
         assert_eq!(tabs.frame_sandbox(tab, child), None);
         assert_eq!(
             tabs.frame_sandbox(tab, main),
@@ -1140,14 +1390,16 @@ mod tests {
         let child_claim =
             renderer::SerializedOrigin::parse("https://child.example").expect("origin");
 
-        assert!(tabs.register_frame(
+        assert!(register(
+            &tabs,
             tab,
             child,
             main,
             renderer::FrameKind::Child,
             renderer::SandboxFlags::empty(),
         ));
-        assert!(tabs.register_frame(
+        assert!(register(
+            &tabs,
             tab,
             grandchild,
             child,
@@ -1160,7 +1412,8 @@ mod tests {
             &url::Url::parse("https://child.example/").expect("url"),
             renderer::SandboxFlags::empty(),
             net::AddressSpace::Public,
-        );
+        )
+        .expect("a fixture tab commits a child frame");
         assert!(
             tabs.authorize_origin(tab, &main_site, &child_claim)
                 .is_none()
@@ -1171,7 +1424,8 @@ mod tests {
             &url::Url::parse("https://child.example/").expect("url"),
             renderer::SandboxFlags::empty(),
             net::AddressSpace::Public,
-        );
+        )
+        .expect("a fixture tab commits a child frame");
         assert!(
             tabs.authorize_origin(tab, &main_site, &child_claim)
                 .is_some()
@@ -1181,7 +1435,10 @@ mod tests {
             std::collections::HashSet::from([main_site.clone(), child_site]),
             "the event filter sees the committed child site"
         );
-        assert!(tabs.remove_frame(tab, child));
+        assert!(
+            tabs.remove_frame(tab, child)
+                .expect("a live tab reports frame removal")
+        );
         assert!(tabs.frame_sandbox(tab, grandchild).is_none());
         assert!(
             tabs.authorize_origin(tab, &main_site, &child_claim)
@@ -1205,7 +1462,8 @@ mod tests {
             tab,
             &page,
             crate::frames::MainSpace::Set(net::AddressSpace::Public),
-        );
+        )
+        .expect("a fixture tab commits a main document");
 
         assert_eq!(
             crate::link::dial_initiator_space(&tabs, tab, &page.origin()),
@@ -1217,7 +1475,8 @@ mod tests {
             tab,
             &page,
             crate::frames::MainSpace::Set(net::AddressSpace::Local),
-        );
+        )
+        .expect("a fixture tab commits a main document");
         assert_eq!(
             crate::link::dial_initiator_space(&tabs, tab, &page.origin()),
             net::AddressSpace::Local,
@@ -1236,7 +1495,8 @@ mod tests {
             tab,
             &previous,
             crate::frames::MainSpace::Set(net::AddressSpace::Local),
-        );
+        )
+        .expect("a fixture tab commits a main document");
         let committed = tabs.main_document(tab);
 
         let rejected = url::Url::parse("https://public.example/").expect("url");
@@ -1244,13 +1504,15 @@ mod tests {
             tab,
             &rejected,
             crate::frames::MainSpace::Set(net::AddressSpace::Public),
-        );
+        )
+        .expect("a fixture tab commits a main document");
         assert_eq!(
             crate::link::dial_initiator_space(&tabs, tab, &rejected.origin()),
             net::AddressSpace::Public
         );
 
-        tabs.restore_main_document(tab, committed.clone());
+        tabs.restore_main_document(tab, committed.clone())
+            .expect("a fixture tab restores a main document");
         assert_eq!(
             tabs.main_document(tab),
             committed,
@@ -1274,10 +1536,12 @@ mod tests {
             tab,
             &local,
             crate::frames::MainSpace::Set(net::AddressSpace::Local),
-        );
+        )
+        .expect("a fixture tab commits a main document");
 
         let frame = renderer::FrameId::new(2);
-        assert!(tabs.register_frame(
+        assert!(register(
+            &tabs,
             tab,
             frame,
             renderer::FrameId::MAIN,
@@ -1297,7 +1561,8 @@ mod tests {
             &public,
             renderer::SandboxFlags::empty(),
             net::AddressSpace::Public,
-        );
+        )
+        .expect("a fixture tab commits a child frame");
         assert_eq!(
             tabs.address_space(tab, frame),
             Some(net::AddressSpace::Public),
@@ -1315,7 +1580,8 @@ mod tests {
         );
 
         let grandchild = renderer::FrameId::new(3);
-        assert!(tabs.register_frame(
+        assert!(register(
+            &tabs,
             tab,
             grandchild,
             frame,
@@ -1342,7 +1608,8 @@ mod tests {
             (child, main, "https://child.example/"),
             (grandchild, child, "https://grandchild.example/"),
         ] {
-            assert!(tabs.register_frame(
+            assert!(register(
+                &tabs,
                 tab,
                 frame,
                 parent,
@@ -1355,11 +1622,16 @@ mod tests {
                 &url::Url::parse(url).expect("url"),
                 renderer::SandboxFlags::empty(),
                 net::AddressSpace::Public,
-            );
+            )
+            .expect("a fixture tab commits a child frame");
         }
-        assert!(tabs.remove_frame(tab, child));
+        assert!(
+            tabs.remove_frame(tab, child)
+                .expect("a live tab reports frame removal")
+        );
         let detached = tabs
             .take_detached_frame(tab, child)
+            .expect("a live tab yields its detached frame")
             .expect("the destroyed child was detached");
         let summary: Vec<_> = detached
             .iter()
@@ -1374,12 +1646,12 @@ mod tests {
         );
         assert_eq!(
             tabs.take_detached_frame(tab, child),
-            None,
+            Ok(None),
             "taking the same frame twice must not report it twice"
         );
         assert_eq!(
             tabs.take_detached_frame(tab, grandchild),
-            None,
+            Ok(None),
             "a descendant reported under its parent must not be reported alone"
         );
     }
@@ -1392,18 +1664,23 @@ mod tests {
         tabs.add_fixture(tab);
         let main = renderer::FrameId::MAIN;
         let child = renderer::FrameId::new(2);
-        assert!(tabs.register_frame(
+        assert!(register(
+            &tabs,
             tab,
             child,
             main,
             renderer::FrameKind::Child,
             renderer::SandboxFlags::empty(),
         ));
-        assert!(tabs.remove_frame(tab, child));
-        tabs.clear_frames(tab);
+        assert!(
+            tabs.remove_frame(tab, child)
+                .expect("a live tab reports frame removal")
+        );
+        tabs.clear_frames(tab)
+            .expect("a fixture tab clears its frames");
         assert_eq!(
             tabs.take_detached_frame(tab, child),
-            None,
+            Ok(None),
             "a cleared frame tree must not retain detached frames"
         );
     }
@@ -1416,7 +1693,8 @@ mod tests {
         tabs.add_fixture(tab);
         let main = renderer::FrameId::MAIN;
         let child = renderer::FrameId::new(2);
-        assert!(tabs.register_frame(
+        assert!(register(
+            &tabs,
             tab,
             child,
             main,
@@ -1429,10 +1707,13 @@ mod tests {
             &url::Url::parse("https://child.example/").expect("url"),
             renderer::SandboxFlags::empty(),
             net::AddressSpace::Public,
-        );
-        tabs.detach_frames(tab);
+        )
+        .expect("a fixture tab commits a child frame");
+        tabs.detach_frames(tab)
+            .expect("a fixture tab detaches its frames");
         let detached = tabs
             .take_detached_frame(tab, child)
+            .expect("a live tab yields its detached frame")
             .expect("a main-frame mount keeps the old children until their event");
         assert_eq!(detached.len(), 1);
         assert_eq!(detached[0].parent, Some(main));

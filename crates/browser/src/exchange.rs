@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::convert::Infallible;
 use std::fmt;
 #[cfg(not(target_family = "wasm"))]
 use std::sync::atomic::AtomicBool;
@@ -83,6 +82,12 @@ pub(crate) trait Lane {
     fn queue(&self) -> Queue;
 }
 
+pub(crate) trait Direction: 'static {
+    type Call: Send + 'static;
+    type Reply: Send + 'static;
+    type Notice: Clone + Send + 'static;
+}
+
 impl<C, R, N> Lane for Frame<C, R, N> {
     fn queue(&self) -> Queue {
         match self {
@@ -129,11 +134,7 @@ impl<T> Sender<T> {
         *self.closed.borrow() || self.control.is_closed()
     }
 
-    pub(crate) async fn send(&self, value: T) -> Result<(), Error>
-    where
-        T: Lane,
-    {
-        let queue = value.queue();
+    pub(crate) async fn send(&self, value: T, queue: Queue) -> Result<(), Error> {
         let mut closed = self.closed.subscribe();
         if *closed.borrow() {
             return Err(Error::Closed);
@@ -145,14 +146,11 @@ impl<T> Sender<T> {
         }
     }
 
-    pub(crate) fn try_send(&self, value: T) -> Result<(), Error>
-    where
-        T: Lane,
-    {
+    pub(crate) fn try_send(&self, value: T, queue: Queue) -> Result<(), Error> {
         if self.is_closed() {
             return Err(Error::Closed);
         }
-        match self.channel(value.queue()).try_send(value) {
+        match self.channel(queue).try_send(value) {
             Ok(()) => Ok(()),
             Err(mpsc::error::TrySendError::Closed(_)) => Err(Error::Closed),
             Err(mpsc::error::TrySendError::Full(_)) => {
@@ -162,23 +160,17 @@ impl<T> Sender<T> {
         }
     }
 
-    pub(crate) fn try_send_lossy(&self, value: T) -> Result<(), Error>
-    where
-        T: Lane,
-    {
+    pub(crate) fn try_send_lossy(&self, value: T, queue: Queue) -> Result<(), Error> {
         if self.is_closed() {
             return Err(Error::Closed);
         }
-        match self.channel(value.queue()).try_send(value) {
+        match self.channel(queue).try_send(value) {
             Err(mpsc::error::TrySendError::Closed(_)) => Err(Error::Closed),
             Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => Ok(()),
         }
     }
 
-    pub(crate) fn room(&self, queue: Queue) -> usize
-    where
-        T: Lane,
-    {
+    pub(crate) fn room(&self, queue: Queue) -> usize {
         if self.is_closed() {
             0
         } else {
@@ -300,28 +292,20 @@ impl<T> BlockingSender<T> {
         self.closed.load(Ordering::Acquire)
     }
 
-    fn send(&self, value: T) -> Result<(), Error>
-    where
-        T: Lane,
-    {
+    fn send(&self, value: T, queue: Queue) -> Result<(), Error> {
         if self.is_closed() {
             return Err(Error::Closed);
         }
-        self.channel(value.queue())
-            .send(value)
-            .map_err(|_| Error::Closed)?;
+        self.channel(queue).send(value).map_err(|_| Error::Closed)?;
         let _result = self.wake.send(());
         Ok(())
     }
 
-    pub(crate) fn try_send(&self, value: T) -> Result<(), Error>
-    where
-        T: Lane,
-    {
+    pub(crate) fn try_send(&self, value: T, queue: Queue) -> Result<(), Error> {
         if self.is_closed() {
             return Err(Error::Closed);
         }
-        match self.channel(value.queue()).try_send(value) {
+        match self.channel(queue).try_send(value) {
             Ok(()) => {
                 let _result = self.wake.send(());
                 Ok(())
@@ -404,14 +388,14 @@ enum Pending<R> {
 type PendingMap<R> = Arc<Mutex<HashMap<RequestId, Pending<R>>>>;
 type Subscribers<N> = Arc<Mutex<Vec<mpsc::Sender<N>>>>;
 
-pub(crate) struct Client<OC, OR, ON, IR, IN> {
-    tx: Sender<Frame<OC, OR, ON>>,
-    pending: PendingMap<IR>,
-    subscribers: Subscribers<IN>,
+pub(crate) struct Client<Out: Direction, In: Direction> {
+    tx: Sender<Frame<Out::Call, Out::Reply, Out::Notice>>,
+    pending: PendingMap<In::Reply>,
+    subscribers: Subscribers<In::Notice>,
     next: Arc<AtomicU64>,
 }
 
-impl<OC, OR, ON, IR, IN> Clone for Client<OC, OR, ON, IR, IN> {
+impl<Out: Direction, In: Direction> Clone for Client<Out, In> {
     fn clone(&self) -> Self {
         Self {
             tx: self.tx.clone(),
@@ -422,17 +406,11 @@ impl<OC, OR, ON, IR, IN> Clone for Client<OC, OR, ON, IR, IN> {
     }
 }
 
-impl<OC, OR, ON, IR, IN> Client<OC, OR, ON, IR, IN>
-where
-    OC: Send + 'static,
-    OR: Send + 'static,
-    ON: Send + 'static,
-    IR: Send + 'static,
-    IN: Clone + Send + 'static,
-{
-    pub(crate) async fn call(&self, body: OC) -> Result<IR, Error> {
-        let (id, receiver) = self.start_call(body, Pending::Unary).await?;
-        let mut cancel = CancelOnDrop::new(id, self.tx.clone(), Arc::clone(&self.pending));
+impl<Out: Direction, In: Direction> Client<Out, In> {
+    pub(crate) async fn call(&self, body: Out::Call, queue: Queue) -> Result<In::Reply, Error> {
+        let (id, receiver) = self.start_call(body, queue, Pending::Unary).await?;
+        let mut cancel =
+            CancelOnDrop::<Out, In>::new(id, self.tx.clone(), Arc::clone(&self.pending));
         let result = receiver.await.unwrap_or(Err(Error::Closed));
         cancel.disarm();
         result
@@ -440,24 +418,30 @@ where
 
     pub(crate) async fn call_download(
         &self,
-        body: OC,
+        body: Out::Call,
         limit: usize,
-    ) -> Result<(IR, Vec<u8>), Error> {
+        queue: Queue,
+    ) -> Result<(In::Reply, Vec<u8>), Error> {
         let (id, receiver) = self
-            .start_call(body, |reply| Pending::Download {
+            .start_call(body, queue, |reply| Pending::Download {
                 bytes: Vec::new(),
                 limit,
                 reply,
             })
             .await?;
-        let mut cancel = CancelOnDrop::new(id, self.tx.clone(), Arc::clone(&self.pending));
+        let mut cancel =
+            CancelOnDrop::<Out, In>::new(id, self.tx.clone(), Arc::clone(&self.pending));
         let result = receiver.await.unwrap_or(Err(Error::Closed));
         cancel.disarm();
         result
     }
 
-    pub(crate) async fn begin_upload(&self, body: OC) -> Result<Upload<OC, OR, ON, IR>, Error> {
-        let (id, reply) = self.start_call(body, Pending::Unary).await?;
+    pub(crate) async fn begin_upload(
+        &self,
+        body: Out::Call,
+        queue: Queue,
+    ) -> Result<Upload<Out, In>, Error> {
+        let (id, reply) = self.start_call(body, queue, Pending::Unary).await?;
         Ok(Upload {
             id,
             tx: self.tx.clone(),
@@ -466,23 +450,23 @@ where
         })
     }
 
-    pub(crate) fn try_notify(&self, notice: ON) -> Result<(), Error> {
-        self.tx.try_send(Frame::Notify(notice))
+    pub(crate) fn try_notify(&self, notice: Out::Notice, queue: Queue) -> Result<(), Error> {
+        self.tx.try_send(Frame::Notify(notice), queue)
     }
 
-    pub(crate) fn try_notify_lossy(&self, notice: ON) -> Result<(), Error> {
-        self.tx.try_send_lossy(Frame::Notify(notice))
+    pub(crate) fn try_notify_lossy(&self, notice: Out::Notice, queue: Queue) -> Result<(), Error> {
+        self.tx.try_send_lossy(Frame::Notify(notice), queue)
     }
 
-    pub(crate) async fn notify(&self, notice: ON) -> Result<(), Error> {
-        self.tx.send(Frame::Notify(notice)).await
+    pub(crate) async fn notify(&self, notice: Out::Notice, queue: Queue) -> Result<(), Error> {
+        self.tx.send(Frame::Notify(notice), queue).await
     }
 
     pub(crate) fn subscribe(
         &self,
         capacity: usize,
         limit: usize,
-    ) -> Result<mpsc::Receiver<IN>, Error> {
+    ) -> Result<mpsc::Receiver<In::Notice>, Error> {
         if self.tx.is_closed() {
             return Err(Error::Closed);
         }
@@ -505,7 +489,7 @@ where
     }
 
     #[must_use]
-    pub(crate) fn subscriber_probe(&self) -> SubscriberProbe<IN> {
+    pub(crate) fn subscriber_probe(&self) -> SubscriberProbe<In> {
         SubscriberProbe {
             subscribers: Arc::clone(&self.subscribers),
         }
@@ -513,10 +497,11 @@ where
 
     async fn start_call<T>(
         &self,
-        body: OC,
-        pending: impl FnOnce(oneshot::Sender<Result<T, Error>>) -> Pending<IR>,
+        body: Out::Call,
+        queue: Queue,
+        pending: impl FnOnce(oneshot::Sender<Result<T, Error>>) -> Pending<In::Reply>,
     ) -> Result<(RequestId, oneshot::Receiver<Result<T, Error>>), Error> {
-        let permit = self.tx.reserve(Queue::Data).await?;
+        let permit = self.tx.reserve(queue).await?;
         let id = self.next_id();
         let (reply, receiver) = oneshot::channel();
         self.pending
@@ -532,15 +517,19 @@ where
     }
 }
 
-struct CancelOnDrop<C, R, N, IR> {
+struct CancelOnDrop<Out: Direction, In: Direction> {
     id: RequestId,
-    tx: Sender<Frame<C, R, N>>,
-    pending: PendingMap<IR>,
+    tx: Sender<Frame<Out::Call, Out::Reply, Out::Notice>>,
+    pending: PendingMap<In::Reply>,
     armed: bool,
 }
 
-impl<C, R, N, IR> CancelOnDrop<C, R, N, IR> {
-    fn new(id: RequestId, tx: Sender<Frame<C, R, N>>, pending: PendingMap<IR>) -> Self {
+impl<Out: Direction, In: Direction> CancelOnDrop<Out, In> {
+    fn new(
+        id: RequestId,
+        tx: Sender<Frame<Out::Call, Out::Reply, Out::Notice>>,
+        pending: PendingMap<In::Reply>,
+    ) -> Self {
         Self {
             id,
             tx,
@@ -554,7 +543,7 @@ impl<C, R, N, IR> CancelOnDrop<C, R, N, IR> {
     }
 }
 
-impl<C, R, N, IR> Drop for CancelOnDrop<C, R, N, IR> {
+impl<Out: Direction, In: Direction> Drop for CancelOnDrop<Out, In> {
     fn drop(&mut self) {
         if !self.armed {
             return;
@@ -563,36 +552,38 @@ impl<C, R, N, IR> Drop for CancelOnDrop<C, R, N, IR> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&self.id);
-        let _result = self.tx.try_send(Frame::Cancel { id: self.id });
+        let _result = self
+            .tx
+            .try_send(Frame::Cancel { id: self.id }, Queue::Control);
     }
 }
 
-pub(crate) struct Upload<C, R, N, IR> {
+pub(crate) struct Upload<Out: Direction, In: Direction> {
     id: RequestId,
-    tx: Sender<Frame<C, R, N>>,
-    pending: PendingMap<IR>,
-    reply: Option<oneshot::Receiver<Result<IR, Error>>>,
+    tx: Sender<Frame<Out::Call, Out::Reply, Out::Notice>>,
+    pending: PendingMap<In::Reply>,
+    reply: Option<oneshot::Receiver<Result<In::Reply, Error>>>,
 }
 
-impl<C, R, N, IR> Upload<C, R, N, IR> {
+impl<Out: Direction, In: Direction> Upload<Out, In> {
     pub(crate) async fn write(&self, bytes: Vec<u8>) -> Result<(), Error> {
         self.tx
-            .send(Frame::RequestChunk { id: self.id, bytes })
+            .send(Frame::RequestChunk { id: self.id, bytes }, Queue::Data)
             .await
     }
 
-    pub(crate) async fn finish(self) -> Result<IR, Error> {
+    pub(crate) async fn finish(self) -> Result<In::Reply, Error> {
         self.end(None).await
     }
 
-    pub(crate) async fn abort(self, message: String) -> Result<IR, Error> {
+    pub(crate) async fn abort(self, message: String) -> Result<In::Reply, Error> {
         self.end(Some(message)).await
     }
 
-    async fn end(mut self, error: Option<String>) -> Result<IR, Error> {
+    async fn end(mut self, error: Option<String>) -> Result<In::Reply, Error> {
         if self
             .tx
-            .send(Frame::RequestEnd { id: self.id, error })
+            .send(Frame::RequestEnd { id: self.id, error }, Queue::Data)
             .await
             .is_err()
         {
@@ -602,7 +593,8 @@ impl<C, R, N, IR> Upload<C, R, N, IR> {
         let Some(receiver) = self.reply.take() else {
             return Err(Error::Protocol);
         };
-        let mut cancel = CancelOnDrop::new(self.id, self.tx.clone(), Arc::clone(&self.pending));
+        let mut cancel =
+            CancelOnDrop::<Out, In>::new(self.id, self.tx.clone(), Arc::clone(&self.pending));
         let result = receiver.await.unwrap_or(Err(Error::Closed));
         cancel.disarm();
         result
@@ -616,13 +608,15 @@ impl<C, R, N, IR> Upload<C, R, N, IR> {
     }
 }
 
-impl<C, R, N, IR> Drop for Upload<C, R, N, IR> {
+impl<Out: Direction, In: Direction> Drop for Upload<Out, In> {
     fn drop(&mut self) {
         if self.reply.is_none() {
             return;
         }
         self.remove_pending();
-        let _result = self.tx.try_send(Frame::Cancel { id: self.id });
+        let _result = self
+            .tx
+            .try_send(Frame::Cancel { id: self.id }, Queue::Control);
     }
 }
 
@@ -646,20 +640,20 @@ impl<C, N> Lane for ServerInput<C, N> {
     }
 }
 
-pub(crate) struct Server<OC, OR, ON, IC, IN> {
-    tx: Sender<Frame<OC, OR, ON>>,
-    rx: Receiver<ServerInput<IC, IN>>,
+pub(crate) struct Server<Out: Direction, In: Direction> {
+    tx: Sender<Frame<Out::Call, Out::Reply, Out::Notice>>,
+    rx: Receiver<ServerInput<In::Call, In::Notice>>,
 }
 
-pub(crate) struct Notifier<OC, OR, ON> {
-    tx: Sender<Frame<OC, OR, ON>>,
+pub(crate) struct Notifier<Out: Direction> {
+    tx: Sender<Frame<Out::Call, Out::Reply, Out::Notice>>,
 }
 
-pub(crate) struct Responder<OC, OR, ON> {
-    tx: Sender<Frame<OC, OR, ON>>,
+pub(crate) struct Responder<Out: Direction> {
+    tx: Sender<Frame<Out::Call, Out::Reply, Out::Notice>>,
 }
 
-impl<OC, OR, ON> Clone for Responder<OC, OR, ON> {
+impl<Out: Direction> Clone for Responder<Out> {
     fn clone(&self) -> Self {
         Self {
             tx: self.tx.clone(),
@@ -667,13 +661,18 @@ impl<OC, OR, ON> Clone for Responder<OC, OR, ON> {
     }
 }
 
-impl<OC, OR, ON> Responder<OC, OR, ON> {
-    pub(crate) async fn reply(&self, id: RequestId, body: OR) -> Result<(), Error> {
-        self.tx.send(Frame::Reply { id, body }).await
+impl<Out: Direction> Responder<Out> {
+    pub(crate) async fn reply(
+        &self,
+        id: RequestId,
+        body: Out::Reply,
+        queue: Queue,
+    ) -> Result<(), Error> {
+        self.tx.send(Frame::Reply { id, body }, queue).await
     }
 }
 
-impl<OC, OR, ON> Clone for Notifier<OC, OR, ON> {
+impl<Out: Direction> Clone for Notifier<Out> {
     fn clone(&self) -> Self {
         Self {
             tx: self.tx.clone(),
@@ -681,43 +680,48 @@ impl<OC, OR, ON> Clone for Notifier<OC, OR, ON> {
     }
 }
 
-impl<OC, OR, ON> Notifier<OC, OR, ON> {
-    pub(crate) async fn notify(&self, notice: ON) -> Result<(), Error> {
-        self.tx.send(Frame::Notify(notice)).await
+impl<Out: Direction> Notifier<Out> {
+    pub(crate) async fn notify(&self, notice: Out::Notice, queue: Queue) -> Result<(), Error> {
+        self.tx.send(Frame::Notify(notice), queue).await
     }
 
-    pub(crate) fn try_notify_lossy(&self, notice: ON) -> Result<(), Error> {
-        self.tx.try_send_lossy(Frame::Notify(notice))
+    pub(crate) fn try_notify_lossy(&self, notice: Out::Notice, queue: Queue) -> Result<(), Error> {
+        self.tx.try_send_lossy(Frame::Notify(notice), queue)
     }
 }
 
-impl<OC, OR, ON, IC, IN> Server<OC, OR, ON, IC, IN> {
-    pub(crate) async fn recv(&mut self) -> Option<ServerInput<IC, IN>> {
+impl<Out: Direction, In: Direction> Server<Out, In> {
+    pub(crate) async fn recv(&mut self) -> Option<ServerInput<In::Call, In::Notice>> {
         self.rx.recv().await
     }
 
-    pub(crate) async fn reply(&self, id: RequestId, body: OR) -> Result<(), Error> {
-        self.tx.send(Frame::Reply { id, body }).await
+    pub(crate) async fn reply(
+        &self,
+        id: RequestId,
+        body: Out::Reply,
+        queue: Queue,
+    ) -> Result<(), Error> {
+        self.tx.send(Frame::Reply { id, body }, queue).await
     }
 
-    pub(crate) fn notifier(&self) -> Notifier<OC, OR, ON> {
+    pub(crate) fn notifier(&self) -> Notifier<Out> {
         Notifier {
             tx: self.tx.clone(),
         }
     }
 
-    pub(crate) fn responder(&self) -> Responder<OC, OR, ON> {
+    pub(crate) fn responder(&self) -> Responder<Out> {
         Responder {
             tx: self.tx.clone(),
         }
     }
 }
 
-pub(crate) struct SubscriberProbe<IN> {
-    subscribers: Subscribers<IN>,
+pub(crate) struct SubscriberProbe<In: Direction> {
+    subscribers: Subscribers<In::Notice>,
 }
 
-impl<IN> SubscriberProbe<IN> {
+impl<In: Direction> SubscriberProbe<In> {
     #[must_use]
     pub(crate) fn has_subscribers(&self) -> bool {
         self.subscribers
@@ -728,13 +732,13 @@ impl<IN> SubscriberProbe<IN> {
     }
 }
 
-pub(crate) struct Router<IC, IR, IN> {
-    pending: PendingMap<IR>,
-    subscribers: Subscribers<IN>,
-    server: Sender<ServerInput<IC, IN>>,
+pub(crate) struct Router<In: Direction> {
+    pending: PendingMap<In::Reply>,
+    subscribers: Subscribers<In::Notice>,
+    server: Sender<ServerInput<In::Call, In::Notice>>,
 }
 
-impl<IC, IR, IN> Clone for Router<IC, IR, IN> {
+impl<In: Direction> Clone for Router<In> {
     fn clone(&self) -> Self {
         Self {
             pending: Arc::clone(&self.pending),
@@ -744,11 +748,8 @@ impl<IC, IR, IN> Clone for Router<IC, IR, IN> {
     }
 }
 
-impl<IC, IR, IN> Router<IC, IR, IN>
-where
-    IN: Clone,
-{
-    pub(crate) fn route(&self, frame: Frame<IC, IR, IN>) -> Result<(), Error> {
+impl<In: Direction> Router<In> {
+    pub(crate) fn route(&self, frame: Frame<In::Call, In::Reply, In::Notice>) -> Result<(), Error> {
         match frame {
             Frame::Call { id, body } => self.send_server(ServerInput::Call { id, body }),
             Frame::Reply { id, body } => {
@@ -758,7 +759,10 @@ where
             Frame::Notify(notice) => {
                 route_notice(&self.subscribers, notice.clone());
                 let closed_before = self.server.is_closed();
-                match self.server.try_send(ServerInput::Notify(notice)) {
+                match self
+                    .server
+                    .try_send(ServerInput::Notify(notice), Queue::Data)
+                {
                     Ok(()) => Ok(()),
                     Err(_) if closed_before => Ok(()),
                     Err(error) => Err(error),
@@ -776,29 +780,20 @@ where
         self.server.disconnect();
     }
 
-    fn send_server(&self, input: ServerInput<IC, IN>) -> Result<(), Error> {
-        self.server.try_send(input)
+    fn send_server(&self, input: ServerInput<In::Call, In::Notice>) -> Result<(), Error> {
+        let queue = input.queue();
+        self.server.try_send(input, queue)
     }
 }
 
-type Endpoint<OC, OR, ON, IC, IR, IN> = (
-    Client<OC, OR, ON, IR, IN>,
-    Server<OC, OR, ON, IC, IN>,
-    Router<IC, IR, IN>,
-);
-type Bound<OC, OR, ON, IC, IR, IN> = (Client<OC, OR, ON, IR, IN>, Server<OC, OR, ON, IC, IN>);
-type Local<C, R, CN, SN> = (
-    Client<C, Infallible, CN, R, SN>,
-    Server<Infallible, R, SN, C, CN>,
-);
+type Endpoint<Out, In> = (Client<Out, In>, Server<Out, In>, Router<In>);
+type Bound<Out, In> = (Client<Out, In>, Server<Out, In>);
+type Local<Out, In> = (Client<Out, In>, Server<In, Out>);
 
-pub(crate) fn endpoint<OC, OR, ON, IC, IR, IN>(
-    tx: Sender<Frame<OC, OR, ON>>,
+pub(crate) fn endpoint<Out: Direction, In: Direction>(
+    tx: Sender<Frame<Out::Call, Out::Reply, Out::Notice>>,
     capacity: usize,
-) -> Endpoint<OC, OR, ON, IC, IR, IN>
-where
-    IN: Clone,
-{
+) -> Endpoint<Out, In> {
     let pending = Arc::new(Mutex::new(HashMap::new()));
     let subscribers = Arc::new(Mutex::new(Vec::new()));
     let (server_tx, server_rx) = pair(capacity, capacity);
@@ -817,19 +812,11 @@ where
     (client, server, router)
 }
 
-pub(crate) fn bind<OC, OR, ON, IC, IR, IN>(
-    tx: Sender<Frame<OC, OR, ON>>,
-    mut rx: Receiver<Frame<IC, IR, IN>>,
+pub(crate) fn bind<Out: Direction, In: Direction>(
+    tx: Sender<Frame<Out::Call, Out::Reply, Out::Notice>>,
+    mut rx: Receiver<Frame<In::Call, In::Reply, In::Notice>>,
     capacity: usize,
-) -> Bound<OC, OR, ON, IC, IR, IN>
-where
-    OC: Send + 'static,
-    OR: Send + 'static,
-    ON: Send + 'static,
-    IC: Send + 'static,
-    IR: Send + 'static,
-    IN: Clone + Send + 'static,
-{
+) -> Bound<Out, In> {
     let closed = tx.closed.clone();
     let (client, server, router) = endpoint(tx, capacity);
     rt::spawn(async move {
@@ -847,23 +834,11 @@ where
     (client, server)
 }
 
-pub(crate) fn local<C, R, CN, SN>(capacity: usize) -> Local<C, R, CN, SN>
-where
-    C: Send + 'static,
-    R: Send + 'static,
-    CN: Clone + Send + 'static,
-    SN: Clone + Send + 'static,
-{
+pub(crate) fn local<Out: Direction, In: Direction>(capacity: usize) -> Local<Out, In> {
     local_lanes(capacity, capacity)
 }
 
-fn local_lanes<C, R, CN, SN>(control: usize, data: usize) -> Local<C, R, CN, SN>
-where
-    C: Send + 'static,
-    R: Send + 'static,
-    CN: Clone + Send + 'static,
-    SN: Clone + Send + 'static,
-{
+fn local_lanes<Out: Direction, In: Direction>(control: usize, data: usize) -> Local<Out, In> {
     let (to_server, from_client) = pair(control, data);
     let (to_client, from_server) = pair(control, data);
     let (client, _client_server) = bind(to_server, from_server, control.max(data));
@@ -878,15 +853,15 @@ enum BlockingPending<R> {
 }
 
 #[cfg(not(target_family = "wasm"))]
-pub(crate) struct BlockingClient<C, OR, N, IR> {
-    tx: BlockingSender<Frame<C, OR, N>>,
-    pending: Mutex<HashMap<RequestId, BlockingPending<IR>>>,
+pub(crate) struct BlockingClient<Out: Direction, In: Direction> {
+    tx: BlockingSender<Frame<Out::Call, Out::Reply, Out::Notice>>,
+    pending: Mutex<HashMap<RequestId, BlockingPending<In::Reply>>>,
     next: AtomicU64,
 }
 
 #[cfg(not(target_family = "wasm"))]
-impl<C, OR, N, IR> BlockingClient<C, OR, N, IR> {
-    pub(crate) fn new(tx: BlockingSender<Frame<C, OR, N>>) -> Self {
+impl<Out: Direction, In: Direction> BlockingClient<Out, In> {
+    pub(crate) fn new(tx: BlockingSender<Frame<Out::Call, Out::Reply, Out::Notice>>) -> Self {
         Self {
             tx,
             pending: Mutex::new(HashMap::new()),
@@ -894,22 +869,23 @@ impl<C, OR, N, IR> BlockingClient<C, OR, N, IR> {
         }
     }
 
-    pub(crate) fn call(&self, body: C) -> Result<IR, Error> {
+    pub(crate) fn call(&self, body: Out::Call, queue: Queue) -> Result<In::Reply, Error> {
         let (reply_tx, reply_rx) = std_mpsc::sync_channel(1);
-        self.start(body, BlockingPending::Wait(reply_tx))?;
+        self.start(body, queue, BlockingPending::Wait(reply_tx))?;
         reply_rx.recv().unwrap_or(Err(Error::Closed))
     }
 
     pub(crate) fn call_with(
         &self,
-        body: C,
-        callback: impl FnOnce(Result<IR, Error>) + Send + 'static,
+        body: Out::Call,
+        queue: Queue,
+        callback: impl FnOnce(Result<In::Reply, Error>) + Send + 'static,
     ) -> Option<RequestId> {
-        self.start(body, BlockingPending::Callback(Box::new(callback)))
+        self.start(body, queue, BlockingPending::Callback(Box::new(callback)))
             .ok()
     }
 
-    pub(crate) fn deliver(&self, id: RequestId, body: IR) {
+    pub(crate) fn deliver(&self, id: RequestId, body: In::Reply) {
         let waiting = self
             .pending
             .lock()
@@ -942,13 +918,18 @@ impl<C, OR, N, IR> BlockingClient<C, OR, N, IR> {
         }
     }
 
-    fn start(&self, body: C, pending: BlockingPending<IR>) -> Result<RequestId, Error> {
+    fn start(
+        &self,
+        body: Out::Call,
+        queue: Queue,
+        pending: BlockingPending<In::Reply>,
+    ) -> Result<RequestId, Error> {
         let id = RequestId::new(self.next.fetch_add(1, Ordering::Relaxed));
         self.pending
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(id, pending);
-        if self.tx.send(Frame::Call { id, body }).is_err() {
+        if self.tx.send(Frame::Call { id, body }, queue).is_err() {
             let waiting = self
                 .pending
                 .lock()
@@ -1029,7 +1010,33 @@ fn fail_pending<R>(pending: &Mutex<HashMap<RequestId, Pending<R>>>) {
 
 #[cfg(test)]
 mod tests {
+    use std::convert::Infallible;
+
     use super::*;
+
+    struct Request;
+
+    impl Direction for Request {
+        type Call = u8;
+        type Reply = Infallible;
+        type Notice = u8;
+    }
+
+    struct Reply;
+
+    impl Direction for Reply {
+        type Call = Infallible;
+        type Reply = u16;
+        type Notice = Infallible;
+    }
+
+    struct Events;
+
+    impl Direction for Events {
+        type Call = Infallible;
+        type Reply = Infallible;
+        type Notice = u8;
+    }
 
     #[tokio::test]
     async fn recv_waits_when_both_lanes_are_empty() {
@@ -1057,15 +1064,18 @@ mod tests {
 
     #[tokio::test]
     async fn local_call_routes_one_typed_reply() {
-        let (client, mut server) = local::<u8, u16, Infallible, Infallible>(2);
-        let pending = rt::spawn(async move { client.call(4).await });
+        let (client, mut server) = local::<Request, Reply>(2);
+        let pending = rt::spawn(async move { client.call(4, Queue::Data).await });
         let received = rt::timeout(std::time::Duration::from_secs(1), server.recv())
             .await
             .expect("server recv timed out");
         let Some(ServerInput::Call { id, body }) = received else {
             panic!("expected call, got {received:?}");
         };
-        server.reply(id, u16::from(body) + 1).await.expect("reply");
+        server
+            .reply(id, u16::from(body) + 1, Queue::Data)
+            .await
+            .expect("reply");
         assert_eq!(pending.await.expect("join").expect("call"), 5);
     }
 
@@ -1073,25 +1083,24 @@ mod tests {
     async fn response_chunks_are_correlated_with_the_call() {
         let (to_peer, mut peer_rx) = pair(2, 2);
         let (from_peer, from_peer_rx) = pair(2, 2);
-        let (client, _server) = bind::<u8, Infallible, Infallible, Infallible, u16, Infallible>(
-            to_peer,
-            from_peer_rx,
-            2,
-        );
-        let pending = rt::spawn(async move { client.call_download(4, 3).await });
+        let (client, _server) = bind::<Request, Reply>(to_peer, from_peer_rx, 2);
+        let pending = rt::spawn(async move { client.call_download(4, 3, Queue::Data).await });
         let Some(Frame::Call { id, body }) = peer_rx.recv().await else {
             panic!("peer expected call");
         };
         assert_eq!(body, 4);
         from_peer
-            .send(Frame::ResponseChunk {
-                id,
-                bytes: vec![1, 2, 3],
-            })
+            .send(
+                Frame::ResponseChunk {
+                    id,
+                    bytes: vec![1, 2, 3],
+                },
+                Queue::Data,
+            )
             .await
             .expect("chunk");
         from_peer
-            .send(Frame::Reply { id, body: 5 })
+            .send(Frame::Reply { id, body: 5 }, Queue::Data)
             .await
             .expect("reply");
         let (reply, bytes) = pending.await.expect("join").expect("download");
@@ -1103,15 +1112,11 @@ mod tests {
     async fn leftover_response_chunks_after_cancel_are_ignored() {
         let (to_peer, mut peer_rx) = pair(2, 2);
         let (from_peer, from_peer_rx) = pair(2, 2);
-        let (client, _server) = bind::<u8, Infallible, Infallible, Infallible, u16, Infallible>(
-            to_peer,
-            from_peer_rx,
-            2,
-        );
+        let (client, _server) = bind::<Request, Reply>(to_peer, from_peer_rx, 2);
         let client = client.clone();
         let pending = rt::spawn({
             let client = client.clone();
-            async move { client.call_download(4, 8).await }
+            async move { client.call_download(4, 8, Queue::Data).await }
         });
         let Some(Frame::Call { id, .. }) = peer_rx.recv().await else {
             panic!("peer expected call");
@@ -1123,10 +1128,10 @@ mod tests {
         };
         assert_eq!(cancelled, id);
         from_peer
-            .send(Frame::ResponseChunk { id, bytes: vec![1] })
+            .send(Frame::ResponseChunk { id, bytes: vec![1] }, Queue::Data)
             .await
             .expect("leftover chunk");
-        let pending = rt::spawn(async move { client.call(9).await });
+        let pending = rt::spawn(async move { client.call(9, Queue::Data).await });
         let received = rt::timeout(std::time::Duration::from_secs(1), peer_rx.recv())
             .await
             .expect("second call timed out");
@@ -1139,8 +1144,8 @@ mod tests {
 
     #[tokio::test]
     async fn dropping_an_upload_sends_cancellation() {
-        let (client, mut server) = local::<u8, u16, Infallible, Infallible>(2);
-        let upload = client.begin_upload(4).await.expect("upload");
+        let (client, mut server) = local::<Request, Reply>(2);
+        let upload = client.begin_upload(4, Queue::Data).await.expect("upload");
         let Some(ServerInput::Call { id, body }) = server.recv().await else {
             unreachable!("call routed");
         };
@@ -1155,11 +1160,18 @@ mod tests {
     #[tokio::test]
     async fn recv_prefers_control_over_a_full_data_lane() {
         let (tx, mut rx) = pair::<Frame<u8, u8, u8>>(1, 2);
-        tx.send(Frame::Notify(1)).await.expect("notice one");
-        tx.send(Frame::Notify(2)).await.expect("notice two");
-        tx.try_send(Frame::Cancel {
-            id: RequestId::new(9),
-        })
+        tx.send(Frame::Notify(1), Queue::Data)
+            .await
+            .expect("notice one");
+        tx.send(Frame::Notify(2), Queue::Data)
+            .await
+            .expect("notice two");
+        tx.try_send(
+            Frame::Cancel {
+                id: RequestId::new(9),
+            },
+            Queue::Control,
+        )
         .expect("cancel on control");
         let Some(Frame::Cancel { id }) = rx.recv().await else {
             unreachable!("control first");
@@ -1170,14 +1182,20 @@ mod tests {
     #[tokio::test]
     async fn try_send_on_a_full_control_lane_disconnects() {
         let (tx, mut rx) = pair::<Frame<u8, u8, u8>>(1, 8);
-        tx.try_send(Frame::Cancel {
-            id: RequestId::new(1),
-        })
+        tx.try_send(
+            Frame::Cancel {
+                id: RequestId::new(1),
+            },
+            Queue::Control,
+        )
         .expect("fill control");
         assert_eq!(
-            tx.try_send(Frame::Cancel {
-                id: RequestId::new(2),
-            }),
+            tx.try_send(
+                Frame::Cancel {
+                    id: RequestId::new(2),
+                },
+                Queue::Control,
+            ),
             Err(Error::Closed)
         );
         assert!(rx.recv().await.is_none());
@@ -1186,21 +1204,27 @@ mod tests {
     #[tokio::test]
     async fn try_send_on_a_full_data_lane_disconnects() {
         let (tx, mut rx) = pair::<Frame<u8, u8, u8>>(8, 1);
-        tx.try_send(Frame::Notify(1)).expect("fill data");
-        assert_eq!(tx.try_send(Frame::Notify(2)), Err(Error::Closed));
+        tx.try_send(Frame::Notify(1), Queue::Data)
+            .expect("fill data");
+        assert_eq!(
+            tx.try_send(Frame::Notify(2), Queue::Data),
+            Err(Error::Closed)
+        );
         assert!(rx.recv().await.is_none());
     }
 
     #[tokio::test]
     async fn try_send_lossy_on_a_full_data_lane_keeps_the_peer() {
         let (tx, mut rx) = pair::<Frame<u8, u8, u8>>(8, 1);
-        tx.try_send(Frame::Notify(1)).expect("fill data");
-        tx.try_send_lossy(Frame::Notify(2))
+        tx.try_send(Frame::Notify(1), Queue::Data)
+            .expect("fill data");
+        tx.try_send_lossy(Frame::Notify(2), Queue::Data)
             .expect("drop instead of disconnect");
         let Some(Frame::Notify(1)) = rx.recv().await else {
             unreachable!("queued notice stays");
         };
-        tx.try_send(Frame::Notify(3)).expect("lane drained");
+        tx.try_send(Frame::Notify(3), Queue::Data)
+            .expect("lane drained");
         let Some(Frame::Notify(3)) = rx.recv().await else {
             unreachable!("lossy send did not close the lane");
         };
@@ -1208,13 +1232,13 @@ mod tests {
 
     #[tokio::test]
     async fn cancel_is_delivered_while_the_data_lane_is_full() {
-        let (client, mut server) = local_lanes::<u8, u16, u8, Infallible>(4, 2);
-        let upload = client.begin_upload(4).await.expect("upload");
+        let (client, mut server) = local_lanes::<Request, Reply>(4, 2);
+        let upload = client.begin_upload(4, Queue::Data).await.expect("upload");
         let Some(ServerInput::Call { id, .. }) = server.recv().await else {
             unreachable!("call routed");
         };
-        client.notify(1).await.expect("notice one");
-        client.notify(2).await.expect("notice two");
+        client.notify(1, Queue::Data).await.expect("notice one");
+        client.notify(2, Queue::Data).await.expect("notice two");
         drop(upload);
         let Some(ServerInput::Cancel { id: cancelled }) = server.recv().await else {
             unreachable!("cancel before data");
@@ -1224,11 +1248,11 @@ mod tests {
 
     #[tokio::test]
     async fn lagging_subscriber_is_disconnected() {
-        let (client, server) = local::<Infallible, Infallible, Infallible, u8>(2);
+        let (client, server) = local::<Events, Events>(2);
         let mut subscriber = client.subscribe(1, 4).expect("subscribe");
         let notifier = server.notifier();
         for notice in 0..8_u8 {
-            notifier.notify(notice).await.expect("notice");
+            notifier.notify(notice, Queue::Data).await.expect("notice");
         }
         assert_eq!(subscriber.recv().await, Some(0));
         assert_eq!(subscriber.recv().await, None);
@@ -1237,15 +1261,21 @@ mod tests {
     #[tokio::test]
     async fn cancel_can_arrive_before_its_call() {
         let (tx, mut rx) = pair::<Frame<u8, u8, u8>>(1, 1);
-        tx.send(Frame::Call {
-            id: RequestId::new(1),
-            body: 4,
-        })
+        tx.send(
+            Frame::Call {
+                id: RequestId::new(1),
+                body: 4,
+            },
+            Queue::Data,
+        )
         .await
         .expect("call");
-        tx.try_send(Frame::Cancel {
-            id: RequestId::new(1),
-        })
+        tx.try_send(
+            Frame::Cancel {
+                id: RequestId::new(1),
+            },
+            Queue::Control,
+        )
         .expect("cancel");
         let Some(Frame::Cancel { id }) = rx.recv().await else {
             unreachable!("cancel first");
@@ -1270,15 +1300,14 @@ mod tests {
     #[tokio::test]
     async fn subscribe_fails_when_the_peer_is_gone() {
         let (tx, rx) = pair::<Frame<Infallible, Infallible, u8>>(2, 2);
-        let (client, _server, _router) =
-            endpoint::<Infallible, Infallible, u8, Infallible, Infallible, u8>(tx, 2);
+        let (client, _server, _router) = endpoint::<Events, Events>(tx, 2);
         drop(rx);
         assert!(matches!(client.subscribe(1, 4), Err(Error::Closed)));
     }
 
     #[tokio::test]
     async fn subscribe_fails_at_the_subscriber_limit() {
-        let (client, _server) = local::<Infallible, Infallible, Infallible, u8>(2);
+        let (client, _server) = local::<Events, Events>(2);
         let _first = client.subscribe(1, 1).expect("first");
         assert!(matches!(
             client.subscribe(1, 1),

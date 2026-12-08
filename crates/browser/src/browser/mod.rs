@@ -1,6 +1,6 @@
 mod task;
 
-pub(crate) use self::task::{TabNames, TabRegistry};
+pub(crate) use self::task::{RegistryError, TabRegistry};
 
 use std::fmt;
 use std::io;

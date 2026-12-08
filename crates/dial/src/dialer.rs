@@ -2,13 +2,10 @@
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use net::{
-    Agent, BodyDelivery, DialFailure, DialKind, DialOutcome, DialRequest, Request, ResponseBody,
-};
+use net::{Agent, DialFailure, DialKind, DialOutcome, DialRequest, Request, ResponseBody};
 use url::Url;
 
 use crate::body::{BodyEvent, BodyMode, BodyReader};
@@ -28,7 +25,7 @@ pub trait Admission: Send + Sync {
     fn acquire(
         &self,
         deadline: Instant,
-    ) -> Pin<Box<dyn Future<Output = Result<Self::Permit, DialFailure>> + Send + '_>>;
+    ) -> impl Future<Output = Result<Self::Permit, DialFailure>> + Send;
 }
 
 pub struct Unlimited;
@@ -36,11 +33,8 @@ pub struct Unlimited;
 impl Admission for Unlimited {
     type Permit = ();
 
-    fn acquire(
-        &self,
-        _deadline: Instant,
-    ) -> Pin<Box<dyn Future<Output = Result<(), DialFailure>> + Send + '_>> {
-        Box::pin(std::future::ready(Ok(())))
+    fn acquire(&self, _deadline: Instant) -> impl Future<Output = Result<(), DialFailure>> + Send {
+        std::future::ready(Ok(()))
     }
 }
 
@@ -54,27 +48,13 @@ pub struct StreamInput<'a, P> {
     pub cache: &'a Arc<HttpCache>,
 }
 
-pub enum StreamStart<P> {
-    Streamed(Box<DialOutcome>),
-    Buffer {
-        response: Box<net::Response>,
-        permit: P,
-    },
+pub trait BodyStream<P>: Send + Sync {
+    fn start(&self, input: StreamInput<'_, P>) -> DialOutcome;
 }
 
-pub trait BodySink<P>: Send + Sync {
-    fn start_stream(&self, input: StreamInput<'_, P>) -> StreamStart<P>;
-}
-
-pub struct BufferedOnly;
-
-impl<P> BodySink<P> for BufferedOnly {
-    fn start_stream(&self, input: StreamInput<'_, P>) -> StreamStart<P> {
-        StreamStart::Buffer {
-            response: input.response,
-            permit: input.permit,
-        }
-    }
+pub enum DialDelivery<'a, P> {
+    Buffered,
+    Streamed(&'a dyn BodyStream<P>),
 }
 
 enum HeadResult<P> {
@@ -121,37 +101,35 @@ impl Dialer {
         &self.cache
     }
 
-    pub async fn dial<A, S>(
+    pub async fn dial<A>(
         &self,
         request: &DialRequest,
         initiator: Initiator<'_>,
         partition: u64,
         options: DialOptions,
         admission: &A,
-        sink: &S,
+        delivery: DialDelivery<'_, A::Permit>,
     ) -> Result<DialOutcome, DialFailure>
     where
         A: Admission,
-        S: BodySink<A::Permit>,
     {
         let outcome = self
-            .dial_unfiltered(request, initiator, partition, options, admission, sink)
+            .dial_unfiltered(request, initiator, partition, options, admission, delivery)
             .await?;
         Ok(orb_filter(request, outcome))
     }
 
-    async fn dial_unfiltered<A, S>(
+    async fn dial_unfiltered<A>(
         &self,
         request: &DialRequest,
         initiator: Initiator<'_>,
         partition: u64,
         options: DialOptions,
         admission: &A,
-        sink: &S,
+        delivery: DialDelivery<'_, A::Permit>,
     ) -> Result<DialOutcome, DialFailure>
     where
         A: Admission,
-        S: BodySink<A::Permit>,
     {
         // https://fetch.spec.whatwg.org/#concept-request — the deadline is read against the injected clock, so build it from that clock.
         let deadline = self.agent.clock().monotonic() + crate::budget(request);
@@ -173,31 +151,8 @@ impl Dialer {
                     .remember(request, &sent, initiator.origin, partition, &outcome);
                 Ok(*outcome)
             }
-            HeadResult::Response { response, permit } => {
-                if request.delivery == BodyDelivery::Stream {
-                    match sink.start_stream(StreamInput {
-                        request,
-                        sent: &sent,
-                        initiator: initiator.origin,
-                        partition,
-                        response,
-                        permit,
-                        cache: &self.cache,
-                    }) {
-                        StreamStart::Streamed(outcome) => Ok(*outcome),
-                        StreamStart::Buffer { response, permit } => {
-                            self.buffer_response(
-                                request,
-                                &sent,
-                                initiator.origin,
-                                partition,
-                                *response,
-                                permit,
-                            )
-                            .await
-                        }
-                    }
-                } else {
+            HeadResult::Response { response, permit } => match delivery {
+                DialDelivery::Buffered => {
                     self.buffer_response(
                         request,
                         &sent,
@@ -208,7 +163,16 @@ impl Dialer {
                     )
                     .await
                 }
-            }
+                DialDelivery::Streamed(stream) => Ok(stream.start(StreamInput {
+                    request,
+                    sent: &sent,
+                    initiator: initiator.origin,
+                    partition,
+                    response,
+                    permit,
+                    cache: &self.cache,
+                })),
+            },
         };
         if let Ok(outcome) = &result {
             self.remember_sheet(
@@ -300,7 +264,7 @@ impl Dialer {
         permit: P,
     ) -> Result<DialOutcome, DialFailure> {
         let _permit = permit;
-        let head = DialHead::read(request, &response);
+        let head = DialHead::for_policy(request.policy, &response);
         let body = if head.null_body() {
             ResponseBody::Bytes(Vec::new())
         } else {
@@ -411,6 +375,7 @@ pub fn orb_filter(request: &DialRequest, outcome: DialOutcome) -> DialOutcome {
 
 #[cfg(test)]
 mod tests {
+    use std::pin::Pin;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use bytes::Bytes;
@@ -562,7 +527,7 @@ mod tests {
                 1,
                 DialOptions::default(),
                 &Unlimited,
-                &BufferedOnly,
+                DialDelivery::Buffered,
             )
             .await
             .expect("first dial");
@@ -574,7 +539,7 @@ mod tests {
                 1,
                 DialOptions::default(),
                 &Unlimited,
-                &BufferedOnly,
+                DialDelivery::Buffered,
             )
             .await
             .expect("revalidated dial");
@@ -603,7 +568,7 @@ mod tests {
                 1,
                 DialOptions::default(),
                 &Unlimited,
-                &BufferedOnly,
+                DialDelivery::Buffered,
             )
             .await
             .expect("cached dial");
@@ -658,7 +623,7 @@ mod tests {
                     credentials: None,
                 },
                 &Unlimited,
-                &BufferedOnly,
+                DialDelivery::Buffered,
             )
             .await
             .expect("first dial");
@@ -676,7 +641,7 @@ mod tests {
                     credentials: None,
                 },
                 &Unlimited,
-                &BufferedOnly,
+                DialDelivery::Buffered,
             )
             .await
             .expect("cached dial");
@@ -714,7 +679,7 @@ mod tests {
                 1,
                 DialOptions::default(),
                 &Unlimited,
-                &BufferedOnly,
+                DialDelivery::Buffered,
             )
             .await
             .expect("sheet dial");
@@ -731,7 +696,7 @@ mod tests {
                 1,
                 DialOptions::default(),
                 &Unlimited,
-                &BufferedOnly,
+                DialDelivery::Buffered,
             )
             .await
             .expect("font dial");

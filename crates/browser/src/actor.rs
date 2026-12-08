@@ -17,9 +17,9 @@ use tokio::sync::{mpsc, oneshot, watch};
 use url::Url;
 
 use crate::assignment::{Assignment, RendererWake};
-use crate::browser::{TabNames, TabRegistry};
+use crate::browser::TabRegistry;
 use crate::context::{PartitionServices, UserContextId};
-use crate::exchange::{self, RequestId, ServerInput};
+use crate::exchange::{self, Queue, RequestId, ServerInput};
 use crate::frames::{FrameInfo, MainSpace};
 use crate::history::{
     Commit, EntryId, HistorySnapshot, HistoryStep, ImportedHistoryEntry, SessionHistory,
@@ -318,12 +318,19 @@ enum Command {
     Inspect(InspectionCommand),
     AdoptRenderer {
         assignment: Arc<Assignment>,
-        navigates: bool,
+        adoption: RendererAdoption,
         reply: ReplySender<Option<renderer::TabState>>,
     },
     Shutdown {
         reply: ReplySender<()>,
     },
+}
+
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#creating-a-new-browsing-context
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RendererAdoption {
+    InitialBlank,
+    Navigating,
 }
 
 // https://w3c.github.io/webdriver-bidi/#module-emulation
@@ -343,6 +350,17 @@ enum EmulationCommand {
     SyncEmulation {
         reply: ReplySender<()>,
     },
+}
+
+impl EmulationCommand {
+    fn abandoned(&self) -> bool {
+        match self {
+            Self::SetIdentity { reply, .. }
+            | Self::SetTimeZone { reply, .. }
+            | Self::SyncIdentity { reply }
+            | Self::SyncEmulation { reply } => reply.is_closed(),
+        }
+    }
 }
 
 enum InspectionCommand {
@@ -382,11 +400,57 @@ enum InspectionCommand {
     },
 }
 
+impl InspectionCommand {
+    fn abandoned(&self) -> bool {
+        match self {
+            Self::Reload { reply }
+            | Self::StopLoading { reply }
+            | Self::TraverseHistory { reply, .. } => reply.is_closed(),
+            Self::DocumentUrl { reply, .. } | Self::DocumentTitle { reply, .. } => {
+                reply.is_closed()
+            }
+            Self::DocumentOrigin { reply, .. } => reply.is_closed(),
+            Self::Frames { reply } => reply.is_closed(),
+            Self::Opener { reply } => reply.is_closed(),
+            Self::History { reply } => reply.is_closed(),
+            Self::LastNavigationFailed { reply } => reply.is_closed(),
+        }
+    }
+}
+
+struct EvaluateCommand {
+    frame: FrameId,
+    source: String,
+    reply: ReplySender<String>,
+}
+
+impl EvaluateCommand {
+    fn abandoned(&self) -> bool {
+        self.reply.is_closed()
+    }
+}
+
 type ReplySender<T> = oneshot::Sender<Result<T, TabError>>;
 
-type TabClient = exchange::Client<Command, Infallible, Infallible, (), TabEvent>;
-type TabServer = exchange::Server<Infallible, (), TabEvent, Command, Infallible>;
-type TabNotifier = exchange::Notifier<Infallible, (), TabEvent>;
+struct BrowserToTab;
+
+impl exchange::Direction for BrowserToTab {
+    type Call = Command;
+    type Reply = Infallible;
+    type Notice = Infallible;
+}
+
+struct TabToBrowser;
+
+impl exchange::Direction for TabToBrowser {
+    type Call = Infallible;
+    type Reply = ();
+    type Notice = TabEvent;
+}
+
+type TabClient = exchange::Client<BrowserToTab, TabToBrowser>;
+type TabServer = exchange::Server<TabToBrowser, BrowserToTab>;
+type TabNotifier = exchange::Notifier<TabToBrowser>;
 
 struct ServeContext<'a> {
     tab: &'a mut Tab,
@@ -398,11 +462,6 @@ enum TabOutcome {
     Continue,
     Retained,
     Shutdown,
-}
-
-struct CommitNames {
-    previous: Option<TabNames>,
-    installed: TabNames,
 }
 
 struct Waiter {
@@ -580,11 +639,11 @@ impl TabHandle {
     pub(crate) async fn adopt_renderer(
         &self,
         assignment: Arc<Assignment>,
-        navigates: bool,
+        adoption: RendererAdoption,
     ) -> Result<Option<renderer::TabState>, TabError> {
         self.ask(|reply| Command::AdoptRenderer {
             assignment,
-            navigates,
+            adoption,
             reply,
         })
         .await
@@ -863,7 +922,7 @@ impl TabHandle {
     async fn ask<T>(&self, command: impl FnOnce(ReplySender<T>) -> Command) -> Result<T, TabError> {
         let (reply, result) = oneshot::channel();
         self.client
-            .call(command(reply))
+            .call(command(reply), Queue::Data)
             .await
             .map_err(|_| TabError::ActorStopped)?;
         result.await.unwrap_or(Err(TabError::ActorStopped))
@@ -948,7 +1007,7 @@ impl TabTask {
     }
 
     pub(crate) fn emit(&self, event: TabEvent) {
-        let _result = self.notifier.try_notify_lossy(event);
+        let _result = self.notifier.try_notify_lossy(event, Queue::Data);
     }
 
     pub(crate) async fn shutdown(&mut self) {
@@ -1070,7 +1129,7 @@ impl NewTab {
 
 struct TabEvents {
     notifier: TabNotifier,
-    subscribers: exchange::SubscriberProbe<TabEvent>,
+    subscribers: exchange::SubscriberProbe<TabToBrowser>,
     // https://w3c.github.io/webdriver-bidi/#get-navigables-user-prompt-handler
     prompts: Arc<PromptBroker>,
 }
@@ -1125,7 +1184,7 @@ struct Tab {
     dial_cancel: Option<watch::Sender<bool>>,
     dial_guard: Option<JoinHandle<()>>,
     events: TabNotifier,
-    subscribers: exchange::SubscriberProbe<TabEvent>,
+    subscribers: exchange::SubscriberProbe<TabToBrowser>,
 }
 
 impl Tab {
@@ -1234,7 +1293,9 @@ impl Tab {
             .mount(&site, &url, MainSpace::Set(net::AddressSpace::Local), mount)
             .await
         {
-            self.tabs.restore_main_document(self.id, previous_main);
+            if let Err(restore) = self.tabs.restore_main_document(self.id, previous_main) {
+                logging::debug!(target: "browser::tab", "document restore skipped: {restore}");
+            }
             return Err(error);
         }
         let title = self.document_title().await;
@@ -1259,7 +1320,7 @@ impl Tab {
             });
         }
         self.tabs
-            .settle_document_name(self.id, outgoing.as_ref(), name);
+            .settle_document_name(self.id, outgoing.as_ref(), name)?;
         let tab = self.tab_state_at(&url);
         self.mount_local(Some(history), url, html, tab).await
     }
@@ -1351,13 +1412,15 @@ impl Tab {
             .mount(&site, &url, MainSpace::Set(net::AddressSpace::Local), mount)
             .await
         {
-            self.tabs.restore_main_document(self.id, previous_main);
+            if let Err(restore) = self.tabs.restore_main_document(self.id, previous_main) {
+                logging::debug!(target: "browser::tab", "document restore skipped: {restore}");
+            }
             return Err(error);
         }
         if let Some(history) = history {
             self.history = history;
         }
-        self.advance_document_url(url.into_url());
+        self.advance_document_url(url.into_url())?;
         let title = self.document_title().await;
         self.history.set_current_title(title);
         self.record_event(TabEvent::Navigated).await;
@@ -1429,7 +1492,7 @@ impl Tab {
             })
             .await
             .and_then(reply_unit)?;
-            self.tabs.set_main_url(self.id, url.to_string());
+            self.tabs.set_main_url(self.id, url.to_string())?;
             self.document_url = url.into_url();
             return Ok(GotoOutcome::Fragment);
         }
@@ -1492,7 +1555,7 @@ impl Tab {
     fn adopt_renderer(
         &mut self,
         assignment: Arc<Assignment>,
-        navigates: bool,
+        adoption: RendererAdoption,
     ) -> Option<renderer::TabState> {
         if self.renderer.is_some() {
             return None;
@@ -1503,7 +1566,7 @@ impl Tab {
         self.renderer = Some(assignment);
         self.crashed = false;
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#creating-a-new-browsing-context
-        if navigates {
+        if adoption == RendererAdoption::Navigating {
             self.document_loaded = false;
         }
         Some(pending.mount.tab)
@@ -1527,13 +1590,13 @@ impl Tab {
         let inherited = self.inherited_main_space();
         self.ensure_renderer(site).await?;
         // https://html.spec.whatwg.org/multipage/document-lifecycle.html#creating-and-initializing-a-document-object
-        self.tabs.detach_frames(self.id);
+        self.tabs.detach_frames(self.id)?;
         self.pending_mount = None;
         self.document_loaded = false;
         self.mount_generation = self.mount_generation.saturating_add(1);
         let generation = self.mount_generation;
         self.tabs
-            .commit_main_document(self.id, url, MainSpace::Set(space.resolve(inherited)));
+            .commit_main_document(self.id, url, MainSpace::Set(space.resolve(inherited)))?;
         let result = self
             .renderer
             .as_ref()
@@ -1574,7 +1637,7 @@ impl Tab {
                 let inherited = self.inherited_main_space();
                 self.ensure_renderer(site).await?;
                 // https://html.spec.whatwg.org/multipage/document-lifecycle.html#creating-and-initializing-a-document-object
-                self.tabs.detach_frames(self.id);
+                self.tabs.detach_frames(self.id)?;
                 self.pending_mount = None;
                 self.document_loaded = false;
                 self.mount_generation = self.mount_generation.saturating_add(1);
@@ -1583,7 +1646,7 @@ impl Tab {
                     self.id,
                     url,
                     MainSpace::Set(space.resolve(inherited)),
-                );
+                )?;
                 let renderer = self.renderer.as_ref().ok_or(TabError::ActorStopped)?;
                 let stream = match renderer
                     .start_response(FrameId::MAIN, generation, &mount)
@@ -1640,7 +1703,9 @@ impl Tab {
     fn drop_renderer(&mut self) {
         self.site = None;
         self.events_rx = None;
-        self.tabs.clear_frames(self.id);
+        if let Err(error) = self.tabs.clear_frames(self.id) {
+            logging::debug!(target: "browser::tab", "frame teardown skipped: {error}");
+        }
         self.history.clear_children();
         self.renderer = None;
     }
@@ -1821,25 +1886,30 @@ impl Tab {
         .await;
     }
 
-    async fn commit_data_navigation(&mut self, url: NavigableUrl) -> bool {
-        let (content_type, body, blob_origin) = if url.scheme() == "about" && url.path() == "blank"
-        {
-            (
+    fn decode_local_navigation(
+        &self,
+        url: &NavigableUrl,
+    ) -> Option<(String, Vec<u8>, Option<url::Origin>)> {
+        if url.scheme() == "about" && url.path() == "blank" {
+            return Some((
                 "text/html; charset=utf-8".to_owned(),
                 b"<!doctype html><title></title>".to_vec(),
                 None,
-            )
-        } else if url.scheme() == "blob" {
-            let Some((body, content_type, origin)) =
-                self.partition.object_urls.resolve_navigation(url.as_str())
-            else {
-                self.navigation_failed = true;
-                return false;
-            };
-            (content_type, body, origin)
-        } else if let Some(decoded) = renderer::decode_data_url_bounded(url.as_str()) {
-            (decoded.0, decoded.1, None)
-        } else {
+            ));
+        }
+        if url.scheme() == "blob" {
+            let (body, content_type, origin) = self
+                .partition
+                .object_urls
+                .resolve_navigation(url.as_str())?;
+            return Some((content_type, body, origin));
+        }
+        let (content_type, body) = renderer::decode_data_url_bounded(url.as_str())?;
+        Some((content_type, body, None))
+    }
+
+    async fn commit_data_navigation(&mut self, url: NavigableUrl) -> bool {
+        let Some((content_type, body, blob_origin)) = self.decode_local_navigation(&url) else {
             self.navigation_failed = true;
             return false;
         };
@@ -1853,18 +1923,37 @@ impl Tab {
                 .unwrap_or_else(|| Site::opaque(self.id))
         };
         let previous_csp = self.tabs.main_csp(self.id);
-        self.tabs
-            .reset_main_sandbox(self.id, renderer::SandboxFlags::empty());
+        if let Err(error) = self
+            .tabs
+            .reset_main_sandbox(self.id, renderer::SandboxFlags::empty())
+        {
+            logging::debug!(target: "browser::tab", "sandbox reset skipped: {error}");
+            self.navigation_failed = true;
+            return false;
+        }
         self.sync_outgoing_name();
         let state = self.commit_state(&url);
         let commit = self.history_commit(&url, &state);
         let mut history = self.history.clone();
         if !history.commit(commit) {
-            self.tabs.reset_main_sandbox(self.id, previous_csp);
+            if let Err(error) = self.tabs.reset_main_sandbox(self.id, previous_csp) {
+                logging::debug!(target: "browser::tab", "sandbox restore skipped: {error}");
+            }
             self.navigation_failed = true;
             return false;
         }
-        let previous_names = self.begin_commit(&state);
+        let names = match self.tabs.commit_name(self.id, state.name.as_ref()) {
+            Ok(names) => names,
+            Err(error) => {
+                logging::error!(
+                    target: "browser::tab",
+                    "name commit failed for tab {}: {error}",
+                    self.id
+                );
+                self.navigation_failed = true;
+                return false;
+            }
+        };
         let previous_main = self.tabs.main_document(self.id);
         let mount = Mount {
             head: ResponseHead {
@@ -1878,9 +1967,13 @@ impl Tab {
             body,
         };
         if let Err(error) = self.mount(&site, &url, MainSpace::Inherit, mount).await {
-            self.abort_commit(previous_names);
-            self.tabs.restore_main_document(self.id, previous_main);
-            self.tabs.reset_main_sandbox(self.id, previous_csp);
+            drop(names);
+            if let Err(error) = self.tabs.restore_main_document(self.id, previous_main) {
+                logging::debug!(target: "browser::tab", "document restore skipped: {error}");
+            }
+            if let Err(error) = self.tabs.reset_main_sandbox(self.id, previous_csp) {
+                logging::debug!(target: "browser::tab", "sandbox restore skipped: {error}");
+            }
             logging::error!(
                 target: "browser::tab",
                 "data navigation mount failed for {}: {error}",
@@ -1889,8 +1982,13 @@ impl Tab {
             self.navigation_failed = true;
             return false;
         }
+        names.accept();
         self.history = history;
-        self.advance_document_url(url.into_url());
+        if let Err(error) = self.advance_document_url(url.into_url()) {
+            logging::debug!(target: "browser::tab", "document advance skipped: {error}");
+            self.navigation_failed = true;
+            return false;
+        }
         self.navigation_failed = false;
         let title = self.document_title().await;
         self.history.set_current_title(title);
@@ -1956,14 +2054,15 @@ impl Tab {
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#resetBCName
-    fn advance_document_url(&mut self, url: Url) {
+    fn advance_document_url(&mut self, url: Url) -> Result<(), TabError> {
         if url.scheme() != "about" {
             self.document_origin = url.origin();
         }
         self.tabs
-            .commit_main_document(self.id, &url, MainSpace::Inherit);
-        self.tabs.set_main_url(self.id, url.to_string());
+            .commit_main_document(self.id, &url, MainSpace::Inherit)?;
+        self.tabs.set_main_url(self.id, url.to_string())?;
         self.document_url = url;
+        Ok(())
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation
@@ -1986,8 +2085,14 @@ impl Tab {
             url: url.clone(),
             name: name.clone(),
         });
-        self.tabs.settle_document_name(self.id, outgoing_name, name);
-        self.advance_document_url(url.into_url());
+        if let Err(error) = self.tabs.settle_document_name(self.id, outgoing_name, name) {
+            logging::debug!(target: "browser::tab", "document name skipped: {error}");
+            return;
+        }
+        if let Err(error) = self.advance_document_url(url.into_url()) {
+            logging::debug!(target: "browser::tab", "document advance skipped: {error}");
+            return;
+        }
         self.document_loaded = false;
         self.navigation_failed = false;
         self.sync_histories().await;
@@ -2004,21 +2109,6 @@ impl Tab {
             },
             None => self.tab_state_at(url),
         }
-    }
-
-    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#resetBCName
-    fn begin_commit(&mut self, state: &renderer::TabState) -> CommitNames {
-        let installed = TabNames::from_name(state.name.as_ref());
-        let previous = self.tabs.install_commit(self.id, state.name.as_ref());
-        CommitNames {
-            previous,
-            installed,
-        }
-    }
-
-    fn abort_commit(&mut self, names: CommitNames) {
-        self.tabs
-            .restore_commit(self.id, names.previous, &names.installed);
     }
 
     async fn launch_navigation(&mut self) {
@@ -2056,9 +2146,12 @@ impl Tab {
         }
         let _ = self
             .events
-            .notify(TabEvent::NavigationRequested {
-                url: url.to_string(),
-            })
+            .notify(
+                TabEvent::NavigationRequested {
+                    url: url.to_string(),
+                },
+                Queue::Data,
+            )
             .await;
     }
 
@@ -2199,13 +2292,19 @@ impl Tab {
         // https://w3c.github.io/webappsec-csp/#sandbox
         let csp = outcome.head.source.policy().sandbox;
         let previous_csp = self.tabs.main_csp(self.id);
-        self.tabs.reset_main_sandbox(self.id, csp);
+        if let Err(error) = self.tabs.reset_main_sandbox(self.id, csp) {
+            logging::debug!(target: "browser::tab", "sandbox reset skipped: {error}");
+            self.navigation_failed = true;
+            return None;
+        }
         self.sync_outgoing_name();
         let state = self.commit_state(&final_url);
         let commit = self.history_commit(&navigable, &state);
         let mut history = self.history.clone();
         if !history.commit(commit) {
-            self.tabs.reset_main_sandbox(self.id, previous_csp);
+            if let Err(error) = self.tabs.reset_main_sandbox(self.id, previous_csp) {
+                logging::debug!(target: "browser::tab", "sandbox restore skipped: {error}");
+            }
             logging::error!(
                 target: "browser::tab",
                 "navigation rejected by history for {}",
@@ -2221,7 +2320,18 @@ impl Tab {
             bindings: self.bindings.clone(),
             ..outcome.head
         };
-        let previous_names = self.begin_commit(&state);
+        let names = match self.tabs.commit_name(self.id, state.name.as_ref()) {
+            Ok(names) => names,
+            Err(error) => {
+                logging::error!(
+                    target: "browser::tab",
+                    "name commit failed for tab {}: {error}",
+                    self.id
+                );
+                self.navigation_failed = true;
+                return None;
+            }
+        };
         let previous_main = self.tabs.main_document(self.id);
         let body = match self
             .mount_stream(
@@ -2239,9 +2349,13 @@ impl Tab {
         {
             Ok(body) => body,
             Err(error) => {
-                self.abort_commit(previous_names);
-                self.tabs.restore_main_document(self.id, previous_main);
-                self.tabs.reset_main_sandbox(self.id, previous_csp);
+                drop(names);
+                if let Err(error) = self.tabs.restore_main_document(self.id, previous_main) {
+                    logging::debug!(target: "browser::tab", "document restore skipped: {error}");
+                }
+                if let Err(error) = self.tabs.reset_main_sandbox(self.id, previous_csp) {
+                    logging::debug!(target: "browser::tab", "sandbox restore skipped: {error}");
+                }
                 logging::error!(
                     target: "browser::tab",
                     "navigation mount failed for {}: {error}",
@@ -2251,8 +2365,13 @@ impl Tab {
                 return None;
             }
         };
+        names.accept();
         self.history = history;
-        self.advance_document_url(final_url);
+        if let Err(error) = self.advance_document_url(final_url) {
+            logging::debug!(target: "browser::tab", "document advance skipped: {error}");
+            self.navigation_failed = true;
+            return None;
+        }
         let title = self.document_title().await;
         self.history.set_current_title(title);
         Some(body)
@@ -2486,8 +2605,13 @@ impl Tab {
         if frame != FrameId::MAIN {
             // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation
             let url_str = navigable.to_string();
-            self.tabs
-                .set_child_frame_url(self.id, frame, url_str.clone());
+            if let Err(error) = self
+                .tabs
+                .set_child_frame_url(self.id, frame, url_str.clone())
+            {
+                logging::debug!(target: "browser::tab", "child frame url skipped: {error}");
+                return;
+            }
             self.history.commit_url(frame, navigable);
             self.sync_histories().await;
             let parent = self
@@ -2551,8 +2675,13 @@ impl Tab {
 
     // https://w3c.github.io/webdriver-bidi/#event-browsingContext-contextDestroyed
     async fn handle_frame_removed(&mut self, frame: FrameId) {
-        let Some(mut detached) = self.tabs.take_detached_frame(self.id, frame) else {
-            return;
+        let mut detached = match self.tabs.take_detached_frame(self.id, frame) {
+            Ok(Some(detached)) => detached,
+            Ok(None) => return,
+            Err(error) => {
+                logging::debug!(target: "browser::tab", "detached frame skipped: {error}");
+                return;
+            }
         };
         let root = detached.remove(0);
         let parent = root.parent.unwrap_or(FrameId::MAIN);
@@ -2577,8 +2706,13 @@ impl Tab {
             .and_then(|url| NavigableUrl::from_url(url).ok())
             .unwrap_or_else(NavigableUrl::about_blank);
         let url_str = parsed.to_string();
-        self.tabs
-            .set_child_frame_url(self.id, frame, url_str.clone());
+        if let Err(error) = self
+            .tabs
+            .set_child_frame_url(self.id, frame, url_str.clone())
+        {
+            logging::debug!(target: "browser::tab", "child frame url skipped: {error}");
+            return;
+        }
         self.history.add_frame(frame, parsed, entry, None);
         self.sync_histories().await;
         let parent = self
@@ -2622,11 +2756,17 @@ impl Tab {
         })
         .await;
         if frame == FrameId::MAIN {
-            self.tabs.set_main_url(self.id, url.to_string());
+            if let Err(error) = self.tabs.set_main_url(self.id, url.to_string()) {
+                logging::debug!(target: "browser::tab", "main url skipped: {error}");
+                return;
+            }
             self.document_url = url.clone();
-        } else {
-            self.tabs
-                .set_child_frame_url(self.id, frame, url.to_string());
+        } else if let Err(error) = self
+            .tabs
+            .set_child_frame_url(self.id, frame, url.to_string())
+        {
+            logging::debug!(target: "browser::tab", "child frame url skipped: {error}");
+            return;
         }
         self.record_event(TabEvent::SameDocumentNavigation {
             frame,
@@ -2760,7 +2900,7 @@ impl Tab {
                 if matches!(result, Ok(Reply::Unit(Ok(()))))
                     && self.history.traverse_same_document(entry)
                 {
-                    self.tabs.set_main_url(self.id, url.to_string());
+                    self.tabs.set_main_url(self.id, url.to_string())?;
                     self.document_url = url.as_url().clone();
                     self.record_event(TabEvent::SameDocumentNavigation {
                         frame: FrameId::MAIN,
@@ -2866,7 +3006,7 @@ impl Tab {
     }
 
     async fn record_event(&self, event: TabEvent) {
-        let _result = self.events.notify(event).await;
+        let _result = self.events.notify(event, Queue::Data).await;
     }
 
     fn waiting_for_load(&self) -> bool {
@@ -3091,7 +3231,7 @@ async fn handle_command(
         drain_renderer_events(tab, server, waiters).await;
     }
     if !matches!(outcome, TabOutcome::Retained) {
-        let _ack = server.reply(id, ()).await;
+        let _ack = server.reply(id, (), Queue::Data).await;
     }
     matches!(outcome, TabOutcome::Shutdown)
 }
@@ -3110,7 +3250,7 @@ impl Command {
             Command::Goto { reply, .. } => reply.is_closed(),
             Command::AdoptRenderer { reply, .. } => reply.is_closed(),
             Command::Execute { reply, .. } => reply.is_closed(),
-            Command::Evaluate(evaluate) => evaluate.reply.is_closed(),
+            Command::Evaluate(evaluate) => evaluate.abandoned(),
             Command::AddInitScript { reply, .. } | Command::DocumentGeneration { reply, .. } => {
                 reply.is_closed()
             }
@@ -3209,10 +3349,10 @@ impl Command {
             Command::Inspect(inspect) => inspect.serve(tab).await,
             Command::AdoptRenderer {
                 assignment,
-                navigates,
+                adoption,
                 reply,
             } => {
-                answer(reply, Ok(tab.adopt_renderer(assignment, navigates)));
+                answer(reply, Ok(tab.adopt_renderer(assignment, adoption)));
             }
             Command::Shutdown { reply } => {
                 tab.stop_renderer();
@@ -3225,15 +3365,6 @@ impl Command {
 }
 
 impl EmulationCommand {
-    fn abandoned(&self) -> bool {
-        match self {
-            Self::SetIdentity { reply, .. }
-            | Self::SetTimeZone { reply, .. }
-            | Self::SyncIdentity { reply }
-            | Self::SyncEmulation { reply } => reply.is_closed(),
-        }
-    }
-
     async fn serve(self, tab: &mut Tab) {
         match self {
             Self::SetIdentity { identity, reply } => {
@@ -3249,22 +3380,6 @@ impl EmulationCommand {
 }
 
 impl InspectionCommand {
-    fn abandoned(&self) -> bool {
-        match self {
-            Self::Reload { reply }
-            | Self::StopLoading { reply }
-            | Self::TraverseHistory { reply, .. } => reply.is_closed(),
-            Self::DocumentUrl { reply, .. } | Self::DocumentTitle { reply, .. } => {
-                reply.is_closed()
-            }
-            Self::DocumentOrigin { reply, .. } => reply.is_closed(),
-            Self::Frames { reply } => reply.is_closed(),
-            Self::Opener { reply } => reply.is_closed(),
-            Self::History { reply } => reply.is_closed(),
-            Self::LastNavigationFailed { reply } => reply.is_closed(),
-        }
-    }
-
     async fn serve(self, tab: &mut Tab) {
         match self {
             Self::DocumentUrl { frame, reply } => {
@@ -3342,12 +3457,6 @@ async fn execute_script(
     })
     .await
     .and_then(reply_value)
-}
-
-struct EvaluateCommand {
-    frame: FrameId,
-    source: String,
-    reply: ReplySender<String>,
 }
 
 impl EvaluateCommand {
@@ -3468,7 +3577,7 @@ async fn set_time_zone(
     tab: &mut Tab,
     time_zone: Option<renderer::TimeZone>,
 ) -> Result<(), TabError> {
-    tab.tabs.set_time_zone(tab.id, time_zone);
+    tab.tabs.set_time_zone(tab.id, time_zone)?;
     let time_zone = tab.time_zone();
     if let Some(pending) = tab.pending_mount.as_mut() {
         pending.mount.tab.time_zone.clone_from(&time_zone);
@@ -3651,7 +3760,7 @@ async fn fail_waiters(
                 .await;
         }
         let _result = waiter.reply.send(Err(error.clone()));
-        let _ack = server.reply(waiter.id, ()).await;
+        let _ack = server.reply(waiter.id, (), Queue::Data).await;
     }
 }
 
@@ -3673,7 +3782,7 @@ async fn resolve_frame_waiters(
         if navigated {
             cancel_renderer_waiter(tab, &waiter).await;
             let _result = waiter.reply.send(Ok(false));
-            let _ack = server.reply(waiter.id, ()).await;
+            let _ack = server.reply(waiter.id, (), Queue::Data).await;
         } else {
             pending.push(waiter);
         }
@@ -3699,7 +3808,7 @@ async fn resolve_waiters(tab: &mut Tab, server: &TabServer, waiters: &mut Vec<Wa
                 cancel_renderer_waiter(tab, &waiter).await;
             }
             let _result = waiter.reply.send(result);
-            let _ack = server.reply(waiter.id, ()).await;
+            let _ack = server.reply(waiter.id, (), Queue::Data).await;
         } else {
             pending.push(waiter);
         }
@@ -3716,7 +3825,7 @@ async fn settle_waiter(server: &TabServer, waiters: &mut Vec<Waiter>, renderer_i
     };
     let waiter = waiters.remove(index);
     let _result = waiter.reply.send(Ok(true));
-    let _ack = server.reply(waiter.id, ()).await;
+    let _ack = server.reply(waiter.id, (), Queue::Data).await;
 }
 
 async fn cancel_renderer_waiter(tab: &mut Tab, waiter: &Waiter) {
@@ -4022,42 +4131,55 @@ mod tests {
 
     // https://html.spec.whatwg.org/multipage/document-sequences.html#determining-the-origin
     // https://html.spec.whatwg.org/multipage/browsers.html#sandboxed-origin-browsing-context-flag
-    #[test]
-    fn a_sandboxed_blank_child_does_not_inherit_its_parent_origin() {
+    #[tokio::test]
+    async fn a_sandboxed_blank_child_does_not_inherit_its_parent_origin() {
         let tab = TabId::new(1);
         let tabs = TabRegistry::new();
+        tabs.add_fixture(tab);
         let sandboxed = FrameId::new(2);
         let sandboxed_real_url = FrameId::new(3);
         let inheriting = FrameId::new(4);
         let unsandboxed = FrameId::new(5);
-        assert!(tabs.register_frame(
-            tab,
-            sandboxed,
-            FrameId::MAIN,
-            FrameKind::Child,
-            SandboxFlags::parse(Some(""))
-        ));
-        assert!(tabs.register_frame(
-            tab,
-            sandboxed_real_url,
-            FrameId::MAIN,
-            FrameKind::Child,
-            SandboxFlags::parse(Some(""))
-        ));
-        assert!(tabs.register_frame(
-            tab,
-            inheriting,
-            FrameId::MAIN,
-            FrameKind::Child,
-            SandboxFlags::parse(Some("allow-same-origin"))
-        ));
-        assert!(tabs.register_frame(
-            tab,
-            unsandboxed,
-            FrameId::MAIN,
-            FrameKind::Child,
-            SandboxFlags::empty()
-        ));
+        assert!(
+            tabs.register_frame(
+                tab,
+                sandboxed,
+                FrameId::MAIN,
+                FrameKind::Child,
+                SandboxFlags::parse(Some(""))
+            )
+            .expect("a fixture tab registers frames")
+        );
+        assert!(
+            tabs.register_frame(
+                tab,
+                sandboxed_real_url,
+                FrameId::MAIN,
+                FrameKind::Child,
+                SandboxFlags::parse(Some(""))
+            )
+            .expect("a fixture tab registers frames")
+        );
+        assert!(
+            tabs.register_frame(
+                tab,
+                inheriting,
+                FrameId::MAIN,
+                FrameKind::Child,
+                SandboxFlags::parse(Some("allow-same-origin"))
+            )
+            .expect("a fixture tab registers frames")
+        );
+        assert!(
+            tabs.register_frame(
+                tab,
+                unsandboxed,
+                FrameId::MAIN,
+                FrameKind::Child,
+                SandboxFlags::empty()
+            )
+            .expect("a fixture tab registers frames")
+        );
         let mut history = SessionHistory::new(NavigableUrl::about_blank(), None);
         history.add_frame(
             sandboxed,
@@ -4115,10 +4237,11 @@ mod tests {
 
     // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-origin
     // https://html.spec.whatwg.org/multipage/browsers.html#popup-sandboxing-flag-set
-    #[test]
-    fn an_unmounted_popup_reports_its_document_origin() {
+    #[tokio::test]
+    async fn an_unmounted_popup_reports_its_document_origin() {
         let tab = TabId::new(1);
         let tabs = TabRegistry::new();
+        tabs.add_fixture(tab);
         let history = SessionHistory::new(NavigableUrl::about_blank(), None);
         let creator = Url::parse("https://creator.test/")
             .expect("creator url")
@@ -4132,7 +4255,8 @@ mod tests {
             Some("https://creator.test".to_owned()),
             "an unsandboxed popup's about:blank document keeps the creator's origin"
         );
-        tabs.set_sandbox(tab, SandboxFlags::parse(Some("allow-scripts")));
+        tabs.set_sandbox(tab, SandboxFlags::parse(Some("allow-scripts")))
+            .expect("a fixture tab accepts a sandbox");
         assert_eq!(
             origin(&tabs),
             Some("null".to_owned()),

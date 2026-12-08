@@ -188,10 +188,13 @@ impl ClientInner {
         lock(&self.pending).insert(id, callback);
         if self
             .from_renderer
-            .try_send(Frame::Call {
-                id,
-                body: BrowserCall { assignment, call },
-            })
+            .try_send(
+                Frame::Call {
+                    id,
+                    body: BrowserCall { assignment, call },
+                },
+                Queue::Data,
+            )
             .is_err()
         {
             if let Some(callback) = lock(&self.pending).remove(&id) {
@@ -291,8 +294,8 @@ impl Drive {
             Arc::clone(&client) as Arc<dyn HostClient>,
         )
         .with_turn_budget(turn_budget);
-        let mut out = |message| from_renderer.try_send(message).is_ok();
-        let _ready = from_renderer.try_send(Frame::Notify(RendererNotice::Ready));
+        let mut out = |message| from_renderer.try_send(message, Queue::Data).is_ok();
+        let _ready = from_renderer.try_send(Frame::Notify(RendererNotice::Ready), Queue::Data);
         // https://w3c.github.io/hr-time/#dfn-monotonic-clock
         let manual = client.clock().is_manual();
         loop {
@@ -422,7 +425,7 @@ mod tests {
     use crate::actor::{ExecuteScriptOptions, GotoOutcome, RunUntilJsTrueOptions, TabEvent};
     use crate::browser::{Browser, BrowserOptions};
     use crate::carrier::{RendererCarrier, RendererLink};
-    use crate::exchange::{Frame, RequestId};
+    use crate::exchange::{Frame, Queue, RequestId};
     use crate::link::RendererCallPolicy;
     use crate::network::TransportConfig;
     use crate::profile::{Profile, ProfilePersistence};
@@ -643,7 +646,7 @@ mod tests {
                     },
                 };
                 assert!(
-                    to_renderer.try_send(request).is_err(),
+                    to_renderer.try_send(request, Queue::Data).is_err(),
                     "a killed session cannot accept requests"
                 );
                 loop {
