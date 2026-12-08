@@ -192,11 +192,7 @@ jobs:
         env:
           SCCACHE_GHA_ENABLED: "true"
           RUSTC_WRAPPER: "sccache"
-        run: |
-          cargo test --workspace --exclude tinybrowser
-          cargo test -p tinybrowser --lib --bins
-          cargo test -p tinybrowser --doc
-          cargo test -p tinybrowser --test browser -- --test-threads=4
+        run: cargo test --workspace
 
   check-cross:
     name: cross-compile (wasm, android)
