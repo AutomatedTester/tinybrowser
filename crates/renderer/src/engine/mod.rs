@@ -4841,7 +4841,22 @@ mod messaging_tests {
                 "AbortSignal.timeout(100000).onabort = () => {};",
             ),
         ];
-        let module = "<script type=module>globalThis.ran = true;</script>";
+        let documents = [
+            (
+                "module script",
+                "<script type=module>globalThis.ran = true;</script>",
+            ),
+            (
+                "module parse error",
+                "<script type=module src=\"data:text/javascript,(\"></script>\
+                 <script type=module>globalThis.ran = true;</script>",
+            ),
+            (
+                "json module",
+                "<script type=module>import data from 'data:application/json,{}' with { type: 'json' }; \
+                 globalThis.ran = true;</script>",
+            ),
+        ];
         let mut leaked = Vec::new();
         for (name, source) in pages
             .iter()
@@ -4851,7 +4866,11 @@ mod messaging_tests {
                     format!("<!doctype html><script>{source} globalThis.ran = true;</script>"),
                 )
             })
-            .chain(std::iter::once(("module script", module.to_owned())))
+            .chain(
+                documents
+                    .iter()
+                    .map(|(name, source)| (*name, format!("<!doctype html>{source}"))),
+            )
         {
             let mut engine = engine();
             engine

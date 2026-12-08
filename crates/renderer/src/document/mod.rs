@@ -2538,6 +2538,13 @@ impl Document {
             world.borrow_mut().realm_context = None;
         }
         self.isolated_names.clear();
+        self.world
+            .borrow()
+            .doc
+            .borrow_mut()
+            .state
+            .module_map
+            .clear();
         self.world.borrow_mut().realm_context = None;
     }
 
