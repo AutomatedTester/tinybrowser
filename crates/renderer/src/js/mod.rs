@@ -1974,6 +1974,7 @@ impl JsRealm {
                 for name in ISOLATED_DEFERRED_GLOBALS {
                     let _ = globals.remove(*name);
                 }
+                let _shims = blob::DecompressionScope::enter();
                 fonts::install(&ctx)?;
                 intl::install(&ctx)?;
                 Self::install_crypto_host_functions(&ctx)
@@ -2036,6 +2037,7 @@ impl JsRealm {
     }
 
     fn install(&self) -> Result<(), JsError> {
+        let _shims = blob::DecompressionScope::enter();
         let world = self.world.clone();
         let isolated = world.borrow().is_isolated();
         let observations_pending = Rc::clone(&world.borrow().observations_pending);
@@ -2086,6 +2088,7 @@ impl JsRealm {
 
     // https://html.spec.whatwg.org/multipage/workers.html#the-workerglobalscope-common-interface
     fn install_worker(&self) -> Result<(), JsError> {
+        let _shims = blob::DecompressionScope::enter();
         let world = self.world.clone();
         bridge::prepare(&self.runtime, &world)?;
         self.context.with(|ctx| {
