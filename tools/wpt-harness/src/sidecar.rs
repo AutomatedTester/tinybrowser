@@ -143,7 +143,7 @@ fn read_response(stream: impl Read) -> Result<SidecarResponse, NetError> {
             content_length = value.trim().parse::<usize>().ok();
         }
         headers
-            .insert(&name, value.as_bytes().to_vec())
+            .append(&name, value.as_bytes().to_vec())
             .map_err(|_| transport("sidecar sent an invalid header"))?;
     }
     let body = if chunked {

@@ -1674,7 +1674,10 @@ impl World {
         init_scripts: Rc<RefCell<Vec<(u64, String)>>>,
         bindings: Rc<RefCell<Vec<String>>>,
     ) -> Self {
-        let secure_context = secure_context::is_secure_environment(&document_url, None);
+        let secure_context = secure_context::is_secure_environment(
+            &document_url,
+            secure_context::CreatorContext::None,
+        );
         let realm = runtime.registry.borrow_mut().allocate_realm();
         let origin = document_url.origin();
         let doc = Rc::new(RefCell::new(DocumentData {

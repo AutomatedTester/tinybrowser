@@ -418,17 +418,17 @@ impl Document {
         let violations = {
             let world = self.world.borrow();
             let doc = world.doc();
-            inputs.csp.check_request(
-                &inputs.initiator,
-                &doc.document_url,
-                &key.url,
-                inputs.destination_for(key.module_type),
-                Some(crate::csp::ScriptRequest {
+            inputs.csp.check_request(crate::csp::RequestCheck {
+                origin: &inputs.initiator,
+                document_url: &doc.document_url,
+                request_url: &key.url,
+                destination: inputs.destination_for(key.module_type),
+                script: Some(crate::csp::ScriptRequest {
                     nonce: &inputs.nonce,
                     parser_inserted: false,
                     integrity: "",
                 }),
-            )
+            })
         };
         if !violations.is_empty()
             && let Some(target) = element.or_else(|| self.document_node())

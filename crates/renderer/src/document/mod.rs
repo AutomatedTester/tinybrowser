@@ -3175,17 +3175,17 @@ impl Document {
                 (nonce, integrity)
             },
         );
-        doc.policy.csp.check_request(
-            &doc.origin,
-            &doc.document_url,
-            url,
-            crate::csp::Destination::Script,
-            Some(crate::csp::ScriptRequest {
+        doc.policy.csp.check_request(crate::csp::RequestCheck {
+            origin: &doc.origin,
+            document_url: &doc.document_url,
+            request_url: url,
+            destination: crate::csp::Destination::Script,
+            script: Some(crate::csp::ScriptRequest {
                 nonce: &nonce,
                 parser_inserted,
                 integrity: &integrity,
             }),
-        )
+        })
     }
 
     pub(crate) fn document_node(&self) -> Option<crate::dom::tree::NodeId> {
@@ -5077,9 +5077,13 @@ impl Document {
     ) -> Vec<crate::csp::Violation> {
         let world = self.world.borrow();
         let doc = world.doc();
-        doc.policy
-            .csp
-            .check_request(&doc.origin, &doc.document_url, url, destination, None)
+        doc.policy.csp.check_request(crate::csp::RequestCheck {
+            origin: &doc.origin,
+            document_url: &doc.document_url,
+            request_url: url,
+            destination,
+            script: None,
+        })
     }
 
     fn subresource_element(

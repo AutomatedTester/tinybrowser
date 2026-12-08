@@ -419,14 +419,18 @@ pub(crate) fn attach(client: &mut cdp::Client, target_id: &str) -> String {
 pub(crate) fn wait_for_load(client: &mut cdp::Client, session: &str, timeout: Duration) {
     let deadline = Instant::now() + timeout;
     loop {
-        let event = client
+        match client
             .read_event(Duration::from_millis(500))
-            .expect("read event");
-        if let Some(event) = event
-            && event["method"] == json!("Page.loadEventFired")
-            && event["sessionId"] == json!(session)
+            .expect("read event")
         {
-            return;
+            cdp::ClientEvent::Event(event)
+                if event["method"] == json!("Page.loadEventFired")
+                    && event["sessionId"] == json!(session) =>
+            {
+                return;
+            }
+            cdp::ClientEvent::Event(_) | cdp::ClientEvent::Idle => {}
+            cdp::ClientEvent::Closed => panic!("cdp connection closed before the load event"),
         }
         assert!(Instant::now() < deadline, "no load event for {session}");
     }

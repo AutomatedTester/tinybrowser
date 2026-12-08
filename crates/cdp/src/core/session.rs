@@ -60,7 +60,6 @@ pub struct Session {
     jobs: VecDeque<EventJob>,
     pending: Option<Box<PendingEvent>>,
     deferred: Vec<BoxFuture<'static, Value>>,
-    outbound: Vec<String>,
     phase: Phase,
     clock_origin: Instant,
     auto_attach: bool,
@@ -267,6 +266,13 @@ pub enum Flow {
     CloseBrowser,
 }
 
+#[derive(Debug)]
+#[must_use]
+pub struct SessionReply {
+    pub flow: Flow,
+    pub messages: Vec<String>,
+}
+
 enum Phase {
     Running,
     Finished,
@@ -389,7 +395,6 @@ impl Session {
             jobs: VecDeque::new(),
             pending: None,
             deferred: Vec::new(),
-            outbound: Vec::new(),
             phase: Phase::Running,
             clock_origin: Instant::now(),
             auto_attach: false,
@@ -423,7 +428,7 @@ impl Session {
         }
     }
 
-    pub async fn handle(&mut self, text: &str) -> Flow {
+    pub async fn handle(&mut self, text: &str) -> SessionReply {
         self.finish_pending().await;
         let outcome = self.dispatch_text(text).await;
         if !outcome.deferred {
@@ -432,16 +437,15 @@ impl Session {
             }
             self.events.push(outcome.reply);
         }
-        self.flush_events();
-        if outcome.close {
+        let flow = if outcome.close {
             Flow::CloseBrowser
         } else {
             Flow::Continue
+        };
+        SessionReply {
+            flow,
+            messages: self.flush_events(),
         }
-    }
-
-    pub fn take_outbound(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.outbound)
     }
 
     fn defer<F>(&mut self, future: F)
@@ -456,11 +460,11 @@ impl Session {
         matches!(self.phase, Phase::Finished)
     }
 
-    pub async fn wait(&mut self) {
+    pub async fn wait(&mut self) -> Vec<String> {
         loop {
-            self.flush_events();
-            if matches!(self.phase, Phase::Finished) || !self.outbound.is_empty() {
-                return;
+            let messages = self.flush_events();
+            if !messages.is_empty() || matches!(self.phase, Phase::Finished) {
+                return messages;
             }
             if self.pending.is_none()
                 && let Some(job) = self.jobs.pop_front()
@@ -637,10 +641,11 @@ impl Session {
         }
     }
 
-    fn flush_events(&mut self) {
-        for message in std::mem::take(&mut self.events) {
-            self.outbound.push(message.to_string());
-        }
+    fn flush_events(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.events)
+            .into_iter()
+            .map(|message| message.to_string())
+            .collect()
     }
 
     fn start_job(&mut self, job: EventJob) {
@@ -2189,9 +2194,9 @@ impl Session {
         match handler {
             BrowserHandler::GetVersion => Ok(json!({
                 "protocolVersion": "1.3",
-                "product": self.browser.identity().product.clone(),
+                "product": self.browser.identity().as_identity().product.clone(),
                 "revision": "0",
-                "userAgent": self.browser.identity().user_agent.as_str(),
+                "userAgent": self.browser.identity().user_agent().as_str(),
                 "jsVersion": "QuickJS",
             })),
             BrowserHandler::Close => {
@@ -3667,10 +3672,17 @@ mod tests {
         Session::new(browser.handle().clone(), None, Arc::new(NoFiles))
     }
 
-    fn reply(session: &mut Session) -> Value {
-        let outbound = session.take_outbound();
-        assert_eq!(outbound.len(), 1, "{outbound:?}");
-        serde_json::from_str(&outbound[0]).expect("json reply")
+    fn parsed(messages: Vec<String>) -> Vec<Value> {
+        messages
+            .into_iter()
+            .map(|text| serde_json::from_str(&text).expect("json message"))
+            .collect()
+    }
+
+    fn single(messages: Vec<String>) -> Value {
+        let mut parsed = parsed(messages);
+        assert_eq!(parsed.len(), 1, "{parsed:?}");
+        parsed.pop().expect("single message")
     }
 
     fn prompt_opened(handler: PromptBehavior, held: bool) -> PromptEvent {
@@ -3746,13 +3758,13 @@ mod tests {
         let (browser, data_home) = test_browser();
         let mut session = test_session(&browser);
 
-        let flow = session
+        let reply = session
             .handle(r#"{"id":7,"method":"Foo.bar","params":{}}"#)
             .await;
 
-        assert_eq!(flow, Flow::Continue);
+        assert_eq!(reply.flow, Flow::Continue);
         assert_eq!(
-            reply(&mut session),
+            single(reply.messages),
             json!({
                 "id": 7,
                 "error": {"code": -32601, "message": "'Foo.bar' wasn't found"},
@@ -3782,8 +3794,8 @@ mod tests {
             },
             "sessionId": session_id,
         });
-        session.handle(&default_media.to_string()).await;
-        assert_eq!(reply(&mut session)["result"], json!({}));
+        let reply = session.handle(&default_media.to_string()).await;
+        assert_eq!(single(reply.messages)["result"], json!({}));
 
         let print_media = json!({
             "id": 2,
@@ -3791,8 +3803,8 @@ mod tests {
             "params": {"media": "print"},
             "sessionId": session_id,
         });
-        session.handle(&print_media.to_string()).await;
-        assert_eq!(reply(&mut session)["error"]["code"], json!(-32601));
+        let reply = session.handle(&print_media.to_string()).await;
+        assert_eq!(single(reply.messages)["error"]["code"], json!(-32601));
 
         let cache_disabled = json!({
             "id": 3,
@@ -3800,8 +3812,8 @@ mod tests {
             "params": {"cacheDisabled": true},
             "sessionId": session_id,
         });
-        session.handle(&cache_disabled.to_string()).await;
-        assert_eq!(reply(&mut session)["result"], json!({}));
+        let reply = session.handle(&cache_disabled.to_string()).await;
+        assert_eq!(single(reply.messages)["result"], json!({}));
 
         let cache_enabled = json!({
             "id": 4,
@@ -3809,8 +3821,8 @@ mod tests {
             "params": {"cacheDisabled": false},
             "sessionId": session_id,
         });
-        session.handle(&cache_enabled.to_string()).await;
-        assert_eq!(reply(&mut session)["result"], json!({}));
+        let reply = session.handle(&cache_enabled.to_string()).await;
+        assert_eq!(single(reply.messages)["result"], json!({}));
 
         let clear_cache = json!({
             "id": 5,
@@ -3818,8 +3830,8 @@ mod tests {
             "params": {},
             "sessionId": session_id,
         });
-        session.handle(&clear_cache.to_string()).await;
-        assert_eq!(reply(&mut session)["result"], json!({}));
+        let reply = session.handle(&clear_cache.to_string()).await;
+        assert_eq!(single(reply.messages)["result"], json!({}));
 
         let get_properties = json!({
             "id": 6,
@@ -3827,8 +3839,8 @@ mod tests {
             "params": {"ownProperties": true},
             "sessionId": session_id,
         });
-        session.handle(&get_properties.to_string()).await;
-        let reply = reply(&mut session);
+        let reply = session.handle(&get_properties.to_string()).await;
+        let reply = single(reply.messages);
         assert_eq!(reply["error"]["code"], json!(-32602));
         assert!(
             reply["error"]["message"]
@@ -3846,12 +3858,12 @@ mod tests {
         let (browser, data_home) = test_browser();
         let mut session = test_session(&browser);
 
-        let flow = session
+        let reply = session
             .handle(r#"{"id":9,"method":"Browser.close","params":{}}"#)
             .await;
 
-        assert_eq!(flow, Flow::CloseBrowser);
-        assert_eq!(reply(&mut session), json!({"id": 9, "result": {}}));
+        assert_eq!(reply.flow, Flow::CloseBrowser);
+        assert_eq!(single(reply.messages), json!({"id": 9, "result": {}}));
         let _ = std::fs::remove_dir_all(data_home);
     }
 
@@ -3874,8 +3886,7 @@ mod tests {
             "params": {},
             "sessionId": session_id,
         });
-        session.handle(&enable.to_string()).await;
-        let _ = session.take_outbound();
+        drop(session.handle(&enable.to_string()).await);
 
         let key_down = json!({
             "id": 2,
@@ -3889,12 +3900,7 @@ mod tests {
             },
             "sessionId": session_id,
         });
-        session.handle(&key_down.to_string()).await;
-        let messages = session
-            .take_outbound()
-            .into_iter()
-            .map(|text| serde_json::from_str::<Value>(&text).expect("json"))
-            .collect::<Vec<_>>();
+        let messages = parsed(session.handle(&key_down.to_string()).await.messages);
         let console_index = messages
             .iter()
             .position(|msg| {
@@ -3917,23 +3923,12 @@ mod tests {
             "params": {"expression": "console.log('eval'); 42"},
             "sessionId": session_id,
         });
-        session.handle(&evaluate.to_string()).await;
-        let mut eval_messages = session
-            .take_outbound()
-            .into_iter()
-            .map(|text| serde_json::from_str::<Value>(&text).expect("json"))
-            .collect::<Vec<_>>();
+        let mut eval_messages = parsed(session.handle(&evaluate.to_string()).await.messages);
         while !eval_messages
             .iter()
             .any(|msg| msg.get("id") == Some(&json!(3)))
         {
-            session.wait().await;
-            eval_messages.extend(
-                session
-                    .take_outbound()
-                    .into_iter()
-                    .map(|text| serde_json::from_str::<Value>(&text).expect("json")),
-            );
+            eval_messages.extend(parsed(session.wait().await));
         }
         let eval_console_index = eval_messages
             .iter()

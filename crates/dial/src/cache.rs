@@ -139,19 +139,19 @@ impl Validators {
         if let Some(etag) = self.etag.as_deref().and_then(isomorphic_encode) {
             request
                 .headers
-                .insert("If-None-Match", etag)
+                .append("If-None-Match", etag)
                 .map_err(|_| DialFailure::Connect)?;
         }
         if let Some(modified) = self.last_modified.as_deref().and_then(isomorphic_encode) {
             request
                 .headers
-                .insert("If-Modified-Since", modified)
+                .append("If-Modified-Since", modified)
                 .map_err(|_| DialFailure::Connect)?;
         }
         if let Some(range) = self.range.as_deref() {
             request
                 .headers
-                .insert("Range", range.to_owned())
+                .append("Range", range.to_owned())
                 .map_err(|_| DialFailure::Connect)?;
         }
         Ok(())
@@ -1371,6 +1371,10 @@ mod tests {
 
         fn monotonic(&self) -> Instant {
             self.monotonic_base + Duration::from_secs(self.offset.load(Ordering::Relaxed))
+        }
+
+        fn is_manual(&self) -> bool {
+            true
         }
     }
 

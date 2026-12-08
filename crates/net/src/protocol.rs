@@ -124,7 +124,7 @@ impl HeaderMap {
     }
 
     // https://httpwg.org/specs/rfc9110.html#field.names
-    pub fn insert(&mut self, name: &str, value: impl Into<Vec<u8>>) -> Result<(), HeaderError> {
+    pub fn append(&mut self, name: &str, value: impl Into<Vec<u8>>) -> Result<(), HeaderError> {
         let name = HeaderName::from_bytes(name.as_bytes())
             .map_err(|_| HeaderError::InvalidName(name.into()))?;
         let value = value.into();
@@ -135,11 +135,13 @@ impl HeaderMap {
         Ok(())
     }
 
-    pub(crate) fn append(&mut self, name: HeaderName, value: HeaderValue) {
+    // https://fetch.spec.whatwg.org/#concept-header-list-append
+    pub(crate) fn append_header(&mut self, name: HeaderName, value: HeaderValue) {
         self.entries.push((name, value));
     }
 
-    pub(crate) fn set(&mut self, name: HeaderName, value: HeaderValue) {
+    // https://fetch.spec.whatwg.org/#concept-header-list-set
+    pub fn set(&mut self, name: HeaderName, value: HeaderValue) {
         let mut replacement = Some(value);
         self.entries.retain_mut(|(existing_name, existing_value)| {
             if existing_name != &name {
@@ -157,10 +159,6 @@ impl HeaderMap {
         if let Some(value) = replacement {
             self.entries.push((name, value));
         }
-    }
-
-    pub(crate) fn insert_wire(&mut self, name: HeaderName, value: HeaderValue) {
-        self.entries.push((name, value));
     }
 
     pub fn remove(&mut self, name: &str) {
@@ -327,11 +325,11 @@ mod tests {
     }
 
     #[test]
-    fn insert_appends_and_set_replaces_in_place() {
+    fn append_keeps_repeats_and_set_replaces_in_place() {
         let mut map = HeaderMap::new();
-        map.insert("x-one", "a").expect("valid field");
-        map.insert("X-Two", "b").expect("valid field");
-        map.insert("x-one", "c").expect("valid field");
+        map.append("x-one", "a").expect("valid field");
+        map.append("X-Two", "b").expect("valid field");
+        map.append("x-one", "c").expect("valid field");
         assert_eq!(
             map.iter().map(|(name, _)| name).collect::<Vec<_>>(),
             ["x-one", "x-two", "x-one"]
@@ -348,10 +346,10 @@ mod tests {
     }
 
     #[test]
-    fn insert_rejects_invalid_names_and_values() {
+    fn append_rejects_invalid_names_and_values() {
         let mut map = HeaderMap::new();
-        assert!(map.insert("bad name", "v").is_err());
-        assert!(map.insert("x", "bad\nvalue").is_err());
+        assert!(map.append("bad name", "v").is_err());
+        assert!(map.append("x", "bad\nvalue").is_err());
         assert!(map.is_empty());
     }
 
@@ -378,8 +376,8 @@ mod tests {
     #[test]
     fn joins_repeated_fields_before_splitting() {
         let mut map = HeaderMap::new();
-        map.insert("x-list", "a").expect("valid field");
-        map.insert("x-list", "b").expect("valid field");
+        map.append("x-list", "a").expect("valid field");
+        map.append("x-list", "b").expect("valid field");
         assert_eq!(
             super::get_decode_split(&map, "x-list"),
             Some(vec!["a".to_owned(), "b".to_owned()])

@@ -5,5 +5,5 @@ mod session;
 mod targets;
 
 pub use files::{FileReadError, FileReader};
-pub use session::{Flow, Session};
+pub use session::{Flow, Session, SessionReply};
 pub use targets::{TargetEntry, page_targets};

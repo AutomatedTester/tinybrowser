@@ -495,18 +495,20 @@ pub(crate) fn install_worker(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Resul
 // https://html.spec.whatwg.org/multipage/workers.html#worker-processing-model
 fn worker_script_blocked(creator: &World, worker: crate::worker::WorkerId, url: &url::Url) -> bool {
     let doc = creator.doc();
-    let violations = creator.effective_csp().check_request(
-        &doc.origin,
-        &doc.document_url,
-        url,
-        crate::csp::Destination::Worker,
-        // https://w3c.github.io/webappsec-csp/#script-src-strict-dynamic
-        Some(crate::csp::ScriptRequest {
-            nonce: "",
-            parser_inserted: false,
-            integrity: "",
-        }),
-    );
+    let violations = creator
+        .effective_csp()
+        .check_request(crate::csp::RequestCheck {
+            origin: &doc.origin,
+            document_url: &doc.document_url,
+            request_url: url,
+            destination: crate::csp::Destination::Worker,
+            // https://w3c.github.io/webappsec-csp/#script-src-strict-dynamic
+            script: Some(crate::csp::ScriptRequest {
+                nonce: "",
+                parser_inserted: false,
+                integrity: "",
+            }),
+        });
     drop(doc);
     if violations.is_empty() {
         return false;
@@ -1188,7 +1190,13 @@ fn max_touch_points(ctx: Ctx<'_>) -> f64 {
 
 // https://wicg.github.io/ua-client-hints/#http-ua-hints
 fn identity(ctx: Ctx<'_>) -> Result<Object<'_>> {
-    let identity = world(&ctx)?.borrow().runtime.identity.borrow().clone();
+    let identity = world(&ctx)?
+        .borrow()
+        .runtime
+        .identity
+        .borrow()
+        .as_identity()
+        .clone();
     let object = Object::new(ctx.clone())?;
     object.set("userAgent", identity.user_agent.as_str().to_owned())?;
     object.set("platform", identity.platform.clone())?;
@@ -1220,6 +1228,7 @@ fn languages(ctx: Ctx<'_>) -> Result<Vec<String>> {
         .runtime
         .identity
         .borrow()
+        .as_identity()
         .languages
         .clone())
 }
@@ -3212,7 +3221,10 @@ mod realm_tests {
         let realm = JsRealm::new(&shared.handle(), world, stop).expect("realm");
 
         policy.borrow().doc_mut().policy.csp =
-            crate::csp::List::from_headers(Some("script-src 'self'"), None);
+            crate::csp::List::from_headers(crate::csp::CspHeaders {
+                enforce: Some("script-src 'self'"),
+                report_only: None,
+            });
         let denied = realm
             .eval(
                 r#"
@@ -3243,7 +3255,10 @@ mod realm_tests {
         assert_eq!(spoofed, "EvalError,false");
 
         policy.borrow().doc_mut().policy.csp =
-            crate::csp::List::from_headers(Some("script-src 'self' 'unsafe-eval'"), None);
+            crate::csp::List::from_headers(crate::csp::CspHeaders {
+                enforce: Some("script-src 'self' 'unsafe-eval'"),
+                report_only: None,
+            });
         let allowed = realm
             .eval(r#"[eval("1 + 1"), Function("return 2")()].join(",");"#)
             .expect("eval");
@@ -4873,7 +4888,10 @@ mod realm_tests {
             JsRealm::new(&shared.handle(), Rc::clone(&isolated), stop).expect("isolated");
 
         main.borrow().doc_mut().policy.csp =
-            crate::csp::List::from_headers(Some("script-src 'self'"), None);
+            crate::csp::List::from_headers(crate::csp::CspHeaders {
+                enforce: Some("script-src 'self'"),
+                report_only: None,
+            });
         main.borrow().doc_mut().document_url =
             Url::parse("https://a.test/updated#hash").expect("url");
         assert_eq!(

@@ -5,6 +5,8 @@ use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::{FlushOutcome, SendOutcome};
+
 const QUEUE_CAPACITY: usize = 1024;
 pub(crate) const ROTATE_BYTES: u64 = 8 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(2);
@@ -38,26 +40,46 @@ impl FileSink {
         &self.path
     }
 
-    pub(crate) fn send(&self, line: String) {
-        let _ = self.tx.try_send(Message::Line(line));
+    pub(crate) fn send(&self, line: String) -> SendOutcome {
+        queue_line(&self.tx, line)
     }
 
-    pub(crate) fn flush(&self) -> bool {
-        let (ack_tx, ack_rx) = mpsc::channel();
-        let mut message = Message::Flush(ack_tx);
-        let deadline = Instant::now() + TIMEOUT;
-        loop {
-            match self.tx.try_send(message) {
-                Ok(()) => return ack_rx.recv_timeout(TIMEOUT).is_ok(),
-                Err(TrySendError::Full(returned)) => {
-                    if Instant::now() >= deadline {
-                        return false;
-                    }
-                    message = returned;
-                    thread::sleep(Duration::from_millis(1));
-                }
-                Err(TrySendError::Disconnected(_)) => return false,
+    pub(crate) fn flush(&self) -> FlushOutcome {
+        flush_sink(&self.tx)
+    }
+}
+
+fn queue_line(tx: &SyncSender<Message>, line: String) -> SendOutcome {
+    match tx.try_send(Message::Line(line)) {
+        Ok(()) => SendOutcome::Queued,
+        Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
+            crate::note_dropped_line();
+            SendOutcome::Dropped
+        }
+    }
+}
+
+fn flush_sink(tx: &SyncSender<Message>) -> FlushOutcome {
+    let (ack_tx, ack_rx) = mpsc::channel();
+    let mut message = Message::Flush(ack_tx);
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        match tx.try_send(message) {
+            Ok(()) => {
+                return match ack_rx.recv_timeout(TIMEOUT) {
+                    Ok(()) => FlushOutcome::Flushed,
+                    Err(mpsc::RecvTimeoutError::Timeout) => FlushOutcome::TimedOut,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => FlushOutcome::Disconnected,
+                };
             }
+            Err(TrySendError::Full(returned)) => {
+                if Instant::now() >= deadline {
+                    return FlushOutcome::TimedOut;
+                }
+                message = returned;
+                thread::sleep(Duration::from_millis(1));
+            }
+            Err(TrySendError::Disconnected(_)) => return FlushOutcome::Disconnected,
         }
     }
 }
@@ -184,9 +206,27 @@ mod tests {
         let sink = FileSink::new(path.clone()).expect("sink");
         sink.send(line("one"));
         sink.send(line("two"));
-        assert!(sink.flush());
+        assert_eq!(sink.flush(), FlushOutcome::Flushed);
         assert_eq!(fs::read_to_string(&path).expect("read"), "one\ntwo\n");
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn dropped_lines_are_counted() {
+        let before = crate::dropped_lines();
+        let (tx, rx) = mpsc::sync_channel(1);
+        assert_eq!(queue_line(&tx, line("buffered")), SendOutcome::Queued);
+        assert_eq!(queue_line(&tx, line("full")), SendOutcome::Dropped);
+        drop(rx);
+        assert_eq!(queue_line(&tx, line("disconnected")), SendOutcome::Dropped);
+        assert_eq!(crate::dropped_lines() - before, 2);
+    }
+
+    #[test]
+    fn flush_reports_a_disconnected_writer() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        drop(rx);
+        assert_eq!(flush_sink(&tx), FlushOutcome::Disconnected);
     }
 
     #[test]
@@ -255,7 +295,7 @@ mod tests {
         let (dir, path) = temp_path("permissions");
         let sink = FileSink::new(path.clone()).expect("sink");
         sink.send(line("one"));
-        assert!(sink.flush());
+        assert_eq!(sink.flush(), FlushOutcome::Flushed);
         let file_mode = fs::metadata(&path).expect("file").permissions().mode() & 0o777;
         let dir_mode = fs::metadata(&dir).expect("dir").permissions().mode() & 0o777;
         assert_eq!(file_mode, 0o600, "log file");

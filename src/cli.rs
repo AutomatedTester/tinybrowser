@@ -6,8 +6,8 @@ use std::path::PathBuf;
 
 use browser::{
     AgentOptions, IdentitySpec, InvalidCa, InvalidIdentity, InvalidProxy, InvalidResolveRule,
-    NativeOptions, Profile, ProfileError, Proxy, RendererSandbox, TrustedCa, UserAgent,
-    ValidIdentity,
+    NativeOptions, Profile, ProfileError, Proxy, ProxyConfig, RendererSandbox, TrustedCa,
+    UserAgent, ValidIdentity,
 };
 use logging::Level;
 
@@ -788,12 +788,12 @@ impl<I: Iterator<Item = OsString>> Scanner<I> {
             "proxy" => {
                 let raw = self.value("proxy", "<URI>", inline)?;
                 let proxy = raw.parse::<Proxy>()?;
-                if self.native.proxy.is_some() {
+                if !matches!(self.native.proxy, ProxyConfig::None) {
                     return Err(CliError::Repeated {
                         spelling: "--proxy <URI>",
                     });
                 }
-                self.native.proxy = Some(proxy);
+                self.native.proxy = ProxyConfig::All(proxy);
                 "proxy"
             }
             "identity" => {
@@ -1033,8 +1033,8 @@ mod tests {
         assert_eq!(from_start.network.identity, from_serve.network.identity);
         assert_eq!(from_start.native.resolve, from_serve.native.resolve);
         assert_eq!(
-            from_start.native.proxy.is_some(),
-            from_serve.native.proxy.is_some()
+            matches!(from_start.native.proxy, ProxyConfig::None),
+            matches!(from_serve.native.proxy, ProxyConfig::None)
         );
         assert_eq!(
             from_start.native.tls_cas.len(),
@@ -1077,8 +1077,15 @@ mod tests {
     #[test]
     fn identity_flag_selects_the_built_in_identity() {
         let chrome = network(&["daemon", "serve", "--identity", "chrome"]);
-        assert!(chrome.identity.user_agent.as_str().contains("Chrome/"));
-        assert_eq!(chrome.identity.vendor, "Google Inc.");
+        assert!(
+            chrome
+                .identity
+                .as_identity()
+                .user_agent
+                .as_str()
+                .contains("Chrome/")
+        );
+        assert_eq!(chrome.identity.as_identity().vendor, "Google Inc.");
 
         let tinybrowser = network(&["daemon", "serve", "--identity", "tinybrowser"]);
         assert_eq!(
@@ -1091,11 +1098,11 @@ mod tests {
     fn user_agent_flag_sets_a_custom_identity_even_when_it_names_chrome() {
         let custom = network(&["daemon", "serve", "--user-agent", "Mozilla/5.0 Chrome/1.0"]);
         assert_eq!(
-            custom.identity.user_agent.as_str(),
+            custom.identity.as_identity().user_agent.as_str(),
             "Mozilla/5.0 Chrome/1.0"
         );
         assert!(
-            custom.identity.brands.is_empty(),
+            custom.identity.as_identity().brands.is_empty(),
             "a custom string never selects the chrome preset"
         );
     }

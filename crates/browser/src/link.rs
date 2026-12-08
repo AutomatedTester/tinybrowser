@@ -850,11 +850,11 @@ fn main_frame_redirect_gate(
     Some(Arc::new(
         move |next: &Url, _redirects: u32, hop_status: u16| {
             if site.allows_url(next) {
-                return true;
+                return net::RedirectDecision::Follow;
             }
             *blocked.lock().unwrap_or_else(PoisonError::into_inner) =
                 Some((next.clone(), hop_status));
-            false
+            net::RedirectDecision::Block { url: next.clone() }
         },
     ))
 }
@@ -1304,7 +1304,7 @@ fn sync_window_open(
             #[cfg(target_family = "wasm")]
             {
                 let window =
-                    rt::local::block_on(open_browser_window(context, assignment, options))?;
+                    rt::local::block_on(open_browser_window(context, assignment, options)).ok()?;
                 Some(ServiceReply::OpenedWindow(window))
             }
             #[cfg(not(target_family = "wasm"))]
@@ -1782,13 +1782,12 @@ impl StorageRouter<'_> {
         content_type: String,
     ) -> Result<ServiceReply, RendererViolation> {
         let origin = self.authorize_blob_origin(origin)?;
-        let url = self.authority.partition.object_urls.create(
-            self.assignment,
-            scope,
-            origin,
-            contents,
-            content_type,
-        );
+        let url = self
+            .authority
+            .partition
+            .object_urls
+            .create(self.assignment, scope, origin, contents, content_type)
+            .ok();
         Ok(ServiceReply::BlobUrl(url))
     }
 
@@ -2909,16 +2908,19 @@ mod tests {
             .expect("a main-frame dial installs a redirect gate");
 
         assert!(
-            gate(
-                &Url::parse("https://public.example/next").expect("next URL"),
-                1,
-                302
+            matches!(
+                gate(
+                    &Url::parse("https://public.example/next").expect("next URL"),
+                    1,
+                    302
+                ),
+                net::RedirectDecision::Follow
             ),
             "a same-site redirect is followed inside the renderer"
         );
         let loopback = Url::parse("http://127.0.0.1:8080/secret").expect("loopback URL");
         assert!(
-            !gate(&loopback, 2, 302),
+            matches!(gate(&loopback, 2, 302), net::RedirectDecision::Block { .. }),
             "a cross-site redirect is refused before the dial"
         );
         assert_eq!(

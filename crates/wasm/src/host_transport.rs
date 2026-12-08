@@ -135,7 +135,7 @@ impl HostTransport {
                 let value = isomorphic_encode(&value)
                     .ok_or_else(|| NetError::Decode(format!("{name}: not isomorphic").into()))?;
                 mapped
-                    .insert(&name, value)
+                    .append(&name, value)
                     .map_err(|error| NetError::Decode(error.to_string().into()))?;
             }
             Ok(WireResponse {

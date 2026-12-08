@@ -32,7 +32,6 @@ const WEB_PREFIX: &str = "(function(){";
 const WEB_SUFFIX: &str = "})();";
 
 fn main() {
-    println!("cargo:rerun-if-env-changed=PROFILE");
     let mut contracts = generate_bindings();
     let root = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR is set"));
     let out = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR is set")).join("js_blobs");

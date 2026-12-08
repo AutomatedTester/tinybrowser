@@ -9,8 +9,8 @@ pub use dialer::{
     Admission, BodySink, BufferedOnly, DialOptions, Dialer, StreamInput, StreamStart, Unlimited,
 };
 
-fn document_url(origin: &url::Origin) -> Url {
-    net::origin_url(origin).unwrap_or_else(net::about_blank)
+fn document_url(origin: &url::Origin) -> Option<Url> {
+    net::origin_url(origin)
 }
 
 // https://w3c.github.io/webappsec-csp/#should-request-be-blocked-by-content-security-policy
@@ -20,61 +20,31 @@ pub fn watch_redirects(
     initiator: &url::Origin,
     outbound: &mut Request,
     redirect: Option<&net::RequestRedirectGate>,
-) -> Arc<Mutex<Option<Url>>> {
-    let blocked = Arc::new(Mutex::new(None));
+) {
     let csp = request.csp.clone();
     let redirect = redirect.cloned();
     if csp.is_none() && redirect.is_none() {
-        return blocked;
+        return;
     }
-    let document_url = document_url(initiator);
-    let csp_blocked = Arc::clone(&blocked);
+    let document_url = document_url(initiator).unwrap_or_else(net::about_blank);
     outbound.on_redirect = Some(Arc::new(move |next, redirects, hop_status| {
         if let Some(csp) = &csp
             && !csp.allows(&document_url, next, redirects)
         {
-            *csp_blocked
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(next.clone());
-            return false;
+            return net::RedirectDecision::Block { url: next.clone() };
         }
         match redirect.as_ref() {
             Some(gate) => Arc::as_ref(gate)(next, redirects, hop_status),
-            None => true,
+            None => net::RedirectDecision::Follow,
         }
     }));
-    blocked
-}
-
-// https://w3c.github.io/webappsec-csp/#report-violation
-#[must_use]
-pub fn refused_redirect(blocked: &Mutex<Option<Url>>) -> Option<DialOutcome> {
-    let url = blocked
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take()?;
-    Some(DialOutcome {
-        status: 0,
-        status_text: String::new(),
-        final_url: url,
-        final_method: net::Method::GET,
-        content_type: None,
-        headers: Vec::new(),
-        body: ResponseBody::Bytes(Vec::new()),
-        response_type: net::cors::ResponseType::Basic,
-        crossed_origin: false,
-        redirect_count: 0,
-        cookies_stored: false,
-        referrer: None,
-        address_space: net::AddressSpace::Public,
-    })
 }
 
 pub use cache::{CacheDecision, HttpCache, Validators};
 
 use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasher;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use net::{
@@ -266,7 +236,7 @@ pub fn outbound_request<S: BuildHasher>(
         {
             outbound
                 .headers
-                .insert("Content-Type", content_type)
+                .append("Content-Type", content_type)
                 .map_err(|_| DialFailure::Connect)?;
         }
     }
@@ -280,7 +250,7 @@ pub fn outbound_request<S: BuildHasher>(
         }
         outbound
             .headers
-            .insert(name, encoded)
+            .append(name, encoded)
             .map_err(|_| DialFailure::Connect)?;
     }
     // https://fetch.spec.whatwg.org/#http-network-or-cache-fetch
@@ -345,10 +315,9 @@ pub const PAGE_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 // https://fetch.spec.whatwg.org/#concept-request
 #[must_use]
 pub fn budget(request: &DialRequest) -> Duration {
-    if request.timeout_ms == 0 {
-        PAGE_FETCH_TIMEOUT
-    } else {
-        PAGE_FETCH_TIMEOUT.min(Duration::from_millis(request.timeout_ms))
+    match request.timeout {
+        net::RequestTimeout::PageDefault => PAGE_FETCH_TIMEOUT,
+        net::RequestTimeout::At(timeout) => PAGE_FETCH_TIMEOUT.min(timeout),
     }
 }
 
@@ -365,6 +334,7 @@ pub fn dial_failure(error: &net::NetError) -> DialFailure {
         }
         NetError::Transport(TransportError::Connect(_) | TransportError::Io(_))
         | NetError::RejectedRequest
+        | NetError::RedirectBlocked { .. }
         | NetError::Decode(_) => DialFailure::Connect,
     }
 }
@@ -476,7 +446,7 @@ pub fn sent_headers(request: &Request) -> Vec<(String, String)> {
 fn static_header(request: &mut Request, name: &str, value: &str) {
     request
         .headers
-        .insert(name, value)
+        .append(name, value)
         .unwrap_or_else(|_| panic!("{name}: {value:?} is not a header value"));
 }
 

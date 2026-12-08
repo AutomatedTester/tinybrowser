@@ -3,7 +3,6 @@ use std::fs;
 use std::path::PathBuf;
 
 fn main() {
-    println!("cargo:rerun-if-env-changed=PROFILE");
     let root = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR is set"));
     let source = root.join("src/public_suffix_list.dat");
     println!("cargo:rerun-if-changed={}", source.display());

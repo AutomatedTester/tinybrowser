@@ -568,8 +568,8 @@ impl BrowserContext {
         self.sessions.create(tab);
     }
 
-    pub(crate) fn copy_session(&self, source: TabId, target: TabId) {
-        self.sessions.copy(source, target);
+    pub(crate) fn copy_session(&self, source: TabId, target: TabId) -> bool {
+        self.sessions.copy(source, target)
     }
 
     pub(crate) fn close_tab(&self, tab: TabId) {

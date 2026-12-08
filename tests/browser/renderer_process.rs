@@ -185,12 +185,15 @@ fn aborted_tab_releases_its_assignment() {
         .expect("navigate");
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        let event = client
+        match client
             .read_event(Duration::from_millis(500))
             .expect("event read")
-            .expect("event");
-        if event["method"] == json!("Page.loadEventFired") {
-            break;
+        {
+            cdp::ClientEvent::Event(event) if event["method"] == json!("Page.loadEventFired") => {
+                break;
+            }
+            cdp::ClientEvent::Event(_) | cdp::ClientEvent::Idle => {}
+            cdp::ClientEvent::Closed => panic!("cdp connection closed before the page loaded"),
         }
         assert!(Instant::now() < deadline, "page did not load");
     }
@@ -635,12 +638,19 @@ fn same_site_assignments_share_only_after_the_process_budget() {
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut loaded = Vec::new();
     while loaded.len() < 2 {
-        let event = client
+        match client
             .read_event(Duration::from_millis(500))
             .expect("event read")
-            .expect("event");
-        if event["method"] == json!("Page.loadEventFired") {
-            loaded.push(event["sessionId"].as_str().expect("session").to_owned());
+        {
+            cdp::ClientEvent::Event(event) => {
+                if event["method"] == json!("Page.loadEventFired") {
+                    loaded.push(event["sessionId"].as_str().expect("session").to_owned());
+                }
+            }
+            cdp::ClientEvent::Idle => {}
+            cdp::ClientEvent::Closed => {
+                panic!("cdp connection closed before both assignments loaded");
+            }
         }
         assert!(Instant::now() < deadline, "both assignments did not load");
     }

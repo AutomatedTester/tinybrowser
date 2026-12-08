@@ -34,6 +34,9 @@ pub enum NetError {
     RejectedRequest,
     #[error("redirect cap exceeded")]
     RedirectLimit,
+    // https://w3c.github.io/webappsec-csp/#should-block-response
+    #[error("redirect to {url} blocked")]
+    RedirectBlocked { url: url::Url },
     #[error("content decoding failed: {0}")]
     Decode(Box<str>),
 }

@@ -499,7 +499,7 @@ impl GuestTab for Tab {
         runtime::drive_sync(self.handle.identity())
             .ok()
             .and_then(Result::ok)
-            .map_or_default(|identity| identity.user_agent.as_str().to_owned())
+            .map_or_default(|identity| identity.as_identity().user_agent.as_str().to_owned())
     }
 
     fn set_viewport(&self, width: u32, height: u32) -> Result<(), String> {

@@ -470,7 +470,7 @@ mod tests {
                 };
                 let mut headers = net::HeaderMap::new();
                 headers
-                    .insert("content-type", "text/html; charset=utf-8")
+                    .append("content-type", "text/html; charset=utf-8")
                     .expect("a valid content type");
                 Ok(net::WireResponse {
                     status: 200,

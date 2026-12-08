@@ -827,7 +827,7 @@ impl Transport for HttpEngine {
             let status = response.status().as_u16();
             let mut mapped = HeaderMap::new();
             for (name, value) in response.headers() {
-                mapped.insert_wire(name.clone(), value.clone());
+                mapped.append_header(name.clone(), value.clone());
             }
             let body = response.into_body().map_err(|error| {
                 NetError::Transport(TransportError::Io(std::io::Error::other(error)))

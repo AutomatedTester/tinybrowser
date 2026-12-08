@@ -614,14 +614,14 @@ pub(crate) fn preflight_headers(
     origin: &HeaderValue,
 ) -> HeaderMap {
     let mut headers = HeaderMap::new();
-    headers.append(header::ACCEPT, HeaderValue::from_static("*/*"));
-    headers.append(header::ORIGIN, origin.clone());
-    headers.append(
+    headers.append_header(header::ACCEPT, HeaderValue::from_static("*/*"));
+    headers.append_header(header::ORIGIN, origin.clone());
+    headers.append_header(
         header::ACCESS_CONTROL_REQUEST_METHOD,
         HeaderValue::from_str(method.as_str()).expect("a method is an HTTP token"),
     );
     if !unsafe_names.is_empty() {
-        headers.append(
+        headers.append_header(
             header::ACCESS_CONTROL_REQUEST_HEADERS,
             HeaderValue::from_str(&unsafe_names.join(",")).expect("a field name is an HTTP token"),
         );
@@ -737,7 +737,7 @@ mod tests {
     fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
         let mut map = HeaderMap::new();
         for (name, value) in pairs {
-            let _ = map.insert(name, value.as_bytes());
+            let _ = map.append(name, value.as_bytes());
         }
         map
     }

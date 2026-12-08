@@ -2089,13 +2089,13 @@ impl Engine {
             let world = document.world();
             let world = world.borrow();
             let doc = world.doc();
-            doc.policy.csp.check_request(
-                &doc.origin,
-                &doc.document_url,
-                url,
-                crate::csp::Destination::Frame,
-                None,
-            )
+            doc.policy.csp.check_request(crate::csp::RequestCheck {
+                origin: &doc.origin,
+                document_url: &doc.document_url,
+                request_url: url,
+                destination: crate::csp::Destination::Frame,
+                script: None,
+            })
         };
         if violations.is_empty() {
             return false;

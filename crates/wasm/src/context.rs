@@ -92,7 +92,7 @@ impl GuestContext for Context {
     fn user_agent(&self) -> String {
         self.browser.user_context_identity(&self.id).map_or_else(
             |_| String::new(),
-            |identity| identity.user_agent.as_str().to_owned(),
+            |identity| identity.as_identity().user_agent.as_str().to_owned(),
         )
     }
 

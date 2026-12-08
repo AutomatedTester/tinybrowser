@@ -7,10 +7,7 @@ use std::time::{Instant, SystemTime};
 pub trait ClockSource: Send + Sync {
     fn wall(&self) -> SystemTime;
     fn monotonic(&self) -> Instant;
-
-    fn is_manual(&self) -> bool {
-        false
-    }
+    fn is_manual(&self) -> bool;
 }
 
 impl<T: ClockSource + ?Sized> ClockSource for Arc<T> {
@@ -67,6 +64,10 @@ impl ClockSource for SystemClock {
 
     fn monotonic(&self) -> Instant {
         Instant::now()
+    }
+
+    fn is_manual(&self) -> bool {
+        false
     }
 }
 

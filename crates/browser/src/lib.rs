@@ -59,8 +59,8 @@ pub use net::{
 };
 #[cfg(not(target_family = "wasm"))]
 pub use net::{
-    InvalidCa, InvalidProxy, InvalidResolveRule, NativeOptions, Proxy, ProxyRules, ResolveRule,
-    SocksProxy, SocksVersion, TrustedCa,
+    InvalidCa, InvalidProxy, InvalidResolveRule, NativeOptions, Proxy, ProxyConfig, ProxyRules,
+    ResolveRule, SocksProxy, SocksVersion, TrustedCa,
 };
 pub use network::{TransportConfig, TransportFactory, mime_from_headers};
 pub use profile::{Profile, ProfileError, ProfileName, ProfilePersistence, default_data_home};

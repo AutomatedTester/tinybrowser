@@ -17,24 +17,25 @@ mod wildcard;
 pub mod wire_bytes;
 
 pub use client::{
-    Agent, AgentOptions, BasicCredentials, Body, RedirectGate as RequestRedirectGate, Request,
-    RequestOverrides, Response, redirect_to_bodyless_get,
+    Agent, AgentOptions, BasicCredentials, Body, RedirectDecision,
+    RedirectGate as RequestRedirectGate, Request, RequestOverrides, Response,
+    redirect_to_bodyless_get,
 };
 #[cfg(feature = "native")]
-pub use client::{NativeOptions, native_transport};
+pub use client::{NativeOptions, ProxyConfig, native_transport};
 pub use cookies::{
     Cookie, CookieDomain, CookieFilter, CookieJar, CookieKey, CookieOp, CookieState, DirectCookie,
     InitiatorKind, RetrievalKind, SameSite, SameSiteCookiePolicy, ScriptCookieWrite,
     ScriptLifetime, Site, is_public_suffix, origins_same_site, schemeful_same_site, site,
     site_for_origin, unix_millis,
 };
-pub use csp::{RedirectGate, integrity_verifies};
+pub use csp::{CspHeaders, RedirectGate, RequestCheck, integrity_verifies};
 pub use error::{NetError, TimeoutKind, TransportError};
 pub use fetch::{
     AddressSpace, BodyDelivery, CorsMode, CorsRequest, Destination, DialFailure, DialKind,
     DialOutcome, DialRequest, FrameId, MAX_RESPONSE_BODY_BYTES, Navigation, ReferrerRequest,
-    RequestCache, RequestPolicy, ResponseBody, SandboxFlag, SandboxFlags, SerializedOrigin,
-    StreamId, cross_origin_credentials,
+    RequestCache, RequestPolicy, RequestTimeout, ResponseBody, SandboxFlag, SandboxFlags,
+    SerializedOrigin, StreamId, cross_origin_credentials,
 };
 pub use identity::{
     Brand, ClientHints, Identity, IdentitySpec, InvalidIdentity, LanguageTag, UserAgent,

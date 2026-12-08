@@ -551,17 +551,17 @@ fn module_request_blocked(
     let violations = {
         let world = world_rc.borrow();
         let doc = world.doc();
-        csp.check_request(
+        csp.check_request(crate::csp::RequestCheck {
             origin,
-            &doc.document_url,
-            &url,
+            document_url: &doc.document_url,
+            request_url: &url,
             destination,
-            Some(crate::csp::ScriptRequest {
+            script: Some(crate::csp::ScriptRequest {
                 nonce,
                 parser_inserted: false,
                 integrity: "",
             }),
-        )
+        })
     };
     if violations.is_empty() {
         return Ok(());
@@ -1157,10 +1157,11 @@ fn record_worker_script_response(
     let mut csp = doc.policy.csp.clone();
     // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-csp-is-bypassed
     if !(doc.state.bypass_csp || bypassed) {
-        csp.append(crate::csp::List::from_headers(
-            net::combined_header_in(headers, "content-security-policy").as_deref(),
-            net::combined_header_in(headers, "content-security-policy-report-only").as_deref(),
-        ));
+        csp.append(crate::csp::List::from_headers(crate::csp::CspHeaders {
+            enforce: net::combined_header_in(headers, "content-security-policy").as_deref(),
+            report_only: net::combined_header_in(headers, "content-security-policy-report-only")
+                .as_deref(),
+        }));
     }
     doc.state.worker_module_csp = Some(csp);
 }

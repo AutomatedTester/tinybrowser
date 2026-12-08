@@ -122,7 +122,7 @@ struct AppState {
 
 fn version_json(state: &AppState) -> Value {
     json!({
-        "Browser": state.browser.identity().product,
+        "Browser": state.browser.identity().as_identity().product,
         "Protocol-Version": "1.3",
         "webSocketDebuggerUrl": format!("ws://{}/devtools/browser", state.bound),
     })
@@ -139,6 +139,13 @@ async fn list_json(state: &AppState) -> Value {
         }));
     }
     Value::Array(targets)
+}
+
+#[derive(Debug, PartialEq)]
+pub enum ClientEvent {
+    Event(Value),
+    Idle,
+    Closed,
 }
 
 pub struct Client {
@@ -195,9 +202,9 @@ impl Client {
         }
     }
 
-    pub fn read_event(&mut self, timeout: Duration) -> io::Result<Option<Value>> {
+    pub fn read_event(&mut self, timeout: Duration) -> io::Result<ClientEvent> {
         if let Some(event) = self.events.pop_front() {
-            return Ok(Some(event));
+            return Ok(ClientEvent::Event(event));
         }
         self.socket.get_mut().set_read_timeout(Some(timeout))?;
         let result = loop {
@@ -208,7 +215,7 @@ impl Client {
                         Err(error) => break Err(error),
                     };
                     if parsed.get("method").is_some() {
-                        break Ok(Some(parsed));
+                        break Ok(ClientEvent::Event(parsed));
                     }
                 }
                 Ok(Message::Ping(payload)) => {
@@ -216,14 +223,20 @@ impl Client {
                         break Err(error);
                     }
                 }
-                Ok(Message::Close(_)) => break Ok(None),
+                Ok(Message::Close(_))
+                | Err(
+                    tungstenite::Error::ConnectionClosed
+                    | tungstenite::Error::Protocol(
+                        tungstenite::error::ProtocolError::ResetWithoutClosingHandshake,
+                    ),
+                ) => break Ok(ClientEvent::Closed),
                 Err(tungstenite::Error::Io(error))
                     if matches!(
                         error.kind(),
                         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                     ) =>
                 {
-                    break Ok(None);
+                    break Ok(ClientEvent::Idle);
                 }
                 Err(error) => break Err(ws_io(error)),
                 Ok(_) => {}
@@ -261,47 +274,52 @@ fn connect_ws(addr: SocketAddr, path: &str) -> io::Result<Client> {
     })
 }
 
+enum Wake {
+    Stop,
+    Session(Vec<String>),
+    Socket(Option<Result<WsMessage, WsError>>),
+}
+
 async fn run_socket(mut socket: WebSocket, state: AppState, tab: Option<TabHandle>) {
     let mut session = Session::new(state.browser.clone(), tab, Arc::new(HostFiles));
     loop {
         if session.is_done() {
             break;
         }
-        let incoming = tokio::select! {
+        let wake = tokio::select! {
             biased;
-            () = state.stop.wait() => break,
-            () = session.wait() => None,
-            incoming = socket.next() => Some(incoming),
+            () = state.stop.wait() => Wake::Stop,
+            messages = session.wait() => Wake::Session(messages),
+            incoming = socket.next() => Wake::Socket(incoming),
         };
-        let Some(incoming) = incoming else {
-            if send_outbound(&mut socket, &mut session).await.is_err() {
-                break;
-            }
-            continue;
-        };
-        match incoming {
-            Some(Ok(WsMessage::Text(text))) => {
-                let flow = session.handle(text.as_str()).await;
-                if send_outbound(&mut socket, &mut session).await.is_err() {
+        match wake {
+            Wake::Stop | Wake::Socket(None | Some(Ok(WsMessage::Close(_)) | Err(_))) => break,
+            Wake::Session(messages) => {
+                if send_messages(&mut socket, messages).await.is_err() {
                     break;
                 }
-                if flow == Flow::CloseBrowser {
+            }
+            Wake::Socket(Some(Ok(WsMessage::Text(text)))) => {
+                let reply = session.handle(text.as_str()).await;
+                if send_messages(&mut socket, reply.messages).await.is_err() {
+                    break;
+                }
+                if reply.flow == Flow::CloseBrowser {
                     state.stop.request();
                     break;
                 }
             }
-            Some(Ok(WsMessage::Ping(payload))) => {
+            Wake::Socket(Some(Ok(WsMessage::Ping(payload)))) => {
                 let _result = socket.send(WsMessage::Pong(payload)).await;
             }
-            None | Some(Ok(WsMessage::Close(_)) | Err(_)) => break,
-            Some(Ok(_)) => {}
+            Wake::Socket(Some(Ok(_))) => {}
         }
     }
     let _result = socket.send(WsMessage::Close(None)).await;
 }
 
-async fn send_outbound(socket: &mut WebSocket, session: &mut Session) -> Result<(), WsError> {
-    for message in session.take_outbound() {
+async fn send_messages(socket: &mut WebSocket, messages: Vec<String>) -> Result<(), WsError> {
+    for message in messages {
         socket.send(WsMessage::text(message)).await?;
     }
     Ok(())

@@ -198,7 +198,7 @@ impl TransportConfig {
                     native.accept_invalid_certs = accept;
                 }
                 if let Some(proxy) = proxy {
-                    native.proxy_rules = Some(Box::new(proxy));
+                    native.proxy = net::ProxyConfig::Rules(Box::new(proxy));
                 }
                 Self::Native(native)
             }
@@ -617,7 +617,7 @@ impl TabNetworkHandle {
         request.owner = self.tab_id().map(TabId::get);
         if let Some(headers) = prepared.headers {
             for (name, value) in headers {
-                let _ = request.headers.insert(&name, value);
+                let _ = request.headers.append(&name, value);
             }
         }
         if let Some(body) = prepared.body {

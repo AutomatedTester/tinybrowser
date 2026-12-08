@@ -7,6 +7,7 @@ use std::io::{self, Write as _};
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -62,6 +63,20 @@ impl fmt::Display for ParseLevelError {
 }
 
 impl std::error::Error for ParseLevelError {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SendOutcome {
+    Queued,
+    Dropped,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlushOutcome {
+    NoSink,
+    Flushed,
+    TimedOut,
+    Disconnected,
+}
 
 #[derive(Debug)]
 pub enum InstallError {
@@ -147,8 +162,10 @@ impl Logger {
         }
     }
 
-    fn flush(&self) -> bool {
-        self.file.as_ref().is_none_or(file::FileSink::flush)
+    fn flush(&self) -> FlushOutcome {
+        self.file
+            .as_ref()
+            .map_or(FlushOutcome::NoSink, file::FileSink::flush)
     }
 }
 
@@ -160,6 +177,7 @@ fn write_console(line: &str) {
 
 static LOGGER: OnceLock<Logger> = OnceLock::new();
 static INSTALL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static DROPPED_LINES: AtomicU64 = AtomicU64::new(0);
 
 #[must_use]
 pub fn enabled(level: Level) -> bool {
@@ -167,8 +185,17 @@ pub fn enabled(level: Level) -> bool {
 }
 
 #[must_use]
-pub fn level() -> Level {
-    LOGGER.get().map_or(Level::Info, |logger| logger.level)
+pub fn level() -> Option<Level> {
+    LOGGER.get().map(|logger| logger.level)
+}
+
+#[must_use]
+pub fn dropped_lines() -> u64 {
+    DROPPED_LINES.load(Ordering::Relaxed)
+}
+
+pub(crate) fn note_dropped_line() {
+    DROPPED_LINES.fetch_add(1, Ordering::Relaxed);
 }
 
 pub fn log(level: Level, target: &str, args: fmt::Arguments<'_>) {
@@ -184,8 +211,8 @@ pub fn log_forwarded(line: &str) {
 }
 
 #[must_use]
-pub fn flush() -> bool {
-    LOGGER.get().is_none_or(Logger::flush)
+pub fn flush() -> FlushOutcome {
+    LOGGER.get().map_or(FlushOutcome::NoSink, Logger::flush)
 }
 
 #[macro_export]
@@ -308,13 +335,25 @@ mod tests {
         let logger = Logger::new(Level::Info, Some(path.clone()), || SystemTime::UNIX_EPOCH)
             .expect("logger");
         logger.log(Level::Info, "test", format_args!("stamped"));
-        assert!(logger.flush());
+        assert_eq!(logger.flush(), FlushOutcome::Flushed);
         let contents = std::fs::read_to_string(&path).expect("read");
         assert!(
             contents.contains("1970-01-01T00:00:00.000Z INFO test stamped"),
             "{contents}"
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_uninstalled_logger_reports_no_level_and_no_sink() {
+        assert_eq!(level(), None);
+        assert_eq!(flush(), FlushOutcome::NoSink);
+    }
+
+    #[test]
+    fn a_fileless_logger_flushes_as_no_sink() {
+        let logger = Logger::new(Level::Info, None, SystemTime::now).expect("logger");
+        assert_eq!(logger.flush(), FlushOutcome::NoSink);
     }
 
     #[test]

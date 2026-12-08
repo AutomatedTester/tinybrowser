@@ -178,6 +178,23 @@ impl fmt::Display for Elapsed {
 
 impl Error for Elapsed {}
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockOnError {
+    NoProgress,
+    RoundsExhausted,
+}
+
+impl fmt::Display for BlockOnError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoProgress => formatter.write_str("no task made progress"),
+            Self::RoundsExhausted => formatter.write_str("poll rounds exhausted"),
+        }
+    }
+}
+
+impl Error for BlockOnError {}
+
 pub struct Sleep {
     deadline: Instant,
     executor: Weak<Mutex<Executor>>,
@@ -351,20 +368,19 @@ pub fn run_ready(budget: Duration) -> bool {
     }
 }
 
-#[must_use]
-pub fn block_on<F: Future>(future: F) -> Option<F::Output> {
+pub fn block_on<F: Future>(future: F) -> Result<F::Output, BlockOnError> {
     const MAX_ROUNDS: usize = 1024;
     let mut future = std::pin::pin!(future);
     let mut context = Context::from_waker(Waker::noop());
     for _ in 0..MAX_ROUNDS {
         if let Poll::Ready(output) = future.as_mut().poll(&mut context) {
-            return Some(output);
+            return Ok(output);
         }
         if !run_ready(Duration::from_millis(5)) {
-            return None;
+            return Err(BlockOnError::NoProgress);
         }
     }
-    None
+    Err(BlockOnError::RoundsExhausted)
 }
 
 #[must_use]
@@ -630,7 +646,16 @@ mod tests {
                 Poll::Pending
             }
         }));
-        assert_eq!(value, Some(7));
+        assert_eq!(value, Ok(7));
+    }
+
+    #[test]
+    fn block_on_reports_no_progress_for_a_stalled_future() {
+        reset();
+        assert_eq!(
+            super::block_on(std::future::pending::<()>()),
+            Err(super::BlockOnError::NoProgress)
+        );
     }
 
     #[test]

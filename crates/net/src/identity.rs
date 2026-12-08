@@ -272,12 +272,14 @@ impl ValidIdentity {
     pub fn accept_language(&self) -> &HeaderValue {
         &self.accept_language
     }
-}
 
-impl std::ops::Deref for ValidIdentity {
-    type Target = Identity;
+    #[must_use]
+    pub fn user_agent(&self) -> &UserAgent {
+        &self.identity.user_agent
+    }
 
-    fn deref(&self) -> &Identity {
+    #[must_use]
+    pub fn as_identity(&self) -> &Identity {
         &self.identity
     }
 }
@@ -411,12 +413,12 @@ impl ClientHints {
         let Some(ua) = &self.ua else {
             return;
         };
-        headers.insert_wire(HeaderName::from_static("sec-ch-ua"), ua.clone());
-        headers.insert_wire(
+        headers.append_header(HeaderName::from_static("sec-ch-ua"), ua.clone());
+        headers.append_header(
             HeaderName::from_static("sec-ch-ua-mobile"),
             self.mobile.clone(),
         );
-        headers.insert_wire(
+        headers.append_header(
             HeaderName::from_static("sec-ch-ua-platform"),
             self.platform.clone(),
         );
@@ -478,10 +480,10 @@ mod tests {
             ValidIdentity::default()
         );
         let chrome = ValidIdentity::try_from(IdentitySpec::Chrome).expect("chrome preset");
-        assert!(chrome.user_agent.as_str().contains("Chrome/152.0.0.0"));
-        assert_eq!(chrome.vendor, "Google Inc.");
+        assert!(chrome.user_agent().as_str().contains("Chrome/152.0.0.0"));
+        assert_eq!(chrome.as_identity().vendor, "Google Inc.");
         assert_eq!(
-            chrome.sec_ch_ua(),
+            chrome.as_identity().sec_ch_ua(),
             r#""Not_A Brand";v="99", "Chromium";v="152", "Google Chrome";v="152""#
         );
 
@@ -489,9 +491,9 @@ mod tests {
             UserAgent::parse("my-agent/1.0").expect("custom user agent"),
         ))
         .expect("custom identity");
-        assert_eq!(custom.user_agent.as_str(), "my-agent/1.0");
-        assert_eq!(custom.brands, [] as [Brand; 0]);
-        assert_eq!(custom.vendor, "");
+        assert_eq!(custom.user_agent().as_str(), "my-agent/1.0");
+        assert_eq!(custom.as_identity().brands, [] as [Brand; 0]);
+        assert_eq!(custom.as_identity().vendor, "");
         let mut headers = crate::HeaderMap::new();
         custom
             .hints()
@@ -502,14 +504,14 @@ mod tests {
             UserAgent::parse("Mozilla/5.0 Chrome/1.0").expect("custom user agent"),
         ))
         .expect("custom identity");
-        assert_eq!(literal.user_agent.as_str(), "Mozilla/5.0 Chrome/1.0");
+        assert_eq!(literal.user_agent().as_str(), "Mozilla/5.0 Chrome/1.0");
         assert_eq!(
-            literal.brands,
+            literal.as_identity().brands,
             [] as [Brand; 0],
             "a custom string never selects the chrome preset"
         );
         assert_eq!(
-            literal.full_version_list,
+            literal.as_identity().full_version_list,
             [] as [Brand; 0],
             "a custom string never selects the chrome preset"
         );
@@ -537,7 +539,7 @@ mod tests {
         hints.write(&mut secure, &url("https://example.test/"));
         assert_eq!(
             secure.get("sec-ch-ua"),
-            Some(identity.sec_ch_ua().as_bytes()),
+            Some(identity.as_identity().sec_ch_ua().as_bytes()),
             "the brands reach an https request"
         );
         assert_eq!(secure.get("sec-ch-ua-mobile"), Some(b"?0".as_slice()));

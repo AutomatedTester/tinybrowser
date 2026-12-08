@@ -290,7 +290,10 @@ fn renderer_command(sandbox: RendererSandbox) -> io::Result<Command> {
     }
     command
         .env_clear()
-        .env("TINYBROWSER_LOG", logging::level().as_str())
+        .env(
+            "TINYBROWSER_LOG",
+            logging::level().unwrap_or(logging::Level::Info).as_str(),
+        )
         .stderr(Stdio::piped());
     #[cfg(unix)]
     command.process_group(0);

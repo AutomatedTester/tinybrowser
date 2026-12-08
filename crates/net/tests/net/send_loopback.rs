@@ -319,10 +319,10 @@ async fn request_shaping_custom_method_fragments_and_rejections_are_wire_visible
         &NativeOptions::default(),
     );
     let mut request = loopback_request(Method::POST, server.url("/shape#fragment"));
-    request.headers.insert("X-Custom", "alpha").expect("header");
+    request.headers.append("X-Custom", "alpha").expect("header");
     request
         .headers
-        .insert("User-Agent", "request/wins")
+        .append("User-Agent", "request/wins")
         .expect("header");
     request.body = Some(b"name=value".to_vec());
     agent.send(request).await.expect("shaped request");
@@ -340,7 +340,7 @@ async fn request_shaping_custom_method_fragments_and_rejections_are_wire_visible
             .expect("response");
     });
     let mut request = loopback_request(Method::GET, server.url("/invalid"));
-    let result = request.headers.insert("X-Bad", "line\r\nInjected: yes");
+    let result = request.headers.append("X-Bad", "line\r\nInjected: yes");
     assert!(matches!(result, Err(net::HeaderError::InvalidValue(_))));
     assert_eq!(server.requests().len(), 0);
     server.assert_clean();
@@ -454,13 +454,16 @@ async fn redirect_gate_can_refuse_the_next_hop() {
             .lock()
             .expect("gate log")
             .push((next.path().to_owned(), redirects, hop_status));
-        false
+        net::RedirectDecision::Block { url: next.clone() }
     }));
     let error = default_agent()
         .send(request)
         .await
         .expect_err("refused hop");
-    assert!(matches!(error, NetError::RejectedRequest));
+    assert!(matches!(
+        error,
+        NetError::RedirectBlocked { url } if url.path() == "/landed"
+    ));
     assert_eq!(
         seen.lock().expect("gate log").as_slice(),
         &[("/landed".to_owned(), 1, 302)]
@@ -492,11 +495,11 @@ async fn cross_origin_redirect_drops_caller_forbidden_headers() {
     let mut request = loopback_request(Method::POST, first.url("/start"));
     request
         .headers
-        .insert("Host", "evil.example")
+        .append("Host", "evil.example")
         .expect("host");
     request
         .headers
-        .insert("Content-Length", "7")
+        .append("Content-Length", "7")
         .expect("length");
     request.body = Some(b"field=1".to_vec());
     default_agent()
@@ -529,7 +532,7 @@ async fn connect_proxy_routes_https_and_reports_denials() {
     let err = Agent::new(
         AgentOptions::default(),
         &NativeOptions {
-            proxy: Some(proxy_config),
+            proxy: net::ProxyConfig::All(proxy_config),
             ..NativeOptions::default()
         },
     )
@@ -558,7 +561,7 @@ async fn connect_proxy_routes_https_and_reports_denials() {
         Agent::new(
             AgentOptions::default(),
             &NativeOptions {
-                proxy: Some(
+                proxy: net::ProxyConfig::All(
                     format!("http://{}", denied.local_addr())
                         .parse::<Proxy>()
                         .expect("proxy authority"),
@@ -1202,16 +1205,16 @@ async fn a_trustworthy_hop_carries_the_identity_and_its_hints() {
     );
     assert_eq!(
         request.header("sec-ch-ua"),
-        Some(identity.sec_ch_ua().as_str()),
+        Some(identity.as_identity().sec_ch_ua().as_str()),
         "the low-entropy brands agree with the user agent"
     );
     assert_eq!(
         request.header("sec-ch-ua-mobile"),
-        Some(identity.sec_ch_ua_mobile())
+        Some(identity.as_identity().sec_ch_ua_mobile())
     );
     assert_eq!(
         request.header("sec-ch-ua-platform"),
-        Some(identity.sec_ch_ua_platform().as_str())
+        Some(identity.as_identity().sec_ch_ua_platform().as_str())
     );
     assert_eq!(
         request.header("accept-language"),
@@ -1298,7 +1301,7 @@ async fn socks5_proxy_rules_route_plain_http_through_the_proxy() {
             ..AgentOptions::default()
         },
         &NativeOptions {
-            proxy_rules: Some(Box::new(rules)),
+            proxy: net::ProxyConfig::Rules(Box::new(rules)),
             ..NativeOptions::default()
         },
     )
@@ -1332,7 +1335,7 @@ async fn no_proxy_hosts_bypass_the_proxy_rules() {
             ..AgentOptions::default()
         },
         &NativeOptions {
-            proxy_rules: Some(Box::new(rules)),
+            proxy: net::ProxyConfig::Rules(Box::new(rules)),
             ..NativeOptions::default()
         },
     )

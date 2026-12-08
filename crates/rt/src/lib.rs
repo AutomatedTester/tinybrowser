@@ -14,6 +14,9 @@ pub use native::{
 #[cfg(any(test, target_family = "wasm"))]
 pub mod local;
 
+#[cfg(any(test, target_family = "wasm"))]
+pub use local::BlockOnError;
+
 #[cfg(target_family = "wasm")]
 pub use local::{
     Elapsed, JoinError, JoinHandle, Sleep, available, next_deadline, run_ready, sleep, sleep_until,

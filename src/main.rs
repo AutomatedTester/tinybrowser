@@ -151,8 +151,14 @@ fn install_logger(
 }
 
 fn flush_logs() {
-    if !logging::flush() {
-        logging::error!(target: "logging", "file log did not flush before exit");
+    match logging::flush() {
+        logging::FlushOutcome::NoSink | logging::FlushOutcome::Flushed => {}
+        logging::FlushOutcome::TimedOut => {
+            logging::error!(target: "logging", "file log did not flush before exit");
+        }
+        logging::FlushOutcome::Disconnected => {
+            logging::error!(target: "logging", "file log writer disconnected before exit");
+        }
     }
 }
 

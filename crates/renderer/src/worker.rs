@@ -1639,7 +1639,7 @@ fn script_dial_request(created: &CreatedWorker, policy: RequestPolicy) -> DialRe
     dial.referrer_policy = created.policy.referrer_policy.unwrap_or_default();
     dial.cookie_policy = created.same_site_cookies;
     dial.partition_key.clone_from(&created.partition_key);
-    dial.timeout_ms = 30_000;
+    dial.timeout = net::RequestTimeout::At(Duration::from_secs(30));
     dial
 }
 
@@ -1689,10 +1689,11 @@ fn finish_dialed_script(
 
 // https://html.spec.whatwg.org/multipage/browsers.html#initialize-a-policy-container-from-a-fetch-response
 fn response_csp(headers: &[(String, String)]) -> crate::csp::List {
-    crate::csp::List::from_headers(
-        net::combined_header_in(headers, "content-security-policy").as_deref(),
-        net::combined_header_in(headers, "content-security-policy-report-only").as_deref(),
-    )
+    crate::csp::List::from_headers(crate::csp::CspHeaders {
+        enforce: net::combined_header_in(headers, "content-security-policy").as_deref(),
+        report_only: net::combined_header_in(headers, "content-security-policy-report-only")
+            .as_deref(),
+    })
 }
 
 #[cfg(test)]

@@ -353,6 +353,7 @@ impl StorageHost for NullServices {
         };
         self.object_urls
             .create((), scope, origin, contents, content_type)
+            .ok()
     }
 
     fn resolve_object_url(

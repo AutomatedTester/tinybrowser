@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use browser::{
-    BrowserHandle, EmulationUpdate, FrameId, Identity, LanguageTag, MediaFeature,
-    MediaFeatureValue, TabHandle, Target, UserAgent, UserContextId, ValidIdentity,
+    BrowserHandle, EmulationUpdate, FrameId, LanguageTag, MediaFeature, MediaFeatureValue,
+    TabHandle, Target, UserAgent, UserContextId, ValidIdentity,
 };
 use serde_json::{Value, json};
 
@@ -233,7 +233,7 @@ fn emulated_identity(
     let base = browser
         .user_context_identity(user_context)
         .map_err(|error| user_context_error(error, user_context))?;
-    let mut identity = Identity::clone(&base);
+    let mut identity = base.as_identity().clone();
     identity.user_agent = user_agent.clone();
     ValidIdentity::try_from(identity).map_err(|err| BidiError::invalid_argument(err.to_string()))
 }
@@ -717,12 +717,12 @@ mod tests {
     }
 
     fn custom_identity(user_agent: &str) -> ValidIdentity {
-        let mut identity = Identity::clone(
-            &ValidIdentity::try_from(IdentitySpec::Custom(
-                UserAgent::parse(user_agent).expect("user agent"),
-            ))
-            .expect("identity"),
-        );
+        let mut identity = ValidIdentity::try_from(IdentitySpec::Custom(
+            UserAgent::parse(user_agent).expect("user agent"),
+        ))
+        .expect("identity")
+        .as_identity()
+        .clone();
         identity.platform = "Context OS".to_owned();
         identity.navigator_platform = "ContextPlatform".to_owned();
         identity.languages = vec!["fr-CA".to_owned()];
@@ -753,24 +753,27 @@ mod tests {
         let overridden =
             emulated_identity(handle, &user_context, &user_agent).expect("override identity");
 
-        assert_eq!(overridden.user_agent, user_agent);
-        let mut expected = Identity::clone(&context_identity);
+        assert_eq!(overridden.as_identity().user_agent, user_agent);
+        let mut expected = context_identity.as_identity().clone();
         expected.user_agent = user_agent.clone();
         assert_eq!(
-            Identity::clone(&overridden),
+            overridden.as_identity().clone(),
             expected,
             "only the user agent string changes"
         );
         assert_ne!(
-            Identity::clone(&overridden).platform,
-            handle.identity().platform,
+            overridden.as_identity().clone().platform,
+            handle.identity().as_identity().platform,
             "the browser default identity is not the base"
         );
 
         let default_overridden =
             emulated_identity(handle, &UserContextId::default_context(), &user_agent)
                 .expect("default override");
-        assert_eq!(default_overridden.platform, handle.identity().platform);
+        assert_eq!(
+            default_overridden.as_identity().platform,
+            handle.identity().as_identity().platform
+        );
         browser.close().await.expect("close");
     }
 

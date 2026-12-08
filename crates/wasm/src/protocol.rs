@@ -36,7 +36,7 @@ fn deadline_with_pending(outbound_pending: bool) -> Option<u64> {
 pub(crate) fn cdp_version(ws_host: &str) -> String {
     let product = runtime::handle().map_or_else(
         |_| "tinybrowser".to_owned(),
-        |browser| browser.identity().product.clone(),
+        |browser| browser.identity().as_identity().product.clone(),
     );
     json!({
         "Browser": product,
@@ -97,31 +97,37 @@ impl CdpSession {
         mut commands: mpsc::UnboundedReceiver<String>,
         outbound: Arc<Mutex<Vec<String>>>,
     ) {
+        enum CdpStep {
+            Messages(Vec<String>),
+            Command(String),
+            Closed,
+        }
         loop {
-            let command = tokio::select! {
-                biased;
-                () = session.wait() => None,
-                message = commands.recv() => match message {
-                    Some(text) => Some(text),
-                    None => break,
-                },
-            };
-            let mut closed = false;
-            if let Some(text) = command {
-                closed = session.handle(&text).await == Flow::CloseBrowser;
-            }
-            outbound
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .extend(session.take_outbound());
-            if closed || session.is_done() {
+            if session.is_done() {
                 break;
             }
+            let step = tokio::select! {
+                biased;
+                messages = session.wait() => CdpStep::Messages(messages),
+                message = commands.recv() => match message {
+                    Some(text) => CdpStep::Command(text),
+                    None => CdpStep::Closed,
+                },
+            };
+            match step {
+                CdpStep::Messages(messages) => {
+                    lock(&outbound).extend(messages);
+                }
+                CdpStep::Command(text) => {
+                    let reply = session.handle(&text).await;
+                    lock(&outbound).extend(reply.messages);
+                    if reply.flow == Flow::CloseBrowser {
+                        break;
+                    }
+                }
+                CdpStep::Closed => break,
+            }
         }
-        outbound
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .extend(session.take_outbound());
     }
 }
 

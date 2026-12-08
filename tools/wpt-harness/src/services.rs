@@ -416,7 +416,7 @@ impl net::Transport for FrameTransport {
             let mut mapped = net::HeaderMap::new();
             for (name, value) in served.headers {
                 mapped
-                    .insert(&name, value)
+                    .append(&name, value)
                     .map_err(|_| connect("invalid response header"))?;
             }
             let body = http_body_util::Full::new(Bytes::from(served.body))

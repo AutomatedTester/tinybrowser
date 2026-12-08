@@ -9,6 +9,13 @@ use serde::{Deserialize, Serialize};
 // https://w3c.github.io/FileAPI/#blob-url-store — spec leaves quota to the user agent; tinybrowser caps a partition's blob store at 8 MiB.
 pub const MAX_OBJECT_URL_BYTES: usize = 8 * 1024 * 1024;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObjectUrlError {
+    QuotaExceeded,
+    TooLarge,
+    EntropyUnavailable,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlobRecord {
     pub contents: String,
@@ -93,14 +100,21 @@ impl<Owner: Copy + Eq> ObjectUrlStore<Owner> {
         origin: Option<url::Origin>,
         contents: String,
         content_type: String,
-    ) -> Option<String> {
-        let length = contents.len().checked_add(content_type.len())?;
+    ) -> Result<String, ObjectUrlError> {
+        let length = contents
+            .len()
+            .checked_add(content_type.len())
+            .filter(|length| *length <= MAX_OBJECT_URL_BYTES)
+            .ok_or(ObjectUrlError::TooLarge)?;
         let mut table = self.lock();
-        let total = table.bytes.checked_add(length)?;
+        let total = table
+            .bytes
+            .checked_add(length)
+            .ok_or(ObjectUrlError::QuotaExceeded)?;
         if total > MAX_OBJECT_URL_BYTES {
-            return None;
+            return Err(ObjectUrlError::QuotaExceeded);
         }
-        let id = object_url_id()?;
+        let id = object_url_id().ok_or(ObjectUrlError::EntropyUnavailable)?;
         let (serialized, stored_origin) = match origin {
             Some(origin @ url::Origin::Tuple(..)) => {
                 (origin.ascii_serialization(), BlobOrigin::Tuple(origin))
@@ -121,7 +135,7 @@ impl<Owner: Copy + Eq> ObjectUrlStore<Owner> {
             },
         );
         table.bytes = total;
-        Some(url)
+        Ok(url)
     }
 
     fn matches_caller(
@@ -264,5 +278,37 @@ mod tests {
         assert!(store.resolve(2, 10, None, &url).is_none());
         store.unload_scope(1, 10);
         assert!(store.resolve(1, 10, None, &url).is_none());
+    }
+
+    #[test]
+    fn create_reports_the_reason_it_rejected_a_blob() {
+        let store: ObjectUrlStore<u64> = ObjectUrlStore::default();
+        assert_eq!(
+            store.create(
+                1,
+                10,
+                None,
+                "x".repeat(MAX_OBJECT_URL_BYTES + 1),
+                String::new(),
+            ),
+            Err(ObjectUrlError::TooLarge),
+            "a record that can never fit reports its own size, not the aggregate quota"
+        );
+        assert!(
+            store
+                .create(
+                    1,
+                    10,
+                    None,
+                    "x".repeat(MAX_OBJECT_URL_BYTES - 1),
+                    String::new(),
+                )
+                .is_ok()
+        );
+        assert_eq!(
+            store.create(1, 10, None, "yy".into(), String::new()),
+            Err(ObjectUrlError::QuotaExceeded),
+            "an aggregate overflow reports the exhausted quota"
+        );
     }
 }

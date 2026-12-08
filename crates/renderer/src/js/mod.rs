@@ -2144,7 +2144,7 @@ impl JsRealm {
                     };
                     dial.referrer_policy = doc.policy.referrer_policy.unwrap_or_default();
                     drop(doc);
-                    dial.timeout_ms = 30_000;
+                    dial.timeout = net::RequestTimeout::At(Duration::from_secs(30));
                     let Ok(outcome) = world
                         .runtime
                         .services
@@ -2491,13 +2491,13 @@ impl JsRealm {
                 let csp = world.effective_csp();
                 let violations = {
                     let doc = world.doc();
-                    csp.check_request(
-                        &doc.origin,
-                        &doc.document_url,
-                        &url,
-                        crate::csp::Destination::Connect,
-                        None,
-                    )
+                    csp.check_request(crate::csp::RequestCheck {
+                        origin: &doc.origin,
+                        document_url: &doc.document_url,
+                        request_url: &url,
+                        destination: crate::csp::Destination::Connect,
+                        script: None,
+                    })
                 };
                 let blocked = crate::csp::blocks(&violations);
                 if blocked {
@@ -3723,7 +3723,12 @@ fn sync_page_fetch(world: &World, request: SyncPageFetch) -> Option<SyncFetchLis
     dial.content_type = request.content_type;
     dial.headers = request.headers;
     dial.referrer = request.referrer;
-    dial.timeout_ms = u64::from(millis(request.timeout));
+    let timeout = millis(request.timeout);
+    dial.timeout = if timeout == 0 {
+        net::RequestTimeout::PageDefault
+    } else {
+        net::RequestTimeout::At(Duration::from_millis(u64::from(timeout)))
+    };
     dial.referrer_policy = referrer_policy;
     let outcome = world.runtime.services.dial_sync(dial);
     match outcome {

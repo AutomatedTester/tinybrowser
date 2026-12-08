@@ -123,12 +123,17 @@ impl ResponseStage {
     pub(super) fn stage_head(&mut self, head: &ResponseHead, top_level: bool) {
         let policy = head.source.policy();
         self.content_type.clone_from(&head.content_type);
-        let creator = match &head.source {
+        let creator_secure_context = match &head.source {
             ResponseSource::Http(_) => self.creator_secure_context,
             ResponseSource::Local { inherited } => inherited
                 .as_ref()
                 .map(|p| p.secure_context)
                 .or(self.creator_secure_context),
+        };
+        let creator = match creator_secure_context {
+            None => secure_context::CreatorContext::None,
+            Some(true) => secure_context::CreatorContext::Secure,
+            Some(false) => secure_context::CreatorContext::Insecure,
         };
         let secure_context = secure_context::is_secure_environment(&head.url, creator);
         let creator_isolated = match &head.source {

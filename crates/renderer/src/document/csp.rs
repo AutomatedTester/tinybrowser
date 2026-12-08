@@ -115,6 +115,7 @@ impl Document {
                     .runtime
                     .identity
                     .borrow()
+                    .as_identity()
                     .user_agent
                     .as_str()
                     .to_owned();

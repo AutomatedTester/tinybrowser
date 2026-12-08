@@ -59,12 +59,20 @@ impl Default for AgentOptions {
     }
 }
 
+// https://w3c.github.io/webdriver-bidi/#user-context-to-proxy-configuration-map
+#[cfg(feature = "native")]
+#[derive(Clone, Debug, Default)]
+pub enum ProxyConfig {
+    #[default]
+    None,
+    All(Proxy),
+    Rules(Box<ProxyRules>),
+}
+
 #[cfg(feature = "native")]
 #[derive(Clone, Default)]
 pub struct NativeOptions {
-    pub proxy: Option<Proxy>,
-    // https://w3c.github.io/webdriver-bidi/#user-context-to-proxy-configuration-map
-    pub proxy_rules: Option<Box<ProxyRules>>,
+    pub proxy: ProxyConfig,
     // https://w3c.github.io/webdriver-bidi/#user-context-to-accept-insecure-certificates-override-map
     pub accept_invalid_certs: bool,
     pub resolve: Vec<ResolveRule>,
@@ -75,8 +83,7 @@ pub struct NativeOptions {
 impl std::fmt::Debug for NativeOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("NativeOptions")
-            .field("has_proxy", &self.proxy.is_some())
-            .field("has_proxy_rules", &self.proxy_rules.is_some())
+            .field("proxy", &self.proxy)
             .field("accept_invalid_certs", &self.accept_invalid_certs)
             .field("has_resolve", &!self.resolve.is_empty())
             .field("extra_tls_cas", &self.tls_cas.len())
@@ -133,10 +140,10 @@ impl std::fmt::Debug for Agent {
 #[cfg(feature = "native")]
 #[must_use]
 pub fn native_transport(options: &NativeOptions) -> Arc<dyn Transport> {
-    let rules = match (&options.proxy_rules, &options.proxy) {
-        (Some(rules), _) => ProxyRules::clone(rules),
-        (None, Some(proxy)) => ProxyRules::all(proxy.clone()),
-        (None, None) => ProxyRules::default(),
+    let rules = match &options.proxy {
+        ProxyConfig::None => ProxyRules::default(),
+        ProxyConfig::All(proxy) => ProxyRules::all(proxy.clone()),
+        ProxyConfig::Rules(rules) => ProxyRules::clone(rules),
     };
     Arc::new(HttpEngine::new(
         rules,
@@ -393,7 +400,7 @@ impl Agent {
             headers.set(header::COOKIE, value);
         }
         if headers.value("user-agent").is_none() {
-            headers.append(header::USER_AGENT, identity.user_agent.header().clone());
+            headers.append_header(header::USER_AGENT, identity.user_agent().header().clone());
         }
         Ok(())
     }
@@ -437,14 +444,14 @@ impl Agent {
             // https://w3c.github.io/webappsec-referrer-policy/#determine-requests-referrer
             let referrer = referrer.to_str().map_err(|_| NetError::RejectedRequest)?;
             let referrer = referrer.strip_suffix('/').unwrap_or(referrer);
-            preflight.append(
+            preflight.append_header(
                 header::REFERER,
                 HeaderValue::from_str(referrer).map_err(|_| NetError::RejectedRequest)?,
             );
         }
-        preflight.append(
+        preflight.append_header(
             header::USER_AGENT,
-            dial.identity.user_agent.header().clone(),
+            dial.identity.user_agent().header().clone(),
         );
         let preflight_response = match self
             .transport
@@ -584,11 +591,11 @@ impl Agent {
         }
         if hop.headers.value("accept").is_none() {
             hop.headers
-                .append(header::ACCEPT, HeaderValue::from_static("*/*"));
+                .append_header(header::ACCEPT, HeaderValue::from_static("*/*"));
         }
         if hop.headers.value("accept-language").is_none() {
             hop.headers
-                .append(header::ACCEPT_LANGUAGE, identity.accept_language().clone());
+                .append_header(header::ACCEPT_LANGUAGE, identity.accept_language().clone());
         }
         let empty_body = hop.body.as_ref().is_none_or(Bytes::is_empty);
         if empty_body
@@ -598,7 +605,7 @@ impl Agent {
             && hop.headers.value("content-length").is_none()
         {
             hop.headers
-                .append(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
+                .append_header(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
         }
         // https://w3c.github.io/webappsec-fetch-metadata/#abstract-opdef-set-site
         let mut fetch_site = request
@@ -668,10 +675,13 @@ impl Agent {
             if followed == self.max_redirects {
                 return Err(NetError::RedirectLimit);
             }
-            if let Some(gate) = dial.on_redirect
-                && !gate(&next, followed + 1, hop_status)
-            {
-                return Err(NetError::RejectedRequest);
+            if let Some(gate) = dial.on_redirect {
+                match gate(&next, followed + 1, hop_status) {
+                    RedirectDecision::Follow => {}
+                    RedirectDecision::Block { url } => {
+                        return Err(NetError::RedirectBlocked { url });
+                    }
+                }
             }
             cross_site_redirect |= !cookies::schemeful_same_site(&url, &next);
             apply_redirect_policy(hop_status, &url, &next, &mut hop);
@@ -805,7 +815,13 @@ impl Agent {
     }
 }
 
-pub type RedirectGate = Arc<dyn Fn(&Url, u32, u16) -> bool + Send + Sync>;
+// https://fetch.spec.whatwg.org/#http-redirect-fetch
+pub enum RedirectDecision {
+    Follow,
+    Block { url: Url },
+}
+
+pub type RedirectGate = Arc<dyn Fn(&Url, u32, u16) -> RedirectDecision + Send + Sync>;
 
 // https://fetch.spec.whatwg.org/#concept-request-response-tainting
 // https://fetch.spec.whatwg.org/#concept-request-tainted-origin
@@ -1702,7 +1718,7 @@ mod redirect_policy_tests {
     fn hop_with_hint() -> Hop {
         let mut headers = HeaderMap::new();
         headers
-            .insert("sec-ch-prefers-color-scheme", b"dark")
+            .append("sec-ch-prefers-color-scheme", b"dark")
             .expect("hint header");
         Hop {
             method: Method::GET,
@@ -1834,7 +1850,7 @@ mod redirect_policy_tests {
 
         let mut headers = HeaderMap::new();
         headers
-            .insert("sec-fetch-site", "cross-site")
+            .append("sec-fetch-site", "cross-site")
             .expect("header");
         write_fetch_site(&mut headers, Some(FetchSite::SameOrigin));
         assert_eq!(
@@ -1959,7 +1975,7 @@ mod transport_port_tests {
                 let mut headers = crate::HeaderMap::new();
                 if let Some(origin) = allow_origin {
                     headers
-                        .insert("access-control-allow-origin", origin)
+                        .append("access-control-allow-origin", origin)
                         .expect("a static header value");
                 }
                 let body = http_body_util::Full::new(Bytes::from_static(b"body"))
@@ -2067,7 +2083,7 @@ mod transport_port_tests {
             Box::pin(async move {
                 let mut headers = crate::HeaderMap::new();
                 for (name, value) in scripted {
-                    headers.insert(name, value).expect("a static header value");
+                    headers.append(name, value).expect("a static header value");
                 }
                 let body = http_body_util::Full::new(Bytes::from_static(b"body"))
                     .map_err(|infallible| match infallible {})
@@ -2137,7 +2153,7 @@ mod transport_port_tests {
         request.method = Method::PUT;
         request
             .headers
-            .insert("x-custom", "1")
+            .append("x-custom", "1")
             .expect("a test header");
         let response = agent.send(request).await.expect("preflight then request");
         assert_eq!(response.status(), 200);
@@ -2201,7 +2217,7 @@ mod transport_port_tests {
         let mut request = cross_origin_request();
         request
             .headers
-            .insert("x-custom", "1")
+            .append("x-custom", "1")
             .expect("a test header");
         let error = agent
             .send(request)
@@ -2246,7 +2262,7 @@ mod transport_port_tests {
             request.method = Method::PUT;
             request
                 .headers
-                .insert("x-custom", "1")
+                .append("x-custom", "1")
                 .expect("a test header");
             let response = agent.send(request).await.expect("request succeeds");
             assert_eq!(response.status(), 200);
@@ -2284,7 +2300,7 @@ mod transport_port_tests {
             request.method = Method::PUT;
             request
                 .headers
-                .insert("x-custom", "1")
+                .append("x-custom", "1")
                 .expect("a test header");
             request
         };
@@ -2351,7 +2367,7 @@ mod transport_port_tests {
             request.cors.credentials = credentials;
             request
                 .headers
-                .insert("x-custom", "1")
+                .append("x-custom", "1")
                 .expect("a test header");
             let response = agent.send(request).await.expect("request succeeds");
             assert_eq!(response.status(), 200);
@@ -2390,7 +2406,7 @@ mod transport_port_tests {
             request.cors.credentials = credentials;
             request
                 .headers
-                .insert("x-custom", "1")
+                .append("x-custom", "1")
                 .expect("a test header");
             request
         };

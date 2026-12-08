@@ -221,6 +221,23 @@ pub struct ScriptRequest<'a> {
     pub integrity: &'a str,
 }
 
+// https://w3c.github.io/webappsec-csp/#initialize-document-csp-from-headers
+#[derive(Clone, Copy)]
+pub struct CspHeaders<'a> {
+    pub enforce: Option<&'a str>,
+    pub report_only: Option<&'a str>,
+}
+
+// https://w3c.github.io/webappsec-csp/#should-request-be-blocked-by-content-security-policy
+#[derive(Clone, Copy)]
+pub struct RequestCheck<'a> {
+    pub origin: &'a Origin,
+    pub document_url: &'a Url,
+    pub request_url: &'a Url,
+    pub destination: Destination,
+    pub script: Option<ScriptRequest<'a>>,
+}
+
 // https://w3c.github.io/webappsec-csp/#violation-blocked-uri
 // https://crbug.com/633306
 fn blocked_uri(origin: &Origin, effective: Effective, url: &Url) -> String {
@@ -331,16 +348,16 @@ impl List {
     }
 
     #[must_use]
-    pub fn from_headers(enforce: Option<&str>, report_only: Option<&str>) -> Self {
+    pub fn from_headers(headers: CspHeaders<'_>) -> Self {
         let mut policies = Vec::new();
-        if let Some(header) = enforce {
+        if let Some(header) = headers.enforce {
             policies.extend(parse_policy_list(
                 header,
                 Source::Header,
                 Disposition::Enforce,
             ));
         }
-        if let Some(header) = report_only {
+        if let Some(header) = headers.report_only {
             policies.extend(parse_policy_list(
                 header,
                 Source::Header,
@@ -371,15 +388,15 @@ impl List {
 
     // https://w3c.github.io/webappsec-csp/#should-request-be-blocked-by-content-security-policy
     #[must_use]
-    pub fn check_request(
-        &self,
-        origin: &Origin,
-        document_url: &Url,
-        url: &Url,
-        destination: Destination,
-        script: Option<ScriptRequest<'_>>,
-    ) -> Vec<Violation> {
-        self.violations(origin, document_url, url, destination, script, 0)
+    pub fn check_request(&self, check: RequestCheck<'_>) -> Vec<Violation> {
+        self.violations(
+            check.origin,
+            check.document_url,
+            check.request_url,
+            check.destination,
+            check.script,
+            0,
+        )
     }
 
     // https://w3c.github.io/webappsec-csp/#should-block-response
@@ -1369,29 +1386,32 @@ mod tests {
 
     #[test]
     fn directive_names_lowercase_and_first_occurrence_wins() {
-        let list = List::from_headers(Some("script-SRC 'self'; SCRIPT-SRC 'none'"), None);
+        let list = List::from_headers(CspHeaders {
+            enforce: Some("script-SRC 'self'; SCRIPT-SRC 'none'"),
+            report_only: None,
+        });
         let origin = url("https://example.test/").origin();
         let document_url = url("https://example.test/page");
         assert!(
-            list.check_request(
-                &origin,
-                &document_url,
-                &url("https://example.test/a.js"),
-                Destination::Script,
-                None,
-            )
+            list.check_request(RequestCheck {
+                origin: &origin,
+                document_url: &document_url,
+                request_url: &url("https://example.test/a.js"),
+                destination: Destination::Script,
+                script: None,
+            })
             .is_empty(),
             "the lowercased first directive allows the same origin"
         );
         assert!(
             !list
-                .check_request(
-                    &origin,
-                    &document_url,
-                    &url("https://other.test/a.js"),
-                    Destination::Script,
-                    None,
-                )
+                .check_request(RequestCheck {
+                    origin: &origin,
+                    document_url: &document_url,
+                    request_url: &url("https://other.test/a.js"),
+                    destination: Destination::Script,
+                    script: None,
+                })
                 .is_empty(),
             "the lowercased first directive blocks another origin"
         );
@@ -1399,17 +1419,20 @@ mod tests {
 
     #[test]
     fn non_ascii_directives_are_dropped() {
-        let list = List::from_headers(Some("script-src \u{e9}"), None);
+        let list = List::from_headers(CspHeaders {
+            enforce: Some("script-src \u{e9}"),
+            report_only: None,
+        });
         let origin = url("https://example.test/").origin();
         let document_url = url("https://example.test/page");
         assert!(
-            list.check_request(
-                &origin,
-                &document_url,
-                &url("https://other.test/a.js"),
-                Destination::Script,
-                None,
-            )
+            list.check_request(RequestCheck {
+                origin: &origin,
+                document_url: &document_url,
+                request_url: &url("https://other.test/a.js"),
+                destination: Destination::Script,
+                script: None,
+            })
             .is_empty()
         );
     }
@@ -1534,7 +1557,10 @@ mod tests {
         let origin = Url::parse("http://a.test/page").expect("page URL").origin();
         let document = Url::parse("http://a.test/page").expect("page URL");
         let other = Url::parse("http://b.test/").expect("base URL");
-        let list = List::from_headers(Some("base-uri http://b.test/"), None);
+        let list = List::from_headers(CspHeaders {
+            enforce: Some("base-uri http://b.test/"),
+            report_only: None,
+        });
         assert!(
             list.check_base(&origin, &document, &other).is_empty(),
             "a matching base is allowed"
@@ -1545,9 +1571,15 @@ mod tests {
         assert_eq!(blocked[0].effective_directive, "base-uri");
         assert_eq!(blocked[0].blocked_uri, "http://a.test/");
         assert!(blocked[0].blocks());
-        let silent = List::from_headers(Some("default-src 'none'"), None);
+        let silent = List::from_headers(CspHeaders {
+            enforce: Some("default-src 'none'"),
+            report_only: None,
+        });
         assert!(silent.check_base(&origin, &document, &own).is_empty());
-        let report = List::from_headers(Some("default-src 'none'"), Some("base-uri 'none'"));
+        let report = List::from_headers(CspHeaders {
+            enforce: Some("default-src 'none'"),
+            report_only: Some("base-uri 'none'"),
+        });
         let reported = report.check_base(&origin, &document, &own);
         assert_eq!(reported.len(), 1);
         assert!(!reported[0].blocks());
@@ -1670,13 +1702,22 @@ mod tests {
     ) -> bool {
         let origin = url("https://document.test/").origin();
         let document_url = url("https://document.test/page");
-        blocks(&list.check_request(&origin, &document_url, &url(target), destination, script))
+        blocks(&list.check_request(RequestCheck {
+            origin: &origin,
+            document_url: &document_url,
+            request_url: &url(target),
+            destination,
+            script,
+        }))
     }
 
     #[test]
     fn nonce_integrity_and_strict_dynamic_decide_a_script_request() {
         // https://w3c.github.io/webappsec-csp/#script-pre-request
-        let nonce = List::from_headers(Some("script-src 'nonce-abc123'"), None);
+        let nonce = List::from_headers(CspHeaders {
+            enforce: Some("script-src 'nonce-abc123'"),
+            report_only: None,
+        });
         let matching = ScriptRequest {
             nonce: "abc123",
             parser_inserted: true,
@@ -1706,7 +1747,10 @@ mod tests {
         ));
 
         let hash = "'sha256-wmuLCpoj8EMqfQlPnt5NIMgKkCK62CxAkAiewI0zZps='";
-        let list = List::from_headers(Some(&format!("script-src {hash}")), None);
+        let list = List::from_headers(CspHeaders {
+            enforce: Some(&format!("script-src {hash}")),
+            report_only: None,
+        });
         let integrity = ScriptRequest {
             nonce: "",
             parser_inserted: true,
@@ -1725,7 +1769,10 @@ mod tests {
             None
         ));
 
-        let dynamic = List::from_headers(Some("script-src 'strict-dynamic'"), None);
+        let dynamic = List::from_headers(CspHeaders {
+            enforce: Some("script-src 'strict-dynamic'"),
+            report_only: None,
+        });
         let inserted = ScriptRequest {
             nonce: "",
             parser_inserted: false,
@@ -1748,7 +1795,10 @@ mod tests {
             Some(parser_inserted)
         ));
 
-        let inline_only = List::from_headers(Some("script-src 'unsafe-inline'"), None);
+        let inline_only = List::from_headers(CspHeaders {
+            enforce: Some("script-src 'unsafe-inline'"),
+            report_only: None,
+        });
         assert!(
             check(
                 &inline_only,
@@ -1764,7 +1814,10 @@ mod tests {
     fn inline_decisions_use_nonce_hash_and_strict_dynamic() {
         // https://w3c.github.io/webappsec-csp/#match-element-to-source-list
         let document_url = url("https://document.test/page");
-        let unsafe_inline = List::from_headers(Some("script-src 'unsafe-inline'"), None);
+        let unsafe_inline = List::from_headers(CspHeaders {
+            enforce: Some("script-src 'unsafe-inline'"),
+            report_only: None,
+        });
         assert!(
             unsafe_inline
                 .check_inline(&document_url, &inline("run();", true))
@@ -1772,7 +1825,10 @@ mod tests {
         );
 
         // https://w3c.github.io/webappsec-csp/#allow-all-inline
-        let nonced = List::from_headers(Some("script-src 'unsafe-inline' 'nonce-abc123'"), None);
+        let nonced = List::from_headers(CspHeaders {
+            enforce: Some("script-src 'unsafe-inline' 'nonce-abc123'"),
+            report_only: None,
+        });
         let blocked = nonced.check_inline(&document_url, &inline("run();", true));
         assert_eq!(blocked.len(), 1);
         assert!(blocked[0].blocks());
@@ -1785,10 +1841,10 @@ mod tests {
                 .is_empty()
         );
 
-        let hashed = List::from_headers(
-            Some("script-src 'sha256-wmuLCpoj8EMqfQlPnt5NIMgKkCK62CxAkAiewI0zZps='"),
-            None,
-        );
+        let hashed = List::from_headers(CspHeaders {
+            enforce: Some("script-src 'sha256-wmuLCpoj8EMqfQlPnt5NIMgKkCK62CxAkAiewI0zZps='"),
+            report_only: None,
+        });
         assert!(
             hashed
                 .check_inline(&document_url, &inline("t1.done();", true))
@@ -1800,7 +1856,10 @@ mod tests {
                 .is_empty()
         );
 
-        let dynamic = List::from_headers(Some("script-src 'strict-dynamic'"), None);
+        let dynamic = List::from_headers(CspHeaders {
+            enforce: Some("script-src 'strict-dynamic'"),
+            report_only: None,
+        });
         assert!(
             dynamic
                 .check_inline(&document_url, &inline("run();", false))
@@ -1813,10 +1872,16 @@ mod tests {
         );
 
         // https://w3c.github.io/webappsec-csp/#violation-sample
-        let sampled = List::from_headers(Some("script-src 'report-sample'"), None);
+        let sampled = List::from_headers(CspHeaders {
+            enforce: Some("script-src 'report-sample'"),
+            report_only: None,
+        });
         let violation = sampled.check_inline(&document_url, &inline("alert(1);", true));
         assert_eq!(violation[0].sample.as_deref(), Some("alert(1);"));
-        let unsampled = List::from_headers(Some("script-src 'none'"), None);
+        let unsampled = List::from_headers(CspHeaders {
+            enforce: Some("script-src 'none'"),
+            report_only: None,
+        });
         let violation = unsampled.check_inline(&document_url, &inline("alert(1);", true));
         assert_eq!(violation[0].sample, None);
     }
@@ -1862,7 +1927,10 @@ mod tests {
         ));
 
         // https://w3c.github.io/webappsec-csp/#directive-fallback-list
-        let frames = List::from_headers(Some("child-src https://frames.test"), None);
+        let frames = List::from_headers(CspHeaders {
+            enforce: Some("child-src https://frames.test"),
+            report_only: None,
+        });
         assert!(!check(
             &frames,
             "https://frames.test/child",
@@ -1881,10 +1949,10 @@ mod tests {
             Destination::Worker,
             None
         ));
-        let split = List::from_headers(
-            Some("child-src https://frames.test; script-src https://scripts.test"),
-            None,
-        );
+        let split = List::from_headers(CspHeaders {
+            enforce: Some("child-src https://frames.test; script-src https://scripts.test"),
+            report_only: None,
+        });
         assert!(
             !check(
                 &split,
@@ -1906,7 +1974,10 @@ mod tests {
 
         // https://w3c.github.io/webappsec-csp/#path-part-matching
         let gate = RedirectGate::new(
-            List::from_headers(Some("img-src https://cdn.test/allowed/"), None),
+            List::from_headers(CspHeaders {
+                enforce: Some("img-src https://cdn.test/allowed/"),
+                report_only: None,
+            }),
             &url("https://document.test/").origin(),
             Destination::Img,
         );
@@ -1925,20 +1996,23 @@ mod tests {
     #[test]
     fn disposition_meta_and_frame_ancestors_are_enforced() {
         // https://w3c.github.io/webappsec-csp/#disposition
-        let report = List::from_headers(None, Some("img-src 'none'"));
+        let report = List::from_headers(CspHeaders {
+            enforce: None,
+            report_only: Some("img-src 'none'"),
+        });
         assert!(!check(
             &report,
             "https://cdn.test/x.png",
             Destination::Img,
             None
         ));
-        let violations = report.check_request(
-            &url("https://document.test/").origin(),
-            &url("https://document.test/page"),
-            &url("https://cdn.test/x.png"),
-            Destination::Img,
-            None,
-        );
+        let violations = report.check_request(RequestCheck {
+            origin: &url("https://document.test/").origin(),
+            document_url: &url("https://document.test/page"),
+            request_url: &url("https://cdn.test/x.png"),
+            destination: Destination::Img,
+            script: None,
+        });
         assert_eq!(violations.len(), 1);
         assert!(!violations[0].blocks());
         assert_eq!(violations[0].disposition, Disposition::Report);
@@ -1948,13 +2022,13 @@ mod tests {
         meta.push_meta(
             "img-src 'none'; report-uri https://report.test; report-to group; frame-ancestors 'none'; sandbox allow-scripts",
         );
-        let violations = meta.check_request(
-            &url("https://document.test/").origin(),
-            &url("https://document.test/page"),
-            &url("https://cdn.test/x.png"),
-            Destination::Img,
-            None,
-        );
+        let violations = meta.check_request(RequestCheck {
+            origin: &url("https://document.test/").origin(),
+            document_url: &url("https://document.test/page"),
+            request_url: &url("https://cdn.test/x.png"),
+            destination: Destination::Img,
+            script: None,
+        });
         assert_eq!(violations.len(), 1);
         assert_eq!(violations[0].report_uris, Vec::<String>::new());
         assert_eq!(violations[0].report_to, Vec::<String>::new());
@@ -1967,18 +2041,21 @@ mod tests {
         only_restricted.push_meta("report-uri https://report.test");
         assert!(
             only_restricted
-                .check_request(
-                    &url("https://document.test/").origin(),
-                    &url("https://document.test/page"),
-                    &url("https://cdn.test/x.png"),
-                    Destination::Img,
-                    None,
-                )
+                .check_request(RequestCheck {
+                    origin: &url("https://document.test/").origin(),
+                    document_url: &url("https://document.test/page"),
+                    request_url: &url("https://cdn.test/x.png"),
+                    destination: Destination::Img,
+                    script: None,
+                })
                 .is_empty()
         );
 
         // https://w3c.github.io/webappsec-csp/#frame-ancestors-navigation-response
-        let ancestors = List::from_headers(Some("frame-ancestors https://parent.test"), None);
+        let ancestors = List::from_headers(CspHeaders {
+            enforce: Some("frame-ancestors https://parent.test"),
+            report_only: None,
+        });
         let child = url("https://child.test/");
         assert!(
             ancestors
@@ -2015,21 +2092,36 @@ mod tests {
         );
 
         // https://w3c.github.io/webappsec-upgrade-insecure-requests/#upgrade-insecure-requests
-        let enforced = List::from_headers(Some("upgrade-insecure-requests"), None);
+        let enforced = List::from_headers(CspHeaders {
+            enforce: Some("upgrade-insecure-requests"),
+            report_only: None,
+        });
         assert!(enforced.upgrades_insecure_requests());
-        let reported = List::from_headers(None, Some("upgrade-insecure-requests"));
+        let reported = List::from_headers(CspHeaders {
+            enforce: None,
+            report_only: Some("upgrade-insecure-requests"),
+        });
         assert!(!reported.upgrades_insecure_requests());
 
         // https://w3c.github.io/webappsec-csp/#sandbox
-        let enforced = List::from_headers(Some("sandbox allow-scripts"), None);
+        let enforced = List::from_headers(CspHeaders {
+            enforce: Some("sandbox allow-scripts"),
+            report_only: None,
+        });
         assert!(!enforced.sandbox_flags().is_empty());
-        let reported = List::from_headers(None, Some("sandbox allow-scripts"));
+        let reported = List::from_headers(CspHeaders {
+            enforce: None,
+            report_only: Some("sandbox allow-scripts"),
+        });
         assert!(reported.sandbox_flags().is_empty());
     }
 
     #[test]
     fn an_ip_literal_source_matches_its_serialized_host() {
-        let list = List::from_headers(Some("script-src http://127.0.0.1:8080"), None);
+        let list = List::from_headers(CspHeaders {
+            enforce: Some("script-src http://127.0.0.1:8080"),
+            report_only: None,
+        });
         assert!(!check(
             &list,
             "http://127.0.0.1:8080/app.js",

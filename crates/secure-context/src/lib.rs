@@ -13,10 +13,26 @@ pub fn is_potentially_trustworthy(url: &Url) -> bool {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CreatorContext {
+    None,
+    Secure,
+    Insecure,
+}
+
 // https://html.spec.whatwg.org/multipage/webappapis.html#secure-contexts
 #[must_use]
-pub fn is_secure_environment(url: &Url, creator: Option<bool>) -> bool {
-    url.scheme() != "data" && is_potentially_trustworthy(url) && creator.unwrap_or(true)
+pub fn is_secure_environment(url: &Url, creator: CreatorContext) -> bool {
+    if url.scheme() == "data" {
+        return false;
+    }
+    if !is_potentially_trustworthy(url) {
+        return false;
+    }
+    match creator {
+        CreatorContext::None | CreatorContext::Secure => true,
+        CreatorContext::Insecure => false,
+    }
 }
 
 // https://w3c.github.io/webappsec-secure-contexts/#is-origin-trustworthy
@@ -48,7 +64,7 @@ fn blob_creator_is_file(url: &Url) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_potentially_trustworthy, is_secure_environment};
+    use super::{CreatorContext, is_potentially_trustworthy, is_secure_environment};
     use url::Url;
 
     fn url(value: &str) -> Url {
@@ -72,17 +88,38 @@ mod tests {
     fn a_data_url_is_trustworthy_but_never_a_secure_environment() {
         // https://w3c.github.io/webappsec-secure-contexts/#is-url-trustworthy
         assert!(trustworthy("data:,x"));
-        assert!(!is_secure_environment(&url("data:,x"), None));
-        assert!(!is_secure_environment(&url("data:,x"), Some(true)));
+        assert!(!is_secure_environment(
+            &url("data:,x"),
+            CreatorContext::None
+        ));
+        assert!(!is_secure_environment(
+            &url("data:,x"),
+            CreatorContext::Secure
+        ));
     }
 
     #[test]
     fn an_environment_is_secure_only_inside_a_secure_creator() {
-        assert!(is_secure_environment(&url("https://a.test/"), None));
-        assert!(is_secure_environment(&url("https://a.test/"), Some(true)));
-        assert!(!is_secure_environment(&url("https://a.test/"), Some(false)));
-        assert!(!is_secure_environment(&url("http://a.test/"), None));
-        assert!(is_secure_environment(&url("http://localhost/"), None));
+        assert!(is_secure_environment(
+            &url("https://a.test/"),
+            CreatorContext::None
+        ));
+        assert!(is_secure_environment(
+            &url("https://a.test/"),
+            CreatorContext::Secure
+        ));
+        assert!(!is_secure_environment(
+            &url("https://a.test/"),
+            CreatorContext::Insecure
+        ));
+        assert!(!is_secure_environment(
+            &url("http://a.test/"),
+            CreatorContext::None
+        ));
+        assert!(is_secure_environment(
+            &url("http://localhost/"),
+            CreatorContext::None
+        ));
     }
 
     #[test]
@@ -124,7 +161,13 @@ mod tests {
     fn about_config_is_neither_trustworthy_nor_a_secure_environment() {
         // https://w3c.github.io/webappsec-secure-contexts/#is-url-trustworthy
         assert!(!trustworthy("about:config"));
-        assert!(!is_secure_environment(&url("about:config"), None));
-        assert!(is_secure_environment(&url("about:blank"), None));
+        assert!(!is_secure_environment(
+            &url("about:config"),
+            CreatorContext::None
+        ));
+        assert!(is_secure_environment(
+            &url("about:blank"),
+            CreatorContext::None
+        ));
     }
 }

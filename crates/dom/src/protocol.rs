@@ -883,11 +883,15 @@ impl ResponseHead {
             source: ResponseSource::Http(HttpHead {
                 status,
                 policy: {
-                    let csp = crate::csp::List::from_headers(
-                        net::combined_header_in(headers, "content-security-policy").as_deref(),
-                        net::combined_header_in(headers, "content-security-policy-report-only")
+                    let csp = crate::csp::List::from_headers(crate::csp::CspHeaders {
+                        enforce: net::combined_header_in(headers, "content-security-policy")
                             .as_deref(),
-                    );
+                        report_only: net::combined_header_in(
+                            headers,
+                            "content-security-policy-report-only",
+                        )
+                        .as_deref(),
+                    });
                     PolicyContainer {
                         // https://w3c.github.io/webappsec-csp/#sandbox
                         sandbox: csp.sandbox_flags(),

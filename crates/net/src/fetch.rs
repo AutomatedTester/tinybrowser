@@ -1,6 +1,8 @@
 // https://fetch.spec.whatwg.org/#concept-request
 // https://fetch.spec.whatwg.org/#concept-response
 
+use std::time::Duration;
+
 use enumerated::Enumerated;
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -175,10 +177,10 @@ impl SandboxFlags {
     // https://w3c.github.io/webappsec-csp/#sandbox
     #[must_use]
     pub fn from_csp_headers(headers: &[(String, String)]) -> Self {
-        crate::csp::List::from_headers(
-            crate::combined_header_in(headers, "content-security-policy").as_deref(),
-            None,
-        )
+        crate::csp::List::from_headers(crate::csp::CspHeaders {
+            enforce: crate::combined_header_in(headers, "content-security-policy").as_deref(),
+            report_only: None,
+        })
         .sandbox_flags()
     }
 
@@ -442,6 +444,33 @@ impl ReferrerRequest {
     }
 }
 
+// https://xhr.spec.whatwg.org/#the-timeout-attribute
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequestTimeout {
+    PageDefault,
+    At(Duration),
+}
+
+impl Serialize for RequestTimeout {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::PageDefault => serializer.serialize_none(),
+            Self::At(duration) => {
+                serializer.serialize_some(&u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for RequestTimeout {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(match Option::<u64>::deserialize(deserializer)? {
+            Some(millis) => Self::At(Duration::from_millis(millis)),
+            None => Self::PageDefault,
+        })
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DialRequest {
     pub policy: RequestPolicy,
@@ -462,7 +491,7 @@ pub struct DialRequest {
     // https://fetch.spec.whatwg.org/#concept-request-referrer
     pub referrer: ReferrerRequest,
     // https://xhr.spec.whatwg.org/#the-timeout-attribute
-    pub timeout_ms: u64,
+    pub timeout: RequestTimeout,
     pub csp: Option<Box<crate::csp::RedirectGate>>,
     // https://fetch.spec.whatwg.org/#keepalive-flag
     pub keepalive: bool,
@@ -513,7 +542,7 @@ impl DialRequest {
             content_type: None,
             headers: Vec::new(),
             referrer: ReferrerRequest::NoReferrer,
-            timeout_ms: 0,
+            timeout: RequestTimeout::PageDefault,
             csp: None,
             keepalive: false,
             body_len: 0,
@@ -790,6 +819,28 @@ pub struct DialOutcome {
     pub referrer: Option<Url>,
     // https://wicg.github.io/private-network-access/#ip-address-space
     pub address_space: AddressSpace,
+}
+
+impl DialOutcome {
+    // https://w3c.github.io/webappsec-csp/#should-block-response
+    #[must_use]
+    pub fn blocked_by_csp(url: Url) -> Self {
+        Self {
+            status: 0,
+            status_text: String::new(),
+            final_url: url,
+            final_method: crate::Method::GET,
+            content_type: None,
+            headers: Vec::new(),
+            body: ResponseBody::Bytes(Vec::new()),
+            response_type: crate::cors::ResponseType::Basic,
+            crossed_origin: false,
+            redirect_count: 0,
+            cookies_stored: false,
+            referrer: None,
+            address_space: AddressSpace::Public,
+        }
+    }
 }
 
 #[cfg(test)]

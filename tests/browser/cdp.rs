@@ -137,12 +137,17 @@ fn browser_session_routes_commands_and_events() {
         .expect("auto attach from browser session");
 
     let attached_event = loop {
-        let event = client
+        match client
             .read_event(Duration::from_secs(2))
             .expect("read event")
-            .expect("attached event");
-        if event["method"] == json!("Target.attachedToTarget") {
-            break event;
+        {
+            cdp::ClientEvent::Event(event)
+                if event["method"] == json!("Target.attachedToTarget") =>
+            {
+                break event;
+            }
+            cdp::ClientEvent::Event(_) | cdp::ClientEvent::Idle => {}
+            cdp::ClientEvent::Closed => panic!("cdp connection closed before auto attach"),
         }
     };
     assert_eq!(
@@ -766,17 +771,20 @@ fn runtime_reports_console_calls_from_page_scripts() {
     let deadline = Instant::now() + Duration::from_secs(2);
     let mut seen = Vec::new();
     while Instant::now() < deadline {
-        let Some(event) = client
+        match client
             .read_event(Duration::from_millis(200))
             .expect("read event")
-        else {
-            continue;
-        };
-        if event["method"] == json!("Runtime.consoleAPICalled") {
-            seen.push(event["params"].clone());
-            if seen.len() == 2 {
-                break;
+        {
+            cdp::ClientEvent::Event(event) => {
+                if event["method"] == json!("Runtime.consoleAPICalled") {
+                    seen.push(event["params"].clone());
+                    if seen.len() == 2 {
+                        break;
+                    }
+                }
             }
+            cdp::ClientEvent::Idle => {}
+            cdp::ClientEvent::Closed => panic!("cdp connection closed before the console calls"),
         }
     }
     assert_eq!(seen.len(), 2, "two console calls, got {seen:?}");
@@ -826,19 +834,20 @@ fn document_open_announces_a_new_document_without_replacing_the_realm() {
     let mut loaded = false;
     let mut cleared = false;
     while Instant::now() < deadline {
-        let Some(event) = client
+        match client
             .read_event(Duration::from_millis(200))
             .expect("read event")
-        else {
-            continue;
-        };
-        match event["method"].as_str() {
-            Some("Page.documentOpened") => {
-                opened_frame = Some(event["params"]["frame"].clone());
-            }
-            Some("Page.loadEventFired") => loaded = true,
-            Some("Runtime.executionContextsCleared") => cleared = true,
-            _ => {}
+        {
+            cdp::ClientEvent::Event(event) => match event["method"].as_str() {
+                Some("Page.documentOpened") => {
+                    opened_frame = Some(event["params"]["frame"].clone());
+                }
+                Some("Page.loadEventFired") => loaded = true,
+                Some("Runtime.executionContextsCleared") => cleared = true,
+                _ => {}
+            },
+            cdp::ClientEvent::Idle => {}
+            cdp::ClientEvent::Closed => panic!("cdp connection closed during document.open"),
         }
         if opened_frame.is_some() && loaded {
             break;
@@ -899,15 +908,18 @@ fn document_close_finishes_after_a_pending_blocking_script() {
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut loaded = false;
     while Instant::now() < deadline {
-        let Some(event) = client
+        match client
             .read_event(Duration::from_millis(200))
             .expect("read event")
-        else {
-            continue;
-        };
-        if event["method"] == json!("Page.loadEventFired") {
-            loaded = true;
-            break;
+        {
+            cdp::ClientEvent::Event(event) => {
+                if event["method"] == json!("Page.loadEventFired") {
+                    loaded = true;
+                    break;
+                }
+            }
+            cdp::ClientEvent::Idle => {}
+            cdp::ClientEvent::Closed => panic!("cdp connection closed during document.close"),
         }
     }
     assert!(
@@ -977,21 +989,27 @@ fn an_isolated_world_is_recreated_for_a_new_document() {
 
     let deadline = Instant::now() + Duration::from_secs(5);
     let second_id = loop {
-        let event = client
+        match client
             .read_event(Duration::from_millis(500))
-            .expect("read event");
-        if let Some(event) = event
-            && event["method"] == json!("Runtime.executionContextCreated")
-            && event["params"]["context"]["name"] == json!("utility")
-            && event["params"]["context"]["auxData"]["frameId"] == json!(frame_id)
+            .expect("read event")
         {
-            let id = event["params"]["context"]["id"]
-                .as_u64()
-                .expect("context id");
-            if id == first_id {
-                continue;
+            cdp::ClientEvent::Event(event)
+                if event["method"] == json!("Runtime.executionContextCreated")
+                    && event["params"]["context"]["name"] == json!("utility")
+                    && event["params"]["context"]["auxData"]["frameId"] == json!(frame_id) =>
+            {
+                let id = event["params"]["context"]["id"]
+                    .as_u64()
+                    .expect("context id");
+                if id == first_id {
+                    continue;
+                }
+                break id;
             }
-            break id;
+            cdp::ClientEvent::Event(_) | cdp::ClientEvent::Idle => {}
+            cdp::ClientEvent::Closed => {
+                panic!("cdp connection closed before the isolated world was recreated");
+            }
         }
         assert!(
             Instant::now() < deadline,
@@ -1246,30 +1264,21 @@ fn navigate_and_wait_load(client: &mut cdp::Client, session: &str, url: &str) {
         .expect("navigate");
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
-        if let Some(event) = client
+        match client
             .read_event(Duration::from_millis(200))
             .expect("read event")
-            && event["method"] == json!("Page.loadEventFired")
         {
-            return;
+            cdp::ClientEvent::Event(event) if event["method"] == json!("Page.loadEventFired") => {
+                return;
+            }
+            cdp::ClientEvent::Event(_) | cdp::ClientEvent::Idle => {}
+            cdp::ClientEvent::Closed => panic!("cdp connection closed while loading {url}"),
         }
     }
     panic!("timed out waiting for Page.loadEventFired on {url}");
 }
 
-// https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-executionContextCreated
-#[test]
-fn cross_site_navigation_announces_the_new_context_before_frame_navigated() {
-    let server = TestServer::start(
-        vec![(
-            "/",
-            ok("text/html", b"<!doctype html><title>cross-site</title>"),
-        )],
-        None,
-    );
-    let port = server.address().port();
-    let (_fixture, mut client) = start();
-
+fn attach_enabled_target(client: &mut cdp::Client) -> (String, String) {
     let created = client
         .call("Target.createTarget", &json!({"url": "about:blank"}), None)
         .expect("create");
@@ -1288,6 +1297,22 @@ fn cross_site_navigation_announces_the_new_context_before_frame_navigated() {
     client
         .call("Runtime.enable", &json!({}), Some(&session))
         .expect("runtime enable");
+    (target_id, session)
+}
+
+// https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-executionContextCreated
+#[test]
+fn cross_site_navigation_announces_the_new_context_before_frame_navigated() {
+    let server = TestServer::start(
+        vec![(
+            "/",
+            ok("text/html", b"<!doctype html><title>cross-site</title>"),
+        )],
+        None,
+    );
+    let port = server.address().port();
+    let (_fixture, mut client) = start();
+    let (target_id, session) = attach_enabled_target(&mut client);
 
     navigate_and_wait_load(&mut client, &session, &format!("http://127.0.0.1:{port}/"));
 
@@ -1304,18 +1329,20 @@ fn cross_site_navigation_announces_the_new_context_before_frame_navigated() {
     let mut cleared_after_navigated = false;
     let mut destroyed_after_navigated = false;
     while Instant::now() < deadline {
-        let Some(event) = client
+        let event = match client
             .read_event(Duration::from_millis(200))
             .expect("read event")
-        else {
-            continue;
+        {
+            cdp::ClientEvent::Event(event) => event,
+            cdp::ClientEvent::Idle => continue,
+            cdp::ClientEvent::Closed => panic!("cdp connection closed during cross-site load"),
         };
         match event["method"].as_str() {
-            Some("Page.frameNavigated") => {
-                if !navigated && event["params"]["frame"]["url"] == json!(target_url) {
-                    navigated = true;
-                    context_before_navigated = new_context.is_some();
-                }
+            Some("Page.frameNavigated")
+                if !navigated && event["params"]["frame"]["url"] == json!(target_url) =>
+            {
+                navigated = true;
+                context_before_navigated = new_context.is_some();
             }
             Some("Runtime.executionContextCreated") => {
                 let context = &event["params"]["context"];
@@ -1484,20 +1511,21 @@ fn renderer_crash_emits_target_crashed_and_recovers_on_navigate() {
     let mut saw_inspector = false;
     let mut saw_target = false;
     while Instant::now() < deadline && !(saw_inspector && saw_target) {
-        let Some(event) = client
+        match client
             .read_event(Duration::from_millis(200))
             .expect("read event")
-        else {
-            continue;
-        };
-        match event["method"].as_str() {
-            Some("Inspector.targetCrashed") if event["sessionId"] == json!(session) => {
-                saw_inspector = true;
-            }
-            Some("Target.targetCrashed") if event["params"]["targetId"] == json!(target_id) => {
-                saw_target = true;
-            }
-            _ => {}
+        {
+            cdp::ClientEvent::Event(event) => match event["method"].as_str() {
+                Some("Inspector.targetCrashed") if event["sessionId"] == json!(session) => {
+                    saw_inspector = true;
+                }
+                Some("Target.targetCrashed") if event["params"]["targetId"] == json!(target_id) => {
+                    saw_target = true;
+                }
+                _ => {}
+            },
+            cdp::ClientEvent::Idle => {}
+            cdp::ClientEvent::Closed => panic!("cdp connection closed before the crash notices"),
         }
     }
     assert!(saw_inspector, "missing Inspector.targetCrashed");
@@ -1576,16 +1604,23 @@ fn each_frame_reports_its_own_execution_context() {
 
     let deadline = Instant::now() + Duration::from_secs(5);
     let child_context = loop {
-        let event = client
+        match client
             .read_event(Duration::from_millis(500))
-            .expect("read event");
-        if let Some(event) = event
-            && event["method"] == json!("Runtime.executionContextCreated")
-            && event["params"]["context"]["auxData"]["frameId"] == json!(child_frame_id)
+            .expect("read event")
         {
-            break event["params"]["context"]["id"]
-                .as_u64()
-                .expect("context id");
+            cdp::ClientEvent::Event(event)
+                if event["method"] == json!("Runtime.executionContextCreated")
+                    && event["params"]["context"]["auxData"]["frameId"]
+                        == json!(child_frame_id) =>
+            {
+                break event["params"]["context"]["id"]
+                    .as_u64()
+                    .expect("context id");
+            }
+            cdp::ClientEvent::Event(_) | cdp::ClientEvent::Idle => {}
+            cdp::ClientEvent::Closed => {
+                panic!("cdp connection closed before the child frame reported a context");
+            }
         }
         assert!(
             Instant::now() < deadline,

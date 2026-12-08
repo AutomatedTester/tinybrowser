@@ -3,7 +3,9 @@
 
 mod blob;
 
-pub use blob::{BlobOrigin, BlobRecord, MAX_OBJECT_URL_BYTES, ObjectUrlStore, object_url_key};
+pub use blob::{
+    BlobOrigin, BlobRecord, MAX_OBJECT_URL_BYTES, ObjectUrlError, ObjectUrlStore, object_url_key,
+};
 
 use std::collections::HashMap;
 use std::fmt;
@@ -139,6 +141,26 @@ pub enum StorageError {
     QuotaExceeded,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StorageLimits {
+    pub per_origin: usize,
+    pub aggregate_remaining: usize,
+}
+
+impl StorageLimits {
+    #[must_use]
+    pub fn effective_bytes(self) -> usize {
+        self.per_origin.min(self.aggregate_remaining)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ImportReport {
+    pub imported: usize,
+    pub invalid_origins: Vec<String>,
+    pub quota_exceeded: Vec<String>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct StorageArea {
     entries: Vec<(String, String)>,
@@ -179,7 +201,7 @@ impl StorageArea {
         &mut self,
         key: &str,
         value: &str,
-        max_bytes: usize,
+        limits: StorageLimits,
     ) -> Result<Option<StorageChange>, StorageError> {
         let existing = self.entries.iter().position(|(stored, _)| stored == key);
         let old = existing.map(|index| self.entries[index].1.clone());
@@ -188,7 +210,7 @@ impl StorageArea {
         }
         let used = self.used_bytes();
         let replaced = old.as_ref().map_or(0, |old| key.len() + old.len());
-        if used - replaced + key.len() + value.len() > max_bytes.min(STORAGE_QUOTA_BYTES) {
+        if used - replaced + key.len() + value.len() > limits.effective_bytes() {
             return Err(StorageError::QuotaExceeded);
         }
         if let Some(index) = existing {
@@ -228,18 +250,40 @@ fn set_bounded_area(
     origin: &StorageKey,
     key: &str,
     value: &str,
-    total_limit: usize,
+    aggregate_limit: usize,
 ) -> Result<Option<StorageChange>, StorageError> {
     let other_used: usize = areas
         .iter()
         .filter(|(key_origin, _)| *key_origin != origin)
         .map(|(_, area)| area.used_bytes())
         .sum();
-    let limit = total_limit.saturating_sub(other_used);
+    let limits = StorageLimits {
+        per_origin: STORAGE_QUOTA_BYTES,
+        aggregate_remaining: aggregate_limit.saturating_sub(other_used),
+    };
     areas
         .entry(origin.clone())
         .or_default()
-        .set(key, value, limit)
+        .set(key, value, limits)
+}
+
+fn import_rows(
+    areas: &mut HashMap<StorageKey, StorageArea>,
+    rows: impl IntoIterator<Item = (String, String, String)>,
+    aggregate_limit: usize,
+) -> ImportReport {
+    let mut report = ImportReport::default();
+    for (origin, key, value) in rows {
+        let Some(parsed) = StorageKey::parse(&origin) else {
+            report.invalid_origins.push(origin);
+            continue;
+        };
+        match set_bounded_area(areas, &parsed, &key, &value, aggregate_limit) {
+            Ok(_) => report.imported += 1,
+            Err(StorageError::QuotaExceeded) => report.quota_exceeded.push(parsed.to_string()),
+        }
+    }
+    report
 }
 
 #[derive(Default)]
@@ -348,16 +392,10 @@ impl StorageAreas {
         rows
     }
 
-    pub fn import(&self, rows: impl IntoIterator<Item = (String, String, String)>) {
+    pub fn import(&self, rows: impl IntoIterator<Item = (String, String, String)>) -> ImportReport {
         let mut areas = self.areas.lock().unwrap_or_else(PoisonError::into_inner);
         areas.clear();
-        for (origin, key, value) in rows {
-            let Some(origin) = StorageKey::parse(&origin) else {
-                continue;
-            };
-            let _result =
-                set_bounded_area(&mut areas, &origin, &key, &value, TOTAL_STORAGE_QUOTA_BYTES);
-        }
+        import_rows(&mut areas, rows, TOTAL_STORAGE_QUOTA_BYTES)
     }
 }
 
@@ -383,13 +421,16 @@ impl<K: Copy + Eq + Hash> SessionStorage<K> {
     }
 
     // https://html.spec.whatwg.org/multipage/document-sequences.html#copy-session-storage
-    pub fn copy(&self, source: K, target: K) {
+    pub fn copy(&self, source: K, target: K) -> bool {
         let mut namespaces = self
             .namespaces
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let namespace = namespaces.get(&source).cloned().unwrap_or_default();
+        let Some(namespace) = namespaces.get(&source).cloned() else {
+            return false;
+        };
         namespaces.insert(target, namespace);
+        true
     }
 
     pub fn remove_namespace(&self, namespace: K) {
@@ -500,21 +541,26 @@ impl<K: Copy + Eq + Hash> SessionStorage<K> {
         rows
     }
 
-    pub fn import(&self, namespace: K, rows: impl IntoIterator<Item = (String, String, String)>) {
+    pub fn import(
+        &self,
+        namespace: K,
+        rows: impl IntoIterator<Item = (String, String, String)>,
+    ) -> ImportReport {
         let mut namespaces = self
             .namespaces
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let areas = namespaces.entry(namespace).or_default();
         areas.clear();
-        for (origin, key, value) in rows {
-            let Some(origin) = StorageKey::parse(&origin) else {
-                continue;
-            };
-            let _result =
-                set_bounded_area(areas, &origin, &key, &value, SESSION_STORAGE_QUOTA_BYTES);
-        }
+        import_rows(areas, rows, SESSION_STORAGE_QUOTA_BYTES)
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StorageTarget<K> {
+    Local { origin: StorageKey },
+    Session { namespace: K, origin: StorageKey },
+    IndexedDb { origin: StorageKey },
 }
 
 pub struct StorageService<K> {
@@ -553,8 +599,8 @@ impl<K: Copy + Eq + Hash> StorageService<K> {
         self.session.create(namespace);
     }
 
-    pub fn copy_session(&self, source: K, target: K) {
-        self.session.copy(source, target);
+    pub fn copy_session(&self, source: K, target: K) -> bool {
+        self.session.copy(source, target)
     }
 
     pub fn remove_session(&self, namespace: K) {
@@ -568,68 +614,55 @@ impl<K: Copy + Eq + Hash> StorageService<K> {
     }
 
     #[must_use]
-    pub fn get(
-        &self,
-        kind: StorageKind,
-        namespace: K,
-        origin: &StorageKey,
-        key: &str,
-    ) -> Option<String> {
-        match kind {
-            StorageKind::Local => self.local.get(origin, key),
-            StorageKind::Session => self.session.get(namespace, origin, key),
-            StorageKind::IndexedDb => self.indexed_db.get(origin, key),
+    pub fn get(&self, target: &StorageTarget<K>, key: &str) -> Option<String> {
+        match target {
+            StorageTarget::Local { origin } => self.local.get(origin, key),
+            StorageTarget::Session { namespace, origin } => {
+                self.session.get(*namespace, origin, key)
+            }
+            StorageTarget::IndexedDb { origin } => self.indexed_db.get(origin, key),
         }
     }
 
     #[must_use]
-    pub fn keys(&self, kind: StorageKind, namespace: K, origin: &StorageKey) -> Vec<String> {
-        match kind {
-            StorageKind::Local => self.local.keys(origin),
-            StorageKind::Session => self.session.keys(namespace, origin),
-            StorageKind::IndexedDb => self.indexed_db.keys(origin),
+    pub fn keys(&self, target: &StorageTarget<K>) -> Vec<String> {
+        match target {
+            StorageTarget::Local { origin } => self.local.keys(origin),
+            StorageTarget::Session { namespace, origin } => self.session.keys(*namespace, origin),
+            StorageTarget::IndexedDb { origin } => self.indexed_db.keys(origin),
         }
     }
 
     pub fn set(
         &self,
-        kind: StorageKind,
-        namespace: K,
-        origin: &StorageKey,
+        target: &StorageTarget<K>,
         key: &str,
         value: &str,
     ) -> Result<Option<StorageChange>, StorageError> {
-        match kind {
-            StorageKind::Local => self.local.set(origin, key, value),
-            StorageKind::Session => self.session.set(namespace, origin, key, value),
-            StorageKind::IndexedDb => self.indexed_db.set(origin, key, value),
+        match target {
+            StorageTarget::Local { origin } => self.local.set(origin, key, value),
+            StorageTarget::Session { namespace, origin } => {
+                self.session.set(*namespace, origin, key, value)
+            }
+            StorageTarget::IndexedDb { origin } => self.indexed_db.set(origin, key, value),
         }
     }
 
-    pub fn remove(
-        &self,
-        kind: StorageKind,
-        namespace: K,
-        origin: &StorageKey,
-        key: &str,
-    ) -> Option<StorageChange> {
-        match kind {
-            StorageKind::Local => self.local.remove(origin, key),
-            StorageKind::Session => self.session.remove(namespace, origin, key),
-            StorageKind::IndexedDb => self.indexed_db.remove(origin, key),
+    pub fn remove(&self, target: &StorageTarget<K>, key: &str) -> Option<StorageChange> {
+        match target {
+            StorageTarget::Local { origin } => self.local.remove(origin, key),
+            StorageTarget::Session { namespace, origin } => {
+                self.session.remove(*namespace, origin, key)
+            }
+            StorageTarget::IndexedDb { origin } => self.indexed_db.remove(origin, key),
         }
     }
 
-    pub fn clear(
-        &self,
-        kind: StorageKind,
-        namespace: K,
-        origin: &StorageKey,
-    ) -> Option<StorageChange> {
-        match kind {
-            StorageKind::Local => self.local.clear(origin),
-            StorageKind::Session => self.session.clear(namespace, origin),
-            StorageKind::IndexedDb => self.indexed_db.clear(origin),
+    pub fn clear(&self, target: &StorageTarget<K>) -> Option<StorageChange> {
+        match target {
+            StorageTarget::Local { origin } => self.local.clear(origin),
+            StorageTarget::Session { namespace, origin } => self.session.clear(*namespace, origin),
+            StorageTarget::IndexedDb { origin } => self.indexed_db.clear(origin),
         }
     }
 }
@@ -637,8 +670,9 @@ impl<K: Copy + Eq + Hash> StorageService<K> {
 #[cfg(test)]
 mod tests {
     use super::{
-        SESSION_STORAGE_QUOTA_BYTES, STORAGE_QUOTA_BYTES, SessionStorage, StorageAreas,
-        StorageChange, StorageError, StorageKey, StorageKind, StorageService,
+        ImportReport, SESSION_STORAGE_QUOTA_BYTES, STORAGE_QUOTA_BYTES, SessionStorage,
+        StorageArea, StorageAreas, StorageChange, StorageError, StorageKey, StorageLimits,
+        StorageService, StorageTarget,
     };
 
     #[test]
@@ -681,9 +715,20 @@ mod tests {
         let service: StorageService<u64> = StorageService::default();
         service.create_session(1);
         let origin = StorageKey::parse("https://app.test").expect("origin");
+        let local = StorageTarget::Local {
+            origin: origin.clone(),
+        };
+        let session_one = StorageTarget::Session {
+            namespace: 1,
+            origin: origin.clone(),
+        };
+        let session_two = StorageTarget::Session {
+            namespace: 2,
+            origin,
+        };
 
         assert_eq!(
-            service.set(StorageKind::Local, 1, &origin, "k", "v1"),
+            service.set(&local, "k", "v1"),
             Ok(Some(StorageChange::Set {
                 key: "k".to_owned(),
                 old_value: None,
@@ -691,39 +736,62 @@ mod tests {
             }))
         );
         assert_eq!(
-            service.set(StorageKind::Local, 1, &origin, "k", "v1"),
+            service.set(&local, "k", "v1"),
             Ok(None),
             "unchanged writes produce no storage change event"
         );
         assert_eq!(
-            service.set(StorageKind::Session, 1, &origin, "k", "s1"),
+            service.set(&session_one, "k", "s1"),
             Ok(Some(StorageChange::Set {
                 key: "k".to_owned(),
                 old_value: None,
                 new_value: "s1".to_owned(),
             }))
         );
-        service.copy_session(1, 2);
+        assert!(service.copy_session(1, 2));
         assert_eq!(
-            service
-                .get(StorageKind::Session, 2, &origin, "k")
-                .as_deref(),
-            Some("s1")
+            service.get(&session_two, "k").as_deref(),
+            Some("s1"),
+            "copy_session copies the existing namespace to the target"
         );
-        let _ = service.set(StorageKind::Session, 2, &origin, "k", "s2");
+        let _ = service.set(&session_two, "k", "s2");
         assert_eq!(
-            service
-                .get(StorageKind::Session, 1, &origin, "k")
-                .as_deref(),
+            service.get(&session_one, "k").as_deref(),
             Some("s1"),
             "copied session namespaces diverge independently"
+        );
+        assert!(
+            !service.copy_session(9, 10),
+            "copying an absent namespace reports that nothing was copied"
         );
 
         let huge = "x".repeat(STORAGE_QUOTA_BYTES + 1);
         assert_eq!(
-            service.set(StorageKind::Local, 1, &origin, "big", &huge),
+            service.set(&local, "big", &huge),
             Err(StorageError::QuotaExceeded)
         );
+    }
+
+    #[test]
+    fn storage_limits_make_the_effective_ceiling_explicit() {
+        let half = STORAGE_QUOTA_BYTES / 2;
+        let aggregate = StorageLimits {
+            per_origin: STORAGE_QUOTA_BYTES,
+            aggregate_remaining: half,
+        };
+        assert_eq!(aggregate.effective_bytes(), half);
+        let mut area = StorageArea::default();
+        assert_eq!(
+            area.set("k", &"x".repeat(half), aggregate),
+            Err(StorageError::QuotaExceeded),
+            "the aggregate remainder bounds a write below the origin quota"
+        );
+
+        let per_origin = StorageLimits {
+            per_origin: half,
+            aggregate_remaining: STORAGE_QUOTA_BYTES,
+        };
+        assert!(area.set("k", &"x".repeat(half - 1), per_origin).is_ok());
     }
 
     #[test]
@@ -972,7 +1040,16 @@ mod tests {
                 )
             })
             .collect();
-        storage.import(rows);
+        let report = storage.import(rows);
+        assert_eq!(
+            report,
+            ImportReport {
+                imported: 12,
+                invalid_origins: Vec::new(),
+                quota_exceeded: vec!["https://o12.test".to_owned(), "https://o13.test".to_owned()],
+            },
+            "import reports the rows it had to drop"
+        );
         let exported = storage.export();
         assert_eq!(
             exported.len(),
@@ -997,5 +1074,28 @@ mod tests {
             })),
             "a rejected import row must not reserve quota"
         );
+    }
+
+    #[test]
+    fn import_reports_invalid_origins_instead_of_silently_dropping_them() {
+        let storage = StorageAreas::default();
+        let report = storage.import(vec![
+            ("https://ok.test".to_owned(), "k".to_owned(), "1".to_owned()),
+            (
+                "about:blank".to_owned(),
+                "opaque".to_owned(),
+                "2".to_owned(),
+            ),
+            ("null".to_owned(), "null".to_owned(), "3".to_owned()),
+        ]);
+        assert_eq!(
+            report,
+            ImportReport {
+                imported: 1,
+                invalid_origins: vec!["about:blank".to_owned(), "null".to_owned()],
+                quota_exceeded: Vec::new(),
+            }
+        );
+        assert_eq!(storage.export().len(), 1);
     }
 }

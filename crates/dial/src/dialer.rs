@@ -13,10 +13,7 @@ use url::Url;
 
 use crate::body::{BodyEvent, BodyMode, BodyReader};
 use crate::cache::{CacheDecision, HttpCache, Validators};
-use crate::{
-    DialHead, Initiator, dial_failure, outbound_request, refused_redirect, sent_headers,
-    watch_redirects,
-};
+use crate::{DialHead, Initiator, dial_failure, outbound_request, sent_headers, watch_redirects};
 
 // https://fetch.spec.whatwg.org/#http-network-or-cache-fetch
 #[derive(Default)]
@@ -267,15 +264,13 @@ impl Dialer {
         let deadline = Instant::now() + crate::budget(request);
         let permit = admission.acquire(deadline).await?;
         validators.apply(&mut outbound)?;
-        let blocked_redirect =
-            watch_redirects(request, initiator.origin, &mut outbound, initiator.redirect);
+        watch_redirects(request, initiator.origin, &mut outbound, initiator.redirect);
         let response = match self.agent.send(outbound).await {
             Ok(response) => response,
-            Err(error) => {
-                let done =
-                    refused_redirect(&blocked_redirect).ok_or_else(|| dial_failure(&error))?;
-                return Ok(HeadResult::Done(Box::new(done)));
+            Err(net::NetError::RedirectBlocked { url }) => {
+                return Ok(HeadResult::Done(Box::new(DialOutcome::blocked_by_csp(url))));
             }
+            Err(error) => return Err(dial_failure(&error)),
         };
         // https://fetch.spec.whatwg.org/#concept-main-fetch
         if request.integrity.is_some() && response.response_type().is_opaque() {
@@ -461,12 +456,12 @@ mod tests {
                 .map(|(_, value)| net::isomorphic_decode(value));
             Box::pin(async move {
                 let mut headers = HeaderMap::new();
-                headers.insert("cache-control", "max-age=60").unwrap();
-                headers.insert("access-control-allow-origin", "*").unwrap();
+                headers.append("cache-control", "max-age=60").unwrap();
+                headers.append("access-control-allow-origin", "*").unwrap();
                 headers
-                    .insert("access-control-allow-headers", "x-tab")
+                    .append("access-control-allow-headers", "x-tab")
                     .unwrap();
-                headers.insert("content-type", "text/css").unwrap();
+                headers.append("content-type", "text/css").unwrap();
                 Ok(WireResponse {
                     status: 200,
                     headers,
@@ -506,11 +501,11 @@ mod tests {
                 .map(|(_, value)| net::isomorphic_decode(value));
             Box::pin(async move {
                 let mut headers = HeaderMap::new();
-                headers.insert("access-control-allow-origin", "*").unwrap();
-                headers.insert("etag", "\"e\"").unwrap();
+                headers.append("access-control-allow-origin", "*").unwrap();
+                headers.append("etag", "\"e\"").unwrap();
                 if call == 0 {
-                    headers.insert("cache-control", "max-age=0").unwrap();
-                    headers.insert("content-length", "6").unwrap();
+                    headers.append("cache-control", "max-age=0").unwrap();
+                    headers.append("content-length", "6").unwrap();
                     Ok(WireResponse {
                         status: 200,
                         headers,
@@ -519,8 +514,8 @@ mod tests {
                         address_space: net::AddressSpace::Public,
                     })
                 } else {
-                    headers.insert("cache-control", "max-age=60").unwrap();
-                    headers.insert("content-length", "999").unwrap();
+                    headers.append("cache-control", "max-age=60").unwrap();
+                    headers.append("content-length", "999").unwrap();
                     Ok(WireResponse {
                         status: 304,
                         headers,
