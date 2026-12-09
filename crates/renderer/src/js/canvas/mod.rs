@@ -24,7 +24,7 @@ use num_traits::ToPrimitive as _;
 use std::sync::Arc;
 
 use crate::dom::tree::NodeId;
-use crate::js::bindings::{attribute_value, world, wrap_node};
+use crate::js::bindings::{Optional, attribute_value, world, wrap_node};
 use path2d::JsPath2D;
 use state::serialize_color;
 
@@ -1254,7 +1254,7 @@ fn arc(
     radius: Coerced<f64>,
     start: Coerced<f64>,
     end: Coerced<f64>,
-    counterclockwise: Opt<Coerced<bool>>,
+    counterclockwise: Optional<Coerced<bool>>,
 ) -> Result<()> {
     let counterclockwise = counterclockwise.0.is_some_and(|value| *value);
     if !(*x).is_finite()
@@ -2286,13 +2286,13 @@ fn put_image_data<'js>(
 fn create_image_data<'js>(
     this: This<Object<'js>>,
     first: Value<'js>,
-    second: Opt<Coerced<f64>>,
+    second: Opt<Value<'js>>,
 ) -> Result<Value<'js>> {
     let ctx = this.0.ctx();
     context_canvas_id(ctx, &this.0)?;
     if let Some(second) = second.0 {
         let width = *Coerced::<f64>::from_js(ctx, first)?;
-        let height = *second;
+        let height = *Coerced::<f64>::from_js(ctx, second)?;
         let width = enforce_long(ctx, width)?.unsigned_abs();
         let height = enforce_long(ctx, height)?.unsigned_abs();
         if width == 0 || height == 0 {
@@ -3200,7 +3200,7 @@ fn fill_text(
     text: CanvasString,
     x: Coerced<f64>,
     y: Coerced<f64>,
-    max_width: Opt<Coerced<f64>>,
+    max_width: Optional<Coerced<f64>>,
 ) -> Result<()> {
     draw_text(this, &text, *x, *y, max_width.0.as_deref().copied(), false)
 }
@@ -3210,7 +3210,7 @@ fn stroke_text(
     text: CanvasString,
     x: Coerced<f64>,
     y: Coerced<f64>,
-    max_width: Opt<Coerced<f64>>,
+    max_width: Optional<Coerced<f64>>,
 ) -> Result<()> {
     draw_text(this, &text, *x, *y, max_width.0.as_deref().copied(), true)
 }

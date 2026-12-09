@@ -224,6 +224,15 @@ run_mime_guard() {
   return "$status"
 }
 
+run_optional_argument_guard() {
+  local status=0
+  if grep -rnE '\bOpt<[[:space:]]*Coerced\b' crates/renderer/src --include='*.rs'; then
+    echo "optional arguments: take a WebIDL optional argument as bindings::Optional, which reads an explicit undefined as missing" >&2
+    status=1
+  fi
+  return "$status"
+}
+
 run_build() {
   run_rust
   run_tool python3 tools/wpt/cli.py selftest
@@ -238,6 +247,7 @@ run_lint() {
   run_animation_frame_guard
   run_media_feature_guard
   run_mime_guard
+  run_optional_argument_guard
   run_comments
   run_js
   run_py

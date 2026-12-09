@@ -59,6 +59,26 @@ pub(crate) struct WebIdlCodeUnits(pub(crate) crate::dom_string::DomString);
 // https://webidl.spec.whatwg.org/#es-unsigned-long
 pub(crate) struct WebIdlUnsignedLong(pub(crate) u32);
 
+// https://webidl.spec.whatwg.org/#js-overloads
+pub(crate) struct Optional<T>(pub(crate) Option<T>);
+
+impl<'js, T: rquickjs::FromJs<'js>> rquickjs::function::FromParam<'js> for Optional<T> {
+    fn param_requirement() -> rquickjs::function::ParamRequirement {
+        rquickjs::function::ParamRequirement::optional()
+    }
+
+    fn from_param<'a>(params: &mut rquickjs::function::ParamsAccessor<'a, 'js>) -> Result<Self> {
+        if params.is_empty() {
+            return Ok(Self(None));
+        }
+        let value = params.arg();
+        if value.is_undefined() {
+            return Ok(Self(None));
+        }
+        Ok(Self(Some(T::from_js(params.ctx(), value)?)))
+    }
+}
+
 // https://webidl.spec.whatwg.org/#es-DOMString
 pub(crate) fn webidl_to_string<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> Result<String> {
     webidl_to_js_string(ctx, value)?.to_string()

@@ -9,7 +9,7 @@ use rquickjs::{Class, Ctx, Exception, FromJs, Result, Value};
 
 use super::state::Canvas2D;
 use super::{f32_of, round_rect_radii};
-use crate::js::bindings::throw_dom;
+use crate::js::bindings::{Optional, throw_dom};
 
 #[derive(rquickjs::JsLifetime)]
 #[rquickjs::class(rename = "Path2D")]
@@ -128,7 +128,7 @@ impl JsPath2D {
         radius: Coerced<f64>,
         start: Coerced<f64>,
         end: Coerced<f64>,
-        counterclockwise: Opt<Coerced<bool>>,
+        counterclockwise: Optional<Coerced<bool>>,
     ) -> Result<()> {
         if ![*x, *y, *radius, *start, *end]
             .iter()
@@ -191,7 +191,7 @@ impl JsPath2D {
         rotation: Coerced<f64>,
         start: Coerced<f64>,
         end: Coerced<f64>,
-        counterclockwise: Opt<Coerced<bool>>,
+        counterclockwise: Optional<Coerced<bool>>,
     ) -> Result<()> {
         if ![*x, *y, *radius_x, *radius_y, *rotation, *start, *end]
             .iter()

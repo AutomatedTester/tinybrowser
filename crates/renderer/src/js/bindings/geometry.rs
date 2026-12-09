@@ -1,8 +1,8 @@
 // https://drafts.fxtf.org/geometry/#DOMPoint
 // https://drafts.fxtf.org/geometry/#dictdef-dompointinit
 
+use super::Optional;
 use rquickjs::class::Trace;
-use rquickjs::prelude::Opt;
 use rquickjs::{Coerced, Ctx, Result};
 
 #[derive(Trace, rquickjs::JsLifetime)]
@@ -18,10 +18,10 @@ pub(crate) struct JsDomPoint {
 impl JsDomPoint {
     #[qjs(constructor)]
     fn new(
-        x: Opt<Coerced<f64>>,
-        y: Opt<Coerced<f64>>,
-        z: Opt<Coerced<f64>>,
-        w: Opt<Coerced<f64>>,
+        x: Optional<Coerced<f64>>,
+        y: Optional<Coerced<f64>>,
+        z: Optional<Coerced<f64>>,
+        w: Optional<Coerced<f64>>,
     ) -> Self {
         Self {
             x: x.0.map_or(0.0, |value| *value),
@@ -85,10 +85,10 @@ pub(crate) struct JsDomPointReadOnly {
 impl JsDomPointReadOnly {
     #[qjs(constructor)]
     fn new(
-        x: Opt<Coerced<f64>>,
-        y: Opt<Coerced<f64>>,
-        z: Opt<Coerced<f64>>,
-        w: Opt<Coerced<f64>>,
+        x: Optional<Coerced<f64>>,
+        y: Optional<Coerced<f64>>,
+        z: Optional<Coerced<f64>>,
+        w: Optional<Coerced<f64>>,
     ) -> Self {
         Self {
             x: x.0.map_or(0.0, |value| *value),
@@ -133,10 +133,10 @@ pub(crate) struct JsDomRect {
 impl JsDomRect {
     #[qjs(constructor)]
     fn new(
-        x: Opt<Coerced<f64>>,
-        y: Opt<Coerced<f64>>,
-        width: Opt<Coerced<f64>>,
-        height: Opt<Coerced<f64>>,
+        x: Optional<Coerced<f64>>,
+        y: Optional<Coerced<f64>>,
+        width: Optional<Coerced<f64>>,
+        height: Optional<Coerced<f64>>,
     ) -> Self {
         Self {
             x: x.0.map_or(0.0, |value| *value),
