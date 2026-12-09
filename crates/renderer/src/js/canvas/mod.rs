@@ -1460,21 +1460,23 @@ fn round_rect_radius(value: &Value<'_>) -> Result<Option<(f32, f32)>> {
 }
 
 // https://html.spec.whatwg.org/multipage/canvas.html#canvasfillrule
-fn fill_rule(ctx: &Ctx<'_>, rule: Option<&CanvasString>) -> Result<bool> {
-    match rule {
-        None => Ok(false),
-        Some(rule) => match &**rule {
-            "nonzero" | "undefined" => Ok(false),
-            "evenodd" => Ok(true),
-            _ => Err(Exception::throw_type(ctx, "invalid fill rule")),
-        },
+// https://html.spec.whatwg.org/multipage/canvas.html#canvasfillrule
+// https://webidl.spec.whatwg.org/#js-overloads
+fn fill_rule<'js>(ctx: &Ctx<'js>, rule: Option<Value<'js>>) -> Result<bool> {
+    let Some(rule) = rule.filter(|rule| !rule.is_undefined()) else {
+        return Ok(false);
+    };
+    match &*CanvasString::from_js(ctx, rule)? {
+        "nonzero" => Ok(false),
+        "evenodd" => Ok(true),
+        _ => Err(Exception::throw_type(ctx, "invalid fill rule")),
     }
 }
 
 fn fill<'js>(
     this: This<Object<'js>>,
     first: Opt<Value<'js>>,
-    second: Opt<CanvasString>,
+    second: Opt<Value<'js>>,
 ) -> Result<()> {
     let ctx = this.0.ctx();
     if let Some(value) = first.0 {
@@ -1485,7 +1487,7 @@ fn fill<'js>(
             return with_canvas(ctx, &this.0, |canvas| canvas.fill(false));
         }
         if let Ok(path) = Class::<JsPath2D>::from_value(&value) {
-            let even_odd = fill_rule(ctx, second.0.as_ref())?;
+            let even_odd = fill_rule(ctx, second.0)?;
             let path = path.borrow();
             return with_canvas(ctx, &this.0, |canvas| {
                 canvas.fill_borrowed_path(&path.canvas.borrow(), even_odd);
@@ -1494,8 +1496,7 @@ fn fill<'js>(
         if second.0.is_some() {
             return Err(Exception::throw_type(ctx, "fill expects a Path2D"));
         }
-        let rule = CanvasString::from_js(ctx, value)?;
-        let even_odd = fill_rule(ctx, Some(&rule))?;
+        let even_odd = fill_rule(ctx, Some(value))?;
         return with_canvas(ctx, &this.0, |canvas| canvas.fill(even_odd));
     }
     with_canvas(ctx, &this.0, |canvas| canvas.fill(false))
@@ -1521,7 +1522,7 @@ fn stroke<'js>(this: This<Object<'js>>, path: Opt<Value<'js>>) -> Result<()> {
 fn clip<'js>(
     this: This<Object<'js>>,
     first: Opt<Value<'js>>,
-    second: Opt<CanvasString>,
+    second: Opt<Value<'js>>,
 ) -> Result<()> {
     let ctx = this.0.ctx();
     if let Some(value) = first.0 {
@@ -1532,7 +1533,7 @@ fn clip<'js>(
             return with_canvas(ctx, &this.0, |canvas| canvas.clip(false));
         }
         if let Ok(path) = Class::<JsPath2D>::from_value(&value) {
-            let even_odd = fill_rule(ctx, second.0.as_ref())?;
+            let even_odd = fill_rule(ctx, second.0)?;
             let path = path.borrow();
             return with_canvas(ctx, &this.0, |canvas| {
                 canvas.clip_borrowed_path(&path.canvas.borrow(), even_odd);
@@ -1541,8 +1542,7 @@ fn clip<'js>(
         if second.0.is_some() {
             return Err(Exception::throw_type(ctx, "clip expects a Path2D"));
         }
-        let rule = CanvasString::from_js(ctx, value)?;
-        let even_odd = fill_rule(ctx, Some(&rule))?;
+        let even_odd = fill_rule(ctx, Some(value))?;
         return with_canvas(ctx, &this.0, |canvas| canvas.clip(even_odd));
     }
     with_canvas(ctx, &this.0, |canvas| canvas.clip(false))
@@ -1570,12 +1570,7 @@ fn is_point_in_path<'js>(
         .ok_or_else(|| Exception::throw_type(ctx, "isPointInPath needs y"))?;
     let x = f32_of(*Coerced::<f64>::from_js(ctx, x.clone())?);
     let y = f32_of(*Coerced::<f64>::from_js(ctx, y.clone())?);
-    let rule = args
-        .0
-        .get(offset + 2)
-        .map(|value| CanvasString::from_js(ctx, value.clone()))
-        .transpose()?;
-    let even_odd = fill_rule(ctx, rule.as_ref())?;
+    let even_odd = fill_rule(ctx, args.0.get(offset + 2).cloned())?;
     let Some(path) = path else {
         return with_canvas(ctx, &this.0, |canvas| {
             canvas.is_point_in_path(x, y, even_odd)
