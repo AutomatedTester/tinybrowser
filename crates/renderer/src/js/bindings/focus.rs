@@ -1,6 +1,7 @@
 use super::node::element::is_first_summary_child;
 use super::{
-    LegacyNullString, events, host_node_id, webdriver_element, world, world_for_node, wrap_node,
+    LegacyNullString, events, host_node_id, webdriver_element, webdriver_node,
+    webdriver_node_reference, world, world_for_node, wrap_node,
 };
 use enumerated::Enumerated;
 
@@ -908,6 +909,14 @@ pub(crate) fn install_webdriver_bridge(ctx: &Ctx<'_>) -> Result<()> {
         crate::js::host_fn::function(globals.ctx(), 1, wrap_webdriver_element)?,
     )?;
     globals.set(
+        "__tb_webdriver_node_reference",
+        crate::js::host_fn::function(globals.ctx(), 1, wrap_webdriver_node_reference)?,
+    )?;
+    globals.set(
+        "__tb_webdriver_node",
+        crate::js::host_fn::function(globals.ctx(), 1, wrap_webdriver_node)?,
+    )?;
+    globals.set(
         "__tbFrameContainer",
         crate::js::host_fn::function(globals.ctx(), 1, wrap_frame_container)?,
     )?;
@@ -1241,5 +1250,7 @@ crate::js::host_fn::host_fn!(wrap_set_active = set_active(ctx, element: Value<'j
 crate::js::host_fn::host_fn!(wrap_webdriver_set_active_element = webdriver_set_active_element(ctx, element: Value<'js>) -> try ());
 crate::js::host_fn::host_fn!(wrap_focus_next = focus_next(ctx, backward: bool) -> try ());
 crate::js::host_fn::host_fn!(wrap_webdriver_element = webdriver_element(ctx, remote_id: f64) -> try Value<'js>);
+crate::js::host_fn::host_fn!(wrap_webdriver_node_reference = webdriver_node_reference(ctx, value: Value<'js>) -> try Value<'js>);
+crate::js::host_fn::host_fn!(wrap_webdriver_node = webdriver_node(ctx, remote_id: f64) -> try Value<'js>);
 crate::js::host_fn::host_fn!(wrap_frame_container = frame_container(ctx, frame: f64) -> try Value<'js>);
 crate::js::host_fn::host_fn!(wrap_frame_owner = frame_owner(ctx, element: Value<'js>) -> try f64);
