@@ -195,6 +195,7 @@ impl NullServices {
             assignment,
             tab,
             navigates,
+            scripts: Box::default(),
         });
         services
     }

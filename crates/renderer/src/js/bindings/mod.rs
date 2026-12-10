@@ -2469,6 +2469,7 @@ mod realm_tests {
             event_seq: Rc::new(std::cell::Cell::new(0)),
             worker_dir,
             font_ctx: crate::Fonts::system().into_font_context(),
+            tab: Rc::new(std::cell::Cell::new(None)),
         };
         let mut world = World::new(
             Url::parse(url).expect("test url"),

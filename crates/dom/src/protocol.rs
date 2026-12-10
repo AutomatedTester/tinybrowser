@@ -91,7 +91,7 @@ impl WindowId {
     }
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ScriptSource<T = String> {
     Page(T),
     Browser(T),
@@ -754,7 +754,7 @@ pub struct ResponseHead {
     pub history: HistorySnapshot,
     pub viewport: Option<Viewport>,
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-addScriptToEvaluateOnNewDocument
-    pub init_scripts: Vec<(u64, String)>,
+    pub init_scripts: Vec<(u64, ScriptSource)>,
     // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-addBinding
     pub bindings: Vec<String>,
     pub source: ResponseSource,
@@ -1587,6 +1587,15 @@ pub struct LocalWindowInit {
     pub tab: TabState,
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#creating-a-new-browsing-context
     pub navigates: bool,
+    // https://w3c.github.io/webdriver-bidi/#run-webdriver-bidi-preload-scripts — the popup's initial about:blank runs them before the opener returns.
+    pub scripts: Box<LocalWindowScripts>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalWindowScripts {
+    pub init_scripts: Vec<(u64, ScriptSource)>,
+    // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-addBinding
+    pub bindings: Vec<String>,
 }
 
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#window-open-steps

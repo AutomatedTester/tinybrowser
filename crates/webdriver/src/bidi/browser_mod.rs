@@ -49,6 +49,7 @@ pub(crate) async fn create_user_context(state: &Arc<BidiState>, params: &Value) 
         .create_user_context_with(options)
         .await
         .map_err(user_context_error)?;
+    crate::bidi::script::apply_global_preload_scripts(state, &id).await;
     Ok(json!({ "userContext": id.as_str() }))
 }
 

@@ -154,6 +154,8 @@ pub(crate) struct FrameRuntime {
     pub(crate) event_seq: Rc<Cell<u64>>,
     pub(crate) worker_dir: Arc<WorkerDirectory>,
     pub(crate) font_ctx: parley::FontContext,
+    // https://w3c.github.io/webdriver-bidi/#type-browsingContext-BrowsingContext — every frame of one engine is a frame of this tab.
+    pub(crate) tab: Rc<Cell<Option<crate::protocol::WindowId>>>,
 }
 
 impl Deref for FrameRuntime {

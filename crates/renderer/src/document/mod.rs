@@ -832,7 +832,7 @@ impl Document {
     pub(crate) fn with_shared(
         frame: FrameId,
         runtime: &FrameRuntime,
-        init_scripts: &Rc<RefCell<Vec<(u64, String)>>>,
+        init_scripts: &Rc<RefCell<Vec<(u64, crate::ScriptSource)>>>,
         bindings: &Rc<RefCell<Vec<String>>>,
     ) -> Self {
         let document_url = about_blank();
@@ -2043,6 +2043,7 @@ impl Document {
         }
         self.world.borrow_mut().install_sandbox(tab.popup_sandbox);
         self.world.borrow().win_mut().own_window = tab.id;
+        self.world.borrow().runtime.tab.set(tab.id);
         if let Some(window_id) = tab.id {
             self.world
                 .borrow()
@@ -2485,7 +2486,7 @@ impl Document {
 
     fn run_init_scripts(&mut self) {
         let _turn = self.js.as_ref().map(crate::js::JsRealm::enter_turn);
-        let scripts: Vec<String> = self
+        let scripts: Vec<crate::ScriptSource> = self
             .world
             .borrow()
             .win()
@@ -2495,25 +2496,30 @@ impl Document {
             .map(|(_, source)| source.clone())
             .collect();
         for source in scripts {
-            let failed = match self.js.as_ref() {
-                Some(js) => js.eval(&source).is_err(),
-                None => return,
-            };
-            if failed {
+            if self.js.is_none() {
+                return;
+            }
+            if !self.eval_init_script(&source) {
                 self.record_event(RendererEvent::ScriptFailed);
             }
         }
     }
 
-    pub(crate) fn run_init_script(&mut self, source: &str) {
+    // https://w3c.github.io/webdriver-bidi/#run-webdriver-bidi-preload-scripts — a preload runs with browser privileges or in a named sandbox.
+    fn eval_init_script(&mut self, source: &crate::ScriptSource) -> bool {
+        match source {
+            crate::ScriptSource::Page(source) => {
+                self.js.as_ref().is_some_and(|js| js.eval(source).is_ok())
+            }
+            source => self.execute_script_deadline(source.as_ref(), None).is_ok(),
+        }
+    }
+
+    pub(crate) fn run_init_script(&mut self, source: &crate::ScriptSource) {
         if !self.ensure_js_ok() {
             return;
         }
-        let failed = match self.js.as_ref() {
-            Some(js) => js.eval(source).is_err(),
-            None => true,
-        };
-        if failed {
+        if !self.eval_init_script(source) {
             self.record_event(RendererEvent::ScriptFailed);
         }
     }
@@ -2781,7 +2787,10 @@ impl Document {
 
     fn install_parsed(&mut self, parsed: Parsed) -> bool {
         if self.js.is_none() {
-            let skip_js = self.defer_js || self.skip_nested_html_realm(&parsed);
+            // https://w3c.github.io/webdriver-bidi/#run-webdriver-bidi-preload-scripts — init scripts take the realm even for an iframe's initial about:blank.
+            let has_init_scripts = !self.world.borrow().win().init_scripts.borrow().is_empty();
+            let skip_js =
+                (self.defer_js && !has_init_scripts) || self.skip_nested_html_realm(&parsed);
             let document = self.world.borrow_mut().replace_document(parsed);
             self.register_document(document);
             self.apply_viewport();
@@ -2790,7 +2799,13 @@ impl Document {
             if skip_js {
                 return true;
             }
-            self.ensure_js().is_ok()
+            if self.ensure_js().is_err() {
+                return false;
+            }
+            if std::mem::take(&mut self.init_scripts_deferred) {
+                self.run_init_scripts();
+            }
+            true
         } else {
             let document = self.world.borrow_mut().set_document(parsed);
             self.register_document(document);

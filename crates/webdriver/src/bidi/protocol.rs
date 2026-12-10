@@ -182,6 +182,9 @@ const __tbBidi = (() => {
     return out;
   };
   const stringify = value => I.jsonStringify(value);
+  // https://w3c.github.io/webdriver-bidi/#type-browsingContext-BrowsingContext
+  const ownContextId = () =>
+    __TB_CONTEXT_ID_PREFIX__ + host.__tb_tabId + (host.__tb_frameId === 0 ? '' : ':f' + host.__tb_frameId);
 
   if (!host.__tbBidiState) {
     host.__tbBidiState = {
@@ -539,7 +542,7 @@ const __tbBidi = (() => {
             channel: channelName,
             data: serialize(data, maxObjDepth, maxDomDepth, contextId, own, undefined, undefined, includeShadow),
             realm: realmId,
-            context: contextId,
+            preloadSandbox: cfg.__tbPreloadSandbox,
           });
           if (typeof globalThis.__tbBidiChannelEmit === 'function') {
             globalThis.__tbBidiChannelEmit(payload);
@@ -588,7 +591,7 @@ const __tbBidi = (() => {
     }
   }
 
-  return { __proto__: null, st, serialize, deserialize, exceptionDetails, sharedIdFor, nodeForSharedId, stringify, mapItems, awaitPromise };
+  return { __proto__: null, st, serialize, deserialize, exceptionDetails, sharedIdFor, nodeForSharedId, stringify, mapItems, awaitPromise, ownContextId };
 })();
 ";
 
