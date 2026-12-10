@@ -5139,6 +5139,135 @@ mod messaging_tests {
         );
     }
 
+    // https://w3c.github.io/webdriver-bidi/#command-script-evaluate
+    #[test]
+    fn driver_code_skips_page_csp_across_timers_and_awaits() {
+        let mut engine = engine();
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &mount_http(
+                    "https://example.test/driver-csp",
+                    "<!doctype html><script>\
+                     setTimeout(() => { \
+                       try { eval('1'); window.__page = 'ran'; } \
+                       catch (error) { window.__page = error.name; } \
+                     }, 0);\
+                     </script>",
+                    &[("content-security-policy", "default-src 'unsafe-inline'")],
+                ),
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        let started = engine
+            .execute_remote_in(
+                FrameId::MAIN,
+                crate::ScriptSource::Browser(
+                    r"(function () {
+                      window.__driver = [];
+                      setTimeout(() => window.__driver.push(eval('2 + 1')), 0);
+                      const cleared = setTimeout(() => window.__driver.push('cleared'), 0);
+                      clearTimeout(cleared);
+                      let ticks = 0;
+                      const interval = setInterval(() => {
+                        window.__driver.push(eval('5 + 1'));
+                        if (++ticks === 2) clearInterval(interval);
+                      }, 0);
+                      (async () => {
+                        await new Promise(resolve => setTimeout(resolve, 0));
+                        window.__driver.push(eval('3 + 1'));
+                      })();
+                      (async () => {
+                        await null;
+                        window.__driver.push(new Function('return 4 + 1')());
+                      })();
+                      return true;
+                    })()",
+                ),
+                None,
+            )
+            .expect("driver script");
+        assert!(
+            matches!(started, crate::RemoteValue::Bool(true)),
+            "{started:?}"
+        );
+        for _ in 0..20 {
+            let _ready = engine.drain_ready();
+            let state = engine
+                .eval_in(
+                    FrameId::MAIN,
+                    "JSON.stringify([window.__page, window.__driver.slice().sort()])",
+                )
+                .expect("probe");
+            if state == r#"["EvalError",[3,4,5,6,6]]"# {
+                return;
+            }
+        }
+        panic!("driver timers and awaits must skip the page CSP while page timers keep it");
+    }
+
+    // https://w3c.github.io/webappsec-csp/#can-compile-strings
+    #[test]
+    fn a_driver_input_helper_does_not_lend_its_csp_bypass_to_page_handlers() {
+        let mut engine = engine();
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &mount_http(
+                    "https://example.test/input-csp",
+                    "<!doctype html><body style=\"margin:0\"><button id=b \
+                     style=\"width:120px;height:40px\" onclick=\"\
+                       setTimeout(() => {\
+                         try { eval('1'); window.__timer = 'ran'; }\
+                         catch (error) { window.__timer = error.name; }\
+                       }, 0);\
+                       Promise.resolve().then(() => {\
+                         try { eval('1'); window.__microtask = 'ran'; }\
+                         catch (error) { window.__microtask = error.name; }\
+                       });\
+                     \">go</button></body>",
+                    &[("content-security-policy", "default-src 'unsafe-inline'")],
+                ),
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        let _frame = engine
+            .render_frame(
+                FrameId::MAIN,
+                &crate::ScreenshotRequest {
+                    viewport_width: 300,
+                    viewport_height: 200,
+                    clip: None,
+                    format: crate::ScreenshotFormat::Png,
+                    omit_background: false,
+                },
+            )
+            .expect("render");
+        let clicked = engine
+            .execute_remote_in(
+                FrameId::MAIN,
+                crate::ScriptSource::BrowserStrict(
+                    "host.__tbWebDriverElementClick(document.getElementById('b'))",
+                ),
+                None,
+            )
+            .expect("click");
+        assert_eq!(clicked, crate::RemoteValue::String("ok".into()));
+        for _ in 0..20 {
+            let _ready = engine.drain_ready();
+            let state = engine
+                .eval_in(
+                    FrameId::MAIN,
+                    "JSON.stringify([window.__timer, window.__microtask])",
+                )
+                .expect("probe");
+            if state == r#"["EvalError","EvalError"]"# {
+                return;
+            }
+        }
+        panic!("a page handler dispatched from a driver helper must keep the page CSP");
+    }
+
     // https://drafts.csswg.org/css-font-loading/#font-face-css-connection
     #[test]
     fn font_face_settlement_survives_cssom_insertion_before_the_rule() {
@@ -5819,7 +5948,11 @@ mod frame_container_tests {
             .map(|&frame| {
                 let source = format!("host.__tbFrameContainer({}).id", frame.get());
                 match engine
-                    .execute_remote_in(FrameId::MAIN, crate::ScriptSource::Browser(&source), None)
+                    .execute_remote_in(
+                        FrameId::MAIN,
+                        crate::ScriptSource::BrowserStrict(&source),
+                        None,
+                    )
                     .expect("frame container")
                 {
                     crate::RemoteValue::String(id) => id,
@@ -5833,7 +5966,11 @@ mod frame_container_tests {
                 frame.get()
             );
             match engine
-                .execute_remote_in(FrameId::MAIN, crate::ScriptSource::Browser(&source), None)
+                .execute_remote_in(
+                    FrameId::MAIN,
+                    crate::ScriptSource::BrowserStrict(&source),
+                    None,
+                )
                 .expect("frame owner")
             {
                 crate::RemoteValue::Number(owner) => {

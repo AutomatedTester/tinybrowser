@@ -1479,7 +1479,7 @@ impl Tab {
         match execute_script(
             self,
             frame,
-            renderer::ScriptSource::Browser("String(document.title)".to_owned()),
+            renderer::ScriptSource::BrowserStrict("String(document.title)".to_owned()),
             None,
         )
         .await

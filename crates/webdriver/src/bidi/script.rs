@@ -328,10 +328,25 @@ pub(crate) async fn call_function(state: &Arc<BidiState>, params: &Value) -> Bid
     execute_and_collect(state, &resolved, &run_script, slot_id).await
 }
 
-fn world_source<'a>(sandbox: Option<&'a str>, source: &'a str) -> browser::ScriptSource<&'a str> {
+// https://w3c.github.io/webdriver-bidi/#command-script-evaluate
+fn evaluation_source<'a>(
+    sandbox: Option<&'a str>,
+    source: &'a str,
+) -> browser::ScriptSource<&'a str> {
     match sandbox {
         Some(world) => browser::ScriptSource::Isolated { world, source },
         None => browser::ScriptSource::Browser(source),
+    }
+}
+
+// https://w3c.github.io/webdriver-bidi/#command-script-evaluate
+fn internal_source<'a>(
+    sandbox: Option<&'a str>,
+    source: &'a str,
+) -> browser::ScriptSource<&'a str> {
+    match sandbox {
+        Some(world) => browser::ScriptSource::Isolated { world, source },
+        None => browser::ScriptSource::BrowserStrict(source),
     }
 }
 
@@ -351,7 +366,7 @@ async fn execute_and_collect(
         ..
     } = target;
     let (frame, sandbox) = (*frame, sandbox.as_deref());
-    let source = world_source(sandbox, script);
+    let source = evaluation_source(sandbox, script);
     let initial = tab
         .execute_script(browser::ExecuteScriptOptions {
             frame,
@@ -371,7 +386,7 @@ async fn execute_and_collect(
                 let done_expr = format!(
                     "Boolean(host.__tbBidiSlots && host.__tbBidiSlots[{slot_id}] && host.__tbBidiSlots[{slot_id}].done)"
                 );
-                let done_source = world_source(sandbox, &done_expr);
+                let done_source = internal_source(sandbox, &done_expr);
                 let settled = tokio::select! {
                     settled = tab.run_until_js_true(browser::RunUntilJsTrueOptions {
                         frame,
@@ -387,7 +402,7 @@ async fn execute_and_collect(
         match settled {
             Ok(true) => {
                 let read_expr = format!("host.__tbBidiSlots[{slot_id}].result");
-                let read_source = world_source(sandbox, &read_expr);
+                let read_source = internal_source(sandbox, &read_expr);
                 match tab
                     .execute_script(browser::ExecuteScriptOptions {
                         frame,
@@ -409,7 +424,7 @@ async fn execute_and_collect(
         }
     };
     let cleanup = format!("host.__tbBidiSlots && delete host.__tbBidiSlots[{slot_id}]");
-    let cleanup_source = world_source(sandbox, &cleanup);
+    let cleanup_source = internal_source(sandbox, &cleanup);
     let _ = tab
         .execute_script(browser::ExecuteScriptOptions {
             frame,
@@ -851,13 +866,7 @@ pub(crate) async fn disown(state: &Arc<BidiState>, params: &Value) -> BidiResult
          }})()",
         Value::Array(handles.clone())
     );
-    let source = match sandbox.as_deref() {
-        Some(world) => browser::ScriptSource::Isolated {
-            world,
-            source: script.as_str(),
-        },
-        None => browser::ScriptSource::Browser(script.as_str()),
-    };
+    let source = internal_source(sandbox.as_deref(), script.as_str());
     let _ = tab
         .execute_script(browser::ExecuteScriptOptions {
             frame,

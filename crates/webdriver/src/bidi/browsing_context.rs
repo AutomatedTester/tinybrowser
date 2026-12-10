@@ -259,7 +259,7 @@ pub(crate) async fn navigate(state: &Arc<BidiState>, params: &Value) -> BidiResu
             let script = format!("window.location.href = {}", json!(resolved.as_str()));
             tab.execute_script(browser::ExecuteScriptOptions {
                 frame,
-                source: browser::ScriptSource::Browser(&script),
+                source: browser::ScriptSource::BrowserStrict(&script),
                 timeout: Some(Duration::from_secs(30)),
             })
             .await
@@ -414,7 +414,7 @@ pub(crate) async fn reload(state: &Arc<BidiState>, params: &Value) -> BidiResult
         } else {
             tab.execute_script(browser::ExecuteScriptOptions {
                 frame,
-                source: browser::ScriptSource::Browser("window.location.reload()"),
+                source: browser::ScriptSource::BrowserStrict("window.location.reload()"),
                 timeout: Some(Duration::from_secs(30)),
             })
             .await
@@ -736,7 +736,7 @@ async fn resolve_element_clip(
     let rect = match tab
         .execute_script(browser::ExecuteScriptOptions {
             frame,
-            source: browser::ScriptSource::Browser(&script),
+            source: browser::ScriptSource::BrowserStrict(&script),
             timeout: Some(Duration::from_secs(10)),
         })
         .await
@@ -1106,7 +1106,7 @@ pub(crate) async fn locate_nodes(state: &Arc<BidiState>, params: &Value) -> Bidi
     match tab
         .execute_script(browser::ExecuteScriptOptions {
             frame,
-            source: browser::ScriptSource::Browser(&script),
+            source: browser::ScriptSource::BrowserStrict(&script),
             timeout: Some(Duration::from_secs(30)),
         })
         .await

@@ -432,7 +432,7 @@ impl GuestTab for Tab {
         let script = input::upload_script(&selector, &files, append)?;
         let value = runtime::drive_sync(self.handle.execute_script(ExecuteScriptOptions {
             frame: FrameId::MAIN,
-            source: ScriptSource::Browser(&script),
+            source: ScriptSource::BrowserStrict(&script),
             timeout: None,
         }))?
         .map_err(|error| error.to_string())?;
@@ -497,7 +497,7 @@ impl GuestTab for Tab {
         let script = input::action_script(&event)?;
         runtime::drive_sync(self.handle.execute_script(ExecuteScriptOptions {
             frame: FrameId::MAIN,
-            source: ScriptSource::Browser(&script),
+            source: ScriptSource::BrowserStrict(&script),
             timeout: None,
         }))?
         .map(|_| ())
