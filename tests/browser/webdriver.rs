@@ -1675,6 +1675,60 @@ fn bidi_script_results_ignore_page_patched_globals() {
     });
 }
 
+// https://w3c.github.io/webdriver-bidi/#get-or-create-a-node-reference
+// https://w3c.github.io/webdriver-bidi/#get-a-node
+#[test]
+fn bidi_shared_id_from_one_realm_resolves_in_another_when_page_scripts_patch_globals() {
+    let page = "data:text/html,<p id='target'>cross realm</p><script>\
+        Math.random=()=>0;\
+        Number=()=>NaN;\
+        RegExp.prototype.test=()=>false;\
+        String.prototype.slice=()=>'';\
+        String.prototype.lastIndexOf=()=>-1;\
+        WeakMap.prototype.get=()=>undefined;\
+        WeakMap.prototype.set=()=>undefined;\
+        </script>";
+    let (addr, _fixture) = start(Vec::new());
+    bidi_runtime().block_on(async {
+        let mut bidi = Bidi::connect(&addr).await;
+        let context = bidi.context().await;
+        bidi.navigate(&context, page).await;
+
+        let found = bidi
+            .ok(
+                "script.evaluate",
+                json!({
+                    "expression": "document.getElementById('target')",
+                    "target": {"context": context},
+                    "awaitPromise": false,
+                }),
+            )
+            .await;
+        assert_eq!(found["result"]["type"], json!("node"), "{found}");
+        let shared_id = found["result"]["sharedId"]
+            .as_str()
+            .expect("sharedId")
+            .to_owned();
+
+        let called = bidi
+            .ok(
+                "script.callFunction",
+                json!({
+                    "functionDeclaration": "(node) => node.textContent",
+                    "arguments": [{"type": "node", "sharedId": shared_id}],
+                    "target": {"context": context, "sandbox": "check"},
+                    "awaitPromise": false,
+                }),
+            )
+            .await;
+        assert_eq!(
+            called["result"],
+            json!({"type": "string", "value": "cross realm"}),
+            "{called}"
+        );
+    });
+}
+
 // https://w3c.github.io/webdriver-bidi/#serialize-as-a-remote-value
 // https://w3c.github.io/webdriver-bidi/#command-script-evaluate
 #[test]

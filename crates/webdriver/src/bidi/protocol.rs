@@ -188,9 +188,10 @@ const __tbBidi = (() => {
       __proto__: null,
       nextHandle: 1,
       handles: { __proto__: null },
-      sharedNodes: new I.WeakMap(),
-      sharedById: { __proto__: null },
-      nextShared: 1,
+      attrNodes: new I.WeakMap(),
+      attrById: { __proto__: null },
+      attrTag: call(I.numberToString, call(I.mathRandom), 36),
+      nextAttr: 1,
     };
   }
   const st = host.__tbBidiState;
@@ -201,13 +202,29 @@ const __tbBidi = (() => {
     return id;
   }
 
+  // https://w3c.github.io/webdriver-bidi/#get-or-create-a-node-reference
+  const SHARED_ID_SEPARATOR = '_n_';
   function sharedIdFor(node, contextId) {
-    let existing = call(I.weakMapGet, st.sharedNodes, node);
+    const remote = host.__tb_webdriver_node_reference(node);
+    if (remote !== null) return contextId + SHARED_ID_SEPARATOR + remote;
+    const existing = call(I.weakMapGet, st.attrNodes, node);
     if (existing) return existing;
-    const id = contextId + '_n_' + (st.nextShared++);
-    call(I.weakMapSet, st.sharedNodes, node, id);
-    st.sharedById[id] = node;
+    const id = contextId + SHARED_ID_SEPARATOR + 'a' + st.attrTag + '.' + (st.nextAttr++);
+    call(I.weakMapSet, st.attrNodes, node, id);
+    st.attrById[id] = node;
     return id;
+  }
+
+  // https://w3c.github.io/webdriver-bidi/#get-a-node
+  function nodeForSharedId(sharedId, contextId) {
+    if (typeof sharedId !== 'string') return null;
+    const at = call(I.stringLastIndexOf, sharedId, SHARED_ID_SEPARATOR);
+    if (at < 0) return null;
+    if (typeof contextId === 'string' && call(I.stringSlice, sharedId, 0, at) !== contextId) return null;
+    if (sharedId in st.attrById) return st.attrById[sharedId];
+    const digits = call(I.stringSlice, sharedId, at + SHARED_ID_SEPARATOR.length);
+    if (!call(I.regExpTest, /^[0-9]+$/, digits)) return null;
+    return host.__tb_webdriver_node(I.Number(digits));
   }
 
   function serializeNodeProperties(node, depth, maxDomDepth, includeShadowTree, contextId, seen, internalIds) {
@@ -438,7 +455,7 @@ const __tbBidi = (() => {
       throw new Error('__tb_bidi_invalid:local value must be an object');
     }
     if (typeof local.sharedId === 'string') {
-      const node = st.sharedById[local.sharedId];
+      const node = nodeForSharedId(local.sharedId, contextId);
       if (!node) throw new Error('__tb_bidi_no_such_node:unknown sharedId');
       return node;
     }
@@ -571,7 +588,7 @@ const __tbBidi = (() => {
     }
   }
 
-  return { __proto__: null, st, serialize, deserialize, exceptionDetails, sharedIdFor, stringify, mapItems, awaitPromise };
+  return { __proto__: null, st, serialize, deserialize, exceptionDetails, sharedIdFor, nodeForSharedId, stringify, mapItems, awaitPromise };
 })();
 ";
 

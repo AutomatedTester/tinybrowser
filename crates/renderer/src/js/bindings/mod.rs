@@ -1366,6 +1366,37 @@ pub(super) fn webdriver_element(ctx: Ctx<'_>, remote_id: f64) -> Result<Value<'_
     wrap_node(&ctx, node)
 }
 
+// https://w3c.github.io/webdriver-bidi/#get-or-create-a-node-reference
+pub(super) fn webdriver_node_reference<'js>(
+    ctx: Ctx<'js>,
+    value: Value<'js>,
+) -> Result<Value<'js>> {
+    let Some(node) = host_node_id(&ctx, &value) else {
+        return Ok(Value::new_null(ctx));
+    };
+    let remote = world(&ctx)?.borrow_mut().remote_id(node);
+    Ok(Value::new_number(ctx, crate::js::bridge::js_number(remote)))
+}
+
+// https://w3c.github.io/webdriver-bidi/#deserialize-shared-reference
+pub(super) fn webdriver_node(ctx: Ctx<'_>, remote_id: f64) -> Result<Value<'_>> {
+    let Some(remote) = crate::js::bridge::enforce_range_u64(remote_id) else {
+        return Ok(Value::new_null(ctx));
+    };
+    let world = world(&ctx)?;
+    let Some(node) = world.borrow().node_for_remote(remote) else {
+        return Ok(Value::new_null(ctx));
+    };
+    let exists = world
+        .borrow()
+        .document(node)
+        .is_some_and(|parsed| parsed.document.base.get_node(node.node).is_some());
+    if !exists {
+        return Ok(Value::new_null(ctx));
+    }
+    wrap_node(&ctx, node)
+}
+
 pub(crate) use node::element::{bounding_rect, element_client_rects};
 
 // https://drafts.csswg.org/cssom-view/#dom-document-elementfrompoint

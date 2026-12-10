@@ -234,6 +234,7 @@ pub(crate) async fn perform_actions(state: &Arc<BidiState>, params: &Value) -> B
     let script = format!(
         "(() => {{ {runtime}\n\
          const actions = {};\n\
+         const contextId = {};\n\
          const vw = globalThis.innerWidth || 800;\n\
          const vh = globalThis.innerHeight || 600;\n\
          for (const source of actions) {{\n\
@@ -243,7 +244,7 @@ pub(crate) async fn perform_actions(state: &Arc<BidiState>, params: &Value) -> B
            for (const item of source.actions) {{\n\
              if (!item) continue;\n\
              if (item.origin && typeof item.origin.__tbBidiSharedId === 'string') {{\n\
-               const node = __tbBidi.st.sharedById[item.origin.__tbBidiSharedId];\n\
+               const node = __tbBidi.nodeForSharedId(item.origin.__tbBidiSharedId, contextId);\n\
                if (!node) return '__tb_no_such_node';\n\
                if (node.nodeType !== 1) return '__tb_no_such_element';\n\
                const rect = node.getBoundingClientRect ? node.getBoundingClientRect() : {{left:0,top:0,width:0,height:0}};\n\
@@ -261,7 +262,8 @@ pub(crate) async fn perform_actions(state: &Arc<BidiState>, params: &Value) -> B
          }}\n\
          return host.__tbWebDriverActions(actions);\n\
          }})()",
-        Value::Array(normalized)
+        Value::Array(normalized),
+        json!(format_context_id(tab.id(), frame))
     );
     match tab
         .execute_script(browser::ExecuteScriptOptions {
@@ -333,7 +335,7 @@ pub(crate) async fn set_files(state: &Arc<BidiState>, params: &Value) -> BidiRes
     let runtime = runtime_js();
     let script = format!(
         "(() => {{ {runtime}\n\
-         const el = __tbBidi.st.sharedById[{}];\n\
+         const el = __tbBidi.nodeForSharedId({}, {});\n\
          if (!el) return 'no_such_node';\n\
          if (el.nodeType !== 1) return 'no_such_element';\n\
          if (!el.tagName || el.tagName.toUpperCase() !== 'INPUT' || el.type !== 'file') return 'unable';\n\
@@ -343,6 +345,7 @@ pub(crate) async fn set_files(state: &Arc<BidiState>, params: &Value) -> BidiRes
          return host.__tbWebDriverUpload(el, files, false, false) === 'ok' ? 'ok' : 'unable';\n\
          }})()",
         json!(shared_id),
+        json!(format_context_id(tab.id(), frame)),
     );
     match tab
         .execute_script(browser::ExecuteScriptOptions {

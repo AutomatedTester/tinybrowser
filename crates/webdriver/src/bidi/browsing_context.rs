@@ -774,12 +774,13 @@ async fn resolve_element_clip(
     let runtime = runtime_js();
     let script = format!(
         "(() => {{ {runtime}\n\
-         const el = __tbBidi.st.sharedById[{}];\n\
+         const el = __tbBidi.nodeForSharedId({}, {});\n\
          if (!el || typeof el.getBoundingClientRect !== 'function') return null;\n\
          const r = el.getBoundingClientRect();\n\
          return JSON.stringify({{x:r.x,y:r.y,width:r.width,height:r.height}});\n\
          }})()",
-        json!(shared_id)
+        json!(shared_id),
+        json!(format_context_id(tab.id(), frame))
     );
     let rect = match tab
         .execute_script(browser::ExecuteScriptOptions {
@@ -907,7 +908,7 @@ fn build_locate_nodes_script(
            roots = [];\n\
            for (const s of startNodes) {{\n\
              if (!s || typeof s.sharedId !== 'string') return JSON.stringify({{error:'invalid argument',message:'startNode requires sharedId'}});\n\
-             const n = __tbBidi.st.sharedById[s.sharedId];\n\
+             const n = __tbBidi.nodeForSharedId(s.sharedId, contextId);\n\
              if (!n) return JSON.stringify({{error:'no such node',message:'unknown start node'}});\n\
              if (n.nodeType !== 1 && n.nodeType !== 9 && n.nodeType !== 11) return JSON.stringify({{error:'invalid argument',message:'start node must be an element, document or document fragment'}});\n\
              roots.push(n);\n\
