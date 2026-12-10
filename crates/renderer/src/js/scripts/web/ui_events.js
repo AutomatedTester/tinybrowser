@@ -192,6 +192,9 @@ globalThis.PointerEvent = class PointerEvent extends MouseEvent {
         pressure: init.pressure === undefined ? 0 : init.pressure,
         tangentialPressure: init.tangentialPressure || 0,
         tiltX: init.tiltX || 0, tiltY: init.tiltY || 0, twist: init.twist || 0,
+        // https://w3c.github.io/pointerevents/#dom-pointerevent-altitudeangle
+        altitudeAngle: init.altitudeAngle === undefined ? Math.PI / 2 : __tbNumberCtor(init.altitudeAngle),
+        azimuthAngle: init.azimuthAngle === undefined ? 0 : __tbNumberCtor(init.azimuthAngle),
         pointerType: init.pointerType === undefined ? '' : init.pointerType,
         isPrimary: init.isPrimary === undefined ? false : !!init.isPrimary,
     });
@@ -205,6 +208,8 @@ globalThis.PointerEvent = class PointerEvent extends MouseEvent {
   get tiltX() { return __tbBrand(this, __tbPointerEventData).tiltX; }
   get tiltY() { return __tbBrand(this, __tbPointerEventData).tiltY; }
   get twist() { return __tbBrand(this, __tbPointerEventData).twist; }
+  get altitudeAngle() { return __tbBrand(this, __tbPointerEventData).altitudeAngle; }
+  get azimuthAngle() { return __tbBrand(this, __tbPointerEventData).azimuthAngle; }
   get pointerType() { return __tbBrand(this, __tbPointerEventData).pointerType; }
   get isPrimary() { return __tbBrand(this, __tbPointerEventData).isPrimary; }
 };
@@ -215,7 +220,8 @@ Object.defineProperty(globalThis.PointerEvent.prototype, Symbol.toStringTag, { v
 host.__tbInitClickPointer = event => {
   __tbPointerEventData.set(event, {
     pointerId: -1, width: 1, height: 1, pressure: 0, tangentialPressure: 0,
-    tiltX: 0, tiltY: 0, twist: 0, pointerType: '', isPrimary: false,
+    tiltX: 0, tiltY: 0, twist: 0, altitudeAngle: Math.PI / 2, azimuthAngle: 0,
+    pointerType: '', isPrimary: false,
   });
 };
 

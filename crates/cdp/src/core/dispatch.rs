@@ -1586,11 +1586,28 @@ pub(crate) async fn input_emulate_touch_from_mouse(
     run_actions(tab, &actions).await
 }
 
+// https://w3c.github.io/webdriver/#dfn-dispatch-tick-actions
 async fn run_actions(tab: &TabHandle, actions: &Value) -> Result<Value, DispatchError> {
     let sources = actions.get("actions").unwrap_or(actions);
+    let mut entries = Vec::new();
+    for source in sources.as_array().into_iter().flatten() {
+        let meta = json!({
+            "type": source.get("type").cloned().unwrap_or(Value::Null),
+            "id": source.get("id").cloned().unwrap_or(Value::Null),
+            "parameters": source.get("parameters").cloned().unwrap_or(Value::Null),
+        });
+        for item in source
+            .get("actions")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            entries.push(json!({ "source": &meta, "item": item }));
+        }
+    }
     let script = format!(
-        "(function(){{return host.__tbWebDriverActions({});}})()",
-        serde_json::to_string(sources).unwrap_or_else(|_| "[]".to_owned())
+        "(function(){{return host.__tbWebDriverActionTick({}, null);}})()",
+        Value::Array(entries)
     );
     tab.execute_script(browser::ExecuteScriptOptions {
         frame: FrameId::MAIN,

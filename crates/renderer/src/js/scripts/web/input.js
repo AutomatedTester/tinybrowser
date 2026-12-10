@@ -2,11 +2,13 @@
 (function() {
   const { Event, MouseEvent, PointerEvent, KeyboardEvent, InputEvent, WheelEvent } = globalThis;
   const addEventListener = Node.prototype.addEventListener;
+  const { atan, cos, sin, tan, round, abs, PI } = Math;
   const changeState = host.slots('input change state');
   const uploadPaths = host.slots('input upload paths');
   const pointerStates = new __tbPrivateMap();
   const pointerIds = [];
   const pressedKeys = [];
+  const pressedKeySources = new __tbPrivateMap();
   const primaryPointers = new __tbPrivateMap();
   const preventMouseEvents = new __tbPrivateSet();
   let nextPointerId = 1;
@@ -18,7 +20,8 @@
       if (isPrimary) primaryPointers.set(type, pointerId);
       pointerIds.push(id);
       pointerStates.set(id, {
-        x: 0, y: 0, buttons: 0, target: null, pointerType: type, pointerId, isPrimary,
+        x: 0, y: 0, buttons: 0, pressed: [], target: null, pointerType: type, pointerId,
+        isPrimary, clicks: 0, lastDown: null,
       });
     }
     return pointerStates.get(id);
@@ -32,16 +35,6 @@
       found = inner;
     }
     return found || document.documentElement || document.body;
-  };
-  const centerOf = origin => {
-    if (!origin || typeof origin !== 'object') return null;
-    let element = origin;
-    if (typeof origin.__tbRemote === 'number') {
-      element = host.__tb_webdriver_element(origin.__tbRemote);
-    }
-    if (!element || typeof element.getBoundingClientRect !== 'function') return null;
-    const rect = element.getBoundingClientRect();
-    return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
   };
   let shiftDown = false;
   let ctrlDown = false;
@@ -64,7 +57,7 @@
     const init = Object.assign({ button: -1 }, extra || null);
     return Object.assign(mouseInit(x, y, state.buttons, init), {
       pointerId: state.pointerId, isPrimary: state.isPrimary, pointerType: state.pointerType,
-      pressure: state.buttons ? 0.5 : 0,
+      pressure: init.pressure === undefined ? (state.buttons ? 0.5 : 0) : init.pressure,
     });
   };
   const fire = (node, event) => node ? host.__tbDispatchTargetTrusted(node, event) : false;
@@ -83,28 +76,88 @@
     host.__tbSetActive(target, true);
     activeNode = target;
   };
+  // https://w3c.github.io/uievents/#dom-mouseevent-buttons
+  const buttonBit = button => button === 1 ? 4 : button === 2 ? 2 : 1 << button;
+  // https://w3c.github.io/pointerevents/#converting-between-tiltx-tilty-and-altitudeangle-azimuthangle
+  const tiltOf = (altitude, azimuth) => {
+    let tx = 0, ty = 0;
+    if (altitude === 0) {
+      const quarter = PI / 2;
+      if (azimuth === 0 || azimuth === 2 * PI) tx = quarter;
+      else if (azimuth === quarter) ty = quarter;
+      else if (azimuth === PI) tx = -quarter;
+      else if (azimuth === 3 * quarter) ty = -quarter;
+      else if (azimuth < quarter) { tx = quarter; ty = quarter; }
+      else if (azimuth < PI) { tx = -quarter; ty = quarter; }
+      else if (azimuth < 3 * quarter) { tx = -quarter; ty = -quarter; }
+      else { tx = quarter; ty = -quarter; }
+    } else if (altitude !== PI / 2) {
+      tx = atan(cos(azimuth) / tan(altitude));
+      ty = atan(sin(azimuth) / tan(altitude));
+    }
+    return [round(tx * 180 / PI), round(ty * 180 / PI)];
+  };
+  // https://w3c.github.io/webdriver/#dfn-dispatch-a-pointerdown-action
+  const pointerProps = (state, item) => {
+    const altitude = item.altitudeAngle === undefined ? PI / 2 : item.altitudeAngle;
+    const azimuth = item.azimuthAngle === undefined ? 0 : item.azimuthAngle;
+    const tilt = tiltOf(altitude, azimuth);
+    return {
+      width: item.width === undefined ? 1 : item.width,
+      height: item.height === undefined ? 1 : item.height,
+      pressure: item.pressure === undefined ? (state.buttons ? 0.5 : 0) : item.pressure,
+      tangentialPressure: item.tangentialPressure || 0,
+      twist: item.twist || 0,
+      tiltX: tilt[0], tiltY: tilt[1], altitudeAngle: altitude, azimuthAngle: azimuth,
+    };
+  };
+  // https://w3c.github.io/pointerevents/#the-pointerdown-event
+  const hovers = state => state.pointerType === 'mouse';
+  const enter = (state, node, x, y, props) => {
+    fire(node, new PointerEvent('pointerover', pointerInit(state, x, y, props)));
+    fire(node, new PointerEvent('pointerenter', pointerInit(state, x, y, props)));
+  };
+  const leave = (state, node, x, y, props) => {
+    fire(node, new PointerEvent('pointerout', pointerInit(state, x, y, props)));
+    fire(node, new PointerEvent('pointerleave', pointerInit(state, x, y, props)));
+  };
+  // https://w3c.github.io/uievents/#dom-uievent-detail — UA-defined: a click within 500 ms and 4 CSS px of the last one increments the detail
+  const DOUBLE_CLICK_MS = 500;
+  const DOUBLE_CLICK_SLOP = 4;
+  const clickCount = (state, button) => {
+    const last = state.lastDown;
+    const time = host.__tbWallNow();
+    const repeat = last && last.button === button && time - last.time < DOUBLE_CLICK_MS
+      && abs(last.x - state.x) <= DOUBLE_CLICK_SLOP && abs(last.y - state.y) <= DOUBLE_CLICK_SLOP;
+    state.clicks = repeat ? state.clicks + 1 : 1;
+    state.lastDown = { button, time, x: state.x, y: state.y };
+    return state.clicks;
+  };
   const pointerItem = (state, item) => {
     if (item.type === 'pointerMove') {
-      const center = centerOf(item.origin);
-      let x, y;
-      if (center) { x = center.x + (item.x || 0); y = center.y + (item.y || 0); }
-      else if (item.origin === 'pointer') { x = state.x + (item.x || 0); y = state.y + (item.y || 0); }
-      else if (item.origin === undefined || item.origin === 'viewport') { x = item.x || 0; y = item.y || 0; }
-      // https://w3c.github.io/webdriver/#dfn-pointer-move
-      else throw new Error('stale element reference: pointer origin did not resolve');
+      // https://w3c.github.io/webdriver/#dfn-get-coordinates-relative-to-an-origin — the tick prelude resolves the origin into viewport coordinates
+      const x = item.x || 0;
+      const y = item.y || 0;
+      const fromX = state.x, fromY = state.y;
+      state.x = x; state.y = y;
+      // https://w3c.github.io/pointerevents/#mapping-for-devices-that-do-not-support-hover
+      if (!hovers(state) && !state.buttons) return;
+      const props = pointerProps(state, item);
       const next = at(x, y);
-      if (state.target && state.target !== next) {
-        fire(state.target, new PointerEvent('pointerout', pointerInit(state, state.x, state.y)));
-        fire(state.target, new PointerEvent('pointerleave', pointerInit(state, state.x, state.y)));
-        fire(state.target, new MouseEvent('mouseout', mouseInit(state.x, state.y, state.buttons)));
-        fire(state.target, new MouseEvent('mouseleave', mouseInit(state.x, state.y, state.buttons)));
-        fire(next, new PointerEvent('pointerover', pointerInit(state, x, y)));
-        fire(next, new PointerEvent('pointerenter', pointerInit(state, x, y)));
-        fire(next, new MouseEvent('mouseover', mouseInit(x, y, state.buttons)));
-        fire(next, new MouseEvent('mouseenter', mouseInit(x, y, state.buttons)));
+      if (state.target !== next) {
+        if (state.target) {
+          leave(state, state.target, fromX, fromY, props);
+          fire(state.target, new MouseEvent('mouseout', mouseInit(fromX, fromY, state.buttons)));
+          fire(state.target, new MouseEvent('mouseleave', mouseInit(fromX, fromY, state.buttons)));
+        }
+        if (state.target || !hovers(state)) {
+          enter(state, next, x, y, props);
+          fire(next, new MouseEvent('mouseover', mouseInit(x, y, state.buttons)));
+          fire(next, new MouseEvent('mouseenter', mouseInit(x, y, state.buttons)));
+        }
       }
-      state.x = x; state.y = y; state.target = next;
-      const moveExtra = item.modifiers ? { modifiers: item.modifiers } : null;
+      state.target = next;
+      const moveExtra = Object.assign(props, item.modifiers ? { modifiers: item.modifiers } : null);
       fire(next, new PointerEvent('pointermove', pointerInit(state, x, y, moveExtra)));
       if (!preventMouseEvents.has(state.pointerType)) {
         fire(next, new MouseEvent('mousemove', mouseInit(x, y, state.buttons, moveExtra)));
@@ -113,10 +166,14 @@
       if (item.x !== undefined) state.x = item.x;
       if (item.y !== undefined) state.y = item.y;
       const button = item.button || 0;
-      const detail = item.clickCount || 1;
-      const extra = { button: button, detail: detail, modifiers: item.modifiers || 0 };
-      state.buttons |= 1 << button;
+      if (state.buttons & buttonBit(button)) return;
+      const detail = item.clickCount || clickCount(state, button);
+      state.buttons |= buttonBit(button);
+      state.pressed.push(button);
+      const props = pointerProps(state, item);
+      const extra = Object.assign(props, { button: button, detail: detail, modifiers: item.modifiers || 0 });
       const node = at(state.x, state.y);
+      if (!hovers(state) && state.target !== node) enter(state, node, state.x, state.y, props);
       state.target = node;
       if (node && typeof node.focus === 'function') node.focus();
       setActive(node);
@@ -125,7 +182,13 @@
         preventMouseEvents.add(state.pointerType);
       }
       if (!preventMouseEvents.has(state.pointerType)) {
-        fire(node, new MouseEvent('mousedown', mouseInit(state.x, state.y, state.buttons, extra)));
+        const accepted = fire(node, new MouseEvent('mousedown', mouseInit(state.x, state.y, state.buttons, extra)));
+        // https://w3c.github.io/selection-api/#selectstart-event — UA-defined: a triple click selects the target's contents
+        if (accepted && button === 0 && detail === 3 && node && node.nodeType === 1
+            && !textControl(node.ownerDocument || document)) {
+          const selection = (node.ownerDocument || document).getSelection();
+          if (selection) selection.selectAllChildren(node);
+        }
       }
       if (button === 2) {
         fire(node, new PointerEvent('contextmenu', pointerInit(state, state.x, state.y, extra)));
@@ -134,10 +197,16 @@
       if (item.x !== undefined) state.x = item.x;
       if (item.y !== undefined) state.y = item.y;
       const button = item.button || 0;
-      const detail = item.clickCount || 1;
-      const extra = { button: button, detail: detail, modifiers: item.modifiers || 0 };
-      // https://w3c.github.io/uievents/#dom-mouseevent-buttons
-      state.buttons &= ~(1 << button);
+      // https://w3c.github.io/webdriver/#dfn-dispatch-a-pointerup-action
+      if (!(state.buttons & buttonBit(button))) return;
+      const detail = item.clickCount || state.clicks || 1;
+      const extra = Object.assign(pointerProps(state, item), {
+        button: button, detail: detail, modifiers: item.modifiers || 0,
+      });
+      state.buttons &= ~buttonBit(button);
+      const pressed = state.pressed.indexOf(button);
+      if (pressed !== -1) state.pressed.splice(pressed, 1);
+      extra.pressure = item.pressure === undefined ? 0 : item.pressure;
       clearActive();
       const node = at(state.x, state.y);
       fire(node, new PointerEvent('pointerup', pointerInit(state, state.x, state.y, extra)));
@@ -153,6 +222,10 @@
           fire(node, new MouseEvent('dblclick', mouseInit(state.x, state.y, 0, extra)));
         }
       }
+      if (!hovers(state) && !state.buttons) {
+        if (state.pointerType === 'touch') leave(state, node, state.x, state.y, extra);
+        state.target = null;
+      }
     } else if (item.type === 'pointerCancel') {
       fire(at(state.x, state.y), new PointerEvent('pointercancel', pointerInit(state, state.x, state.y)));
       if (!preventMouseEvents.has(state.pointerType)) {
@@ -160,6 +233,7 @@
       }
       preventMouseEvents.delete(state.pointerType);
       state.buttons = 0;
+      state.pressed.length = 0;
     } else throw new TypeError('unknown pointer action type: ' + item.type);
   };
   // https://w3c.github.io/webdriver/#keyboard-actions
@@ -168,7 +242,7 @@
     '\uE000': ['Unidentified', '', 0, 0], '\uE001': ['Cancel', '', 0, 3],
     '\uE002': ['Help', 'Help', 0, 6], '\uE003': ['Backspace', 'Backspace', 0, 8],
     '\uE004': ['Tab', 'Tab', 0, 9], '\uE005': ['Clear', '', 0, 12],
-    '\uE006': ['Enter', 'Enter', 0, 13], '\uE007': ['Enter', 'NumpadEnter', 3, 13],
+    '\uE006': ['Enter', 'Enter', 0, 13], '\uE007': ['Enter', 'NumpadEnter', 1, 13],
     '\uE008': ['Shift', 'ShiftLeft', 1, 16], '\uE009': ['Control', 'ControlLeft', 1, 17],
     '\uE00A': ['Alt', 'AltLeft', 1, 18], '\uE00B': ['Pause', 'Pause', 0, 19],
     '\uE00C': ['Escape', 'Escape', 0, 27], '\uE00D': [' ', 'Space', 0, 32],
@@ -177,7 +251,7 @@
     '\uE012': ['ArrowLeft', 'ArrowLeft', 0, 37], '\uE013': ['ArrowUp', 'ArrowUp', 0, 38],
     '\uE014': ['ArrowRight', 'ArrowRight', 0, 39], '\uE015': ['ArrowDown', 'ArrowDown', 0, 40],
     '\uE016': ['Insert', 'Insert', 0, 45], '\uE017': ['Delete', 'Delete', 0, 46],
-    '\uE018': [';', 'Semicolon', 0, 186], '\uE019': ['=', 'Equal', 0, 187],
+    '\uE018': [';', '', 0, 186], '\uE019': ['=', 'NumpadEqual', 3, 187],
     '\uE01A': ['0', 'Numpad0', 3, 96], '\uE01B': ['1', 'Numpad1', 3, 97],
     '\uE01C': ['2', 'Numpad2', 3, 98], '\uE01D': ['3', 'Numpad3', 3, 99],
     '\uE01E': ['4', 'Numpad4', 3, 100], '\uE01F': ['5', 'Numpad5', 3, 101],
@@ -462,6 +536,31 @@
       replaceContentEditable(editable, '', backwards ? 'deleteContentBackward' : 'deleteContentForward', null);
     }
   };
+  // https://w3c.github.io/clipboard-apis/#clipboard-actions — UA-defined: Ctrl or Meta with A, C, X, V, and a clipboard private to the renderer
+  let clipboardText = '';
+  const editingShortcut = (key, doc) => {
+    const element = textControl(doc);
+    if (!element) return false;
+    const text = editText(element);
+    const start = caretStart(element);
+    const end = Math.max(start, caretEnd(element));
+    if (key === 'a') {
+      if (supportsSelection(element)) element.setSelectionRange(0, text.length);
+      else host.__tbSetCaret(element, text.length);
+      return true;
+    }
+    if (key === 'c' || key === 'x') {
+      if (start === end) return true;
+      clipboardText = text.slice(start, end);
+      if (key === 'x') replaceRange(element, '', start, end, 'deleteByCut', null);
+      return true;
+    }
+    if (key === 'v') {
+      replaceRange(element, clipboardText, start, end, 'insertFromPaste', clipboardText);
+      return true;
+    }
+    return false;
+  };
   const moveCaret = (to, doc = document) => {
     const element = textControl(doc);
     if (!element) return;
@@ -489,7 +588,8 @@
     next.click();
     return true;
   };
-  const keyItem = (item, down, target) => {
+  // https://w3c.github.io/webdriver/#keyboard-actions
+  const keyItem = (item, down, target, source) => {
     const value = item.value === undefined ? '' : String(item.value);
     const info = keyOf(value);
     const doc = target && target.doc ? target.doc : document;
@@ -518,7 +618,10 @@
       }, modifierInit(item.modifiers || 0)));
     };
     if (down) {
-      if (!pressedKeys.includes(value)) pressedKeys.push(value);
+      if (!pressedKeys.includes(value)) {
+        pressedKeys.push(value);
+        pressedKeySources.set(value, source);
+      }
       if (value === '\uE008' || value === '\uE050') shiftDown = true;
       else if (value === '\uE009' || value === '\uE051') ctrlDown = true;
       else if (value === '\uE00A' || value === '\uE052') altDown = true;
@@ -560,9 +663,15 @@
         moveCaret('right', doc);
         return;
       }
+      // https://w3c.github.io/webdriver/#dfn-dispatch-a-keydown-action
+      const printable = resolveKey();
+      if ((mods.ctrlKey || mods.metaKey) && !mods.altKey && printable.length === 1
+          && editingShortcut(printable.toLowerCase(), doc)) {
+        return;
+      }
       const text = value === '\uE00D' ? ' '
         : (value === '\uE006' || value === '\uE007') ? '\n'
-        : specialKeys[value] ? null : resolveKey();
+        : (!specialKeys[value] || printable.length === 1) ? printable : null;
       if (text === null) return;
       if (!fire(node, keyEvent('keypress'))) return;
       if (mods.ctrlKey || mods.altKey || mods.metaKey) return;
@@ -575,8 +684,11 @@
         insertText(text, doc);
       }
     } else {
+      // https://w3c.github.io/webdriver/#dfn-dispatch-a-keyup-action
       const keyIdx = pressedKeys.indexOf(value);
-      if (keyIdx !== -1) pressedKeys.splice(keyIdx, 1);
+      if (keyIdx === -1) return;
+      pressedKeys.splice(keyIdx, 1);
+      pressedKeySources.delete(value);
       if (value === '\uE00D') clearActive();
       if (value === '\uE008' || value === '\uE050') shiftDown = false;
       else if (value === '\uE009' || value === '\uE051') ctrlDown = false;
@@ -784,76 +896,113 @@
     }
     const target = { node: node, doc: eventDoc };
     for (const character of String(text)) {
-      keyItem({ type: 'keyDown', value: character }, true, target);
-      keyItem({ type: 'keyUp', value: character }, false, target);
+      keyItem({ type: 'keyDown', value: character }, true, target, 'keyboard');
+      keyItem({ type: 'keyUp', value: character }, false, target, 'keyboard');
     }
     return 'ok';
   };
   Object.defineProperty(host, '__tbWebDriverSendKeys', {
     writable: false, configurable: false, enumerable: false,
   });
-  host.__tbWebDriverActions = function(actions) {
-    let ticks = 0;
-    for (const source of actions) {
-      const count = source.actions ? source.actions.length : 0;
-      if (count > ticks) ticks = count;
+  // https://w3c.github.io/webdriver/#dfn-dispatch-tick-actions
+  const dispatchAction = (source, item) => {
+    if (!item || item.type === 'pause') return;
+    if (source.type === 'pointer') {
+      const parameters = source.parameters || {};
+      pointerItem(pointerState(source.id, parameters.pointerType), item);
+    } else if (source.type === 'key') {
+      if (item.type === 'keyDown') keyItem(item, true, null, source.id);
+      else if (item.type === 'keyUp') keyItem(item, false, null, source.id);
+      else if (item.type === 'insertText') insertText(String(item.value === undefined ? '' : item.value));
+      else throw new TypeError('unknown key action type: ' + item.type);
+    } else if (source.type === 'wheel') {
+      if (item.type !== 'scroll') throw new TypeError('unknown wheel action type: ' + item.type);
+      wheelItem(item);
+    } else if (source.type !== 'none') {
+      throw new TypeError('unknown action source type: ' + source.type);
     }
-    for (let tick = 0; tick < ticks; tick++) {
-      for (const source of actions) {
-        const item = source.actions ? source.actions[tick] : null;
-        if (!item || item.type === 'pause') continue;
-        if (source.type === 'pointer') {
-          const parameters = source.parameters || {};
-          pointerItem(pointerState(source.id, parameters.pointerType), item);
-        } else if (source.type === 'key') {
-          if (item.type === 'keyDown') keyItem(item, true);
-          else if (item.type === 'keyUp') keyItem(item, false);
-          else if (item.type === 'insertText') insertText(String(item.value === undefined ? '' : item.value));
-          else throw new TypeError('unknown key action type: ' + item.type);
-        } else if (source.type === 'wheel') {
-          if (item.type !== 'scroll') throw new TypeError('unknown wheel action type: ' + item.type);
-          wheelItem(item);
-        } else throw new TypeError('unknown action source type: ' + source.type);
-      }
-    }
-    return true;
   };
-  Object.defineProperty(host, '__tbWebDriverActions', {
+  // https://w3c.github.io/webdriver/#dfn-input-state
+  const exportState = () => {
+    const pointers = [];
+    for (const id of pointerIds) {
+      const state = pointerStates.get(id);
+      pointers.push({
+        id, pointerType: state.pointerType, x: state.x, y: state.y,
+        pressed: state.pressed.slice(), pointerId: state.pointerId, isPrimary: state.isPrimary,
+        clicks: state.clicks, lastDown: state.lastDown,
+      });
+    }
+    const keys = [];
+    for (const value of pressedKeys) {
+      keys.push({ value, source: pressedKeySources.get(value) });
+    }
+    return {
+      pointers, keys, next: nextPointerId,
+      shift: shiftDown, ctrl: ctrlDown, alt: altDown, meta: metaDown,
+    };
+  };
+  // https://w3c.github.io/webdriver/#dfn-input-state — element targets and prevented mouse events stay in the page, keyed by pointer id
+  const importState = saved => {
+    if (!saved || typeof saved !== 'object') return;
+    const targets = new __tbPrivateMap();
+    for (const id of pointerIds) targets.set(id, pointerStates.get(id).target);
+    pointerStates.clear();
+    pointerIds.length = 0;
+    primaryPointers.clear();
+    pressedKeySources.clear();
+    for (const pointer of saved.pointers || []) {
+      pointerIds.push(pointer.id);
+      if (pointer.isPrimary) primaryPointers.set(pointer.pointerType, pointer.pointerId);
+      let buttons = 0;
+      for (const button of pointer.pressed || []) buttons |= buttonBit(button);
+      pointerStates.set(pointer.id, {
+        x: pointer.x, y: pointer.y, buttons, pressed: (pointer.pressed || []).slice(),
+        target: targets.get(pointer.id) || null,
+        pointerType: pointer.pointerType, pointerId: pointer.pointerId,
+        isPrimary: pointer.isPrimary, clicks: pointer.clicks || 0,
+        lastDown: pointer.lastDown || null,
+      });
+    }
+    pressedKeys.length = 0;
+    for (const key of saved.keys || []) {
+      pressedKeys.push(key.value);
+      pressedKeySources.set(key.value, key.source);
+    }
+    if (saved.next > nextPointerId) nextPointerId = saved.next;
+    shiftDown = !!saved.shift;
+    ctrlDown = !!saved.ctrl;
+    altDown = !!saved.alt;
+    metaDown = !!saved.meta;
+  };
+  // https://w3c.github.io/webdriver/#dfn-dispatch-tick-actions
+  host.__tbWebDriverActionTick = function(entries, saved) {
+    importState(saved);
+    for (const entry of entries) dispatchAction(entry.source, entry.item);
+    return exportState();
+  };
+  Object.defineProperty(host, '__tbWebDriverActionTick', {
     writable: false, configurable: false, enumerable: false,
   });
-  host.__tbWebDriverPointerPos = function(id) {
-    const state = pointerStates.get(id);
-    return state ? [state.x, state.y] : [0, 0];
-  };
-  Object.defineProperty(host, '__tbWebDriverPointerPos', {
-    writable: false, configurable: false, enumerable: false,
-  });
-  // https://w3c.github.io/webdriver/#release-actions
-  host.__tbWebDriverReleaseActions = function() {
-    while (pressedKeys.length > 0) {
-      const value = pressedKeys.pop();
-      keyItem({ type: 'keyUp', value }, false);
-    }
+  const resetInputState = () => {
+    pointerStates.clear();
+    pointerIds.length = 0;
+    pressedKeys.length = 0;
+    pressedKeySources.clear();
+    primaryPointers.clear();
+    preventMouseEvents.clear();
     shiftDown = false;
     ctrlDown = false;
     altDown = false;
     metaDown = false;
-    while (pointerIds.length > 0) {
-      const id = pointerIds.pop();
-      const state = pointerStates.get(id);
-      if (state) {
-        for (let button = 0; button < 5; button++) {
-          if (state.buttons & (1 << button)) {
-            pointerItem(state, { type: 'pointerUp', button });
-          }
-        }
-        pointerStates.delete(id);
-      }
-    }
-    primaryPointers.clear();
-    preventMouseEvents.clear();
     clearActive();
-    return true;
+  };
+  // https://w3c.github.io/webdriver/#release-actions
+  host.__tbWebDriverReleaseActions = function(entries, saved) {
+    importState(saved);
+    for (const entry of entries) dispatchAction(entry.source, entry.item);
+    resetInputState();
+    return exportState();
   };
   Object.defineProperty(host, '__tbWebDriverReleaseActions', {
     writable: false, configurable: false, enumerable: false,

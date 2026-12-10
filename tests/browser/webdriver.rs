@@ -1844,6 +1844,78 @@ fn bidi_shared_id_from_one_realm_resolves_in_another_when_page_scripts_patch_glo
     });
 }
 
+// https://w3c.github.io/webdriver/#dfn-get-coordinates-relative-to-an-origin
+// https://w3c.github.io/webdriver/#dfn-computing-the-tick-duration
+#[test]
+fn bidi_perform_actions_clicks_an_element_origin_and_restarts_the_click_chain() {
+    let page = "data:text/html,<div id='t' style='position:fixed;left:40px;top:30px;width:20px;height:20px'></div><script>\
+        window.__log = [];\
+        for (const type of ['mousedown', 'mouseup', 'click']) {\
+          document.addEventListener(type, event => {\
+            window.__log.push(type + ':' + event.clientX + ',' + event.clientY + ':' + event.detail);\
+          }, true);\
+        }\
+        </script>";
+    let (addr, _fixture) = start(Vec::new());
+    bidi_runtime().block_on(async {
+        let mut bidi = Bidi::connect(&addr).await;
+        let context = bidi.context().await;
+        bidi.navigate(&context, page).await;
+        let found = bidi
+            .ok(
+                "script.evaluate",
+                json!({
+                    "expression": "document.getElementById('t')",
+                    "target": {"context": context},
+                    "awaitPromise": false,
+                }),
+            )
+            .await;
+        let shared_id = found["result"]["sharedId"]
+            .as_str()
+            .expect("sharedId")
+            .to_owned();
+        let actions = json!({
+            "context": context,
+            "actions": [{
+                "type": "pointer",
+                "id": "mouse",
+                "parameters": {"pointerType": "mouse"},
+                "actions": [
+                    {
+                        "type": "pointerMove",
+                        "origin": {"type": "element", "element": {"sharedId": shared_id}},
+                        "x": 0,
+                        "y": 0,
+                    },
+                    {"type": "pointerDown", "button": 0},
+                    {"type": "pointerUp", "button": 0},
+                ],
+            }],
+        });
+        bidi.ok("input.performActions", actions.clone()).await;
+        bidi.ok("input.performActions", actions).await;
+        let log = bidi
+            .ok(
+                "script.evaluate",
+                json!({
+                    "expression": "window.__log.join('|')",
+                    "target": {"context": context},
+                    "awaitPromise": false,
+                }),
+            )
+            .await;
+        assert_eq!(
+            log["result"]["value"],
+            json!(concat!(
+                "mousedown:50,40:1|mouseup:50,40:1|click:50,40:1|",
+                "mousedown:50,40:1|mouseup:50,40:1|click:50,40:1",
+            )),
+            "{log}"
+        );
+    });
+}
+
 // https://w3c.github.io/webdriver-bidi/#serialize-as-a-remote-value
 // https://html.spec.whatwg.org/multipage/window-object.html#the-windowproxy-exotic-object
 #[test]

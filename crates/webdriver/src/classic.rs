@@ -1,6 +1,7 @@
 // https://w3c.github.io/webdriver/
 
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use browser::{
@@ -12,6 +13,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::Mutex;
 use unicode_segmentation::UnicodeSegmentation;
 
+use crate::actions::{self, ActionError, InputStates};
 use crate::navigation::{self, ReadinessError};
 use crate::session::{
     CapabilityError, PageLoadStrategy, Sessions, Window, WindowSnapshot, duration_millis,
@@ -2441,65 +2443,53 @@ async fn perform_actions(sessions: &Mutex<Sessions>, session: &str, body: &str) 
                     Ok(remote) => remote,
                     Err(reply) => return reply,
                 };
-                *origin = json!({"__tbRemote": remote});
+                *origin = json!({ "__tbRemote": remote });
             }
         }
         resolved.push(source);
     }
-    let script = format!(
-        "(function(){{\n\
-           const actions = {};\n\
-           const vw = globalThis.innerWidth || 800;\n\
-           const vh = globalThis.innerHeight || 600;\n\
-           for (const source of actions) {{\n\
-             if (!source || !Array.isArray(source.actions)) continue;\n\
-             if (source.type === 'pointer') {{\n\
-               const startPos = host.__tbWebDriverPointerPos(source.id);\n\
-               let px = startPos[0], py = startPos[1];\n\
-               for (const item of source.actions) {{\n\
-                 if (!item || item.type !== 'pointerMove') continue;\n\
-                 let tx, ty;\n\
-                 if (item.origin && typeof item.origin === 'object' && typeof item.origin.__tbRemote === 'number') {{\n\
-                   const el = host.__tb_webdriver_element(item.origin.__tbRemote);\n\
-                   if (!el || !el.getBoundingClientRect) return '__tb_stale';\n\
-                   const r = el.getBoundingClientRect();\n\
-                   tx = r.left + r.width / 2 + (item.x || 0);\n\
-                   ty = r.top + r.height / 2 + (item.y || 0);\n\
-                 }} else if (item.origin === 'pointer') {{\n\
-                   tx = px + (item.x || 0);\n\
-                   ty = py + (item.y || 0);\n\
-                 }} else {{\n\
-                   tx = item.x || 0;\n\
-                   ty = item.y || 0;\n\
-                 }}\n\
-                 if (tx < 0 || ty < 0 || tx > vw || ty > vh) return '__tb_oob';\n\
-                 px = tx; py = ty;\n\
-               }}\n\
-             }}\n\
-           }}\n\
-           return host.__tbWebDriverActions(actions);\n\
-         }})()",
-        serde_json::to_string(&Value::Array(resolved)).unwrap_or_else(|_| "[]".to_owned())
-    );
-    match exec_in_frame(&snapshot, &script).await {
-        Ok(RemoteValue::Bool(true)) => ok(Value::Null),
-        Ok(RemoteValue::String(s)) if s == "__tb_stale" => {
+    let (states, queue) = input_runtime(sessions).await;
+    let target = actions::Target {
+        tab: &snapshot.tab,
+        frame: snapshot.frame,
+        context: None,
+        runtime: "",
+        timeout: snapshot.script_timeout,
+    };
+    match actions::perform(&target, &resolved, &states, &queue).await {
+        Ok(()) => ok(Value::Null),
+        Err(err) => action_error(err),
+    }
+}
+
+// https://w3c.github.io/webdriver/#dfn-input-state
+async fn input_runtime(sessions: &Mutex<Sessions>) -> (Arc<InputStates>, Arc<Mutex<()>>) {
+    let sessions = sessions.lock().await;
+    (
+        Arc::clone(&sessions.input_states),
+        Arc::clone(&sessions.actions_queue),
+    )
+}
+
+fn action_error(err: ActionError) -> (u16, Value) {
+    match err {
+        ActionError::NoSuchNode | ActionError::NoSuchElement | ActionError::Stale => {
             error(404, "stale element reference", "origin element is stale")
         }
-        Ok(RemoteValue::String(s)) if s == "__tb_oob" => error(
+        ActionError::MoveTargetOutOfBounds => error(
             400,
             "move target out of bounds",
             "move target is outside viewport",
         ),
-        Ok(_) => error(500, "unknown error", "actions were not performed"),
-        Err(err) => {
-            let msg = err.to_string();
-            if msg.contains("stale element reference") {
-                error(404, "stale element reference", &msg)
-            } else if msg.contains("move target out of bounds") {
-                error(400, "move target out of bounds", &msg)
+        ActionError::MalformedReply => error(500, "unknown error", "actions were not performed"),
+        ActionError::Script(err) => {
+            let message = err.to_string();
+            if message.contains("stale element reference") {
+                error(404, "stale element reference", &message)
+            } else if message.contains("move target out of bounds") {
+                error(400, "move target out of bounds", &message)
             } else {
-                error(400, "invalid argument", &msg)
+                error(400, "invalid argument", &message)
             }
         }
     }
@@ -2511,9 +2501,18 @@ async fn release_actions(sessions: &Mutex<Sessions>, session: &str) -> (u16, Val
         Ok(snapshot) => snapshot,
         Err(reply) => return reply,
     };
-    match exec_in_frame(&snapshot, "host.__tbWebDriverReleaseActions()").await {
-        Ok(_) => ok(Value::Null),
-        Err(err) => script_error(&err),
+    let (states, queue) = input_runtime(sessions).await;
+    let target = actions::Target {
+        tab: &snapshot.tab,
+        frame: snapshot.frame,
+        context: None,
+        runtime: "",
+        timeout: snapshot.script_timeout,
+    };
+    match actions::release(&target, &states, &queue).await {
+        Ok(()) => ok(Value::Null),
+        Err(ActionError::Script(err)) => script_error(&err),
+        Err(err) => action_error(err),
     }
 }
 

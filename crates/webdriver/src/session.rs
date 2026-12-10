@@ -13,6 +13,7 @@ use browser::{
 };
 use serde_json::{Map, Value, json};
 
+use crate::actions::InputStates;
 use crate::core::{Endpoint, Uploads};
 
 pub(crate) const DEFAULT_SCRIPT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -683,6 +684,10 @@ pub(crate) struct Sessions {
     pub(crate) next_slot: u64,
     pub(crate) creating: bool,
     pub(crate) open: HashMap<String, Session>,
+    // https://w3c.github.io/webdriver/#dfn-input-state
+    pub(crate) input_states: Arc<InputStates>,
+    // https://w3c.github.io/webdriver/#dfn-actions-queue — one queue for every browsing context: serializing all commands never races, and an HTTP session runs them one at a time anyway
+    pub(crate) actions_queue: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Sessions {
@@ -700,6 +705,8 @@ impl Sessions {
             next_slot: 0,
             creating: false,
             open: HashMap::new(),
+            input_states: Arc::new(InputStates::default()),
+            actions_queue: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
