@@ -921,6 +921,10 @@ pub(crate) fn install_webdriver_bridge(ctx: &Ctx<'_>) -> Result<()> {
         crate::js::host_fn::function(globals.ctx(), 1, wrap_frame_container)?,
     )?;
     globals.set(
+        "__tbShadowRootOf",
+        crate::js::host_fn::function(globals.ctx(), 1, wrap_webdriver_shadow_root)?,
+    )?;
+    globals.set(
         "__tbFrameOwner",
         crate::js::host_fn::function(globals.ctx(), 1, wrap_frame_owner)?,
     )?;
@@ -1012,6 +1016,32 @@ fn frame_container(ctx: Ctx<'_>, frame: f64) -> Result<Value<'_>> {
         return Ok(Value::new_null(ctx));
     }
     wrap_node(&ctx, node)
+}
+
+// https://dom.spec.whatwg.org/#concept-element-shadow-root
+fn webdriver_shadow_root<'js>(ctx: Ctx<'js>, element: Value<'js>) -> Result<Value<'js>> {
+    let Some(node) = host_node_id(&ctx, &element) else {
+        return Ok(Value::new_null(ctx));
+    };
+    let world = world_for_node(&ctx, node)?;
+    let shadow = world.borrow().document(node).and_then(|parsed| {
+        parsed
+            .document
+            .base
+            .get_node(node.node)?
+            .element_data()?
+            .shadow_root
+    });
+    match shadow {
+        Some(shadow) => wrap_node(
+            &ctx,
+            NodeId {
+                document: node.document,
+                node: shadow,
+            },
+        ),
+        None => Ok(Value::new_null(ctx)),
+    }
 }
 
 // https://w3c.github.io/webdriver/#element-send-keys
@@ -1253,4 +1283,5 @@ crate::js::host_fn::host_fn!(wrap_webdriver_element = webdriver_element(ctx, rem
 crate::js::host_fn::host_fn!(wrap_webdriver_node_reference = webdriver_node_reference(ctx, value: Value<'js>) -> try Value<'js>);
 crate::js::host_fn::host_fn!(wrap_webdriver_node = webdriver_node(ctx, remote_id: f64) -> try Value<'js>);
 crate::js::host_fn::host_fn!(wrap_frame_container = frame_container(ctx, frame: f64) -> try Value<'js>);
+crate::js::host_fn::host_fn!(wrap_webdriver_shadow_root = webdriver_shadow_root(ctx, element: Value<'js>) -> try Value<'js>);
 crate::js::host_fn::host_fn!(wrap_frame_owner = frame_owner(ctx, element: Value<'js>) -> try f64);

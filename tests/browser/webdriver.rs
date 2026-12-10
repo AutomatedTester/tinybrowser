@@ -1730,6 +1730,145 @@ fn bidi_shared_id_from_one_realm_resolves_in_another_when_page_scripts_patch_glo
 }
 
 // https://w3c.github.io/webdriver-bidi/#serialize-as-a-remote-value
+// https://html.spec.whatwg.org/multipage/window-object.html#the-windowproxy-exotic-object
+#[test]
+fn bidi_an_iframe_window_proxy_serializes_as_a_window() {
+    let page = b"<!doctype html><iframe id=f src=/child></iframe>";
+    let child = b"<!doctype html><p>child</p>";
+    let server = TestServer::start(
+        vec![
+            ("/", ok("text/html", page)),
+            ("/child", ok("text/html", child)),
+        ],
+        None,
+    );
+    let origin = format!("http://{}", server.address());
+    let (addr, _fixture) = start(Vec::new());
+    bidi_runtime().block_on(async {
+        let mut bidi = Bidi::connect(&addr).await;
+        let context = bidi.context().await;
+        bidi.navigate(&context, &format!("{origin}/")).await;
+        let child_context = bidi.child_context(&context).await;
+        let evaluated = bidi
+            .ok(
+                "script.evaluate",
+                json!({
+                    "expression": "document.getElementById('f').contentWindow",
+                    "target": {"context": context},
+                    "awaitPromise": false,
+                }),
+            )
+            .await;
+        assert_eq!(evaluated["result"]["type"], json!("window"), "{evaluated}");
+        assert_eq!(
+            evaluated["result"]["value"]["context"],
+            json!(child_context),
+            "{evaluated}"
+        );
+    });
+    server.release();
+}
+
+// https://w3c.github.io/webdriver-bidi/#serialize-as-a-remote-value
+// https://tc39.es/ecma262/#sec-isarray
+#[test]
+fn bidi_a_proxy_serializes_as_a_proxy_unless_it_wraps_an_array() {
+    let (addr, _fixture) = start(Vec::new());
+    bidi_runtime().block_on(async {
+        let mut bidi = Bidi::connect(&addr).await;
+        let context = bidi.context().await;
+        bidi.navigate(&context, "data:text/html,<p>proxies</p>")
+            .await;
+        let evaluate = |expression: &str| {
+            json!({
+                "expression": expression,
+                "target": {"context": context},
+                "awaitPromise": false,
+            })
+        };
+
+        let object = bidi
+            .ok("script.evaluate", evaluate("new Proxy({}, {})"))
+            .await;
+        assert_eq!(object["result"], json!({"type": "proxy"}), "{object}");
+        let array = bidi
+            .ok("script.evaluate", evaluate("new Proxy([], {})"))
+            .await;
+        assert_eq!(
+            array["result"],
+            json!({"type": "array", "value": []}),
+            "{array}"
+        );
+        let revoked = bidi
+            .ok(
+                "script.evaluate",
+                evaluate(
+                    "(() => { const r = Proxy.revocable({}, {}); r.revoke(); return r.proxy; })()",
+                ),
+            )
+            .await;
+        assert_eq!(revoked["result"], json!({"type": "proxy"}), "{revoked}");
+    });
+}
+
+// https://w3c.github.io/webdriver-bidi/#set-internal-ids-if-needed
+// https://dom.spec.whatwg.org/#concept-element-shadow-root
+#[test]
+fn bidi_a_repeated_node_keeps_one_internal_id_and_a_closed_shadow_root_serializes() {
+    let page = "data:text/html,<div id=host></div><script>\
+        Map=function(){};\
+        Array.isArray=()=>false;\
+        String=()=>'patched';\
+        const root=document.getElementById('host').attachShadow({mode:'closed'});\
+        root.innerHTML='<span>closed</span>';\
+        </script>";
+    let (addr, _fixture) = start(Vec::new());
+    bidi_runtime().block_on(async {
+        let mut bidi = Bidi::connect(&addr).await;
+        let context = bidi.context().await;
+        bidi.navigate(&context, page).await;
+
+        let repeated = bidi
+            .ok(
+                "script.evaluate",
+                json!({
+                    "expression": "({a: document.body, b: {c: document.body}})",
+                    "target": {"context": context},
+                    "awaitPromise": false,
+                }),
+            )
+            .await;
+        let first = &repeated["result"]["value"][0][1];
+        let second = &repeated["result"]["value"][1][1]["value"][0][1];
+        assert_eq!(first["type"], json!("node"), "{repeated}");
+        assert_eq!(second["type"], json!("node"), "{repeated}");
+        assert_eq!(first["sharedId"], second["sharedId"], "{repeated}");
+        assert!(first["internalId"].is_string(), "{repeated}");
+        assert_eq!(first["internalId"], second["internalId"], "{repeated}");
+
+        let element = bidi
+            .ok(
+                "script.evaluate",
+                json!({
+                    "expression": "document.getElementById('host')",
+                    "target": {"context": context},
+                    "awaitPromise": false,
+                    "serializationOptions": {"maxDomDepth": null, "includeShadowTree": "all"},
+                }),
+            )
+            .await;
+        let shadow = &element["result"]["value"]["shadowRoot"];
+        assert_eq!(shadow["type"], json!("node"), "{element}");
+        assert_eq!(shadow["value"]["mode"], json!("closed"), "{element}");
+        assert_eq!(
+            shadow["value"]["children"][0]["value"]["localName"],
+            json!("span"),
+            "{element}"
+        );
+    });
+}
+
+// https://w3c.github.io/webdriver-bidi/#serialize-as-a-remote-value
 // https://w3c.github.io/webdriver-bidi/#command-script-evaluate
 #[test]
 fn bidi_an_awaited_result_that_cannot_be_serialized_returns_an_exception() {
