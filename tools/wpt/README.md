@@ -336,6 +336,13 @@ testharness.js's 10 s clock so the runner kill lands first. That list is only
 for waits written into test code, never for a slow engine path. An entry whose
 reason expired falls back to the default budget and its files fail visibly.
 
+wdspec files have no in-page clock, so `SLOW_WDSPEC_PREFIXES` gives the two
+`perform_actions/pointer_mouse_drag.py` files (BiDi and classic)
+`SLOW_WDSPEC_TIMEOUT`, because they author 9.5 s and 10 s of `duration` sleeps
+across 21 subtests that the engine must now honour in wall-clock time. They
+follow the same rule as `SLOW_TEST_PREFIXES`: test-authored waits only, never a
+slow engine path. Drop an entry when the file fits the long budget again.
+
 ## Enabled and blocked suites
 
 Enabled: testharness (multi-window, same-site frames), crashtest, reftest

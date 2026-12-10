@@ -35,6 +35,12 @@ PytestExecutor.extra_timeout = EXTRA_TIMEOUT
 SLOW_TEST_PREFIXES = ("referrer-policy/css-integration/svg/",)
 SLOW_TEST_TIMEOUT = 6  # seconds; budget + EXTRA_TIMEOUT = 8 < testharness.js 10
 
+SLOW_WDSPEC_PREFIXES = (
+    "webdriver/tests/bidi/input/perform_actions/pointer_mouse_drag.py",
+    "webdriver/tests/classic/perform_actions/pointer_mouse_drag.py",
+)
+SLOW_WDSPEC_TIMEOUT = 20  # seconds
+
 
 def _with_slow_test_budget(original):
     """Wraps one `from_manifest` classmethod with the slow-test override."""
@@ -44,6 +50,8 @@ def _with_slow_test_budget(original):
         relative = os.path.relpath(test.path, manifest_file.tests_root)
         if relative.startswith(SLOW_TEST_PREFIXES):
             test.timeout = SLOW_TEST_TIMEOUT
+        elif test.test_type == "wdspec" and relative.startswith(SLOW_WDSPEC_PREFIXES):
+            test.timeout = SLOW_WDSPEC_TIMEOUT
         return test
 
     return classmethod(from_manifest)
