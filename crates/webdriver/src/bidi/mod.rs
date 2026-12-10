@@ -15,7 +15,7 @@ pub(crate) mod storage;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex as SyncMutex, PoisonError};
+use std::sync::{Arc, Mutex as SyncMutex};
 use std::task::{Context, Poll};
 
 use browser::{
@@ -28,13 +28,10 @@ use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
 
 use crate::bidi::protocol::{BidiError, BidiResult, error_response, event_message, ok_response};
 use crate::core::Flow;
+use crate::lock;
 use crate::session::{Sessions, format_context_id};
 
 type Task = Pin<Box<dyn Future<Output = ()> + Send>>;
-
-fn lock<T>(mutex: &SyncMutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
 
 pub(crate) const BIDI_CHANNEL_BINDING: &str = "__tbBidiChannelEmit";
 
@@ -785,6 +782,7 @@ fn lifecycle_task(
                     )
                     .await;
                     realm::on_tab_closed(&state, tab, &user_context).await;
+                    state.sessions.lock().await.input_states.clear(tab);
                     // https://w3c.github.io/webdriver-bidi/#event-browsingContext-contextDestroyed
                     let fallback = FrameInfo {
                         id: FrameId::MAIN,

@@ -2,16 +2,22 @@
 
 use std::f64::consts::{FRAC_PI_2, TAU};
 use std::sync::Arc;
+
 use std::time::Duration;
+use tokio::sync::Mutex;
 
 use browser::RemoteValue;
 use serde_json::{Map, Value, json};
 use unicode_segmentation::UnicodeSegmentation;
 
+use crate::actions::{self, ActionError, InputStates};
 use crate::bidi::BidiState;
 use crate::bidi::browsing_context::resolve_context;
 use crate::bidi::protocol::{BidiError, BidiResult, require_object, require_str, runtime_js};
 use crate::session::{MAX_SAFE_INT, format_context_id};
+
+const SCRIPT_TIMEOUT: Duration = Duration::from_secs(30);
+const RELEASE_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn validate_non_neg_int(map: &Map<String, Value>, key: &str) -> Result<Option<u64>, BidiError> {
     let Some(val) = map.get(key) else {
@@ -230,61 +236,43 @@ pub(crate) async fn perform_actions(state: &Arc<BidiState>, params: &Value) -> B
     };
     let (tab, frame) = resolve_context(state, ctx).await?;
     let normalized = normalize_action_sources(actions)?;
-    let runtime = runtime_js();
-    let script = format!(
-        "(() => {{ {runtime}\n\
-         const actions = {};\n\
-         const contextId = {};\n\
-         const vw = globalThis.innerWidth || 800;\n\
-         const vh = globalThis.innerHeight || 600;\n\
-         for (const source of actions) {{\n\
-           if (!Array.isArray(source.actions)) continue;\n\
-           const startPos = source.type === 'pointer' ? host.__tbWebDriverPointerPos(source.id) : [0, 0];\n\
-           let px = startPos[0], py = startPos[1];\n\
-           for (const item of source.actions) {{\n\
-             if (!item) continue;\n\
-             if (item.origin && typeof item.origin.__tbBidiSharedId === 'string') {{\n\
-               const node = __tbBidi.nodeForSharedId(item.origin.__tbBidiSharedId, contextId);\n\
-               if (!node) return '__tb_no_such_node';\n\
-               if (node.nodeType !== 1) return '__tb_no_such_element';\n\
-               const rect = node.getBoundingClientRect ? node.getBoundingClientRect() : {{left:0,top:0,width:0,height:0}};\n\
-               item.origin = 'viewport';\n\
-               item.x = Math.round(rect.left + rect.width / 2 + (item.x || 0));\n\
-               item.y = Math.round(rect.top + rect.height / 2 + (item.y || 0));\n\
-             }}\n\
-             if (item.type === 'pointerMove' || item.type === 'scroll') {{\n\
-               const tx = item.origin === 'pointer' ? px + (item.x || 0) : (item.x || 0);\n\
-               const ty = item.origin === 'pointer' ? py + (item.y || 0) : (item.y || 0);\n\
-               if (tx < 0 || ty < 0 || tx > vw || ty > vh) return '__tb_oob';\n\
-               if (item.type === 'pointerMove') {{ px = tx; py = ty; }}\n\
-             }}\n\
-           }}\n\
-         }}\n\
-         return host.__tbWebDriverActions(actions);\n\
-         }})()",
-        Value::Array(normalized),
-        json!(format_context_id(tab.id(), frame))
-    );
-    match tab
-        .execute_script(browser::ExecuteScriptOptions {
-            frame,
-            source: browser::ScriptSource::BrowserStrict(&script),
-            timeout: Some(Duration::from_secs(30)),
-        })
-        .await
-    {
-        Ok(RemoteValue::String(s)) if s == "__tb_no_such_node" => {
-            Err(BidiError::no_such_node("action origin element not found"))
+    let (states, queue) = input_runtime(state).await;
+    let target = actions::Target {
+        tab: &tab,
+        frame,
+        context: Some(format_context_id(tab.id(), frame)),
+        runtime: runtime_js(),
+        timeout: Some(SCRIPT_TIMEOUT),
+    };
+    match actions::perform(&target, &normalized, &states, &queue).await {
+        Ok(()) => Ok(json!({})),
+        Err(err) => Err(action_error(state, ctx, err).await),
+    }
+}
+
+// https://w3c.github.io/webdriver/#dfn-input-state
+async fn input_runtime(state: &Arc<BidiState>) -> (Arc<InputStates>, Arc<Mutex<()>>) {
+    let sessions = state.sessions.lock().await;
+    (
+        Arc::clone(&sessions.input_states),
+        Arc::clone(&sessions.actions_queue),
+    )
+}
+
+async fn action_error(state: &Arc<BidiState>, ctx: &str, err: ActionError) -> BidiError {
+    match err {
+        ActionError::NoSuchNode | ActionError::Stale => {
+            BidiError::no_such_node("action origin element not found")
         }
-        Ok(RemoteValue::String(s)) if s == "__tb_no_such_element" => Err(
-            BidiError::no_such_element("action origin is not an element"),
-        ),
-        Ok(RemoteValue::String(s)) if s == "__tb_oob" => Err(BidiError::move_target_out_of_bounds(
-            "move target is outside viewport",
-        )),
-        Ok(RemoteValue::Bool(true)) => Ok(json!({})),
-        Ok(_) => Err(BidiError::unknown_error("actions failed")),
-        Err(err) => Err(BidiError::invalid_argument(err.to_string())),
+        ActionError::NoSuchElement => BidiError::no_such_element("action origin is not an element"),
+        ActionError::MoveTargetOutOfBounds => {
+            BidiError::move_target_out_of_bounds("move target is outside viewport")
+        }
+        ActionError::MalformedReply => BidiError::unknown_error("actions returned malformed state"),
+        ActionError::Script(err) => match resolve_context(state, ctx).await {
+            Ok(_) => BidiError::invalid_argument(err.to_string()),
+            Err(err) => err,
+        },
     }
 }
 
@@ -293,13 +281,15 @@ pub(crate) async fn release_actions(state: &Arc<BidiState>, params: &Value) -> B
     let map = require_object(params, "params")?;
     let ctx = require_str(map, "context")?;
     let (tab, frame) = resolve_context(state, ctx).await?;
-    let _ = tab
-        .execute_script(browser::ExecuteScriptOptions {
-            frame,
-            source: browser::ScriptSource::BrowserStrict("host.__tbWebDriverReleaseActions()"),
-            timeout: Some(Duration::from_secs(10)),
-        })
-        .await;
+    let (states, queue) = input_runtime(state).await;
+    let target = actions::Target {
+        tab: &tab,
+        frame,
+        context: None,
+        runtime: "",
+        timeout: Some(RELEASE_TIMEOUT),
+    };
+    drop(actions::release(&target, &states, &queue).await);
     Ok(json!({}))
 }
 

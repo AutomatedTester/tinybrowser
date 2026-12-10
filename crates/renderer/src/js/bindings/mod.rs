@@ -4621,7 +4621,7 @@ mod realm_tests {
             .execute_remote_in(
                 FrameId::MAIN,
                 crate::ScriptSource::BrowserStrict(
-                    r#"(function(){return host.__tbWebDriverActions([{"type":"pointer","id":"mouse","parameters":{"pointerType":"mouse"},"actions":[{"type":"pointerMove","origin":"viewport","x":20,"y":20},{"type":"pointerDown","button":0},{"type":"pointerUp","button":0}]}]);})()"#,
+                    r#"(function(){const source = {"type":"pointer","id":"mouse","parameters":{"pointerType":"mouse"}};return host.__tbWebDriverActionTick([{"source":source,"item":{"type":"pointerMove","origin":"viewport","x":20,"y":20}},{"source":source,"item":{"type":"pointerDown","button":0}},{"source":source,"item":{"type":"pointerUp","button":0}}], null);})()"#,
                 ),
                 None,
             )
@@ -4688,7 +4688,7 @@ mod realm_tests {
             .execute_remote_in(
                 FrameId::MAIN,
                 crate::ScriptSource::BrowserStrict(
-                    r#"(function(){return host.__tbWebDriverActions([{"type":"pointer","id":"mouse","parameters":{"pointerType":"mouse"},"actions":[{"type":"pointerMove","origin":"viewport","x":20,"y":20},{"type":"pointerDown","button":0},{"type":"pointerUp","button":0}]}]);})()"#,
+                    r#"(function(){const source = {"type":"pointer","id":"mouse","parameters":{"pointerType":"mouse"}};return host.__tbWebDriverActionTick([{"source":source,"item":{"type":"pointerMove","origin":"viewport","x":20,"y":20}},{"source":source,"item":{"type":"pointerDown","button":0}},{"source":source,"item":{"type":"pointerUp","button":0}}], null);})()"#,
                 ),
                 None,
             )
@@ -4707,7 +4707,7 @@ mod realm_tests {
             .execute_remote_in(
                 FrameId::MAIN,
                 crate::ScriptSource::BrowserStrict(
-                    r#"(function(){return host.__tbWebDriverActions([{"type":"pointer","id":"mouse","parameters":{"pointerType":"mouse"},"actions":[{"type":"pointerMove","origin":"viewport","x":20,"y":20},{"type":"pointerDown","button":0},{"type":"pointerUp","button":0}]}]);})()"#,
+                    r#"(function(){const source = {"type":"pointer","id":"mouse","parameters":{"pointerType":"mouse"}};return host.__tbWebDriverActionTick([{"source":source,"item":{"type":"pointerMove","origin":"viewport","x":20,"y":20}},{"source":source,"item":{"type":"pointerDown","button":0}},{"source":source,"item":{"type":"pointerUp","button":0}}], null);})()"#,
                 ),
                 None,
             )
@@ -4791,9 +4791,9 @@ mod realm_tests {
             .execute_remote_in(
                 FrameId::MAIN,
                 crate::ScriptSource::BrowserStrict(
-                    "(function(){return host.__tbWebDriverActions([{\"type\":\"key\",\"id\":\"keyboard\", \
-                     \"actions\":[{\"type\":\"keyDown\",\"value\":\"\\uE007\"}, \
-                     {\"type\":\"keyUp\",\"value\":\"\\uE007\"}]}]);})()",
+                    "(function(){const source = {\"type\":\"key\",\"id\":\"keyboard\"}; \
+                     return host.__tbWebDriverActionTick([{\"source\":source,\"item\":{\"type\":\"keyDown\",\"value\":\"\\uE007\"}}, \
+                     {\"source\":source,\"item\":{\"type\":\"keyUp\",\"value\":\"\\uE007\"}}], null);})()",
                 ),
                 None,
             )
