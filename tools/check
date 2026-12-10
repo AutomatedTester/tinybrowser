@@ -233,6 +233,30 @@ run_optional_argument_guard() {
   return "$status"
 }
 
+run_driver_eval_guard() {
+  local status=0 file
+  while IFS= read -r -d '' file; do
+    case "$file" in
+      crates/cdp/src/core/session.rs|\
+      crates/dom/src/protocol.rs|\
+      crates/renderer/src/document/mod.rs|\
+      crates/renderer/src/engine/mod.rs|\
+      crates/renderer/src/js/mod.rs|\
+      crates/webdriver/src/bidi/script.rs|\
+      crates/webdriver/src/classic.rs)
+        continue
+        ;;
+    esac
+    if grep -nE 'ScriptSource::Browser\(' "$file"; then
+      status=1
+    fi
+  done < <(find crates tools -name '*.rs' -print0)
+  if [[ "$status" -ne 0 ]]; then
+    echo "driver eval: ScriptSource::Browser hands its page CSP bypass to everything the script runs, so only a driver's own evaluation uses it; internal helpers use ScriptSource::BrowserStrict" >&2
+  fi
+  return "$status"
+}
+
 run_build() {
   run_rust
   run_tool python3 tools/wpt/cli.py selftest
@@ -248,6 +272,7 @@ run_lint() {
   run_media_feature_guard
   run_mime_guard
   run_optional_argument_guard
+  run_driver_eval_guard
   run_comments
   run_js
   run_py

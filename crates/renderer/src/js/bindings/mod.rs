@@ -4620,7 +4620,7 @@ mod realm_tests {
         engine
             .execute_remote_in(
                 FrameId::MAIN,
-                crate::ScriptSource::Browser(
+                crate::ScriptSource::BrowserStrict(
                     r#"(function(){return host.__tbWebDriverActions([{"type":"pointer","id":"mouse","parameters":{"pointerType":"mouse"},"actions":[{"type":"pointerMove","origin":"viewport","x":20,"y":20},{"type":"pointerDown","button":0},{"type":"pointerUp","button":0}]}]);})()"#,
                 ),
                 None,
@@ -4687,7 +4687,7 @@ mod realm_tests {
         engine
             .execute_remote_in(
                 FrameId::MAIN,
-                crate::ScriptSource::Browser(
+                crate::ScriptSource::BrowserStrict(
                     r#"(function(){return host.__tbWebDriverActions([{"type":"pointer","id":"mouse","parameters":{"pointerType":"mouse"},"actions":[{"type":"pointerMove","origin":"viewport","x":20,"y":20},{"type":"pointerDown","button":0},{"type":"pointerUp","button":0}]}]);})()"#,
                 ),
                 None,
@@ -4706,7 +4706,7 @@ mod realm_tests {
         engine
             .execute_remote_in(
                 FrameId::MAIN,
-                crate::ScriptSource::Browser(
+                crate::ScriptSource::BrowserStrict(
                     r#"(function(){return host.__tbWebDriverActions([{"type":"pointer","id":"mouse","parameters":{"pointerType":"mouse"},"actions":[{"type":"pointerMove","origin":"viewport","x":20,"y":20},{"type":"pointerDown","button":0},{"type":"pointerUp","button":0}]}]);})()"#,
                 ),
                 None,
@@ -4771,7 +4771,7 @@ mod realm_tests {
         let result = engine
             .execute_remote_in(
                 FrameId::MAIN,
-                crate::ScriptSource::Browser(
+                crate::ScriptSource::BrowserStrict(
                     "host.__tbWebDriverElementClick(document.getElementById('b'))",
                 ),
                 None,
@@ -4790,7 +4790,7 @@ mod realm_tests {
         engine
             .execute_remote_in(
                 FrameId::MAIN,
-                crate::ScriptSource::Browser(
+                crate::ScriptSource::BrowserStrict(
                     "(function(){return host.__tbWebDriverActions([{\"type\":\"key\",\"id\":\"keyboard\", \
                      \"actions\":[{\"type\":\"keyDown\",\"value\":\"\\uE007\"}, \
                      {\"type\":\"keyUp\",\"value\":\"\\uE007\"}]}]);})()",

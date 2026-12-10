@@ -585,7 +585,7 @@ async fn has_pending_frame_callbacks(tab: &TabHandle, run: &Run) -> bool {
     matches!(
         run.within(tab.execute_script(browser::ExecuteScriptOptions {
             frame: FrameId::MAIN,
-            source: browser::ScriptSource::Browser("String(host.__tbPendingFrameCallbacks())"),
+            source: browser::ScriptSource::BrowserStrict("String(host.__tbPendingFrameCallbacks())"),
             timeout: None,
         }))
         .await,

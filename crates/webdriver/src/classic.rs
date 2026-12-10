@@ -948,7 +948,7 @@ async fn wait_for_async(
         .tab
         .run_until_js_true(browser::RunUntilJsTrueOptions {
             frame: snapshot.frame,
-            source: browser::ScriptSource::Browser(&done_expr),
+            source: browser::ScriptSource::BrowserStrict(&done_expr),
             timeout: Some(script_timeout),
         })
         .await;
@@ -1415,7 +1415,7 @@ async fn exec_in_frame(snapshot: &WindowSnapshot, script: &str) -> Result<Remote
         .tab
         .execute_script(browser::ExecuteScriptOptions {
             frame: snapshot.frame,
-            source: browser::ScriptSource::Browser(script),
+            source: browser::ScriptSource::BrowserStrict(script),
             timeout: snapshot.script_timeout,
         })
         .await

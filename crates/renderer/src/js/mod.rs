@@ -1068,37 +1068,20 @@ impl JsRealm {
         source: crate::ScriptSource<&str>,
         deadline: Option<Instant>,
     ) -> Result<crate::js::ScriptValue, JsError> {
+        // https://w3c.github.io/webdriver-bidi/#command-script-evaluate
+        let _driver = match source {
+            crate::ScriptSource::Browser(_) | crate::ScriptSource::Isolated { .. } => {
+                Some(DriverScope::enter(&self.world))
+            }
+            crate::ScriptSource::Page(_) | crate::ScriptSource::BrowserStrict(_) => None,
+        };
         self.with_budget(deadline, MicrotaskCheckpoint::Perform, || {
             self.context.with(|ctx| {
                 let value: Value = match source {
                     crate::ScriptSource::Page(source) => eval_classic(&ctx, source)?,
                     crate::ScriptSource::Browser(source)
+                    | crate::ScriptSource::BrowserStrict(source)
                     | crate::ScriptSource::Isolated { source, .. } => {
-                        struct BrowserEvalGuard<'a>(&'a Rc<RefCell<World>>);
-                        impl Drop for BrowserEvalGuard<'_> {
-                            fn drop(&mut self) {
-                                let world = self.0.borrow();
-                                world
-                                    .browser_eval_depth
-                                    .set(world.browser_eval_depth.get().saturating_sub(1));
-                            }
-                        }
-                        {
-                            let world = self.world.borrow();
-                            world
-                                .browser_eval_depth
-                                .set(world.browser_eval_depth.get().saturating_add(1));
-                        }
-                        let _guard = BrowserEvalGuard(&self.world);
-                        let evaluate: Function = ctx.eval(format!(
-                            "(function(host) {{ 'use strict'; return (\n{source}\n); }})"
-                        ))?;
-                        match evaluate.call((bridge::object(&ctx)?,)) {
-                            Ok(value) => value,
-                            Err(error) => return Err(caught_error(&ctx, error)),
-                        }
-                    }
-                    crate::ScriptSource::BrowserStrict(source) => {
                         let evaluate: Function = ctx.eval(format!(
                             "(function(host) {{ 'use strict'; return (\n{source}\n); }})"
                         ))?;
@@ -1165,6 +1148,14 @@ impl JsRealm {
     }
 
     pub(crate) fn fire_timer(&self, js_id: PageTimerId) -> Result<(), JsError> {
+        // https://w3c.github.io/webdriver-bidi/#command-script-evaluate
+        let driver = self
+            .world
+            .borrow()
+            .driver_timers
+            .borrow_mut()
+            .remove(&js_id.0);
+        let _driver = driver.then(|| DriverScope::enter(&self.world));
         self.with_budget(None, MicrotaskCheckpoint::Perform, || {
             self.context.with(|ctx| {
                 let timeouts: Array = bridge::object(&ctx)?.get("__tb_timeouts")?;
@@ -2218,7 +2209,14 @@ impl JsRealm {
         let schedule_outbox = Rc::clone(outbox);
         bridge::object(ctx)?.set(
             "__scheduleTimeout",
-            Func::from(move |js_id: i32, delay: f64| {
+            Func::from(move |ctx: Ctx<'_>, js_id: i32, delay: f64| {
+                // https://w3c.github.io/webdriver-bidi/#command-script-evaluate
+                if let Some(world) = bindings::try_world(&ctx) {
+                    let world = world.borrow();
+                    if world.browser_eval_depth.get() > 0 {
+                        world.driver_timers.borrow_mut().insert(js_id);
+                    }
+                }
                 schedule_outbox
                     .borrow_mut()
                     .push_back(RealmRequest::Timer(TimeoutRequest {
@@ -2232,7 +2230,11 @@ impl JsRealm {
         let cancel_outbox = Rc::clone(outbox);
         bridge::object(ctx)?.set(
             "__cancelTimeout",
-            Func::from(move |js_id: i32| {
+            Func::from(move |ctx: Ctx<'_>, js_id: i32| {
+                // https://w3c.github.io/webdriver-bidi/#command-script-evaluate
+                if let Some(world) = bindings::try_world(&ctx) {
+                    world.borrow().driver_timers.borrow_mut().remove(&js_id);
+                }
                 cancel_outbox
                     .borrow_mut()
                     .push_back(RealmRequest::ClearTimer(ClearTimeoutRequest {
@@ -3805,6 +3807,30 @@ fn sync_fetch_value(
     headers: Vec<Vec<String>>,
 ) -> SyncFetchList {
     rquickjs::prelude::List((status, body, url, headers))
+}
+
+// https://w3c.github.io/webdriver-bidi/#command-script-evaluate
+struct DriverScope(Rc<RefCell<World>>);
+
+impl DriverScope {
+    fn enter(world: &Rc<RefCell<World>>) -> Self {
+        {
+            let world = world.borrow();
+            world
+                .browser_eval_depth
+                .set(world.browser_eval_depth.get().saturating_add(1));
+        }
+        Self(Rc::clone(world))
+    }
+}
+
+impl Drop for DriverScope {
+    fn drop(&mut self) {
+        let world = self.0.borrow();
+        world
+            .browser_eval_depth
+            .set(world.browser_eval_depth.get().saturating_sub(1));
+    }
 }
 
 // https://w3c.github.io/webappsec-csp/#can-compile-strings

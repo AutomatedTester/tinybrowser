@@ -1105,7 +1105,7 @@ pub(crate) async fn runtime_release_object(
             world,
             source: script.as_str(),
         },
-        None => browser::ScriptSource::Browser(script.as_str()),
+        None => browser::ScriptSource::BrowserStrict(script.as_str()),
     };
     tab.execute_script(browser::ExecuteScriptOptions {
         frame: FrameId::MAIN,
@@ -1128,7 +1128,7 @@ pub(crate) async fn runtime_release_object_group(
     );
     tab.execute_script(browser::ExecuteScriptOptions {
         frame: FrameId::MAIN,
-        source: browser::ScriptSource::Browser(&script),
+        source: browser::ScriptSource::BrowserStrict(&script),
         timeout: None,
     })
     .await
@@ -1146,7 +1146,7 @@ async fn execute_json_in(
             world,
             source: script,
         },
-        None => browser::ScriptSource::Browser(script),
+        None => browser::ScriptSource::BrowserStrict(script),
     };
     let value = tab
         .execute_script(browser::ExecuteScriptOptions {
@@ -1594,7 +1594,7 @@ async fn run_actions(tab: &TabHandle, actions: &Value) -> Result<Value, Dispatch
     );
     tab.execute_script(browser::ExecuteScriptOptions {
         frame: FrameId::MAIN,
-        source: browser::ScriptSource::Browser(&script),
+        source: browser::ScriptSource::BrowserStrict(&script),
         timeout: None,
     })
     .await
@@ -1951,7 +1951,7 @@ async fn run_dom_mutation(
     let reply = tab
         .execute_script(browser::ExecuteScriptOptions {
             frame: FrameId::MAIN,
-            source: browser::ScriptSource::Browser(&script),
+            source: browser::ScriptSource::BrowserStrict(&script),
             timeout: None,
         })
         .await

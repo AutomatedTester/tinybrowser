@@ -219,7 +219,7 @@ async fn serialize_args(
             world,
             source: script.as_str(),
         },
-        None => browser::ScriptSource::Browser(script.as_str()),
+        None => browser::ScriptSource::BrowserStrict(script.as_str()),
     };
     let serialized = tab
         .execute_script(browser::ExecuteScriptOptions {

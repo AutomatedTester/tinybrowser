@@ -268,7 +268,7 @@ pub(crate) async fn perform_actions(state: &Arc<BidiState>, params: &Value) -> B
     match tab
         .execute_script(browser::ExecuteScriptOptions {
             frame,
-            source: browser::ScriptSource::Browser(&script),
+            source: browser::ScriptSource::BrowserStrict(&script),
             timeout: Some(Duration::from_secs(30)),
         })
         .await
@@ -296,7 +296,7 @@ pub(crate) async fn release_actions(state: &Arc<BidiState>, params: &Value) -> B
     let _ = tab
         .execute_script(browser::ExecuteScriptOptions {
             frame,
-            source: browser::ScriptSource::Browser("host.__tbWebDriverReleaseActions()"),
+            source: browser::ScriptSource::BrowserStrict("host.__tbWebDriverReleaseActions()"),
             timeout: Some(Duration::from_secs(10)),
         })
         .await;
@@ -350,7 +350,7 @@ pub(crate) async fn set_files(state: &Arc<BidiState>, params: &Value) -> BidiRes
     match tab
         .execute_script(browser::ExecuteScriptOptions {
             frame,
-            source: browser::ScriptSource::Browser(&script),
+            source: browser::ScriptSource::BrowserStrict(&script),
             timeout: Some(Duration::from_secs(10)),
         })
         .await
@@ -407,7 +407,7 @@ pub(crate) async fn emit_file_dialog_opened(
     let shared_id = tab
         .execute_script(browser::ExecuteScriptOptions {
             frame: dialog.frame,
-            source: browser::ScriptSource::Browser(&script),
+            source: browser::ScriptSource::BrowserStrict(&script),
             timeout: Some(Duration::from_secs(10)),
         })
         .await

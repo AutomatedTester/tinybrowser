@@ -681,7 +681,7 @@ impl Session {
                         let _ = page
                             .execute_script(ExecuteScriptOptions {
                                 frame: FrameId::MAIN,
-                                source: browser::ScriptSource::Browser(RUNTIME_CLEAR_HANDLES),
+                                source: browser::ScriptSource::BrowserStrict(RUNTIME_CLEAR_HANDLES),
                                 timeout: None,
                             })
                             .await;
@@ -3298,7 +3298,7 @@ impl Session {
         let value = tab
             .execute_script(ExecuteScriptOptions {
                 frame,
-                source: browser::ScriptSource::Browser(&read),
+                source: browser::ScriptSource::BrowserStrict(&read),
                 timeout: None,
             })
             .await
@@ -3331,7 +3331,7 @@ impl Session {
         let mut events = tab.subscribe().ok();
         let run = tab.run_until_js_true(RunUntilJsTrueOptions {
             frame,
-            source: browser::ScriptSource::Browser(&ready),
+            source: browser::ScriptSource::BrowserStrict(&ready),
             timeout: Some(timeout),
         });
         tokio::pin!(run);
@@ -3354,7 +3354,7 @@ impl Session {
                 let _ = tab
                     .execute_script(ExecuteScriptOptions {
                         frame,
-                        source: browser::ScriptSource::Browser(&format!(
+                        source: browser::ScriptSource::BrowserStrict(&format!(
                             "(() => {{ host.__tbCancelEvaluation({id}); }})()"
                         )),
                         timeout: None,
@@ -3639,7 +3639,7 @@ async fn set_document_content(
         );
         tab.execute_script(ExecuteScriptOptions {
             frame,
-            source: browser::ScriptSource::Browser(&script),
+            source: browser::ScriptSource::BrowserStrict(&script),
             timeout: None,
         })
         .await
@@ -4021,7 +4021,7 @@ mod tests {
             .expect("load html");
         tab.execute_script(ExecuteScriptOptions {
             frame: FrameId::MAIN,
-            source: browser::ScriptSource::Browser("document.querySelector('input').focus()"),
+            source: browser::ScriptSource::BrowserStrict("document.querySelector('input').focus()"),
             timeout: None,
         })
         .await

@@ -1192,6 +1192,8 @@ pub(crate) struct World {
     pub(crate) compiling_handler: Cell<bool>,
     // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-evaluate
     pub(crate) browser_eval_depth: Cell<usize>,
+    // https://w3c.github.io/webdriver-bidi/#command-script-evaluate
+    pub(crate) driver_timers: RefCell<HashSet<i32>>,
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-createIsolatedWorld
     pub(crate) isolated: Option<IsolatedRealm>,
     isolated_wrappers: RefCell<HashMap<NodeId, Persistent<Value<'static>>>>,
@@ -1743,6 +1745,7 @@ impl World {
             worker_close_requested: Rc::new(Cell::new(false)),
             compiling_handler: Cell::new(false),
             browser_eval_depth: Cell::new(0),
+            driver_timers: RefCell::new(HashSet::new()),
             isolated: None,
             isolated_wrappers: RefCell::new(HashMap::new()),
             timer_string: Cell::new(false),
@@ -1789,6 +1792,7 @@ impl World {
             worker_close_requested: Rc::new(Cell::new(false)),
             compiling_handler: Cell::new(false),
             browser_eval_depth: Cell::new(0),
+            driver_timers: RefCell::new(HashSet::new()),
             isolated: Some(IsolatedRealm { name, csp: None }),
             isolated_wrappers: RefCell::new(HashMap::new()),
             timer_string: Cell::new(false),
