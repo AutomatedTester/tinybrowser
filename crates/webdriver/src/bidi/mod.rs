@@ -663,6 +663,7 @@ impl BidiState {
             if attach == TabAttach::Existing {
                 realm::register_existing(&state, &tab).await;
             }
+            let _ = tab.release_held_bindings().await;
             forward_tab_events(&state, tab_id, tab, rx, cancel_rx).await;
             lock(&state.attached_tabs).remove(&tab_id);
         }));
@@ -937,7 +938,13 @@ impl Connection {
                 index += 1;
             }
         }
-        self.tasks.append(&mut *lock(&self.state.pending_tasks));
+        {
+            let mut pending = lock(&self.state.pending_tasks);
+            if !pending.is_empty() {
+                context.waker().wake_by_ref();
+                self.tasks.append(&mut pending);
+            }
+        }
         while let Poll::Ready(Some(value)) = self.out_rx.poll_recv(context) {
             self.outbound.push(value.to_string());
         }
@@ -1244,43 +1251,84 @@ pub(crate) async fn emit_navigation_ended(
     }
 }
 
+// https://w3c.github.io/webdriver-bidi/#event-script-message
 async fn forward_channel_binding(
     state: &Arc<BidiState>,
-    tab_id: TabId,
     tab: &browser::TabHandle,
-    main_ctx: &str,
+    frame: FrameId,
     payload: &str,
 ) {
-    if let Ok(val) = serde_json::from_str::<Value>(payload) {
-        let channel = val
-            .get("channel")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let data = val
-            .get("data")
-            .cloned()
-            .unwrap_or(json!({"type": "undefined"}));
-        let realm = val.get("realm").and_then(Value::as_str).unwrap_or_default();
-        let ctx = val
-            .get("context")
-            .and_then(Value::as_str)
-            .unwrap_or(main_ctx);
-        state
-            .emit(
-                "script.message",
-                Some(tab_id),
-                json!({
-                    "channel": channel,
-                    "data": data,
-                    "source": {
-                        "realm": realm,
-                        "context": ctx,
-                        "userContext": tab.user_context().as_str(),
-                    }
-                }),
-            )
-            .await;
+    let Ok(val) = serde_json::from_str::<Value>(payload) else {
+        return;
+    };
+    let tab_id = tab.id();
+    let channel = val
+        .get("channel")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let data = val
+        .get("data")
+        .cloned()
+        .unwrap_or(json!({"type": "undefined"}));
+    let realm = channel_realm(state, tab, frame, &val).await;
+    state
+        .emit(
+            "script.message",
+            Some(tab_id),
+            json!({
+                "channel": channel,
+                "data": data,
+                "source": {
+                    "realm": realm,
+                    "context": format_context_id(tab_id, frame),
+                    "userContext": tab.user_context().as_str(),
+                }
+            }),
+        )
+        .await;
+}
+
+// https://w3c.github.io/webdriver-bidi/#event-script-message — the payload is a claim, so a realm is named only when this document owns it or a preload script registered its sandbox.
+async fn channel_realm(
+    state: &Arc<BidiState>,
+    tab: &browser::TabHandle,
+    frame: FrameId,
+    payload: &Value,
+) -> String {
+    let claimed = payload.get("realm").and_then(Value::as_str);
+    let sandbox = registered_preload_sandbox(state, tab, payload).await;
+    let (realm, created) = {
+        let mut realms = state.realms.lock().await;
+        if let Some(realm) = claimed.filter(|realm| realms.owns(tab.id(), frame, realm)) {
+            return realm.to_owned();
+        }
+        match sandbox.as_deref() {
+            Some(name) => realms.sandbox(tab.id(), frame, name),
+            None => realms.window(tab.id(), frame),
+        }
+    };
+    if created {
+        realm::emit_created(state, tab, frame, &realm, sandbox.as_deref()).await;
     }
+    realm
+}
+
+// https://w3c.github.io/webdriver-bidi/#run-webdriver-bidi-preload-scripts — a preload script's channel runs before the browser side has named its realm.
+async fn registered_preload_sandbox(
+    state: &Arc<BidiState>,
+    tab: &browser::TabHandle,
+    payload: &Value,
+) -> Option<String> {
+    let claimed = payload.get("preloadSandbox").and_then(Value::as_str);
+    let sid = state.session_id.lock().await.clone()?;
+    let guard = state.sessions.lock().await;
+    let session = guard.open.get(&sid)?;
+    script::registered_sandbox(
+        &session.preload_scripts,
+        claimed,
+        tab.id(),
+        tab.user_context(),
+    )
 }
 
 struct FrameLifecycle<'a> {
@@ -1455,7 +1503,6 @@ async fn forward_tab_event(
     log_tx: &mpsc::UnboundedSender<log::LogJob>,
 ) {
     let ts = now_millis();
-    let main_ctx = format_context_id(tab_id, FrameId::MAIN);
     match event {
         event @ (TabEvent::NavigationBegan { .. }
         | TabEvent::Navigated
@@ -1501,8 +1548,12 @@ async fn forward_tab_event(
         event @ TabEvent::ExceptionThrown { .. } => {
             enqueue_log(log_tx, log::LogJob::exception(event, ts));
         }
-        TabEvent::Binding { name, payload } if name == BIDI_CHANNEL_BINDING => {
-            forward_channel_binding(state, tab_id, tab, &main_ctx, &payload).await;
+        TabEvent::Binding {
+            frame,
+            name,
+            payload,
+        } if name == BIDI_CHANNEL_BINDING => {
+            forward_channel_binding(state, tab, frame, &payload).await;
         }
         // https://w3c.github.io/webdriver-bidi/#event-input-fileDialogOpened
         TabEvent::FileDialogOpened {

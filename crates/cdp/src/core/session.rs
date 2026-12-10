@@ -1050,7 +1050,7 @@ impl Session {
                 };
                 self.push_navigation_responded(&mut messages, tab_id, response, timestamp, sess);
             }
-            TabEvent::Binding { name, payload } => {
+            TabEvent::Binding { name, payload, .. } => {
                 self.push_binding_called(&mut messages, tab_id, &name, &payload, sess);
             }
             TabEvent::Console { level, args, .. } => {

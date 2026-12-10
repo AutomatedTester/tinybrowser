@@ -17,8 +17,12 @@ use crate::protocol::FrameId;
 
 pub(crate) fn install_messaging(ctx: &Ctx<'_>) -> Result<()> {
     let globals = crate::js::bridge::object(ctx)?;
-    let frame = world(ctx)?.borrow().frame();
+    let world = world(ctx)?;
+    let frame = world.borrow().frame();
     globals.set("__tb_frameId", crate::js::js_number(frame.get()))?;
+    if let Some(tab) = world.borrow().runtime.tab.get() {
+        globals.set("__tb_tabId", crate::js::js_number(tab.get()))?;
+    }
     globals.set(
         "__tb_maxFrames",
         crate::js::js_number(u64::try_from(MAX_FRAMES).unwrap_or(u64::MAX)),

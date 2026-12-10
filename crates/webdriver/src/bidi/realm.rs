@@ -91,6 +91,13 @@ impl RealmRegistry {
             .map_or_else(Vec::new, |doc| doc.sandboxes.clone())
     }
 
+    // https://w3c.github.io/webdriver-bidi/#event-script-message
+    pub(crate) fn owns(&self, tab: TabId, frame: FrameId, realm: &str) -> bool {
+        self.documents
+            .get(&(tab, frame))
+            .is_some_and(|doc| doc.ids().any(|id| id == realm))
+    }
+
     pub(crate) fn resolve(&self, realm: &str) -> Option<RealmTarget> {
         self.documents.iter().find_map(|(&(tab, frame), doc)| {
             if doc.window == realm {
@@ -421,6 +428,25 @@ mod tests {
         );
         assert_eq!(info["origin"], "null");
         assert_eq!(info["sandbox"], "box");
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#event-script-message
+    #[test]
+    fn only_a_realm_of_the_same_document_is_owned() {
+        let tab = TabId::new(2);
+        let frame = FrameId::new(5);
+        let other = FrameId::new(6);
+        let mut reg = RealmRegistry::default();
+        let (window, _) = reg.window(tab, frame);
+        let (sandbox, _) = reg.sandbox(tab, frame, "box");
+        let (sibling, _) = reg.window(tab, other);
+        assert!(reg.owns(tab, frame, &window));
+        assert!(reg.owns(tab, frame, &sandbox));
+        assert!(
+            !reg.owns(tab, frame, &sibling),
+            "a realm of another frame is not this document's"
+        );
+        assert!(!reg.owns(tab, frame, "realm-unknown"));
     }
 
     #[test]

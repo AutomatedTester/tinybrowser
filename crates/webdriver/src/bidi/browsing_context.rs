@@ -5,8 +5,7 @@ use std::time::Duration;
 
 use browser::{
     EmulationUpdate, FrameId, FrameInfo, GotoOutcome, RemoteValue, ScreenshotClip,
-    ScreenshotFormat, ScreenshotRequest, ScriptInstallTiming, TabError, TabEvent, TabHandle, TabId,
-    UserContextId,
+    ScreenshotFormat, ScreenshotRequest, TabError, TabEvent, TabHandle, TabId, UserContextId,
 };
 use serde_json::{Map, Value, json};
 
@@ -86,58 +85,10 @@ pub(crate) async fn create(state: &Arc<BidiState>, params: &Value) -> BidiResult
         .map_err(|err| BidiError::unknown_error(err.to_string()))?;
     let _ = tab.load_html("<!doctype html><title></title>").await;
     state.attach_tab(tab.id(), crate::bidi::TabAttach::Created);
-    apply_session_preload_scripts(state, &tab).await;
     Ok(json!({
         "context": format_context_id(tab.id(), FrameId::MAIN),
         "userContext": user_context.as_str(),
     }))
-}
-
-async fn apply_session_preload_scripts(state: &Arc<BidiState>, tab: &TabHandle) {
-    let sid = state.session_id.lock().await.clone();
-    let entries = {
-        let guard = state.sessions.lock().await;
-        sid.as_deref()
-            .and_then(|id| guard.open.get(id))
-            .map_or_default(|s| {
-                s.preload_scripts
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect::<Vec<_>>()
-            })
-    };
-    let mut added = Vec::new();
-    for (script_id, entry) in entries {
-        if let Some(ref contexts) = entry.contexts
-            && !contexts.contains(&tab.id())
-        {
-            continue;
-        }
-        if let Some(ref ucs) = entry.user_contexts
-            && !ucs.contains(tab.user_context())
-        {
-            continue;
-        }
-        let code = format!("(({}\n)())", entry.function_declaration);
-        if let Ok(init_id) = tab
-            .add_init_script(code, ScriptInstallTiming::OnlyNextDocument)
-            .await
-        {
-            added.push((script_id, init_id));
-        }
-    }
-    if !added.is_empty()
-        && let Some(sid) = sid
-    {
-        let mut guard = state.sessions.lock().await;
-        if let Some(session) = guard.open.get_mut(&sid) {
-            for (script_id, init_id) in added {
-                if let Some(entry) = session.preload_scripts.get_mut(&script_id) {
-                    entry.tab_script_ids.push((tab.id(), init_id));
-                }
-            }
-        }
-    }
 }
 
 // https://w3c.github.io/webdriver-bidi/#command-browsingContext-close

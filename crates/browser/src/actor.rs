@@ -126,6 +126,7 @@ pub enum TabEvent {
     DocumentOpened,
     // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-bindingCalled
     Binding {
+        frame: FrameId,
         name: String,
         payload: String,
     },
@@ -250,9 +251,17 @@ enum Command {
     // https://tc39.es/ecma262/#sec-tostring
     Evaluate(EvaluateCommand),
     AddInitScript {
-        source: String,
+        source: renderer::ScriptSource,
         timing: ScriptInstallTiming,
         reply: ReplySender<u64>,
+    },
+    MountInitScript {
+        id: u64,
+        source: renderer::ScriptSource,
+        reply: ReplySender<()>,
+    },
+    ReleaseHeldBindings {
+        reply: ReplySender<()>,
     },
     // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-addBinding
     AddBinding {
@@ -319,7 +328,7 @@ enum Command {
     AdoptRenderer {
         assignment: Arc<Assignment>,
         adoption: RendererAdoption,
-        reply: ReplySender<Option<renderer::TabState>>,
+        reply: ReplySender<Option<AdoptedRenderer>>,
     },
     Shutdown {
         reply: ReplySender<()>,
@@ -624,12 +633,26 @@ impl TabHandle {
         self.ask(|reply| Command::Viewport { reply }).await
     }
 
+    // https://w3c.github.io/webdriver-bidi/#command-script-addPreloadScript — the live renderer only; later mounts read the user context.
+    pub async fn mount_init_script(
+        &self,
+        id: crate::InitScriptId,
+        source: renderer::ScriptSource,
+    ) -> Result<(), TabError> {
+        self.ask(|reply| Command::MountInitScript {
+            id: id.get(),
+            source,
+            reply,
+        })
+        .await
+    }
+
     // https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-auxiliary-browsing-context
     pub(crate) async fn adopt_renderer(
         &self,
         assignment: Arc<Assignment>,
         adoption: RendererAdoption,
-    ) -> Result<Option<renderer::TabState>, TabError> {
+    ) -> Result<Option<AdoptedRenderer>, TabError> {
         self.ask(|reply| Command::AdoptRenderer {
             assignment,
             adoption,
@@ -727,6 +750,16 @@ impl TabHandle {
     pub async fn add_init_script(
         &self,
         source: String,
+        timing: ScriptInstallTiming,
+    ) -> Result<u64, TabError> {
+        self.add_init_script_source(renderer::ScriptSource::Page(source), timing)
+            .await
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#run-webdriver-bidi-preload-scripts
+    pub async fn add_init_script_source(
+        &self,
+        source: renderer::ScriptSource,
         timing: ScriptInstallTiming,
     ) -> Result<u64, TabError> {
         self.ask(|reply| Command::AddInitScript {
@@ -881,6 +914,12 @@ impl TabHandle {
             })
     }
 
+    // https://w3c.github.io/webdriver-bidi/#event-script-message — release after `subscribe`; a popup's preload can call its channel earlier.
+    pub async fn release_held_bindings(&self) -> Result<(), TabError> {
+        self.ask(|reply| Command::ReleaseHeldBindings { reply })
+            .await
+    }
+
     pub async fn last_navigation_failed(&self) -> Result<bool, TabError> {
         self.ask(|reply| Command::Inspect(InspectionCommand::LastNavigationFailed { reply }))
             .await
@@ -894,6 +933,14 @@ impl TabHandle {
             .map_err(|_| TabError::ActorStopped)?;
         result.await.unwrap_or(Err(TabError::ActorStopped))
     }
+}
+
+// https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-auxiliary-browsing-context
+pub(crate) struct AdoptedRenderer {
+    pub(crate) tab: renderer::TabState,
+    // https://w3c.github.io/webdriver-bidi/#run-webdriver-bidi-preload-scripts
+    pub(crate) init_scripts: Vec<(u64, renderer::ScriptSource)>,
+    pub(crate) bindings: Vec<String>,
 }
 
 pub(crate) struct RemoteWindowMessage {
@@ -1139,7 +1186,7 @@ struct Tab {
     // https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setDeviceMetricsOverride — override is tab state and outlives the CDP session, unlike Chromium
     viewport: renderer::Viewport,
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-addScriptToEvaluateOnNewDocument
-    init_scripts: Vec<(u64, String)>,
+    init_scripts: Vec<(u64, renderer::ScriptSource)>,
     // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-addBinding
     bindings: Vec<String>,
     next_init_script: u64,
@@ -1157,7 +1204,11 @@ struct Tab {
     dial_guard: Option<JoinHandle<()>>,
     events: TabNotifier,
     subscribers: exchange::SubscriberProbe<TabToBrowser>,
+    // https://w3c.github.io/webdriver-bidi/#event-script-message — held until the tab has a subscriber.
+    held_bindings: Vec<TabEvent>,
 }
+
+const MAX_HELD_BINDINGS: usize = 64;
 
 impl Tab {
     fn new(
@@ -1226,11 +1277,24 @@ impl Tab {
             dial_guard: None,
             events: events.notifier,
             subscribers: events.subscribers,
+            held_bindings: Vec::new(),
         }
     }
 
-    fn init_scripts_for_mount(&self) -> Vec<(u64, String)> {
-        self.partition.init_scripts.compose(&self.init_scripts)
+    async fn release_held_bindings(&mut self) {
+        for event in std::mem::take(&mut self.held_bindings) {
+            self.record_event(event).await;
+        }
+    }
+
+    fn init_scripts_for_mount(&self) -> Vec<(u64, renderer::ScriptSource)> {
+        self.partition
+            .init_scripts
+            .compose(self.id, &self.init_scripts)
+    }
+
+    fn bindings_for_mount(&self) -> Vec<String> {
+        self.partition.init_scripts.compose_bindings(&self.bindings)
     }
 
     async fn load_html(&mut self, html: &str) -> Result<(), TabError> {
@@ -1243,7 +1307,7 @@ impl Tab {
                 history: self.history.renderer_snapshot(),
                 viewport: Some(self.viewport),
                 init_scripts: self.init_scripts_for_mount(),
-                bindings: self.bindings.clone(),
+                bindings: self.bindings_for_mount(),
                 ..ResponseHead::local(
                     url.clone(),
                     Some("text/html; charset=utf-8".to_owned()),
@@ -1253,7 +1317,11 @@ impl Tab {
             tab: self.current_tab_state(),
             body: html.as_bytes().to_vec(),
         };
-        if self.renderer.is_none() && self.document_url.scheme() == "about" {
+        // https://w3c.github.io/webdriver-bidi/#run-webdriver-bidi-preload-scripts — init scripts need the realm now, not on first touch.
+        if self.renderer.is_none()
+            && self.document_url.scheme() == "about"
+            && mount.head.init_scripts.is_empty()
+        {
             self.pending_mount = Some(PendingMount {
                 mount,
                 url,
@@ -1356,7 +1424,7 @@ impl Tab {
                 history: history.renderer_snapshot(),
                 viewport: Some(self.viewport),
                 init_scripts: self.init_scripts_for_mount(),
-                bindings: self.bindings.clone(),
+                bindings: self.bindings_for_mount(),
                 ..ResponseHead::local(
                     url.clone(),
                     Some("text/html; charset=utf-8".to_owned()),
@@ -1528,7 +1596,7 @@ impl Tab {
         &mut self,
         assignment: Arc<Assignment>,
         adoption: RendererAdoption,
-    ) -> Option<renderer::TabState> {
+    ) -> Option<AdoptedRenderer> {
         if self.renderer.is_some() {
             return None;
         }
@@ -1541,7 +1609,12 @@ impl Tab {
         if adoption == RendererAdoption::Navigating {
             self.document_loaded = false;
         }
-        Some(pending.mount.tab)
+        // https://w3c.github.io/webdriver-bidi/#run-webdriver-bidi-preload-scripts
+        Some(AdoptedRenderer {
+            tab: pending.mount.tab,
+            init_scripts: self.init_scripts_for_mount(),
+            bindings: self.bindings_for_mount(),
+        })
     }
 
     // https://wicg.github.io/private-network-access/#integration-with-html
@@ -1833,7 +1906,7 @@ impl Tab {
         };
         mount.head.viewport = Some(self.viewport);
         mount.head.init_scripts = self.init_scripts_for_mount();
-        mount.head.bindings = self.bindings.clone();
+        mount.head.bindings = self.bindings_for_mount();
         let site = Site::for_url(&url)
             .or_else(|| self.site.clone())
             .unwrap_or_else(|| Site::opaque(self.id));
@@ -1945,7 +2018,7 @@ impl Tab {
                 history: history.renderer_snapshot(),
                 viewport: Some(self.viewport),
                 init_scripts: self.init_scripts_for_mount(),
-                bindings: self.bindings.clone(),
+                bindings: self.bindings_for_mount(),
                 ..ResponseHead::local(url.as_url().clone(), Some(content_type), None)
             },
             tab: state,
@@ -2302,7 +2375,7 @@ impl Tab {
             history: history.renderer_snapshot(),
             viewport: Some(self.viewport),
             init_scripts: self.init_scripts_for_mount(),
-            bindings: self.bindings.clone(),
+            bindings: self.bindings_for_mount(),
             ..outcome.head
         };
         let names = match self.tabs.commit_name(self.id, state.name.as_ref()) {
@@ -2469,11 +2542,16 @@ impl Tab {
             }
             // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-bindingCalled
             BrowserEvent::Binding { name, payload } => {
-                self.record_event(TabEvent::Binding {
+                let event = TabEvent::Binding {
+                    frame,
                     name: name.clone(),
                     payload: payload.clone(),
-                })
-                .await;
+                };
+                if self.subscribers.has_subscribers() {
+                    self.record_event(event).await;
+                } else if self.held_bindings.len() < MAX_HELD_BINDINGS {
+                    self.held_bindings.push(event);
+                }
             }
             // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-consoleAPICalled
             BrowserEvent::Console {
@@ -3229,6 +3307,8 @@ impl Command {
             | Command::LoadHtmlAt { reply, .. }
             | Command::ImportHistory { reply, .. }
             | Command::RemoveInitScript { reply, .. }
+            | Command::MountInitScript { reply, .. }
+            | Command::ReleaseHeldBindings { reply }
             | Command::SetViewport { reply, .. }
             | Command::SetExtraHeaders { reply, .. }
             | Command::AddBinding { reply, .. } => reply.is_closed(),
@@ -3301,6 +3381,13 @@ impl Command {
                 timing,
                 reply,
             } => answer(reply, add_binding(tab, name, timing).await),
+            Command::ReleaseHeldBindings { reply } => {
+                tab.release_held_bindings().await;
+                answer(reply, Ok(()));
+            }
+            Command::MountInitScript { id, source, reply } => {
+                answer(reply, mount_init_script(tab, id, source).await);
+            }
             Command::RemoveInitScript { id: script, reply } => {
                 answer(reply, remove_init_script(tab, script).await);
             }
@@ -3459,19 +3546,40 @@ async fn evaluate(tab: &mut Tab, frame: FrameId, source: String) -> Result<Strin
         .and_then(reply_text)
 }
 
+async fn mount_init_script(
+    tab: &mut Tab,
+    id: u64,
+    source: renderer::ScriptSource,
+) -> Result<(), TabError> {
+    if tab.renderer.is_none() {
+        return Ok(());
+    }
+    tab.renderer_request(RendererCommand::AddInitScript {
+        id,
+        source: Box::new(source),
+        timing: ScriptInstallTiming::OnlyNextDocument,
+    })
+    .await
+    .and_then(reply_unit)
+}
+
 async fn add_init_script(
     tab: &mut Tab,
-    source: String,
+    source: renderer::ScriptSource,
     timing: ScriptInstallTiming,
 ) -> Result<u64, TabError> {
     let id = tab.next_init_script;
     tab.next_init_script = tab.next_init_script.wrapping_add(1);
     tab.init_scripts.push((id, source.clone()));
     if tab.renderer.is_some() {
-        tab.renderer_request(RendererCommand::AddInitScript { id, source, timing })
-            .await
-            .and_then(reply_unit)
-            .map(|()| id)
+        tab.renderer_request(RendererCommand::AddInitScript {
+            id,
+            source: Box::new(source),
+            timing,
+        })
+        .await
+        .and_then(reply_unit)
+        .map(|()| id)
     } else {
         Ok(id)
     }

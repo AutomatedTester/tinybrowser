@@ -1146,6 +1146,101 @@ fn bidi_session_roundtrip() {
     });
 }
 
+// https://w3c.github.io/webdriver-bidi/#command-script-addPreloadScript
+// https://w3c.github.io/webdriver-bidi/#run-webdriver-bidi-preload-scripts
+#[test]
+fn bidi_preload_scripts_run_in_popups_iframes_and_sandboxes() {
+    let page = b"<!doctype html><iframe src=/child></iframe><script>window.open('/popup')</script>";
+    let server = TestServer::start(
+        vec![
+            ("/", ok("text/html", page)),
+            ("/child", ok("text/html", b"<!doctype html><p>child</p>")),
+            ("/popup", ok("text/html", b"<!doctype html><p>popup</p>")),
+        ],
+        None,
+    );
+    let origin = format!("http://{}", server.address());
+    let (addr, _fixture) = start(Vec::new());
+    bidi_runtime().block_on(async {
+        let mut bidi = Bidi::connect(&addr).await;
+        let main = bidi.context().await;
+        bidi.subscribe(&["script.message"]).await;
+        bidi.ok(
+            "script.addPreloadScript",
+            json!({
+                "arguments": [{"type": "channel", "value": {"channel": "preload"}}],
+                "functionDeclaration": "(channel) => { window.fromPreload = 'browser'; channel(document); }",
+            }),
+        )
+        .await;
+        bidi.ok(
+            "script.addPreloadScript",
+            json!({
+                "sandbox": "preload",
+                "arguments": [{"type": "channel", "value": {"channel": "sandbox"}}],
+                "functionDeclaration": "(channel) => { window.fromSandbox = 'sandbox'; channel(document); }",
+            }),
+        )
+        .await;
+        bidi.navigate(&main, &format!("{origin}/")).await;
+        let frame = bidi.child_context(&main).await;
+        let popup = bidi.second_top_level_context(&main).await;
+        for context in [&main, &frame, &popup] {
+            bidi.wait_for_value(context, "window.fromPreload", "browser")
+                .await;
+        }
+        assert_eq!(
+            bidi.evaluate(&main, "String(window.fromSandbox)").await,
+            "undefined",
+            "a sandbox preload must not reach the window realm"
+        );
+        let sandbox = bidi
+            .ok(
+                "script.evaluate",
+                json!({
+                    "expression": "String(window.fromSandbox)",
+                    "target": {"context": main, "sandbox": "preload"},
+                    "awaitPromise": false,
+                    "resultOwnership": "none",
+                }),
+            )
+            .await;
+        assert_eq!(
+            sandbox["result"]["value"],
+            json!("sandbox"),
+            "a sandbox preload runs in its own realm: {sandbox}"
+        );
+
+        let messages = bidi.events(&["script.message"], Duration::from_millis(500)).await;
+        let mut sandbox_realm = None;
+        for (_, params) in &messages {
+            let context = params["source"]["context"].as_str().expect("context");
+            let shared = params["data"]["sharedId"].as_str().expect("sharedId");
+            assert!(
+                shared.starts_with(&format!("{context}_n_")),
+                "a preload channel serializes nodes against its own context: {shared} in {context}"
+            );
+            if params["channel"] == json!("sandbox") && context == main {
+                sandbox_realm = params["source"]["realm"].as_str().map(str::to_owned);
+            }
+        }
+        assert!(
+            messages.iter().any(|(_, params)| params["channel"] == json!("preload")),
+            "a preload channel emits script.message: {messages:?}"
+        );
+        let realm = sandbox_realm.expect("a sandbox preload channel emits its realm");
+        let realms = bidi
+            .ok("script.getRealms", json!({"context": main}))
+            .await;
+        assert!(
+            realms["realms"].as_array().is_some_and(|realms| realms
+                .iter()
+                .any(|info| info["realm"] == json!(realm) && info["sandbox"] == json!("preload"))),
+            "a sandbox channel reports the realm it ran in: {realm} in {realms}"
+        );
+    });
+}
+
 // https://w3c.github.io/webdriver-bidi/#command-browsingContext-navigate
 // https://w3c.github.io/webdriver-bidi/#event-browsingContext-fragmentNavigated
 #[test]
@@ -1488,6 +1583,26 @@ impl Bidi {
             assert!(
                 tokio::time::Instant::now() < deadline,
                 "the iframe never appeared: {tree}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    async fn second_top_level_context(&mut self, root: &str) -> String {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let tree = self.ok("browsingContext.getTree", json!({})).await;
+            if let Some(context) = tree["contexts"].as_array().and_then(|contexts| {
+                contexts
+                    .iter()
+                    .filter_map(|info| info["context"].as_str())
+                    .find(|context| *context != root)
+            }) {
+                return context.to_owned();
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the popup never appeared: {tree}"
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }

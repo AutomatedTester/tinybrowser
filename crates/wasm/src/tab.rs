@@ -142,7 +142,7 @@ fn map_event(event: TabEvent, url: Option<String>) -> Option<FrameEvent> {
         TabEvent::DomContentLoaded => Event::DomContentLoaded,
         TabEvent::NavigationFailed(failure) => Event::NavigationFailed(format!("{failure:?}")),
         TabEvent::DocumentOpened => Event::DocumentOpened,
-        TabEvent::Binding { name, payload } => Event::Binding((name, payload)),
+        TabEvent::Binding { name, payload, .. } => Event::Binding((name, payload)),
         TabEvent::Console { level, args, .. } => {
             Event::Console((crate::console_level(level), args))
         }

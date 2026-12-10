@@ -93,7 +93,7 @@ pub enum Command {
     },
     AddInitScript {
         id: u64,
-        source: String,
+        source: Box<renderer::ScriptSource>,
         // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-addScriptToEvaluateOnNewDocument
         timing: renderer::ScriptInstallTiming,
     },

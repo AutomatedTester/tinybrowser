@@ -424,6 +424,7 @@ impl WorkerDirectory {
             event_seq: Rc::new(std::cell::Cell::new(0)),
             worker_dir: Arc::clone(self),
             font_ctx: self.runtime.font_ctx.clone(),
+            tab: Rc::new(std::cell::Cell::new(None)),
         }
     }
 

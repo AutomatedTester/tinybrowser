@@ -1004,15 +1004,19 @@ impl BrowserTask {
         } else {
             RendererAdoption::InitialBlank
         };
-        let tab = handle
+        let adopted = handle
             .adopt_renderer(Arc::clone(&assignment), adoption)
             .await
             .ok()
             .flatten()?;
         Some(renderer::LocalWindowInit {
             assignment: assignment.id().get(),
-            tab,
+            tab: adopted.tab,
             navigates,
+            scripts: Box::new(renderer::LocalWindowScripts {
+                init_scripts: adopted.init_scripts,
+                bindings: adopted.bindings,
+            }),
         })
     }
 

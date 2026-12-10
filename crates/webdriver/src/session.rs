@@ -644,16 +644,20 @@ pub(crate) struct Session {
     pub(crate) emulated_user_contexts: HashSet<UserContextId>,
     // https://w3c.github.io/webdriver-bidi/#webdriver-configuration-navigables
     pub(crate) emulated_tabs: HashSet<TabId>,
-    pub(crate) preload_scripts: HashMap<String, PreloadScriptEntry>,
+    // https://w3c.github.io/webdriver-bidi/#command-script-addPreloadScript — insertion order is the order a user context created later runs them in.
+    pub(crate) preload_scripts: Vec<(String, PreloadScriptEntry)>,
     pub(crate) strict_file_interactability: bool,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct PreloadScriptEntry {
-    pub(crate) function_declaration: String,
+    // https://w3c.github.io/webdriver-bidi/#run-webdriver-bidi-preload-scripts
+    pub(crate) source: browser::ScriptSource,
+    // https://w3c.github.io/webdriver-bidi/#command-script-addPreloadScript
+    pub(crate) sandbox: Option<String>,
     pub(crate) contexts: Option<Vec<TabId>>,
     pub(crate) user_contexts: Option<Vec<UserContextId>>,
-    pub(crate) tab_script_ids: Vec<(TabId, u64)>,
+    pub(crate) context_script_ids: Vec<(UserContextId, browser::InitScriptId)>,
 }
 
 pub(crate) struct WindowSnapshot {
@@ -892,7 +896,7 @@ pub(crate) async fn create_session(
             permissions: HashMap::new(),
             emulated_user_contexts: HashSet::new(),
             emulated_tabs: HashSet::new(),
-            preload_scripts: HashMap::new(),
+            preload_scripts: Vec::new(),
             strict_file_interactability: caps.strict_file_interactability,
         },
     );

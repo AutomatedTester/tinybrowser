@@ -459,9 +459,35 @@ impl BrowserHandle {
         user_context: &UserContextId,
         source: String,
     ) -> Result<InitScriptId, BrowserError> {
+        self.add_context_init_script_source(
+            user_context,
+            renderer::ScriptSource::Page(source),
+            None,
+        )
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-script-addPreloadScript — later mounts in the user context carry it; a live tab needs `TabHandle::mount_init_script`.
+    pub fn add_context_init_script_source(
+        &self,
+        user_context: &UserContextId,
+        source: renderer::ScriptSource,
+        only_tab: Option<crate::TabId>,
+    ) -> Result<InitScriptId, BrowserError> {
         self.ensure_open()?;
         self.context
-            .add_context_init_script(user_context, source)
+            .add_context_init_script(user_context, source, only_tab)
+            .ok_or(BrowserError::UnknownUserContext)
+    }
+
+    // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-addBinding
+    pub fn add_context_binding(
+        &self,
+        user_context: &UserContextId,
+        name: &str,
+    ) -> Result<(), BrowserError> {
+        self.ensure_open()?;
+        self.context
+            .add_context_binding(user_context, name)
             .ok_or(BrowserError::UnknownUserContext)
     }
 

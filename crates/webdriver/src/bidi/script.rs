@@ -544,7 +544,9 @@ async fn parse_preload_contexts(
                         "preload script context must be top-level",
                     ));
                 }
-                list.push(tab.id());
+                if !list.contains(&tab.id()) {
+                    list.push(tab.id());
+                }
             }
             Ok(Some(list))
         }
@@ -573,7 +575,9 @@ fn parse_preload_user_contexts(
                 if !known.contains(&uc) {
                     return Err(BidiError::no_such_user_context(raw));
                 }
-                list.push(uc);
+                if !list.contains(&uc) {
+                    list.push(uc);
+                }
             }
             Ok(Some(list))
         }
@@ -583,11 +587,94 @@ fn parse_preload_user_contexts(
     }
 }
 
+// https://w3c.github.io/webdriver-bidi/#run-webdriver-bidi-preload-scripts
+fn preload_script_source(
+    fn_decl: &str,
+    arguments: &[Value],
+    sandbox: Option<&str>,
+) -> browser::ScriptSource {
+    let arguments: Vec<Value> = arguments
+        .iter()
+        .map(|arg| {
+            let mut arg = arg.clone();
+            if let Some(value) = arg.get_mut("value").and_then(Value::as_object_mut) {
+                value.insert(PRELOAD_SANDBOX_KEY.to_owned(), json!(sandbox));
+            }
+            arg
+        })
+        .collect();
+    let runtime = runtime_js();
+    let script = format!(
+        "(() => {{ {runtime}\n\
+         try {{\n\
+           const args = __tbBidi.mapItems({}, a => __tbBidi.deserialize(a, __tbBidi.ownContextId(), null));\n\
+           const fn = host.evaluatePage({});\n\
+           host.apply(fn, undefined, args);\n\
+         }} catch (err) {{\n\
+           // https://html.spec.whatwg.org/multipage/webappapis.html#report-an-exception\n\
+           if (typeof host.__tbReportException === 'function') host.__tbReportException(err, null);\n\
+         }}\n\
+         return undefined;\n\
+         }})()",
+        Value::Array(arguments),
+        json!(format!("({fn_decl}\n)")),
+    );
+    match sandbox {
+        Some(world) => browser::ScriptSource::Isolated {
+            world: world.to_owned(),
+            source: script,
+        },
+        None => browser::ScriptSource::Browser(script),
+    }
+}
+
+// https://w3c.github.io/webdriver-bidi/#command-script-addPreloadScript — an empty sandbox names the default realm, as in `resolve_target`.
+fn preload_sandbox(map: &serde_json::Map<String, Value>) -> Result<Option<&str>, BidiError> {
+    Ok(optional_str(map, "sandbox")?.filter(|sandbox| !sandbox.is_empty()))
+}
+
+pub(crate) const PRELOAD_SANDBOX_KEY: &str = "__tbPreloadSandbox";
+
+// https://w3c.github.io/webdriver-bidi/#event-script-message — a channel names its sandbox, so only one a preload script scoped to this tab registered counts.
+pub(crate) fn registered_sandbox(
+    scripts: &[(String, PreloadScriptEntry)],
+    claimed: Option<&str>,
+    tab: TabId,
+    user_context: &UserContextId,
+) -> Option<String> {
+    let claimed = claimed?;
+    scripts
+        .iter()
+        .any(|(_, entry)| {
+            entry.sandbox.as_deref() == Some(claimed)
+                && entry
+                    .contexts
+                    .as_ref()
+                    .is_none_or(|contexts| contexts.contains(&tab))
+                && entry
+                    .user_contexts
+                    .as_ref()
+                    .is_none_or(|contexts| contexts.contains(user_context))
+        })
+        .then(|| claimed.to_owned())
+}
+
+// https://w3c.github.io/webdriver-bidi/#command-browser-createUserContext — preload scripts with neither contexts nor userContexts apply to user contexts created later.
+fn global_preload_scripts(
+    scripts: &[(String, PreloadScriptEntry)],
+) -> Vec<(String, PreloadScriptEntry)> {
+    scripts
+        .iter()
+        .filter(|(_, entry)| entry.contexts.is_none() && entry.user_contexts.is_none())
+        .cloned()
+        .collect()
+}
+
 // https://w3c.github.io/webdriver-bidi/#command-script-addPreloadScript
 pub(crate) async fn add_preload_script(state: &Arc<BidiState>, params: &Value) -> BidiResult {
     let map = require_object(params, "params")?;
     let fn_decl = require_str(map, "functionDeclaration")?;
-    let _sandbox = optional_str(map, "sandbox")?;
+    let sandbox = preload_sandbox(map)?;
     validate_preload_arguments(map)?;
     if map.contains_key("contexts") && map.contains_key("userContexts") {
         return Err(BidiError::invalid_argument(
@@ -596,47 +683,110 @@ pub(crate) async fn add_preload_script(state: &Arc<BidiState>, params: &Value) -
     }
     let contexts = parse_preload_contexts(state, map).await?;
     let user_contexts = parse_preload_user_contexts(state, map)?;
+    let arguments = map
+        .get("arguments")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
 
     let script_id = random_id().unwrap_or_else(|_| "preload-1".to_owned());
-    let wrapped = format!("(({fn_decl}\n)())");
-    let mut tab_script_ids = Vec::new();
-    let target_tabs = state.browser.all_tabs().unwrap_or_default();
-    for tab_id in target_tabs {
-        if let Some(ref ctxs) = contexts
-            && !ctxs.contains(&tab_id)
-        {
-            continue;
+    let source = preload_script_source(fn_decl, &arguments, sandbox);
+    let mut entry = PreloadScriptEntry {
+        source,
+        sandbox: sandbox.map(str::to_owned),
+        contexts,
+        user_contexts,
+        context_script_ids: Vec::new(),
+    };
+    if let Some(tabs) = entry.contexts.clone() {
+        for tab_id in tabs {
+            if let Ok(tab) = state.browser.tab(tab_id) {
+                let user_context = tab.user_context().clone();
+                install_context_preload_script(state, &mut entry, &user_context, Some(tab_id))
+                    .await;
+            }
         }
-        if let Ok(tab) = state.browser.tab(tab_id) {
-            if let Some(ref ucs) = user_contexts
-                && !ucs.contains(tab.user_context())
-            {
-                continue;
-            }
-            if let Ok(init_id) = tab
-                .add_init_script(wrapped.clone(), ScriptInstallTiming::OnlyNextDocument)
-                .await
-            {
-                tab_script_ids.push((tab_id, init_id));
-            }
+    } else {
+        let targets = entry
+            .user_contexts
+            .clone()
+            .unwrap_or_else(|| state.browser.user_contexts().unwrap_or_default());
+        for user_context in targets {
+            install_context_preload_script(state, &mut entry, &user_context, None).await;
         }
     }
     let sid = state.session_id.lock().await.clone();
     if let Some(sid) = sid {
         let mut guard = state.sessions.lock().await;
         if let Some(session) = guard.open.get_mut(&sid) {
-            session.preload_scripts.insert(
-                script_id.clone(),
-                PreloadScriptEntry {
-                    function_declaration: fn_decl.to_owned(),
-                    contexts,
-                    user_contexts,
-                    tab_script_ids,
-                },
-            );
+            session.preload_scripts.push((script_id.clone(), entry));
         }
     }
     Ok(json!({ "script": script_id }))
+}
+
+// https://w3c.github.io/webdriver-bidi/#command-script-addPreloadScript — the user context carries the script into every tab it creates later, in the order scripts were added; with `only`, into one top-level traversable.
+async fn install_context_preload_script(
+    state: &Arc<BidiState>,
+    entry: &mut PreloadScriptEntry,
+    user_context: &UserContextId,
+    only: Option<TabId>,
+) {
+    let _ = state
+        .browser
+        .add_context_binding(user_context, BIDI_CHANNEL_BINDING);
+    let Ok(id) =
+        state
+            .browser
+            .add_context_init_script_source(user_context, entry.source.clone(), only)
+    else {
+        return;
+    };
+    entry.context_script_ids.push((user_context.clone(), id));
+    for tab_id in state.browser.all_tabs().unwrap_or_default() {
+        let Ok(tab) = state.browser.tab(tab_id) else {
+            continue;
+        };
+        if tab.user_context() != user_context || only.is_some_and(|only| only != tab_id) {
+            continue;
+        }
+        let _ = tab
+            .add_binding(BIDI_CHANNEL_BINDING, ScriptInstallTiming::OnlyNextDocument)
+            .await;
+        let _ = tab.mount_init_script(id, entry.source.clone()).await;
+    }
+}
+
+// https://w3c.github.io/webdriver-bidi/#command-browser-createUserContext
+pub(crate) async fn apply_global_preload_scripts(
+    state: &Arc<BidiState>,
+    user_context: &UserContextId,
+) {
+    let sid = state.session_id.lock().await.clone();
+    let Some(sid) = sid else {
+        return;
+    };
+    let globals = {
+        let guard = state.sessions.lock().await;
+        guard.open.get(&sid).map_or_else(Vec::new, |session| {
+            global_preload_scripts(&session.preload_scripts)
+        })
+    };
+    for (script_id, mut entry) in globals {
+        let before = entry.context_script_ids.len();
+        install_context_preload_script(state, &mut entry, user_context, None).await;
+        let added = entry.context_script_ids.split_off(before);
+        let mut guard = state.sessions.lock().await;
+        if let Some(stored) = guard.open.get_mut(&sid).and_then(|session| {
+            session
+                .preload_scripts
+                .iter_mut()
+                .find(|(id, _)| id == &script_id)
+                .map(|(_, entry)| entry)
+        }) {
+            stored.context_script_ids.extend(added);
+        }
+    }
 }
 
 // https://w3c.github.io/webdriver-bidi/#command-script-removePreloadScript
@@ -647,16 +797,27 @@ pub(crate) async fn remove_preload_script(state: &Arc<BidiState>, params: &Value
         let sid = state.session_id.lock().await.clone();
         let mut guard = state.sessions.lock().await;
         sid.and_then(|id| guard.open.get_mut(&id))
-            .and_then(|s| s.preload_scripts.remove(script_id))
+            .and_then(|session| {
+                let index = session
+                    .preload_scripts
+                    .iter()
+                    .position(|(id, _)| id == script_id)?;
+                Some(session.preload_scripts.remove(index).1)
+            })
     };
     let Some(entry) = removed else {
         return Err(BidiError::no_such_script(format!(
             "unknown preload script: {script_id}"
         )));
     };
-    for (tab_id, init_id) in entry.tab_script_ids {
-        if let Ok(tab) = state.browser.tab(tab_id) {
-            let _ = tab.remove_init_script(init_id).await;
+    for (user_context, id) in entry.context_script_ids {
+        let _ = state.browser.remove_context_init_script(&user_context, id);
+        for tab_id in state.browser.all_tabs().unwrap_or_default() {
+            if let Ok(tab) = state.browser.tab(tab_id)
+                && tab.user_context() == &user_context
+            {
+                let _ = tab.remove_init_script(id.get()).await;
+            }
         }
     }
     Ok(json!({}))
@@ -801,5 +962,116 @@ mod tests {
     fn missing_context_and_realm_is_invalid() {
         let err = parse_target(&json!({})).expect_err("target");
         assert_eq!(err.code, "invalid argument");
+    }
+
+    fn entry(sandbox: Option<&str>) -> PreloadScriptEntry {
+        PreloadScriptEntry {
+            source: browser::ScriptSource::Page(String::new()),
+            sandbox: sandbox.map(str::to_owned),
+            contexts: None,
+            user_contexts: None,
+            context_script_ids: Vec::new(),
+        }
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-script-addPreloadScript
+    #[test]
+    fn an_empty_preload_sandbox_names_the_default_realm() {
+        let params = json!({ "sandbox": "" });
+        let map = params.as_object().expect("object");
+        let sandbox = preload_sandbox(map).expect("sandbox");
+        assert_eq!(sandbox, None, "an empty sandbox is the default realm");
+        assert!(
+            matches!(
+                preload_script_source("() => {}", &[], sandbox),
+                browser::ScriptSource::Browser(_)
+            ),
+            "an empty sandbox runs with browser privileges"
+        );
+
+        let params = json!({ "sandbox": "preload" });
+        let map = params.as_object().expect("object");
+        let sandbox = preload_sandbox(map).expect("sandbox");
+        assert!(
+            matches!(
+                preload_script_source("() => {}", &[], sandbox),
+                browser::ScriptSource::Isolated { ref world, .. } if world == "preload"
+            ),
+            "a named sandbox runs in its own world"
+        );
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-script-addPreloadScript
+    #[test]
+    fn a_preload_channel_serializes_against_its_own_context() {
+        let source = preload_script_source("() => {}", &[], None);
+        let browser::ScriptSource::Browser(source) = source else {
+            panic!("a preload without a sandbox runs with browser privileges");
+        };
+        assert!(
+            source.contains("__tbBidi.ownContextId()"),
+            "a node serialized by a channel needs the tab and frame ids: {source}"
+        );
+        assert!(
+            source.contains("__tbBidi.mapItems("),
+            "the arguments keep their order through the intrinsics funnel: {source}"
+        );
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-browser-createUserContext
+    #[test]
+    fn global_preload_scripts_keep_the_order_they_were_added_in() {
+        let mut scoped = entry(None);
+        scoped.contexts = Some(vec![TabId::new(1)]);
+        let scripts = vec![
+            ("first".to_owned(), entry(None)),
+            ("scoped".to_owned(), scoped),
+            ("second".to_owned(), entry(None)),
+        ];
+        let ids: Vec<String> = global_preload_scripts(&scripts)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(
+            ids,
+            vec!["first".to_owned(), "second".to_owned()],
+            "a user context created later runs the global scripts in insertion order"
+        );
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#event-script-message
+    #[test]
+    fn a_channel_cannot_name_an_unregistered_preload_sandbox() {
+        let tab = TabId::new(3);
+        let other = TabId::new(4);
+        let user_context = UserContextId::default();
+        let scripts = vec![("script".to_owned(), entry(Some("preload")))];
+        assert_eq!(
+            registered_sandbox(&scripts, Some("preload"), tab, &user_context),
+            Some("preload".to_owned()),
+            "a sandbox its preload script registered is trusted"
+        );
+        assert_eq!(
+            registered_sandbox(&scripts, Some("forged"), tab, &user_context),
+            None,
+            "an unregistered sandbox is not a realm"
+        );
+        assert_eq!(
+            registered_sandbox(&scripts, None, tab, &user_context),
+            None,
+            "a channel without a sandbox marker names no sandbox"
+        );
+        let mut scoped = entry(Some("scoped"));
+        scoped.contexts = Some(vec![other]);
+        assert_eq!(
+            registered_sandbox(
+                &[("scoped".to_owned(), scoped)],
+                Some("scoped"),
+                tab,
+                &user_context
+            ),
+            None,
+            "a sandbox registered for another tab is not trusted"
+        );
     }
 }

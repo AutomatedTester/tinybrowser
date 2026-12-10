@@ -3,7 +3,7 @@ mod rendering;
 
 use self::history::FrameHistoryEntry;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -97,7 +97,7 @@ pub struct Engine {
     frames: BTreeMap<FrameId, Document>,
     js_runtime: Rc<SharedJsRuntime>,
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-addScriptToEvaluateOnNewDocument
-    init_scripts: Rc<RefCell<Vec<(u64, String)>>>,
+    init_scripts: Rc<RefCell<Vec<(u64, crate::ScriptSource)>>>,
     // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-addBinding
     bindings: Rc<RefCell<Vec<String>>>,
     entry_cache: HashMap<EntryId, FrameHistoryEntry>,
@@ -161,7 +161,8 @@ impl Engine {
         wake: Arc<Notify>,
         identity: net::ValidIdentity,
     ) -> Self {
-        let init_scripts: Rc<RefCell<Vec<(u64, String)>>> = Rc::new(RefCell::new(Vec::new()));
+        let init_scripts: Rc<RefCell<Vec<(u64, crate::ScriptSource)>>> =
+            Rc::new(RefCell::new(Vec::new()));
         let bindings: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
         let common = Arc::new(crate::js::SharedRuntime::new(
             services,
@@ -189,6 +190,7 @@ impl Engine {
             event_seq: Rc::new(std::cell::Cell::new(0)),
             worker_dir,
             font_ctx: group.fonts.font_context(),
+            tab: Rc::new(Cell::new(None)),
         };
         let last_rendering = runtime.now();
         let main = Document::with_shared(FrameId::MAIN, &runtime, &init_scripts, &bindings);
@@ -248,7 +250,8 @@ impl Engine {
                 rt.font_ctx.clone(),
             )
         };
-        let init_scripts: Rc<RefCell<Vec<(u64, String)>>> = Rc::new(RefCell::new(Vec::new()));
+        let init_scripts: Rc<RefCell<Vec<(u64, crate::ScriptSource)>>> =
+            Rc::new(RefCell::new(Vec::new()));
         let bindings: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
         let common = Arc::new(crate::js::SharedRuntime::new(
             services,
@@ -276,8 +279,14 @@ impl Engine {
             event_seq: Rc::new(std::cell::Cell::new(0)),
             worker_dir,
             font_ctx,
+            tab: Rc::new(Cell::new(None)),
         };
         let last_rendering = runtime.now();
+        // https://w3c.github.io/webdriver-bidi/#run-webdriver-bidi-preload-scripts
+        init_scripts
+            .borrow_mut()
+            .clone_from(&init.scripts.init_scripts);
+        bindings.borrow_mut().clone_from(&init.scripts.bindings);
         let mut main = Document::with_shared(FrameId::MAIN, &runtime, &init_scripts, &bindings);
         main.install_local_popup(opener_world, &init.tab, opener);
         if init.navigates {
@@ -961,6 +970,8 @@ impl Engine {
             self.init_scripts
                 .borrow_mut()
                 .clone_from(&head.init_scripts);
+            // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-addBinding — a streamed document needs the bindings its init scripts may call.
+            self.bindings.borrow_mut().clone_from(&head.bindings);
             self.set_time_zone(match &tab.time_zone {
                 Some(zone) => Override::Set(zone.clone()),
                 None => Override::Clear,
@@ -1085,8 +1096,19 @@ impl Engine {
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-addScriptToEvaluateOnNewDocument
-    pub fn add_init_script(&mut self, id: u64, source: &str, timing: ScriptInstallTiming) {
-        self.init_scripts.borrow_mut().push((id, source.to_owned()));
+    pub fn add_init_script(
+        &mut self,
+        id: u64,
+        source: &crate::ScriptSource,
+        timing: ScriptInstallTiming,
+    ) {
+        {
+            let mut scripts = self.init_scripts.borrow_mut();
+            if scripts.iter().any(|(script_id, _)| *script_id == id) {
+                return;
+            }
+            scripts.push((id, source.clone()));
+        }
         if timing == ScriptInstallTiming::OnlyNextDocument {
             return;
         }
@@ -4744,6 +4766,90 @@ mod messaging_tests {
                 .blitz_resolve_passes(),
             1,
             "fifty tasks' mutations before the next paint must share one resolve"
+        );
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#run-webdriver-bidi-preload-scripts
+    #[test]
+    fn init_scripts_run_in_their_own_world_before_page_script() {
+        let mut engine = engine();
+        let mut page = mount(
+            "https://example.test/preload",
+            "<!doctype html><script>window.seen = [window.fromPage, window.fromBrowser, window.fromSandbox].join();</script>",
+        );
+        page.head.init_scripts = vec![
+            (
+                1,
+                crate::ScriptSource::Page("window.fromPage = 'page'".to_owned()),
+            ),
+            (
+                2,
+                crate::ScriptSource::Browser(
+                    "(() => { window.fromBrowser = 'browser'; })()".to_owned(),
+                ),
+            ),
+            (
+                3,
+                crate::ScriptSource::Isolated {
+                    world: "preload".to_owned(),
+                    source: "(() => { window.fromSandbox = 'sandbox'; })()".to_owned(),
+                },
+            ),
+        ];
+        engine.mount_frame(FrameId::MAIN, &page).expect("mount");
+        let _ready = engine.drain_ready();
+        let main = engine
+            .execute_remote_in(
+                FrameId::MAIN,
+                crate::ScriptSource::Page("String(window.seen)"),
+                None,
+            )
+            .expect("main world");
+        assert!(
+            matches!(main, crate::RemoteValue::String(ref value) if value == "page,browser,"),
+            "page script sees main-world preloads but not the sandbox one: {main:?}"
+        );
+        let sandbox = engine
+            .execute_remote_in(
+                FrameId::MAIN,
+                crate::ScriptSource::Isolated {
+                    world: "preload",
+                    source: "String(window.fromSandbox) + ',' + String(window.fromPage)",
+                },
+                None,
+            )
+            .expect("sandbox");
+        assert!(
+            matches!(sandbox, crate::RemoteValue::String(ref value) if value == "sandbox,undefined"),
+            "the sandbox preload ran in the sandbox only: {sandbox:?}"
+        );
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#run-webdriver-bidi-preload-scripts
+    #[test]
+    fn adding_an_init_script_twice_keeps_one_copy() {
+        let mut engine = engine();
+        let source = crate::ScriptSource::Page("window.count = (window.count || 0) + 1".to_owned());
+        engine.add_init_script(9, &source, crate::ScriptInstallTiming::OnlyNextDocument);
+        engine.add_init_script(9, &source, crate::ScriptInstallTiming::OnlyNextDocument);
+        engine
+            .mount_frame(FrameId::MAIN, &{
+                let mut page = mount("https://example.test/twice", "<!doctype html>");
+                page.head.init_scripts = engine.init_scripts.borrow().clone();
+                page
+            })
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        let count = engine
+            .execute_remote_in(
+                FrameId::MAIN,
+                crate::ScriptSource::Page("String(window.count)"),
+                None,
+            )
+            .expect("count");
+        assert!(
+            matches!(count, crate::RemoteValue::String(ref value) if value == "1"),
+            "a duplicate id must not run twice: {count:?}"
         );
     }
 
