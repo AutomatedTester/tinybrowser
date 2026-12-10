@@ -247,8 +247,10 @@ const __tbBidi = (() => {
         }
       }
       props.attributes = attrs;
-      props.shadowRoot = node.shadowRoot
-        ? serializeNode(node.shadowRoot, depth, maxDomDepth, includeShadowTree, contextId, 'none', seen, internalIds)
+      // https://dom.spec.whatwg.org/#concept-element-shadow-root
+      const shadow = host.__tbShadowRootOf(node);
+      props.shadowRoot = shadow
+        ? serializeNode(shadow, depth, maxDomDepth, includeShadowTree, contextId, 'none', seen, internalIds)
         : null;
     } else if (node.nodeType === 2) {
       props.localName = node.localName || node.name || '';
@@ -273,14 +275,28 @@ const __tbBidi = (() => {
     return props;
   }
 
+  // https://w3c.github.io/webdriver-bidi/#set-internal-ids-if-needed
+  function knownValue(prev, internalIds) {
+    if (!prev.internalId) prev.internalId = I.String(internalIds.next++);
+    const dup = { __proto__: null, type: prev.type, internalId: prev.internalId };
+    if (prev.sharedId) dup.sharedId = prev.sharedId;
+    return dup;
+  }
+
   function serializeNode(node, depth, maxDomDepth, includeShadowTree, contextId, ownership, seen, internalIds) {
-    const out = {
-      __proto__: null,
-      type: 'node',
-      sharedId: sharedIdFor(node, contextId),
-      value: serializeNodeProperties(node, depth, maxDomDepth, includeShadowTree, contextId, seen, internalIds),
-    };
+    if (!seen) seen = new I.Map();
+    if (!internalIds) internalIds = { __proto__: null, next: 1 };
+    const prev = call(I.mapGet, seen, node);
+    if (prev) {
+      const dup = knownValue(prev, internalIds);
+      if (ownership === 'root') dup.handle = prev.handle || allocHandle(node);
+      return dup;
+    }
+    const out = remote('node');
+    out.sharedId = sharedIdFor(node, contextId);
     if (ownership === 'root') out.handle = allocHandle(node);
+    call(I.mapSet, seen, node, out);
+    out.value = serializeNodeProperties(node, depth, maxDomDepth, includeShadowTree, contextId, seen, internalIds);
     return out;
   }
 
@@ -296,6 +312,16 @@ const __tbBidi = (() => {
     } catch (_) {
       return false;
     }
+  }
+
+  // https://tc39.es/ecma262/#sec-isarray
+  function isArray(value) {
+    try { return I.isArray(value); } catch (_) { return false; }
+  }
+
+  // https://tc39.es/ecma262/#sec-isproxy
+  function isProxy(value) {
+    return host.__tbIsProxy(value);
   }
 
   // https://w3c.github.io/webdriver-bidi/#get-the-navigable
@@ -323,17 +349,14 @@ const __tbBidi = (() => {
       if (value === -Infinity) return { __proto__: null, type: 'number', value: '-Infinity' };
       return { __proto__: null, type: 'number', value };
     }
-    if (t === 'symbol' || t === 'function') {
-      return remote(t, ownership === 'root' ? allocHandle(value) : undefined);
+    if (t === 'symbol') {
+      return remote('symbol', ownership === 'root' ? allocHandle(value) : undefined);
     }
     if (!seen) seen = new I.Map();
     if (!internalIds) internalIds = { __proto__: null, next: 1 };
     const prev = call(I.mapGet, seen, value);
     if (prev) {
-      if (!prev.internalId) {
-        prev.internalId = I.String(internalIds.next++);
-      }
-      const dup = { __proto__: null, type: prev.type, internalId: prev.internalId };
+      const dup = knownValue(prev, internalIds);
       if (ownership === 'root' && prev.handle) dup.handle = prev.handle;
       return dup;
     }
@@ -362,6 +385,11 @@ const __tbBidi = (() => {
       out.value = { __proto__: null, context: contextId };
       return out;
     }
+    // https://w3c.github.io/webdriver-bidi/#serialize-as-a-remote-value — IsArray throws for a revoked Proxy; Chrome and Firefox serialize it as a proxy.
+    const arrayValue = isArray(value);
+    // https://html.spec.whatwg.org/multipage/window-object.html#the-windowproxy-exotic-object — a WindowProxy is a JS Proxy here, so it is matched above.
+    if (!arrayValue && isProxy(value)) return remote('proxy', handle);
+    if (t === 'function') return remote('function', handle);
     if (typeof Node !== 'undefined' && value instanceof Node) {
       return serializeNode(value, 0, maxDomDepth, includeShadowTree, contextId, ownership, seen, internalIds);
     }
@@ -388,7 +416,7 @@ const __tbBidi = (() => {
     const nextDepth = (maxDepth === null || maxDepth === undefined) ? null : maxDepth - 1;
     const expand = maxDepth === null || maxDepth === undefined || maxDepth > 0;
     const child = item => serialize(item, nextDepth, maxDomDepth, contextId, 'none', seen, internalIds, includeShadowTree);
-    if (I.isArray(value)) {
+    if (arrayValue) {
       const out = remote('array', handle);
       call(I.mapSet, seen, value, out);
       if (expand) out.value = mapItems(value, child);

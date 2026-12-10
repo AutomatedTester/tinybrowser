@@ -912,8 +912,17 @@ fn install_document(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Result<()> {
     Ok(())
 }
 
+// https://tc39.es/ecma262/#sec-isproxy
+fn is_proxy(value: Value<'_>) -> bool {
+    value.is_proxy()
+}
+
 fn install_host_functions(ctx: &Ctx<'_>) -> Result<()> {
     let bridge = crate::js::bridge::object(ctx)?;
+    bridge.set(
+        "__tbIsProxy",
+        crate::js::host_fn::function(ctx, 1, wrap_is_proxy)?,
+    )?;
     bridge.set(
         "__tbIdentity",
         crate::js::host_fn::function(ctx, 0, wrap_identity)?,
@@ -5359,6 +5368,7 @@ mod realm_tests {
 }
 
 crate::js::host_fn::host_fn!(wrap_deliver_mutations = deliver_mutations(ctx) -> try ());
+crate::js::host_fn::host_fn!(wrap_is_proxy = is_proxy(value: Value<'js>) -> bool);
 crate::js::host_fn::host_fn!(wrap_identity = identity(ctx) -> try Object<'js>);
 crate::js::host_fn::host_fn!(wrap_languages = languages(ctx) -> try Vec<String>);
 crate::js::host_fn::host_fn!(wrap_emulation = emulation(ctx) -> try Object<'js>);
