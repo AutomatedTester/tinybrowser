@@ -1079,6 +1079,9 @@ impl Session {
                 Command::ExecuteScript { .. } | Command::ExecuteServiceWorkerScript { .. } => {
                     Reply::Value(Err(stream_error("unknown assignment")))
                 }
+                Command::PromptToUnload { .. } => {
+                    Reply::UnloadCheck(Err(stream_error("unknown assignment")))
+                }
                 Command::Evaluate { .. } => Reply::Text(Err(stream_error("unknown assignment"))),
                 Command::Screenshot { .. } => Reply::Screenshot {
                     result: Err(stream_error("unknown assignment")),
@@ -1116,6 +1119,7 @@ impl Session {
                 | Command::HistoryEvicted { .. }
                 | Command::SetHistory { .. }
                 | Command::StopLoading { .. }
+                | Command::NavigateFrame { .. }
                 | Command::CancelFilePicker { .. } => {
                     Reply::Unit(Err(stream_error("unknown assignment")))
                 }
@@ -1492,8 +1496,7 @@ fn handle_command(engine: &mut Engine, id: u64, command: Command) -> Handled {
             Handled::Reply(Reply::Generation(engine.document_generation(frame)))
         }
         Command::WindowMessage(message) => {
-            engine.receive_remote_window_message(message);
-            Handled::Reply(Reply::Unit(Ok(())))
+            applied(|| engine.receive_remote_window_message(message))
         }
         Command::HistoryTraverse { url, history } => {
             Handled::Reply(Reply::Unit(engine.traverse_history(&url, &history)))
@@ -1513,12 +1516,17 @@ fn handle_command(engine: &mut Engine, id: u64, command: Command) -> Handled {
             engine.evict_history_entries(&entries);
             Handled::Reply(Reply::Unit(Ok(())))
         }
-        Command::SetHistory { frame, history } => {
-            engine.set_history(frame, &history);
-            Handled::Reply(Reply::Unit(Ok(())))
-        }
+        Command::SetHistory { frame, history } => applied(|| engine.set_history(frame, &history)),
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#stop-document-loading
         Command::StopLoading { frame } => Handled::Reply(Reply::Unit(engine.stop_loading(frame))),
+        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
+        Command::PromptToUnload { frame } => {
+            Handled::Reply(Reply::UnloadCheck(Ok(engine.prompt_to_unload(frame))))
+        }
+        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
+        Command::NavigateFrame { frame, url } => {
+            Handled::Reply(Reply::Unit(engine.navigate_frame_to(frame, &url)))
+        }
         // https://html.spec.whatwg.org/multipage/input.html#common-input-element-apis:show-the-picker,-if-applicable
         Command::CancelFilePicker { frame, picker } => {
             Handled::Reply(Reply::Unit(engine.cancel_file_picker(frame, picker)))

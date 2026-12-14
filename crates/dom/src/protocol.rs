@@ -246,6 +246,8 @@ pub enum TabError {
     ResourceLimit { resource: ResourceLimit },
     Render { message: String },
     Dom { message: String },
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
+    NavigationCanceled,
 }
 
 impl fmt::Display for TabError {
@@ -271,6 +273,7 @@ impl fmt::Display for TabError {
             Self::ResourceLimit { resource } => write!(f, "resource limit reached: {resource}"),
             Self::Render { message } => write!(f, "render: {message}"),
             Self::Dom { message } => write!(f, "dom: {message}"),
+            Self::NavigationCanceled => f.write_str("navigation canceled by beforeunload"),
         }
     }
 }
@@ -1741,12 +1744,21 @@ pub struct NavigationSource {
     pub user_activated: bool,
 }
 
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UnloadCheck {
+    Continue,
+    Canceled,
+}
+
 // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#simple-dialogs
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PromptKind {
     Alert,
     Confirm,
     Prompt,
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
+    BeforeUnload,
 }
 
 impl PromptKind {
@@ -1766,6 +1778,7 @@ impl PromptKind {
             Self::Alert => "alert",
             Self::Confirm => "confirm",
             Self::Prompt => "prompt",
+            Self::BeforeUnload => "beforeunload",
         }
     }
 }
@@ -1867,10 +1880,14 @@ impl BrowsingContextHost for NoBrowsingContextHost {
     fn user_prompt(
         &self,
         _frame: FrameId,
-        _kind: PromptKind,
+        kind: PromptKind,
         _message: &str,
         _default_value: Option<&str>,
     ) -> PromptOutcome {
+        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
+        if kind == PromptKind::BeforeUnload {
+            return PromptOutcome::Accepted { text: None };
+        }
         PromptOutcome::Dismissed
     }
 
