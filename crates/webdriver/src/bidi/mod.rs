@@ -1687,11 +1687,8 @@ async fn forward_nav_tab_event(
 ) {
     let (frame, url, nav_stage) = match event {
         TabEvent::NavigationBegan { frame, url } => (frame, url, NavStage::Started),
-        TabEvent::Navigated => (
-            FrameId::MAIN,
-            tab.document_url(FrameId::MAIN).await.unwrap_or_default(),
-            NavStage::Committed,
-        ),
+        // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationCommitted — sent from the event's own URL, because the tab is busy running the new document's scripts until the mount ends.
+        TabEvent::DocumentCommitted { url } => (FrameId::MAIN, url, NavStage::Committed),
         TabEvent::SameDocumentNavigation {
             frame,
             url,
@@ -1721,7 +1718,8 @@ async fn forward_nav_tab_event(
         TabEvent::FrameNavigated { frame, url, .. } => (frame, url, NavStage::Committed),
         TabEvent::FrameDomContentLoaded { frame, url } => (frame, url, NavStage::DomContentLoaded),
         TabEvent::FrameLoad { frame, url } => (frame, url, NavStage::Loaded),
-        TabEvent::FrameAttached { .. }
+        TabEvent::Navigated
+        | TabEvent::FrameAttached { .. }
         | TabEvent::FrameDetached { .. }
         | TabEvent::Console { .. }
         | TabEvent::ExceptionThrown { .. }
@@ -1765,6 +1763,15 @@ fn enqueue_log(log_tx: &mpsc::UnboundedSender<log::LogJob>, job: log::LogJob) {
     let _ = log_tx.send(job);
 }
 
+// https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationCommitted — the realm events wait on the new document, which may be blocked in a user prompt, so the commit goes first.
+fn committed_frame(event: &TabEvent) -> Option<FrameId> {
+    match event {
+        TabEvent::Navigated => Some(FrameId::MAIN),
+        TabEvent::FrameNavigated { frame, .. } => Some(*frame),
+        _ => None,
+    }
+}
+
 async fn forward_tab_event(
     state: &Arc<BidiState>,
     tab_id: TabId,
@@ -1775,6 +1782,7 @@ async fn forward_tab_event(
     let ts = now_millis();
     match event {
         event @ (TabEvent::NavigationBegan { .. }
+        | TabEvent::DocumentCommitted { .. }
         | TabEvent::Navigated
         | TabEvent::SameDocumentNavigation { .. }
         | TabEvent::DomContentLoaded
@@ -1783,12 +1791,11 @@ async fn forward_tab_event(
         | TabEvent::FrameNavigated { .. }
         | TabEvent::FrameDomContentLoaded { .. }
         | TabEvent::FrameLoad { .. }) => {
-            if let TabEvent::Navigated = event {
-                realm::on_document_committed(state, tab, FrameId::MAIN).await;
-            } else if let TabEvent::FrameNavigated { frame, .. } = event {
+            let committed = committed_frame(&event);
+            forward_nav_tab_event(state, tab_id, tab, event, ts).await;
+            if let Some(frame) = committed {
                 realm::on_document_committed(state, tab, frame).await;
             }
-            forward_nav_tab_event(state, tab_id, tab, event, ts).await;
         }
         TabEvent::FrameAttached { frame, parent, url } => {
             emit_frame_lifecycle(

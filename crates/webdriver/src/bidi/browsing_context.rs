@@ -87,14 +87,9 @@ pub(crate) async fn resolve_context(
         .browser
         .tab(tab_id)
         .map_err(|_| BidiError::no_such_frame(format!("unknown context: {raw}")))?;
-    if frame_id != FrameId::MAIN {
-        let frames = tab
-            .frames()
-            .await
-            .map_err(|err| BidiError::unknown_error(err.to_string()))?;
-        if !frames.iter().any(|f| f.id == frame_id) {
-            return Err(BidiError::no_such_frame(format!("unknown frame: {raw}")));
-        }
+    // https://w3c.github.io/webdriver-bidi/#command-browsingContext-handleUserPrompt — read the frame tree without waiting on the tab, which can be held by a document blocked in a user prompt.
+    if frame_id != FrameId::MAIN && !tab.has_frame(frame_id) {
+        return Err(BidiError::no_such_frame(format!("unknown frame: {raw}")));
     }
     Ok((tab, frame_id))
 }

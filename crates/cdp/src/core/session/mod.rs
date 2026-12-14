@@ -1106,6 +1106,7 @@ impl Session {
             | TabEvent::NavigationBegan { .. }
             | TabEvent::HistoryUpdated { .. }
             | TabEvent::HistoryTraversal { .. }
+            | TabEvent::DocumentCommitted { .. }
             | TabEvent::DocumentOpened
             | TabEvent::LoadStopped
             | TabEvent::NavigationFailed(_)

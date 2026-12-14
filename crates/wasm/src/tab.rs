@@ -105,6 +105,7 @@ fn map_event(event: TabEvent, url: Option<String>) -> Option<FrameEvent> {
         TabEvent::Navigated => (main, Event::Navigated(url.unwrap_or_default())),
         TabEvent::NavigationBegan { frame, url } => (frame, Event::NavigationBegan(url)),
         TabEvent::SameDocumentNavigation { .. }
+        | TabEvent::DocumentCommitted { .. }
         | TabEvent::NavigationRequested { .. }
         | TabEvent::NavigationResponded { .. }
         | TabEvent::FrameNavigated { .. }

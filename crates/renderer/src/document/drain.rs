@@ -14,6 +14,9 @@ const MAX_REALM_REQUESTS_PER_TURN: usize = 1024;
 
 impl Document {
     pub(crate) fn drain_step(&mut self) -> bool {
+        if self.install_pending_frame_response() {
+            return !self.stop.is_set();
+        }
         self.adopt_dial_completions();
         while let Some(id) = self.due_timer() {
             self.tasks.push(TaskSource::Timer, Task::Timer(id));
@@ -43,6 +46,9 @@ impl Document {
     }
 
     pub(crate) fn has_ready_work(&self) -> bool {
+        if self.has_pending_frame_install() {
+            return true;
+        }
         if !self.blitz_fetch_rx.is_empty() {
             return true;
         }
@@ -147,6 +153,7 @@ impl Document {
         );
         old.terminate();
         self.decoder = None;
+        self.pending_frame_install = None;
         self.shared.lock().close_frame_ports(self.frame);
         self.world.borrow_mut().forget_owned_documents();
         self.close_js_realms();
@@ -155,6 +162,7 @@ impl Document {
     pub(crate) fn waiting_for_load(&self) -> bool {
         self.world.borrow().main_ready_state() != crate::ReadyState::Complete
             || self.dials.has_pending_frame_load()
+            || self.has_pending_frame_install()
     }
 
     pub(in crate::document) fn launch_queued_dials(&mut self) {

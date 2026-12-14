@@ -2058,6 +2058,14 @@ impl Engine {
                     ran = true;
                     self.reconcile_frames();
                 }
+                // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationCommitted — end the slice so the host publishes the frame commit before the new document's scripts run.
+                if self
+                    .frames
+                    .get(&frame)
+                    .is_some_and(Document::has_pending_frame_install)
+                {
+                    return true;
+                }
             }
             let unloads_pending = !self.pending_unloads.is_empty();
             self.run_pending_unload_checks();
