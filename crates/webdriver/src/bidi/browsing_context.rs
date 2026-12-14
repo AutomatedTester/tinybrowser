@@ -497,6 +497,7 @@ pub(crate) async fn activate(state: &Arc<BidiState>, params: &Value) -> BidiResu
             "activate requires a top-level browsing context",
         ));
     }
+    let _transition = state.client_window_transition.lock().await;
     crate::lock(&state.client_windows).activate(tab.id());
     Ok(json!({}))
 }

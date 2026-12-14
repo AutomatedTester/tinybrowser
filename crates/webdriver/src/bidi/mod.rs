@@ -640,6 +640,7 @@ pub(crate) struct BidiState {
     pub(crate) log_buffer: Arc<Mutex<VecDeque<BufferedLogEntry>>>,
     pub(crate) data_collectors: Arc<Mutex<HashMap<String, DataCollector>>>,
     pub(crate) client_windows: SyncMutex<browser_mod::ClientWindows>,
+    pub(crate) client_window_transition: Mutex<()>,
     pub(crate) extension_sources: Arc<dyn crate::core::ExtensionSources>,
 }
 
@@ -1015,6 +1016,7 @@ impl Connection {
             log_buffer: Arc::new(Mutex::new(VecDeque::new())),
             data_collectors: Arc::new(Mutex::new(HashMap::new())),
             client_windows: SyncMutex::new(browser_mod::ClientWindows::default()),
+            client_window_transition: Mutex::new(()),
             extension_sources,
         });
         state.attach_all_existing_tabs();
