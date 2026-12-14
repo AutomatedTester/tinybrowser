@@ -4626,6 +4626,11 @@ impl Document {
         // https://drafts.csswg.org/web-animations-1/#update-animations-and-send-events — this resolve only queues the events it creates; `update_animations_and_send_events` is the one dispatcher.
         self.note_linked_stylesheets();
         self.drain_image_settlements();
+        self.drain_font_face_settlements();
+    }
+
+    // https://drafts.csswg.org/css-font-loading/#dom-fontfaceset-ready
+    fn drain_font_face_settlements(&mut self) {
         let settled: Vec<(u64, bool)> = {
             let world = self.world.borrow();
             let Some(mut parsed) = world.main_document_mut() else {
@@ -5459,6 +5464,7 @@ impl Document {
         {
             self.note_linked_stylesheets();
             self.drain_image_settlements();
+            self.drain_font_face_settlements();
         } else {
             self.pump_blitz_messages();
             match check {
