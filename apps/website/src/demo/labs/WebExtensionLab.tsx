@@ -10,7 +10,7 @@ import type { DemoContext, WorkerOpenedTab } from "../panels/context"
 import type { WorkerExtension, WorkerTab } from "../worker/client"
 import { setCanvasScale } from "../scale"
 
-export const WEB_EXTENSION_PAGE_URL = "https://www.bbc.com/news"
+export const WEB_EXTENSION_PAGE_URL = "https://www.gsmarena.com/"
 
 const PROGRESSIVE_PAINT_INTERVAL_MS = 250
 const EXTENSION_REFRESH_DEBOUNCE_MS = 300
@@ -92,7 +92,8 @@ export function WebExtensionControls(props: { ctx: DemoContext; ubol: typeof ubo
       </div>
       <Show when={installError()}>{(message) => <p class="lab-note">{message()}</p>}</Show>
       <p class="lab-note">
-        The element zapper and picker don't work yet (
+        Requests run inside tinybrowser through the demo proxy onto a canvas, so your host browser's
+        ad blocker will not affect this test. The element zapper and picker don't work yet (
         <a href="https://github.com/tinybrowser-dev/tinybrowser/issues/697">#697</a>).
       </p>
     </div>
