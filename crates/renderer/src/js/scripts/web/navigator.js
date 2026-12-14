@@ -8,6 +8,8 @@
   // https://html.spec.whatwg.org/multipage/system-state.html#dom-navigator-languages
   // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-emulated-language
   let languages = Object.freeze(identity.languages.slice());
+  // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-network-is-offline
+  const currentOnLine = () => typeof host.__tbEmulation !== 'function' || !host.__tbEmulation().offline;
   const currentLanguages = () => {
     const live = host.__tbLanguages();
     if (live.length !== languages.length || live.some((tag, index) => tag !== languages[index])) {
@@ -208,7 +210,8 @@
     get platform() { return host.__tbNavigatorPlatform(); }
     get language() { return currentLanguages()[0]; }
     get languages() { return currentLanguages(); }
-    get onLine() { return true; }
+    // https://html.spec.whatwg.org/multipage/system-state.html#dom-navigator-online
+    get onLine() { return currentOnLine(); }
     get hardwareConcurrency() { return 1; }
     // https://w3c.github.io/pointerevents/#dom-navigator-maxtouchpoints
     get maxTouchPoints() {
@@ -436,6 +439,18 @@
     __tbDefineProperty(Navigator.prototype, 'windowControlsOverlay', {
       __proto__: null, get: overlayGetter, enumerable: true, configurable: true,
     });
+  }
+
+  // https://html.spec.whatwg.org/multipage/system-state.html#event-online
+  if (host.__tbIsWorker !== true) {
+    const EventCtor = __tbEventConstructor;
+    let lastOnLine = currentOnLine();
+    host.__tbNetworkStateChanged = () => {
+      const onLine = currentOnLine();
+      if (onLine === lastOnLine) return;
+      lastOnLine = onLine;
+      host.__tbDispatchTrusted(new EventCtor(onLine ? 'online' : 'offline'));
+    };
   }
 
   if (host.__tbSecureContext === true) {

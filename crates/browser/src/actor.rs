@@ -409,6 +409,10 @@ enum EmulationCommand {
     SyncIdentity {
         reply: ReplySender<()>,
     },
+    // https://w3c.github.io/webdriver-bidi/#command-emulation-setTimezoneOverride
+    SyncTimeZone {
+        reply: ReplySender<()>,
+    },
     // https://w3c.github.io/webdriver-bidi/#get-webdriver-configuration-value
     SyncEmulation {
         reply: ReplySender<()>,
@@ -417,7 +421,14 @@ enum EmulationCommand {
 
 impl EmulationCommand {
     fn abandoned(&self) -> bool {
-        replies_closed!(self, SetIdentity, SetTimeZone, SyncIdentity, SyncEmulation)
+        replies_closed!(
+            self,
+            SetIdentity,
+            SetTimeZone,
+            SyncIdentity,
+            SyncTimeZone,
+            SyncEmulation
+        )
     }
 }
 
@@ -935,6 +946,12 @@ impl TabHandle {
     // https://w3c.github.io/webdriver-bidi/#command-emulation-setUserAgentOverride
     pub async fn sync_identity(&self) -> Result<(), TabError> {
         self.ask(|reply| Command::Emulate(EmulationCommand::SyncIdentity { reply }))
+            .await
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-emulation-setTimezoneOverride
+    pub async fn sync_time_zone(&self) -> Result<(), TabError> {
+        self.ask(|reply| Command::Emulate(EmulationCommand::SyncTimeZone { reply }))
             .await
     }
 
@@ -4456,6 +4473,7 @@ impl EmulationCommand {
                 answer(reply, set_time_zone(tab, time_zone).await);
             }
             Self::SyncIdentity { reply } => answer(reply, sync_identity(tab).await),
+            Self::SyncTimeZone { reply } => answer(reply, sync_time_zone(tab).await),
             Self::SyncEmulation { reply } => answer(reply, sync_emulation(tab).await),
         }
     }
@@ -4726,6 +4744,11 @@ async fn set_time_zone(
     time_zone: Option<renderer::TimeZone>,
 ) -> Result<(), TabError> {
     tab.tabs.set_time_zone(tab.id, time_zone)?;
+    sync_time_zone(tab).await
+}
+
+// https://w3c.github.io/webdriver-bidi/#command-emulation-setTimezoneOverride
+async fn sync_time_zone(tab: &mut Tab) -> Result<(), TabError> {
     let time_zone = tab.time_zone();
     if let Some(pending) = tab.pending_mount.as_mut() {
         pending.mount.tab.time_zone.clone_from(&time_zone);

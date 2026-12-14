@@ -195,7 +195,6 @@ fn install_locale_functions(
 ) -> Result<()> {
     let canonical = Rc::clone(&canonicalizer);
     let default_canonicalizer = canonicalizer;
-    let default_expander = Rc::clone(&expander);
     let resolve_expander = expander;
     globals.set(
         "__tbIntlCanonicalLocale",
@@ -207,9 +206,7 @@ fn install_locale_functions(
     )?;
     globals.set(
         "__tbIntlDefaultLocale",
-        Func::from(move |tag: String| {
-            default_locale(&default_canonicalizer, &default_expander, &tag)
-        }),
+        Func::from(move |tag: String| default_locale(&default_canonicalizer, &tag)),
     )?;
     Ok(())
 }
@@ -375,19 +372,31 @@ fn resolve_supported_locale(expander: &LocaleExpander, tag: &str) -> Option<&'st
     language_match
 }
 
+// https://tc39.es/ecma402/#sec-lookupmatchinglocalebyprefix
+// https://w3c.github.io/webdriver-bidi/#webdriver-bidi-emulated-language
+fn data_locale(ctx: &Ctx<'_>, tag: &str) -> Result<Locale> {
+    let (_, expander, _) = intl_data(ctx)?;
+    resolve_supported_locale(&expander, tag)
+        .unwrap_or(DEFAULT_LOCALE)
+        .parse::<Locale>()
+        .map_err(|err| Exception::throw_internal(ctx, &err.to_string()))
+}
+
 fn resolve_locale(expander: &LocaleExpander, tag: &str) -> Option<String> {
     resolve_supported_locale(expander, tag).map(str::to_owned)
 }
 
-fn default_locale(
-    canonicalizer: &LocaleCanonicalizer,
-    expander: &LocaleExpander,
-    tag: &str,
-) -> String {
-    let Some(canonical) = canonicalize_locale(canonicalizer, tag) else {
+// https://tc39.es/ecma402/#sec-defaultlocale
+// https://w3c.github.io/webdriver-bidi/#webdriver-bidi-emulated-language
+fn default_locale(canonicalizer: &LocaleCanonicalizer, tag: &str) -> String {
+    if !crate::locale::is_structurally_valid_language_tag(tag) {
+        return DEFAULT_LOCALE.to_owned();
+    }
+    let Ok(mut locale) = tag.parse::<Locale>() else {
         return DEFAULT_LOCALE.to_owned();
     };
-    resolve_locale(expander, &canonical).unwrap_or_else(|| DEFAULT_LOCALE.to_owned())
+    canonicalizer.canonicalize(&mut locale);
+    locale.id.to_string()
 }
 
 fn canonicalize_locale(canonicalizer: &LocaleCanonicalizer, tag: &str) -> Option<String> {
@@ -474,10 +483,7 @@ fn format_number(
     provider: &IntlProvider,
     input: &NumberFormatInput,
 ) -> Result<String> {
-    let locale = input
-        .locale
-        .parse::<Locale>()
-        .map_err(|err| Exception::throw_internal(ctx, &err.to_string()))?;
+    let locale = data_locale(ctx, &input.locale)?;
     let mut decimal = match &input.value {
         NumberFormatValue::Number(value) if !value.is_finite() => {
             return format_nonfinite(ctx, provider, input, locale, *value);
@@ -703,10 +709,7 @@ fn format_date_time(
     provider: &IntlProvider,
     input: &DateTimeFormatInput,
 ) -> Result<String> {
-    let locale = input
-        .locale
-        .parse::<Locale>()
-        .map_err(|err| Exception::throw_internal(ctx, &err.to_string()))?;
+    let locale = data_locale(ctx, &input.locale)?;
     let date = Date::try_new_gregorian(input.year, input.month, input.day)
         .map_err(|err| Exception::throw_range(ctx, &err.to_string()))?;
     let time = Time::try_new(input.hour, input.minute, input.second, 0)
@@ -1117,10 +1120,7 @@ fn cached_collator(
 }
 
 fn build_collator(ctx: &Ctx<'_>, provider: &IntlProvider, key: &CollatorKey) -> Result<Collator> {
-    let locale = key
-        .locale
-        .parse::<Locale>()
-        .map_err(|err| Exception::throw_internal(ctx, &err.to_string()))?;
+    let locale = data_locale(ctx, &key.locale)?;
     let mut preferences = CollatorPreferences::from(&locale);
     preferences.collation_type = match key.usage {
         CollatorUsage::Sort => None,
@@ -1215,9 +1215,7 @@ fn plural_select_args(ctx: &Ctx<'_>, provider: &IntlProvider, args: &Array<'_>) 
     let Some(decimal) = plural_decimal(ctx, &digits, number, &exact)? else {
         return Ok("other".to_owned());
     };
-    let locale = locale
-        .parse::<Locale>()
-        .map_err(|err| Exception::throw_internal(ctx, &err.to_string()))?;
+    let locale = data_locale(ctx, &locale)?;
     let rules = plural_rules(ctx, provider, &locale, kind)?;
     Ok(plural_category_name(rules.category_for(&decimal)).to_owned())
 }
@@ -1243,9 +1241,7 @@ fn plural_select_range_args(
             "plural range endpoints must be numbers",
         ));
     }
-    let locale = locale
-        .parse::<Locale>()
-        .map_err(|err| Exception::throw_internal(ctx, &err.to_string()))?;
+    let locale = data_locale(ctx, &locale)?;
     let rules = plural_rules(ctx, provider, &locale, kind)?;
     let preferences = PluralRulesPreferences::from(&locale);
     let start = plural_endpoint(ctx, &digits, &rules, start_number, &start_exact)?;
@@ -1297,9 +1293,7 @@ fn plural_categories<'js>(
     rule_type: &str,
 ) -> Result<Value<'js>> {
     let kind = parse_plural_rule_kind(ctx, rule_type)?;
-    let locale = locale
-        .parse::<Locale>()
-        .map_err(|err| Exception::throw_internal(ctx, &err.to_string()))?;
+    let locale = data_locale(ctx, locale)?;
     let rules = plural_rules(ctx, provider, &locale, kind)?;
     let array = Array::new(ctx.clone())?;
     for category in [
@@ -1485,9 +1479,7 @@ fn format_relative_time_args<'js>(
         SignedRoundingMode::Unsigned(UnsignedRoundingMode::HalfExpand),
     );
     decimal.trim_end();
-    let locale = locale
-        .parse::<Locale>()
-        .map_err(|err| Exception::throw_internal(ctx, &err.to_string()))?;
+    let locale = data_locale(ctx, &locale)?;
     let preferences =
         icu_experimental::relativetime::RelativeTimeFormatterPreferences::from(&locale);
     let mut options = RelativeTimeFormatterOptions::default().with_numeric(numeric);
@@ -1512,9 +1504,7 @@ fn format_list_args<'js>(
     for index in 0..items.len() {
         strings.push(items.get::<String>(index)?);
     }
-    let locale = locale
-        .parse::<Locale>()
-        .map_err(|err| Exception::throw_internal(ctx, &err.to_string()))?;
+    let locale = data_locale(ctx, &locale)?;
     let preferences = ListFormatterPreferences::from(&locale);
     let length = match style {
         ListStyle::Long => ListLength::Wide,
@@ -1548,9 +1538,7 @@ fn segment_args<'js>(
     let input: rquickjs::String<'js> = args.get(1)?;
     let utf16 = input.to_utf16()?;
     let locale = args.get::<String>(2)?;
-    let locale = locale
-        .parse::<Locale>()
-        .map_err(|err| Exception::throw_internal(ctx, &err.to_string()))?;
+    let locale = data_locale(ctx, &locale)?;
     let array = Array::new(ctx.clone())?;
     match granularity {
         SegmenterGranularity::Grapheme => {

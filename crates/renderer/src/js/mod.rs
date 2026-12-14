@@ -1389,6 +1389,20 @@ impl JsRealm {
         })
     }
 
+    // https://html.spec.whatwg.org/multipage/system-state.html#event-online
+    pub(crate) fn report_network_state_changes(&self) -> Result<(), JsError> {
+        self.with_budget(None, MicrotaskCheckpoint::Perform, || {
+            self.context.with(|ctx| {
+                let host = bridge::object(&ctx)?;
+                let Some(func) = host.get::<_, Option<Function>>("__tbNetworkStateChanged")? else {
+                    return Ok(());
+                };
+                func.call::<_, ()>(())?;
+                Ok(())
+            })
+        })
+    }
+
     pub(crate) fn report_media_changes(&self) -> Result<(), JsError> {
         self.with_budget(None, MicrotaskCheckpoint::Perform, || {
             self.context.with(|ctx| {

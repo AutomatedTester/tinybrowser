@@ -648,6 +648,8 @@ pub struct Emulation {
     pub media_features: std::collections::BTreeMap<MediaFeature, MediaFeatureValue>,
     // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-emulated-max-touch-points
     pub max_touch_points: Option<u32>,
+    // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-network-is-offline
+    pub offline: bool,
 }
 
 // https://w3c.github.io/webdriver-bidi/#geolocation-override

@@ -471,35 +471,34 @@ pub(crate) async fn set_timezone_override(
                 .map_err(|error| BidiError::invalid_argument(error.to_string()))?,
         ),
     };
-    let tabs = match resolve_targets(
+    let override_ = time_zone.map_or(Override::Clear, Override::Set);
+    match resolve_targets(
         state,
         params.contexts.as_ref(),
         params.user_contexts.as_ref(),
     )
     .await?
     {
-        Targets::Contexts(tabs) => tabs,
+        Targets::Contexts(tabs) => {
+            apply_tabs(tabs, |tab| {
+                let value = override_.clone();
+                async move { tab.set_time_zone(value).await }
+            })
+            .await
+        }
         Targets::UserContexts(user_contexts) => {
             record_emulated_user_contexts(state, &user_contexts).await;
             let mut tabs = Vec::new();
             for user_context in user_contexts {
                 state
                     .browser
-                    .set_user_context_time_zone(
-                        &user_context,
-                        time_zone.clone().map_or(Override::Clear, Override::Set),
-                    )
+                    .set_user_context_time_zone(&user_context, override_.clone())
                     .map_err(|error| user_context_error(error, &user_context))?;
                 tabs.extend(tabs_in(state, &user_context));
             }
-            tabs
+            apply_tabs(tabs, |tab| async move { tab.sync_time_zone().await }).await
         }
-    };
-    apply_tabs(tabs, |tab| {
-        let value = time_zone.clone().map_or(Override::Clear, Override::Set);
-        async move { tab.set_time_zone(value).await }
-    })
-    .await
+    }
 }
 
 // https://w3c.github.io/webdriver-bidi/#command-emulation-setLocaleOverride

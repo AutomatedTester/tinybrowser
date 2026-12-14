@@ -3604,6 +3604,7 @@ impl Document {
     // https://w3c.github.io/webdriver-bidi/#module-emulation
     pub(crate) fn report_emulation_changes(&mut self) {
         self.fire_js(super::js::JsRealm::report_emulation_changes);
+        self.fire_js(super::js::JsRealm::report_network_state_changes);
         let failed = self
             .isolated_js
             .values()
