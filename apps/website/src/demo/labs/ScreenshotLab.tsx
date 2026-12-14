@@ -59,21 +59,19 @@ export function ScreenshotLab(props: { ctx: DemoContext }) {
       const width = Math.max(1, Math.round(size.width))
       let height = Math.max(1, Math.round(size.height))
       if (mode() === "full") {
-        const content = tab.contentSize(0)
+        const content = await tab.contentSize(0)
         height = Math.min(FULL_PAGE_MAX_HEIGHT, Math.max(height, Math.ceil(Number(content.height))))
       }
       const kind = formatKind()
       const format: ScreenshotFormat =
         kind === "png" ? { tag: "png" } : { tag: "jpeg", quality: quality() }
-      // The renderer resizes its viewport to the requested capture size for the
-      // paint and restores it afterwards, so full page needs no shell resize.
       const bytes = await tab.captureScreenshot({
         width,
         height,
         format,
         omitBackground: omitBackground(),
       })
-      const scale = tab.deviceScaleFactor()
+      const scale = await tab.deviceScaleFactor()
       const pixelWidth = Math.round(width * scale)
       const pixelHeight = Math.round(height * scale)
       const blob = new Blob([new Uint8Array(bytes)], { type: formatMime(kind) })
@@ -96,7 +94,7 @@ export function ScreenshotLab(props: { ctx: DemoContext }) {
       setError(failure instanceof Error ? failure.message : String(failure))
     } finally {
       setBusy(false)
-      props.ctx.repaint()
+      void props.ctx.repaint()
     }
   }
 

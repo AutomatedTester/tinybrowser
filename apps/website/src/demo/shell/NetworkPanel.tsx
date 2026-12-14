@@ -27,11 +27,9 @@ function hopStatus(record: HopRecord | undefined): string {
 function hopSize(record: HopRecord | undefined): string {
   if (record === undefined) return "—"
   if (record.outcome.tag === "err") return "—"
-  return formatBytes(record.outcome.val.body.byteLength)
+  return formatBytes(record.outcome.val.bodyByteLength)
 }
 
-// Chrome names a request after the last path segment, or the host for the
-// root document, and keeps the query string attached to the name.
 function hopName(url: string): string {
   try {
     const parsed = new URL(url)

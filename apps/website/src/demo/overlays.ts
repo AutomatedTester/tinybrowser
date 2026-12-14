@@ -1,10 +1,3 @@
-/**
- * Canvas overlay helpers for the tinybrowser Engine Lab:
- * - Inspect: hover hit-test via QuickJS `elementFromPoint` + `getComputedStyle`
- * - Agent refs: accessibility ref labels drawn over interactive elements
- * - Paint Diff: RGBA framebuffer diff highlighting changed pixels
- */
-
 import { canvasScale } from "./scale"
 
 export interface InspectHit {
@@ -30,11 +23,11 @@ export interface PaintDiffSummary {
   percent: number
 }
 
-export function inspectElementAt(
-  evalJs: (source: string) => string,
+export async function inspectElementAt(
+  evalJs: (source: string) => Promise<string>,
   x: number,
   y: number,
-): InspectHit | null {
+): Promise<InspectHit | null> {
   const rx = Math.round(x)
   const ry = Math.round(y)
   const script = `(() => {
@@ -55,7 +48,7 @@ export function inspectElementAt(
     });
   })()`
   try {
-    const raw = evalJs(script)
+    const raw = await evalJs(script)
     if (!raw) return null
     return JSON.parse(raw) as InspectHit
   } catch {

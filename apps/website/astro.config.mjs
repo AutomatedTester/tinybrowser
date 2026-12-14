@@ -8,6 +8,11 @@ export default defineConfig({
   redirects: {
     "/demo": "/",
   },
+  vite: {
+    worker: {
+      format: "es",
+    },
+  },
   server: {
     allowedHosts: [".barbel-fish.ts.net"],
   },

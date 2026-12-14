@@ -2,16 +2,18 @@ import { For, Show, createEffect, createSignal, onCleanup, onSettled, untrack } 
 import { useAtomSet, useAtomValue } from "@effect/atom-solid"
 import * as Cause from "effect/Cause"
 import * as AsyncResult from "effect/reactivity/AsyncResult"
-import type { BrowserExtension, BrowserTab, InputEvent, OpenedTab } from "@tinybrowser/wasm"
+import type { InputEvent } from "@tinybrowser/wasm"
 
 import type { ubolAtom } from "../browser-runtime"
-import { WEBDRIVER_KEYS, canvasPoint, formatError, inputModifiers, safeRead } from "../engine"
-import type { DemoContext } from "../panels/context"
+import { WEBDRIVER_KEYS, canvasPoint, formatError, inputModifiers } from "../engine"
+import type { DemoContext, WorkerOpenedTab } from "../panels/context"
+import type { WorkerExtension, WorkerTab } from "../worker/client"
 import { setCanvasScale } from "../scale"
 
 export const WEB_EXTENSION_PAGE_URL = "https://www.bbc.com/news"
 
 const PROGRESSIVE_PAINT_INTERVAL_MS = 250
+const EXTENSION_REFRESH_DEBOUNCE_MS = 300
 const EXTENSION_PUMP_TIMEOUT_MS = 5000
 // https://source.chromium.org/chromium/chromium/src/+/main:chrome/browser/ui/views/extensions/extension_popup.cc — a popup is laid out from its minimum size and grows to fit its content, between 25×25 and 800×600.
 const POPUP_MIN_SIZE = 25
@@ -32,8 +34,8 @@ const EXTENSION_PAGES: ReadonlyMap<string, ExtensionView> = new Map([
 ])
 
 function installedExtension(
-  result: AsyncResult.AsyncResult<BrowserExtension | null, unknown>,
-): BrowserExtension | null {
+  result: AsyncResult.AsyncResult<WorkerExtension | null, unknown>,
+): WorkerExtension | null {
   return AsyncResult.match(result, {
     onInitial: () => null,
     onFailure: () => null,
@@ -103,22 +105,31 @@ export function ExtensionPane(props: { ctx: DemoContext; ubol: typeof ubolAtom }
   const [error, setError] = createSignal<string | null>(null)
   const [blank, setBlank] = createSignal(false)
 
-  const extension = (): BrowserExtension | null => installedExtension(ubol())
+  const extension = (): WorkerExtension | null => installedExtension(ubol())
 
-  const views = new Map<ExtensionView, { tab: BrowserTab; pageUrl: string }>()
-  const sizes = new WeakMap<BrowserTab, { width: number; height: number; scale: number }>()
-  const popupSizes = new WeakMap<BrowserTab, { width: number; height: number }>()
-  let viewsOf: BrowserExtension | null = null
+  const views = new Map<ExtensionView, { tab: WorkerTab; pageUrl: string }>()
+  const sizes = new WeakMap<WorkerTab, { width: number; height: number; scale: number }>()
+  const popupSizes = new WeakMap<WorkerTab, { width: number; height: number }>()
+  let viewsOf: WorkerExtension | null = null
   let canvasEl: HTMLCanvasElement | undefined
   let boxEl: HTMLDivElement | undefined
   let pumping: Promise<void> = Promise.resolve()
+  let refreshTimer: ReturnType<typeof setTimeout> | null = null
   let pressed = false
+  let painting = false
 
-  function disposeViews(): void {
+  async function disposeViews(): Promise<void> {
     for (const entry of views.values()) {
-      if (!entry.tab.isDisposed()) entry.tab.dispose()
+      if (!(await entry.tab.isDisposed())) await entry.tab.dispose()
     }
     views.clear()
+  }
+
+  function clearScheduledViewRefresh(): void {
+    if (refreshTimer !== null) {
+      clearTimeout(refreshTimer)
+      refreshTimer = null
+    }
   }
 
   function boxSize(): { width: number; height: number } {
@@ -127,106 +138,136 @@ export function ExtensionPane(props: { ctx: DemoContext; ubol: typeof ubolAtom }
     return { width, height }
   }
 
-  function viewSize(id: ExtensionView, tab: BrowserTab): { width: number; height: number } {
+  function viewSize(id: ExtensionView, tab: WorkerTab): { width: number; height: number } {
     if (id !== "popup") return boxSize()
     return popupSizes.get(tab) ?? boxSize()
   }
 
-  function fitPopup(tab: BrowserTab): void {
+  async function fitPopup(tab: WorkerTab): Promise<void> {
     const box = boxSize()
-    const clamp = (value: number, max: number): number =>
-      Math.max(POPUP_MIN_SIZE, Math.min(Math.ceil(value), max))
-    tab.setViewport(POPUP_MIN_SIZE, POPUP_MIN_SIZE)
-    const width = clamp(tab.contentSize().width, Math.min(POPUP_MAX_WIDTH, box.width))
-    tab.setViewport(width, POPUP_MIN_SIZE)
-    const height = clamp(tab.contentSize().height, Math.min(POPUP_MAX_HEIGHT, box.height))
+    const fitted = await tab.fitPopup(
+      Math.min(POPUP_MAX_WIDTH, box.width),
+      Math.min(POPUP_MAX_HEIGHT, box.height),
+      POPUP_MIN_SIZE,
+    )
     sizes.delete(tab)
-    popupSizes.set(tab, { width, height })
+    popupSizes.set(tab, { width: fitted.width, height: fitted.height })
   }
 
-  function applySize(tab: BrowserTab, width: number, height: number): void {
+  async function applySize(tab: WorkerTab, width: number, height: number): Promise<void> {
     const scale = window.devicePixelRatio
     const current = sizes.get(tab)
-    if (current?.width !== width || current.height !== height) tab.setViewport(width, height)
-    if (current?.scale !== scale) tab.setDeviceScaleFactor(scale)
+    if (current === undefined || current.width !== width || current.height !== height)
+      await tab.setViewport(width, height)
+    if (current === undefined || current.scale !== scale) await tab.setDeviceScaleFactor(scale)
     sizes.set(tab, { width, height, scale })
   }
 
   // https://developer.chrome.com/docs/extensions/reference/api/action#popup
-  function pageUrlOf(view: ExtensionView, ext: BrowserExtension, page: BrowserTab): string {
+  async function pageUrlOf(
+    id: ExtensionView,
+    ext: WorkerExtension,
+    page: WorkerTab,
+  ): Promise<string> {
     const base = `chrome-extension://${ext.id}/`
-    const tabId = ext.actionView(page).tab ?? ""
-    switch (view) {
+    const tabId = (await ext.actionView(page)).tab ?? ""
+    switch (id) {
       case "popup":
         return ""
       case "settings":
         return `${base}dashboard.html`
       case "report": {
-        const params = new URLSearchParams({ tabid: String(tabId), url: page.url() })
+        const params = new URLSearchParams({ tabid: String(tabId), url: await page.url() })
         const popup = views.get("popup")
-        const level =
-          popup === undefined
-            ? ""
-            : safeRead(() =>
-                popup.tab.evaluate(
-                  "document.querySelector('.filteringModeSlider')?.dataset.level ?? ''",
-                ),
-              )
+        let level = ""
+        if (popup !== undefined) {
+          try {
+            level = await popup.tab.evaluate(
+              "document.querySelector('.filteringModeSlider')?.dataset.level ?? ''",
+            )
+          } catch {
+            level = ""
+          }
+        }
         if (/^[0-3]$/.test(level)) params.set("mode", level)
         return `${base}report.html?${params.toString()}`
       }
       default: {
-        const unhandled: never = view
+        const unhandled: never = id
         throw new Error(`unhandled extension view: ${String(unhandled)}`)
       }
     }
   }
 
-  function openView(id: ExtensionView, ext: BrowserExtension, page: BrowserTab): BrowserTab | null {
-    const pageUrl = page.url()
+  async function openView(
+    id: ExtensionView,
+    ext: WorkerExtension,
+    page: WorkerTab,
+  ): Promise<WorkerTab | null> {
+    const pageUrl = await page.url()
     const existing = views.get(id)
-    if (existing !== undefined && !existing.tab.isDisposed() && !existing.tab.isClosed()) {
+    if (
+      existing !== undefined &&
+      !(await existing.tab.isDisposed()) &&
+      !(await existing.tab.isClosed())
+    ) {
       if (id === "settings" || existing.pageUrl === pageUrl) return existing.tab
-      existing.tab.dispose()
+      await existing.tab.dispose()
     }
     views.delete(id)
-    const tab = id === "popup" ? ext.triggerAction(page) : page.context.createTab()
+    let tab: WorkerTab | null
+    if (id === "popup") {
+      tab = await ext.triggerAction(page)
+    } else {
+      const context = page.context
+      tab = context === null ? null : await context.createTab()
+    }
     if (tab === null) return null
     const box = boxSize()
-    applySize(tab, box.width, box.height)
-    if (id !== "popup") void tab.navigate(pageUrlOf(id, ext, page), { waitUntil: "load" })
+    await applySize(tab, box.width, box.height)
+    if (id !== "popup") {
+      const target = await pageUrlOf(id, ext, page)
+      void tab.navigate(target, { waitUntil: "load" }).catch((cause: unknown) => {
+        setError(formatError(cause))
+      })
+    }
     views.set(id, { tab, pageUrl })
     return tab
   }
 
-  function currentTab(): BrowserTab | null {
+  async function currentTab(): Promise<WorkerTab | null> {
     const entry = views.get(untrack(view))
-    if (entry === undefined || entry.tab.isDisposed() || entry.tab.isClosed()) return null
+    if (entry === undefined) return null
+    if (await entry.tab.isDisposed()) return null
+    if (await entry.tab.isClosed()) return null
     return entry.tab
   }
 
   // https://developer.chrome.com/docs/extensions/reference/api/action#popup — a popup that calls window.close() goes away until the action is triggered again.
-  function forgetClosed(tab: BrowserTab): void {
+  async function forgetClosed(tab: WorkerTab): Promise<void> {
     for (const [id, entry] of views) {
       if (entry.tab !== tab) continue
       views.delete(id)
-      tab.dispose()
+      await tab.dispose()
       const label = EXTENSION_VIEWS.find((candidate) => candidate.id === id)?.label ?? id
       setBlank(true)
       setError(`The ${label.toLowerCase()} closed itself. Select ${label} to open it again.`)
     }
   }
 
-  function paint(): void {
-    const tab = currentTab()
-    const canvas = canvasEl
-    if (tab === null || canvas === undefined) return
-    const context = canvas.getContext("2d")
-    if (context === null) return
+  async function paint(): Promise<void> {
+    if (painting) return
+    painting = true
     try {
+      const tab = await currentTab()
+      const canvas = canvasEl
+      if (tab === null || canvas === undefined) return
+      const context = canvas.getContext("2d")
+      if (context === null) return
       const { width, height } = viewSize(untrack(view), tab)
-      applySize(tab, width, height)
-      const frame = tab.raw.render(width, height)
+      await applySize(tab, width, height)
+      const frame = await tab.render(width, height)
+      if (frame.skipped) return
       canvas.width = frame.width
       canvas.height = frame.height
       canvas.style.width = `${width}px`
@@ -242,13 +283,17 @@ export function ExtensionPane(props: { ctx: DemoContext; ubol: typeof ubolAtom }
       setError(null)
     } catch (cause: unknown) {
       setError(`render failed: ${formatError(cause)}`)
+    } finally {
+      painting = false
     }
   }
 
-  function pump(tab: BrowserTab): Promise<void> {
+  function pump(tab: WorkerTab): Promise<void> {
     const next = pumping.then(async () => {
-      if (tab.isDisposed()) return
-      const ticker = setInterval(paint, PROGRESSIVE_PAINT_INTERVAL_MS)
+      if (await tab.isDisposed()) return
+      const ticker = setInterval(() => {
+        if (refreshTimer === null) void paint()
+      }, PROGRESSIVE_PAINT_INTERVAL_MS)
       try {
         await tab.waitForIdle({ waitUntil: "quiet", timeoutMs: EXTENSION_PUMP_TIMEOUT_MS })
       } catch (cause: unknown) {
@@ -256,57 +301,87 @@ export function ExtensionPane(props: { ctx: DemoContext; ubol: typeof ubolAtom }
       } finally {
         clearInterval(ticker)
       }
-      if (tab.isDisposed()) return
-      if (tab.isClosed()) {
-        forgetClosed(tab)
+      if (await tab.isDisposed()) return
+      if (await tab.isClosed()) {
+        await forgetClosed(tab)
         return
       }
-      if (views.get("popup")?.tab === tab) fitPopup(tab)
-      paint()
+      if (views.get("popup")?.tab === tab) {
+        try {
+          await fitPopup(tab)
+        } catch (cause: unknown) {
+          setError(formatError(cause))
+        }
+      }
+      await paint()
     })
     pumping = next.catch(() => undefined)
     return next
   }
 
-  function show(id: ExtensionView): void {
+  async function show(id: ExtensionView): Promise<void> {
+    clearScheduledViewRefresh()
     setView(id)
     const ext = extension()
     const page = props.ctx.tab()
     if (ext === null || page === null) return
     if (viewsOf !== ext) {
-      disposeViews()
+      void disposeViews()
       viewsOf = ext
     }
-    const tab = openView(id, ext, page)
+    let tab: WorkerTab | null
+    try {
+      tab = await openView(id, ext, page)
+    } catch (cause: unknown) {
+      setError(formatError(cause))
+      return
+    }
     if (tab === null) {
       setError(`${ext.name} has no ${id}`)
       return
     }
-    paint()
+    await paint()
     void pump(tab)
   }
 
   // https://developer.chrome.com/docs/extensions/reference/api/tabs#method-create — the pane shows the extension's own settings and report pages when the extension opens them.
-  function claimOpened(opened: OpenedTab): boolean {
+  async function claimOpened(opened: WorkerOpenedTab): Promise<boolean> {
     const ext = extension()
     const page = props.ctx.tab()
     if (ext === null || page === null) return false
-    const url = safeRead(() => opened.tab.url())
+    let url: string
+    try {
+      url = await opened.tab.url()
+    } catch {
+      return false
+    }
     if (!url.startsWith(`chrome-extension://${ext.id}/`)) return false
-    const id = EXTENSION_PAGES.get(new URL(url).pathname)
+    let pathname: string
+    try {
+      pathname = new URL(url).pathname
+    } catch {
+      return false
+    }
+    const id = EXTENSION_PAGES.get(pathname)
     if (id === undefined) return false
     const existing = views.get(id)
-    if (existing !== undefined && !existing.tab.isDisposed()) existing.tab.dispose()
-    views.set(id, { tab: opened.tab, pageUrl: page.url() })
-    show(id)
+    if (existing !== undefined && !(await existing.tab.isDisposed())) await existing.tab.dispose()
+    let pageUrl: string
+    try {
+      pageUrl = await page.url()
+    } catch {
+      return false
+    }
+    views.set(id, { tab: opened.tab, pageUrl })
+    await show(id)
     return true
   }
 
-  function dispatch(event: InputEvent): void {
-    const tab = currentTab()
+  async function dispatch(event: InputEvent): Promise<void> {
+    const tab = await currentTab()
     if (tab === null) return
     try {
-      tab.dispatchInput(event)
+      await tab.dispatchInput(event)
     } catch (cause: unknown) {
       setError(`input failed: ${formatError(cause)}`)
       return
@@ -320,23 +395,39 @@ export function ExtensionPane(props: { ctx: DemoContext; ubol: typeof ubolAtom }
       untrack(() => {
         if (!ready) return
         if (ext === null) {
-          disposeViews()
+          void disposeViews()
           viewsOf = null
           return
         }
-        show(view())
+        void show(view())
       }),
   )
+
+  function scheduleViewRefresh(): void {
+    clearScheduledViewRefresh()
+    refreshTimer = setTimeout(() => {
+      refreshTimer = null
+      void (async (): Promise<void> => {
+        const page = props.ctx.tab()
+        const current = view()
+        const entry = views.get(current)
+        if (page === null || entry === undefined) return
+        let pageUrl: string
+        try {
+          pageUrl = await page.url()
+        } catch {
+          return
+        }
+        if (current !== "settings" && entry.pageUrl !== pageUrl) void show(current)
+      })()
+    }, EXTENSION_REFRESH_DEBOUNCE_MS)
+  }
 
   createEffect(
     () => props.ctx.revision(),
     () =>
       untrack(() => {
-        const page = props.ctx.tab()
-        const current = view()
-        const entry = views.get(current)
-        if (page === null || entry === undefined) return
-        if (current !== "settings" && entry.pageUrl !== safeRead(() => page.url())) show(current)
+        scheduleViewRefresh()
       }),
   )
 
@@ -344,7 +435,8 @@ export function ExtensionPane(props: { ctx: DemoContext; ubol: typeof ubolAtom }
 
   onCleanup(() => {
     props.ctx.setOpenedTabClaim(null)
-    disposeViews()
+    clearScheduledViewRefresh()
+    void disposeViews()
     viewsOf = null
   })
 
@@ -356,7 +448,7 @@ export function ExtensionPane(props: { ctx: DemoContext; ubol: typeof ubolAtom }
     const mapped = WEBDRIVER_KEYS[event.key] ?? (event.key.length === 1 ? event.key : null)
     if (mapped === null) return
     event.preventDefault()
-    dispatch({ tag, val: { key: mapped, modifiers: inputModifiers(event) } })
+    void dispatch({ tag, val: { key: mapped, modifiers: inputModifiers(event) } })
   }
 
   return (
@@ -369,7 +461,7 @@ export function ExtensionPane(props: { ctx: DemoContext; ubol: typeof ubolAtom }
               role="tab"
               aria-selected={view() === entry.id ? "true" : "false"}
               disabled={extension() === null}
-              onClick={() => show(entry.id)}
+              onClick={() => void show(entry.id)}
             >
               {entry.label}
             </button>
@@ -391,25 +483,28 @@ export function ExtensionPane(props: { ctx: DemoContext; ubol: typeof ubolAtom }
               if (at === null) return
               pressed = true
               event.currentTarget.focus()
-              dispatch({ tag: "pointer-down", val: { x: at.x, y: at.y, button: event.button } })
+              void dispatch({
+                tag: "pointer-down",
+                val: { x: at.x, y: at.y, button: event.button },
+              })
             }}
             onPointerMove={(event) => {
               if (!pressed) return
               const at = point(event)
               if (at === null) return
-              dispatch({ tag: "pointer-move", val: { x: at.x, y: at.y, button: 0 } })
+              void dispatch({ tag: "pointer-move", val: { x: at.x, y: at.y, button: 0 } })
             }}
             onPointerUp={(event) => {
               pressed = false
               const at = point(event)
               if (at === null) return
-              dispatch({ tag: "pointer-up", val: { x: at.x, y: at.y, button: event.button } })
+              void dispatch({ tag: "pointer-up", val: { x: at.x, y: at.y, button: event.button } })
             }}
             onWheel={(event) => {
               const at = point(event)
               if (at === null) return
               event.preventDefault()
-              dispatch({
+              void dispatch({
                 tag: "wheel",
                 val: { x: at.x, y: at.y, deltaX: 0, deltaY: event.deltaY },
               })

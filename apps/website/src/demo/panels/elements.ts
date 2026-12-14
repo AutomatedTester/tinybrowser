@@ -62,6 +62,7 @@ export function snapshotExpression(maxElements: number): string {
   const indexOfNode = new Map();
   for (let i = 0; i < all.length; i += 1) indexOfNode.set(all[i], i);
   const limit = Math.min(all.length, ${maxElements});
+  const childCountByParent = new Map();
   const nodes = [];
   for (let i = 0; i < limit; i += 1) {
     const el = all[i];
@@ -79,19 +80,15 @@ export function snapshotExpression(maxElements: number): string {
     const parent = el.parentElement;
     let siblingIndex = 1;
     if (parent) {
-      for (let s = 0; s < parent.children.length; s += 1) {
-        if (parent.children[s] === el) {
-          siblingIndex = s + 1;
-          break;
-        }
-      }
+      siblingIndex = (childCountByParent.get(parent) ?? 0) + 1;
+      childCountByParent.set(parent, siblingIndex);
     }
     nodes.push({
       tag: el.tagName.toLowerCase(),
       attrs,
       attrCount,
       parentIndex: parent ? (indexOfNode.get(parent) ?? -1) : -1,
-      childCount: el.children.length,
+      childCount: el.childElementCount,
       siblingIndex,
       text
     });

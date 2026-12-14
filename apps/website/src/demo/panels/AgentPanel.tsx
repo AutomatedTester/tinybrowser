@@ -50,6 +50,9 @@ export function AgentPanel(props: {
   let refreshTimer: ReturnType<typeof setTimeout> | undefined
   let copyTimer: ReturnType<typeof setTimeout> | undefined
   let lastRevision = -1
+  let rebuildSeq = 0
+  let hoverSeq = 0
+  let activateSeq = 0
 
   const rows = createMemo(() => data()?.snapshot.rows ?? [])
   const text = createMemo(() => data()?.text ?? "")
@@ -79,11 +82,12 @@ export function AgentPanel(props: {
     refreshTimer = setTimeout(() => {
       refreshTimer = undefined
       if (!isActive()) return
-      rebuild()
+      void rebuild()
     }, delay)
   }
 
-  function rebuild(): void {
+  async function rebuild(): Promise<void> {
+    const seq = ++rebuildSeq
     const ctx = props.ctx
     const isReady = ctx.ready()
     setReady(isReady)
@@ -104,17 +108,19 @@ export function AgentPanel(props: {
 
     const scrollTop = bodyEl?.scrollTop ?? 0
     try {
-      const snapshot = buildAgentSnapshot(tab)
-      const landedText = tab.text()
-      const refs = showRefs()
-        ? buildAgentRefs(snapshot.rows, (handle) => readNodeBox(tab, handle), ctx.viewport())
-        : []
+      const snapshot = await buildAgentSnapshot(tab)
+      if (seq !== rebuildSeq) return
+      const landedText = await tab.text()
+      if (seq !== rebuildSeq) return
+      const refs = showRefs() ? await buildAgentRefs(tab, snapshot.rows, ctx.viewport()) : []
+      if (seq !== rebuildSeq) return
       setData({ snapshot, text: landedText })
       publishRefs(refs)
       setError(null)
       lastRevision = ctx.revision()
       if (bodyEl !== undefined) bodyEl.scrollTop = scrollTop
     } catch (failure: unknown) {
+      if (seq !== rebuildSeq) return
       setError(formatError(failure))
       clearRefs()
     }
@@ -127,14 +133,16 @@ export function AgentPanel(props: {
     schedule(30)
   }
 
-  function hoverRow(row: AgentRow): void {
+  async function hoverRow(row: AgentRow): Promise<void> {
+    const seq = ++hoverSeq
     const tab = props.ctx.tab()
     const handle = row.boxHandle
     if (tab === null || handle === null) {
       props.ctx.highlight(null)
       return
     }
-    const rect = readNodeBox(tab, handle)
+    const rect = await readNodeBox(tab, handle)
+    if (seq !== hoverSeq) return
     if (rect === null) {
       props.ctx.highlight(null)
       return
@@ -142,22 +150,28 @@ export function AgentPanel(props: {
     props.ctx.highlight(rect, row.ref === null ? row.role : `${row.ref} ${row.role}`)
   }
 
-  function activateRow(row: AgentRow): void {
+  async function activateRow(row: AgentRow): Promise<void> {
+    const seq = ++activateSeq
     const tab = props.ctx.tab()
     const handle = row.boxHandle
     if (tab === null || row.ref === null || handle === null) return
     try {
-      let rect = readNodeBox(tab, handle)
+      let rect = await readNodeBox(tab, handle)
+      if (seq !== activateSeq) return
       if (rect !== null && !rectInViewport(rect, props.ctx.viewport())) {
-        tab.scrollIntoView(row.handle)
-        props.ctx.repaint()
-        rect = readNodeBox(tab, handle)
+        await tab.scrollIntoView(row.handle)
+        if (seq !== activateSeq) return
+        await props.ctx.repaint()
+        if (seq !== activateSeq) return
+        rect = await readNodeBox(tab, handle)
+        if (seq !== activateSeq) return
       }
       if (rect === null || rect.width <= 0 || rect.height <= 0) {
         return
       }
       props.ctx.clickAt(rect.x + rect.width / 2, rect.y + rect.height / 2)
     } catch (failure: unknown) {
+      if (seq !== activateSeq) return
       setError(formatError(failure))
     }
   }
@@ -229,6 +243,9 @@ export function AgentPanel(props: {
       if (ctx.revision() !== lastRevision || data() === null) schedule(250)
     }, 600)
     return () => {
+      rebuildSeq += 1
+      hoverSeq += 1
+      activateSeq += 1
       clearInterval(poll)
       if (refreshTimer !== undefined) clearTimeout(refreshTimer)
       if (copyTimer !== undefined) clearTimeout(copyTimer)
@@ -304,7 +321,7 @@ export function AgentPanel(props: {
                           class="ag-row"
                           style={{ "padding-left": `${6 + row.depth * 13}px` }}
                           title={`${row.line.trimStart()}${row.url === null ? "" : `\n${row.url}`}`}
-                          onMouseEnter={() => hoverRow(row)}
+                          onMouseEnter={() => void hoverRow(row)}
                           onMouseLeave={() => props.ctx.highlight(null)}
                         >
                           <span class="ag-dash">-</span>
@@ -327,7 +344,7 @@ export function AgentPanel(props: {
                                       aria-label={`Click ${ref()} ${row.role}`}
                                       onClick={(event) => {
                                         event.stopPropagation()
-                                        activateRow(row)
+                                        void activateRow(row)
                                       }}
                                     >
                                       {ref()}

@@ -3,10 +3,11 @@ import type {
   AxProperty,
   AxTree,
   AxTreeOptions,
-  NodeHandle,
   DomRect,
-  BrowserTab,
+  NodeHandle,
 } from "@tinybrowser/wasm"
+
+import type { WorkerTab } from "../worker/client"
 
 const AX_TREE_OPTIONS: AxTreeOptions = {
   root: undefined,
@@ -16,10 +17,6 @@ const AX_TREE_OPTIONS: AxTreeOptions = {
   includeFrames: false,
 }
 
-/**
- * Roles an agent can act on. Supplied by the engine's native accessibility
- * tree, so refs do not need a second DOM traversal through `eval`.
- */
 export const INTERACTIVE_ROLES: ReadonlySet<string> = new Set([
   "link",
   "button",
@@ -71,8 +68,8 @@ export interface AgentRefTarget {
   rect: DomRect
 }
 
-export function buildAgentSnapshot(tab: BrowserTab): AgentSnapshot {
-  const tree = tab.getFullAXTree(AX_TREE_OPTIONS)
+export async function buildAgentSnapshot(tab: WorkerTab): Promise<AgentSnapshot> {
+  const tree = await tab.getFullAXTree(AX_TREE_OPTIONS)
   const rows = flattenAxTree(tree)
   const plain = rows.map((row) => row.line).join("\n")
   return {
@@ -82,25 +79,28 @@ export function buildAgentSnapshot(tab: BrowserTab): AgentSnapshot {
   }
 }
 
-export function buildAgentRefs(
+export async function buildAgentRefs(
+  tab: WorkerTab,
   rows: Array<AgentRow>,
-  boxOf: (handle: NodeHandle) => DomRect | null,
   viewport: { width: number; height: number },
-): Array<AgentRefTarget> {
+): Promise<Array<AgentRefTarget>> {
+  const candidates = rows.filter((row) => row.ref !== null)
+  const boxes = await tab.nodeBoxes(candidates.map((row) => row.handle))
   const refs: Array<AgentRefTarget> = []
-  for (const row of rows) {
-    if (row.ref === null) continue
-    const rect = boxOf(row.handle)
-    if (rect === null || rect.width < 2 || rect.height < 2) continue
+  for (const [index, row] of candidates.entries()) {
+    const ref = row.ref
+    if (ref === null) continue
+    const rect = boxes[index]
+    if (rect === null || rect === undefined || rect.width < 2 || rect.height < 2) continue
     if (!rectInViewport(rect, viewport)) continue
-    refs.push({ ref: row.ref, role: row.role, name: row.name, url: row.url, rect })
+    refs.push({ ref, role: row.role, name: row.name, url: row.url, rect })
   }
   return refs
 }
 
-export function readNodeBox(tab: BrowserTab, handle: NodeHandle): DomRect | null {
+export async function readNodeBox(tab: WorkerTab, handle: NodeHandle): Promise<DomRect | null> {
   try {
-    return tab.nodeBox(handle)
+    return await tab.nodeBox(handle)
   } catch {
     return null
   }

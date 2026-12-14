@@ -3,12 +3,9 @@ import { RegistryContext, useAtomValue } from "@effect/atom-solid"
 import * as Effect from "effect/Effect"
 import * as AtomRegistry from "effect/reactivity/AtomRegistry"
 import type {
-  BrowserTab,
   DomRect,
   InputEvent,
   NavigationResult,
-  OpenedTab,
-  TinyBrowser,
   StorageCookie,
   StorageEntry,
 } from "@tinybrowser/wasm"
@@ -34,7 +31,6 @@ import {
   formatError,
   inputModifiers,
   paintCanvas,
-  safeRead,
   type HopEntry,
   type SessionSlot,
   type SessionPump,
@@ -42,7 +38,8 @@ import {
   type StageMode,
   type UserAgentPreset,
 } from "./engine"
-import type { DemoContext } from "./panels/context"
+import type { DemoContext, WorkerOpenedTab } from "./panels/context"
+import type { WorkerBrowser, WorkerTab } from "./worker/client"
 import { DEFAULT_LAB, QUICK_SITES, type LabId } from "./labs"
 import { AgentPanel } from "./panels/AgentPanel"
 import { ElementsPanel } from "./panels/ElementsPanel"
@@ -96,11 +93,19 @@ function isLabFixtureUrl(value: string): boolean {
   }
 }
 
-function documentHasContent(tab: BrowserTab): boolean {
+async function documentHasContent(tab: WorkerTab): Promise<boolean> {
   try {
-    return tab.text().trim().length > 0
+    return (await tab.text()).trim().length > 0
   } catch {
     return false
+  }
+}
+
+async function tabUrl(tab: WorkerTab): Promise<string> {
+  try {
+    return await tab.url()
+  } catch {
+    return ""
   }
 }
 
@@ -157,6 +162,7 @@ export function DemoApp() {
   const [sessionEntries, setSessionEntries] = createSignal<ReadonlyArray<StorageEntry>>([])
 
   const [revision, setRevision] = createSignal(0)
+  const [pumpRunning, setPumpRunning] = createSignal(false)
 
   const [picking, setPicking] = createSignal(false)
   const [pickHover, setPickHover] = createSignal<{ x: number; y: number } | null>(null)
@@ -168,9 +174,9 @@ export function DemoApp() {
   let overlayBEl: HTMLCanvasElement | undefined
   let stackEl: HTMLElement | undefined
 
-  let browser: TinyBrowser | null = null
+  let browser: WorkerBrowser | null = null
   let sessionA: SessionState | null = null
-  let openedTabClaim: ((opened: OpenedTab) => boolean) | null = null
+  let openedTabClaim: ((opened: WorkerOpenedTab) => Promise<boolean> | boolean) | null = null
   let sessionB: SessionState | null = null
   let pinnedInspect: InspectHit | null = null
   let pinHighlight: { rect: DomRect; label?: string } | null = null
@@ -184,6 +190,12 @@ export function DemoApp() {
   let viewportFrame: number | null = null
   let viewportResizeTimer: ReturnType<typeof setTimeout> | null = null
   let stackResizeObserver: ResizeObserver | null = null
+  let painting = false
+  let queuedPaint: {
+    refreshPanels: boolean
+    deferSession: SessionState | null
+    waiters: Array<(value: boolean) => void>
+  } | null = null
 
   function getActiveSession(): SessionState | null {
     return activeSlotSignal() === "b" && sessionB !== null ? sessionB : sessionA
@@ -207,9 +219,15 @@ export function DemoApp() {
     appendConsole({ kind: "system", level, text })
   }
 
-  function syncHistoryButtons(tab: BrowserTab): void {
-    setCanGoBack(tab.canGoBack())
-    setCanGoForward(tab.canGoForward())
+  async function syncHistoryButtons(tab: WorkerTab): Promise<void> {
+    try {
+      const history = await tab.canGoBackForward()
+      setCanGoBack(history.canGoBack)
+      setCanGoForward(history.canGoForward)
+    } catch {
+      setCanGoBack(false)
+      setCanGoForward(false)
+    }
   }
 
   function clearHops(): void {
@@ -260,13 +278,17 @@ export function DemoApp() {
     return `${hit.tag} · ${Math.round(hit.rect.w)}×${Math.round(hit.rect.h)}`
   }
 
-  function refreshStorageView(): void {
+  async function refreshStorageView(): Promise<void> {
     const active = getActiveSession()
     if (!active) return
-    const currentUrl = safeRead(() => active.tab.url())
-    setCookies(active.context.getCookies())
-    setLocalEntries(active.context.localStorage(currentUrl))
-    setSessionEntries(active.tab.sessionStorage(currentUrl))
+    try {
+      const currentUrl = await tabUrl(active.tab)
+      setCookies(await active.context.getCookies())
+      setLocalEntries(await active.context.localStorage(currentUrl))
+      setSessionEntries(await active.tab.sessionStorage(currentUrl))
+    } catch (cause: unknown) {
+      note(`storage read failed: ${formatError(cause)}`, "error")
+    }
   }
 
   function setHighlight(rect: DomRect | null, label?: string): void {
@@ -293,25 +315,32 @@ export function DemoApp() {
     note(result.error, "error")
   }
 
-  function applyViewport(session: SessionState, width: number, height: number): void {
+  async function applyViewport(
+    session: SessionState,
+    width: number,
+    height: number,
+  ): Promise<void> {
     const scale = window.devicePixelRatio
     const current = session.viewport
-    if (current?.width !== width || current.height !== height)
-      session.tab.setViewport(width, height)
-    if (current?.scale !== scale) session.tab.setDeviceScaleFactor(scale)
+    if (current === null || current.width !== width || current.height !== height)
+      await session.tab.setViewport(width, height)
+    if (current === null || current.scale !== scale) await session.tab.setDeviceScaleFactor(scale)
     session.viewport = { width, height, scale }
   }
 
-  function renderStage(refreshPanels = true, deferSession: SessionState | null = null): boolean {
+  async function paintOnce(
+    refreshPanels: boolean,
+    deferSession: SessionState | null,
+  ): Promise<boolean> {
     if (!sessionA || !canvasEl || !overlayEl) return true
     const width = viewportWidth()
     const height = viewportHeight()
     const mode = stageMode()
     let deferredCommitted = true
-    applyViewport(sessionA, width, height)
-    if (sessionB) applyViewport(sessionB, width, height)
+    await applyViewport(sessionA, width, height)
+    if (sessionB) await applyViewport(sessionB, width, height)
 
-    const primaryResult = paintCanvas({
+    const primaryResult = await paintCanvas({
       session: sessionA,
       targetCanvas: canvasEl,
       targetOverlay: overlayEl,
@@ -334,7 +363,7 @@ export function DemoApp() {
 
     if (mode === "dual" && canvasBEl && overlayBEl) {
       reportRenderError(
-        paintCanvas({
+        await paintCanvas({
           session: sessionA,
           targetCanvas: canvasBEl,
           targetOverlay: overlayBEl,
@@ -346,9 +375,9 @@ export function DemoApp() {
           deferBlankFrame: deferSession === sessionA,
         }),
       )
-      sessionA.tab.setViewport(width, height)
+      await sessionA.tab.setViewport(width, height)
     } else if (mode === "split" && sessionB && canvasBEl && overlayBEl) {
-      const sec = paintCanvas({
+      const sec = await paintCanvas({
         session: sessionB,
         targetCanvas: canvasBEl,
         targetOverlay: overlayBEl,
@@ -363,40 +392,90 @@ export function DemoApp() {
       if (deferSession === sessionB) deferredCommitted = !sec.skipped
     }
 
-    bumpRevision()
-
     if (!refreshPanels) {
       redrawOverlays(null)
       return deferredCommitted
     }
 
+    bumpRevision()
     redrawOverlays(null)
-    refreshStorageView()
+    await refreshStorageView()
     return deferredCommitted
   }
 
-  function setActiveSlot(slot: SessionSlot): void {
+  async function renderStage(
+    refreshPanels = true,
+    deferSession: SessionState | null = null,
+  ): Promise<boolean> {
+    if (!sessionA || !canvasEl || !overlayEl) return true
+    if (painting) {
+      return new Promise<boolean>((resolve) => {
+        if (queuedPaint === null) {
+          queuedPaint = { refreshPanels, deferSession, waiters: [resolve] }
+        } else {
+          queuedPaint.refreshPanels = queuedPaint.refreshPanels || refreshPanels
+          queuedPaint.deferSession =
+            deferSession === null || queuedPaint.deferSession === null ? null : deferSession
+          queuedPaint.waiters.push(resolve)
+        }
+      })
+    }
+    painting = true
+    let currentRefreshPanels = refreshPanels
+    let currentDeferSession = deferSession
+    let waiters: Array<(value: boolean) => void> = []
+    let firstResult = true
+    let hasFirstResult = false
+    try {
+      for (;;) {
+        let result: boolean
+        try {
+          result = await paintOnce(currentRefreshPanels, currentDeferSession)
+        } catch (cause: unknown) {
+          result = false
+          note(`render failed: ${formatError(cause)}`, "error")
+        }
+        if (!hasFirstResult) {
+          firstResult = result
+          hasFirstResult = true
+        }
+        for (const resolve of waiters) resolve(result)
+        waiters = []
+        const next = queuedPaint
+        if (next === null) break
+        queuedPaint = null
+        currentRefreshPanels = next.refreshPanels
+        currentDeferSession = next.deferSession
+        waiters = next.waiters
+      }
+    } finally {
+      painting = false
+    }
+    return firstResult
+  }
+
+  async function setActiveSlot(slot: SessionSlot): Promise<void> {
     setActiveSlotSignal(slot)
     flush()
     pinHighlight = null
     redrawOverlays(null)
     const active = slot === "b" && sessionB !== null ? sessionB : sessionA
     if (!active) return
-    const currentUrl = safeRead(() => active.tab.url())
+    const currentUrl = await tabUrl(active.tab)
     setUrl(currentUrl)
-    syncHistoryButtons(active.tab)
-    refreshStorageView()
+    await syncHistoryButtons(active.tab)
+    void refreshStorageView()
   }
 
-  function openSession(
-    owner: TinyBrowser,
+  async function openSession(
+    owner: WorkerBrowser,
     seed: Pick<SessionState, "slot" | "label" | "lastSource">,
-  ): SessionState {
-    const context = owner.createUserContext()
+  ): Promise<SessionState> {
+    const context = await owner.createUserContext()
     const session: SessionState = {
       ...seed,
       context,
-      tab: context.createTab(),
+      tab: await context.createTab(),
       lastRgba: null,
       navigated: false,
       contentReady: false,
@@ -440,11 +519,15 @@ export function DemoApp() {
     })
   }
 
-  function contentReady(session: SessionState): boolean {
+  async function contentReady(session: SessionState): Promise<boolean> {
     if (session.contentReady) return true
-    if (!session.navigated || browser === null) return false
-    if (browser.bridge.inFlightFor(session.tab.owner()) > 0) return false
-    session.contentReady = documentHasContent(session.tab)
+    if (!session.navigated) return false
+    try {
+      if ((await session.tab.inFlightCount()) > 0) return false
+    } catch {
+      return false
+    }
+    session.contentReady = await documentHasContent(session.tab)
     return session.contentReady
   }
 
@@ -472,22 +555,34 @@ export function DemoApp() {
       settleAgain: false,
     }
     session.pump = entry
+    setPumpRunning(true)
     void entry.settled.then(() => {
       if (session.pump === entry) {
         session.pump = null
         if (entry.settleAgain && !controller.signal.aborted) settleSession(session)
       }
-      routeOpenedTabs(session)
+      setPumpRunning(
+        (sessionA !== null && sessionA.pump !== null) ||
+          (sessionB !== null && sessionB.pump !== null),
+      )
+      void routeOpenedTabs(session)
     })
     return done
   }
 
   // https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-top-level-traversable — the demo shows one viewport per session, so a tab the page opens loads in that viewport.
-  function routeOpenedTabs(session: SessionState): void {
-    for (const opened of session.tab.context.takeOpenedTabs()) {
-      if (session === getActiveSession() && openedTabClaim?.(opened) === true) continue
-      const url = safeRead(() => opened.tab.url())
-      opened.tab.dispose()
+  async function routeOpenedTabs(session: SessionState): Promise<void> {
+    const context = session.tab.context
+    if (context === null) return
+    for (const opened of await context.takeOpenedTabs()) {
+      if (
+        session === getActiveSession() &&
+        openedTabClaim !== null &&
+        (await openedTabClaim(opened))
+      )
+        continue
+      const url = await tabUrl(opened.tab)
+      await opened.tab.dispose()
       if (/^https?:\/\//i.test(url)) void navigateSession(session, url)
     }
   }
@@ -504,9 +599,18 @@ export function DemoApp() {
       session.navigated = false
       session.contentReady = false
     }
+    let painting = false
     const ticker = setInterval(() => {
-      if (signal.aborted || !contentReady(session)) return
-      renderStage(false, session)
+      if (signal.aborted || painting) return
+      painting = true
+      void (async (): Promise<void> => {
+        try {
+          if (signal.aborted || !(await contentReady(session))) return
+          await renderStage(false, session)
+        } finally {
+          painting = false
+        }
+      })()
     }, PROGRESSIVE_PAINT_INTERVAL_MS)
     let result: NavigationResult
     try {
@@ -515,20 +619,20 @@ export function DemoApp() {
       clearInterval(ticker)
     }
     if (session === getActiveSession()) setUrl(result.url)
-    syncHistoryButtons(session.tab)
+    await syncHistoryButtons(session.tab)
     switch (result.reason) {
       case "aborted":
         if (loopPaused()) {
-          renderStage()
+          await renderStage()
         }
         return false
       case "navigation-failed":
         note(`navigation-failed: ${result.error ?? "unknown"}`, "error")
-        renderStage()
+        await renderStage()
         return false
       case "step-cap":
         note(`stopped after ${result.idleSteps} idle steps (timer loop)`)
-        renderStage()
+        await renderStage()
         return true
       case "timeout":
       case "load":
@@ -536,7 +640,7 @@ export function DemoApp() {
       case "domcontentloaded":
       case "networkidle":
       case "quiet":
-        renderStage()
+        await renderStage()
         return true
       default: {
         const unhandled: never = result.reason
@@ -642,36 +746,45 @@ export function DemoApp() {
     }
   }
 
-  function dispatchInputTo(session: SessionState, event: InputEvent): void {
+  async function dispatchInputTo(session: SessionState, event: InputEvent): Promise<void> {
     try {
-      session.tab.dispatchInput(event)
+      await session.tab.dispatchInput(event)
     } catch (error: unknown) {
       note(`input error: ${formatError(error)}`, "error")
       return
     }
     if (loopPaused()) {
-      renderStage()
+      await renderStage()
       return
     }
     settleSession(session)
   }
 
-  function dispatchClickAt(session: SessionState, point: { x: number; y: number }): void {
+  async function dispatchClickAt(
+    session: SessionState,
+    point: { x: number; y: number },
+  ): Promise<void> {
     try {
-      session.tab.dispatchInput({ tag: "pointer-down", val: { x: point.x, y: point.y, button: 0 } })
-      session.tab.dispatchInput({ tag: "pointer-up", val: { x: point.x, y: point.y, button: 0 } })
+      await session.tab.dispatchInput({
+        tag: "pointer-down",
+        val: { x: point.x, y: point.y, button: 0 },
+      })
+      await session.tab.dispatchInput({
+        tag: "pointer-up",
+        val: { x: point.x, y: point.y, button: 0 },
+      })
     } catch (error: unknown) {
       note(`click error: ${formatError(error)}`, "error")
       return
     }
     if (loopPaused()) {
-      renderStage()
+      await renderStage()
       return
     }
     settleSession(session)
   }
 
-  function runEval(sourceOverride?: string, label?: string): void {
+  async function runEval(sourceOverride?: string, label?: string): Promise<void> {
     const active = getActiveSession()
     if (!active) return
     const source = (sourceOverride ?? evalSource()).trim()
@@ -679,11 +792,11 @@ export function DemoApp() {
     if (sourceOverride !== undefined) setEvalSource(sourceOverride)
     const started = performance.now()
     try {
-      const value = active.tab.evaluate(source)
+      const value = await active.tab.evaluate(source)
       const elapsed = (performance.now() - started).toFixed(1)
       const prefix = label ? `${label} (${elapsed}ms)` : `eval (${elapsed}ms)`
       appendConsole({ kind: "eval", level: "eval", text: `${prefix} → ${value}` })
-      renderStage()
+      await renderStage()
     } catch (error: unknown) {
       appendConsole({
         kind: "eval",
@@ -693,13 +806,13 @@ export function DemoApp() {
     }
   }
 
-  function runBoundedInfiniteLoopTest(): void {
+  async function runBoundedInfiniteLoopTest(): Promise<void> {
     const active = getActiveSession()
     if (!active) return
     const started = performance.now()
     setEvalSource("while (true) {}")
     try {
-      const value = active.tab.evaluate("while (true) {}", { timeoutMs: 200 })
+      const value = await active.tab.evaluate("while (true) {}", { timeoutMs: 200 })
       appendConsole({ kind: "eval", level: "eval", text: `evaluate returned: ${value}` })
     } catch (error: unknown) {
       const elapsed = Math.round(performance.now() - started)
@@ -718,24 +831,23 @@ export function DemoApp() {
     const results: Array<string> = []
     for (let index = 0; index < count; index += 1) {
       const t0 = performance.now()
-      const context = browser.createUserContext()
+      const context = await browser.createUserContext()
       const html = `<!doctype html><title>Tab ${index + 1}</title><body><p id="n">${index + 1}</p></body><script>document.getElementById("n").textContent = "tab-" + (${index + 1} * 10);</script>`
-      const tab = context.createTab()
+      const tab = await context.createTab()
       await tab.setContent(html, `https://tab-${index + 1}.example/`, { waitUntil: "load" })
-      const value = tab.evaluate('document.getElementById("n").textContent')
-      results.push(
-        `tab[${index}] ${tab.title()} -> ${value} (${(performance.now() - t0).toFixed(1)}ms)`,
-      )
-      context.dispose()
+      const value = await tab.evaluate('document.getElementById("n").textContent')
+      const title = await tab.title()
+      results.push(`tab[${index}] ${title} -> ${value} (${(performance.now() - t0).toFixed(1)}ms)`)
+      await context.dispose()
     }
     const totalMs = (performance.now() - started).toFixed(1)
     note(`spawned ${count} independent QuickJS-ng + Blitz contexts in ${totalMs}ms`)
     for (const line of results) note(line)
   }
 
-  function ensureSessionB(): void {
+  async function ensureSessionB(): Promise<void> {
     if (!browser || sessionB !== null || sessionA === null) return
-    sessionB = openSession(browser, {
+    sessionB = await openSession(browser, {
       slot: "b",
       label: "Profile B",
       lastSource: sessionA.lastSource,
@@ -744,7 +856,7 @@ export function DemoApp() {
 
   function selectTab(tab: DemoTab): void {
     setActiveTab(tab)
-    if (tab === "storage") refreshStorageView()
+    if (tab === "storage") void refreshStorageView()
   }
 
   function viewportHeightFor(width: number): number {
@@ -761,7 +873,7 @@ export function DemoApp() {
     if (viewportFrame !== null) return
     viewportFrame = requestAnimationFrame(() => {
       viewportFrame = null
-      renderStage()
+      void renderStage()
     })
   }
 
@@ -787,26 +899,24 @@ export function DemoApp() {
   function scrollViewport(deltaY: number): void {
     const active = getActiveSession()
     if (!active) return
-    dispatchInputTo(active, {
+    void dispatchInputTo(active, {
       tag: "wheel",
       val: { x: viewportWidth() / 2, y: viewportHeight() / 2, deltaX: 0, deltaY },
     })
   }
 
-  function stepOnce(): void {
+  async function stepOnce(): Promise<void> {
     const active = getActiveSession()
     if (!active) return
     const started = performance.now()
-    const stepped = active.tab.step()
+    const stepped = await active.tab.step()
     const nextDelay = stepped.delayMs
-    const events = stepped.events
     const elapsed = (performance.now() - started).toFixed(1)
-    const eventTags =
-      events.length > 0 ? events.map((event) => event.event.tag).join(", ") : "(no events)"
+    const eventTags = stepped.eventTags.length > 0 ? stepped.eventTags.join(", ") : "(no events)"
     const nextText = nextDelay === null ? "idle" : `next timer in ${String(nextDelay)}ms`
     note(`stepped 1 tick (${elapsed}ms) · ${nextText} · events: ${eventTags}`)
-    syncHistoryButtons(active.tab)
-    renderStage()
+    await syncHistoryButtons(active.tab)
+    await renderStage()
   }
 
   function toggleLoopPaused(): void {
@@ -836,45 +946,49 @@ export function DemoApp() {
     if (!next && sessionA !== null) sessionA.lastRgba = null
   }
 
-  function applyUserAgent(preset: UserAgentPreset): void {
+  async function applyUserAgent(preset: UserAgentPreset): Promise<void> {
     const active = getActiveSession()
     if (!active) return
-    active.tab.setUserAgentOverride(preset)
+    await active.tab.setUserAgentOverride(preset)
     setUaPreset(preset)
     if (active.lastSource.kind === "url") {
-      void openUrlInActive(active.lastSource.url)
+      await openUrlInActive(active.lastSource.url)
     } else {
-      renderStage()
+      await renderStage()
     }
   }
 
-  function injectCookie(): void {
+  async function injectCookie(): Promise<void> {
     const active = getActiveSession()
     if (!active) return
-    const currentUrl = safeRead(() => active.tab.url())
+    const currentUrl = await tabUrl(active.tab)
     const targetUrl =
       currentUrl.startsWith("http://") || currentUrl.startsWith("https://")
         ? currentUrl
         : `${window.location.origin}/`
     const token = Math.random().toString(36).slice(2, 8)
-    active.context.setCookie(targetUrl, `lab_secret=${token}; Path=/; HttpOnly`)
-    refreshStorageView()
+    await active.context.setCookie(targetUrl, `lab_secret=${token}; Path=/; HttpOnly`)
+    await refreshStorageView()
   }
 
-  function clearStorage(): void {
+  async function clearStorage(): Promise<void> {
     const active = getActiveSession()
     if (!active) return
-    const currentUrl = safeRead(() => active.tab.url())
-    active.context.deleteCookies()
-    active.context.clearLocalStorage(currentUrl)
-    active.tab.raw.clearSessionStorage(currentUrl)
-    refreshStorageView()
+    const currentUrl = await tabUrl(active.tab)
+    await active.context.deleteCookies()
+    await active.context.clearLocalStorage(currentUrl)
+    await active.tab.clearSessionStorage(currentUrl)
+    await refreshStorageView()
   }
 
-  function readLiveDom(): void {
+  async function readLiveDom(): Promise<void> {
     const active = getActiveSession()
     if (!active) return
-    setSourceHtml(safeRead(() => active.tab.evaluate("document.documentElement.outerHTML")))
+    try {
+      setSourceHtml(await active.tab.evaluate("document.documentElement.outerHTML"))
+    } catch (error: unknown) {
+      setSourceHtml(`<error: ${formatError(error)}>`)
+    }
   }
 
   function mountEditorHtml(): void {
@@ -889,7 +1003,10 @@ export function DemoApp() {
     return slot === "b" && stageMode() === "split" ? sessionB : sessionA
   }
 
-  function pickHitAt(session: SessionState, point: { x: number; y: number }): InspectHit | null {
+  function pickHitAt(
+    session: SessionState,
+    point: { x: number; y: number },
+  ): Promise<InspectHit | null> {
     return inspectElementAt((source) => session.tab.evaluate(source), point.x, point.y)
   }
 
@@ -901,15 +1018,20 @@ export function DemoApp() {
           const point = canvasPoint(event.currentTarget, event)
           if (!session || !point) return
           setPickHover(point)
-          pickPreviewHit = pickHitAt(session, point)
-          redrawOverlays(null)
+          void pickHitAt(session, point).then((hit) => {
+            if (!picking()) return
+            pickPreviewHit = hit
+            redrawOverlays(null)
+          })
           return
         }
         if (!inspectEnabled() || slot !== "a" || !sessionA) return
         const point = canvasPoint(event.currentTarget, event)
         if (!point) return
-        const hit = inspectElementAt((src) => sessionA?.tab.evaluate(src) ?? "", point.x, point.y)
-        redrawOverlays(hit)
+        const sessionARef = sessionA
+        void inspectElementAt((src) => sessionARef.tab.evaluate(src), point.x, point.y).then(
+          (hit) => redrawOverlays(hit),
+        )
       },
       onPointerLeave: () => {
         if (picking() && isPickTarget(slot)) {
@@ -937,22 +1059,20 @@ export function DemoApp() {
           return
         }
 
-        if (stageMode() === "split") setActiveSlot(slot)
+        if (stageMode() === "split") void setActiveSlot(slot)
         event.currentTarget.focus()
 
         if (inspectEnabled() && slot === "a") {
-          pinnedInspect = inspectElementAt(
-            (src) => targetSession.tab.evaluate(src),
-            point.x,
-            point.y,
+          void inspectElementAt((src) => targetSession.tab.evaluate(src), point.x, point.y).then(
+            (hit) => {
+              pinnedInspect = hit
+              redrawOverlays(null)
+            },
           )
-          redrawOverlays(null)
-          if (pinnedInspect) {
-          }
           return
         }
 
-        dispatchInputTo(targetSession, {
+        void dispatchInputTo(targetSession, {
           tag: "pointer-down",
           val: { x: point.x, y: point.y, button: event.button },
         })
@@ -968,7 +1088,7 @@ export function DemoApp() {
         if (!targetSession) return
         const point = canvasPoint(event.currentTarget, event)
         if (!point) return
-        dispatchInputTo(targetSession, {
+        void dispatchInputTo(targetSession, {
           tag: "pointer-up",
           val: { x: point.x, y: point.y, button: event.button },
         })
@@ -979,7 +1099,7 @@ export function DemoApp() {
         const mapped = WEBDRIVER_KEYS[event.key] ?? (event.key.length === 1 ? event.key : null)
         if (mapped === null) return
         event.preventDefault()
-        dispatchInputTo(targetSession, {
+        void dispatchInputTo(targetSession, {
           tag: "key-down",
           val: {
             key: mapped,
@@ -993,7 +1113,7 @@ export function DemoApp() {
         const mapped = WEBDRIVER_KEYS[event.key] ?? (event.key.length === 1 ? event.key : null)
         if (mapped === null) return
         event.preventDefault()
-        dispatchInputTo(targetSession, {
+        void dispatchInputTo(targetSession, {
           tag: "key-up",
           val: {
             key: mapped,
@@ -1007,7 +1127,7 @@ export function DemoApp() {
         const point = canvasPoint(event.currentTarget, event)
         if (!point) return
         event.preventDefault()
-        dispatchInputTo(targetSession, {
+        void dispatchInputTo(targetSession, {
           tag: "wheel",
           val: { x: point.x, y: point.y, deltaX: 0, deltaY: event.deltaY },
         })
@@ -1018,7 +1138,7 @@ export function DemoApp() {
   async function ensureLivePage(): Promise<void> {
     const active = getActiveSession()
     if (active === null) return
-    const current = safeRead(() => active.tab.url())
+    const current = await tabUrl(active.tab)
     if (!isLabFixtureUrl(current)) return
     await openUrlInActive(LIVE_PAGE_URL)
   }
@@ -1033,28 +1153,28 @@ export function DemoApp() {
     switch (id) {
       case "browse":
         setStageMode("single")
-        setActiveSlot("a")
+        await setActiveSlot("a")
         await ensureLivePage()
         break
       case "iframe":
         setStageMode("single")
-        setActiveSlot("a")
+        await setActiveSlot("a")
         flush()
         fitViewportToStack()
         await openUrlInActive(NOT_AN_IFRAME_URL)
         break
       case "ax-tree":
         setStageMode("single")
-        setActiveSlot("a")
+        await setActiveSlot("a")
         break
       case "html":
         setStageMode("single")
-        setActiveSlot("a")
+        await setActiveSlot("a")
         await openFixtureInActive("https://demo.tinybrowser.invalid/", interactiveAppHtml)
         break
       case "profiles": {
         setStageMode("split")
-        ensureSessionB()
+        await ensureSessionB()
         const target = `${window.location.origin}/api/demo/hello.txt`
         const a = sessionA
         if (a) await mountSession(a, target, fetchPresetHtml)
@@ -1064,15 +1184,15 @@ export function DemoApp() {
       }
       case "viewports":
         setStageMode("dual")
-        setActiveSlot("a")
+        await setActiveSlot("a")
         break
       case "screenshot":
         setStageMode("single")
-        setActiveSlot("a")
+        await setActiveSlot("a")
         break
       case "web-extension":
         setStageMode("single")
-        setActiveSlot("a")
+        await setActiveSlot("a")
         break
       default: {
         const unhandled: never = id
@@ -1081,7 +1201,7 @@ export function DemoApp() {
     }
     flush()
     fitViewportToStack()
-    renderStage()
+    await renderStage()
   }
 
   async function boot(): Promise<void> {
@@ -1092,7 +1212,7 @@ export function DemoApp() {
       )
       browser = started
       setBrowserRuntime(runtime)
-      sessionA = openSession(started, {
+      sessionA = await openSession(started, {
         slot: "a",
         label: "Profile A",
         lastSource: { kind: "url", url: LIVE_PAGE_URL },
@@ -1154,7 +1274,7 @@ export function DemoApp() {
               }))
         redrawOverlays(null)
       }),
-    repaint: () => untrack(() => void renderStage()),
+    repaint: () => untrack(() => renderStage().then(() => undefined)),
     settle: () =>
       untrack(() => {
         const active = getActiveSession()
@@ -1168,7 +1288,7 @@ export function DemoApp() {
     clickAt: (x, y) =>
       untrack(() => {
         const active = getActiveSession()
-        if (active) dispatchClickAt(active, { x, y })
+        if (active) void dispatchClickAt(active, { x, y })
       }),
     picking: () => picking(),
     setPicking: (on) => setPickingState(on),
@@ -1360,7 +1480,12 @@ export function DemoApp() {
           <Show when={lab() === "html"}>
             <div class="lab-body">
               <div class="lab-body-head">
-                <button class="demo-action" type="button" disabled={!ready()} onClick={readLiveDom}>
+                <button
+                  class="demo-action"
+                  type="button"
+                  disabled={!ready()}
+                  onClick={() => void readLiveDom()}
+                >
                   Read live DOM
                 </button>
                 <button
@@ -1398,7 +1523,7 @@ export function DemoApp() {
                   class="demo-action"
                   type="button"
                   disabled={!ready()}
-                  onClick={refreshStorageView}
+                  onClick={() => void refreshStorageView()}
                 >
                   Refresh storage
                 </button>
@@ -1436,7 +1561,10 @@ export function DemoApp() {
 
           <div class="devtools-body">
             <div class="devtools-panel" role="tabpanel" hidden={activeTabSignal() !== "elements"}>
-              <ElementsPanel ctx={ctx} active={() => activeTabSignal() === "elements"} />
+              <ElementsPanel
+                ctx={ctx}
+                active={() => activeTabSignal() === "elements" && !pumpRunning()}
+              />
             </div>
 
             <div

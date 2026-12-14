@@ -1,34 +1,9 @@
-import type {
-  UserContext,
-  BrowserTab,
-  FetchHeader,
-  FetchOutcome,
-  HopSettledInfo,
-} from "@tinybrowser/wasm"
 import { drawPaintDiffOverlay } from "./overlays"
 import { canvasScale, setCanvasScale } from "./scale"
+import type { WorkerRenderOptions, WorkerTab, WorkerUserContext } from "./worker/client"
+import type { WireHopRecord } from "./worker/protocol"
 
-export interface HopRecord {
-  id: number
-  owner: number
-  method: string
-  url: string
-  requestHeaders: Array<FetchHeader>
-  outcome: FetchOutcome
-  durationMs: number
-}
-
-export function hopRecord(info: HopSettledInfo): HopRecord {
-  return {
-    id: Number(info.request.id),
-    owner: Number(info.request.owner),
-    method: info.request.method,
-    url: info.request.url,
-    requestHeaders: info.request.headers,
-    outcome: info.outcome,
-    durationMs: Math.round(info.durationMs),
-  }
-}
+export type HopRecord = WireHopRecord
 
 export type StageMode = "single" | "dual" | "split"
 export type SessionSlot = "a" | "b"
@@ -37,8 +12,8 @@ export type UserAgentPreset = "tinybrowser" | "chrome"
 export interface SessionState {
   slot: SessionSlot
   label: string
-  context: UserContext
-  tab: BrowserTab
+  context: WorkerUserContext
+  tab: WorkerTab
   lastRgba: Uint8Array | null
   lastSource: { kind: "url"; url: string } | { kind: "html"; url: string; html: string }
   navigated: boolean
@@ -122,7 +97,7 @@ export function formatHopSummary(entry: HopEntry): string {
   const rec = entry.record
   const outcomeText =
     rec.outcome.tag === "ok"
-      ? `${rec.outcome.val.status} (${rec.outcome.val.body.byteLength} B)`
+      ? `${rec.outcome.val.status} (${rec.outcome.val.bodyByteLength} B)`
       : `ERR ${rec.outcome.val}`
   const tags: Array<string> = []
   if (rec.requestHeaders.some((h) => h.name.toLowerCase() === "cookie")) tags.push("Cookie")
@@ -154,7 +129,7 @@ export function clearOverlayCanvas(target: HTMLCanvasElement): void {
   if (ctx) ctx.clearRect(0, 0, target.width, target.height)
 }
 
-export function paintCanvas(options: {
+export async function paintCanvas(options: {
   session: SessionState
   targetCanvas: HTMLCanvasElement
   targetOverlay: HTMLCanvasElement
@@ -164,7 +139,7 @@ export function paintCanvas(options: {
   paintDiffEnabled: boolean
   onClearDiff: () => void
   deferBlankFrame?: boolean
-}): { diffTimer?: ReturnType<typeof setTimeout>; skipped: boolean; error?: string } {
+}): Promise<{ diffTimer?: ReturnType<typeof setTimeout>; skipped: boolean; error?: string }> {
   const {
     session,
     targetCanvas,
@@ -179,8 +154,10 @@ export function paintCanvas(options: {
   const ctx = targetCanvas.getContext("2d")
   if (!ctx) return { skipped: false }
   try {
-    const frame = session.tab.raw.render(width, height)
-    if (deferBlankFrame === true && isBlankFrame(frame.rgba)) {
+    const renderOptions: WorkerRenderOptions = { scale: window.devicePixelRatio }
+    if (deferBlankFrame !== undefined) renderOptions.deferBlankFrame = deferBlankFrame
+    const frame = await session.tab.render(width, height, renderOptions)
+    if (frame.skipped) {
       return { skipped: true }
     }
     targetCanvas.width = frame.width
@@ -214,16 +191,6 @@ export function paintCanvas(options: {
   } catch (error: unknown) {
     return { skipped: false, error: `render failed: ${formatError(error)}` }
   }
-}
-
-function isBlankFrame(rgba: Uint8Array): boolean {
-  const stride = 4 * 97
-  for (let i = 0; i < rgba.length; i += stride) {
-    if (!(rgba[i] >= 250 && rgba[i + 1] >= 250 && rgba[i + 2] >= 250 && rgba[i + 3] >= 250)) {
-      return false
-    }
-  }
-  return true
 }
 
 export function canvasPoint(

@@ -1,5 +1,14 @@
-import { For, Show, createEffect, createMemo, createSignal, onFlush, onSettled } from "solid-js"
-import type { NodeState, DomRect } from "@tinybrowser/wasm"
+import {
+  For,
+  Show,
+  createEffect,
+  createMemo,
+  createSignal,
+  onCleanup,
+  onFlush,
+  onSettled,
+} from "solid-js"
+import type { NodeHandle, NodeState, DomRect } from "@tinybrowser/wasm"
 import { ChevronRight, RotateCw, SquareMousePointer } from "lucide-static"
 import type { DemoContext } from "./context"
 import {
@@ -59,6 +68,10 @@ export function ElementsPanel(props: { ctx: DemoContext; active?: () => boolean 
   let documentGeneration: bigint | null = null
   let lastHover = { x: Number.NaN, y: Number.NaN }
   let lastCommitSeq: number | null = null
+  let refreshSeq = 0
+  let detailsSeq = 0
+  let highlightSeq = 0
+  let pickBusy = false
 
   const isReady = createMemo(() => props.ctx.ready())
   const pickerActive = createMemo(() => props.ctx.picking())
@@ -87,36 +100,50 @@ export function ElementsPanel(props: { ctx: DemoContext; active?: () => boolean 
     }
   }
 
-  function boxFor(node: SnapshotNode): DomRect | null {
+  async function boxFor(
+    node: SnapshotNode,
+    currentArg?: DomSnapshot | null,
+  ): Promise<DomRect | null> {
     const tab = props.ctx.tab()
-    const current = snapshot()
+    const current = currentArg ?? snapshot()
     if (tab === null || current === null) return null
     try {
-      const own = tab.nodeBox(node.handle)
+      const own = await tab.nodeBox(node.handle)
       if (own !== null && own.width > 0 && own.height > 0) return own
-      const pending = [...(current.childIndices[node.index] ?? [])]
+      let pending = [...(current.childIndices[node.index] ?? [])]
       let found: DomRect | null = null
       let visited = 0
       while (pending.length > 0 && visited < 64) {
-        const index = pending.pop()
-        if (index === undefined) break
-        visited += 1
-        const child = current.nodes[index]
-        if (child === undefined) continue
-        const rect = tab.nodeBox(child.handle)
-        if (rect !== null && rect.width > 0 && rect.height > 0) {
-          if (found === null) {
-            found = { ...rect }
-          } else {
-            const left = Math.min(found.x, rect.x)
-            const top = Math.min(found.y, rect.y)
-            const right = Math.max(found.x + found.width, rect.x + rect.width)
-            const bottom = Math.max(found.y + found.height, rect.y + rect.height)
-            found = { x: left, y: top, width: right - left, height: bottom - top }
-          }
-        } else {
-          pending.push(...(current.childIndices[index] ?? []))
+        const batchIndices: Array<number> = []
+        const batchHandles: Array<NodeHandle> = []
+        for (const index of pending) {
+          if (visited + batchIndices.length >= 64) break
+          const child = current.nodes[index]
+          if (child === undefined) continue
+          batchIndices.push(index)
+          batchHandles.push(child.handle)
         }
+        if (batchHandles.length === 0) break
+        visited += batchHandles.length
+        const rects = await tab.nodeBoxes(batchHandles)
+        const nextPending: Array<number> = []
+        for (const [offset, index] of batchIndices.entries()) {
+          const rect = rects[offset]
+          if (rect !== null && rect !== undefined && rect.width > 0 && rect.height > 0) {
+            if (found === null) {
+              found = { ...rect }
+            } else {
+              const left = Math.min(found.x, rect.x)
+              const top = Math.min(found.y, rect.y)
+              const right = Math.max(found.x + found.width, rect.x + rect.width)
+              const bottom = Math.max(found.y + found.height, rect.y + rect.height)
+              found = { x: left, y: top, width: right - left, height: bottom - top }
+            }
+          } else {
+            nextPending.push(...(current.childIndices[index] ?? []))
+          }
+        }
+        pending = nextPending
       }
       return found
     } catch {
@@ -124,8 +151,10 @@ export function ElementsPanel(props: { ctx: DemoContext; active?: () => boolean 
     }
   }
 
-  function highlightNode(node: SnapshotNode): void {
-    const rect = boxFor(node)
+  async function highlightNode(node: SnapshotNode): Promise<void> {
+    const seq = ++highlightSeq
+    const rect = await boxFor(node)
+    if (seq !== highlightSeq) return
     if (rect === null) {
       highlight(null)
       return
@@ -134,20 +163,26 @@ export function ElementsPanel(props: { ctx: DemoContext; active?: () => boolean 
   }
 
   function clearHighlight(): void {
+    highlightSeq += 1
     highlight(null)
   }
 
-  function loadDetails(current: DomSnapshot, key: string): NodeDetails | null {
+  async function loadDetails(current: DomSnapshot, key: string): Promise<NodeDetails | null> {
+    const seq = ++detailsSeq
     const node = current.byKey.get(key)
     const tab = props.ctx.tab()
     if (node === undefined || tab === null) return null
     const selector = selectorFor(current, node)
     try {
-      const state = tab.nodeState(node.handle)
-      const box = boxFor(node)
-      const styles = parseStyleRows(tab.evaluate(styleExpression(selector)))
+      const state = await tab.nodeState(node.handle)
+      if (seq !== detailsSeq) return null
+      const box = await boxFor(node, current)
+      if (seq !== detailsSeq) return null
+      const styles = parseStyleRows(await tab.evaluate(styleExpression(selector)))
+      if (seq !== detailsSeq) return null
       return { key, node, selector, state, box, styles, error: null }
     } catch (cause) {
+      if (seq !== detailsSeq) return null
       return {
         key,
         node,
@@ -177,7 +212,8 @@ export function ElementsPanel(props: { ctx: DemoContext; active?: () => boolean 
     return next
   }
 
-  function refreshNow(): DomSnapshot | null {
+  async function refreshNow(): Promise<DomSnapshot | null> {
+    const seq = ++refreshSeq
     if (!props.ctx.ready()) {
       hasSnapshot = false
       setSnapshot(null)
@@ -192,9 +228,9 @@ export function ElementsPanel(props: { ctx: DemoContext; active?: () => boolean 
       return null
     }
     try {
-      const raw = parseSnapshot(tab.evaluate(snapshotExpression(MAX_ELEMENTS)))
-      const handles = tab.querySelectorAll("*")
-      const next = buildSnapshot(raw, handles)
+      const captured = await tab.snapshotElements(snapshotExpression(MAX_ELEMENTS))
+      if (seq !== refreshSeq) return null
+      const next = buildSnapshot(parseSnapshot(captured.raw), captured.handles)
       const first = !hasSnapshot
       const generation = next.nodes[0]?.handle.documentGeneration ?? null
       const documentChanged =
@@ -217,6 +253,7 @@ export function ElementsPanel(props: { ctx: DemoContext; active?: () => boolean 
       }
       return next
     } catch (cause) {
+      if (seq !== refreshSeq) return null
       hasSnapshot = false
       setError(describeError(cause))
       return null
@@ -227,12 +264,20 @@ export function ElementsPanel(props: { ctx: DemoContext; active?: () => boolean 
     return props.active === undefined || props.active()
   }
 
+  function clearRefreshTimer(): void {
+    if (refreshTimer !== null) {
+      clearTimeout(refreshTimer)
+      refreshTimer = null
+    }
+  }
+
   function scheduleRefresh(delay: number): void {
-    if (refreshTimer !== null) clearTimeout(refreshTimer)
+    clearRefreshTimer()
+    if (!isActive()) return
     refreshTimer = setTimeout(() => {
       refreshTimer = null
       if (!isActive()) return
-      refreshNow()
+      void refreshNow()
     }, delay)
   }
 
@@ -296,11 +341,11 @@ export function ElementsPanel(props: { ctx: DemoContext; active?: () => boolean 
     setNotice("")
   }
 
-  function handlePickCommit(x: number, y: number): void {
+  async function handlePickCommit(x: number, y: number): Promise<void> {
     const tab = props.ctx.tab()
     if (tab === null) return
     try {
-      const handle = tab.hitTest(x, y)
+      const handle = await tab.hitTest(x, y)
       if (handle === null) {
         setNotice("No element at that point.")
         return
@@ -308,7 +353,7 @@ export function ElementsPanel(props: { ctx: DemoContext; active?: () => boolean 
       let current = snapshot()
       let node = current?.byHandle.get(nodeHandleKey(handle))
       if (node === undefined) {
-        current = refreshNow()
+        current = await refreshNow()
         node = current?.byHandle.get(nodeHandleKey(handle))
       }
       if (node === undefined) {
@@ -321,26 +366,26 @@ export function ElementsPanel(props: { ctx: DemoContext; active?: () => boolean 
     }
   }
 
-  function handlePickHover(x: number, y: number): void {
+  async function handlePickHover(x: number, y: number): Promise<void> {
     const tab = props.ctx.tab()
     if (tab === null) return
     try {
-      const handle = tab.hitTest(x, y)
+      const handle = await tab.hitTest(x, y)
       if (handle === null) {
         clearHighlight()
         return
       }
       const node = snapshot()?.byHandle.get(nodeHandleKey(handle))
       if (node !== undefined) {
-        highlightNode(node)
+        await highlightNode(node)
         return
       }
-      const rect = tab.nodeBox(handle)
+      const rect = await tab.nodeBox(handle)
       if (rect === null) {
         clearHighlight()
         return
       }
-      const tag = tab.nodeState(handle).tagName.toLowerCase()
+      const tag = (await tab.nodeState(handle)).tagName.toLowerCase()
       highlight(rect, `${tag} ${Math.round(rect.width)}×${Math.round(rect.height)}`)
     } catch {
       clearHighlight()
@@ -353,11 +398,15 @@ export function ElementsPanel(props: { ctx: DemoContext; active?: () => boolean 
     const commit = ctx.pickCommit()
     if (lastCommitSeq === null) {
       lastCommitSeq = commit?.seq ?? 0
-    } else if (commit !== null && commit.seq !== lastCommitSeq) {
+    } else if (commit !== null && commit.seq !== lastCommitSeq && !pickBusy) {
       lastCommitSeq = commit.seq
       wasPicking = false
-      handlePickCommit(commit.x, commit.y)
-      clearHighlight()
+      pickBusy = true
+      void handlePickCommit(commit.x, commit.y)
+        .then(() => clearHighlight())
+        .finally(() => {
+          pickBusy = false
+        })
       return
     }
     if (!ctx.ready() || !ctx.picking()) {
@@ -370,9 +419,12 @@ export function ElementsPanel(props: { ctx: DemoContext; active?: () => boolean 
     }
     wasPicking = true
     const hover = ctx.pickHover()
-    if (hover !== null && (hover.x !== lastHover.x || hover.y !== lastHover.y)) {
+    if (!pickBusy && hover !== null && (hover.x !== lastHover.x || hover.y !== lastHover.y)) {
       lastHover = hover
-      handlePickHover(hover.x, hover.y)
+      pickBusy = true
+      void handlePickHover(hover.x, hover.y).finally(() => {
+        pickBusy = false
+      })
     }
   }
 
@@ -380,13 +432,11 @@ export function ElementsPanel(props: { ctx: DemoContext; active?: () => boolean 
     const current = details()
     const tab = props.ctx.tab()
     if (current === null || tab === null) return
-    try {
-      tab.scrollIntoView(current.node.handle)
-      props.ctx.repaint()
-      scheduleRefresh(120)
-    } catch (cause) {
-      setNotice(describeError(cause))
-    }
+    void tab
+      .scrollIntoView(current.node.handle)
+      .then(() => props.ctx.repaint())
+      .then(() => scheduleRefresh(120))
+      .catch((cause: unknown) => setNotice(describeError(cause)))
   }
 
   function clickSelected(): void {
@@ -494,7 +544,8 @@ export function ElementsPanel(props: { ctx: DemoContext; active?: () => boolean 
   createEffect(
     () => isActive(),
     (active, previous) => {
-      if (active && previous === false) scheduleRefresh(0)
+      if (!active) clearRefreshTimer()
+      else if (previous === false) scheduleRefresh(0)
     },
   )
 
@@ -506,20 +557,34 @@ export function ElementsPanel(props: { ctx: DemoContext; active?: () => boolean 
     },
     (target) => {
       if (target === null) {
+        detailsSeq += 1
         queueMicrotask(() => setDetails(null))
         return
       }
       queueMicrotask(() => {
-        if (snapshot() !== target.current || selectedKey() !== target.key) return
-        setDetails(loadDetails(target.current, target.key))
+        void (async (): Promise<void> => {
+          if (snapshot() !== target.current || selectedKey() !== target.key) return
+          const loaded = await loadDetails(target.current, target.key)
+          if (loaded === null) return
+          if (snapshot() !== target.current || selectedKey() !== target.key) return
+          setDetails(loaded)
+        })()
       })
     },
   )
 
+  onCleanup(() => {
+    refreshSeq += 1
+    detailsSeq += 1
+    clearRefreshTimer()
+  })
+
   onSettled(() => {
     pickFrame = requestAnimationFrame(pickLoop)
     return () => {
-      if (refreshTimer !== null) clearTimeout(refreshTimer)
+      refreshSeq += 1
+      detailsSeq += 1
+      clearRefreshTimer()
       cancelAnimationFrame(pickFrame)
       clearHighlight()
     }
@@ -607,7 +672,7 @@ export function ElementsPanel(props: { ctx: DemoContext; active?: () => boolean 
                     onDblClick={() => {
                       if (hasChildren()) toggleExpanded(node().key)
                     }}
-                    onMouseEnter={() => highlightNode(node())}
+                    onMouseEnter={() => void highlightNode(node())}
                   >
                     <span
                       class="el-twisty"
