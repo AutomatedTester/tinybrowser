@@ -764,10 +764,9 @@ impl DialTask {
             .tab_id
             .and_then(|tab_id| self.tabs.frame_url(tab_id, FrameId::MAIN))
             .and_then(|url| Url::parse(&url).ok());
+        // https://fetch.spec.whatwg.org/#fetch-controller-abort — poll the dial first so a request aborted as it starts still begins and reports its abort
         tokio::select! {
             biased;
-            _ = self.kill.changed() => Err(renderer::DialFailure::Cancelled),
-            _ = self.cancel.changed() => Err(renderer::DialFailure::Cancelled),
             result = Box::pin(self.network.dial_request(
                 &self.request,
                 &self.initiator,
@@ -776,6 +775,8 @@ impl DialTask {
                 self.redirect.as_ref(),
                 top_frame.as_ref(),
             )) => result,
+            _ = self.kill.changed() => Err(renderer::DialFailure::Cancelled),
+            _ = self.cancel.changed() => Err(renderer::DialFailure::Cancelled),
         }
     }
 
