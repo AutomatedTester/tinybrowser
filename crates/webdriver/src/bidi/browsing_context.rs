@@ -5,7 +5,8 @@ use std::time::Duration;
 
 use browser::{
     EmulationUpdate, FrameId, FrameInfo, GotoOutcome, RemoteValue, ScreenshotClip,
-    ScreenshotFormat, ScreenshotRequest, TabError, TabEvent, TabHandle, TabId, UserContextId,
+    ScreenshotFormat, ScreenshotRequest, TabError, TabEvent, TabHandle, TabId, UnloadCheck,
+    UserContextId,
 };
 use serde_json::{Map, Value, json};
 
@@ -103,7 +104,12 @@ pub(crate) async fn close(state: &Arc<BidiState>, params: &Value) -> BidiResult 
         ));
     }
     // https://html.spec.whatwg.org/multipage/document-sequences.html#close-a-top-level-traversable
-    if prompt_unload && !tab.prompt_to_unload(FrameId::MAIN).await.unwrap_or(true) {
+    if prompt_unload
+        && matches!(
+            tab.prompt_to_unload(FrameId::MAIN).await,
+            Ok(UnloadCheck::Canceled)
+        )
+    {
         return Ok(json!({}));
     }
     state
@@ -264,21 +270,15 @@ pub(crate) async fn navigate(state: &Arc<BidiState>, params: &Value) -> BidiResu
                 })
         } else {
             // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
-            if !tab.prompt_to_unload(frame).await.unwrap_or(true) {
-                return Err((
-                    BidiError::unknown_error(TabError::NavigationCanceled.to_string()),
-                    false,
-                ));
-            }
-            let script = format!("window.location.href = {}", json!(resolved.as_str()));
-            tab.execute_script(browser::ExecuteScriptOptions {
-                frame,
-                source: browser::ScriptSource::BrowserStrict(&script),
-                timeout: Some(Duration::from_secs(30)),
-            })
-            .await
-            .map(|_| false)
-            .map_err(|err| (BidiError::unknown_error(err.to_string()), false))
+            tab.navigate_frame(frame, resolved.as_str())
+                .await
+                .map(|()| false)
+                .map_err(|err| match err {
+                    TabError::NavigationCanceled => {
+                        (BidiError::unknown_error(err.to_string()), true)
+                    }
+                    other => (BidiError::unknown_error(other.to_string()), false),
+                })
         }
     }
     .await;
@@ -436,20 +436,9 @@ pub(crate) async fn reload(state: &Arc<BidiState>, params: &Value) -> BidiResult
                 .await
                 .map_err(|err| BidiError::unknown_error(err.to_string()))
         } else {
-            // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
-            if !tab.prompt_to_unload(frame).await.unwrap_or(true) {
-                return Err(BidiError::unknown_error(
-                    TabError::NavigationCanceled.to_string(),
-                ));
-            }
-            tab.execute_script(browser::ExecuteScriptOptions {
-                frame,
-                source: browser::ScriptSource::BrowserStrict("window.location.reload()"),
-                timeout: Some(Duration::from_secs(30)),
-            })
-            .await
-            .map(|_| ())
-            .map_err(|err| BidiError::unknown_error(err.to_string()))
+            tab.reload_frame(frame)
+                .await
+                .map_err(|err| BidiError::unknown_error(err.to_string()))
         }
     }
     .await;

@@ -35,7 +35,9 @@ use ::extensions::{
     ScriptingApiCall, StructuredValue, StyleOrigin, UserScriptInjection, UserScriptsApiCall, World,
     user_script_world_name,
 };
-use renderer::{FrameId, Mount, RendererEvent, StorageChange, StorageKey, StorageKind, TabError};
+use renderer::{
+    FrameId, Mount, RendererEvent, StorageChange, StorageKey, StorageKind, TabError, UnloadCheck,
+};
 use rt::JoinHandle;
 use rt::timeout;
 use tokio::sync::{oneshot, watch};
@@ -808,7 +810,9 @@ impl DialTask {
                 ),
             };
             rt::spawn(async move {
-                let _result = handle.goto_from(next.as_str(), navigation).await;
+                let _result = handle
+                    .continue_cross_site_redirect(next.as_str(), navigation)
+                    .await;
             });
         }
         Err(renderer::DialFailure::Cancelled)
@@ -1546,17 +1550,25 @@ fn spawn_window_close(
         if target != caller && tabs.opener(target) != Some(caller) {
             return;
         }
+        let Ok(tab) = browser.tab(target) else {
+            return;
+        };
         let script_closable = tabs.is_script_created(target)
-            || match browser.tab(target) {
-                Ok(tab) => matches!(
-                    tab.history().await,
-                    Ok(history) if history.entries().len() == 1
-                ),
-                Err(_) => false,
-            };
-        if script_closable {
-            let _result = browser.close_tab(target).await;
+            || matches!(
+                tab.history().await,
+                Ok(history) if history.entries().len() == 1
+            );
+        if !script_closable {
+            return;
         }
+        // https://html.spec.whatwg.org/multipage/document-sequences.html#close-a-top-level-traversable
+        if matches!(
+            tab.prompt_to_unload(FrameId::MAIN).await,
+            Ok(UnloadCheck::Canceled)
+        ) {
+            return;
+        }
+        let _result = browser.close_tab(target).await;
     });
 }
 

@@ -1744,6 +1744,13 @@ pub struct NavigationSource {
     pub user_activated: bool,
 }
 
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UnloadCheck {
+    Continue,
+    Canceled,
+}
+
 // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#simple-dialogs
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PromptKind {

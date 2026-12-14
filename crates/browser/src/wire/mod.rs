@@ -114,6 +114,11 @@ pub enum Command {
     PromptToUnload {
         frame: FrameId,
     },
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
+    NavigateFrame {
+        frame: FrameId,
+        url: String,
+    },
     AddInitScript {
         id: u64,
         source: Box<renderer::ScriptSource>,
@@ -188,6 +193,8 @@ pub enum Reply {
     ContentSize(Result<(f32, f32), TabError>),
     DocumentState(Result<renderer::DocumentLoadState, TabError>),
     ScheduleState(Result<renderer::ScheduleState, TabError>),
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
+    UnloadCheck(Result<renderer::protocol::UnloadCheck, TabError>),
     Dom(Result<Box<renderer::DomReply>, TabError>),
 }
 

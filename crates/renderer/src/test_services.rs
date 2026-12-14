@@ -149,6 +149,9 @@ pub(crate) struct NullServices {
     held_scripts: Option<Arc<HeldScripts>>,
     clock: rt::Clock,
     service_worker_events: Mutex<Vec<ServiceWorkerHostEvent>>,
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
+    before_unload_outcome: Mutex<Option<crate::protocol::PromptOutcome>>,
+    before_unload_prompts: Mutex<Vec<FrameId>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -195,6 +198,22 @@ impl NullServices {
 
     pub(crate) fn service_worker_events(&self) -> Vec<ServiceWorkerHostEvent> {
         self.service_worker_events
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
+    pub(crate) fn answering_before_unload(outcome: crate::protocol::PromptOutcome) -> Self {
+        Self {
+            before_unload_outcome: Mutex::new(Some(outcome)),
+            ..Self::default()
+        }
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
+    pub(crate) fn before_unload_prompts(&self) -> Vec<FrameId> {
+        self.before_unload_prompts
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
@@ -441,6 +460,21 @@ impl BrowsingContextHost for NullServices {
         message: &str,
         default_value: Option<&str>,
     ) -> crate::protocol::PromptOutcome {
+        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
+        if kind == crate::protocol::PromptKind::BeforeUnload {
+            self.before_unload_prompts
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(frame);
+            if let Some(outcome) = self
+                .before_unload_outcome
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+            {
+                return outcome;
+            }
+        }
         crate::protocol::NoBrowsingContextHost.user_prompt(frame, kind, message, default_value)
     }
 
