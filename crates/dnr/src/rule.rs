@@ -393,6 +393,18 @@ impl Rule {
                 DomainType::FirstParty | DomainType::ThirdParty => {}
             }
         }
+        if !self.tab_matches(input.tab_id) {
+            return false;
+        }
+        if !self.initiator_matches(input.initiator_host) {
+            return false;
+        }
+        if !self.request_domains_match(input) {
+            return false;
+        }
+        if !self.top_domains_match(input.top_host) {
+            return false;
+        }
         let url_matches = match &self.filter {
             Filter::All => true,
             Filter::Pattern { filter, .. } => filter.matches(input),
@@ -405,18 +417,6 @@ impl Rule {
             }
         };
         if !url_matches {
-            return false;
-        }
-        if !self.initiator_matches(input.initiator_host) {
-            return false;
-        }
-        if !self.request_domains_match(input) {
-            return false;
-        }
-        if !self.top_domains_match(input.top_host) {
-            return false;
-        }
-        if !self.tab_matches(input.tab_id) {
             return false;
         }
         self.response_headers_match(input.response_headers)

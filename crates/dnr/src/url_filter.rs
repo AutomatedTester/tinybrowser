@@ -16,6 +16,7 @@ pub(crate) enum Anchor {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct UrlFilter {
     pattern: Vec<u8>,
+    subpatterns: Vec<Range<usize>>,
     case_sensitive: bool,
     anchor_left: Anchor,
     anchor_right: Anchor,
@@ -65,8 +66,10 @@ impl UrlFilter {
             return Err(UrlFilterError::SubdomainAnchorFollowedByWildcard);
         }
         let required_ngrams = required_ngrams(&pattern);
+        let subpatterns = subpattern_ranges(&pattern);
         Ok(Self {
             pattern,
+            subpatterns,
             case_sensitive,
             anchor_left,
             anchor_right,
@@ -104,6 +107,7 @@ impl UrlFilter {
             spec.as_bytes(),
             input.host_start..input.host_end,
             &self.pattern,
+            &self.subpatterns,
             anchor_left,
             anchor_right,
         )
@@ -114,31 +118,47 @@ fn is_at_right_anchor(bytes: &[u8], index: usize) -> bool {
     bytes.get(index) == Some(&b'|') && index > 0 && index + 1 == bytes.len()
 }
 
+fn subpattern_ranges(pattern: &[u8]) -> Vec<Range<usize>> {
+    let mut ranges = Vec::new();
+    let mut start = 0;
+    for (index, byte) in pattern.iter().enumerate() {
+        if *byte == b'*' {
+            if start < index {
+                ranges.push(start..index);
+            }
+            start = index + 1;
+        }
+    }
+    if start < pattern.len() {
+        ranges.push(start..pattern.len());
+    }
+    ranges
+}
+
 // https://source.chromium.org/chromium/chromium/src/+/main:components/url_pattern_index/url_pattern.cc;l=227
 fn is_case_sensitive_match(
     spec: &[u8],
     host: Range<usize>,
     pattern: &[u8],
+    subpatterns: &[Range<usize>],
     anchor_left: Anchor,
     anchor_right: Anchor,
 ) -> bool {
-    let subpatterns: Vec<&[u8]> = pattern
-        .split(|byte| *byte == b'*')
-        .filter(|subpattern| !subpattern.is_empty())
-        .collect();
     if subpatterns.is_empty() {
         return anchor_left == Anchor::None || anchor_right == Anchor::None;
     }
     if subpatterns.len() == 1 {
+        let only = &subpatterns[0];
         return does_text_match_last_subpattern(
             anchor_left,
             anchor_right,
             spec,
             host,
-            subpatterns[0],
+            &pattern[only.start..only.end],
         );
     }
-    let first = subpatterns[0];
+    let first_range = &subpatterns[0];
+    let first = &pattern[first_range.start..first_range.end];
     let mut from = 0;
     let mut first_remaining = 1;
     match anchor_left {
@@ -159,8 +179,10 @@ fn is_case_sensitive_match(
         }
         Anchor::None => first_remaining = 0,
     }
-    let last = subpatterns[subpatterns.len() - 1];
-    for subpattern in &subpatterns[first_remaining..subpatterns.len() - 1] {
+    let last_range = &subpatterns[subpatterns.len() - 1];
+    let last = &pattern[last_range.start..last_range.end];
+    for range in &subpatterns[first_remaining..subpatterns.len() - 1] {
+        let subpattern = &pattern[range.start..range.end];
         let Some(position) = find_subpattern(&spec[from..], subpattern) else {
             return false;
         };

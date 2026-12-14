@@ -489,12 +489,27 @@ impl<'js> document_type_generated::DocumentType<'js> for JsNode {
 impl<'js> parent_node_generated::ParentNode<'js> for JsNode {
     // https://dom.spec.whatwg.org/#dom-parentnode-children
     fn get_children(&self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
-        live_collection(
+        let world_rc = world(ctx)?;
+        if let Some(saved) = world_rc
+            .borrow()
+            .same_object(self.handle.get().0, SameObject::Children)
+            && let Some(value) = deref_weak(ctx, saved)?
+        {
+            return Ok(value);
+        }
+        let value = live_collection(
             ctx,
             self.handle.get().0,
             CollectionKind::ElementChildren,
             Some("HTMLCollection"),
-        )
+        )?;
+        let weak = make_weak(ctx, value.clone())?;
+        world_rc.borrow_mut().intern_same_object(
+            self.handle.get().0,
+            SameObject::Children,
+            Persistent::save(ctx, weak),
+        );
+        Ok(value)
     }
 
     // https://dom.spec.whatwg.org/#dom-parentnode-firstelementchild

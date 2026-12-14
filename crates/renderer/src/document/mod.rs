@@ -508,35 +508,39 @@ const NOSCRIPT_HIDDEN_CSS: &str = "@namespace html url(http://www.w3.org/1999/xh
 // https://html.spec.whatwg.org/multipage/links.html#link-type-stylesheet
 #[derive(Default)]
 struct SubresourceBytes {
-    entries: HashMap<SubresourceKey, Vec<u8>>,
-    order: VecDeque<SubresourceKey>,
+    entries: HashMap<SubresourceKey, (blitz_traits::net::Bytes, u64)>,
+    order: VecDeque<(SubresourceKey, u64)>,
     total: usize,
+    next_sequence: u64,
 }
 
 impl SubresourceBytes {
-    fn get(&self, key: &SubresourceKey) -> Option<&[u8]> {
-        self.entries.get(key).map(Vec::as_slice)
+    fn get(&self, key: &SubresourceKey) -> Option<blitz_traits::net::Bytes> {
+        self.entries.get(key).map(|(bytes, _)| bytes.clone())
     }
 
-    fn insert(&mut self, key: SubresourceKey, value: Vec<u8>) {
+    fn insert(&mut self, key: SubresourceKey, value: blitz_traits::net::Bytes) {
         if value.len() > SUBRESOURCE_ENTRY_MAX {
             return;
         }
-        if let Some(previous) = self.entries.remove(&key) {
+        if let Some((previous, _)) = self.entries.remove(&key) {
             self.total = self.total.saturating_sub(previous.len());
-            self.order.retain(|entry| entry != &key);
         }
         while self.total + value.len() > SUBRESOURCE_CACHE_CAPACITY {
-            let Some(oldest) = self.order.pop_front() else {
+            let Some((oldest_key, oldest_sequence)) = self.order.pop_front() else {
                 break;
             };
-            if let Some(evicted) = self.entries.remove(&oldest) {
+            if matches!(self.entries.get(&oldest_key), Some((_, sequence)) if *sequence == oldest_sequence)
+                && let Some((evicted, _)) = self.entries.remove(&oldest_key)
+            {
                 self.total = self.total.saturating_sub(evicted.len());
             }
         }
         self.total += value.len();
-        self.order.push_back(key.clone());
-        self.entries.insert(key, value);
+        let sequence = self.next_sequence;
+        self.next_sequence = self.next_sequence.wrapping_add(1);
+        self.order.push_back((key.clone(), sequence));
+        self.entries.insert(key, (value, sequence));
     }
 
     fn clear(&mut self) {
@@ -597,6 +601,7 @@ pub(crate) struct Document {
     // https://drafts.csswg.org/cssom-view/#dom-window-innerwidth
     layout_epoch: u64,
     parent_layout_epoch: u64,
+    synced_frame_viewport: Option<Viewport>,
     shared: SharedHandle,
     url: Url,
     tasks: crate::task_queue::TaskQueue<Task>,
@@ -619,8 +624,11 @@ pub(crate) struct Document {
     linked_sheets: HashMap<crate::dom::tree::NodeId, String>,
     // https://html.spec.whatwg.org/multipage/links.html#link-type-modulepreload
     modulepreload_links: HashMap<crate::dom::tree::NodeId, String>,
+    modulepreload_candidates: HashSet<crate::dom::tree::NodeId>,
+    modulepreload_pending_roots: Vec<crate::dom::tree::NodeId>,
     stylesheet_generation: u64,
     modulepreload_generation: u64,
+    modulepreload_mutation_generation: u64,
     // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#process-the-iframe-attributes
     initial_blank: bool,
     // https://html.spec.whatwg.org/multipage/parsing.html#delay-the-load-event
@@ -637,7 +645,7 @@ pub(crate) struct Document {
     loading_stopped: bool,
     refresh: RefreshState,
     event_seq: Rc<std::cell::Cell<u64>>,
-    events: Vec<(u64, RendererEvent)>,
+    events: VecDeque<(u64, RendererEvent)>,
     events_dropped: usize,
     js: Option<crate::js::JsRealm>,
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-createIsolatedWorld
@@ -938,6 +946,7 @@ impl Document {
             viewport: crate::engine::DEFAULT_VIEWPORT,
             layout_epoch: 0,
             parent_layout_epoch: u64::MAX,
+            synced_frame_viewport: None,
             shared: runtime.shared.clone(),
             url: about_blank(),
             tasks,
@@ -951,8 +960,11 @@ impl Document {
             connected_images: HashSet::new(),
             linked_sheets: HashMap::new(),
             modulepreload_links: HashMap::new(),
+            modulepreload_candidates: HashSet::new(),
+            modulepreload_pending_roots: Vec::new(),
             stylesheet_generation: 0,
             modulepreload_generation: 0,
+            modulepreload_mutation_generation: 0,
             initial_blank: true,
             pending_frame_loads: HashMap::new(),
             frame_traversals: Vec::new(),
@@ -963,7 +975,7 @@ impl Document {
             loading_stopped: false,
             refresh: RefreshState::default(),
             event_seq: Rc::clone(&runtime.event_seq),
-            events: Vec::new(),
+            events: VecDeque::new(),
             events_dropped: 0,
             js: None,
             isolated_js: HashMap::new(),
@@ -1198,6 +1210,11 @@ impl Document {
         self.world.borrow_mut().mark_proxy_sets_replayed();
     }
 
+    #[must_use]
+    pub(crate) fn has_new_frames(&self) -> bool {
+        !self.new_frames.borrow().is_empty()
+    }
+
     pub(crate) fn take_new_frames(&mut self) -> Vec<CreatedFrame> {
         std::mem::take(&mut *self.new_frames.borrow_mut())
     }
@@ -1282,6 +1299,8 @@ impl Document {
             if added.is_empty() && removed.is_empty() {
                 return Vec::new();
             }
+            self.modulepreload_pending_roots
+                .extend(added.iter().copied());
             let ::dom::documents::BlitzDocument { base, side } = &mut parsed.document;
             for root in &removed {
                 let mut stack = vec![root.node];
@@ -2427,7 +2446,7 @@ impl Document {
             self.events.clear();
             return Err(EventOverflow { dropped });
         }
-        Ok(std::mem::take(&mut self.events))
+        Ok(std::mem::take(&mut self.events).into_iter().collect())
     }
 
     pub(crate) fn mount(&mut self, mount: &Mount) {
@@ -3145,7 +3164,10 @@ impl Document {
         self.image_load_delays.clear();
         self.connected_images.clear();
         self.modulepreload_links.clear();
+        self.modulepreload_candidates.clear();
+        self.modulepreload_pending_roots.clear();
         self.modulepreload_generation = 0;
+        self.modulepreload_mutation_generation = 0;
         if let Some(mut parsed) = self.world.borrow().main_document_mut() {
             parsed.document.invalidate_tree_tracking();
         }
@@ -3878,7 +3900,7 @@ impl Document {
                     if mode == crate::js::ParserScriptMode::Deferred && !launched {
                         let world = self.world.borrow();
                         let mut doc = world.doc_mut();
-                        doc.state.deferred_parser_scripts.push(id);
+                        doc.state.deferred_parser_scripts.push_back(id);
                         doc.state
                             .classic_script_results
                             .insert(id, crate::js::world::ClassicScriptResult::Pending);
@@ -3894,7 +3916,7 @@ impl Document {
                         .doc_mut()
                         .state
                         .deferred_parser_scripts
-                        .push(id);
+                        .push_back(id);
                     // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element
                     self.prepare_deferred_module(id, &source);
                 }
@@ -4455,15 +4477,6 @@ impl Document {
         // https://fetch.spec.whatwg.org/#concept-request-response-tainting
         // https://html.spec.whatwg.org/multipage/canvas.html#the-image-argument
         let origin_clean = cors_clean || !outcome.crossed_origin;
-        if succeeded
-            && let Some(body) = body
-            && !destination.is_some_and(crate::csp::Destination::is_image)
-        {
-            self.subresource_bytes.insert(
-                (request.key.url.clone(), request.key.crossorigin),
-                body.to_vec(),
-            );
-        }
         // https://w3c.github.io/webappsec-referrer-policy/#integration-with-css
         if destination == Some(crate::csp::Destination::StyleSheet)
             && !blocked
@@ -4496,9 +4509,16 @@ impl Document {
             return;
         }
         self.blitz_response_pending = true;
+        let shared = blitz_traits::net::Bytes::from(body.unwrap_or_default().to_vec());
+        if !destination.is_some_and(crate::csp::Destination::is_image) {
+            self.subresource_bytes.insert(
+                (request.key.url.clone(), request.key.crossorigin),
+                shared.clone(),
+            );
+        }
         request.handler.response(
             outcome.final_url.to_string(),
-            blitz_traits::net::Bytes::from(body.unwrap_or_default().to_vec()),
+            shared,
             blitz_traits::net::ResponseInfo { origin_clean },
         );
     }
@@ -4654,12 +4674,14 @@ impl Document {
         self.layout_epoch = self.layout_epoch.wrapping_add(1);
     }
 
-    pub(crate) fn frame_viewport_epoch(&self) -> u64 {
-        self.parent_layout_epoch
+    #[must_use]
+    pub(crate) fn frame_viewport_matches(&self, epoch: u64) -> bool {
+        self.parent_layout_epoch == epoch && self.synced_frame_viewport == Some(self.viewport)
     }
 
-    pub(crate) fn set_frame_viewport_epoch(&mut self, epoch: u64) {
+    pub(crate) fn set_frame_viewport(&mut self, epoch: u64, viewport: Viewport) {
         self.parent_layout_epoch = epoch;
+        self.synced_frame_viewport = Some(viewport);
     }
 
     #[cfg(test)]
@@ -4670,6 +4692,20 @@ impl Document {
     #[cfg(test)]
     pub(crate) fn reset_blitz_resolve_passes(&mut self) {
         self.blitz_resolve_passes = 0;
+    }
+
+    fn layout_work_pending(&self) -> bool {
+        self.blitz_response_pending
+            || !self.blitz_fetch_rx.is_empty()
+            || self
+                .world
+                .borrow()
+                .with_main_document(|parsed| {
+                    parsed.document.base.has_changes() || parsed.document.base.is_animating()
+                })
+                .unwrap_or(false)
+            || self.scroll_animation_active()
+            || self.css_animation_active()
     }
 
     // https://html.spec.whatwg.org/multipage/images.html#updating-the-image-data
@@ -4689,50 +4725,77 @@ impl Document {
 
     // https://html.spec.whatwg.org/multipage/links.html#link-type-modulepreload
     pub(super) fn note_modulepreloads(&mut self) {
-        let (generation, arrivals) = {
+        let (document, generation, mutation_generation, tree_changed, arrivals, candidates) = {
             let world = self.world.borrow();
             let Some(parsed) = world.main_document() else {
                 return;
             };
             let base = &parsed.document.base;
             let generation = parsed.document.tree_generation();
-            if generation == self.modulepreload_generation {
+            let mutation_generation = parsed.document.side.mutation_generation;
+            let tree_changed = generation != self.modulepreload_generation;
+            if !tree_changed && mutation_generation == self.modulepreload_mutation_generation {
                 return;
             }
             let document = parsed.id;
-            let root = base.root_node().id;
-            let mut stack = vec![root];
             let mut arrivals = Vec::new();
-            while let Some(id) = stack.pop() {
-                let Some(node) = base.get_node(id) else {
-                    continue;
-                };
-                stack.extend(node.children.iter().rev().copied());
-                if !crate::dom::tree::is_html_element(base, id, "link")
-                    || !crate::dom::tree::is_connected(base, id)
-                {
-                    continue;
+            let mut candidates = Vec::new();
+            let mut visited: HashSet<blitz_dom::NodeId> = HashSet::new();
+            if tree_changed {
+                let mut stack: Vec<blitz_dom::NodeId> = Vec::new();
+                if parsed.document.side.tree_roots_initialized {
+                    stack.extend(
+                        self.modulepreload_pending_roots
+                            .iter()
+                            .filter(|root| root.document == document)
+                            .map(|root| root.node),
+                    );
+                    stack.extend(parsed.document.side.added_roots.iter().copied());
+                } else {
+                    stack.push(base.root_node().id);
                 }
-                let rel = crate::dom::tree::attr(base, id, "rel").unwrap_or("");
-                if !rel
-                    .split_ascii_whitespace()
-                    .any(|token| token.eq_ignore_ascii_case("modulepreload"))
-                {
-                    continue;
+                while let Some(id) = stack.pop() {
+                    if !visited.insert(id) {
+                        continue;
+                    }
+                    let Some(node) = base.get_node(id) else {
+                        continue;
+                    };
+                    stack.extend(node.children.iter().rev().copied());
+                    if crate::dom::tree::is_html_element(base, id, "link") {
+                        candidates.push(crate::dom::tree::NodeId { document, node: id });
+                    }
+                    if let Some(found) = modulepreload_arrival(base, id, document) {
+                        arrivals.push(found);
+                    }
                 }
-                let Some(url) = crate::dom::tree::attr(base, id, "href")
-                    .and_then(|href| base.resolve_url(href))
-                else {
-                    continue;
-                };
-                arrivals.push((
-                    crate::dom::tree::NodeId { document, node: id },
-                    url.to_string(),
-                ));
             }
-            (generation, arrivals)
+            for candidate in &self.modulepreload_candidates {
+                if candidate.document != document || visited.contains(&candidate.node) {
+                    continue;
+                }
+                if let Some(found) = modulepreload_arrival(base, candidate.node, document) {
+                    arrivals.push(found);
+                }
+            }
+            (
+                document,
+                generation,
+                mutation_generation,
+                tree_changed,
+                arrivals,
+                candidates,
+            )
         };
         self.modulepreload_generation = generation;
+        self.modulepreload_mutation_generation = mutation_generation;
+        if tree_changed {
+            self.modulepreload_pending_roots
+                .retain(|root| root.document != document);
+        }
+        self.modulepreload_candidates
+            .retain(|candidate| candidate.document == document);
+        self.modulepreload_candidates.extend(candidates);
         for (element, href) in arrivals {
             if self.modulepreload_links.get(&element) == Some(&href) {
                 continue;
@@ -4908,7 +4971,7 @@ impl Document {
                 .doc()
                 .state
                 .deferred_parser_scripts
-                .first()
+                .front()
                 .copied()
             else {
                 return true;
@@ -4994,7 +5057,7 @@ impl Document {
         {
             let world = self.world.borrow();
             let mut doc = world.doc_mut();
-            doc.state.deferred_parser_scripts.remove(0);
+            doc.state.deferred_parser_scripts.pop_front();
             doc.state.classic_script_results.remove(&element);
         }
         if let Some((source, filename)) = result {
@@ -5051,7 +5114,7 @@ impl Document {
             .doc_mut()
             .state
             .deferred_parser_scripts
-            .remove(0);
+            .pop_front();
     }
 
     // https://html.spec.whatwg.org/multipage/scripting.html#list-of-scripts-that-will-execute-in-order-as-soon-as-possible
@@ -5063,7 +5126,7 @@ impl Document {
                 .doc()
                 .state
                 .in_order_scripts
-                .first()
+                .front()
                 .copied()
             else {
                 return;
@@ -5084,7 +5147,7 @@ impl Document {
             {
                 let world = self.world.borrow();
                 let mut doc = world.doc_mut();
-                doc.state.in_order_scripts.remove(0);
+                doc.state.in_order_scripts.pop_front();
                 doc.state.classic_script_results.remove(&element);
             }
             if let Some((source, filename)) = result {
@@ -5392,16 +5455,22 @@ impl Document {
 
     // https://html.spec.whatwg.org/multipage/parsing.html#the-end
     fn check_load_inner(&mut self, check: LoadCheck) -> bool {
-        self.pump_blitz_messages();
-        match check {
-            // https://html.spec.whatwg.org/multipage/images.html#update-the-image-data
-            LoadCheck::AfterDocumentClose => self.settle_blitz_layout(),
-            LoadCheck::EndOfTask => {
-                self.blitz_shell.take_redraw();
-                self.drain_image_settlements();
+        if check == LoadCheck::AfterDocumentClose && self.load_fired && !self.layout_work_pending()
+        {
+            self.note_linked_stylesheets();
+            self.drain_image_settlements();
+        } else {
+            self.pump_blitz_messages();
+            match check {
+                // https://html.spec.whatwg.org/multipage/images.html#update-the-image-data
+                LoadCheck::AfterDocumentClose => self.settle_blitz_layout(),
+                LoadCheck::EndOfTask => {
+                    self.blitz_shell.take_redraw();
+                    self.drain_image_settlements();
+                }
             }
+            self.drain_blitz_fetches();
         }
-        self.drain_blitz_fetches();
         if !self.world.borrow().doc().parser_active {
             self.tasks.append(&mut self.deferred_image_events);
             self.tasks.append(&mut self.csp.pending_events);
@@ -5501,13 +5570,9 @@ impl Document {
                 && let Some(cached) = self
                     .subresource_bytes
                     .get(&(incoming.url.clone(), incoming.crossorigin))
-                    .map(<[u8]>::to_vec)
             {
                 self.blitz_response_pending = true;
-                handler.bytes(
-                    incoming.url.to_string(),
-                    blitz_traits::net::Bytes::from(cached),
-                );
+                handler.bytes(incoming.url.to_string(), cached);
                 continue;
             }
             let request = BlitzRequest {
@@ -5759,6 +5824,11 @@ impl Document {
         self.pending_frame_loads.keys().copied().collect()
     }
 
+    #[must_use]
+    pub(crate) fn pending_frame_load_count(&self) -> usize {
+        self.pending_frame_loads.len()
+    }
+
     pub(crate) fn finish_frame_load(&mut self, container: crate::dom::tree::NodeId) -> bool {
         if self.pending_frame_loads.remove(&container).is_none() {
             return false;
@@ -5795,16 +5865,39 @@ impl Document {
         }
         let seq = self.event_seq.get();
         self.event_seq.set(seq.wrapping_add(1));
-        self.events.push((seq, event));
+        self.events.push_back((seq, event));
     }
 }
 
-fn evict_oldest_diagnostic(events: &mut Vec<(u64, RendererEvent)>) -> bool {
+fn modulepreload_arrival(
+    base: &blitz_dom::BaseDocument,
+    id: blitz_dom::NodeId,
+    document: u32,
+) -> Option<(crate::dom::tree::NodeId, String)> {
+    if !crate::dom::tree::is_html_element(base, id, "link")
+        || !crate::dom::tree::is_connected(base, id)
+    {
+        return None;
+    }
+    let rel = crate::dom::tree::attr(base, id, "rel").unwrap_or("");
+    if !rel
+        .split_ascii_whitespace()
+        .any(|token| token.eq_ignore_ascii_case("modulepreload"))
+    {
+        return None;
+    }
+    let url = crate::dom::tree::attr(base, id, "href").and_then(|href| base.resolve_url(href))?;
+    Some((
+        crate::dom::tree::NodeId { document, node: id },
+        url.to_string(),
+    ))
+}
+
+fn evict_oldest_diagnostic(events: &mut VecDeque<(u64, RendererEvent)>) -> bool {
     let Some(index) = events.iter().position(|(_, event)| event.is_diagnostic()) else {
         return false;
     };
-    events.remove(index);
-    true
+    events.remove(index).is_some()
 }
 
 fn html_needs_realm(parsed: &crate::Parsed) -> bool {
@@ -6123,7 +6216,7 @@ mod tests {
 
     #[test]
     fn a_diagnostic_event_is_evicted_instead_of_tripping_overflow() {
-        let mut events = vec![
+        let mut events = std::collections::VecDeque::from([
             (0, RendererEvent::Browser(BrowserEvent::Load)),
             (
                 1,
@@ -6135,7 +6228,7 @@ mod tests {
                     stack: Vec::new(),
                 }),
             ),
-        ];
+        ]);
         assert!(super::evict_oldest_diagnostic(&mut events));
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].1, RendererEvent::Browser(BrowserEvent::Load));
@@ -6143,13 +6236,13 @@ mod tests {
 
     #[test]
     fn a_state_event_is_never_evicted() {
-        let mut events = vec![(
+        let mut events = std::collections::VecDeque::from([(
             0,
             RendererEvent::Browser(BrowserEvent::Navigated {
                 url: "https://example.test/".into(),
                 outgoing_name: None,
             }),
-        )];
+        )]);
         assert!(!super::evict_oldest_diagnostic(&mut events));
         assert_eq!(events.len(), 1);
     }

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use rquickjs::{Function, Object, Persistent};
 
@@ -18,6 +18,7 @@ pub(crate) struct MutationObservers {
     next_id: u64,
     next_registration: u64,
     pending: Vec<u64>,
+    pending_ids: HashSet<u64>,
     pub(crate) scheduled: bool,
 }
 
@@ -108,6 +109,8 @@ impl MutationObservers {
         self.drain(documents);
         self.observers.retain(|_, observer| observer.owner != owner);
         self.pending.retain(|id| self.observers.contains_key(id));
+        self.pending_ids
+            .retain(|id| self.observers.contains_key(id));
         self.refresh_recording(documents);
     }
 
@@ -135,6 +138,9 @@ impl MutationObservers {
         }
         let mut mutations = Vec::new();
         for parsed in documents.values_mut() {
+            if parsed.document.side.journal.is_empty() {
+                continue;
+            }
             let id = parsed.id;
             mutations.extend(
                 std::mem::take(&mut parsed.document.side.journal)
@@ -142,19 +148,19 @@ impl MutationObservers {
                     .map(|(position, entry)| (position, id, entry)),
             );
         }
+        if mutations.is_empty() {
+            return (0, false);
+        }
         mutations.sort_unstable_by_key(|(position, _, _)| *position);
         let queued = mutations.len();
         let mut observed = false;
+        let mut interested: Vec<(usize, u64, u64, RecordData)> = Vec::new();
         for (_, document, entry) in mutations {
             if let Some(parsed) = documents.get(document) {
-                let mut interested: Vec<_> = self
-                    .observers
-                    .iter()
-                    .filter_map(|(&id, observer)| {
-                        match_observation(&parsed.document.base, document, observer, &entry)
-                            .map(|(depth, order, record)| (depth, order, id, record))
-                    })
-                    .collect();
+                interested.extend(self.observers.iter().filter_map(|(&id, observer)| {
+                    match_observation(&parsed.document.base, document, observer, &entry)
+                        .map(|(depth, order, record)| (depth, order, id, record))
+                }));
                 if interested.is_empty() && !observed {
                     observed = self.observers.values().any(|observer| {
                         observes_region(&parsed.document.base, document, observer, &entry)
@@ -162,11 +168,11 @@ impl MutationObservers {
                 }
                 // https://dom.spec.whatwg.org/#queue-a-mutation-record — notifies interested observers in ancestor/registration order per DOM rather than Chromium's creation-priority sort
                 interested.sort_by_key(|(depth, order, _, _)| (*depth, *order));
-                for (_, _, id, record) in interested {
+                for (_, _, id, record) in interested.drain(..) {
                     if let Some(observer) = self.observers.get_mut(&id) {
                         observer.queue.push(record);
                     }
-                    if !self.pending.contains(&id) {
+                    if self.pending_ids.insert(id) {
                         self.pending.push(id);
                     }
                 }
@@ -250,6 +256,7 @@ impl MutationObservers {
         for observer in self.observers.values_mut() {
             observer.transient.clear();
         }
+        self.pending_ids.clear();
         std::mem::take(&mut self.pending)
     }
 

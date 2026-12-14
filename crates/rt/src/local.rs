@@ -20,6 +20,7 @@ struct Executor {
 
 struct Task {
     future: Pin<Box<dyn Future<Output = ()>>>,
+    waker: Waker,
     queued: Arc<AtomicBool>,
     abort: Arc<AtomicBool>,
 }
@@ -313,6 +314,11 @@ where
         }),
     });
     let queued = Arc::new(AtomicBool::new(false));
+    let waker = Waker::from(Arc::new(TaskWaker {
+        executor: Arc::downgrade(&executor),
+        id,
+        queued: Arc::clone(&queued),
+    }));
     let completion = Arc::clone(&slot);
     let future: Pin<Box<dyn Future<Output = ()>>> = Box::pin(async move {
         let output = future.await;
@@ -323,6 +329,7 @@ where
             id,
             Task {
                 future,
+                waker,
                 queued: Arc::clone(&queued),
                 abort: Arc::clone(&slot.abort),
             },
@@ -435,9 +442,9 @@ pub fn next_deadline() -> Option<Instant> {
 }
 
 fn poll_ready(executor: &Arc<Mutex<Executor>>) -> bool {
-    let ids: Vec<u64> = lock(executor).ready.drain(..).collect();
+    let mut ids = std::mem::take(&mut lock(executor).ready);
     let mut polled = false;
-    for id in ids {
+    while let Some(id) = ids.pop_front() {
         let task = TASKS.with(|tasks| tasks.borrow_mut().remove(&id));
         let Some(mut task) = task else {
             let mut state = lock(executor);
@@ -451,12 +458,7 @@ fn poll_ready(executor: &Arc<Mutex<Executor>>) -> bool {
             continue;
         }
         polled = true;
-        let waker = Waker::from(Arc::new(TaskWaker {
-            executor: Arc::downgrade(executor),
-            id,
-            queued: Arc::clone(&task.queued),
-        }));
-        let mut context = Context::from_waker(&waker);
+        let mut context = Context::from_waker(&task.waker);
         lock(executor).polling.insert(id);
         let pending = task.future.as_mut().poll(&mut context).is_pending();
         let woken = {
@@ -494,8 +496,11 @@ fn fire_timers(executor: &Arc<Mutex<Executor>>) -> bool {
 }
 
 fn pop_due_timer(executor: &Arc<Mutex<Executor>>) -> Option<Timer> {
-    let now = Instant::now();
     let mut state = lock(executor);
+    if state.timers.is_empty() {
+        return None;
+    }
+    let now = Instant::now();
     match state.timers.peek() {
         Some(Reverse(timer)) if timer.deadline <= now => {
             state.timers.pop().map(|Reverse(timer)| timer)

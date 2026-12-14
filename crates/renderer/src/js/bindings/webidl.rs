@@ -35,7 +35,10 @@ pub(crate) fn to_boolean<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<bool
         return Ok(number != 0.0 && !number.is_nan());
     }
     if let Some(string) = value.as_string() {
-        return Ok(!string.to_string().is_ok_and(|string| string.is_empty()));
+        return Ok(!string
+            .clone()
+            .to_cstring()
+            .is_ok_and(|text| text.is_empty()));
     }
     let world_rc = world(ctx)?;
     if let Some(boolean) = world_rc.borrow().pristine_boolean.clone() {
@@ -253,10 +256,11 @@ pub(crate) fn selector_matching_elements(selectors: &str) -> Cow<'_, str> {
 }
 
 fn contains_ascii_ignore_case(haystack: &str, needle: &[u8]) -> bool {
-    haystack
-        .as_bytes()
-        .windows(needle.len())
-        .any(|window| window.eq_ignore_ascii_case(needle))
+    let haystack = haystack.as_bytes();
+    haystack.len() >= needle.len()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle))
 }
 
 fn skip_selector_literal(selectors: &str, index: usize) -> Option<usize> {

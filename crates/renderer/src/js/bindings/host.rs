@@ -570,14 +570,48 @@ pub(crate) fn reflect_string<'js>(
     name: &str,
 ) -> Result<rquickjs::String<'js>> {
     let world = super::world(ctx)?;
-    let value = world
-        .borrow()
+    let world = world.borrow();
+    let parsed = world.document(element);
+    let value = parsed
+        .as_ref()
+        .and_then(|parsed| crate::dom::tree::attr(&parsed.document.base, element.node, name))
+        .unwrap_or("");
+    rquickjs::String::from_str(ctx.clone(), value)
+}
+
+// https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#reflect
+#[inline(never)]
+fn reflect_string_checked<'js>(
+    ctx: &Ctx<'js>,
+    element: NodeId,
+    interface: &str,
+    name: &str,
+) -> Result<rquickjs::String<'js>> {
+    let owner = super::world_for_node(ctx, element)?;
+    let owner = owner.borrow();
+    let parsed = owner
         .document(element)
-        .and_then(|parsed| {
-            crate::dom::tree::attr(&parsed.document.base, element.node, name).map(str::to_owned)
-        })
-        .unwrap_or_default();
-    rquickjs::String::from_str(ctx.clone(), &value)
+        .ok_or_else(|| Exception::throw_type(ctx, "stale node"))?;
+    check_node_interface(ctx, &parsed, element, interface)?;
+    let value = crate::dom::tree::attr(&parsed.document.base, element.node, name).unwrap_or("");
+    rquickjs::String::from_str(ctx.clone(), value)
+}
+
+// https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#reflect
+#[inline(never)]
+fn reflect_bool_checked(
+    ctx: &Ctx<'_>,
+    element: NodeId,
+    interface: &str,
+    name: &str,
+) -> Result<bool> {
+    let owner = super::world_for_node(ctx, element)?;
+    let owner = owner.borrow();
+    let parsed = owner
+        .document(element)
+        .ok_or_else(|| Exception::throw_type(ctx, "stale node"))?;
+    check_node_interface(ctx, &parsed, element, interface)?;
+    Ok(crate::dom::tree::attr(&parsed.document.base, element.node, name).is_some())
 }
 
 enum ReflectWrite<'js> {
@@ -587,6 +621,41 @@ enum ReflectWrite<'js> {
     Long(i32),
     Ulong(u32),
     Double(f64),
+}
+
+struct EnumeratedSpec {
+    keywords: &'static [&'static str],
+    missing: Option<&'static str>,
+    invalid: Option<&'static str>,
+    nullable: bool,
+}
+
+fn reflect_apply_write<'js>(
+    ctx: &Ctx<'js>,
+    node_id: NodeId,
+    content: &str,
+    write: ReflectWrite<'js>,
+    reactions: bool,
+) -> Result<Value<'js>> {
+    if reactions {
+        crate::js::reactions::enter(ctx)?;
+    }
+    let outcome = match write {
+        ReflectWrite::String(value) => reflect_set_string(ctx, node_id, content, &value),
+        ReflectWrite::EnumeratedNullable(value) => {
+            reflect_set_enumerated_nullable(ctx, node_id, content, value)
+        }
+        ReflectWrite::Bool(value) => reflect_set_bool(ctx, node_id, content, value),
+        ReflectWrite::Long(value) => reflect_set_long(ctx, node_id, content, value),
+        ReflectWrite::Ulong(value) => reflect_set_ulong(ctx, node_id, content, value),
+        ReflectWrite::Double(value) => reflect_set_double(ctx, node_id, content, value),
+    };
+    let result = outcome.map(|()| ret_undefined(ctx));
+    if reactions {
+        crate::js::reactions::finish(ctx, result)
+    } else {
+        result
+    }
 }
 
 // https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#reflect
@@ -600,16 +669,31 @@ fn reflect_dispatch<'js>(
     let ctx = params.ctx();
     let receiver = receiver::<super::JsNode>(params)?;
     let node_id = receiver.borrow().node_id();
-    require_node_interface(ctx, node_id, binding.interface())?;
+    if !matches!(
+        binding.kind,
+        ReflectKind::GetString
+            | ReflectKind::GetBool
+            | ReflectKind::GetUrl
+            | ReflectKind::GetEnumerated { .. }
+    ) {
+        require_node_interface(ctx, node_id, binding.interface())?;
+    }
     let (write, reactions) = match binding.kind {
         ReflectKind::GetString => {
-            return ret(reflect_string(ctx, node_id, binding.content())?, ctx);
+            return ret(
+                reflect_string_checked(ctx, node_id, binding.interface(), binding.content())?,
+                ctx,
+            );
         }
         ReflectKind::GetBool => {
-            return ret(reflect_bool(ctx, node_id, binding.content())?, ctx);
+            return ret(
+                reflect_bool_checked(ctx, node_id, binding.interface(), binding.content())?,
+                ctx,
+            );
         }
         ReflectKind::GetUrl => {
-            let result = reflect_url_string(ctx, node_id, binding.content())?;
+            let result =
+                reflect_url_string_checked(ctx, node_id, binding.interface(), binding.content())?;
             return ret_usv(&result, ctx);
         }
         ReflectKind::GetEnumerated {
@@ -631,11 +715,14 @@ fn reflect_dispatch<'js>(
             return reflect_enumerated_value(
                 ctx,
                 node_id,
+                binding.interface(),
                 binding.content(),
-                keywords,
-                missing,
-                invalid,
-                nullable,
+                EnumeratedSpec {
+                    keywords,
+                    missing,
+                    invalid,
+                    nullable,
+                },
             );
         }
         // https://webidl.spec.whatwg.org/#es-attributes — omitted setter argument converts undefined per WebIDL rather than throwing like Chromium and Firefox
@@ -679,25 +766,7 @@ fn reflect_dispatch<'js>(
             (ReflectWrite::Double(value), reactions)
         }
     };
-    if reactions {
-        crate::js::reactions::enter(ctx)?;
-    }
-    let outcome = match write {
-        ReflectWrite::String(value) => reflect_set_string(ctx, node_id, binding.content(), &value),
-        ReflectWrite::EnumeratedNullable(value) => {
-            reflect_set_enumerated_nullable(ctx, node_id, binding.content(), value)
-        }
-        ReflectWrite::Bool(value) => reflect_set_bool(ctx, node_id, binding.content(), value),
-        ReflectWrite::Long(value) => reflect_set_long(ctx, node_id, binding.content(), value),
-        ReflectWrite::Ulong(value) => reflect_set_ulong(ctx, node_id, binding.content(), value),
-        ReflectWrite::Double(value) => reflect_set_double(ctx, node_id, binding.content(), value),
-    };
-    let result = outcome.map(|()| ret_undefined(ctx));
-    if reactions {
-        crate::js::reactions::finish(ctx, result)
-    } else {
-        result
-    }
+    reflect_apply_write(ctx, node_id, binding.content(), write, reactions)
 }
 
 // https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#limited-to-only-known-values
@@ -705,34 +774,29 @@ fn reflect_dispatch<'js>(
 fn reflect_enumerated_value<'js>(
     ctx: &Ctx<'js>,
     element: NodeId,
+    interface: &str,
     name: &str,
-    keywords: &'static [&'static str],
-    missing: Option<&'static str>,
-    invalid: Option<&'static str>,
-    nullable: bool,
+    spec: EnumeratedSpec,
 ) -> Result<Value<'js>> {
-    let world = super::world(ctx)?;
-    let raw = world.borrow().document(element).and_then(|parsed| {
-        crate::dom::tree::attr(&parsed.document.base, element.node, name).map(str::to_owned)
-    });
-    if nullable && raw.is_none() {
-        let nulled = world
-            .borrow()
-            .document(element)
-            .is_some_and(|parsed| parsed.document.is_enumerated_null(element.node, name));
-        if nulled {
-            return Ok(Value::new_null(ctx.clone()));
-        }
+    let owner = super::world_for_node(ctx, element)?;
+    let owner = owner.borrow();
+    let parsed = owner
+        .document(element)
+        .ok_or_else(|| Exception::throw_type(ctx, "stale node"))?;
+    check_node_interface(ctx, &parsed, element, interface)?;
+    let raw = crate::dom::tree::attr(&parsed.document.base, element.node, name);
+    if spec.nullable && raw.is_none() && parsed.document.is_enumerated_null(element.node, name) {
+        return Ok(Value::new_null(ctx.clone()));
     }
     let resolved = crate::js::bindings::enumerated::reflect_enumerated_keywords(
-        raw.as_deref(),
-        keywords,
-        missing,
-        invalid,
+        raw,
+        spec.keywords,
+        spec.missing,
+        spec.invalid,
     );
     match resolved {
         Some(value) => ret(rquickjs::String::from_str(ctx.clone(), value)?, ctx),
-        None if nullable => Ok(Value::new_null(ctx.clone())),
+        None if spec.nullable => Ok(Value::new_null(ctx.clone())),
         None => ret(rquickjs::String::from_str(ctx.clone(), "")?, ctx),
     }
 }
@@ -754,14 +818,6 @@ fn reflect_set_enumerated_nullable(
         }
         Ok(())
     }
-}
-
-// https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#reflect
-pub(crate) fn reflect_bool(ctx: &Ctx<'_>, element: NodeId, name: &str) -> Result<bool> {
-    let world = super::world(ctx)?;
-    Ok(world.borrow().document(element).is_some_and(|parsed| {
-        crate::dom::tree::attr(&parsed.document.base, element.node, name).is_some()
-    }))
 }
 
 pub(crate) fn reflect_set_string(
@@ -1027,12 +1083,46 @@ pub(crate) fn reflect_url_string(
     let Some(raw) = raw else {
         return Ok(crate::dom_string::DomString::default());
     };
+    Ok(resolved_reflected_url(ctx, id, raw, encoding))
+}
+
+#[inline(never)]
+fn reflect_url_string_checked(
+    ctx: &Ctx<'_>,
+    id: NodeId,
+    interface: &str,
+    content: &str,
+) -> Result<crate::dom_string::DomString> {
+    let (raw, encoding) = {
+        let owner = super::world_for_node(ctx, id)?;
+        let owner = owner.borrow();
+        let parsed = owner
+            .document(id)
+            .ok_or_else(|| Exception::throw_type(ctx, "stale node"))?;
+        check_node_interface(ctx, &parsed, id, interface)?;
+        let raw =
+            crate::dom::tree::attr(&parsed.document.base, id.node, content).map(str::to_owned);
+        let encoding = parsed.character_set;
+        (raw, encoding)
+    };
+    let Some(raw) = raw else {
+        return Ok(crate::dom_string::DomString::default());
+    };
+    Ok(resolved_reflected_url(ctx, id, raw, encoding))
+}
+
+fn resolved_reflected_url(
+    ctx: &Ctx<'_>,
+    id: NodeId,
+    raw: String,
+    encoding: &'static encoding_rs::Encoding,
+) -> crate::dom_string::DomString {
     let base = super::document::document_base_url_string(ctx, id);
-    Ok(url::Url::parse(&base)
+    url::Url::parse(&base)
         .ok()
         .and_then(|base| crate::js::url_parts::encoding_parse_url(&raw, &base, encoding))
         .map_or(raw, |url| url.to_string())
-        .into())
+        .into()
 }
 
 pub(crate) trait SharedClass {
@@ -1146,14 +1236,14 @@ fn html_element_interface_matches(data: Option<&blitz_dom::NodeData>, interface:
             .any(|(child, parent)| *parent == interface && *child == dom_interface)
 }
 
-pub(crate) fn require_node_interface(ctx: &Ctx<'_>, id: NodeId, interface: &str) -> Result<()> {
+fn check_node_interface(
+    ctx: &Ctx<'_>,
+    document: &crate::Parsed,
+    id: NodeId,
+    interface: &str,
+) -> Result<()> {
     // https://webidl.spec.whatwg.org/#es-attributes
     // https://webidl.spec.whatwg.org/#es-operations
-    let owner = super::world_for_node(ctx, id)?;
-    let owner = owner.borrow();
-    let document = owner
-        .document(id)
-        .ok_or_else(|| Exception::throw_type(ctx, "stale node"))?;
     let data = document
         .document
         .base
@@ -1169,6 +1259,17 @@ pub(crate) fn require_node_interface(ctx: &Ctx<'_>, id: NodeId, interface: &str)
         Some(false) => Err(Exception::throw_type(ctx, "incompatible receiver")),
         None => Err(Exception::throw_type(ctx, "unknown node interface")),
     }
+}
+
+pub(crate) fn require_node_interface(ctx: &Ctx<'_>, id: NodeId, interface: &str) -> Result<()> {
+    // https://webidl.spec.whatwg.org/#es-attributes
+    // https://webidl.spec.whatwg.org/#es-operations
+    let owner = super::world_for_node(ctx, id)?;
+    let owner = owner.borrow();
+    let document = owner
+        .document(id)
+        .ok_or_else(|| Exception::throw_type(ctx, "stale node"))?;
+    check_node_interface(ctx, &document, id, interface)
 }
 
 pub(crate) fn is_interface<'js>(ctx: &Ctx<'js>, value: &Value<'js>, interface: &str) -> bool {

@@ -467,7 +467,7 @@ fn prepare(world: &Rc<RefCell<World>>, document: u32, node: blitz_traits::node_i
                     {
                         let world_ref = world.borrow();
                         let mut doc = world_ref.doc_mut();
-                        doc.state.deferred_parser_scripts.push(node);
+                        doc.state.deferred_parser_scripts.push_back(node);
                         doc.state
                             .classic_script_results
                             .insert(node, crate::js::world::ClassicScriptResult::Pending);
@@ -506,7 +506,7 @@ fn prepare(world: &Rc<RefCell<World>>, document: u32, node: blitz_traits::node_i
                 .doc_mut()
                 .state
                 .deferred_parser_scripts
-                .push(node);
+                .push_back(node);
             true
         }
     }
@@ -575,7 +575,7 @@ fn prepare_inline_module(world: &Rc<RefCell<World>>, node: NodeId, source: &str,
         .doc_mut()
         .state
         .deferred_parser_scripts
-        .push(node);
+        .push_back(node);
 }
 
 // https://html.spec.whatwg.org/multipage/parsing.html#creating-and-inserting-nodes

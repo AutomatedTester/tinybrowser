@@ -565,21 +565,21 @@ fn write_extension(
     ));
     let _removed = fs::remove_dir_all(&temporary);
     private_fs::create_dir(&temporary)?;
-    write_private(
-        &temporary.join("meta"),
-        encode_extension_meta(extension).as_bytes(),
-    )?;
-    let dnr = serde_json::to_vec(&extension.dnr.persisted())
-        .expect("the declarative net request state serializes");
-    write_private(&temporary.join("dnr"), &dnr)?;
     let files = temporary.join("files");
     for (path, bytes) in extension.package.files().iter() {
         let target = files.join(path.as_str());
         if let Some(parent) = target.parent() {
             private_fs::create_dir(parent)?;
         }
-        write_private(&target, bytes)?;
+        write_package_file(&target, bytes)?;
     }
+    let dnr = serde_json::to_vec(&extension.dnr.persisted())
+        .expect("the declarative net request state serializes");
+    write_private(&temporary.join("dnr"), &dnr)?;
+    write_private(
+        &temporary.join("meta"),
+        encode_extension_meta(extension).as_bytes(),
+    )?;
     match fs::remove_dir_all(&directory) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -596,6 +596,16 @@ fn write_private(path: &std::path::Path, bytes: &[u8]) -> io::Result<()> {
         .open(path)?;
     file.write_all(bytes)?;
     file.sync_all()
+}
+
+// https://pubs.opengroup.org/onlinepubs/9799919799/functions/fsync.html — package files defer to the synced meta commit in write_extension
+fn write_package_file(path: &std::path::Path, bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write as _;
+    let mut file = private_fs::file_options()
+        .create(true)
+        .truncate(true)
+        .open(path)?;
+    file.write_all(bytes)
 }
 
 fn write_extension_state(

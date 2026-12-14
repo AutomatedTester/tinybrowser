@@ -186,23 +186,20 @@
     const target = Object.create(originalProto);
     Object.setPrototypeOf(globalThis, new Proxy(target, {
       get: function(inner, property, receiver) {
-        if (typeof property === 'string' && !Reflect.has(inner, property)
-            && windowNamedHas(property)) {
+        if (typeof property === 'string' && !Reflect.has(inner, property)) {
           const value = windowNamedValue(property);
           if (value !== undefined) return value;
         }
         return Reflect.get(inner, property, receiver);
       },
       has: function(inner, property) {
-        if (typeof property === 'string' && !Reflect.has(inner, property)
-            && windowNamedHas(property)) {
-          return windowNamedValue(property) !== undefined;
+        if (typeof property === 'string' && !Reflect.has(inner, property)) {
+          return windowNamedHas(property);
         }
         return Reflect.has(inner, property);
       },
       getOwnPropertyDescriptor: function(inner, property) {
-        if (typeof property === 'string' && !Reflect.has(inner, property)
-            && windowNamedHas(property)) {
+        if (typeof property === 'string' && !Reflect.has(inner, property)) {
           const value = windowNamedValue(property);
           if (value !== undefined) {
             return { value, writable: true, enumerable: false, configurable: true };

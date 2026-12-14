@@ -31,9 +31,11 @@ impl Document {
         let _turn = self.js.as_ref().map(crate::js::JsRealm::enter_turn);
         self.run_task(task);
         self.retry_pending_module_evals();
-        self.pump_blitz_messages();
-        if !self.load_fired && !self.world.borrow().doc().parser_active {
+        let parser_active = self.world.borrow().doc().parser_active;
+        if !self.load_fired && !parser_active {
             let _ = self.check_load_after_task();
+        } else {
+            self.pump_blitz_messages();
         }
         self.world.borrow().prune_dead_wrappers();
         // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#dom-iframe-contentdocument
@@ -560,7 +562,7 @@ impl Document {
             let world = self.world.borrow();
             let mut doc = world.doc_mut();
             if !doc.state.in_order_scripts.contains(&element) {
-                doc.state.in_order_scripts.push(element);
+                doc.state.in_order_scripts.push_back(element);
             }
             doc.state.classic_script_results.insert(element, result);
         }
@@ -609,7 +611,7 @@ impl Document {
         if run == crate::js::world::ScriptRunMode::InOrder {
             let world = self.world.borrow();
             let mut doc = world.doc_mut();
-            doc.state.in_order_scripts.push(element);
+            doc.state.in_order_scripts.push_back(element);
             doc.state
                 .classic_script_results
                 .insert(element, crate::js::world::ClassicScriptResult::Pending);

@@ -252,7 +252,7 @@
   const update = (observer, data, time) => {
     const rootBounds = rootRectangle(data);
     const entries = [];
-    for (const registration of data.registrations) {
+    for (const registration of data.registrations.values()) {
       const { target } = registration;
       if ((time - registration.lastUpdateTime) < data.delay) continue;
       registration.lastUpdateTime = time;
@@ -303,7 +303,7 @@
   host.__tbUpdateIntersectionObservations = function(timestamp) {
     for (const observer of liveObservers.values()) {
       const data = observers.get(observer);
-      if (!data || data.registrations.length === 0) continue;
+      if (!data || data.registrations.size === 0) continue;
       const entries = update(observer, data, timestamp);
       if (entries.length === 0) continue;
       try {
@@ -335,7 +335,7 @@
       thresholds,
       delay,
       rootMargin: serializeMargin(margin),
-      registrations: [],
+      registrations: new Map(),
     });
     liveObservers.add(this);
   }
@@ -356,10 +356,8 @@
     value(target) {
       const data = brand(this);
       if (!isElement(target)) throw new TypeError('target must be an Element');
-      for (const registration of data.registrations) {
-        if (registration.target === target) return;
-      }
-      data.registrations.push({
+      if (data.registrations.has(target)) return;
+      data.registrations.set(target, {
         target,
         previousThresholdIndex: -1,
         previousIsIntersecting: false,
@@ -373,19 +371,13 @@
   });
   define(observerPrototype, 'unobserve', {
     value(target) {
-      const data = brand(this);
-      for (let index = 0; index < data.registrations.length; index++) {
-        if (data.registrations[index].target === target) {
-          data.registrations.splice(index, 1);
-          return;
-        }
-      }
+      brand(this).registrations.delete(target);
     },
     writable: true, enumerable: true, configurable: true,
   });
   define(observerPrototype, 'disconnect', {
     value() {
-      brand(this).registrations.length = 0;
+      brand(this).registrations.clear();
     },
     writable: true, enumerable: true, configurable: true,
   });
@@ -440,20 +432,24 @@
     const borderHeight = rect.bottom - rect.top;
     const left = lengthPx(style.paddingLeft);
     const top = lengthPx(style.paddingTop);
+    const right = lengthPx(style.paddingRight);
+    const bottom = lengthPx(style.paddingBottom);
+    const borderLeft = lengthPx(style.borderLeftWidth);
+    const borderTop = lengthPx(style.borderTopWidth);
+    const borderRight = lengthPx(style.borderRightWidth);
+    const borderBottom = lengthPx(style.borderBottomWidth);
     const contentWidth = max(0, borderWidth
-      - lengthPx(style.borderLeftWidth) - lengthPx(style.borderRightWidth)
-      - lengthPx(style.paddingLeft) - lengthPx(style.paddingRight));
+      - borderLeft - borderRight - left - right);
     const contentHeight = max(0, borderHeight
-      - lengthPx(style.borderTopWidth) - lengthPx(style.borderBottomWidth)
-      - lengthPx(style.paddingTop) - lengthPx(style.paddingBottom));
+      - borderTop - borderBottom - top - bottom);
     const vertical = isVertical(style);
     return {
       borderWidth,
       borderHeight,
       contentWidth,
       contentHeight,
-      contentX: rect.left + lengthPx(style.borderLeftWidth) + lengthPx(style.paddingLeft),
-      contentY: rect.top + lengthPx(style.borderTopWidth) + lengthPx(style.paddingTop),
+      contentX: rect.left + borderLeft + left,
+      contentY: rect.top + borderTop + top,
       contentLeft: left,
       contentTop: top,
       vertical,
@@ -580,9 +576,9 @@
     let delivered = false;
     for (const observer of live.values()) {
       const data = observers.get(observer);
-      if (!data || data.registrations.length === 0) continue;
+      if (!data || data.registrations.size === 0) continue;
       const entries = [];
-      for (const registration of data.registrations) {
+      for (const registration of data.registrations.values()) {
         const measured = measure(registration.target);
         const size = boxSize(measured, registration.box);
         if (!isChanged(registration, size)) {
@@ -609,7 +605,7 @@
     for (const observer of live.values()) {
       const data = observers.get(observer);
       if (!data) continue;
-      for (const registration of data.registrations) {
+      for (const registration of data.registrations.values()) {
         const size = boxSize(measure(registration.target), registration.box);
         if (isChanged(registration, size)) return true;
       }
@@ -637,7 +633,7 @@
   function ResizeObserver(callback) {
     if (!(this instanceof ResizeObserver)) throw new TypeError('Illegal constructor');
     if (typeof callback !== 'function') throw new TypeError('callback must be callable');
-    observers.set(this, { callback, registrations: [] });
+    observers.set(this, { callback, registrations: new Map() });
     live.add(this);
   }
   const prototype = ResizeObserver.prototype;
@@ -654,13 +650,12 @@
           && box !== 'device-pixel-content-box') {
         throw new TypeError('box must be "content-box", "border-box", or "device-pixel-content-box"');
       }
-      for (const registration of data.registrations) {
-        if (registration.target === target) {
-          registration.box = box;
-          return;
-        }
+      const existing = data.registrations.get(target);
+      if (existing !== undefined) {
+        existing.box = box;
+        return;
       }
-      data.registrations.push({
+      data.registrations.set(target, {
         target, box, delivered: false, inline: 0, block: 0,
       });
       // https://drafts.csswg.org/resize-observer/#observe
@@ -670,19 +665,13 @@
   });
   define(prototype, 'unobserve', {
     value(target) {
-      const data = brand(this);
-      for (let index = 0; index < data.registrations.length; index++) {
-        if (data.registrations[index].target === target) {
-          data.registrations.splice(index, 1);
-          return;
-        }
-      }
+      brand(this).registrations.delete(target);
     },
     writable: true, enumerable: true, configurable: true,
   });
   define(prototype, 'disconnect', {
     value() {
-      brand(this).registrations.length = 0;
+      brand(this).registrations.clear();
     },
     writable: true, enumerable: true, configurable: true,
   });

@@ -119,6 +119,7 @@ pub(crate) enum SameObject {
     Style,
     Dataset,
     ChildNodes,
+    Children,
     Scripts,
     Links,
     Images,
@@ -129,7 +130,7 @@ pub(crate) enum SameObject {
 }
 
 impl SameObject {
-    pub(crate) const ALL: [SameObject; 14] = [
+    pub(crate) const ALL: [SameObject; 15] = [
         SameObject::ClassList,
         SameObject::Blocking,
         SameObject::Sandbox,
@@ -137,6 +138,7 @@ impl SameObject {
         SameObject::Style,
         SameObject::Dataset,
         SameObject::ChildNodes,
+        SameObject::Children,
         SameObject::Scripts,
         SameObject::Links,
         SameObject::Images,
@@ -1545,9 +1547,9 @@ pub(crate) struct DocumentState {
     // https://html.spec.whatwg.org/multipage/scripting.html#pending-parsing-blocking-script
     pub(crate) pending_blocking_script: Option<NodeId>,
     // https://html.spec.whatwg.org/multipage/scripting.html#list-of-scripts-that-will-execute-when-the-document-has-finished-parsing
-    pub(crate) deferred_parser_scripts: Vec<NodeId>,
+    pub(crate) deferred_parser_scripts: std::collections::VecDeque<NodeId>,
     // https://html.spec.whatwg.org/multipage/scripting.html#list-of-scripts-that-will-execute-in-order-as-soon-as-possible
-    pub(crate) in_order_scripts: Vec<NodeId>,
+    pub(crate) in_order_scripts: std::collections::VecDeque<NodeId>,
     // https://html.spec.whatwg.org/multipage/scripting.html#execute-the-script-element — a script's result while its execution is deferred.
     pub(crate) classic_script_results: HashMap<NodeId, ClassicScriptResult>,
     // https://html.spec.whatwg.org/multipage/parsing.html#the-end — `document.close()` finished the tokenizer; the document still owes the end steps.

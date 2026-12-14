@@ -40,6 +40,8 @@ export const stepLoop = (
       const delay = deadlineDuration(options.source.nextDeadline());
       if (delay === null) {
         yield* Queue.take(options.wake);
+      } else if (Duration.isZero(delay)) {
+        yield* Effect.yieldNow;
       } else {
         yield* Queue.take(options.wake).pipe(
           Effect.timeoutOrElse({

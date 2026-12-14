@@ -12,6 +12,7 @@ use crate::dom::insertion::siblings_around;
 use crate::dom::tree::{BlitzId, NodeId, attr, html_namespace, is_element};
 use crate::js::world::Handle;
 use crate::names::qualified_name_eq;
+use blitz_dom::NodeData;
 use markup5ever::{LocalName, QualName};
 use std::collections::HashSet;
 
@@ -338,18 +339,55 @@ fn script_is_in_document(doc: &crate::documents::BlitzDocument, mut id: BlitzId)
     }
 }
 
-fn descendants(base: &blitz_dom::BaseDocument, scope: BlitzId) -> Vec<BlitzId> {
-    let mut order = Vec::new();
+fn each_descendant(
+    base: &blitz_dom::BaseDocument,
+    scope: BlitzId,
+    mut visit: impl FnMut(BlitzId) -> bool,
+) {
     let mut stack: Vec<BlitzId> = base
         .get_node(scope)
         .map_or_default(|node| node.children.iter().rev().copied().collect());
     while let Some(id) = stack.pop() {
-        order.push(id);
+        if !visit(id) {
+            return;
+        }
         if let Some(node) = base.get_node(id) {
             stack.extend(node.children.iter().rev().copied());
         }
     }
+}
+
+fn collect_descendants(
+    base: &blitz_dom::BaseDocument,
+    document: u32,
+    scope: BlitzId,
+    mut keep: impl FnMut(BlitzId) -> bool,
+) -> Vec<NodeId> {
+    let mut order = Vec::new();
+    each_descendant(base, scope, |id| {
+        if keep(id) {
+            order.push(NodeId { document, node: id });
+        }
+        true
+    });
     order
+}
+
+fn any_descendant(
+    base: &blitz_dom::BaseDocument,
+    scope: BlitzId,
+    mut visit: impl FnMut(BlitzId) -> bool,
+) -> bool {
+    let mut found = false;
+    each_descendant(base, scope, |id| {
+        if visit(id) {
+            found = true;
+            false
+        } else {
+            true
+        }
+    });
+    found
 }
 
 fn element_name(base: &blitz_dom::BaseDocument, id: BlitzId) -> Option<&QualName> {
@@ -372,21 +410,17 @@ fn collect_by_tag(
 ) -> Vec<NodeId> {
     // https://dom.spec.whatwg.org/#concept-getelementsbytagname
     let lowered = name.to_ascii_lowercase();
-    descendants(base, scope)
-        .into_iter()
-        .filter(|&id| {
-            let Some(qual) = element_name(base, id) else {
-                return false;
-            };
-            name == "*"
-                || if html_document && qual.ns == html_namespace() {
-                    qualified_name_eq(qual, &lowered)
-                } else {
-                    qualified_name_eq(qual, name)
-                }
-        })
-        .map(|node| NodeId { document, node })
-        .collect()
+    collect_descendants(base, document, scope, |id| {
+        let Some(qual) = element_name(base, id) else {
+            return false;
+        };
+        name == "*"
+            || if html_document && qual.ns == html_namespace() {
+                qualified_name_eq(qual, &lowered)
+            } else {
+                qualified_name_eq(qual, name)
+            }
+    })
 }
 
 fn collect_by_name(
@@ -395,14 +429,10 @@ fn collect_by_name(
     scope: BlitzId,
     name: &str,
 ) -> Vec<NodeId> {
-    descendants(base, scope)
-        .into_iter()
-        .filter(|&id| {
-            // https://html.spec.whatwg.org/multipage/dom.html#dom-document-getelementsbyname
-            is_html_element(base, id) && attr(base, id, "name").is_some_and(|value| value == name)
-        })
-        .map(|node| NodeId { document, node })
-        .collect()
+    collect_descendants(base, document, scope, |id| {
+        // https://html.spec.whatwg.org/multipage/dom.html#dom-document-getelementsbyname
+        is_html_element(base, id) && attr(base, id, "name").is_some_and(|value| value == name)
+    })
 }
 
 fn is_html_element(base: &blitz_dom::BaseDocument, id: BlitzId) -> bool {
@@ -422,11 +452,9 @@ fn collect_window_named(
     if name.is_empty() {
         return Vec::new();
     }
-    descendants(base, scope)
-        .into_iter()
-        .filter(|&id| is_window_named_object(world, base, document, id, name))
-        .map(|node| NodeId { document, node })
-        .collect()
+    collect_descendants(base, document, scope, |id| {
+        is_window_named_object(world, base, document, id, name)
+    })
 }
 
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#named-access-on-the-window-object
@@ -480,20 +508,173 @@ fn is_same_origin_navigable(
     }
 }
 
-// https://html.spec.whatwg.org/multipage/nav-history-apis.html#named-access-on-the-window-object
-fn named_exists(
-    world: &crate::js::world::World,
-    base: &blitz_dom::BaseDocument,
+#[derive(Eq, PartialEq)]
+struct WindowFrameState {
+    frame: u64,
+    container: Option<NodeId>,
+    name: String,
+    same_origin: bool,
+}
+
+struct WindowNamedIndex {
+    base: usize,
     document: u32,
-    scope: BlitzId,
+    generation: u64,
+    nodes: usize,
+    frames: Vec<WindowFrameState>,
+    names: HashSet<String>,
+}
+
+impl WindowNamedIndex {
+    fn matches(
+        &self,
+        base: usize,
+        document: u32,
+        generation: u64,
+        nodes: usize,
+        frames: &[WindowFrameState],
+    ) -> bool {
+        self.base == base
+            && self.document == document
+            && self.generation == generation
+            && self.nodes == nodes
+            && self.frames == frames
+    }
+}
+
+thread_local! {
+    static WINDOW_NAMED_INDEX: std::cell::RefCell<Option<WindowNamedIndex>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+// https://html.spec.whatwg.org/multipage/nav-history-apis.html#named-access-on-the-window-object
+// https://dom.spec.whatwg.org/#concept-id
+fn window_named_exists(
+    world: &crate::js::world::World,
+    parsed: &crate::Parsed,
     name: &str,
 ) -> bool {
     if name.is_empty() {
         return false;
     }
-    descendants(base, scope)
-        .into_iter()
-        .any(|id| is_window_named_object(world, base, document, id, name))
+    let base = &parsed.document.base;
+    if window_id_exists(base, name) {
+        return true;
+    }
+    let frames = window_frame_signature(world);
+    let generation = parsed.document.side.mutation_generation;
+    let nodes = base.tree().len();
+    let cached = WINDOW_NAMED_INDEX.with(|cache| {
+        let cache = cache.borrow();
+        cache
+            .as_ref()
+            .filter(|entry| entry.matches(base.id(), parsed.id, generation, nodes, &frames))
+            .map(|entry| entry.names.contains(name))
+    });
+    if let Some(found) = cached {
+        return found;
+    }
+    let names = window_named_non_id_names(world, base, parsed.id);
+    let found = names.contains(name);
+    WINDOW_NAMED_INDEX.with(|cache| {
+        *cache.borrow_mut() = Some(WindowNamedIndex {
+            base: base.id(),
+            document: parsed.id,
+            generation,
+            nodes,
+            frames,
+            names,
+        });
+    });
+    found
+}
+
+// https://dom.spec.whatwg.org/#concept-id
+fn window_id_exists(base: &blitz_dom::BaseDocument, name: &str) -> bool {
+    let Some(node) = base.get_element_by_id(name) else {
+        return false;
+    };
+    let mut current = Some(node);
+    while let Some(id) = current {
+        let Some(tree) = base.get_node(id) else {
+            return false;
+        };
+        if matches!(tree.data, NodeData::ShadowRoot { .. }) {
+            return false;
+        }
+        current = tree.parent;
+    }
+    true
+}
+
+// https://html.spec.whatwg.org/multipage/nav-history-apis.html#named-access-on-the-window-object
+fn window_named_non_id_names(
+    world: &crate::js::world::World,
+    base: &blitz_dom::BaseDocument,
+    document: u32,
+) -> HashSet<String> {
+    let mut names = HashSet::new();
+    each_descendant(base, base.root_node().id, |id| {
+        let Some(qual) = element_name(base, id) else {
+            return true;
+        };
+        if qual.ns != html_namespace() {
+            return true;
+        }
+        match qual.local.as_str() {
+            "embed" | "form" | "img" | "object" => {
+                if let Some(value) = attr(base, id, "name")
+                    && !value.is_empty()
+                {
+                    names.insert(value.to_owned());
+                }
+            }
+            "iframe" | "frame" => {
+                if let Some(target) = navigable_target_name(world, NodeId { document, node: id }) {
+                    names.insert(target);
+                }
+            }
+            _ => {}
+        }
+        true
+    });
+    names
+}
+
+fn window_frame_signature(world: &crate::js::world::World) -> Vec<WindowFrameState> {
+    let root = world.frame();
+    let initial_children = {
+        let shared = world.shared();
+        let shared = shared.lock();
+        let children = shared.tree.children(root);
+        if children.is_empty() {
+            return Vec::new();
+        }
+        children.to_vec()
+    };
+    let mut signature = Vec::with_capacity(initial_children.len());
+    let mut stack = initial_children;
+    stack.reverse();
+    while let Some(frame) = stack.pop() {
+        let same_origin = is_same_origin_navigable(world, frame);
+        let (container, name, children) = {
+            let shared = world.shared();
+            let shared = shared.lock();
+            (
+                shared.tree.container(frame),
+                shared.tree.name(frame).to_owned(),
+                shared.tree.children(frame).to_vec(),
+            )
+        };
+        signature.push(WindowFrameState {
+            frame: frame.get(),
+            container,
+            name,
+            same_origin,
+        });
+        stack.extend(children.iter().rev().copied());
+    }
+    signature
 }
 
 // https://html.spec.whatwg.org/multipage/dom.html#dom-document-nameditem
@@ -506,11 +687,7 @@ pub(crate) fn collect_document_named(
     if name.is_empty() {
         return Vec::new();
     }
-    descendants(base, scope)
-        .into_iter()
-        .filter(|&id| is_named_element(base, id, name))
-        .map(|node| NodeId { document, node })
-        .collect()
+    collect_descendants(base, document, scope, |id| is_named_element(base, id, name))
 }
 
 // https://html.spec.whatwg.org/multipage/dom.html#dom-document-nameditem
@@ -543,7 +720,7 @@ pub(crate) fn document_supported_names(
 ) -> Vec<String> {
     let mut names = Vec::new();
     let mut seen = HashSet::new();
-    for id in descendants(base, scope) {
+    each_descendant(base, scope, |id| {
         if let Some(value) = attr(base, id, "id")
             && is_named_element(base, id, value)
             && seen.insert(value.to_owned())
@@ -556,7 +733,8 @@ pub(crate) fn document_supported_names(
         {
             names.push(value.to_owned());
         }
-    }
+        true
+    });
     names
 }
 
@@ -565,10 +743,7 @@ pub(crate) fn document_has_named_property(
     scope: BlitzId,
     name: &str,
 ) -> bool {
-    !name.is_empty()
-        && descendants(base, scope)
-            .into_iter()
-            .any(|id| is_named_element(base, id, name))
+    !name.is_empty() && any_descendant(base, scope, |id| is_named_element(base, id, name))
 }
 
 fn collect_by_tag_ns(
@@ -578,16 +753,12 @@ fn collect_by_tag_ns(
     namespace: &str,
     local: &str,
 ) -> Vec<NodeId> {
-    descendants(base, scope)
-        .into_iter()
-        .filter(|&id| {
-            element_name(base, id).is_some_and(|name| {
-                (namespace == "*" || name.ns.as_str() == namespace)
-                    && (local == "*" || name.local.as_str() == local)
-            })
+    collect_descendants(base, document, scope, |id| {
+        element_name(base, id).is_some_and(|name| {
+            (namespace == "*" || name.ns.as_str() == namespace)
+                && (local == "*" || name.local.as_str() == local)
         })
-        .map(|node| NodeId { document, node })
-        .collect()
+    })
 }
 
 fn collect_by_class(
@@ -602,29 +773,24 @@ fn collect_by_class(
     if wanted.is_empty() {
         return Vec::new();
     }
-    descendants(base, scope)
-        .into_iter()
-        .filter(|&id| {
-            if !is_element(base, id) {
-                return false;
-            }
-            // https://dom.spec.whatwg.org/#concept-getelementsbyclassname
-            let Some(classes) = class_attribute(base, id) else {
-                return false;
-            };
-            let tokens: Vec<&str> = classes.split_ascii_whitespace().collect();
-            wanted.iter().all(|want| {
-                tokens.iter().any(|token| {
-                    if quirks {
-                        token.eq_ignore_ascii_case(want)
-                    } else {
-                        *token == *want
-                    }
-                })
+    collect_descendants(base, document, scope, |id| {
+        if !is_element(base, id) {
+            return false;
+        }
+        // https://dom.spec.whatwg.org/#concept-getelementsbyclassname
+        let Some(classes) = class_attribute(base, id) else {
+            return false;
+        };
+        wanted.iter().all(|want| {
+            classes.split_ascii_whitespace().any(|token| {
+                if quirks {
+                    token.eq_ignore_ascii_case(want)
+                } else {
+                    token == *want
+                }
             })
         })
-        .map(|node| NodeId { document, node })
-        .collect()
+    })
 }
 
 fn class_attribute(base: &blitz_dom::BaseDocument, id: BlitzId) -> Option<&str> {
@@ -885,21 +1051,11 @@ impl<'js> node_list_generated::NodeList<'js> for JsNodeList {
                 .base
                 .get_node(scope.node)
                 .map_or(0, |node| node.children.len()),
-            CollectionKind::ElementsByName(name) => {
-                let base = &parsed.document.base;
-                let name = name.clone();
-                descendants(base, scope.node)
-                    .into_iter()
-                    .filter(|&id| {
-                        is_html_element(base, id)
-                            && attr(base, id, "name").is_some_and(|value| value == name)
-                    })
-                    .count()
-            }
             CollectionKind::ElementChildren
             | CollectionKind::ElementsByTag { .. }
             | CollectionKind::ElementsByTagNs { .. }
             | CollectionKind::ElementsByClass(_)
+            | CollectionKind::ElementsByName(_)
             | CollectionKind::SelectOptions
             | CollectionKind::DataListOptions
             | CollectionKind::SelectedOptions
@@ -1529,6 +1685,15 @@ fn window_named_value(ctx: Ctx<'_>, name: String) -> Result<Value<'_>> {
     let Some(document) = document else {
         return Ok(Value::new_undefined(ctx.clone()));
     };
+    {
+        let owner = world.borrow();
+        let Some(parsed) = owner.main_document() else {
+            return Ok(Value::new_undefined(ctx.clone()));
+        };
+        if !window_named_exists(&owner, &parsed, &name) {
+            return Ok(Value::new_undefined(ctx.clone()));
+        }
+    }
     let ids = query_ids(&ctx, document, &CollectionKind::WindowNamed(name.clone()))?;
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-window-nameditem
     {
@@ -1575,14 +1740,7 @@ fn window_named_has(ctx: Ctx<'_>, name: String) -> Result<bool> {
     let Some(parsed) = world.main_document() else {
         return Ok(false);
     };
-    let base = &parsed.document.base;
-    Ok(named_exists(
-        &world,
-        base,
-        parsed.id,
-        base.root_node().id,
-        &name,
-    ))
+    Ok(window_named_exists(&world, &parsed, &name))
 }
 
 fn named_item<'js>(ctx: &Ctx<'js>, query: &CollectionQuery, name: &str) -> Result<Value<'js>> {

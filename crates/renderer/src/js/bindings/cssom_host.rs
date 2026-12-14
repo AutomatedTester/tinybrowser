@@ -1,11 +1,11 @@
 // https://drafts.csswg.org/cssom/#concept-css-rule-list
 // https://drafts.csswg.org/cssom/#remove-a-css-style-sheet
 
-use blitz_dom::{CssRuleInfo, CssomError};
+use blitz_dom::{BaseDocument, CssRuleInfo, CssomError};
 use rquickjs::{Array, Ctx, Exception, Object, Result, Value};
 
 use super::{host_node_id, throw_dom, world};
-use crate::dom::tree::NodeId;
+use crate::dom::tree::{BlitzId, NodeId};
 
 pub(super) fn install(ctx: &Ctx<'_>) -> Result<()> {
     let bridge = crate::js::bridge::object(ctx)?;
@@ -1074,6 +1074,29 @@ fn inline_style_set_css_text<'js>(ctx: Ctx<'js>, element: Value<'js>, text: Stri
     Ok(())
 }
 
+fn inline_style_update<'js>(
+    ctx: Ctx<'js>,
+    base: &mut BaseDocument,
+    node: BlitzId,
+    name: &str,
+    update: impl FnOnce(&mut BaseDocument),
+) -> Result<Value<'js>> {
+    let before_names = base.inline_style_property_names(node);
+    let before_property = base.inline_style_get_property(node, name);
+    update(&mut *base);
+    let property = base.inline_style_get_property(node, name);
+    let unchanged = before_property == property
+        && !property.as_ref().is_some_and(|(value, _)| value.is_empty())
+        && before_names == base.inline_style_property_names(node);
+    if unchanged {
+        return Ok(Value::new_null(ctx));
+    }
+    match base.inline_style_css_text(node) {
+        Some(css) => Ok(Value::from(rquickjs::String::from_str(ctx, &css)?)),
+        None => Ok(Value::new_null(ctx)),
+    }
+}
+
 // https://drafts.csswg.org/cssom/#dom-cssstyledeclaration-setproperty
 fn inline_style_set_property<'js>(
     ctx: Ctx<'js>,
@@ -1081,19 +1104,18 @@ fn inline_style_set_property<'js>(
     name: String,
     value: String,
     important: bool,
-) -> Result<bool> {
+) -> Result<Value<'js>> {
     let world = world(&ctx)?;
     let Some(node) = host_node_id(&ctx, &element) else {
-        return Ok(false);
+        return Ok(Value::new_null(ctx));
     };
     let world = world.borrow();
     let Some(mut parsed) = world.document_mut(node) else {
-        return Ok(false);
+        return Ok(Value::new_null(ctx.clone()));
     };
-    let base = &mut parsed.document.base;
-    let before = base.inline_style_css_text(node.node);
-    base.set_style_property_with_importance(node.node, &name, &value, important);
-    Ok(before != base.inline_style_css_text(node.node))
+    inline_style_update(ctx, &mut parsed.document.base, node.node, &name, |base| {
+        base.set_style_property_with_importance(node.node, &name, &value, important);
+    })
 }
 
 // https://drafts.csswg.org/cssom/#dom-cssstyledeclaration-removeproperty
@@ -1101,19 +1123,18 @@ fn inline_style_remove_property<'js>(
     ctx: Ctx<'js>,
     element: Value<'js>,
     name: String,
-) -> Result<bool> {
+) -> Result<Value<'js>> {
     let world = world(&ctx)?;
     let Some(node) = host_node_id(&ctx, &element) else {
-        return Ok(false);
+        return Ok(Value::new_null(ctx));
     };
     let world = world.borrow();
     let Some(mut parsed) = world.document_mut(node) else {
-        return Ok(false);
+        return Ok(Value::new_null(ctx.clone()));
     };
-    let base = &mut parsed.document.base;
-    let before = base.inline_style_css_text(node.node);
-    base.remove_style_property(node.node, &name);
-    Ok(before != base.inline_style_css_text(node.node))
+    inline_style_update(ctx, &mut parsed.document.base, node.node, &name, |base| {
+        base.remove_style_property(node.node, &name);
+    })
 }
 
 fn sheet_insert_rule<'js>(
@@ -1200,8 +1221,8 @@ crate::js::host_fn::host_fn!(wrap_inline_style_css_text = inline_style_css_text(
 crate::js::host_fn::host_fn!(wrap_inline_style_property_names = inline_style_property_names(ctx, element: Value<'js>) -> try Value<'js>);
 crate::js::host_fn::host_fn!(wrap_inline_style_get_property = inline_style_get_property(ctx, element: Value<'js>, name: String) -> try Value<'js>);
 crate::js::host_fn::host_fn!(wrap_inline_style_set_css_text = inline_style_set_css_text(ctx, element: Value<'js>, text: String) -> try ());
-crate::js::host_fn::host_fn!(wrap_inline_style_set_property = inline_style_set_property(ctx, element: Value<'js>, name: String, value: String, important: bool) -> try bool);
-crate::js::host_fn::host_fn!(wrap_inline_style_remove_property = inline_style_remove_property(ctx, element: Value<'js>, name: String) -> try bool);
+crate::js::host_fn::host_fn!(wrap_inline_style_set_property = inline_style_set_property(ctx, element: Value<'js>, name: String, value: String, important: bool) -> try Value<'js>);
+crate::js::host_fn::host_fn!(wrap_inline_style_remove_property = inline_style_remove_property(ctx, element: Value<'js>, name: String) -> try Value<'js>);
 crate::js::host_fn::host_fn!(wrap_sheet_owner_nodes = sheet_owner_nodes(ctx, document: Value<'js>) -> try Array<'js>);
 crate::js::host_fn::host_fn!(wrap_node_sheet_id = node_sheet_id(ctx, element: Value<'js>) -> f64);
 crate::js::host_fn::host_fn!(wrap_hold_node_sheet = hold_node_sheet(ctx, element: Value<'js>) -> f64);

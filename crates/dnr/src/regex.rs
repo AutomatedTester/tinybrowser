@@ -213,16 +213,16 @@ impl Regex {
 
     pub(crate) fn is_match(&self, text: &[u8]) -> bool {
         let mut pending = vec![self.start];
-        let mut visited = vec![false; self.program.len()];
+        let mut scratch = MatchScratch::new(self.program.len());
         let mut clist: Vec<usize> = Vec::new();
         let mut next: Vec<usize> = Vec::new();
         for position in 0..=text.len() {
-            visited.fill(false);
+            scratch.next_generation();
             clist.clear();
             for pc in pending.drain(..) {
-                self.add_thread(&mut clist, pc, position, text, &mut visited);
+                self.add_thread(&mut clist, pc, position, text, &mut scratch);
             }
-            self.add_thread(&mut clist, self.start, position, text, &mut visited);
+            self.add_thread(&mut clist, self.start, position, text, &mut scratch);
             for pc in clist.iter().copied() {
                 match self.program[pc] {
                     Inst::Match => return true,
@@ -294,24 +294,24 @@ impl Regex {
         pc: usize,
         position: usize,
         text: &[u8],
-        visited: &mut [bool],
+        scratch: &mut MatchScratch,
     ) {
-        let mut stack = vec![pc];
-        while let Some(pc) = stack.pop() {
-            if visited[pc] {
+        scratch.stack.push(pc);
+        while let Some(pc) = scratch.stack.pop() {
+            if scratch.visited[pc] == scratch.generation {
                 continue;
             }
-            visited[pc] = true;
+            scratch.visited[pc] = scratch.generation;
             match self.program[pc] {
-                Inst::Jump(target) => stack.push(target),
+                Inst::Jump(target) => scratch.stack.push(target),
                 Inst::Split(first, second) => {
-                    stack.push(second);
-                    stack.push(first);
+                    scratch.stack.push(second);
+                    scratch.stack.push(first);
                 }
-                Inst::Save(_) => stack.push(pc + 1),
+                Inst::Save(_) => scratch.stack.push(pc + 1),
                 Inst::Assert(assertion) => {
                     if assertion_holds(assertion, position, text) {
-                        stack.push(pc + 1);
+                        scratch.stack.push(pc + 1);
                     }
                 }
                 Inst::Class(_) | Inst::Match => list.push(pc),
@@ -373,6 +373,30 @@ impl Regex {
 struct Thread {
     pc: usize,
     caps: Vec<usize>,
+}
+
+struct MatchScratch {
+    visited: Vec<u32>,
+    generation: u32,
+    stack: Vec<usize>,
+}
+
+impl MatchScratch {
+    fn new(program_len: usize) -> Self {
+        Self {
+            visited: vec![0; program_len],
+            generation: 0,
+            stack: Vec::new(),
+        }
+    }
+
+    fn next_generation(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        if self.generation == 0 {
+            self.visited.fill(0);
+            self.generation = 1;
+        }
+    }
 }
 
 fn assertion_holds(assertion: Assertion, position: usize, text: &[u8]) -> bool {

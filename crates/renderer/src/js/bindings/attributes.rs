@@ -6,6 +6,7 @@ use super::{
 };
 use enumerated::Enumerated;
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashSet;
 
@@ -208,19 +209,17 @@ impl<'js> dom_token_list_generated::DOMTokenList<'js> for JsTokenList {
 
 fn token_list_tokens(ctx: &Ctx<'_>, id: NodeId, attribute: &LocalName) -> Result<Vec<String>> {
     let world = world(ctx)?;
+    let world = world.borrow();
     let mut tokens: Vec<String> = Vec::new();
-    for token in world
-        .borrow()
-        .document(id)
-        .and_then(|parsed| {
+    let mut seen: HashSet<&str> = HashSet::new();
+    if let Some(parsed) = world.document(id)
+        && let Some(value) =
             crate::dom::tree::attr(&parsed.document.base, id.node, attribute.as_ref())
-                .map(ToOwned::to_owned)
-        })
-        .unwrap_or_default()
-        .split_ascii_whitespace()
     {
-        if !tokens.iter().any(|existing| existing == token) {
-            tokens.push(token.to_string());
+        for token in value.split_ascii_whitespace() {
+            if seen.insert(token) {
+                tokens.push(token.to_string());
+            }
         }
     }
     Ok(tokens)
@@ -1150,17 +1149,21 @@ fn named_item<'js>(ctx: &Ctx<'js>, element: NodeId, name: &str) -> Result<Value<
 }
 
 // https://dom.spec.whatwg.org/#concept-element-attributes-get-by-name
-pub(super) fn attribute_local_name(ctx: &Ctx<'_>, element: NodeId, name: &str) -> String {
+pub(super) fn attribute_local_name<'a>(
+    ctx: &Ctx<'_>,
+    element: NodeId,
+    name: &'a str,
+) -> Cow<'a, str> {
     let html = with_node_data(ctx, element, |data| {
         data.and_then(|data| data.downcast_element())
             .is_some_and(|element| element.name.ns == crate::dom::tree::html_namespace())
     })
     .unwrap_or(false)
         && super::document::document_is_html_content(ctx, element);
-    if html {
-        name.to_ascii_lowercase()
+    if html && name.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        Cow::Owned(name.to_ascii_lowercase())
     } else {
-        name.to_owned()
+        Cow::Borrowed(name)
     }
 }
 
@@ -2154,7 +2157,8 @@ pub(crate) fn remove_attribute_sync(
         }
         None => (local.to_owned(), None),
     };
-    if namespace.is_empty() {
+    // https://dom.spec.whatwg.org/#concept-element-attributes-remove
+    if namespace.is_empty() && previous.is_some() {
         after_attribute_change(ctx, element, &changed, previous.as_deref())?;
     }
     schedule_mutation_delivery(ctx)
@@ -2282,7 +2286,7 @@ pub(crate) fn set_attribute_sync(
     if namespace.is_empty() {
         after_attribute_change(ctx, element, local, old_value.as_deref())?;
     }
-    schedule_mutation_delivery(ctx)
+    Ok(())
 }
 
 // https://dom.spec.whatwg.org/#concept-element-attributes-set

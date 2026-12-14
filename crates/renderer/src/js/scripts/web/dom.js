@@ -101,8 +101,7 @@ host.__tbMakeStyle = element => {
   };
   const serialized = () => host.__tb_inline_style_css_text(element) ?? '';
   // https://drafts.csswg.org/cssom/#update-style-attribute-for
-  const sync = () => {
-    const text = serialized();
+  const sync = text => {
     const current = element.getAttribute('style');
     if (current === text) return;
     if (current === null && text === '') return;
@@ -156,12 +155,14 @@ host.__tbMakeStyle = element => {
       const raw = priority == null ? '' : String(priority);
       const important = raw.toLowerCase() === 'important';
       if (raw !== '' && !important) return;
-      if (host.__tb_inline_style_set_property(element, property, text, important)) sync();
+      const updated = host.__tb_inline_style_set_property(element, property, text, important);
+      if (updated !== null) sync(updated);
     },
     removeProperty(name) {
       const property = propertyName(name);
       const old = this.getPropertyValue(property);
-      if (host.__tb_inline_style_remove_property(element, property)) sync();
+      const updated = host.__tb_inline_style_remove_property(element, property);
+      if (updated !== null) sync(updated);
       return old;
     },
     get parentRule() { return null; },
@@ -177,21 +178,29 @@ host.__tbMakeStyle = element => {
     const prototype = globalThis.CSSStyleDeclaration?.prototype;
     return prototype === undefined ? undefined : Reflect.get(prototype, property);
   };
+  const boundMethods = new Map();
+  const boundMethod = (property, member) => {
+    const cached = boundMethods.get(property);
+    if (cached !== undefined && cached.source === member) return cached.bound;
+    const bound = member.bind(declaration);
+    boundMethods.set(property, { source: member, bound });
+    return bound;
+  };
   return new Proxy(declaration, {
     get(target, property, receiver) {
       if (typeof property !== 'string') {
         const member = declarationMember(property);
-        if (member !== undefined) return member.bind(target);
+        if (member !== undefined) return boundMethod(property, member);
         return Reflect.get(target, property, receiver);
       }
       if (own(property)) {
         const value = Reflect.get(target, property, receiver);
-        return typeof value === 'function' ? value.bind(target) : value;
+        return typeof value === 'function' ? boundMethod(property, value) : value;
       }
       // https://drafts.csswg.org/cssom/#the-cssstyledeclaration-interface
       if (indexProperty(property)) return names()[Number(property)];
       const member = declarationMember(property);
-      if (member !== undefined) return member.bind(target);
+      if (member !== undefined) return boundMethod(property, member);
       // https://drafts.csswg.org/cssom/#css-property-to-idl-attribute — accepts webkit-prefixed dashed names without the leading dash, matching shipped browsers
       const idl = idlProperty(property);
       if (idl === null || !supported(idl)) return undefined;
@@ -224,9 +233,10 @@ host.__tbMakeStyle = element => {
     getOwnPropertyDescriptor(target, property) {
       if (typeof property === 'string' && indexProperty(property)) {
         const index = Number(property);
-        if (index < names().length) {
+        const list = names();
+        if (index < list.length) {
           return {
-            value: names()[index], writable: false, enumerable: true, configurable: true,
+            value: list[index], writable: false, enumerable: true, configurable: true,
           };
         }
         return undefined;

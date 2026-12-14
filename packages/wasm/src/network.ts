@@ -74,6 +74,8 @@ const requestMetadata = new WeakMap<
   RequestMetadata
 >();
 
+const textEncoder = new TextEncoder();
+
 const HTTP2_MARK = Symbol.for("tinybrowser/network/http2");
 
 function failure(error: FetchError): FetchOutcome {
@@ -96,7 +98,12 @@ function buildHttpRequest(
   request: FetchRequest,
   extraHeaders: ReadonlySet<string>,
   stripCloudflareHeaders: boolean,
-): HttpClientRequest.HttpClientRequest | null {
+):
+  | {
+      readonly built: HttpClientRequest.HttpClientRequest;
+      readonly url: URL;
+    }
+  | null {
   const url = parseHttpUrl(request.url);
   if (url === null) return null;
 
@@ -113,11 +120,11 @@ function buildHttpRequest(
     url,
     ...(request.body === undefined
       ? {}
-      : { body: HttpBody.raw(request.body.slice()) }),
+      : { body: HttpBody.raw(request.body) }),
   });
   const built = HttpClientRequest.setHeaders(base, headers);
   requestMetadata.set(built, metadataFor(request));
-  return built;
+  return { built, url };
 }
 
 function requestMetadataOf(
@@ -316,24 +323,22 @@ export function makeNetwork(
 
   const exchange = (request: FetchRequest): Effect.Effect<FetchOutcome> =>
     observe(options, request, () => {
-      const built = buildHttpRequest(
+      const prepared = buildHttpRequest(
         request,
         extraHeaders,
         stripCloudflareHeaders,
       );
-      if (built === null) return Effect.succeed(failure("connect"));
+      if (prepared === null) return Effect.succeed(failure("connect"));
       if (options.validateUrl !== undefined) {
-        const url = parseHttpUrl(request.url);
-        if (url === null) return Effect.succeed(failure("connect"));
         try {
-          if (options.validateUrl(url) === false) {
+          if (options.validateUrl(prepared.url) === false) {
             return Effect.succeed(failure("connect"));
           }
         } catch {
           return Effect.succeed(failure("connect"));
         }
       }
-      return execute(http, request, built, maxBodyBytes);
+      return execute(http, request, prepared.built, maxBodyBytes);
     });
 
   return { exchange };
@@ -384,7 +389,7 @@ function hopBodyBytes(
     case "Raw":
       if (body.body instanceof Uint8Array) return body.body;
       if (typeof body.body === "string") {
-        return new TextEncoder().encode(body.body);
+        return textEncoder.encode(body.body);
       }
       return null;
     default:
@@ -460,13 +465,20 @@ function decodeHopResponse(
     for (const [name, value] of frame.metadata.headers) {
       headers.append(name, value);
     }
-    const web = new Response(
-      frame.body.byteLength === 0 ? null : frame.body.slice(),
-      {
-        status: frame.metadata.status,
-        headers,
-      },
-    );
+    const responseBody =
+      frame.body.byteLength === 0
+        ? null
+        : frame.body.buffer instanceof ArrayBuffer
+          ? new Uint8Array(
+              frame.body.buffer,
+              frame.body.byteOffset,
+              frame.body.byteLength,
+            )
+          : frame.body.slice();
+    const web = new Response(responseBody, {
+      status: frame.metadata.status,
+      headers,
+    });
     const decoded = HttpClientResponse.fromWeb(original, web);
     Object.defineProperty(decoded, HTTP2_MARK, {
       value: frame.metadata.http2,

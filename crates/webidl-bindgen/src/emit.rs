@@ -861,8 +861,9 @@ impl NamedHooks {
         }
         Self {
             descriptor: quote! {
-                if receiver.#names(ctx)?.contains(&name)
-                    && crate::js::bindings::named_key_visible(&object, &name)? {
+                if crate::js::bindings::named_key_visible(&object, &name)?
+                    && receiver.#names(ctx)?.contains(&name)
+                {
                     let value = receiver.#named_item(ctx.clone(), rquickjs::String::from_str(ctx.clone(), &name)?)?;
                     return Ok(Some(rquickjs::class::PropertyDescriptor::new_value(value, true, #enumerable, false)));
                 }
@@ -890,8 +891,8 @@ impl NamedHooks {
                 }
             },
             delete: quote! {
-                return Ok(!this.borrow().#names(ctx)?.contains(&name)
-                    || !crate::js::bindings::named_key_visible(&object, &name)?);
+                return Ok(!crate::js::bindings::named_key_visible(&object, &name)?
+                    || !this.borrow().#names(ctx)?.contains(&name));
             },
         }
     }

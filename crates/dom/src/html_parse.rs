@@ -50,9 +50,21 @@ impl DocMutator for DocumentHandle {
         f(&mut mutator)
     }
 
+    fn with_document<R>(&self, f: impl FnOnce(&blitz_dom::BaseDocument) -> R) -> R {
+        let store = self.store.borrow();
+        let parsed = store
+            .get(self.id)
+            .expect("streaming parser outlived its document");
+        f(&parsed.document.base)
+    }
+
     fn with_elem_name(&self, id: NodeId) -> Ref<'_, QualName> {
         let name = self
-            .with_mutator(|mutator| mutator.element_name(id).cloned())
+            .with_document(|doc| {
+                doc.get_node(id)
+                    .and_then(|node| node.element_data())
+                    .map(|element| element.name.clone())
+            })
             .expect("TreeSink::elem_name called on a node which is not an element!");
         *self.elem_name.borrow_mut() = Some(name);
         Ref::map(self.elem_name.borrow(), |name| {
@@ -63,8 +75,8 @@ impl DocMutator for DocumentHandle {
     // https://html.spec.whatwg.org/multipage/parsing.html#creating-and-inserting-nodes
     fn on_node_inserted(&self, node: NodeId) {
         self.inserted.borrow_mut().push(node);
-        let (document_element, script) = self.with_mutator(|mutator| {
-            let Some(data) = mutator.doc.get_node(node) else {
+        let (document_element, script) = self.with_document(|doc| {
+            let Some(data) = doc.get_node(node) else {
                 return (false, false);
             };
             let Some(element) = data.data.downcast_element() else {
@@ -72,8 +84,7 @@ impl DocMutator for DocumentHandle {
             };
             let name = element.name.local.as_str();
             (
-                name.eq_ignore_ascii_case("html")
-                    && data.parent == Some(mutator.doc.root_node().id),
+                name.eq_ignore_ascii_case("html") && data.parent == Some(doc.root_node().id),
                 name.eq_ignore_ascii_case("script"),
             )
         });

@@ -363,6 +363,7 @@ let __tbCssomRuleAddress;
     if (!(id >= 1)) return null;
     const sheet = Object.create(CSSStyleSheet.prototype);
     sheet.__tbRules = [];
+    sheet.__tbRuleCache = new Map();
     sheet.__tbId = id;
     sheet.__tbAddress = __tbSheetAddress(entry.sheet);
     sheet.__tbParent = entry.sheet;
@@ -387,9 +388,7 @@ let __tbCssomRuleAddress;
   // https://drafts.csswg.org/cssom/#the-cssrule-interface
   __tbDefineProperty(CSSRule.prototype, 'type', {
     get() {
-      const entry = __tbRuleState(this);
-      const next = entry.read();
-      return next ? next.type : entry.info.type;
+      return __tbRuleState(this).info.type;
     },
     enumerable: true, configurable: true,
   });
@@ -640,7 +639,8 @@ let __tbCssomRuleAddress;
   __tbDefineProperty(CSSStyleDeclaration.prototype, 'forEach', {
     value: function forEach(callback) {
       const thisArg = arguments.length > 1 ? arguments[1] : undefined;
-      for (let index = 0; index < this.length; index++) {
+      const length = this.length;
+      for (let index = 0; index < length; index++) {
         __tbApply(callback, thisArg, [this.item(index), index, this]);
       }
     },
@@ -746,13 +746,19 @@ let __tbCssomRuleAddress;
     const idlName = property => property === 'cssFloat'
       ? 'float'
       : property.replace(/[A-Z]/g, letter => '-' + letter.toLowerCase());
+    const boundMethods = new Map();
     return new Proxy(style, {
       get(target, property, receiver) {
         if (typeof property !== 'string') return Reflect.get(target, property, receiver);
         if (__tbCanonicalIndex(property)) return target.item(property >>> 0);
         if (property in target) {
           const value = Reflect.get(target, property, receiver);
-          return typeof value === 'function' ? value.bind(target) : value;
+          if (typeof value !== 'function') return value;
+          const cached = boundMethods.get(property);
+          if (cached !== undefined && cached.source === value) return cached.bound;
+          const bound = value.bind(target);
+          boundMethods.set(property, { source: value, bound });
+          return bound;
         }
         return target.getPropertyValue(idlName(property));
       },
@@ -779,8 +785,16 @@ let __tbCssomRuleAddress;
     return entry;
   }
   function __tbCachedRule(sheet, path, parentRule) {
+    const key = __tbRulePath(path);
+    const cached = sheet.__tbRuleCache.get(key);
+    if (cached !== undefined && !cached.detached && __tbSamePath(cached.path, path)) {
+      return cached.rule;
+    }
     for (const entry of sheet.__tbRules) {
-      if (!entry.detached && __tbSamePath(entry.path, path)) return entry.rule;
+      if (!entry.detached && __tbSamePath(entry.path, path)) {
+        sheet.__tbRuleCache.set(key, entry);
+        return entry.rule;
+      }
     }
     const entry = {
       path: path.slice(), detached: false, frozenText: '', rule: null,
@@ -799,6 +813,7 @@ let __tbCssomRuleAddress;
     // https://drafts.csswg.org/css-animations-1/#dom-csskeyframesrule-index
     entry.rule = ctor === CSSKeyframesRule ? new Proxy(rule, __tbKeyframeIndexHandler) : rule;
     sheet.__tbRules.push(entry);
+    sheet.__tbRuleCache.set(key, entry);
     return entry.rule;
   }
   // https://webidl.spec.whatwg.org/#idl-indexed-properties
@@ -858,9 +873,15 @@ let __tbCssomRuleAddress;
     __tbRequireClean(sheet);
     index = arity < 2 ? 0 : (index >>> 0);
     const inserted = host.__tb_sheet_insert_rule(__tbSheetAddress(sheet), sheet.__tbId, __tbRulePath(listPath), String(text), index);
+    const shifted = [];
     for (const entry of sheet.__tbRules) {
       if (entry.detached || !__tbUnder(entry, listPath)) continue;
-      if (entry.path[listPath.length] >= index) entry.path[listPath.length] += 1;
+      if (entry.path[listPath.length] >= index) shifted.push(entry);
+    }
+    for (const entry of shifted) sheet.__tbRuleCache.delete(__tbRulePath(entry.path));
+    for (const entry of shifted) {
+      entry.path[listPath.length] += 1;
+      sheet.__tbRuleCache.set(__tbRulePath(entry.path), entry);
     }
     return inserted;
   }
@@ -874,11 +895,18 @@ let __tbCssomRuleAddress;
       const info = host.__tb_sheet_rule_info(__tbSheetAddress(sheet), sheet.__tbId, __tbRulePath(entry.path));
       entry.frozenText = info ? info.cssText : '';
       entry.detached = true;
+      sheet.__tbRuleCache.delete(__tbRulePath(entry.path));
     }
     host.__tb_sheet_delete_rule(__tbSheetAddress(sheet), sheet.__tbId, __tbRulePath(listPath), index);
+    const shifted = [];
     for (const entry of sheet.__tbRules) {
       if (entry.detached || !__tbUnder(entry, listPath)) continue;
-      if (entry.path[listPath.length] > index) entry.path[listPath.length] -= 1;
+      if (entry.path[listPath.length] > index) shifted.push(entry);
+    }
+    for (const entry of shifted) sheet.__tbRuleCache.delete(__tbRulePath(entry.path));
+    for (const entry of shifted) {
+      entry.path[listPath.length] -= 1;
+      sheet.__tbRuleCache.set(__tbRulePath(entry.path), entry);
     }
   }
   // https://drafts.csswg.org/cssom/#the-medialist-interface
@@ -1007,6 +1035,7 @@ let __tbCssomRuleAddress;
       }
       const media = init.media === undefined ? '' : String(init.media);
       this.__tbRules = [];
+      this.__tbRuleCache = new Map();
       const id = host.__tb_create_sheet(
         document, '', media, baseURL, Boolean(init.disabled),
       );
@@ -1111,6 +1140,7 @@ let __tbCssomRuleAddress;
         entry.frozenText = info ? info.cssText : '';
         entry.detached = true;
       }
+      this.__tbRuleCache.clear();
     }
     replace(text) {
       try {
@@ -1159,6 +1189,7 @@ let __tbCssomRuleAddress;
     if (sheet !== undefined) return sheet;
     sheet = Object.create(CSSStyleSheet.prototype);
     sheet.__tbRules = [];
+    sheet.__tbRuleCache = new Map();
     sheet.__tbId = id;
     sheet.__tbOwner = element;
     __tbSheetsById.set(id, sheet);
@@ -1555,6 +1586,8 @@ let __tbCssomRuleAddress;
         }
         return __tbInitialValues[String(name).toLowerCase()] ?? '';
       };
+      const item = index => names()[index >>> 0] ?? '';
+      const emptyValue = () => '';
       return new Proxy(inline, {
         get(target, property, receiver) {
           if (typeof property !== 'string') {
@@ -1564,9 +1597,7 @@ let __tbCssomRuleAddress;
           }
           if (property === 'getPropertyValue') return read;
           if (property === 'length') return names().length;
-          if (property === 'item') {
-            return index => names()[index >>> 0] ?? '';
-          }
+          if (property === 'item') return item;
           if (property === 'values' || property === 'keys' || property === 'entries'
               || property === 'forEach') {
             return Reflect.get(CSSStyleDeclaration.prototype, property).bind(receiver);
@@ -1577,9 +1608,9 @@ let __tbCssomRuleAddress;
             const index = property >>> 0;
             return index < list.length ? list[index] : undefined;
           }
-          if (property === 'toString') return () => '';
+          if (property === 'toString') return emptyValue;
           // https://drafts.csswg.org/cssom/#dom-cssstyledeclaration-getpropertypriority
-          if (property === 'getPropertyPriority') return () => '';
+          if (property === 'getPropertyPriority') return emptyValue;
           if (property === 'setProperty' || property === 'removeProperty') {
             return __tbReadOnlyDeclaration;
           }

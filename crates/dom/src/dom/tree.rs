@@ -360,7 +360,11 @@ pub fn sibling(base: &blitz_dom::BaseDocument, id: BlitzId, forward: bool) -> Op
     let node = base.get_node(id)?;
     let parent = node.parent?;
     let siblings = &base.get_node(parent)?.children;
-    let position = siblings.iter().position(|sibling| *sibling == id)?;
+    let position = if siblings.get(node.child_idx) == Some(&id) {
+        node.child_idx
+    } else {
+        siblings.iter().position(|sibling| *sibling == id)?
+    };
     if forward {
         siblings.get(position + 1).copied()
     } else {

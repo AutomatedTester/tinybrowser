@@ -1397,10 +1397,10 @@ fn invoke_legacy<'js>(
             return Ok(());
         }
     }
-    let original = event.borrow().state().typ.clone();
-    let Some(legacy) = legacy_event_type(&original) else {
+    let Some(legacy) = legacy_event_type(&event.borrow().state().typ) else {
         return Ok(());
     };
+    let original = event.borrow().state().typ.clone();
     {
         let class = event.borrow();
         legacy.clone_into(&mut class.state_mut().typ);
@@ -1816,15 +1816,22 @@ fn invoke<'js>(
         store_related_target(ctx, &event_value, Some(related))?;
     }
     let mut found = false;
+    let mut fully_active = true;
+    let mut stale = false;
+    let mut typ = event.borrow().state().typ.clone();
     for listener in listeners {
-        // https://dom.spec.whatwg.org/#concept-event-listener-inner-invoke
-        if !target_is_fully_active(ctx, &item.reference) {
+        if stale {
+            // https://dom.spec.whatwg.org/#concept-event-listener-inner-invoke
+            fully_active = target_is_fully_active(ctx, &item.reference);
+            typ.clone_from(&event.borrow().state().typ);
+            stale = false;
+        }
+        if !fully_active {
             continue;
         }
         if listener.removed.get() {
             continue;
         }
-        let typ = event.borrow().state().typ.clone();
         if typ != listener.typ {
             continue;
         }
@@ -1833,15 +1840,16 @@ fn invoke<'js>(
         if capturing != listener.capture {
             continue;
         }
-        if let Some(signal) = &listener.signal
-            && signal_aborted(ctx, signal)
-        {
-            listener.removed.set(true);
-            item.reference
-                .world
-                .borrow_mut()
-                .remove_listener(item.reference.key, &listener);
-            continue;
+        if let Some(signal) = &listener.signal {
+            stale = true;
+            if signal_aborted(ctx, signal) {
+                listener.removed.set(true);
+                item.reference
+                    .world
+                    .borrow_mut()
+                    .remove_listener(item.reference.key, &listener);
+                continue;
+            }
         }
         if listener.once {
             listener.removed.set(true);
@@ -1854,9 +1862,11 @@ fn invoke<'js>(
             event.borrow().state_mut().in_passive = true;
         }
         if let Some(handler_name) = &listener.handler_name {
+            stale = true;
             // https://html.spec.whatwg.org/multipage/webappapis.html#the-event-handler-processing-algorithm
             run_handler_listener(ctx, event, item, handler_name);
         } else if let Some(callback) = &listener.callback {
+            stale = true;
             let value: Value<'js> = callback.clone().restore(ctx)?;
             call_with_current_event(
                 &value,
@@ -2049,29 +2059,35 @@ fn default_passive(ctx: &Ctx<'_>, typ: &str, target: EventTargetKey) -> Result<b
                 return Ok(false);
             };
             let base = &parsed.document.base;
-            if base.root_node().id == id.node {
+            let root = base.root_node().id;
+            if root == id.node {
                 return Ok(true);
             }
-            let html = base
-                .query_selector_in(base.root_node().id, "html")
-                .ok()
-                .flatten()
-                .map(|node| crate::dom::tree::NodeId {
-                    document: id.document,
-                    node,
-                });
-            if html == Some(id) {
+            // https://dom.spec.whatwg.org/#document-element
+            let Some(html) = base.get_node(root).and_then(|root_node| {
+                root_node.children.iter().copied().find(|child| {
+                    base.get_node(*child)
+                        .is_some_and(|node| matches!(node.data, blitz_dom::NodeData::Element(_)))
+                })
+            }) else {
+                return Ok(false);
+            };
+            if html == id.node {
                 return Ok(true);
             }
-            let body = base
-                .query_selector_in(base.root_node().id, "body")
-                .ok()
-                .flatten()
-                .map(|node| crate::dom::tree::NodeId {
-                    document: id.document,
-                    node,
-                });
-            Ok(body == Some(id))
+            if !crate::dom::tree::is_html_tag(base.get_node(html).map(|node| &node.data), "html") {
+                return Ok(false);
+            }
+            // https://html.spec.whatwg.org/multipage/dom.html#the-body-element-2
+            let body = base.get_node(html).and_then(|html_node| {
+                html_node.children.iter().copied().find(|child| {
+                    crate::dom::tree::is_html_tag(
+                        base.get_node(*child).map(|node| &node.data),
+                        "body",
+                    )
+                })
+            });
+            Ok(body == Some(id.node))
         }
     }
 }
@@ -2210,6 +2226,7 @@ fn run_plain_property_handlers<'js>(
     bubbles: bool,
 ) -> Result<()> {
     let event_value = Class::into_value(event.clone());
+    let handler_name = handler_attribute_name(typ);
     for (index, item) in path.iter().enumerate() {
         if index > 0 && !bubbles {
             break;
@@ -2242,6 +2259,7 @@ fn run_plain_property_handlers<'js>(
             ctx,
             Some(&item.target),
             typ,
+            &handler_name,
             &event_value,
             item.invocation_target_in_shadow_tree,
         )?;
@@ -2254,6 +2272,7 @@ fn call_handler_attribute<'js>(
     ctx: &Ctx<'js>,
     target: Option<&Value<'js>>,
     typ: &str,
+    handler_name: &str,
     event: &Value<'js>,
     invocation_target_in_shadow_tree: bool,
 ) -> Result<()> {
@@ -2264,8 +2283,7 @@ fn call_handler_attribute<'js>(
     if bindings::world(ctx)?.borrow().scripting_disabled() {
         return Ok(());
     }
-    let name = handler_attribute_name(typ);
-    let handler: Value = object.get(name.as_str())?;
+    let handler: Value = object.get(handler_name)?;
     if let Some(function) = handler.as_function() {
         // https://html.spec.whatwg.org/multipage/webappapis.html#the-event-handler-processing-algorithm
         let is_global = {

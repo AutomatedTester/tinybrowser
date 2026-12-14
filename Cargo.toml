@@ -264,6 +264,14 @@ opt-level = 2
 [profile.release.package.zune-core]
 opt-level = 2
 
+# QuickJS executes every page and shim script inside `JS_CallInternal`. At "z"
+# (`-Oz`), full cached BBC News took 2,417 ms and a 1M JS loop took 54.3 ms; at
+# 2 they fell to 1,830 ms (-24%) and 37.6 ms (-31%) for +91,441 B gzipped wasm
+# (+81,398 B net vs 0.0.23 after enabling `disable-assertions`). 3 was slower
+# than 2 (1,922 ms / 47.3 ms) and cost +9,334 B more gzipped wasm.
+[profile.release.package.rquickjs-sys]
+opt-level = 2
+
 # Dev and test builds keep only line tables, so panics, backtraces and ASan
 # reports still name file and line, and split the rest out of the binaries
 # (https://doc.rust-lang.org/cargo/reference/profiles.html#split-debuginfo).

@@ -377,6 +377,10 @@ impl Engine {
     }
 
     fn adopt_worker_requests(&mut self) -> bool {
+        if !self.runtime.has_worker_requests() {
+            self.prune_shared_workers();
+            return false;
+        }
         let requests = self.runtime.take_worker_requests();
         let mut applied = false;
         for request in requests {
@@ -444,6 +448,9 @@ impl Engine {
 
     // https://html.spec.whatwg.org/multipage/workers.html#worker-processing-model
     fn adopt_inline_workers(&mut self) -> bool {
+        if !self.runtime.worker_dir.has_pending_inline() {
+            return false;
+        }
         let starts = self.runtime.worker_dir.take_inline_starts();
         let adopted = !starts.is_empty();
         for start in starts {
@@ -637,6 +644,9 @@ impl Engine {
     }
 
     fn prune_shared_workers(&mut self) {
+        if self.shared_workers.is_empty() {
+            return;
+        }
         let dead: Vec<WorkerId> = self
             .shared_workers
             .values()
@@ -867,6 +877,9 @@ impl Engine {
     }
 
     fn adopt_pending_frames(&mut self) -> bool {
+        if !self.frames.values().any(Document::has_new_frames) {
+            return false;
+        }
         let mut adopted = false;
         let mut batch = Vec::new();
         loop {
@@ -983,28 +996,38 @@ impl Engine {
                     })
                     .unwrap_or(false)
             });
-            let Some(size) = self.frame_container_size(parent, container) else {
-                continue;
-            };
-            self.apply_frame_margins(parent, child, container);
             let parent_epoch = self
                 .frames
                 .get(&parent)
                 .map_or(0, crate::document::Document::layout_epoch);
+            self.apply_frame_margins(parent, child, container);
+            let synced = self
+                .frames
+                .get(&child)
+                .is_some_and(|document| document.frame_viewport_matches(parent_epoch));
+            let child_size = self
+                .frames
+                .get(&child)
+                .map(|document| (document.viewport.width, document.viewport.height));
+            if !parent_changed
+                && synced
+                && child_size.is_some_and(|size| {
+                    self.frame_container_settled_size(parent, container) == Some(size)
+                })
+            {
+                continue;
+            }
+            let Some(size) = self.frame_container_size(parent, container) else {
+                continue;
+            };
             let Some(document) = self.frames.get_mut(&child) else {
                 continue;
             };
             let viewport = document.viewport.with_size(size.0, size.1);
-            if !parent_changed
-                && document.frame_viewport_epoch() == parent_epoch
-                && document.viewport == viewport
-            {
-                continue;
-            }
             if document.viewport != viewport {
                 document.set_viewport(viewport);
             }
-            document.set_frame_viewport_epoch(parent_epoch);
+            document.set_frame_viewport(parent_epoch, viewport);
         }
     }
 
@@ -1121,15 +1144,29 @@ impl Engine {
         parent: FrameId,
         container: crate::dom::tree::NodeId,
     ) -> Option<(u32, u32)> {
+        {
+            let document = self.frames.get(&parent)?;
+            let world = document.world();
+            let world = world.borrow();
+            let mut parsed = world.document_mut(container)?;
+            crate::render::resolve_until_settled(
+                &mut parsed.document.base,
+                world.runtime.animation_seconds(),
+            );
+        }
+        self.frame_container_settled_size(parent, container)
+    }
+
+    fn frame_container_settled_size(
+        &self,
+        parent: FrameId,
+        container: crate::dom::tree::NodeId,
+    ) -> Option<(u32, u32)> {
         let zoom = self.frame_container_zoom(parent, container);
         let document = self.frames.get(&parent)?;
         let world = document.world();
         let world = world.borrow();
-        let mut parsed = world.document_mut(container)?;
-        crate::render::resolve_until_settled(
-            &mut parsed.document.base,
-            world.runtime.animation_seconds(),
-        );
+        let parsed = world.document(container)?;
         let node = parsed.document.base.get_node(container.node)?;
         let layout = node.final_layout();
         // https://drafts.csswg.org/css-viewport/#effective-zoom — the child viewport takes the content box's unscaled CSS length, so the layout size is divided by the effective zoom.
@@ -1994,6 +2031,7 @@ impl Engine {
         self.run_pending_unload_checks();
         self.reconcile_frames();
         let mut steps = 0_usize;
+        let mut frames: Vec<FrameId> = Vec::new();
         loop {
             if self.runtime.stop.is_set() {
                 return false;
@@ -2004,8 +2042,9 @@ impl Engine {
             steps += 1;
             self.drain_storage_events();
             let mut ran = false;
-            let frames: Vec<FrameId> = self.frames.keys().copied().collect();
-            for frame in frames {
+            frames.clear();
+            frames.extend(self.frames.keys().copied());
+            for &frame in &frames {
                 if std::time::Instant::now() >= yield_deadline {
                     return self.has_ready_work();
                 }
@@ -2539,11 +2578,7 @@ impl Engine {
 
     fn take_pending_work(&mut self) -> PendingWork {
         let mut work = PendingWork::default();
-        let frame_ids: Vec<FrameId> = self.frames.keys().copied().collect();
-        for frame in frame_ids {
-            let Some(document) = self.frames.get_mut(&frame) else {
-                continue;
-            };
+        for (&frame, document) in &mut self.frames {
             work.ran_scripts |= document.run_deferred_scripts();
             work.ran_scripts |= document.resume_parser_awaiting_realm();
             work.removed_containers
@@ -2569,6 +2604,9 @@ impl Engine {
 
     // https://html.spec.whatwg.org/multipage/window-object.html#windowproxy-set
     fn flush_pending_proxy_sets(&mut self) -> bool {
+        if !self.frames.values().any(Document::needs_proxy_sets_replay) {
+            return false;
+        }
         let pending: Vec<FrameId> = self
             .frames
             .iter()
@@ -2588,11 +2626,8 @@ impl Engine {
             {
                 continue;
             }
-            let writers: Vec<FrameId> = self.frames.keys().copied().collect();
-            for writer in writers {
-                if let Some(document) = self.frames.get_mut(&writer) {
-                    document.flush_frame_proxy_sets(frame);
-                }
+            for document in self.frames.values_mut() {
+                document.flush_frame_proxy_sets(frame);
             }
             if let Some(document) = self.frames.get_mut(&frame) {
                 document.mark_proxy_sets_replayed();
@@ -3544,13 +3579,15 @@ impl Engine {
     fn fire_ready_frame_loads(&mut self) -> bool {
         // https://html.spec.whatwg.org/multipage/window-object.html#the-window-object
         const EAGER_FRAME_REALM_CAP: usize = 8;
-        let mut frame_ids: Vec<FrameId> = self.frames.keys().copied().collect();
-        frame_ids.sort();
-        let total_pending: usize = frame_ids
-            .iter()
-            .filter_map(|parent| self.frames.get(parent))
-            .map(|document| document.pending_frame_loads().len())
+        let total_pending: usize = self
+            .frames
+            .values()
+            .map(Document::pending_frame_load_count)
             .sum();
+        if total_pending == 0 {
+            return false;
+        }
+        let frame_ids: Vec<FrameId> = self.frames.keys().copied().collect();
         let eager_realm = total_pending <= EAGER_FRAME_REALM_CAP;
         let mut fired = false;
         for parent in frame_ids {

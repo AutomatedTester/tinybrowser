@@ -515,10 +515,15 @@ impl GuestTab for Tab {
         }
         let original =
             runtime::drive_sync(self.handle.viewport())?.map_err(|error| error.to_string())?;
-        runtime::drive_sync(self.handle.set_viewport(original.with_size(width, height)))?
-            .map_err(|error| error.to_string())?;
+        let resized = original.width != width || original.height != height;
+        if resized {
+            runtime::drive_sync(self.handle.set_viewport(original.with_size(width, height)))?
+                .map_err(|error| error.to_string())?;
+        }
         let rendered = runtime::drive_sync(self.handle.render(FrameId::MAIN));
-        let _ = runtime::drive_sync(self.handle.set_viewport(original));
+        if resized {
+            let _ = runtime::drive_sync(self.handle.set_viewport(original));
+        }
         let frame = rendered?.map_err(|error| error.to_string())?;
         Ok(RenderedFrame {
             width: frame.width,
