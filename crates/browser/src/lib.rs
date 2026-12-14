@@ -107,7 +107,7 @@ pub use renderer::{
     PromptOutcome, RemoteValue, RequestInitiator, ResourceLimit, ScreenOrientation,
     ScreencastFormat, ScreencastFrame, ScreencastMetadata, ScreencastOptions, ScreenshotClip,
     ScreenshotFormat, ScreenshotRequest, ScriptFailure, ScriptInstallTiming, ScriptSource,
-    SerializedOrigin, StackFrame, TabError, TimeZone, Viewport, WorkerStart,
+    SerializedOrigin, StackFrame, TabError, TimeZone, UnloadCheck, Viewport, WorkerStart,
     is_structurally_valid_language_tag,
 };
 pub use sandbox::RendererSandbox;
