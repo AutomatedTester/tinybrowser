@@ -206,6 +206,7 @@ impl DownloadFile {
         }
     }
 
+    // https://w3c.github.io/webdriver-bidi/#event-browsingContext-downloadEnd — link the finished body into place, so the saved path never holds a zero-byte placeholder.
     pub(crate) fn finish(mut self) -> std::io::Result<String> {
         if let Some(file) = self.file.as_mut() {
             file.flush()?;
@@ -215,20 +216,10 @@ impl DownloadFile {
         }
         for index in 0..MAX_NAME_ATTEMPTS {
             let path = self.folder.join(numbered_name(&self.name, index));
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-            {
-                Ok(reserved) => {
-                    drop(reserved);
-                    match std::fs::rename(&self.partial, &path) {
-                        Ok(()) => return Ok(path.to_string_lossy().into_owned()),
-                        Err(error) => {
-                            let _ = std::fs::remove_file(&path);
-                            return Err(error);
-                        }
-                    }
+            match std::fs::hard_link(&self.partial, &path) {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(&self.partial);
+                    return Ok(path.to_string_lossy().into_owned());
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(error),

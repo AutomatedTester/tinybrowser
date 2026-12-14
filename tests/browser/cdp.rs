@@ -1537,7 +1537,10 @@ fn page_navigate_to_an_attachment_replies_aborted_without_waiting_for_the_timeou
     let saved = std::env::temp_dir()
         .join("tinybrowser-downloads")
         .join(&filename);
-    poll_until("the download to land", || saved.exists().then_some(()));
+    let partial = saved.with_file_name(format!("{filename}.part"));
+    poll_until("the download to finish", || {
+        (!partial.exists() && saved.exists()).then_some(())
+    });
     assert_eq!(std::fs::read(&saved).expect("saved file"), b"cdp download");
     let _ = std::fs::remove_file(saved);
 }
