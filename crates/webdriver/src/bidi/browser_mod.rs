@@ -425,6 +425,11 @@ impl ClientWindow {
 pub(crate) struct ClientWindows {
     windows: HashMap<TabId, ClientWindow>,
     active: Option<TabId>,
+    // https://w3c.github.io/webdriver-bidi/#command-browsingContext-create — a "tab" joins the tab strip of the active tab, a "window" starts its own.
+    strips: HashMap<TabId, TabId>,
+    // https://html.spec.whatwg.org/multipage/interaction.html#system-visibility-state
+    selected: HashMap<TabId, TabId>,
+    pushed: HashMap<TabId, browser::PageState>,
 }
 
 impl ClientWindows {
@@ -447,9 +452,70 @@ impl ClientWindows {
 
     pub(crate) fn activate(&mut self, tab: TabId) {
         self.active = Some(tab);
+        self.selected.insert(self.strip_of(tab), tab);
         if let Some(window) = self.windows.get_mut(&tab) {
             *window = window.reactivate();
         }
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-browsingContext-create
+    pub(crate) fn open(
+        &mut self,
+        tab: TabId,
+        in_tab_strip: bool,
+        background: bool,
+        live: &[TabId],
+    ) {
+        let opener = self.active(live).filter(|active| *active != tab);
+        let strip = match opener {
+            Some(active) if in_tab_strip => {
+                let strip = self.strip_of(active);
+                self.selected.entry(strip).or_insert(active);
+                strip
+            }
+            _ => tab,
+        };
+        self.strips.insert(tab, strip);
+        if background {
+            self.selected.entry(strip).or_insert(tab);
+        } else {
+            self.activate(tab);
+        }
+    }
+
+    fn strip_of(&self, tab: TabId) -> TabId {
+        self.strips.get(&tab).copied().unwrap_or(tab)
+    }
+
+    // https://html.spec.whatwg.org/multipage/interaction.html#system-visibility-state
+    pub(crate) fn page_focus_changes(
+        &mut self,
+        live: &[TabId],
+    ) -> Vec<(TabId, browser::PageState)> {
+        let active = self.active(live);
+        let mut changes = Vec::new();
+        for &tab in live {
+            let strip = self.strip_of(tab);
+            let selected = self
+                .selected
+                .get(&strip)
+                .copied()
+                .filter(|selected| live.contains(selected))
+                .or_else(|| {
+                    live.iter()
+                        .copied()
+                        .find(|other| self.strip_of(*other) == strip)
+                });
+            let focus = browser::PageState {
+                hidden: selected != Some(tab) || self.get(tab).state.is_minimized(),
+                unfocused: active != Some(tab),
+            };
+            if self.pushed.get(&tab) != Some(&focus) {
+                self.pushed.insert(tab, focus);
+                changes.push((tab, focus));
+            }
+        }
+        changes
     }
 
     pub(crate) fn set(&mut self, tab: TabId, window: ClientWindow) {
@@ -463,6 +529,12 @@ impl ClientWindows {
         self.windows.remove(&tab);
         if self.active == Some(tab) {
             self.active = None;
+        }
+        let strip = self.strip_of(tab);
+        self.strips.remove(&tab);
+        self.pushed.remove(&tab);
+        if self.selected.get(&strip) == Some(&tab) {
+            self.selected.remove(&strip);
         }
     }
 
@@ -597,6 +669,7 @@ pub(crate) async fn set_client_window_state(
         windows.set(tab_id, window);
         windows.active(&ids) == Some(tab_id)
     };
+    sync_page_focus(state).await;
     let viewport = tab
         .viewport()
         .await
@@ -643,11 +716,82 @@ pub(crate) async fn set_download_behavior(
     .await
 }
 
+// https://html.spec.whatwg.org/multipage/interaction.html#system-visibility-state
+pub(crate) async fn sync_page_focus(state: &Arc<BidiState>) {
+    let Ok(live) = state.browser.all_tabs() else {
+        return;
+    };
+    let changes = lock(&state.client_windows).page_focus_changes(&live);
+    if changes.is_empty() {
+        return;
+    }
+    for (tab, page) in changes {
+        if let Ok(handle) = state.browser.tab(tab) {
+            let _ = handle.set_page_state(page).await;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const NORMAL_SIZE: (u32, u32) = (800, 600);
+
+    fn focus(visible: bool, focused: bool) -> browser::PageState {
+        browser::PageState {
+            hidden: !visible,
+            unfocused: !focused,
+        }
+    }
+
+    // https://html.spec.whatwg.org/multipage/interaction.html#system-visibility-state
+    #[test]
+    fn a_tab_hides_the_tab_it_shares_a_strip_with_and_a_window_does_not() {
+        let (top, tab, window) = (TabId::new(1), TabId::new(2), TabId::new(3));
+        let mut windows = ClientWindows::default();
+        assert_eq!(
+            windows.page_focus_changes(&[top]),
+            vec![(top, focus(true, true))]
+        );
+        windows.open(tab, true, false, &[top, tab]);
+        assert_eq!(
+            windows.page_focus_changes(&[top, tab]),
+            vec![(top, focus(false, false)), (tab, focus(true, true))]
+        );
+        windows.activate(top);
+        windows.open(window, false, false, &[top, tab, window]);
+        assert_eq!(
+            windows.page_focus_changes(&[top, tab, window]),
+            vec![
+                (top, focus(true, false)),
+                (tab, focus(false, false)),
+                (window, focus(true, true)),
+            ]
+        );
+        windows.remove(window);
+        assert_eq!(
+            windows.page_focus_changes(&[top, tab]),
+            vec![(top, focus(true, true))]
+        );
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-browsingContext-create
+    #[test]
+    fn a_background_tab_stays_hidden_behind_the_active_tab() {
+        let (top, first, second) = (TabId::new(1), TabId::new(2), TabId::new(3));
+        let mut windows = ClientWindows::default();
+        windows.open(first, true, true, &[top, first]);
+        windows.open(second, true, true, &[top, first, second]);
+        assert_eq!(
+            windows.page_focus_changes(&[top, first, second]),
+            vec![
+                (top, focus(true, true)),
+                (first, focus(false, false)),
+                (second, focus(false, false)),
+            ]
+        );
+    }
 
     // https://w3c.github.io/webdriver-bidi/#command-browser-getClientWindows
     #[test]

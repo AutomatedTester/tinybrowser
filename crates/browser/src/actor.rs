@@ -324,6 +324,11 @@ enum Command {
         reply: ReplySender<()>,
     },
     Emulate(EmulationCommand),
+    // https://html.spec.whatwg.org/multipage/interaction.html#system-visibility-state
+    SetPageState {
+        state: renderer::PageState,
+        reply: ReplySender<()>,
+    },
     Identity {
         reply: ReplySender<net::ValidIdentity>,
     },
@@ -971,6 +976,12 @@ impl TabHandle {
             .await
     }
 
+    // https://html.spec.whatwg.org/multipage/interaction.html#system-visibility-state
+    pub async fn set_page_state(&self, state: renderer::PageState) -> Result<(), TabError> {
+        self.ask(|reply| Command::SetPageState { state, reply })
+            .await
+    }
+
     // https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setUserAgentOverride
     pub async fn identity(&self) -> Result<net::ValidIdentity, TabError> {
         self.ask(|reply| Command::Identity { reply }).await
@@ -1504,6 +1515,8 @@ struct Tab {
     prompts: Arc<PromptBroker>,
     // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-origin
     document_origin: url::Origin,
+    // https://html.spec.whatwg.org/multipage/interaction.html#system-visibility-state
+    page_state: renderer::PageState,
     // https://html.spec.whatwg.org/multipage/browsers.html#popup-sandboxing-flag-set
     popup_sandbox: renderer::SandboxFlags,
     // https://html.spec.whatwg.org/multipage/webappapis.html#secure-contexts
@@ -1567,6 +1580,7 @@ impl Tab {
                 time_zone: tab.time_zone.or_else(|| partition.emulation.time_zone()),
                 // https://w3c.github.io/webdriver-bidi/#get-webdriver-configuration-value
                 emulation: partition.emulation.resolve(Some(id)),
+                page: renderer::PageState::default(),
             }),
             url: net::about_blank(),
             space: MainSpace::Inherit,
@@ -1587,6 +1601,7 @@ impl Tab {
             prompts: events.prompts,
             document_origin: tab.document_origin,
             popup_sandbox: tab.popup_sandbox,
+            page_state: renderer::PageState::default(),
             creator_secure_context: tab.creator_secure_context,
             site: None,
             events_rx: None,
@@ -2615,6 +2630,7 @@ impl Tab {
             secure_context: None,
             time_zone: self.time_zone(),
             emulation: self.emulation(),
+            page: self.page_state,
         }
     }
 
@@ -4402,7 +4418,7 @@ impl Command {
             },
             LoadHtml, LoadHtmlAt, ImportHistory, Goto, Execute, AddInitScript, MountInitScript,
             ReleaseHeldBindings, AddBinding, RemoveInitScript, SetViewport, Identity,
-            SetExtraHeaders, Viewport, ContentSize, ScheduleState, Dom, Screenshot, Render,
+            SetPageState, SetExtraHeaders, Viewport, ContentSize, ScheduleState, Dom, Screenshot, Render,
             DocumentGeneration, RunUntilLoadTimeout, RunUntilJsTrue, AdoptRenderer
         )
     }
@@ -4471,6 +4487,9 @@ impl Command {
                 reply,
             } => answer(reply, set_viewport(tab, frame, viewport).await),
             Command::Emulate(emulate) => emulate.serve(tab).await,
+            Command::SetPageState { state, reply } => {
+                answer(reply, set_page_state(tab, state).await);
+            }
             Command::Identity { reply } => answer(reply, Ok(tab.network.identity())),
             Command::SetExtraHeaders { headers, reply } => {
                 answer(reply, set_extra_headers(tab, &headers));
@@ -4779,6 +4798,20 @@ async fn sync_emulation(tab: &mut Tab) -> Result<(), TabError> {
         })
         .await
         .and_then(reply_unit)?;
+    }
+    Ok(())
+}
+
+// https://html.spec.whatwg.org/multipage/interaction.html#system-visibility-state
+async fn set_page_state(tab: &mut Tab, state: renderer::PageState) -> Result<(), TabError> {
+    tab.page_state = state;
+    if let Some(mount) = tab.pending_mount.as_mut() {
+        mount.mount.tab.page = state;
+    }
+    if tab.renderer.is_some() {
+        tab.renderer_request(RendererCommand::SetPageState { state })
+            .await
+            .and_then(reply_unit)?;
     }
     Ok(())
 }

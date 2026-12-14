@@ -106,7 +106,7 @@ pub use renderer::{
     DEFAULT_VIEWPORT, DeviceScaleFactor, DomBoxModel, DomNode, DomNodeState, DomRect,
     DomRemoteNode, DomReply, DomRequest, DomStyleSheet, EventOverflow, FiniteF64, FontConfig,
     ForcedColorsTheme, FrameId, GeolocationCoordinates, GeolocationEmulation, MediaFeature,
-    MediaFeatureValue, MediaKeyword, MediaMatch, OrientationType, Override, PromptKind,
+    MediaFeatureValue, MediaKeyword, MediaMatch, OrientationType, Override, PageState, PromptKind,
     PromptOutcome, RemoteValue, RequestInitiator, ResourceLimit, ScreenOrientation,
     ScreencastFormat, ScreencastFrame, ScreencastMetadata, ScreencastOptions, ScreenshotClip,
     ScreenshotFormat, ScreenshotRequest, ScriptFailure, ScriptInstallTiming, ScriptSource,

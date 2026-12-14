@@ -3617,6 +3617,11 @@ impl Document {
         self.settle_layout();
     }
 
+    // https://html.spec.whatwg.org/multipage/interaction.html#update-the-visibility-state
+    pub(crate) fn report_visibility_change(&mut self) {
+        self.fire_js(super::js::JsRealm::report_visibility_change);
+    }
+
     // https://w3c.github.io/webdriver-bidi/#module-emulation
     pub(crate) fn report_emulation_changes(&mut self) {
         self.fire_js(super::js::JsRealm::report_emulation_changes);
@@ -6536,6 +6541,7 @@ mod tests {
                     ),
                     tab: TabState {
                         emulation,
+                        page: crate::protocol::PageState::default(),
                         ..TabState::default()
                     },
                     body: br#"<!doctype html>

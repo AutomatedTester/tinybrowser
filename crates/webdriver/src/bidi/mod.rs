@@ -1036,6 +1036,7 @@ fn lifecycle_task(
                     if let Some(cancel) = lock(&state.attached_tabs).remove(&tab) {
                         let _ = cancel.send(());
                     }
+                    browser_mod::sync_page_focus(&state).await;
                 }
                 BrowserLifecycleEvent::RendererCrashed { .. }
                 | BrowserLifecycleEvent::RendererReloadedAfterCrash { .. } => {}

@@ -1392,6 +1392,20 @@ impl JsRealm {
         })
     }
 
+    // https://html.spec.whatwg.org/multipage/interaction.html#update-the-visibility-state
+    pub(crate) fn report_visibility_change(&self) -> Result<(), JsError> {
+        self.with_budget(None, MicrotaskCheckpoint::Perform, || {
+            self.context.with(|ctx| {
+                let host = bridge::object(&ctx)?;
+                let Some(func) = host.get::<_, Option<Function>>("__tbVisibilityChanged")? else {
+                    return Ok(());
+                };
+                func.call::<_, ()>(())?;
+                Ok(())
+            })
+        })
+    }
+
     // https://html.spec.whatwg.org/multipage/system-state.html#event-online
     pub(crate) fn report_network_state_changes(&self) -> Result<(), JsError> {
         self.with_budget(None, MicrotaskCheckpoint::Perform, || {
