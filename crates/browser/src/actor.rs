@@ -3450,7 +3450,7 @@ impl Tab {
         let Some(origin) = self.frame_origin(frame) else {
             return;
         };
-        if !history_url_matches_origin(&origin, self.frame_url(frame), &url) {
+        if !frame_url_can_be_rewritten(&origin, self.frame_url(frame), &url) {
             return;
         }
         let Some(navigable) = NavigableUrl::from_url(url.clone()).ok() else {
@@ -5113,13 +5113,10 @@ fn frame_document_origin(
 }
 
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#can-have-its-url-rewritten
-fn history_url_matches_origin(origin: &url::Origin, current: Option<&Url>, url: &Url) -> bool {
-    match origin {
-        url::Origin::Tuple(..) => web_origin::from_url(url) == *origin,
-        url::Origin::Opaque(_) => {
-            current.is_some_and(|current| same_document(current, url.as_str()))
-        }
-    }
+// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-open-steps — document.open keeps a document whose URL and origin disagree (an about:blank popup opened by a tuple-origin document), so an origin-equal URL stays rewritable here.
+fn frame_url_can_be_rewritten(origin: &url::Origin, current: Option<&Url>, url: &Url) -> bool {
+    current.is_some_and(|current| renderer::can_have_url_rewritten(current, url))
+        || matches!(origin, url::Origin::Tuple(..)) && web_origin::from_url(url) == *origin
 }
 
 // https://html.spec.whatwg.org/multipage/browsers.html#concept-document-origin
@@ -5180,7 +5177,7 @@ mod tests {
 
     use super::{
         MainNavigationReports, TabError, TabEvent, TabId, TabTask, frame_document_origin,
-        history_url_matches_origin, main_navigation_claim, same_document, seed_child_navigable,
+        frame_url_can_be_rewritten, main_navigation_claim, same_document, seed_child_navigable,
         unmounted_document_origin,
     };
     use crate::browser::TabRegistry;
@@ -5243,24 +5240,72 @@ mod tests {
         let opaque = url::Origin::new_opaque();
         let same = Url::parse("https://a.test/page?q#pushed").expect("url");
         let other_path = Url::parse("https://a.test/other").expect("url");
-        assert!(history_url_matches_origin(
+        assert!(frame_url_can_be_rewritten(
             &opaque,
             Some(&current),
             &current
         ));
-        assert!(history_url_matches_origin(&opaque, Some(&current), &same));
-        assert!(!history_url_matches_origin(
+        assert!(frame_url_can_be_rewritten(&opaque, Some(&current), &same));
+        assert!(frame_url_can_be_rewritten(
             &opaque,
             Some(&current),
             &other_path
         ));
-        assert!(!history_url_matches_origin(&opaque, None, &same));
+        assert!(!frame_url_can_be_rewritten(
+            &opaque,
+            Some(&current),
+            &Url::parse("https://b.test/page").expect("url"),
+        ));
+        assert!(!frame_url_can_be_rewritten(&opaque, None, &same));
         let tuple = current.origin();
-        assert!(history_url_matches_origin(&tuple, None, &other_path));
-        assert!(!history_url_matches_origin(
+        assert!(frame_url_can_be_rewritten(&tuple, None, &other_path));
+        assert!(!frame_url_can_be_rewritten(
             &tuple,
             None,
             &Url::parse("https://b.test/page").expect("url"),
+        ));
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-to-a-fragment
+    #[test]
+    fn a_blank_document_with_an_inherited_origin_records_a_fragment() {
+        let creator = Url::parse("https://a.test/page").expect("url").origin();
+        let current = Url::parse("about:blank").expect("url");
+        let fragment = Url::parse("about:blank#frag").expect("url");
+        assert!(frame_url_can_be_rewritten(
+            &creator,
+            Some(&current),
+            &fragment
+        ));
+        assert!(!frame_url_can_be_rewritten(
+            &creator,
+            Some(&current),
+            &Url::parse("about:blank?q").expect("url"),
+        ));
+        let data = Url::parse("data:text/html,<p>a</p>").expect("url");
+        let fragment = Url::parse("data:text/html,<p>a</p>#frag").expect("url");
+        assert!(frame_url_can_be_rewritten(
+            &data.origin(),
+            Some(&data),
+            &fragment
+        ));
+    }
+
+    // https://html.spec.whatwg.org/multipage/nav-history-apis.html#can-have-its-url-rewritten — Chromium registers chrome-extension as a standard scheme, so an extension page records a path or query change.
+    #[test]
+    fn an_extension_document_records_a_path_change() {
+        let page = Url::parse("chrome-extension://abcdefghijklmnopabcdefghijklmnop/page.html")
+            .expect("url");
+        let origin = web_origin::from_url(&page);
+        let dashboard =
+            Url::parse("chrome-extension://abcdefghijklmnopabcdefghijklmnop/dashboard.html")
+                .expect("url");
+        assert!(frame_url_can_be_rewritten(&origin, Some(&page), &dashboard));
+        assert!(!frame_url_can_be_rewritten(
+            &origin,
+            Some(&page),
+            &Url::parse("chrome-extension://ponmlkjihgfedcbaponmlkjihgfedcba/dashboard.html")
+                .expect("url"),
         ));
     }
 

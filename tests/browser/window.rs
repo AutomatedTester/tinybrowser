@@ -149,6 +149,192 @@ fn opening_the_current_context_with_no_url_keeps_its_document() {
     );
 }
 
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-to-a-fragment
+// https://html.spec.whatwg.org/multipage/nav-history-apis.html#shared-history-push/replace-state-steps
+#[test]
+fn a_blank_popup_records_a_fragment_and_a_pushed_url() {
+    let (listener, address) = server();
+    let port = address.port();
+    let page = "<!doctype html><script>window.__popup = window.open('');</script>";
+    TestServer::serve_on(listener, vec![("/start", ok("text/html", page.as_bytes()))]);
+    let (_fixture, mut client, _session) = open_page(
+        "tinybrowser-popup-history",
+        &format!("http://127.0.0.1:{port}/start"),
+    );
+    let popup = popup_target(&mut client, "about:blank");
+    let popup_session = attach(&mut client, &popup);
+    assert_eq!(
+        evaluate(&mut client, &popup_session, "history.length"),
+        json!(1),
+        "a new popup has the initial about:blank entry"
+    );
+
+    evaluate(&mut client, &popup_session, "location.hash = 'q'");
+    wait_for_value(
+        &mut client,
+        &popup_session,
+        "location.href === 'about:blank#q' && history.length === 2",
+        &json!(true),
+    );
+    assert_eq!(
+        target_url(&mut client, &popup),
+        "about:blank#q",
+        "the tab records the fragment navigation"
+    );
+
+    evaluate(
+        &mut client,
+        &popup_session,
+        "history.pushState({step: 2}, '', '#pushed')",
+    );
+    wait_for_value(
+        &mut client,
+        &popup_session,
+        "location.href === 'about:blank#pushed' && history.length === 3 && history.state.step === 2",
+        &json!(true),
+    );
+    assert_eq!(
+        target_url(&mut client, &popup),
+        "about:blank#pushed",
+        "the tab records the pushed URL"
+    );
+}
+
+// https://html.spec.whatwg.org/multipage/nav-history-apis.html#shared-history-push/replace-state-steps
+#[test]
+fn a_sandboxed_frame_may_push_a_path() {
+    let (listener, address) = server();
+    let port = address.port();
+    let page = "<!doctype html><script>window.__answers = [];\
+        window.addEventListener('message', function (event) { window.__answers.push(String(event.data)); });\
+        </script><iframe sandbox=\"allow-scripts\" src=\"/frame\"></iframe>";
+    let frame = "<!doctype html><script>\
+        try { history.pushState({pushed: 1}, '', '/moved'); }\
+        catch (error) { parent.postMessage('threw:' + error.name, '*'); }\
+        parent.postMessage('ok:' + location.pathname + ':' + history.length, '*');\
+        </script>";
+    TestServer::serve_on(
+        listener,
+        vec![
+            ("/start", ok("text/html", page.as_bytes())),
+            ("/frame", ok("text/html", frame.as_bytes())),
+        ],
+    );
+    let (_fixture, mut client, session) = open_page(
+        "tinybrowser-sandboxed-history",
+        &format!("http://127.0.0.1:{port}/start"),
+    );
+
+    wait_for_value(&mut client, &session, "window.__answers.length", &json!(1));
+    assert_eq!(
+        evaluate(&mut client, &session, "window.__answers[0]"),
+        json!("ok:/moved:2"),
+        "an opaque-origin frame rewrites its own path and the browser records the entry"
+    );
+    poll_until("the browser to record the child frame URL", || {
+        child_frame_url(&mut client, &session).filter(|url| url.ends_with("/moved"))
+    });
+}
+
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigation-must-be-a-replace
+#[test]
+fn a_blank_popup_keeps_a_pushed_entry_when_it_navigates() {
+    let (listener, address) = server();
+    let port = address.port();
+    let page = "<!doctype html><script>window.__popup = window.open('');</script>";
+    TestServer::serve_on(
+        listener,
+        vec![
+            ("/start", ok("text/html", page.as_bytes())),
+            ("/next", ok("text/html", b"<!doctype html>next")),
+        ],
+    );
+    let (_fixture, mut client, _session) = open_page(
+        "tinybrowser-popup-replace",
+        &format!("http://127.0.0.1:{port}/start"),
+    );
+    let popup = popup_target(&mut client, "about:blank");
+    let popup_session = attach(&mut client, &popup);
+
+    evaluate(
+        &mut client,
+        &popup_session,
+        "history.pushState({step: 1}, '', '#pushed')",
+    );
+    wait_for_value(
+        &mut client,
+        &popup_session,
+        "history.length === 2 && location.href === 'about:blank#pushed'",
+        &json!(true),
+    );
+
+    evaluate(
+        &mut client,
+        &popup_session,
+        &format!("location.href = 'http://127.0.0.1:{port}/next'"),
+    );
+    crate::fixture::wait_for_load(&mut client, &popup_session, Duration::from_secs(10));
+    wait_for_value(
+        &mut client,
+        &popup_session,
+        &format!("location.href === 'http://127.0.0.1:{port}/next' && history.length === 2"),
+        &json!(true),
+    );
+
+    evaluate(&mut client, &popup_session, "history.back()");
+    let after_back = poll_until("the popup to traverse back", || {
+        let state = evaluate(
+            &mut client,
+            &popup_session,
+            "[location.href, history.length].join('|')",
+        );
+        (state != json!(format!("http://127.0.0.1:{port}/next|2"))).then_some(state)
+    });
+    assert_eq!(
+        after_back,
+        json!("about:blank|2"),
+        "the traversal replaces the pushed entry with the navigation and keeps the first entry"
+    );
+    assert_eq!(target_url(&mut client, &popup), "about:blank");
+}
+
+fn popup_target(client: &mut cdp::Client, url: &str) -> String {
+    poll_until(&format!("a target at {url}"), || {
+        target_infos(client)
+            .iter()
+            .find(|target| target["url"].as_str() == Some(url))
+            .and_then(|target| target["targetId"].as_str())
+            .map(str::to_owned)
+    })
+}
+
+fn target_url(client: &mut cdp::Client, target_id: &str) -> String {
+    target_infos(client)
+        .iter()
+        .find(|target| target["targetId"].as_str() == Some(target_id))
+        .and_then(|target| target["url"].as_str())
+        .unwrap_or_default()
+        .to_owned()
+}
+
+fn target_infos(client: &mut cdp::Client) -> Vec<serde_json::Value> {
+    client
+        .call("Target.getTargets", &json!({}), None)
+        .expect("targets")["targetInfos"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn child_frame_url(client: &mut cdp::Client, session: &str) -> Option<String> {
+    let tree = client
+        .call("Page.getFrameTree", &json!({}), Some(session))
+        .expect("frame tree");
+    tree["frameTree"]["childFrames"].as_array()?.first()?["frame"]["url"]
+        .as_str()
+        .map(str::to_owned)
+}
+
 // https://html.spec.whatwg.org/multipage/browsers.html#sandboxed-auxiliary-navigation-browsing-context-flag
 #[test]
 fn a_sandbox_without_allow_popups_cannot_open_a_context_by_spelling() {
