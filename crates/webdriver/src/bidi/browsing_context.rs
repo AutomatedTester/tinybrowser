@@ -318,6 +318,9 @@ pub(crate) async fn navigate(state: &Arc<BidiState>, params: &Value) -> BidiResu
     } else {
         let aborted = wait_unless_aborted(&tab, frame, wait, events, ended).await;
         state.navigations.lock().await.finish_command(&nav_id);
+        if wait == "complete" && matches!(aborted, Ok(None)) {
+            wait_for_load_event(state, tab.id(), frame, &nav_id).await;
+        }
         match aborted? {
             Some(url) => url,
             None if wait == "none" => resolved.to_string(),
@@ -365,6 +368,30 @@ async fn wait_unless_aborted(
         result = wait_readiness(tab, frame, wait, events) => result.map(|()| None),
     }
 }
+
+// https://w3c.github.io/webdriver-bidi/#await-a-navigation — the load event is sent before the navigate command that waited for "complete" returns.
+async fn wait_for_load_event(state: &Arc<BidiState>, tab: TabId, frame: FrameId, id: &str) {
+    let deadline = std::time::Instant::now() + LOAD_EVENT_GRACE;
+    loop {
+        let notify = state.navigations.lock().await.load_emitted();
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if !state
+            .navigations
+            .lock()
+            .await
+            .load_pending((tab, frame), id)
+        {
+            return;
+        }
+        if rt::timeout_at(deadline, notified).await.is_err() {
+            return;
+        }
+    }
+}
+
+const LOAD_EVENT_GRACE: Duration = Duration::from_secs(2);
 
 fn navigation_end(end: NavigationEnd) -> Result<Option<String>, BidiError> {
     match end {

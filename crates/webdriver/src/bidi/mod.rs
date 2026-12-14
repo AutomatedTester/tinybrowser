@@ -316,6 +316,10 @@ pub(crate) struct Navigations {
     loading: HashMap<(TabId, FrameId), PendingNavigation>,
     failed: HashMap<(TabId, FrameId), PendingNavigation>,
     waiters: HashMap<String, NavigationWaiter>,
+    // https://w3c.github.io/webdriver-bidi/#event-browsingContext-load
+    emitting_load: HashSet<String>,
+    // https://w3c.github.io/webdriver-bidi/#event-browsingContext-load
+    load_emitted: Arc<tokio::sync::Notify>,
     // https://w3c.github.io/webdriver-bidi/#download-id-map
     downloads: HashMap<browser::DownloadId, DownloadIds>,
 }
@@ -553,7 +557,31 @@ impl Navigations {
 
     // https://w3c.github.io/webdriver-bidi/#event-browsingContext-load
     fn loaded(&mut self, key: (TabId, FrameId)) -> Option<String> {
-        self.loading.remove(&key).map(|nav| nav.id)
+        let id = self.loading.remove(&key)?.id;
+        self.emitting_load.insert(id.clone());
+        Some(id)
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#event-browsingContext-load
+    fn load_sent(&mut self, id: &str) {
+        if self.emitting_load.remove(id) {
+            self.load_emitted.notify_waiters();
+        }
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#await-a-navigation — the load event is sent before the navigate command that waited for "complete" returns.
+    pub(crate) fn load_pending(&self, key: (TabId, FrameId), id: &str) -> bool {
+        self.emitting_load.contains(id)
+            || self.loading.get(&key).is_some_and(|nav| nav.id == id)
+            || self.started.get(&key).is_some_and(|nav| nav.id == id)
+            || self
+                .requested
+                .get(&key)
+                .is_some_and(|queue| queue.iter().any(|nav| nav.id == id))
+    }
+
+    pub(crate) fn load_emitted(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.load_emitted)
     }
 
     // https://w3c.github.io/webdriver-bidi/#event-browsingContext-fragmentNavigated
@@ -1374,6 +1402,9 @@ async fn emit_nav_event(state: &Arc<BidiState>, ev: NavEvent<'_>) {
             }),
         )
         .await;
+    if let (NavStage::Loaded, Some(id)) = (ev.stage, navigation.as_deref()) {
+        state.navigations.lock().await.load_sent(id);
+    }
 }
 
 // https://html.spec.whatwg.org/multipage/document-lifecycle.html#destroy-a-child-navigable
@@ -2393,6 +2424,21 @@ mod tests {
 
     fn request(navs: &mut Navigations, tab: u64) -> String {
         navs.request(TabId::new(tab), FrameId::MAIN, A, false).0
+    }
+
+    #[test]
+    fn a_navigation_is_pending_a_load_event_until_the_event_is_sent() {
+        let mut navs = Navigations::default();
+        let id = request(&mut navs, 1);
+        assert!(navs.load_pending(key(1), &id));
+        assert_eq!(navs.start(key(1), A).0, id);
+        assert!(navs.load_pending(key(1), &id));
+        assert_eq!(navs.commit(key(1)).0, Some(id.clone()));
+        assert!(navs.load_pending(key(1), &id));
+        assert_eq!(navs.loaded(key(1)), Some(id.clone()));
+        assert!(navs.load_pending(key(1), &id));
+        navs.load_sent(&id);
+        assert!(!navs.load_pending(key(1), &id));
     }
 
     #[test]
