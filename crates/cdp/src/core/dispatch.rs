@@ -2728,6 +2728,12 @@ pub(crate) async fn wait_for_navigation(
         loop {
             match events.recv().await {
                 Some(TabEvent::Navigated) => return Ok(()),
+                // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-navigate — a main-frame navigation that becomes a download aborts the navigation, as in Chromium, and must not hold the command for its timeout.
+                Some(TabEvent::DownloadWillBegin(started))
+                    if started.frame == FrameId::MAIN && started.navigation =>
+                {
+                    return Err("net::ERR_ABORTED");
+                }
                 Some(TabEvent::NavigationFailed(reason)) => {
                     return Err(match reason {
                         browser::NavigationFailure::Aborted => "net::ERR_ABORTED",

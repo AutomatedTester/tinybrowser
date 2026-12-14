@@ -330,6 +330,7 @@ pub(crate) struct NavigationWaiter {
 pub(crate) struct DownloadIds {
     download: String,
     navigation: Option<String>,
+    key: (TabId, FrameId),
 }
 
 pub(crate) struct PendingNavigation {
@@ -469,6 +470,8 @@ impl Navigations {
         mut matches: impl FnMut((TabId, FrameId)) -> bool,
     ) -> Vec<EndedNavigation> {
         let mut pending = Vec::new();
+        // https://w3c.github.io/webdriver-bidi/#download-id-map — a download whose browsing context is gone has no end event to wait for.
+        self.downloads.retain(|_, ids| !matches(ids.key));
         let failed: Vec<_> = self
             .failed
             .keys()
@@ -607,19 +610,15 @@ impl Navigations {
         let ids = DownloadIds {
             download: new_navigation_id(),
             navigation,
+            key,
         };
         self.downloads.insert(download, ids.clone());
         ids
     }
 
     // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-download-end
-    fn download_end(&mut self, download: browser::DownloadId) -> DownloadIds {
-        self.downloads
-            .remove(&download)
-            .unwrap_or_else(|| DownloadIds {
-                download: new_navigation_id(),
-                navigation: None,
-            })
+    fn download_end(&mut self, download: browser::DownloadId) -> Option<DownloadIds> {
+        self.downloads.remove(&download)
     }
 
     // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationFailed
@@ -1588,6 +1587,10 @@ async fn emit_history_updated(
         .await;
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one ordered match maps every navigation tab event to the browsingContext event it emits"
+)]
 async fn forward_nav_tab_event(
     state: &Arc<BidiState>,
     tab_id: TabId,
@@ -1702,6 +1705,10 @@ fn enqueue_log(log_tx: &mpsc::UnboundedSender<log::LogJob>, job: log::LogJob) {
     let _ = log_tx.send(job);
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one ordered match routes every tab event to the module that owns it"
+)]
 async fn forward_tab_event(
     state: &Arc<BidiState>,
     tab_id: TabId,
@@ -1853,6 +1860,9 @@ async fn forward_download_end(
         .lock()
         .await
         .download_end(finished.download);
+    let Some(ids) = ids else {
+        return;
+    };
     let mut params = json!({
         "context": format_context_id(tab_id, finished.frame),
         "download": ids.download,
@@ -2532,7 +2542,7 @@ mod tests {
         let mut navs = Navigations::default();
         let (requested, mut rx) = navs.request(key.0, key.1, A, false);
         navs.start(key, A);
-        let download = browser::DownloadId::new(7);
+        let download = browser::DownloadId::next();
         let ids = navs.download_will_begin(key, download, B, true);
         assert_eq!(ids.navigation, Some(requested.clone()));
         assert_eq!(
@@ -2540,7 +2550,9 @@ mod tests {
             Ok(NavigationEnd::DownloadStarted { url: B.to_owned() })
         );
         assert_eq!(navs.for_request(key), None);
-        let end = navs.download_end(download);
+        let end = navs
+            .download_end(download)
+            .expect("the download is still tracked");
         assert_eq!(end.download, ids.download);
         assert_eq!(end.navigation, Some(requested));
     }
@@ -2551,9 +2563,21 @@ mod tests {
         let key = (TabId::new(1), FrameId::MAIN);
         let mut navs = Navigations::default();
         let started = navs.start(key, A).0;
-        let ids = navs.download_will_begin(key, browser::DownloadId::new(8), B, false);
+        let ids = navs.download_will_begin(key, browser::DownloadId::next(), B, false);
         assert_eq!(ids.navigation, None);
         assert_eq!(navs.for_request(key), Some(started));
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#download-id-map
+    #[test]
+    fn closing_a_tab_drops_its_pending_downloads() {
+        let key = (TabId::new(1), FrameId::MAIN);
+        let mut navs = Navigations::default();
+        let download = browser::DownloadId::next();
+        navs.download_will_begin(key, download, A, false);
+        let ended = navs.discard_where(|closed| closed.0 == key.0);
+        assert!(ended.is_empty());
+        assert!(navs.download_end(download).is_none());
     }
 
     #[test]

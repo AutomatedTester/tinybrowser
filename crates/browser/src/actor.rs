@@ -2528,6 +2528,26 @@ impl Tab {
         let result = match result {
             Ok(outcome) if download::is_attachment(&outcome.headers) => {
                 self.traversal = None;
+                // https://html.spec.whatwg.org/multipage/browsers.html#sandboxed-downloads-browsing-context-flag
+                let sandbox = self
+                    .tabs
+                    .frame_sandbox(self.id, FrameId::MAIN)
+                    .unwrap_or(self.popup_sandbox);
+                if sandbox.contains(net::SandboxFlag::Downloads) {
+                    if let Some(ref req_meta) = outcome.request_meta
+                        && matches!(outcome.body, NavBody::Stream(_))
+                    {
+                        self.network.broker().fetch_error(
+                            req_meta,
+                            &outcome.final_url,
+                            "net::ERR_ABORTED",
+                        );
+                    }
+                    self.navigation_failed = true;
+                    self.record_event(TabEvent::NavigationFailed(NavigationFailure::Aborted))
+                        .await;
+                    return;
+                }
                 self.download_navigation(outcome).await;
                 return;
             }
@@ -2961,36 +2981,30 @@ impl Tab {
         let Some(origin) = origin else {
             return;
         };
-        // https://html.spec.whatwg.org/multipage/links.html#as-a-download — the renderer only asks for data:, blob: and same-origin URLs; the browser checks again.
+        // https://html.spec.whatwg.org/multipage/links.html#handle-as-a-download — the renderer only asks for data:, blob: and same-origin URLs; the browser checks again.
         let eligible = url.scheme() == "data" || (origin.is_tuple() && url.origin() == origin);
         if !eligible {
             return;
         }
-        let download = DownloadId::next();
-        let suggested_filename = download::suggested_filename(filename, &url);
-        self.record_event(TabEvent::DownloadWillBegin(DownloadStarted {
-            frame,
-            download,
-            url: url.to_string(),
-            suggested_filename: suggested_filename.clone(),
-            navigation: false,
-        }))
-        .await;
         let job = DownloadJob {
             frame,
-            download,
+            download: DownloadId::next(),
             url: url.to_string(),
+            navigation: false,
             events: self.events.clone(),
         };
+        let suggested_filename = download::suggested_filename(None, filename, &url);
         let Some(folder) =
             download::destination(self.partition.emulation.download_behavior(Some(self.id)))
         else {
+            job.begin(suggested_filename).await;
             job.end(DownloadOutcome::Canceled).await;
             return;
         };
         if let Ok(navigable) = NavigableUrl::from_url(url.clone())
             && matches!(navigable.scheme(), "data" | "blob")
         {
+            job.begin(suggested_filename.clone()).await;
             let outcome = match self.decode_local_navigation(&navigable) {
                 Some((_, body, _)) => save_bytes(&folder, &suggested_filename, &body),
                 None => DownloadOutcome::Canceled,
@@ -3008,13 +3022,25 @@ impl Tab {
             referrer_policy: net::ReferrerPolicy::default(),
             user_activated: true,
         };
+        let attribute = filename.map(str::to_owned);
         let network = self.network.clone();
         drop(rt::spawn(async move {
-            let outcome = match network.navigate(&url, Some(&initiator)).await {
-                Ok(response) => {
-                    save_response(&network, response, &folder, &suggested_filename).await
-                }
-                Err(_) => DownloadOutcome::Canceled,
+            let outcome = if let Ok(response) = network.navigate(&url, Some(&initiator)).await {
+                let suggested_filename = download::suggested_filename(
+                    download::attachment_filename(&response.headers).as_deref(),
+                    attribute.as_deref(),
+                    &response.final_url,
+                );
+                job.begin(suggested_filename.clone()).await;
+                save_response(&network, response, &folder, &suggested_filename).await
+            } else {
+                job.begin(download::suggested_filename(
+                    None,
+                    attribute.as_deref(),
+                    &url,
+                ))
+                .await;
+                DownloadOutcome::Canceled
             };
             job.end(outcome).await;
         }));
@@ -3034,56 +3060,40 @@ impl Tab {
         if !matches!(url.scheme(), "http" | "https") {
             return;
         }
-        let download = DownloadId::next();
-        let suggested_filename = download::suggested_filename(filename, &url);
-        self.record_event(TabEvent::DownloadWillBegin(DownloadStarted {
+        let job = DownloadJob {
             frame,
-            download,
+            download: DownloadId::next(),
             url: url.to_string(),
-            suggested_filename: suggested_filename.clone(),
             navigation: true,
-        }))
-        .await;
+            events: self.events.clone(),
+        };
+        let suggested_filename = download::suggested_filename(filename, None, &url);
+        job.begin(suggested_filename.clone()).await;
         let outcome = match download::destination(
             self.partition.emulation.download_behavior(Some(self.id)),
         ) {
             Some(folder) => save_bytes(&folder, &suggested_filename, body),
             None => DownloadOutcome::Canceled,
         };
-        self.record_event(TabEvent::DownloadEnd(DownloadFinished {
-            frame,
-            download,
-            url: url.to_string(),
-            outcome,
-        }))
-        .await;
+        job.end(outcome).await;
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#populating-a-session-history-entry
     async fn download_navigation(&mut self, outcome: NavOutcome) {
-        let download = DownloadId::next();
         let url = outcome.final_url.clone();
-        let disposition = net::ContentDisposition::from_headers(&outcome.headers);
-        let suggested_filename = download::suggested_filename(
-            disposition
-                .as_ref()
-                .and_then(|parsed| parsed.filename.as_deref()),
-            &url,
-        );
-        self.record_event(TabEvent::DownloadWillBegin(DownloadStarted {
-            frame: FrameId::MAIN,
-            download,
-            url: url.to_string(),
-            suggested_filename: suggested_filename.clone(),
-            navigation: true,
-        }))
-        .await;
         let job = DownloadJob {
             frame: FrameId::MAIN,
-            download,
+            download: DownloadId::next(),
             url: url.to_string(),
+            navigation: true,
             events: self.events.clone(),
         };
+        let suggested_filename = download::suggested_filename(
+            download::attachment_filename(&outcome.headers).as_deref(),
+            None,
+            &url,
+        );
+        job.begin(suggested_filename.clone()).await;
         let Some(folder) =
             download::destination(self.partition.emulation.download_behavior(Some(self.id)))
         else {
@@ -3659,10 +3669,28 @@ struct DownloadJob {
     frame: FrameId,
     download: DownloadId,
     url: String,
+    navigation: bool,
     events: TabNotifier,
 }
 
 impl DownloadJob {
+    // https://w3c.github.io/webdriver-bidi/#event-browsingContext-downloadWillBegin
+    async fn begin(&self, suggested_filename: String) {
+        let _result = self
+            .events
+            .notify(
+                TabEvent::DownloadWillBegin(DownloadStarted {
+                    frame: self.frame,
+                    download: self.download,
+                    url: self.url.clone(),
+                    suggested_filename,
+                    navigation: self.navigation,
+                }),
+                Queue::Data,
+            )
+            .await;
+    }
+
     async fn end(self, outcome: DownloadOutcome) {
         let _result = self
             .events
@@ -3679,7 +3707,7 @@ impl DownloadJob {
     }
 }
 
-// https://html.spec.whatwg.org/multipage/links.html#as-a-download
+// https://html.spec.whatwg.org/multipage/links.html#handle-as-a-download
 fn save_bytes(folder: &std::path::Path, name: &str, body: &[u8]) -> DownloadOutcome {
     let saved = DownloadFile::create(folder, name).and_then(|mut file| {
         file.write(body)?;
@@ -3690,13 +3718,13 @@ fn save_bytes(folder: &std::path::Path, name: &str, body: &[u8]) -> DownloadOutc
             filepath: Some(filepath),
         },
         Err(error) => {
-            logging::debug!(target: "browser::tab", "download save failed: {error}");
+            logging::warn!(target: "browser::tab", "download save failed: {error}");
             DownloadOutcome::Canceled
         }
     }
 }
 
-// https://html.spec.whatwg.org/multipage/links.html#as-a-download — an HTTP error status cancels the download, as in Chromium.
+// https://html.spec.whatwg.org/multipage/links.html#handle-as-a-download — an HTTP error status cancels the download, as in Chromium.
 async fn save_response(
     network: &TabNetworkHandle,
     outcome: NavOutcome,
@@ -3734,7 +3762,7 @@ async fn save_response(
     let mut file = match DownloadFile::create(folder, name) {
         Ok(file) => file,
         Err(error) => {
-            logging::debug!(target: "browser::tab", "download save failed: {error}");
+            logging::warn!(target: "browser::tab", "download save failed: {error}");
             finish(None);
             return DownloadOutcome::Canceled;
         }
@@ -3743,7 +3771,8 @@ async fn save_response(
     match outcome.body {
         NavBody::Bytes(bytes) => {
             received = bytes.len();
-            if file.write(&bytes).is_err() {
+            if let Err(error) = file.write(&bytes) {
+                logging::warn!(target: "browser::tab", "download save failed: {error}");
                 return DownloadOutcome::Canceled;
             }
         }
@@ -3751,7 +3780,8 @@ async fn save_response(
             match body.read_chunk().await {
                 Ok(Some(chunk)) => {
                     received = received.saturating_add(chunk.len());
-                    if file.write(&chunk).is_err() {
+                    if let Err(error) = file.write(&chunk) {
+                        logging::warn!(target: "browser::tab", "download save failed: {error}");
                         finish(None);
                         return DownloadOutcome::Canceled;
                     }
@@ -3769,7 +3799,10 @@ async fn save_response(
         Ok(filepath) => DownloadOutcome::Complete {
             filepath: Some(filepath),
         },
-        Err(_) => DownloadOutcome::Canceled,
+        Err(error) => {
+            logging::warn!(target: "browser::tab", "download save failed: {error}");
+            DownloadOutcome::Canceled
+        }
     }
 }
 

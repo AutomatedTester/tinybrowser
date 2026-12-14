@@ -336,6 +336,12 @@ pub(crate) async fn set_download_behavior(state: &Arc<BidiState>, params: &Value
         }
     };
     let targets = crate::bidi::emulation::resolve_configuration_targets(state, map).await?;
+    #[cfg(target_family = "wasm")]
+    if matches!(behavior, Some(browser::DownloadBehavior::Allowed { .. })) {
+        return Err(BidiError::unsupported_operation(
+            "this build cannot save downloads: downloadBehavior \"allowed\" needs a filesystem",
+        ));
+    }
     // https://w3c.github.io/webdriver-bidi/#store-webdriver-configuration
     crate::bidi::emulation::store_configuration(
         state,

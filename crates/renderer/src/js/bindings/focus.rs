@@ -922,7 +922,7 @@ fn download_hyperlink(world: &World, spec: &str, filename: String) -> bool {
     let Ok(url) = world.main_base_url().join(spec) else {
         return true;
     };
-    // https://html.spec.whatwg.org/multipage/links.html#as-a-download — the UA may ignore the attribute; Chromium follows cross-origin links instead, and so does tinybrowser.
+    // https://html.spec.whatwg.org/multipage/links.html#handle-as-a-download — the UA may ignore the attribute; Chromium follows cross-origin links instead, and so does tinybrowser.
     let eligible = url.scheme() == "data" || (doc.origin.is_tuple() && url.origin() == doc.origin);
     if !eligible {
         return false;

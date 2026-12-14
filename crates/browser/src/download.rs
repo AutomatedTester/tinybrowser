@@ -15,13 +15,9 @@ static NEXT_DOWNLOAD: AtomicU64 = AtomicU64::new(1);
 pub struct DownloadId(u64);
 
 impl DownloadId {
-    pub(crate) fn next() -> Self {
-        Self(NEXT_DOWNLOAD.fetch_add(1, Ordering::Relaxed))
-    }
-
     #[must_use]
-    pub fn new(raw: u64) -> Self {
-        Self(raw)
+    pub fn next() -> Self {
+        Self(NEXT_DOWNLOAD.fetch_add(1, Ordering::Relaxed))
     }
 
     #[must_use]
@@ -62,18 +58,49 @@ pub(crate) fn destination(behavior: Option<DownloadBehavior>) -> Option<PathBuf>
     match behavior {
         Some(DownloadBehavior::Denied) => None,
         Some(DownloadBehavior::Allowed { destination_folder }) => Some(destination_folder),
-        None => Some(default_folder()),
+        None => default_folder(),
     }
 }
 
-fn default_folder() -> PathBuf {
-    std::env::temp_dir().join("tinybrowser-downloads")
+// https://w3c.github.io/webdriver-bidi/#get-download-behavior — UA-defined: the default folder is private to this user, so no other account can read a saved file.
+fn default_folder() -> Option<PathBuf> {
+    let folder = std::env::temp_dir().join("tinybrowser-downloads");
+    match private_dir(&folder) {
+        Ok(()) => Some(folder),
+        Err(error) => {
+            logging::warn!(target: "browser::tab", "default download folder failed: {error}");
+            None
+        }
+    }
+}
+
+#[cfg(unix)]
+fn private_dir(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+}
+
+#[cfg(not(unix))]
+fn private_dir(path: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(path)
 }
 
 // https://httpwg.org/specs/rfc6266.html#disposition.type
 #[must_use]
 pub(crate) fn is_attachment(headers: &[(String, String)]) -> bool {
     net::ContentDisposition::from_headers(headers).is_some_and(|disposition| disposition.attachment)
+}
+
+// https://httpwg.org/specs/rfc6266.html#disposition.parameter.filename — only an attachment's filename names the saved file.
+#[must_use]
+pub(crate) fn attachment_filename(headers: &[(String, String)]) -> Option<String> {
+    net::ContentDisposition::from_headers(headers)
+        .filter(|disposition| disposition.attachment)
+        .and_then(|disposition| disposition.filename)
 }
 
 fn percent_decode(input: &str) -> Option<String> {
@@ -83,10 +110,15 @@ fn percent_decode(input: &str) -> Option<String> {
         .map(std::borrow::Cow::into_owned)
 }
 
-// https://html.spec.whatwg.org/multipage/links.html#as-a-download — the download attribute or Content-Disposition filename wins, then the URL's last path segment.
+// https://html.spec.whatwg.org/multipage/links.html#handle-as-a-download — the response's Content-Disposition filename wins over the download attribute, then the URL's last path segment.
 #[must_use]
-pub(crate) fn suggested_filename(preferred: Option<&str>, url: &Url) -> String {
-    let from_attribute = preferred.map(str::trim).filter(|name| !name.is_empty());
+pub(crate) fn suggested_filename(
+    disposition: Option<&str>,
+    attribute: Option<&str>,
+    url: &Url,
+) -> String {
+    let from_disposition = disposition.map(str::trim).filter(|name| !name.is_empty());
+    let from_attribute = attribute.map(str::trim).filter(|name| !name.is_empty());
     let from_url = || {
         if matches!(url.scheme(), "data" | "blob" | "about") {
             return None;
@@ -96,14 +128,15 @@ pub(crate) fn suggested_filename(preferred: Option<&str>, url: &Url) -> String {
             .filter(|segment| !segment.is_empty())
             .and_then(percent_decode)
     };
-    let name = from_attribute
+    let name = from_disposition
+        .or(from_attribute)
         .map(str::to_owned)
         .or_else(from_url)
         .unwrap_or_default();
     sanitize(&name)
 }
 
-// https://html.spec.whatwg.org/multipage/links.html#as-a-download — UA-defined: never let a suggested name leave the destination folder.
+// https://html.spec.whatwg.org/multipage/links.html#handle-as-a-download — UA-defined: never let a suggested name leave the destination folder.
 fn sanitize(name: &str) -> String {
     let cleaned: String = name
         .chars()
@@ -124,7 +157,7 @@ fn sanitize(name: &str) -> String {
     }
 }
 
-// https://html.spec.whatwg.org/multipage/links.html#as-a-download — UA-defined: a taken name gets a " (n)" suffix, as in Chromium, up to this many tries.
+// https://html.spec.whatwg.org/multipage/links.html#handle-as-a-download — UA-defined: a taken name gets a " (n)" suffix, as in Chromium, up to this many tries.
 const MAX_NAME_ATTEMPTS: u32 = 1000;
 
 fn numbered_name(name: &str, index: u32) -> String {
@@ -138,7 +171,9 @@ fn numbered_name(name: &str, index: u32) -> String {
 }
 
 pub(crate) struct DownloadFile {
-    path: PathBuf,
+    folder: PathBuf,
+    name: String,
+    partial: PathBuf,
     file: Option<std::fs::File>,
 }
 
@@ -147,11 +182,13 @@ impl DownloadFile {
         std::fs::create_dir_all(folder)?;
         let folder = std::path::absolute(folder)?;
         for index in 0..MAX_NAME_ATTEMPTS {
-            let path = folder.join(numbered_name(name, index));
-            match std::fs::File::create_new(&path) {
+            let partial = folder.join(format!("{}.part", numbered_name(name, index)));
+            match std::fs::File::create_new(&partial) {
                 Ok(file) => {
                     return Ok(Self {
-                        path,
+                        folder,
+                        name: name.to_owned(),
+                        partial,
                         file: Some(file),
                     });
                 }
@@ -170,18 +207,41 @@ impl DownloadFile {
     }
 
     pub(crate) fn finish(mut self) -> std::io::Result<String> {
-        if let Some(mut file) = self.file.take() {
+        if let Some(file) = self.file.as_mut() {
             file.flush()?;
         }
-        Ok(self.path.to_string_lossy().into_owned())
+        if self.file.take().is_none() {
+            return Err(std::io::Error::other("download already finished"));
+        }
+        for index in 0..MAX_NAME_ATTEMPTS {
+            let path = self.folder.join(numbered_name(&self.name, index));
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(reserved) => {
+                    drop(reserved);
+                    match std::fs::rename(&self.partial, &path) {
+                        Ok(()) => return Ok(path.to_string_lossy().into_owned()),
+                        Err(error) => {
+                            let _ = std::fs::remove_file(&path);
+                            return Err(error);
+                        }
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists))
     }
 }
 
 impl Drop for DownloadFile {
     fn drop(&mut self) {
-        if self.file.take().is_some() {
-            let _ = std::fs::remove_file(&self.path);
-        }
+        self.file.take();
+        let _ = std::fs::remove_file(&self.partial);
     }
 }
 
@@ -201,26 +261,30 @@ mod tests {
         assert!(!is_attachment(&[]));
     }
 
-    // https://html.spec.whatwg.org/multipage/links.html#as-a-download
+    // https://html.spec.whatwg.org/multipage/links.html#handle-as-a-download
     #[test]
-    fn suggested_filename_prefers_the_given_name_then_the_url() {
+    fn suggested_filename_prefers_the_response_then_the_attribute_then_the_url() {
         let url = Url::parse("https://example.test/dir/report%20one.pdf").expect("url");
-        assert_eq!(suggested_filename(Some("attr.txt"), &url), "attr.txt");
-        assert_eq!(suggested_filename(Some(" "), &url), "report one.pdf");
-        assert_eq!(suggested_filename(None, &url), "report one.pdf");
+        assert_eq!(
+            suggested_filename(Some("header.txt"), Some("attr.txt"), &url),
+            "header.txt"
+        );
+        assert_eq!(suggested_filename(None, Some("attr.txt"), &url), "attr.txt");
+        assert_eq!(suggested_filename(None, Some(" "), &url), "report one.pdf");
+        assert_eq!(suggested_filename(None, None, &url), "report one.pdf");
         let data = Url::parse("data:text/plain,hi").expect("url");
-        assert_eq!(suggested_filename(None, &data), "download");
+        assert_eq!(suggested_filename(None, None, &data), "download");
     }
 
-    // https://html.spec.whatwg.org/multipage/links.html#as-a-download
+    // https://html.spec.whatwg.org/multipage/links.html#handle-as-a-download
     #[test]
     fn suggested_filename_cannot_escape_the_folder() {
         let url = Url::parse("https://example.test/").expect("url");
         assert_eq!(
-            suggested_filename(Some("../../etc/passwd"), &url),
+            suggested_filename(None, Some("../../etc/passwd"), &url),
             "_.._etc_passwd"
         );
-        assert_eq!(suggested_filename(Some(".."), &url), "download");
+        assert_eq!(suggested_filename(None, Some(".."), &url), "download");
     }
 
     // https://w3c.github.io/webdriver-bidi/#command-browser-setDownloadBehavior
@@ -240,8 +304,12 @@ mod tests {
             .expect("finish");
         assert!(second.ends_with("a (1).txt"));
         let partial_path = {
-            let partial = DownloadFile::create(&folder, "b.txt").expect("create");
-            partial.path.clone()
+            let mut partial = DownloadFile::create(&folder, "b.txt").expect("create");
+            partial.write(b"half").expect("write");
+            let path = partial.partial.clone();
+            assert!(path.exists());
+            assert!(!folder.join("b.txt").exists());
+            path
         };
         assert!(!partial_path.exists());
         assert_eq!(std::fs::read(&first).expect("read"), b"one");
