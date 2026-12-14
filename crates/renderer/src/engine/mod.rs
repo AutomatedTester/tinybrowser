@@ -35,7 +35,7 @@ use crate::js::{
 use crate::messaging::{Delivery, SharedHandle};
 use crate::protocol::{
     BrowserEvent, BrowserServices, EntryId, FrameId, Mount, RendererEvent, ResponseHead, TabError,
-    Viewport,
+    UnloadCheck, Viewport,
 };
 use crate::storage::PendingStorageEvent;
 use crate::worker::{
@@ -63,6 +63,15 @@ struct PendingWork {
     traversals: Vec<(FrameId, i32)>,
     streams: Vec<(FrameId, bool)>,
     ran_scripts: bool,
+}
+
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
+struct PendingUnload {
+    initiator: FrameId,
+    chosen: FrameId,
+    container: Option<crate::dom::tree::NodeId>,
+    navigation: FrameNavigation,
+    replace: bool,
 }
 
 pub struct EngineGroup {
@@ -113,6 +122,8 @@ pub struct Engine {
     bindings: Rc<RefCell<Vec<String>>>,
     entry_cache: HashMap<EntryId, FrameHistoryEntry>,
     pending_entries: HashMap<FrameId, (EntryId, FrameHistoryEntry)>,
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
+    pending_unloads: Vec<PendingUnload>,
     next_history_entry: u64,
     pending_events: Vec<(FrameId, BrowserEvent)>,
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-history-back
@@ -231,6 +242,7 @@ impl Engine {
             bindings,
             entry_cache: HashMap::new(),
             pending_entries: HashMap::new(),
+            pending_unloads: Vec::new(),
             next_history_entry: 1,
             pending_events: Vec::new(),
             deferred_events: Vec::new(),
@@ -339,6 +351,7 @@ impl Engine {
             bindings,
             entry_cache: HashMap::new(),
             pending_entries: HashMap::new(),
+            pending_unloads: Vec::new(),
             next_history_entry: 1,
             pending_events: Vec::new(),
             deferred_events: Vec::new(),
@@ -1422,6 +1435,50 @@ impl Engine {
         Ok(())
     }
 
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
+    pub fn prompt_to_unload(&mut self, frame: FrameId) -> UnloadCheck {
+        self.check_unload(frame)
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled — Chromium fires beforeunload on every frame in the tree and shows the user one prompt for all of them.
+    fn check_unload(&mut self, frame: FrameId) -> UnloadCheck {
+        let navigables = self.navigable_subtree(frame);
+        let mut check = UnloadCheck::Continue;
+        let mut prompted = false;
+        for navigable in navigables {
+            let Some(document) = self.frames.get_mut(&navigable) else {
+                continue;
+            };
+            if !document.fire_beforeunload() || prompted {
+                continue;
+            }
+            prompted = true;
+            let outcome = self.runtime.services.user_prompt(
+                navigable,
+                crate::protocol::PromptKind::BeforeUnload,
+                "",
+                None,
+            );
+            if outcome == crate::protocol::PromptOutcome::Dismissed {
+                check = UnloadCheck::Canceled;
+            }
+        }
+        self.reconcile_frames();
+        check
+    }
+
+    // https://html.spec.whatwg.org/multipage/document-sequences.html#inclusive-descendant-navigables
+    fn navigable_subtree(&self, frame: FrameId) -> Vec<FrameId> {
+        let shared = self.runtime.shared.lock();
+        let mut order = Vec::new();
+        let mut pending = vec![frame];
+        while let Some(next) = pending.pop() {
+            order.push(next);
+            pending.extend(shared.tree.children(next).iter().rev().copied());
+        }
+        order
+    }
+
     #[must_use]
     pub fn frame_ids(&self) -> Vec<FrameId> {
         self.frames.keys().copied().collect()
@@ -1652,6 +1709,7 @@ impl Engine {
             })
             || self.runtime.has_worker_requests()
             || !self.runtime.shared.lock().deliveries.is_empty()
+            || !self.pending_unloads.is_empty()
     }
 
     pub fn document_state(&self, frame: FrameId) -> Result<crate::DocumentLoadState, TabError> {
@@ -1933,6 +1991,7 @@ impl Engine {
         // https://html.spec.whatwg.org/multipage/webappapis.html#task-queue
         let _turn = self.runtime.open_turn(script_deadline);
         self.expire_worker_scripts();
+        self.run_pending_unload_checks();
         self.reconcile_frames();
         let mut steps = 0_usize;
         loop {
@@ -1998,6 +2057,27 @@ impl Engine {
         self.rendering_due(self.runtime.now()) || self.has_ready_task_work()
     }
 
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate — the unload check is a task of its own, so the script that started the navigation returns before the user is prompted.
+    fn run_pending_unload_checks(&mut self) {
+        for PendingUnload {
+            initiator,
+            chosen,
+            container,
+            navigation,
+            replace,
+        } in std::mem::take(&mut self.pending_unloads)
+        {
+            if !self.frames.contains_key(&chosen) {
+                continue;
+            }
+            if self.check_unload(chosen) == UnloadCheck::Canceled {
+                continue;
+            }
+            self.commit_navigation(initiator, chosen, container, &navigation, replace);
+            self.reconcile_frames();
+        }
+    }
+
     #[must_use]
     pub fn has_active_workers(&self) -> bool {
         self.runtime
@@ -2055,6 +2135,20 @@ impl Engine {
 
     pub fn set_history(&mut self, frame: FrameId, history: &crate::protocol::HistorySnapshot) {
         self.set_frame_history(frame, history);
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
+    pub fn navigate_frame_to(&mut self, frame: FrameId, spec: &str) -> Result<(), TabError> {
+        if !self.frames.contains_key(&frame) {
+            return Err(TabError::UnknownFrame { frame: frame.get() });
+        }
+        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
+        if self.check_unload(frame) == UnloadCheck::Canceled {
+            return Err(TabError::NavigationCanceled);
+        }
+        let navigation = FrameNavigation::get(NavigationTarget::Frame(frame), spec.to_owned());
+        self.apply_navigations(vec![(frame, navigation)], true);
+        Ok(())
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#traverse-the-history-by-a-delta
@@ -2344,7 +2438,13 @@ impl Engine {
         self.next_task_deadline()
             .into_iter()
             .chain(self.frame_deadline())
+            .chain(self.pending_unloads_due())
             .min()
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate — a pending unload check is ready now, so the loop wakes without waiting on the clock.
+    fn pending_unloads_due(&self) -> Option<Instant> {
+        (!self.pending_unloads.is_empty()).then(|| self.runtime.now())
     }
 
     // https://html.spec.whatwg.org/multipage/webappapis.html#rendering-opportunity — the next timer or worker deadline, independent of the next frame.
@@ -2417,7 +2517,7 @@ impl Engine {
             for container in removed_containers {
                 self.remove_subtree(container);
             }
-            self.apply_navigations(navigations);
+            self.apply_navigations(navigations, false);
             // https://html.spec.whatwg.org/multipage/window-object.html#windowproxy-set
             let replayed = self.flush_pending_proxy_sets();
             self.deferred_events.extend(
@@ -3211,7 +3311,11 @@ impl Engine {
         }
     }
 
-    fn apply_navigations(&mut self, navigations: Vec<(FrameId, FrameNavigation)>) {
+    fn apply_navigations(
+        &mut self,
+        navigations: Vec<(FrameId, FrameNavigation)>,
+        unload_checked: bool,
+    ) {
         for (queued_on, mut navigation) in navigations {
             // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-location-href
             let initiator = navigation.source.unwrap_or(queued_on);
@@ -3249,13 +3353,87 @@ impl Engine {
                 .frames
                 .get(&chosen)
                 .is_some_and(Document::is_initial_blank);
-            if self.navigate_frame(chosen, initiator, &navigation) == NavOutcome::Loaded {
-                self.record_navigation(chosen, initiator, &navigation, replace);
+            // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate — a newer navigation replaces one still waiting on its unload check.
+            self.pending_unloads
+                .retain(|pending| pending.chosen != chosen);
+            if !unload_checked
+                && self.unloads_document(chosen, initiator, &navigation)
+                && self.subtree_listens_for_beforeunload(chosen)
+            {
+                self.pending_unloads.push(PendingUnload {
+                    initiator,
+                    chosen,
+                    container,
+                    navigation,
+                    replace,
+                });
+                continue;
             }
-            if let Some(container) = container {
-                self.publish_frame_document(container, chosen);
-            }
+            self.commit_navigation(initiator, chosen, container, &navigation, replace);
         }
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
+    fn commit_navigation(
+        &mut self,
+        initiator: FrameId,
+        chosen: FrameId,
+        container: Option<crate::dom::tree::NodeId>,
+        navigation: &FrameNavigation,
+        replace: bool,
+    ) {
+        if self.navigate_frame(chosen, initiator, navigation) == NavOutcome::Loaded {
+            self.record_navigation(chosen, initiator, navigation, replace);
+        }
+        if let Some(container) = container {
+            self.publish_frame_document(container, chosen);
+        }
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled — a subtree with no beforeunload listener can never cancel, so its navigation is not deferred.
+    fn subtree_listens_for_beforeunload(&self, frame: FrameId) -> bool {
+        self.navigable_subtree(frame).into_iter().any(|next| {
+            self.frames
+                .get(&next)
+                .is_some_and(|document| document.world().borrow().listens_for_beforeunload())
+        })
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate — true when the navigation replaces the chosen navigable's document instead of keeping it.
+    fn unloads_document(
+        &self,
+        chosen: FrameId,
+        initiator: FrameId,
+        navigation: &FrameNavigation,
+    ) -> bool {
+        let Some(target) = self.frames.get(&chosen) else {
+            return false;
+        };
+        if target.is_initial_blank() {
+            return false;
+        }
+        // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#parse-a-url — an empty spec for a container target keeps the document.
+        if navigation.spec.is_empty() && matches!(navigation.target, NavigationTarget::Container(_))
+        {
+            return false;
+        }
+        // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#attr-iframe-srcdoc
+        if navigation.srcdoc.is_some() {
+            return true;
+        }
+        // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#parse-a-url — navigate_frame keeps the document when the URL does not parse.
+        let Some(url) = self
+            .frames
+            .get(&initiator)
+            .and_then(|document| document.resolve_frame_url(&navigation.spec))
+        else {
+            return false;
+        };
+        if url.scheme() == "javascript" {
+            return false;
+        }
+        !(url.fragment().is_some()
+            && same_document_url(&target.world().borrow().doc().document_url, &url))
     }
 
     fn publish_streams(&mut self, streams: Vec<(FrameId, bool)>) {
@@ -4053,7 +4231,8 @@ mod data_url_tests {
 
 #[cfg(test)]
 mod messaging_tests {
-    use super::{Engine, EngineGroup, FrameId, Mount, ResponseHead};
+    use super::{Engine, EngineGroup, FrameId, Mount, ResponseHead, UnloadCheck};
+    use crate::RemoteValue;
     use crate::test_services::{HeldScripts, ManualClock, NullServices, ServiceWorkerHostEvent};
     use std::sync::Arc;
     use test_support::wait_until;
@@ -4274,6 +4453,238 @@ mod messaging_tests {
             tab: crate::protocol::TabState::default(),
             body: body.as_bytes().to_vec(),
         }
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
+    fn before_unload_engine(
+        outcome: Option<crate::protocol::PromptOutcome>,
+    ) -> (Engine, Arc<NullServices>) {
+        let services = Arc::new(match outcome {
+            Some(outcome) => NullServices::answering_before_unload(outcome),
+            None => NullServices::default(),
+        });
+        let engine = Engine::new(
+            Arc::clone(&services) as Arc<dyn crate::BrowserServices>,
+            Arc::new(crate::js::Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+            &crate::Fonts::system(),
+        );
+        (engine, services)
+    }
+
+    // https://html.spec.whatwg.org/multipage/interaction.html#activation-notification
+    fn activate(engine: &Engine, frame: FrameId) {
+        engine.frames[&frame].world().borrow_mut().activate_user();
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
+    #[test]
+    fn a_navigation_prompts_to_unload_after_the_script_that_started_it_returns() {
+        let (mut engine, services) =
+            before_unload_engine(Some(crate::protocol::PromptOutcome::Dismissed));
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &mount(
+                    "https://example.test/",
+                    "<!doctype html><script>\
+                     window.fired = 0;\
+                     addEventListener('beforeunload', (event) => {\
+                     window.fired += 1;\
+                     event.preventDefault();\
+                     });\
+                     </script>",
+                ),
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        activate(&engine, FrameId::MAIN);
+        let result = engine.execute_remote_in(
+            FrameId::MAIN,
+            crate::ScriptSource::Page("location.href = 'https://example.test/next'; 7"),
+            None,
+        );
+        assert_eq!(result, Ok(RemoteValue::Number(7.0)));
+        assert_eq!(
+            evaluate(&mut engine, "String(window.fired)"),
+            "0",
+            "the script returns before the task that prompts"
+        );
+        assert_eq!(services.before_unload_prompts(), Vec::new());
+        let _ready = engine.drain_ready();
+        assert_eq!(evaluate(&mut engine, "String(window.fired)"), "1");
+        assert_eq!(
+            services.before_unload_prompts(),
+            vec![FrameId::MAIN],
+            "one prompt for the navigation"
+        );
+        assert_eq!(
+            evaluate(&mut engine, "document.URL"),
+            "https://example.test/",
+            "a dismissed prompt keeps the document"
+        );
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
+    #[test]
+    fn beforeunload_without_sticky_activation_fires_without_prompting() {
+        let (mut engine, services) =
+            before_unload_engine(Some(crate::protocol::PromptOutcome::Dismissed));
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &mount(
+                    "https://example.test/",
+                    "<!doctype html><script>\
+                     window.fired = 0;\
+                     addEventListener('beforeunload', (event) => {\
+                     window.fired += 1;\
+                     event.preventDefault();\
+                     });\
+                     </script>",
+                ),
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        assert_eq!(
+            engine.prompt_to_unload(FrameId::MAIN),
+            UnloadCheck::Continue,
+            "sticky activation gates the prompt"
+        );
+        assert_eq!(services.before_unload_prompts(), Vec::new());
+        assert_eq!(evaluate(&mut engine, "String(window.fired)"), "1");
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsers.html#sandboxed-modals-flag
+    #[test]
+    fn a_sandboxed_modals_document_fires_beforeunload_without_prompting() {
+        let (mut engine, services) =
+            before_unload_engine(Some(crate::protocol::PromptOutcome::Dismissed));
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &mount(
+                    "https://example.test/",
+                    "<!doctype html><script>\
+                     window.fired = 0;\
+                     addEventListener('beforeunload', (event) => {\
+                     window.fired += 1;\
+                     event.preventDefault();\
+                     });\
+                     </script>",
+                ),
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        activate(&engine, FrameId::MAIN);
+        engine.frames[&FrameId::MAIN]
+            .world()
+            .borrow_mut()
+            .install_sandbox(crate::protocol::SandboxFlags::parse(Some("allow-scripts")));
+        assert_eq!(
+            engine.prompt_to_unload(FrameId::MAIN),
+            UnloadCheck::Continue
+        );
+        assert_eq!(services.before_unload_prompts(), Vec::new());
+        assert_eq!(evaluate(&mut engine, "String(window.fired)"), "1");
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
+    #[test]
+    fn beforeunload_prompts_for_prevent_default_and_a_non_empty_return_value() {
+        let (mut engine, services) =
+            before_unload_engine(Some(crate::protocol::PromptOutcome::Accepted {
+                text: None,
+            }));
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &mount(
+                    "https://example.test/",
+                    "<!doctype html><script>\
+                     addEventListener('beforeunload', (event) => { event.returnValue = 'unsaved'; });\
+                     </script>",
+                ),
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        activate(&engine, FrameId::MAIN);
+        assert_eq!(
+            engine.prompt_to_unload(FrameId::MAIN),
+            UnloadCheck::Continue
+        );
+        assert_eq!(services.before_unload_prompts(), vec![FrameId::MAIN]);
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &mount(
+                    "https://example.test/",
+                    "<!doctype html><script>\
+                     addEventListener('beforeunload', (event) => { event.returnValue = ''; });\
+                     </script>",
+                ),
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        activate(&engine, FrameId::MAIN);
+        assert_eq!(
+            engine.prompt_to_unload(FrameId::MAIN),
+            UnloadCheck::Continue
+        );
+        assert_eq!(
+            services.before_unload_prompts(),
+            vec![FrameId::MAIN],
+            "an empty returnValue does not prompt"
+        );
+    }
+
+    // https://html.spec.whatwg.org/multipage/document-sequences.html#inclusive-descendant-navigables
+    #[test]
+    fn a_dismissed_prompt_still_fires_beforeunload_on_the_rest_of_the_subtree() {
+        let (mut engine, services) =
+            before_unload_engine(Some(crate::protocol::PromptOutcome::Dismissed));
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &mount(
+                    "https://example.test/",
+                    "<!doctype html><script>\
+                     window.fired = 0;\
+                     window.childFired = 0;\
+                     addEventListener('beforeunload', (event) => {\
+                     window.fired += 1;\
+                     event.preventDefault();\
+                     });\
+                     </script><iframe srcdoc=\"<script>\
+                     addEventListener('beforeunload', () => { parent.childFired += 1; });\
+                     </script>\"></iframe>",
+                ),
+            )
+            .expect("mount");
+        drain_until(&mut engine, |engine| engine.frame_ids().len() > 1);
+        let child = *engine
+            .frame_ids()
+            .iter()
+            .find(|frame| **frame != FrameId::MAIN)
+            .expect("the srcdoc frame");
+        activate(&engine, FrameId::MAIN);
+        activate(&engine, child);
+        assert_eq!(
+            engine.prompt_to_unload(FrameId::MAIN),
+            UnloadCheck::Canceled
+        );
+        assert_eq!(evaluate(&mut engine, "String(window.fired)"), "1");
+        assert_eq!(
+            evaluate(&mut engine, "String(window.childFired)"),
+            "1",
+            "the subtree keeps firing after the first prompt is dismissed"
+        );
+        assert_eq!(
+            services.before_unload_prompts(),
+            vec![FrameId::MAIN],
+            "one prompt for the subtree"
+        );
     }
 
     // https://drafts.csswg.org/web-animations-1/#timeline-current-time

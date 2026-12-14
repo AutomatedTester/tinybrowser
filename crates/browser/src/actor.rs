@@ -13,7 +13,7 @@ use ::extensions::ExtensionId;
 use renderer::{
     BrowserEvent, ConsoleLevel, DialFailure, FrameId, HistoryUpdateKind, MAX_RESPONSE_BODY_BYTES,
     Mount, Override, RemoteValue, RendererEvent, ResourceLimit, ResponseHead, ScriptInstallTiming,
-    StackFrame, TabError,
+    StackFrame, TabError, UnloadCheck,
 };
 use rt::{JoinHandle, sleep_until, timeout};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -257,6 +257,8 @@ impl fmt::Display for TabId {
 struct GotoRequest {
     url: String,
     initiator: Option<NavigationInitiator>,
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
+    unload_checked: bool,
 }
 
 enum Command {
@@ -496,6 +498,7 @@ enum InspectionCommand {
         reply: ReplySender<bool>,
     },
     Reload {
+        frame: FrameId,
         reply: ReplySender<()>,
     },
     StopLoading {
@@ -514,12 +517,22 @@ enum InspectionCommand {
     LastNavigationFailed {
         reply: ReplySender<bool>,
     },
+    PromptToUnload {
+        frame: FrameId,
+        reply: ReplySender<UnloadCheck>,
+    },
+    NavigateFrame {
+        frame: FrameId,
+        url: String,
+        reply: ReplySender<()>,
+    },
 }
 
 impl InspectionCommand {
     fn abandoned(&self) -> bool {
         match self {
-            Self::Reload { reply }
+            Self::Reload { reply, .. }
+            | Self::NavigateFrame { reply, .. }
             | Self::StopLoading { reply }
             | Self::TraverseHistory { reply, .. } => reply.is_closed(),
             Self::DocumentUrl { reply, .. } | Self::DocumentTitle { reply, .. } => {
@@ -530,6 +543,7 @@ impl InspectionCommand {
             Self::Opener { reply } => reply.is_closed(),
             Self::History { reply } => reply.is_closed(),
             Self::IsCrashed { reply } | Self::LastNavigationFailed { reply } => reply.is_closed(),
+            Self::PromptToUnload { reply, .. } => reply.is_closed(),
         }
     }
 }
@@ -702,6 +716,7 @@ impl TabHandle {
             request: GotoRequest {
                 url: url.to_owned(),
                 initiator,
+                unload_checked: false,
             },
             reply,
         })
@@ -718,6 +733,24 @@ impl TabHandle {
             request: GotoRequest {
                 url: url.to_owned(),
                 initiator: Some(initiator),
+                unload_checked: false,
+            },
+            reply,
+        })
+        .await
+    }
+
+    // https://www.rfc-editor.org/rfc/rfc9110#section-15.4 — the redirect continues a navigation whose unload check already ran.
+    pub(crate) async fn continue_cross_site_redirect(
+        &self,
+        url: &str,
+        initiator: NavigationInitiator,
+    ) -> Result<GotoOutcome, TabError> {
+        self.ask(|reply| Command::Goto {
+            request: GotoRequest {
+                url: url.to_owned(),
+                initiator: Some(initiator),
+                unload_checked: true,
             },
             reply,
         })
@@ -1035,8 +1068,31 @@ impl TabHandle {
     }
 
     pub async fn reload(&self) -> Result<(), TabError> {
-        self.ask(|reply| Command::Inspect(InspectionCommand::Reload { reply }))
+        self.reload_frame(FrameId::MAIN).await
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#dom-location-reload
+    pub async fn reload_frame(&self, frame: FrameId) -> Result<(), TabError> {
+        self.ask(|reply| Command::Inspect(InspectionCommand::Reload { frame, reply }))
             .await
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
+    pub async fn prompt_to_unload(&self, frame: FrameId) -> Result<UnloadCheck, TabError> {
+        self.ask(|reply| Command::Inspect(InspectionCommand::PromptToUnload { frame, reply }))
+            .await
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
+    pub async fn navigate_frame(&self, frame: FrameId, url: &str) -> Result<(), TabError> {
+        self.ask(|reply| {
+            Command::Inspect(InspectionCommand::NavigateFrame {
+                frame,
+                url: url.to_owned(),
+                reply,
+            })
+        })
+        .await
     }
 
     pub async fn stop_loading(&self) -> Result<(), TabError> {
@@ -1686,14 +1742,23 @@ impl Tab {
     }
 
     fn begin_navigation(&mut self, url: NavigableUrl, initiator: Option<NavigationInitiator>) {
-        self.traversal = None;
-        self.nav_epoch = self.nav_epoch.saturating_add(1);
-        let epoch = self.nav_epoch;
-        self.navigation_failed = false;
         let began = initiator.is_some()
             && self
                 .main_navigation_reports
                 .page_navigation_began(url.as_str());
+        self.begin_reported_navigation(url, initiator, began);
+    }
+
+    fn begin_reported_navigation(
+        &mut self,
+        url: NavigableUrl,
+        initiator: Option<NavigationInitiator>,
+        began: bool,
+    ) {
+        self.traversal = None;
+        self.nav_epoch = self.nav_epoch.saturating_add(1);
+        let epoch = self.nav_epoch;
+        self.navigation_failed = false;
         self.nav = Some(ActiveNavigation {
             url,
             initiator,
@@ -1733,8 +1798,60 @@ impl Tab {
             self.document_url = url.into_url();
             return Ok(GotoOutcome::Fragment);
         }
+        if self.renderer.is_some() && !self.crashed {
+            let reported = request.initiator.is_some()
+                && self
+                    .main_navigation_reports
+                    .page_navigation_began(url.as_str());
+            if !reported {
+                self.record_event(TabEvent::NavigationBegan {
+                    frame: FrameId::MAIN,
+                    url: url.to_string(),
+                })
+                .await;
+            }
+            if !request.unload_checked
+                && self.prompt_to_unload(FrameId::MAIN).await == UnloadCheck::Canceled
+            {
+                self.record_event(TabEvent::NavigationFailed(NavigationFailure::Failed))
+                    .await;
+                return Err(TabError::NavigationCanceled);
+            }
+            self.begin_reported_navigation(url, request.initiator, true);
+            return Ok(GotoOutcome::CrossDocument);
+        }
         self.begin_navigation(url, request.initiator);
         Ok(GotoOutcome::CrossDocument)
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
+    async fn prompt_to_unload(&mut self, frame: FrameId) -> UnloadCheck {
+        if self.renderer.is_none() || self.crashed || self.prompts.active_prompt(self.id).is_some()
+        {
+            return UnloadCheck::Continue;
+        }
+        match self
+            .renderer_request(RendererCommand::PromptToUnload { frame })
+            .await
+            .and_then(reply_unload_check)
+        {
+            Ok(check) => check,
+            // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled — a renderer that cannot answer cannot cancel the navigation.
+            Err(_) => UnloadCheck::Continue,
+        }
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
+    async fn navigate_frame(&mut self, frame: FrameId, url: &str) -> Result<(), TabError> {
+        let resolved = self.resolve_url(url).map_err(|_| TabError::InvalidUrl {
+            spec: url.to_owned(),
+        })?;
+        self.renderer_request(RendererCommand::NavigateFrame {
+            frame,
+            url: resolved.to_string(),
+        })
+        .await
+        .and_then(reply_unit)
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
@@ -3488,6 +3605,32 @@ impl Tab {
                 child_moves.push((frame, target, same_document));
             }
         }
+        if Self::traversal_loads_documents(main_move, &child_moves)
+            && self.prompt_to_unload(FrameId::MAIN).await == UnloadCheck::Canceled
+        {
+            return Ok(());
+        }
+        self.perform_traversal(main_move, child_moves, target_step)
+            .await
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled — a traversal that keeps every document in place unloads nothing.
+    fn traversal_loads_documents(
+        main_move: Option<(EntryId, bool)>,
+        child_moves: &[(FrameId, EntryId, bool)],
+    ) -> bool {
+        main_move.is_some_and(|(_, same_document)| !same_document)
+            || child_moves
+                .iter()
+                .any(|(_, _, same_document)| !same_document)
+    }
+
+    async fn perform_traversal(
+        &mut self,
+        main_move: Option<(EntryId, bool)>,
+        child_moves: Vec<(FrameId, EntryId, bool)>,
+        target_step: u64,
+    ) -> Result<(), TabError> {
         let mut main_reloads = false;
         if let Some((entry, same_document)) = main_move {
             let url = self
@@ -3574,6 +3717,10 @@ impl Tab {
     }
 
     async fn reload_frame(&mut self, frame: FrameId) -> Result<(), TabError> {
+        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
+        if self.prompt_to_unload(frame).await == UnloadCheck::Canceled {
+            return Err(TabError::NavigationCanceled);
+        }
         if frame == FrameId::MAIN {
             let entry = self.history.current_entry();
             let Some(url) = self.history.entry_navigable(entry).cloned() else {
@@ -4258,8 +4405,16 @@ impl InspectionCommand {
             Self::IsCrashed { reply } => {
                 let _result = reply.send(Ok(tab.crashed));
             }
-            Self::Reload { reply } => {
-                let result = tab.reload_frame(FrameId::MAIN).await;
+            Self::Reload { frame, reply } => {
+                let result = tab.reload_frame(frame).await;
+                let _result = reply.send(result);
+            }
+            Self::PromptToUnload { frame, reply } => {
+                let check = tab.prompt_to_unload(frame).await;
+                let _result = reply.send(Ok(check));
+            }
+            Self::NavigateFrame { frame, url, reply } => {
+                let result = tab.navigate_frame(frame, &url).await;
                 let _result = reply.send(result);
             }
             Self::StopLoading { reply } => {
@@ -4798,6 +4953,7 @@ fn reply_unit(reply: Reply) -> Result<(), TabError> {
         | Reply::ContentSize(_)
         | Reply::DocumentState(_)
         | Reply::ScheduleState(_)
+        | Reply::UnloadCheck(_)
         | Reply::Dom(_) => Err(TabError::ActorStopped),
     }
 }
@@ -4813,6 +4969,7 @@ fn reply_value(reply: Reply) -> Result<RemoteValue, TabError> {
         | Reply::ContentSize(_)
         | Reply::DocumentState(_)
         | Reply::ScheduleState(_)
+        | Reply::UnloadCheck(_)
         | Reply::Dom(_) => Err(TabError::ActorStopped),
     }
 }
@@ -4828,6 +4985,7 @@ fn reply_text(reply: Reply) -> Result<String, TabError> {
         | Reply::ContentSize(_)
         | Reply::DocumentState(_)
         | Reply::ScheduleState(_)
+        | Reply::UnloadCheck(_)
         | Reply::Dom(_) => Err(TabError::ActorStopped),
     }
 }
@@ -4854,6 +5012,7 @@ fn reply_generation(reply: Reply) -> Result<u64, TabError> {
         | Reply::ContentSize(_)
         | Reply::DocumentState(_)
         | Reply::ScheduleState(_)
+        | Reply::UnloadCheck(_)
         | Reply::Dom(_) => Err(TabError::ActorStopped),
     }
 }
@@ -4869,6 +5028,7 @@ fn reply_content_size(reply: Reply) -> Result<(f32, f32), TabError> {
         | Reply::Generation(_)
         | Reply::DocumentState(_)
         | Reply::ScheduleState(_)
+        | Reply::UnloadCheck(_)
         | Reply::Dom(_) => Err(TabError::ActorStopped),
     }
 }
@@ -4884,6 +5044,7 @@ fn reply_schedule_state(reply: Reply) -> Result<renderer::ScheduleState, TabErro
         | Reply::Generation(_)
         | Reply::ContentSize(_)
         | Reply::DocumentState(_)
+        | Reply::UnloadCheck(_)
         | Reply::Dom(_) => Err(TabError::ActorStopped),
     }
 }
@@ -4899,6 +5060,7 @@ fn reply_document_state(reply: Reply) -> Result<renderer::DocumentLoadState, Tab
         | Reply::Generation(_)
         | Reply::ContentSize(_)
         | Reply::ScheduleState(_)
+        | Reply::UnloadCheck(_)
         | Reply::Dom(_) => Err(TabError::ActorStopped),
     }
 }
@@ -4987,7 +5149,24 @@ fn reply_dom(reply: Reply) -> Result<renderer::DomReply, TabError> {
         | Reply::Generation(_)
         | Reply::ContentSize(_)
         | Reply::DocumentState(_)
-        | Reply::ScheduleState(_) => Err(TabError::ActorStopped),
+        | Reply::ScheduleState(_)
+        | Reply::UnloadCheck(_) => Err(TabError::ActorStopped),
+    }
+}
+
+fn reply_unload_check(reply: Reply) -> Result<UnloadCheck, TabError> {
+    match reply {
+        Reply::UnloadCheck(result) => result,
+        Reply::Unit(_)
+        | Reply::Value(_)
+        | Reply::Text(_)
+        | Reply::Screenshot { .. }
+        | Reply::Rgba { .. }
+        | Reply::Generation(_)
+        | Reply::ContentSize(_)
+        | Reply::DocumentState(_)
+        | Reply::ScheduleState(_)
+        | Reply::Dom(_) => Err(TabError::ActorStopped),
     }
 }
 
