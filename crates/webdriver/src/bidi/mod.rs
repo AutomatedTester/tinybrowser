@@ -218,6 +218,8 @@ pub(crate) fn expand_events(events: &[String]) -> Vec<String> {
                     "browsingContext.userPromptOpened",
                     "browsingContext.userPromptClosed",
                     "browsingContext.historyUpdated",
+                    "browsingContext.downloadWillBegin",
+                    "browsingContext.downloadEnd",
                 ] {
                     out.push(ev.to_owned());
                 }
@@ -314,11 +316,21 @@ pub(crate) struct Navigations {
     loading: HashMap<(TabId, FrameId), PendingNavigation>,
     failed: HashMap<(TabId, FrameId), PendingNavigation>,
     waiters: HashMap<String, NavigationWaiter>,
+    // https://w3c.github.io/webdriver-bidi/#download-id-map
+    downloads: HashMap<browser::DownloadId, DownloadIds>,
 }
 
 pub(crate) struct NavigationWaiter {
     sender: oneshot::Sender<NavigationEnd>,
     await_commit: bool,
+}
+
+// https://w3c.github.io/webdriver-bidi/#download-id-map
+#[derive(Clone)]
+pub(crate) struct DownloadIds {
+    download: String,
+    navigation: Option<String>,
+    key: (TabId, FrameId),
 }
 
 pub(crate) struct PendingNavigation {
@@ -342,6 +354,8 @@ pub(crate) enum NavigationEnd {
     Failed,
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation
     Committed { url: String },
+    // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-download-will-begin
+    DownloadStarted { url: String },
 }
 
 pub(crate) struct EndedNavigation {
@@ -456,6 +470,8 @@ impl Navigations {
         mut matches: impl FnMut((TabId, FrameId)) -> bool,
     ) -> Vec<EndedNavigation> {
         let mut pending = Vec::new();
+        // https://w3c.github.io/webdriver-bidi/#download-id-map — a download whose browsing context is gone has no end event to wait for.
+        self.downloads.retain(|_, ids| !matches(ids.key));
         let failed: Vec<_> = self
             .failed
             .keys()
@@ -569,6 +585,40 @@ impl Navigations {
                     .map(|nav| nav.id.clone())
             })
             .or_else(|| self.loading.get(&key).map(|nav| nav.id.clone()))
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-download-will-begin
+    fn download_will_begin(
+        &mut self,
+        key: (TabId, FrameId),
+        download: browser::DownloadId,
+        url: &str,
+        navigation: bool,
+    ) -> DownloadIds {
+        let navigation = if navigation {
+            self.started.remove(&key).map(|nav| {
+                if let Some(waiter) = self.waiters.remove(&nav.id) {
+                    let _ = waiter.sender.send(NavigationEnd::DownloadStarted {
+                        url: url.to_owned(),
+                    });
+                }
+                nav.id
+            })
+        } else {
+            None
+        };
+        let ids = DownloadIds {
+            download: new_navigation_id(),
+            navigation,
+            key,
+        };
+        self.downloads.insert(download, ids.clone());
+        ids
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-download-end
+    fn download_end(&mut self, download: browser::DownloadId) -> Option<DownloadIds> {
+        self.downloads.remove(&download)
     }
 
     // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationFailed
@@ -1165,7 +1215,7 @@ async fn dispatch_command(state: &Arc<BidiState>, method: &str, params: &Value) 
         "browser.removeUserContext" => browser_mod::remove_user_context(state, params).await,
         "browser.getClientWindows" => browser_mod::get_client_windows(state).await,
         "browser.setClientWindowState" => browser_mod::set_client_window_state(state, params).await,
-        "browser.setDownloadBehavior" => browser_mod::set_download_behavior(state, params),
+        "browser.setDownloadBehavior" => browser_mod::set_download_behavior(state, params).await,
 
         // https://w3c.github.io/webdriver-bidi/#module-browsingContext
         "browsingContext.create" => browsing_context::create(state, params).await,
@@ -1542,6 +1592,10 @@ async fn emit_history_updated(
         .await;
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one ordered match maps every navigation tab event to the browsingContext event it emits"
+)]
 async fn forward_nav_tab_event(
     state: &Arc<BidiState>,
     tab_id: TabId,
@@ -1618,6 +1672,8 @@ async fn forward_nav_tab_event(
         | TabEvent::Binding { .. }
         | TabEvent::NavigationRequested { .. }
         | TabEvent::FileDialogOpened { .. }
+        | TabEvent::DownloadWillBegin(_)
+        | TabEvent::DownloadEnd(_)
         | TabEvent::WorkerStarted { .. }
         | TabEvent::WorkerOwnerAdded { .. }
         | TabEvent::WorkerStopped { .. }
@@ -1654,6 +1710,10 @@ fn enqueue_log(log_tx: &mpsc::UnboundedSender<log::LogJob>, job: log::LogJob) {
     let _ = log_tx.send(job);
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one ordered match routes every tab event to the module that owns it"
+)]
 async fn forward_tab_event(
     state: &Arc<BidiState>,
     tab_id: TabId,
@@ -1729,6 +1789,10 @@ async fn forward_tab_event(
                 multiple,
             },
         ),
+        TabEvent::DownloadWillBegin(started) => {
+            forward_download_will_begin(state, tab_id, started, ts).await;
+        }
+        TabEvent::DownloadEnd(finished) => forward_download_end(state, tab_id, finished, ts).await,
         TabEvent::WorkerStarted { frame, start } => {
             realm::on_worker_started(state, tab, frame, start).await;
         }
@@ -1758,6 +1822,71 @@ async fn forward_tab_event(
         | TabEvent::Crashed
         | TabEvent::Binding { .. } => {}
     }
+}
+
+// https://w3c.github.io/webdriver-bidi/#event-browsingContext-downloadWillBegin
+async fn forward_download_will_begin(
+    state: &Arc<BidiState>,
+    tab_id: TabId,
+    started: browser::DownloadStarted,
+    timestamp: u64,
+) {
+    let ids = state.navigations.lock().await.download_will_begin(
+        (tab_id, started.frame),
+        started.download,
+        &started.url,
+        started.navigation,
+    );
+    state
+        .emit_with_user_context(
+            "browsingContext.downloadWillBegin",
+            Some(tab_id),
+            json!({
+                "context": format_context_id(tab_id, started.frame),
+                "download": ids.download,
+                "navigation": ids.navigation,
+                "suggestedFilename": started.suggested_filename,
+                "timestamp": timestamp,
+                "url": started.url,
+            }),
+        )
+        .await;
+}
+
+// https://w3c.github.io/webdriver-bidi/#event-browsingContext-downloadEnd
+async fn forward_download_end(
+    state: &Arc<BidiState>,
+    tab_id: TabId,
+    finished: browser::DownloadFinished,
+    timestamp: u64,
+) {
+    let ids = state
+        .navigations
+        .lock()
+        .await
+        .download_end(finished.download);
+    let Some(ids) = ids else {
+        return;
+    };
+    let mut params = json!({
+        "context": format_context_id(tab_id, finished.frame),
+        "download": ids.download,
+        "navigation": ids.navigation,
+        "timestamp": timestamp,
+        "url": finished.url,
+    });
+    match finished.outcome {
+        browser::DownloadOutcome::Complete { filepath } => {
+            params["status"] = json!("complete");
+            params["filepath"] = json!(filepath);
+        }
+        browser::DownloadOutcome::Canceled => {
+            params["status"] = json!("canceled");
+        }
+    }
+    state
+        .emit_with_user_context("browsingContext.downloadEnd", Some(tab_id), params)
+        .await;
 }
 
 // https://w3c.github.io/webdriver-bidi/#event-input-fileDialogOpened
@@ -2409,6 +2538,51 @@ mod tests {
         assert_eq!(navs.for_request(key(1)), Some(requested));
         let started = navs.start(key(1), B).0;
         assert_eq!(navs.for_request(key(1)), Some(started));
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-download-will-begin
+    #[test]
+    fn a_navigation_that_becomes_a_download_resumes_the_navigate_command() {
+        let key = (TabId::new(1), FrameId::MAIN);
+        let mut navs = Navigations::default();
+        let (requested, mut rx) = navs.request(key.0, key.1, A, false);
+        navs.start(key, A);
+        let download = browser::DownloadId::next();
+        let ids = navs.download_will_begin(key, download, B, true);
+        assert_eq!(ids.navigation, Some(requested.clone()));
+        assert_eq!(
+            rx.try_recv(),
+            Ok(NavigationEnd::DownloadStarted { url: B.to_owned() })
+        );
+        assert_eq!(navs.for_request(key), None);
+        let end = navs
+            .download_end(download)
+            .expect("the download is still tracked");
+        assert_eq!(end.download, ids.download);
+        assert_eq!(end.navigation, Some(requested));
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-download-will-begin
+    #[test]
+    fn a_hyperlink_download_leaves_the_ongoing_navigation_alone() {
+        let key = (TabId::new(1), FrameId::MAIN);
+        let mut navs = Navigations::default();
+        let started = navs.start(key, A).0;
+        let ids = navs.download_will_begin(key, browser::DownloadId::next(), B, false);
+        assert_eq!(ids.navigation, None);
+        assert_eq!(navs.for_request(key), Some(started));
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#download-id-map
+    #[test]
+    fn closing_a_tab_drops_its_pending_downloads() {
+        let key = (TabId::new(1), FrameId::MAIN);
+        let mut navs = Navigations::default();
+        let download = browser::DownloadId::next();
+        navs.download_will_begin(key, download, A, false);
+        let ended = navs.discard_where(|closed| closed.0 == key.0);
+        assert!(ended.is_empty());
+        assert!(navs.download_end(download).is_none());
     }
 
     #[test]

@@ -1172,6 +1172,8 @@ impl Session {
             | TabEvent::FetchFailed
             | TabEvent::ScriptFailed
             | TabEvent::FileDialogOpened { .. }
+            | TabEvent::DownloadWillBegin(_)
+            | TabEvent::DownloadEnd(_)
             | TabEvent::WorkerStarted { .. }
             | TabEvent::WorkerOwnerAdded { .. }
             | TabEvent::WorkerStopped { .. }

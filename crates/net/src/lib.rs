@@ -4,6 +4,7 @@ mod client;
 mod config;
 pub mod cors;
 pub mod csp;
+mod disposition;
 mod error;
 pub mod fetch;
 mod identity;
@@ -36,6 +37,7 @@ pub use cookies::{
     schemeful_same_site, site, site_for_origin, unix_millis,
 };
 pub use csp::{CspHeaders, RedirectGate, RequestCheck, integrity_verifies};
+pub use disposition::ContentDisposition;
 pub use error::{NetError, TimeoutKind, TransportError};
 pub use fetch::{
     AddressSpace, BodyDelivery, CorsMode, CorsRequest, Destination, DialFailure, DialKind,

@@ -415,12 +415,9 @@ impl Document {
                 column,
                 stack,
             } => self.record_exception(text, filename, line, column, stack),
-            RealmRequest::FileDialogOpened { picker, multiple } => {
-                // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-file-dialog-opened
-                self.record_event(RendererEvent::Browser(BrowserEvent::FileDialogOpened {
-                    picker,
-                    multiple,
-                }));
+            RealmRequest::Browser(event) => {
+                // https://html.spec.whatwg.org/multipage/links.html#downloading-hyperlinks
+                self.record_event(RendererEvent::Browser(event));
             }
         }
     }

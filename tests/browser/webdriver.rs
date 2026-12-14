@@ -11,7 +11,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use serde_json::{Value, json};
 
-fn start(extra_args: Vec<String>) -> (String, Fixture) {
+pub(crate) fn start(extra_args: Vec<String>) -> (String, Fixture) {
     start_in(Fixture::new("tinybrowser-webdriver"), extra_args)
 }
 
@@ -1743,7 +1743,7 @@ fn header(params: &Value, name: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-struct Bidi {
+pub(crate) struct Bidi {
     socket: BidiSocket,
     next_id: u64,
     received: Vec<(String, Value)>,
@@ -1751,7 +1751,7 @@ struct Bidi {
 }
 
 impl Bidi {
-    async fn connect(addr: &str) -> Self {
+    pub(crate) async fn connect(addr: &str) -> Self {
         let created = request(
             addr,
             "POST",
@@ -1816,13 +1816,13 @@ impl Bidi {
         }
     }
 
-    async fn ok(&mut self, method: &str, params: Value) -> Value {
+    pub(crate) async fn ok(&mut self, method: &str, params: Value) -> Value {
         let reply = self.call(method, params).await;
         assert!(reply.get("error").is_none(), "{method}: {reply}");
         reply["result"].clone()
     }
 
-    async fn context(&mut self) -> String {
+    pub(crate) async fn context(&mut self) -> String {
         let tree = self.ok("browsingContext.getTree", json!({})).await;
         tree["contexts"][0]["context"]
             .as_str()
@@ -1830,7 +1830,7 @@ impl Bidi {
             .to_owned()
     }
 
-    async fn subscribe(&mut self, methods: &[&str]) {
+    pub(crate) async fn subscribe(&mut self, methods: &[&str]) {
         self.ok("session.subscribe", json!({"events": methods}))
             .await;
     }
@@ -1842,7 +1842,7 @@ impl Bidi {
             .to_owned()
     }
 
-    async fn navigate(&mut self, context: &str, url: &str) {
+    pub(crate) async fn navigate(&mut self, context: &str, url: &str) {
         self.ok(
             "browsingContext.navigate",
             json!({"context": context, "url": url, "wait": "complete"}),
@@ -1850,7 +1850,11 @@ impl Bidi {
         .await;
     }
 
-    async fn events(&mut self, methods: &[&str], quiet: Duration) -> Vec<(String, Value)> {
+    pub(crate) async fn events(
+        &mut self,
+        methods: &[&str],
+        quiet: Duration,
+    ) -> Vec<(String, Value)> {
         use futures_util::StreamExt as _;
         let mut events: Vec<(String, Value)> = std::mem::take(&mut self.received)
             .into_iter()

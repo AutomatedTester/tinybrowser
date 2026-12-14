@@ -1499,6 +1499,52 @@ fn page_navigate_to_a_fragment_replies_immediately() {
     );
 }
 
+// https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-navigate
+#[test]
+fn page_navigate_to_an_attachment_replies_aborted_without_waiting_for_the_timeout() {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("time")
+        .as_nanos();
+    let filename = format!("tinybrowser-cdp-download-{stamp}.txt");
+    let server = TestServer::start(
+        vec![(
+            "/attachment",
+            ok("text/plain", b"cdp download").header(
+                "Content-Disposition",
+                &format!("attachment; filename=\"{filename}\""),
+            ),
+        )],
+        None,
+    );
+    let (_fixture, mut client, session) = open_page("tinybrowser-cdp-download", "about:blank");
+
+    let started = Instant::now();
+    let reply = client
+        .call(
+            "Page.navigate",
+            &json!({"url": format!("http://{}/attachment", server.address())}),
+            Some(&session),
+        )
+        .expect("navigate");
+    assert_eq!(reply["errorText"], json!("net::ERR_ABORTED"), "{reply}");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "Page.navigate waited for its timeout: {:?}",
+        started.elapsed()
+    );
+
+    let saved = std::env::temp_dir()
+        .join("tinybrowser-downloads")
+        .join(&filename);
+    let partial = saved.with_file_name(format!("{filename}.part"));
+    poll_until("the download to finish", || {
+        (!partial.exists() && saved.exists()).then_some(())
+    });
+    assert_eq!(std::fs::read(&saved).expect("saved file"), b"cdp download");
+    let _ = std::fs::remove_file(saved);
+}
+
 fn navigate_and_wait_load(client: &mut cdp::Client, session: &str, url: &str) {
     client
         .call("Page.navigate", &json!({"url": url}), Some(session))

@@ -8,6 +8,7 @@ mod carrier;
 pub mod child;
 mod config;
 mod context;
+mod download;
 mod emulation;
 mod exchange;
 mod extension;
@@ -51,7 +52,8 @@ pub use config::{
 };
 pub use context::{DEFAULT_USER_CONTEXT, InitScriptId, UserContextId, UserContextOptions};
 pub use dnr;
-pub use emulation::{EmulationUpdate, MediaFeatures, Target};
+pub use download::{DownloadFinished, DownloadId, DownloadOutcome, DownloadStarted};
+pub use emulation::{DownloadBehavior, EmulationUpdate, MediaFeatures, Target};
 #[cfg(not(target_family = "wasm"))]
 pub use extension::ExtensionProfile;
 #[cfg(not(target_family = "wasm"))]
