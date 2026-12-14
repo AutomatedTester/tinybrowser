@@ -1,4 +1,5 @@
 {
+  "extends": "../../tsconfig.effect.json",
   "compilerOptions": {
     "target": "ES2022",
     "module": "ESNext",
@@ -6,7 +7,7 @@
     "allowImportingTsExtensions": true,
     "rewriteRelativeImportExtensions": true,
     "lib": ["ES2023", "DOM", "DOM.Iterable", "ESNext.Disposable"],
-    "types": ["bun-types"],
+    "types": ["node"],
     "strict": true,
     "noUncheckedIndexedAccess": true,
     "exactOptionalPropertyTypes": true,

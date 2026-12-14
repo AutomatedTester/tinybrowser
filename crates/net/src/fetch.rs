@@ -253,7 +253,7 @@ impl SerializedOrigin {
         if spec == "null" {
             return Some(Self::Opaque);
         }
-        Url::parse(spec).ok().map(|url| Self::from(&url.origin()))
+        crate::parse_origin(spec).map(|origin| Self::from(&origin))
     }
 
     #[must_use]
@@ -284,7 +284,7 @@ impl std::fmt::Display for SerializedOrigin {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Opaque => formatter.write_str("null"),
-            Self::Tuple(origin) => formatter.write_str(&origin.ascii_serialization()),
+            Self::Tuple(origin) => formatter.write_str(&crate::serialize_origin(origin)),
         }
     }
 }
@@ -316,6 +316,8 @@ pub enum DialFailure {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DialKind {
     JsFetch,
+    // https://w3c.github.io/beacon/#sec-sendBeacon-method
+    Ping,
     ClassicScript,
     ModuleScript,
     // https://html.spec.whatwg.org/multipage/links.html#link-type-stylesheet
@@ -341,6 +343,71 @@ impl AddressSpace {
     #[must_use]
     pub fn permits(self, target: Self) -> bool {
         target >= self
+    }
+}
+
+// https://www.rfc-editor.org/rfc/rfc6052#section-2.1
+// https://www.rfc-editor.org/rfc/rfc3056#section-2
+// https://www.rfc-editor.org/rfc/rfc4380#section-4
+#[must_use]
+pub(crate) fn unwrap_embedded_ipv4(ip: std::net::IpAddr) -> std::net::IpAddr {
+    use std::net::{IpAddr, Ipv4Addr};
+    let IpAddr::V6(v6) = ip else {
+        return ip;
+    };
+    if let Some(v4) = v6.to_ipv4_mapped() {
+        return IpAddr::V4(v4);
+    }
+    let s = v6.segments();
+    if s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0 {
+        return IpAddr::V4(Ipv4Addr::from((u32::from(s[6]) << 16) | u32::from(s[7])));
+    }
+    if s[0] == 0x2002 {
+        return IpAddr::V4(Ipv4Addr::from((u32::from(s[1]) << 16) | u32::from(s[2])));
+    }
+    if s[0] == 0x2001 && s[1] == 0x0000 {
+        let inverted = ((u32::from(s[6]) << 16) | u32::from(s[7])) ^ 0xffff_ffff;
+        return IpAddr::V4(Ipv4Addr::from(inverted));
+    }
+    IpAddr::V6(v6)
+}
+
+// https://wicg.github.io/private-network-access/#ip-address-space
+#[must_use]
+pub fn classify_ip(ip: std::net::IpAddr) -> AddressSpace {
+    use std::net::IpAddr;
+    match unwrap_embedded_ipv4(ip) {
+        IpAddr::V4(v4) => classify_ipv4(v4),
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            if v6.is_loopback() || v6.is_unspecified() {
+                AddressSpace::Local
+            } else if (s[0] & 0xfe00) == 0xfc00
+                || (s[0] & 0xffc0) == 0xfe80
+                || (s[0] == 0x2001 && s[1] == 0x0db8)
+                || (s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001)
+            {
+                AddressSpace::Private
+            } else {
+                AddressSpace::Public
+            }
+        }
+    }
+}
+
+fn classify_ipv4(v4: std::net::Ipv4Addr) -> AddressSpace {
+    let octets = v4.octets();
+    if v4.is_loopback() || octets[0] == 0 {
+        AddressSpace::Local
+    } else if v4.is_private()
+        || v4.is_link_local()
+        || (octets[0] == 100 && (octets[1] & 0xc0) == 64)
+        || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
+        || (octets[0] == 198 && (octets[1] & 0xfe) == 18)
+    {
+        AddressSpace::Private
+    } else {
+        AddressSpace::Public
     }
 }
 
@@ -495,7 +562,8 @@ pub struct DialRequest {
     pub csp: Option<Box<crate::csp::RedirectGate>>,
     // https://fetch.spec.whatwg.org/#keepalive-flag
     pub keepalive: bool,
-    pub body_len: u64,
+    // https://fetch.spec.whatwg.org/#concept-request-body
+    pub body_len: Option<u64>,
     // https://www.w3.org/TR/SRI/#verify-integrity
     pub integrity: Option<String>,
     // https://fetch.spec.whatwg.org/#concept-request-cache-mode
@@ -511,15 +579,70 @@ pub struct DialRequest {
     // https://w3c.github.io/webdriver-bidi/#command-network-continueRequest
     #[serde(default)]
     pub cookie_header: Option<String>,
+    // https://fetch.spec.whatwg.org/#http-redirect-fetch — an internal redirect keeps the original initiator for cookies but taints the request origin, so the Origin header becomes null
+    #[serde(default)]
+    pub origin_tainted: bool,
+    // https://w3c.github.io/webdriver-bidi/#type-network-request-data
+    #[serde(default)]
+    pub initiator_type: Option<RequestInitiator>,
+    // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#type-ModifyHeaderInfo — applied after the Fetch header guard, because Chrome changes the outgoing request below the fetch layer
+    #[serde(default)]
+    pub header_modifications: Vec<HeaderModification>,
+}
+
+enumerated::enumerated! {
+    // https://w3c.github.io/webdriver-bidi/#type-network-request-data
+    #[derive(serde::Serialize, serde::Deserialize)]
+    pub RequestInitiator {
+        Fetch => "fetch",
+        XmlHttpRequest => "xmlhttprequest",
+        Beacon => "beacon",
+    }
+}
+
+impl RequestInitiator {
+    #[must_use]
+    pub fn from_idl(value: &str) -> Option<Self> {
+        Self::KEYWORDS
+            .iter()
+            .copied()
+            .find(|initiator| initiator.keyword() == value)
+    }
+
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        self.keyword()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum HeaderModificationOperation {
+    Append,
+    Set,
+    Remove,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct HeaderModification {
+    pub name: String,
+    pub operation: HeaderModificationOperation,
+    pub value: Option<String>,
 }
 
 impl DialRequest {
+    // https://fetch.spec.whatwg.org/#concept-request-body
+    #[must_use]
+    pub fn has_body(&self) -> bool {
+        self.body_len.is_some()
+    }
+
     #[must_use]
     pub fn new(policy: RequestPolicy, url: &Url, initiator: &url::Origin) -> Self {
         // https://fetch.spec.whatwg.org/#request-destination-iframe
         let destination = match policy {
             RequestPolicy::FrameLoad => Destination::Iframe,
             RequestPolicy::Fetch(_)
+            | RequestPolicy::Ping(_)
             | RequestPolicy::ClassicScript { .. }
             | RequestPolicy::WorkerScript
             | RequestPolicy::ModuleWorkerScript { .. }
@@ -545,7 +668,7 @@ impl DialRequest {
             timeout: RequestTimeout::PageDefault,
             csp: None,
             keepalive: false,
-            body_len: 0,
+            body_len: None,
             integrity: None,
             cache: RequestCache::Default,
             referrer_policy: crate::ReferrerPolicy::default(),
@@ -553,6 +676,9 @@ impl DialRequest {
             partition_key: None,
             destination,
             cookie_header: None,
+            origin_tainted: false,
+            initiator_type: None,
+            header_modifications: Vec::new(),
         }
     }
 }
@@ -645,6 +771,8 @@ pub struct CorsRequest {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RequestPolicy {
     Fetch(CorsRequest),
+    // https://w3c.github.io/beacon/#sec-sendBeacon-method
+    Ping(CorsRequest),
     // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#create-a-potential-cors-request
     ClassicScript {
         crossorigin: Option<CrossOrigin>,
@@ -680,6 +808,7 @@ impl RequestPolicy {
     pub fn kind(self) -> DialKind {
         match self {
             Self::Fetch(_) => DialKind::JsFetch,
+            Self::Ping(_) => DialKind::Ping,
             Self::ClassicScript { .. } | Self::WorkerScript => DialKind::ClassicScript,
             Self::ModuleScript { .. } | Self::ModuleWorkerScript { .. } => DialKind::ModuleScript,
             Self::Stylesheet { .. } => DialKind::Stylesheet,
@@ -693,7 +822,7 @@ impl RequestPolicy {
     #[must_use]
     pub fn cors(self) -> crate::cors::CorsParameters {
         match self {
-            Self::Fetch(cors) => crate::cors::CorsParameters {
+            Self::Fetch(cors) | Self::Ping(cors) => crate::cors::CorsParameters {
                 mode: cors.mode.request_mode(),
                 credentials: cors.credentials,
                 redirect: cors.redirect,
@@ -732,7 +861,7 @@ impl RequestPolicy {
     // https://fetch.spec.whatwg.org/#concept-internal-response
     #[must_use]
     pub fn exposes_response(self) -> bool {
-        matches!(self, Self::Fetch(_))
+        matches!(self, Self::Fetch(_) | Self::Ping(_))
     }
 }
 
@@ -822,6 +951,26 @@ pub struct DialOutcome {
 }
 
 impl DialOutcome {
+    // https://fetch.spec.whatwg.org/#concept-filtered-response-opaque-redirect
+    #[must_use]
+    pub fn opaque_redirect(url: Url, final_method: crate::Method) -> Self {
+        Self {
+            status: 0,
+            status_text: String::new(),
+            final_url: url,
+            final_method,
+            content_type: None,
+            headers: Vec::new(),
+            body: ResponseBody::Bytes(Vec::new()),
+            response_type: crate::cors::ResponseType::OpaqueRedirect,
+            crossed_origin: false,
+            redirect_count: 0,
+            cookies_stored: false,
+            referrer: None,
+            address_space: AddressSpace::Public,
+        }
+    }
+
     // https://w3c.github.io/webappsec-csp/#should-block-response
     #[must_use]
     pub fn blocked_by_csp(url: Url) -> Self {

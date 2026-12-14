@@ -1,9 +1,9 @@
 import type {
   BrowserTab,
-  FrameEvent,
   NodeHandle,
   UploadFile,
 } from "@tinybrowser/wasm";
+import * as Data from "effect/Data";
 
 import { collectScrollMetrics, resolveSnapshotRef } from "./snapshot.js";
 import type { StoredSnapshot } from "./store.js";
@@ -54,17 +54,16 @@ const DEFAULT_WAIT_TIMEOUT_MS = 3000;
 const SETTLE_TIMEOUT_MS = 3000;
 const SETTLE_IDLE_STEPS = 2;
 
-export class ActionError extends Error {
+class ActionError extends Data.TaggedError("ActionError")<{
   readonly code: string;
-
+}> {
   constructor(code: string, message: string) {
-    super(message);
-    this.name = "ActionError";
-    this.code = code;
+    super({ code });
+    this.message = message;
   }
 }
 
-export interface ClickAction {
+interface ClickAction {
   readonly op: "click";
   readonly ref?: string;
   readonly selector?: string;
@@ -75,14 +74,14 @@ export interface ClickAction {
   readonly modifiers?: readonly string[];
 }
 
-export interface FillAction {
+interface FillAction {
   readonly op: "fill";
   readonly ref?: string;
   readonly selector?: string;
   readonly value: string;
 }
 
-export interface SelectAction {
+interface SelectAction {
   readonly op: "select";
   readonly ref?: string;
   readonly selector?: string;
@@ -91,13 +90,13 @@ export interface SelectAction {
   readonly index?: number;
 }
 
-export interface ToggleAction {
+interface ToggleAction {
   readonly op: "check" | "uncheck";
   readonly ref?: string;
   readonly selector?: string;
 }
 
-export interface PressAction {
+interface PressAction {
   readonly op: "press";
   readonly key: string;
   readonly ref?: string;
@@ -105,7 +104,7 @@ export interface PressAction {
   readonly modifiers?: readonly string[];
 }
 
-export interface HoverAction {
+interface HoverAction {
   readonly op: "hover";
   readonly ref?: string;
   readonly selector?: string;
@@ -113,7 +112,7 @@ export interface HoverAction {
   readonly y?: number;
 }
 
-export interface ScrollAction {
+interface ScrollAction {
   readonly op: "scroll";
   readonly direction?: "up" | "down" | "left" | "right";
   readonly amount?: number;
@@ -121,20 +120,20 @@ export interface ScrollAction {
   readonly selector?: string;
 }
 
-export interface UploadFileInput {
+interface UploadFileInput {
   readonly name: string;
   readonly mimeType: string;
   readonly base64: string;
 }
 
-export interface UploadAction {
+interface UploadAction {
   readonly op: "upload";
   readonly ref?: string;
   readonly selector?: string;
   readonly files: readonly UploadFileInput[];
 }
 
-export interface WaitForAction {
+interface WaitForAction {
   readonly op: "waitFor";
   readonly text?: string;
   readonly selector?: string;
@@ -491,7 +490,7 @@ function resolveTarget(
         `ref ${action.ref} is not in the stored snapshot. Call browse.snapshot to get fresh refs.`,
       );
     }
-    const tree = tab.axTree({
+    const tree = tab.getFullAXTree({
       includeIgnored: false,
       includeText: true,
       maxNodes: 2000,
@@ -679,33 +678,25 @@ function setUpload(
 ): void {
   const files = uploadFiles(action.files);
   if (action.selector !== undefined) {
-    tab.setFileInput(action.selector, files, false);
+    tab.setFileInputFiles(action.selector, files, false);
     return;
   }
   const handle = resolveTarget(tab, action, storedSnapshot);
   tab.focusNode(handle);
   const token = crypto.randomUUID();
   const attribute = `data-tb-upload-${token}`;
-  tab.evalBoundedIn(
-    handle.frame,
-    `(function () {
+  tab.evaluate(`(function () {
   const element = document.activeElement;
   if (!element) throw new Error("no focused element");
   element.setAttribute(${JSON.stringify(attribute)}, "");
-})()`,
-    1000,
-  );
+})()`, { frame: handle.frame, timeoutMs: 1_000 });
   try {
-    tab.setFileInput(`[${attribute}]`, files, false);
+    tab.setFileInputFiles(`[${attribute}]`, files, false);
   } finally {
-    tab.evalBoundedIn(
-      handle.frame,
-      `(function () {
+    tab.evaluate(`(function () {
   const element = document.querySelector(${JSON.stringify(`[${attribute}]`)});
   if (element) element.removeAttribute(${JSON.stringify(attribute)});
-})()`,
-      1000,
-    );
+})()`, { frame: handle.frame, timeoutMs: 1_000 });
   }
 }
 
@@ -771,7 +762,7 @@ async function executeAction(
       const handle = resolveTarget(tab, action, storedSnapshot);
       tab.scrollIntoView(handle);
       tab.focusNode(handle);
-      tab.evalBoundedIn(handle.frame, fillScript(action.value), 2000);
+      tab.evaluate(fillScript(action.value), { frame: handle.frame, timeoutMs: 2_000 });
       await settle(tab);
       return;
     }
@@ -779,11 +770,10 @@ async function executeAction(
       const handle = resolveTarget(tab, action, storedSnapshot);
       tab.scrollIntoView(handle);
       tab.focusNode(handle);
-      tab.evalBoundedIn(
-        handle.frame,
-        selectScript(action.value, action.label, action.index),
-        2000,
-      );
+      tab.evaluate(selectScript(action.value, action.label, action.index), {
+        frame: handle.frame,
+        timeoutMs: 2_000,
+      });
       await settle(tab);
       return;
     }

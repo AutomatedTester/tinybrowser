@@ -30,7 +30,7 @@ export interface SnapshotOptions {
   readonly interactiveOnly?: boolean;
 }
 
-export interface SnapshotTruncation {
+interface SnapshotTruncation {
   readonly text: boolean;
   readonly refs: boolean;
   readonly totalChars: number;
@@ -80,7 +80,7 @@ const ACTIONABLE_ROLES: ReadonlySet<string> = new Set([
 ]);
 
 function normalizeWhitespace(text: string): string {
-  return text.replace(/[\u200b\u00ad]/g, "").replace(/\s+/g, " ").trim();
+  return text.replaceAll(/[\u200b\u00ad]/g, "").replaceAll(/\s+/g, " ").trim();
 }
 
 function clip(text: string, max: number): string {
@@ -89,7 +89,7 @@ function clip(text: string, max: number): string {
 }
 
 function quote(text: string): string {
-  return text.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+  return text.replaceAll('\\', String.raw`\\`).replaceAll('"', String.raw`\"`);
 }
 
 function handleKey(handle: NodeHandle): string {
@@ -272,7 +272,6 @@ function truncatedLines(
   }
   if (head.length === 0 && lines.length > 0) {
     head.push(clip(lines[0] ?? "", Math.max(headBudget - 1, 1)));
-    headChars = (head[0] ?? "").length + 1;
   }
 
   const tail: string[] = [];
@@ -285,9 +284,8 @@ function truncatedLines(
     tailChars += cost;
   }
   if (tail.length === 0 && lines.length > head.length) {
-    const last = lines[lines.length - 1] ?? "";
+    const last = lines.at(-1) ?? "";
     tail.unshift(clip(last, Math.max(tailBudget - 1, 1)));
-    tailChars = (tail[0] ?? "").length + 1;
   }
 
   const omittedLines = Math.max(lines.length - head.length - tail.length, 0);
@@ -530,9 +528,9 @@ export function resolveSnapshotRef(
 }
 
 export function collectScrollMetrics(tab: BrowserTab): ScrollMetrics {
-  const raw = tab.evalBounded(
+  const raw = tab.evaluate(
     "(() => { const d = document.documentElement; return JSON.stringify({ x: window.scrollX, y: window.scrollY, viewportWidth: window.innerWidth, viewportHeight: window.innerHeight, pageWidth: d === null ? window.innerWidth : Math.max(d.scrollWidth, window.innerWidth), pageHeight: d === null ? window.innerHeight : Math.max(d.scrollHeight, window.innerHeight) }); })()",
-    SCROLL_TIMEOUT_MS,
+    { timeoutMs: SCROLL_TIMEOUT_MS },
   );
   let parsed: unknown;
   try {

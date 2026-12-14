@@ -24,11 +24,12 @@ use crate::wire::{
     ServiceCall, ServiceReply, ToRenderer,
 };
 
-pub fn serve(sandbox: RendererSandbox) -> io::Result<()> {
+pub fn serve(sandbox: RendererSandbox, fonts: renderer::FontConfig) -> io::Result<()> {
     #[cfg(unix)]
     let (input, mut output) = endpoint()?;
     #[cfg(not(unix))]
     let (input, mut output) = endpoint();
+    renderer::install_font_config(fonts);
     let font_dirs = renderer::preload_system_fonts();
     match sandbox {
         RendererSandbox::Enabled => {
@@ -220,9 +221,11 @@ fn route_message(
             client.deliver(id, body);
             true
         }
-        Frame::Notify(HostNotice::StorageEvent { .. } | HostNotice::BroadcastMessage { .. }) => {
-            command_tx.try_send_lossy(message, Queue::Data).is_ok()
-        }
+        Frame::Notify(
+            HostNotice::StorageEvent { .. }
+            | HostNotice::BroadcastMessage { .. }
+            | HostNotice::ExtensionEvent { .. },
+        ) => command_tx.try_send_lossy(message, Queue::Data).is_ok(),
         _ => {
             let queue = message.queue();
             command_tx.try_send(message, queue).is_ok()
@@ -307,7 +310,12 @@ async fn run(
     stop: &Arc<Stop>,
     wake: Arc<Notify>,
 ) {
-    let mut session = Session::new(Arc::clone(stop), Arc::clone(&wake), client);
+    let mut session = Session::new(
+        Arc::clone(stop),
+        Arc::clone(&wake),
+        client,
+        renderer::WorkerHosting::Threads,
+    );
     let mut out = |message: FromRenderer| {
         let queue = message.queue();
         outbox.try_send(message, queue).is_ok()

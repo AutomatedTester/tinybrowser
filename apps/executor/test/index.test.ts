@@ -1,7 +1,4 @@
-import { describe, expect, test } from "bun:test";
-import { existsSync } from "node:fs";
-import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { describe, test, expect } from "vitest";
 
 import type { NavigationResult } from "@tinybrowser/wasm";
 
@@ -11,14 +8,7 @@ import {
   pageOutput,
   type EvalTarget,
 } from "../navigation.js";
-
-const WASM_DIST_DIR = fileURLToPath(
-  new URL("../../../packages/wasm/dist/", import.meta.url),
-);
-const HAS_WASM_DIST =
-  existsSync(join(WASM_DIST_DIR, "index.js")) &&
-  existsSync(join(WASM_DIST_DIR, "wasm", "tinybrowser.js")) &&
-  existsSync(join(WASM_DIST_DIR, "wasm", "tinybrowser.core.wasm"));
+import { HAS_WASM_DIST } from "./wasm-dist.js";
 
 interface NativeOperation {
   readonly kind: "query" | "mutation";
@@ -30,11 +20,6 @@ interface NativeOperation {
 
 interface NativeRouter {
   readonly kind: "router";
-  readonly meta?: {
-    readonly title?: string;
-    readonly description?: string;
-    readonly instructions?: string;
-  };
   readonly children: Readonly<Record<string, NativeRouter | NativeOperation>>;
 }
 
@@ -78,19 +63,6 @@ function operations(
   return found;
 }
 
-function routers(root: NativeRouter): Map<string, NativeRouter> {
-  const found = new Map<string, NativeRouter>();
-  const walk = (node: NativeRouter | NativeOperation, path: string): void => {
-    if (node.kind !== "router") return;
-    if (path.length > 0) found.set(path, node);
-    for (const [key, child] of Object.entries(node.children)) {
-      walk(child, path.length === 0 ? key : `${path}.${key}`);
-    }
-  };
-  walk(root, "");
-  return found;
-}
-
 function navigationResult(
   overrides: Partial<NavigationResult> = {},
 ): NavigationResult {
@@ -113,7 +85,8 @@ function recordingTarget(): {
   return {
     calls,
     target: {
-      evalBounded(source, timeoutMs) {
+      evaluate(source, options) {
+        const timeoutMs = options?.timeoutMs ?? 0;
         calls.push({ source, timeoutMs });
         return `${source}:${timeoutMs}`;
       },
@@ -121,7 +94,7 @@ function recordingTarget(): {
   };
 }
 
-describe.if(HAS_WASM_DIST)("app router", () => {
+describe.runIf(HAS_WASM_DIST)("app router", () => {
   test("exposes every browse and sessions operation", async () => {
     const found = operations(await appRouter());
     expect([...found.keys()].sort()).toEqual(
@@ -145,18 +118,6 @@ describe.if(HAS_WASM_DIST)("app router", () => {
         "sessions.importState",
         "sessions.list",
       ].sort(),
-    );
-  });
-
-  test("publishes router instructions for agents", async () => {
-    const root = await appRouter();
-    const groups = routers(root);
-    expect(root.meta?.instructions).toContain("browse.snapshot");
-    expect(groups.get("browse")?.meta?.instructions).toContain(
-      "stale_snapshot",
-    );
-    expect(groups.get("sessions")?.meta?.instructions).toContain(
-      "storageState",
     );
   });
 

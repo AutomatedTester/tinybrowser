@@ -1,8 +1,13 @@
-import { describe, expect, test } from "bun:test";
+import { describe, test, expect } from "vitest";
+
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as TestClock from "effect/testing/TestClock";
 
 import {
   createMinimalWasi,
   WASI_IMPORT_NAMES,
+  Wasi,
   WasiExitError,
 } from "../src/index";
 import type { WasiImports } from "../src/index";
@@ -94,6 +99,33 @@ describe("minimal WASI", () => {
     const monotonic = iface(wasi, "wasi:clocks/monotonic-clock");
     expect(fn(monotonic, "now")()).toBe(123n);
     expect(fn(monotonic, "resolution")()).toBe(1_000_000n);
+  });
+
+  test("the layer reads both clocks from the Effect Clock", async () => {
+    const result = await Effect.runPromise(
+      Effect.gen(function* () {
+        const wasi = yield* Wasi;
+        yield* TestClock.adjust("1250 millis");
+        return {
+          wall: fn(
+            iface(wasi.imports, "wasi:clocks/wall-clock"),
+            "now",
+          )(),
+          monotonic: fn(
+            iface(wasi.imports, "wasi:clocks/monotonic-clock"),
+            "now",
+          )(),
+        };
+      }).pipe(
+        Effect.provide(Layer.provideMerge(Wasi.layer(), TestClock.layer())),
+      ),
+    );
+
+    expect(result.wall).toEqual({
+      seconds: 1n,
+      nanoseconds: 250_000_000,
+    });
+    expect(result.monotonic).toBe(1_250_000_000n);
   });
 
   test("fills random bytes through the injected generator", () => {
