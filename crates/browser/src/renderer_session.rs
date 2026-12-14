@@ -398,6 +398,37 @@ impl StorageHost for HostServices {
     fn unload_object_urls(&self, scope: u64) {
         let _result = self.call(ServiceCall::Storage(StorageCall::BlobUnload { scope }));
     }
+
+    fn code_cache_get(
+        &self,
+        origin: &renderer::SerializedOrigin,
+        url: &str,
+        source_hash: [u8; 32],
+    ) -> Option<Vec<u8>> {
+        match self.call(ServiceCall::Storage(StorageCall::CodeCacheGet {
+            origin: origin.clone(),
+            url: url.to_owned(),
+            source_hash,
+        })) {
+            Some(ServiceReply::CodeCacheHit(bytecode)) => Some(bytecode),
+            _ => None,
+        }
+    }
+
+    fn code_cache_put(
+        &self,
+        origin: &renderer::SerializedOrigin,
+        url: &str,
+        source_hash: [u8; 32],
+        bytecode: Vec<u8>,
+    ) {
+        let _result = self.call(ServiceCall::Storage(StorageCall::CodeCachePut {
+            origin: origin.clone(),
+            url: url.to_owned(),
+            source_hash,
+            bytecode,
+        }));
+    }
 }
 
 impl BrowsingContextHost for HostServices {

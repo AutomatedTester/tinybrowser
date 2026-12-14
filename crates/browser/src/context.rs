@@ -315,6 +315,7 @@ pub(crate) struct PartitionServices {
     pub(crate) extensions: Arc<ExtensionApi>,
     // https://w3c.github.io/ServiceWorker/#service-worker-registration-concept — registrations belong to a storage partition, not a renderer.
     pub(crate) service_workers: Arc<crate::service_worker::ServiceWorkerBroker>,
+    pub(crate) code_cache: Arc<crate::code_cache::CodeCache>,
 }
 
 struct StoragePartition {
@@ -440,6 +441,7 @@ impl BrowserContext {
                     emulation,
                     extensions: extension_api,
                     service_workers,
+                    code_cache: Arc::new(crate::code_cache::CodeCache::default()),
                 },
             }),
             ephemeral: RwLock::new(HashMap::new()),
@@ -533,6 +535,7 @@ impl BrowserContext {
                                 self.service_worker_idle_timeout,
                             ),
                         ),
+                        code_cache: Arc::new(crate::code_cache::CodeCache::default()),
                     },
                 }),
             );

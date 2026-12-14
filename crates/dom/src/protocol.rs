@@ -1637,6 +1637,23 @@ pub trait StorageHost: Send + Sync + 'static {
 
     // https://w3c.github.io/FileAPI/#lifeTime
     fn unload_object_urls(&self, scope: u64);
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#creating-a-classic-script
+    fn code_cache_get(
+        &self,
+        origin: &SerializedOrigin,
+        url: &str,
+        source_hash: [u8; 32],
+    ) -> Option<Vec<u8>>;
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#creating-a-classic-script
+    fn code_cache_put(
+        &self,
+        origin: &SerializedOrigin,
+        url: &str,
+        source_hash: [u8; 32],
+        bytecode: Vec<u8>,
+    );
 }
 
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-open

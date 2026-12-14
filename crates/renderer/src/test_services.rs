@@ -139,6 +139,8 @@ impl HeldScripts {
     }
 }
 
+type CodeCacheKey = (String, String, [u8; 32]);
+
 #[derive(Default)]
 pub(crate) struct NullServices {
     storage: Mutex<HashMap<(StorageKind, crate::protocol::StorageKey, String), String>>,
@@ -152,6 +154,7 @@ pub(crate) struct NullServices {
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
     before_unload_outcome: Mutex<Option<crate::protocol::PromptOutcome>>,
     before_unload_prompts: Mutex<Vec<FrameId>>,
+    code_cache: Mutex<HashMap<CodeCacheKey, Vec<u8>>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -449,6 +452,41 @@ impl StorageHost for NullServices {
 
     fn unload_object_urls(&self, scope: u64) {
         self.object_urls.unload_scope((), scope);
+    }
+
+    fn code_cache_get(
+        &self,
+        origin: &crate::protocol::SerializedOrigin,
+        url: &str,
+        source_hash: [u8; 32],
+    ) -> Option<Vec<u8>> {
+        let crate::protocol::SerializedOrigin::Tuple(origin) = origin else {
+            return None;
+        };
+        self.code_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&(origin.ascii_serialization(), url.to_owned(), source_hash))
+            .cloned()
+    }
+
+    fn code_cache_put(
+        &self,
+        origin: &crate::protocol::SerializedOrigin,
+        url: &str,
+        source_hash: [u8; 32],
+        bytecode: Vec<u8>,
+    ) {
+        let crate::protocol::SerializedOrigin::Tuple(origin) = origin else {
+            return;
+        };
+        self.code_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(
+                (origin.ascii_serialization(), url.to_owned(), source_hash),
+                bytecode,
+            );
     }
 }
 

@@ -851,7 +851,7 @@ impl JsRealm {
                     options.filename = Some(filename.into());
                     match code_cache::eval_script::<Value>(
                         &ctx,
-                        partition.as_deref(),
+                        partition.as_ref(),
                         source,
                         options,
                     ) {
@@ -881,7 +881,7 @@ impl JsRealm {
                     options.filename = Some(filename.into());
                     match code_cache::eval_script::<Value>(
                         &ctx,
-                        partition.as_deref(),
+                        partition.as_ref(),
                         source,
                         options,
                     ) {
@@ -2371,7 +2371,7 @@ impl JsRealm {
                     options.filename = Some(url);
                     match code_cache::eval_script::<Value>(
                         &ctx,
-                        partition.as_deref(),
+                        partition.as_ref(),
                         &source,
                         options,
                     ) {
@@ -4556,10 +4556,8 @@ pub(crate) fn error_stack_top(ctx: &Ctx<'_>) -> Option<(String, u32, u32)> {
     }
 }
 
-// https://html.spec.whatwg.org/multipage/browsers.html#concept-origin-opaque — an opaque origin has no partition, so its scripts are never cached.
-fn code_cache_partition(world: &World) -> Option<String> {
-    let origin = world.doc().origin.clone();
-    origin.is_tuple().then(|| origin.ascii_serialization())
+fn code_cache_partition(world: &World) -> Option<code_cache::CodeCacheScope> {
+    code_cache::CodeCacheScope::new(world.runtime.services.clone(), &world.doc().origin)
 }
 
 fn eval_classic<'js, V: FromJs<'js>>(ctx: &rquickjs::Ctx<'js>, source: &str) -> Result<V, JsError> {
