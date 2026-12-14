@@ -26,6 +26,9 @@
   };
   function update(data, url, replace) {
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#shared-history-push/replace-state-steps
+    if (!host.__tbFullyActive()) {
+      throw new DOMException('May not use a History object associated with a Document that is not fully active', 'SecurityError');
+    }
     const serialized = __tbEncode(data, undefined, null).payload;
     let next = String(globalThis.location.href);
     if (url !== undefined && url !== null && String(url) !== '') {

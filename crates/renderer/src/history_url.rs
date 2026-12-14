@@ -1,6 +1,6 @@
 use url::Url;
 
-// https://html.spec.whatwg.org/multipage/nav-history-apis.html#can-have-its-url-rewritten
+// https://html.spec.whatwg.org/multipage/nav-history-apis.html#can-have-its-url-rewritten — Chromium registers chrome-extension as a standard scheme, so CanChangeToUrlForHistoryApi lets an extension page rewrite its path and query.
 #[must_use]
 pub fn can_have_url_rewritten(document_url: &Url, target: &Url) -> bool {
     if document_url.scheme() != target.scheme()
@@ -12,6 +12,9 @@ pub fn can_have_url_rewritten(document_url: &Url, target: &Url) -> bool {
         return false;
     }
     if matches!(target.scheme(), "http" | "https") {
+        return true;
+    }
+    if target.scheme() == web_origin::EXTENSION_SCHEME {
         return true;
     }
     if target.scheme() == "file" {
@@ -93,5 +96,31 @@ mod tests {
             &url("blob:https://example.com/2f1a")
         ));
         assert!(!can_have_url_rewritten(&url("https://example.com/"), &blob));
+    }
+
+    // https://html.spec.whatwg.org/multipage/nav-history-apis.html#can-have-its-url-rewritten — an extension page is a standard-scheme document in Chromium, so its path and query are rewritable.
+    #[test]
+    fn an_extension_document_rewrites_its_path_and_query() {
+        let page = url("chrome-extension://abcdefghijklmnopabcdefghijklmnop/page.html");
+        assert!(can_have_url_rewritten(
+            &page,
+            &url("chrome-extension://abcdefghijklmnopabcdefghijklmnop/dashboard.html")
+        ));
+        assert!(can_have_url_rewritten(
+            &page,
+            &url("chrome-extension://abcdefghijklmnopabcdefghijklmnop/dashboard.html?tab=one")
+        ));
+        assert!(can_have_url_rewritten(
+            &page,
+            &url("chrome-extension://abcdefghijklmnopabcdefghijklmnop/page.html#section")
+        ));
+        assert!(!can_have_url_rewritten(
+            &page,
+            &url("chrome-extension://ponmlkjihgfedcbaponmlkjihgfedcba/dashboard.html")
+        ));
+        assert!(!can_have_url_rewritten(
+            &page,
+            &url("https://example.com/dashboard.html")
+        ));
     }
 }

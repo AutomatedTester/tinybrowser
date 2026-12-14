@@ -194,3 +194,43 @@ fn a_child_reports_the_joint_step_count_and_the_parent_backs_into_it() {
         &serde_json::json!("two"),
     );
 }
+
+// https://html.spec.whatwg.org/multipage/nav-history-apis.html#shared-history-push/replace-state-steps
+#[test]
+fn a_frame_that_lost_its_browsing_context_cannot_push_a_state() {
+    let page = b"<!doctype html><iframe id=f src=/child></iframe>";
+    let server = TestServer::start(
+        vec![
+            ("/", ok("text/html", page)),
+            ("/child", ok("text/html", b"<!doctype html><p>child")),
+        ],
+        None,
+    );
+    let origin = format!("http://{}", server.address());
+    let (_fixture, mut client, session) = open_page("tinybrowser-history-detached", &origin);
+    poll_until("the child frame", || {
+        (evaluate(
+            &mut client,
+            &session,
+            "document.getElementById('f').contentWindow.document.readyState",
+        ) == serde_json::json!("complete"))
+        .then_some(())
+    });
+    let result = evaluate(
+        &mut client,
+        &session,
+        r"(() => {
+          const container = document.getElementById('f');
+          const child = container.contentWindow;
+          container.remove();
+          try { child.history.pushState({}, '', '#pushed'); }
+          catch (error) { return 'threw:' + error.name; }
+          return 'pushed:' + child.location.href;
+        })()",
+    );
+    assert_eq!(
+        result,
+        serde_json::json!("threw:SecurityError"),
+        "the shared history push/replace state steps refuse a document that is not fully active"
+    );
+}
