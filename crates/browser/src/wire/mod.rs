@@ -14,7 +14,8 @@ use crate::exchange::{Frame, RequestId};
 use renderer::{
     DialFailure, DialOutcome, DialRequest, EntryId, FrameId, NavigationSource, OpenerPolicy,
     PostedMessage, RemoteValue, RendererEvent, SerializedOrigin, StorageChange, StorageError,
-    StorageKey, StorageKind, StreamId, TabError, TargetName, WindowId,
+    StorageKey, StorageKind, StreamId, TabError, TargetName, WebSocketEvent, WebSocketPayload,
+    WindowId,
 };
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -39,6 +40,23 @@ pub enum Command {
         source: renderer::ScriptSource,
         timeout_ms: Option<u64>,
     },
+    // https://developer.chrome.com/docs/extensions/reference/api/scripting#method-insertCSS — the browser names the insertion so a later removeCSS from any target frame can withdraw it.
+    InsertContentCss {
+        frame: FrameId,
+        id: u64,
+        css: String,
+        origin: ::extensions::StyleOrigin,
+    },
+    RemoveContentCss {
+        frame: FrameId,
+        id: u64,
+    },
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — an inspector reaches an extension worker by the browser's worker id, which has no frame
+    ExecuteServiceWorkerScript {
+        worker: u64,
+        source: renderer::ScriptSource,
+        timeout_ms: Option<u64>,
+    },
     // https://tc39.es/ecma262/#sec-tostring
     Evaluate {
         frame: FrameId,
@@ -48,6 +66,7 @@ pub enum Command {
         frame: FrameId,
         request: renderer::ScreenshotRequest,
     },
+    Screencast(ScreencastCommand),
     Render {
         frame: FrameId,
         request: renderer::ScreenshotRequest,
@@ -145,6 +164,20 @@ pub enum Command {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum ScreencastCommand {
+    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-startScreencast
+    Start {
+        options: renderer::ScreencastOptions,
+    },
+    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-stopScreencast
+    Stop,
+    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-screencastFrameAck
+    FrameAck {
+        session_id: u64,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Reply {
     Unit(Result<(), TabError>),
     Value(Result<RemoteValue, TabError>),
@@ -183,6 +216,10 @@ impl From<renderer::RgbaImage> for RgbaFrame {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum RendererCall {
+    // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/renderer_host/render_process_host_impl.cc — the browser learns that a pooled renderer is dead from the round trip, not from a notice that a closed link still accepts.
+    Assign {
+        assignment: RendererAssignmentId,
+    },
     Command {
         assignment: RendererAssignmentId,
         command: Command,
@@ -199,9 +236,6 @@ pub enum HostNotice {
         identity: Box<net::ValidIdentity>,
     },
     Shutdown,
-    Assign {
-        assignment: RendererAssignmentId,
-    },
     Release {
         assignment: RendererAssignmentId,
     },
@@ -215,6 +249,14 @@ pub enum HostNotice {
         url: String,
         source: Option<(RendererAssignmentId, FrameId)>,
     },
+    // https://developer.chrome.com/docs/extensions/reference/api — the browser owns extension state, so a chrome.* event arrives as a typed notice addressed to one context.
+    ExtensionEvent {
+        extension: ::extensions::ExtensionId,
+        target: RendererAssignmentId,
+        // https://developer.chrome.com/docs/extensions/reference/api/tabs#method-sendMessage — a message addressed to one frame reaches only that frame's document.
+        frame: Option<FrameId>,
+        event: ::extensions::ExtensionApiEvent,
+    },
     BroadcastMessage {
         origin: StorageKey,
         name: String,
@@ -224,6 +266,15 @@ pub enum HostNotice {
     RegisterFont {
         bytes: Vec<u8>,
     },
+    // https://websockets.spec.whatwg.org/#feedback-from-the-protocol
+    WebSocketEvent {
+        assignment: RendererAssignmentId,
+        target: renderer::WebSocketTarget,
+        id: renderer::WebSocketId,
+        event: WebSocketEvent,
+    },
+    // https://w3c.github.io/ServiceWorker/#serviceworkerregistration-interface
+    ServiceWorker(ServiceWorkerNotice),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -262,6 +313,11 @@ pub enum RendererNotice {
     WaiterSettled {
         assignment: RendererAssignmentId,
         id: u64,
+    },
+    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-screencastFrame
+    ScreencastFrame {
+        assignment: RendererAssignmentId,
+        frame: renderer::ScreencastFrame,
     },
 }
 
@@ -317,6 +373,52 @@ pub enum ServiceCall {
     Storage(StorageCall),
     BrowsingContext(BrowsingContextCall),
     Messaging(MessagingCall),
+    WebSocket(WebSocketCall),
+    // https://developer.chrome.com/docs/extensions/reference/api — the caller context and frame name the extension identity, which the browser validates.
+    Extension {
+        context: ::extensions::ExtensionContext,
+        frame: FrameId,
+        call: ::extensions::ExtensionApiCall,
+    },
+    // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts — the renderer asks the browser which declared scripts a document runs, naming the URL it committed for a document the browser did not commit itself.
+    ContentScripts {
+        frame: FrameId,
+        url: url::Url,
+    },
+    ServiceWorker(ServiceWorkerCall),
+}
+
+// https://websockets.spec.whatwg.org/#the-websocket-interface
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum WebSocketCall {
+    // https://websockets.spec.whatwg.org/#concept-websocket-establish
+    Open(Box<WebSocketOpen>),
+    // https://websockets.spec.whatwg.org/#dom-websocket-send
+    Send {
+        id: renderer::WebSocketId,
+        payload: WebSocketPayload,
+    },
+    // https://websockets.spec.whatwg.org/#dom-websocket-close
+    Close {
+        id: renderer::WebSocketId,
+        code: u16,
+        reason: String,
+    },
+    // https://websockets.spec.whatwg.org/#close-the-websocket
+    Cancel {
+        id: renderer::WebSocketId,
+    },
+}
+
+// https://websockets.spec.whatwg.org/#concept-websocket-establish
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WebSocketOpen {
+    pub id: renderer::WebSocketId,
+    pub target: renderer::WebSocketTarget,
+    pub url: Url,
+    // https://fetch.spec.whatwg.org/#concept-request-origin
+    pub initiator: renderer::SerializedOrigin,
+    pub protocols: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -385,7 +487,8 @@ pub enum StorageCall {
     BlobCreate {
         scope: u64,
         origin: SerializedOrigin,
-        contents: String,
+        #[serde(with = "net::wire_bytes::vec_u8")]
+        contents: Vec<u8>,
         content_type: String,
     },
     BlobResolve {
@@ -495,6 +598,9 @@ pub enum ServiceReply {
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#window-open-steps
     OpenedWindow(Option<renderer::OpenedWindow>),
     Prompt(renderer::PromptOutcome),
+    Extension(::extensions::ExtensionApiReply),
+    ContentScripts(Vec<::extensions::ContentScriptInjection>),
+    ServiceWorker(ServiceWorkerReply),
     Unit,
 }
 
@@ -524,6 +630,21 @@ impl ServiceReply {
                 | StorageCall::BlobUnload { .. },
             )
             | ServiceCall::Messaging(MessagingCall::BroadcastPost { .. })
+            | ServiceCall::WebSocket(
+                WebSocketCall::Open(_)
+                | WebSocketCall::Send { .. }
+                | WebSocketCall::Close { .. }
+                | WebSocketCall::Cancel { .. },
+            )
+            | ServiceCall::ServiceWorker(
+                ServiceWorkerCall::SkipWaiting { .. }
+                | ServiceWorkerCall::ClientMessage { .. }
+                | ServiceWorkerCall::ScriptLoaded { .. }
+                | ServiceWorkerCall::InstallFinished { .. }
+                | ServiceWorkerCall::ActivateFinished { .. }
+                | ServiceWorkerCall::WorkerStopped { .. }
+                | ServiceWorkerCall::ExtensionEventDispatched { .. },
+            )
             | ServiceCall::BrowsingContext(
                 BrowsingContextCall::WindowClose { .. }
                 | BrowsingContextCall::WindowMessage { .. }
@@ -550,8 +671,133 @@ impl ServiceReply {
             ServiceCall::BrowsingContext(BrowsingContextCall::UserPrompt { .. }) => {
                 ServiceReply::Prompt(renderer::PromptOutcome::Dismissed)
             }
+            ServiceCall::Extension { .. } => {
+                ServiceReply::Extension(::extensions::ExtensionApiReply::Error {
+                    message: "extension APIs are unavailable".to_owned(),
+                })
+            }
+            ServiceCall::ContentScripts { .. } => ServiceReply::ContentScripts(Vec::new()),
+            ServiceCall::ServiceWorker(
+                ServiceWorkerCall::GetRegistration { .. } | ServiceWorkerCall::PostMessage { .. },
+            ) => ServiceReply::ServiceWorker(ServiceWorkerReply::Unit),
+            ServiceCall::ServiceWorker(ServiceWorkerCall::GetRegistrations { .. }) => {
+                ServiceReply::ServiceWorker(ServiceWorkerReply::Registrations(Vec::new()))
+            }
+            ServiceCall::ServiceWorker(
+                ServiceWorkerCall::Register { .. }
+                | ServiceWorkerCall::Update { .. }
+                | ServiceWorkerCall::Unregister { .. },
+            ) => ServiceReply::ServiceWorker(ServiceWorkerReply::Error(
+                service_workers::JobError::NotFound,
+            )),
         }
     }
+}
+
+// https://w3c.github.io/ServiceWorker/#serviceworkercontainer-interface
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum ServiceWorkerCall {
+    // https://w3c.github.io/ServiceWorker/#navigator-service-worker-register
+    Register {
+        frame: FrameId,
+        script_url: String,
+        scope: Option<String>,
+        worker_type: service_workers::WorkerType,
+        update_via_cache: service_workers::UpdateViaCache,
+        client_url: String,
+    },
+    // https://w3c.github.io/ServiceWorker/#navigator-service-worker-getRegistration
+    GetRegistration {
+        frame: FrameId,
+        client_url: String,
+    },
+    // https://w3c.github.io/ServiceWorker/#navigator-service-worker-getRegistrations
+    GetRegistrations {
+        frame: FrameId,
+        client_url: String,
+    },
+    // https://w3c.github.io/ServiceWorker/#navigator-service-worker-update
+    Update {
+        frame: FrameId,
+        scope: String,
+        client_url: String,
+    },
+    // https://w3c.github.io/ServiceWorker/#navigator-service-worker-unregister
+    Unregister {
+        frame: FrameId,
+        scope: String,
+        client_url: String,
+    },
+    // https://w3c.github.io/ServiceWorker/#service-worker-postmessage
+    PostMessage {
+        frame: FrameId,
+        scope: String,
+        data: String,
+        client_url: String,
+    },
+    // https://w3c.github.io/ServiceWorker/#service-worker-global-scope-skipwaiting
+    SkipWaiting {
+        worker: u64,
+    },
+    // https://w3c.github.io/ServiceWorker/#client-postmessage
+    ClientMessage {
+        worker: u64,
+        client: service_workers::ClientId,
+        data: String,
+    },
+    // https://w3c.github.io/ServiceWorker/#update-algorithm — step 8
+    ScriptLoaded {
+        worker: u64,
+        loaded: bool,
+    },
+    // https://w3c.github.io/ServiceWorker/#installation-algorithm — steps 10-21
+    InstallFinished {
+        worker: u64,
+        success: bool,
+    },
+    // https://w3c.github.io/ServiceWorker/#activation-algorithm — step 11
+    ActivateFinished {
+        worker: u64,
+    },
+    // https://w3c.github.io/ServiceWorker/#terminate-service-worker-algorithm
+    WorkerStopped {
+        worker: u64,
+    },
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — the renderer reports that a queued extension task reached the worker, and the browser restarts the idle timer then
+    ExtensionEventDispatched {
+        worker: u64,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum ServiceWorkerReply {
+    // https://w3c.github.io/ServiceWorker/#register-algorithm — step 5
+    Resolved(service_workers::RegistrationSnapshot),
+    // https://w3c.github.io/ServiceWorker/#register-algorithm — step 6
+    Queued { job: u64 },
+    Registration(Option<service_workers::RegistrationSnapshot>),
+    Registrations(Vec<service_workers::RegistrationSnapshot>),
+    Posted,
+    Unit,
+    Error(service_workers::JobError),
+}
+
+// https://w3c.github.io/ServiceWorker/#service-worker-registration-lifetime
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub enum ServiceWorkerTarget {
+    // https://w3c.github.io/ServiceWorker/#run-service-worker-algorithm
+    Worker {
+        assignment: RendererAssignmentId,
+        frame: Option<FrameId>,
+    },
+    // https://w3c.github.io/ServiceWorker/#update-worker-state-algorithm — the renderer fans a registration change out to every document it hosts.
+    Registration,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ServiceWorkerNotice {
+    pub target: ServiceWorkerTarget,
+    pub event: service_workers::ServiceWorkerEvent,
 }
 
 #[cfg(test)]

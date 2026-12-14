@@ -1,4 +1,5 @@
 import { readFileSync, writeFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { pathToFileURL } from "node:url";
@@ -26,26 +27,35 @@ const warmup = Number(values.warmup);
 
 async function open(dist) {
   const at = (file) => pathToFileURL(join(resolve(dist), file)).href;
-  const { createTinyBrowser } = await import(at("index.js"));
-  const { createNodeModuleLoader, createNodeTransport, createNodeWasi } = await import(at("node.js"));
+  const { createTinyBrowser } = await import(at("promise/index.js"));
   const { instantiate } = await import(at("wasm/tinybrowser.js"));
+  const names = [
+    "tinybrowser.core.wasm",
+    "tinybrowser.core2.wasm",
+    "tinybrowser.core3.wasm",
+  ];
+  const modules = await Promise.all(
+    names.map(async (name) => [
+      name,
+      new Uint8Array(await readFile(join(resolve(dist), "wasm", name))),
+    ]),
+  );
   const browser = await createTinyBrowser({
     instantiate,
-    module: createNodeModuleLoader(join(resolve(dist), "wasm/tinybrowser.core.wasm")),
-    wasi: createNodeWasi(),
-    transport: createNodeTransport(),
+    module: { bytes: Object.fromEntries(modules) },
+    fetch: globalThis.fetch,
     fonts: [font],
   });
-  const tab = browser.createContext().openTab();
+  const tab = browser.createUserContext().createTab();
   tab.setViewport(1200, 630);
   return tab;
 }
 
 async function render(tab, html) {
   const start = performance.now();
-  await tab.mount("https://og.example/", html, { waitUntil: "load" });
+  await tab.setContent(html, "https://og.example/", { waitUntil: "load" });
   const mounted = performance.now();
-  await tab.screenshot({ width: 1200, height: 630 });
+  await tab.captureScreenshot({ width: 1200, height: 630 });
   return [mounted - start, performance.now() - mounted];
 }
 

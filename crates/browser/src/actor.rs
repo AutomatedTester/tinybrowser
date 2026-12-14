@@ -6,7 +6,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::SHUTDOWN_TIMEOUT;
-use crate::wire::{Command as RendererCommand, Reply};
+use crate::wire::{
+    Command as RendererCommand, Reply, ScreencastCommand as RendererScreencastCommand,
+};
+use ::extensions::ExtensionId;
 use renderer::{
     BrowserEvent, ConsoleLevel, DialFailure, FrameId, HistoryUpdateKind, MAX_RESPONSE_BODY_BYTES,
     Mount, Override, RemoteValue, RendererEvent, ResourceLimit, ResponseHead, ScriptInstallTiming,
@@ -26,7 +29,7 @@ use crate::history::{
 };
 use crate::manager::RendererProcessManager;
 use crate::navigable::NavigableUrl;
-use crate::network::{NavBody, NavOutcome, TabNetworkHandle, dial_failure};
+use crate::network::{DnrDocument, NavBody, NavOutcome, TabNetworkHandle, dial_failure};
 use crate::prompt::{PromptBehavior, PromptBroker};
 use crate::site::Site;
 
@@ -160,6 +163,12 @@ pub enum TabEvent {
         // https://w3c.github.io/webdriver-bidi/#event-browsingContext-contextDestroyed — destroyed descendants in creation order.
         descendants: Vec<crate::FrameInfo>,
     },
+    // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#work-in-isolated-worlds — a frame gained an extension's isolated world.
+    ContentScriptWorld {
+        frame: FrameId,
+        extension: ExtensionId,
+        name: String,
+    },
     // https://w3c.github.io/webdriver-bidi/#event-browsingContext-domContentLoaded
     FrameDomContentLoaded {
         frame: FrameId,
@@ -214,6 +223,8 @@ pub enum TabEvent {
     },
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#window-open-steps
     WindowOpened(u64),
+    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-screencastFrame
+    ScreencastFrame(renderer::ScreencastFrame),
     // https://chromedevtools.github.io/devtools-protocol/tot/Inspector/#event-targetCrashed
     Crashed,
 }
@@ -268,7 +279,8 @@ enum Command {
         timeout: Option<Duration>,
         reply: ReplySender<RemoteValue>,
     },
-    // https://tc39.es/ecma262/#sec-tostring
+    // https://developer.chrome.com/docs/extensions/reference/api/scripting#method-insertCSS
+    Css(CssCommand), // https://tc39.es/ecma262/#sec-tostring
     Evaluate(EvaluateCommand),
     AddInitScript {
         source: renderer::ScriptSource,
@@ -326,6 +338,7 @@ enum Command {
         request: renderer::ScreenshotRequest,
         reply: ReplySender<Vec<u8>>,
     },
+    Screencast(ScreencastCommand),
     Render {
         frame: FrameId,
         reply: ReplySender<crate::wire::RgbaFrame>,
@@ -388,6 +401,72 @@ impl EmulationCommand {
             | Self::SetTimeZone { reply, .. }
             | Self::SyncIdentity { reply }
             | Self::SyncEmulation { reply } => reply.is_closed(),
+        }
+    }
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/scripting#method-insertCSS
+enum CssCommand {
+    Insert {
+        frame: FrameId,
+        id: u64,
+        css: String,
+        origin: ::extensions::StyleOrigin,
+        reply: ReplySender<()>,
+    },
+    Remove {
+        frame: FrameId,
+        id: u64,
+        reply: ReplySender<()>,
+    },
+}
+
+impl CssCommand {
+    fn abandoned(&self) -> bool {
+        match self {
+            Self::Insert { reply, .. } | Self::Remove { reply, .. } => reply.is_closed(),
+        }
+    }
+
+    async fn serve(self, tab: &mut Tab) {
+        match self {
+            Self::Insert {
+                frame,
+                id,
+                css,
+                origin,
+                reply,
+            } => answer(reply, insert_content_css(tab, frame, id, css, origin).await),
+            Self::Remove { frame, id, reply } => {
+                answer(reply, remove_content_css(tab, frame, id).await);
+            }
+        }
+    }
+}
+
+enum ScreencastCommand {
+    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-startScreencast
+    Start {
+        options: renderer::ScreencastOptions,
+        reply: ReplySender<()>,
+    },
+    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-stopScreencast
+    Stop {
+        reply: ReplySender<()>,
+    },
+    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-screencastFrameAck
+    FrameAck {
+        session_id: u64,
+        reply: ReplySender<()>,
+    },
+}
+
+impl ScreencastCommand {
+    fn abandoned(&self) -> bool {
+        match self {
+            Self::Start { reply, .. } | Self::Stop { reply } | Self::FrameAck { reply, .. } => {
+                reply.is_closed()
+            }
         }
     }
 }
@@ -529,6 +608,15 @@ pub struct TabHandle {
     user_context: UserContextId,
     client: TabClient,
     closed: Arc<AtomicBool>,
+    tabs: crate::browser::TabRegistry,
+}
+
+// https://chromedevtools.github.io/devtools-protocol/tot/Target/#type-TargetInfo
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TabTargetInfo {
+    pub url: String,
+    pub title: String,
+    pub opener: Option<TabId>,
 }
 
 pub struct ExecuteScriptOptions<'a> {
@@ -552,6 +640,18 @@ impl TabHandle {
     #[must_use]
     pub fn user_context(&self) -> &UserContextId {
         &self.user_context
+    }
+
+    // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#work-in-isolated-worlds
+    #[must_use]
+    pub fn content_scripts(&self, frame: FrameId) -> Vec<crate::frames::ContentScriptWorld> {
+        self.tabs.content_scripts(self.id, frame)
+    }
+
+    // https://chromedevtools.github.io/devtools-protocol/tot/Target/#method-getTargets
+    #[must_use]
+    pub fn target_info(&self) -> Option<TabTargetInfo> {
+        self.tabs.target_info(self.id)
     }
 
     pub async fn load_html(&self, html: &str) -> Result<(), TabError> {
@@ -593,7 +693,7 @@ impl TabHandle {
         let initiator = referrer
             .and_then(|spec| Url::parse(spec).ok())
             .map(|referrer_url| NavigationInitiator {
-                origin: referrer_url.origin(),
+                origin: web_origin::from_url(&referrer_url),
                 referrer: Some(referrer_url),
                 referrer_policy: net::ReferrerPolicy::UnsafeUrl,
                 secure_context: true,
@@ -645,6 +745,32 @@ impl TabHandle {
         .await
     }
 
+    // https://developer.chrome.com/docs/extensions/reference/api/scripting#method-insertCSS
+    pub async fn insert_content_css(
+        &self,
+        frame: FrameId,
+        id: u64,
+        css: &str,
+        origin: ::extensions::StyleOrigin,
+    ) -> Result<(), TabError> {
+        self.ask(|reply| {
+            Command::Css(CssCommand::Insert {
+                frame,
+                id,
+                css: css.to_owned(),
+                origin,
+                reply,
+            })
+        })
+        .await
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/scripting#method-removeCSS
+    pub async fn remove_content_css(&self, frame: FrameId, id: u64) -> Result<(), TabError> {
+        self.ask(|reply| Command::Css(CssCommand::Remove { frame, id, reply }))
+            .await
+    }
+
     // https://tc39.es/ecma262/#sec-tostring
     pub async fn evaluate_text(&self, frame: FrameId, source: &str) -> Result<String, TabError> {
         self.ask(|reply| {
@@ -656,7 +782,6 @@ impl TabHandle {
         })
         .await
     }
-
     pub async fn viewport(&self) -> Result<renderer::Viewport, TabError> {
         self.ask(|reply| Command::Viewport { reply }).await
     }
@@ -828,6 +953,27 @@ impl TabHandle {
             reply,
         })
         .await
+    }
+
+    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-startScreencast
+    pub async fn start_screencast(
+        &self,
+        options: renderer::ScreencastOptions,
+    ) -> Result<(), TabError> {
+        self.ask(|reply| Command::Screencast(ScreencastCommand::Start { options, reply }))
+            .await
+    }
+
+    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-stopScreencast
+    pub async fn stop_screencast(&self) -> Result<(), TabError> {
+        self.ask(|reply| Command::Screencast(ScreencastCommand::Stop { reply }))
+            .await
+    }
+
+    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-screencastFrameAck
+    pub async fn screencast_frame_ack(&self, session_id: u64) -> Result<(), TabError> {
+        self.ask(|reply| Command::Screencast(ScreencastCommand::FrameAck { session_id, reply }))
+            .await
     }
 
     pub async fn render(&self, frame: FrameId) -> Result<crate::wire::RgbaFrame, TabError> {
@@ -1013,6 +1159,7 @@ impl TabTask {
             user_context: tab.user_context.clone(),
             client,
             closed: Arc::clone(&closed),
+            tabs: runtime.tabs.clone(),
         };
         let tab = Tab::new(
             id,
@@ -1047,6 +1194,7 @@ impl TabTask {
                 user_context: UserContextId::default_context(),
                 client,
                 closed: Arc::new(AtomicBool::new(false)),
+                tabs: crate::browser::TabRegistry::new(),
             },
             deliveries,
             notifier,
@@ -1140,6 +1288,9 @@ impl MainNavigationReports {
 }
 
 pub(crate) struct NewTab {
+    // https://developer.chrome.com/docs/extensions/reference/api/tabs#method-create
+    pub(crate) active: bool,
+    pub(crate) index: Option<i64>,
     pub(crate) user_context: UserContextId,
     // https://html.spec.whatwg.org/multipage/document-sequences.html#browsing-context-name
     pub(crate) name: Option<renderer::ContextName>,
@@ -1159,11 +1310,15 @@ pub(crate) struct NewTab {
     pub(crate) time_zone: Option<renderer::TimeZone>,
     // https://wicg.github.io/private-network-access/#integration-with-html
     pub(crate) initial_space: net::AddressSpace,
+    // https://developer.chrome.com/docs/extensions/reference/api/offscreen — an offscreen document is owned by the browser and is not a tab the user or automation can see.
+    pub(crate) hidden: bool,
 }
 
 impl NewTab {
     pub(crate) fn browser_created(user_context: UserContextId) -> Self {
         Self {
+            active: true,
+            index: None,
             user_context,
             name: None,
             opener: None,
@@ -1175,6 +1330,7 @@ impl NewTab {
             time_zone: None,
             // https://wicg.github.io/private-network-access/#integration-with-html
             initial_space: net::AddressSpace::Public,
+            hidden: false,
         }
     }
 }
@@ -1365,11 +1521,18 @@ impl Tab {
             self.record_event(TabEvent::DomContentLoaded).await;
             self.record_event(TabEvent::Load).await;
             self.history.set_current_title(String::new());
+            let _ = self.tabs.set_title(self.id, String::new());
             return Ok(());
         }
         let previous_main = self.tabs.main_document(self.id);
         if let Err(error) = self
-            .mount(&site, &url, MainSpace::Set(net::AddressSpace::Local), mount)
+            .mount(
+                &site,
+                &url,
+                MainSpace::Set(net::AddressSpace::Local),
+                mount,
+                None,
+            )
             .await
         {
             if let Err(restore) = self.tabs.restore_main_document(self.id, previous_main) {
@@ -1378,7 +1541,8 @@ impl Tab {
             return Err(error);
         }
         let title = self.document_title(FrameId::MAIN).await;
-        self.history.set_current_title(title);
+        self.history.set_current_title(title.clone());
+        let _ = self.tabs.set_title(self.id, title);
         Ok(())
     }
 
@@ -1488,7 +1652,13 @@ impl Tab {
         };
         let previous_main = self.tabs.main_document(self.id);
         if let Err(error) = self
-            .mount(&site, &url, MainSpace::Set(net::AddressSpace::Local), mount)
+            .mount(
+                &site,
+                &url,
+                MainSpace::Set(net::AddressSpace::Local),
+                mount,
+                None,
+            )
             .await
         {
             if let Err(restore) = self.tabs.restore_main_document(self.id, previous_main) {
@@ -1501,7 +1671,8 @@ impl Tab {
         }
         self.advance_document_url(url.into_url())?;
         let title = self.document_title(FrameId::MAIN).await;
-        self.history.set_current_title(title);
+        self.history.set_current_title(title.clone());
+        let _ = self.tabs.set_title(self.id, title);
         self.record_event(TabEvent::Navigated).await;
         Ok(())
     }
@@ -1643,7 +1814,7 @@ impl Tab {
         let handle = self
             .renderers
             .acquire(
-                self.id,
+                crate::assignment::AssignmentClient::Tab(self.id),
                 self.user_context.clone(),
                 site.clone(),
                 self.network.clone(),
@@ -1679,6 +1850,10 @@ impl Tab {
         let pending = self.pending_mount.take()?;
         self.site = Some(assignment.site.clone());
         self.events_rx = Some(assignment.subscribe());
+        // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks — the renderer that adopted this tab runs its initial document, so it owns that document.
+        if let Err(error) = self.tabs.set_main_host(self.id, assignment.id()) {
+            logging::debug!(target: "browser::tab", "adopted document host skipped: {error}");
+        }
         self.renderer = Some(assignment);
         self.renderer_mounted();
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#creating-a-new-browsing-context
@@ -1707,6 +1882,7 @@ impl Tab {
         url: &Url,
         space: MainSpace,
         mount: Mount,
+        dnr: Option<Box<DnrDocument>>,
     ) -> Result<(), TabError> {
         let inherited = self.inherited_main_space();
         self.ensure_renderer(site).await?;
@@ -1716,8 +1892,15 @@ impl Tab {
         self.document_loaded = false;
         self.mount_generation = self.mount_generation.saturating_add(1);
         let generation = self.mount_generation;
-        self.tabs
-            .commit_main_document(self.id, url, MainSpace::Set(space.resolve(inherited)))?;
+        let host = self.renderer.as_ref().map(|renderer| renderer.id());
+        self.tabs.commit_main_document(
+            self.id,
+            url,
+            MainSpace::Set(space.resolve(inherited)),
+            host,
+        )?;
+        let previous_dnr = self.network.dnr_take_tab_state();
+        self.commit_dnr_document(dnr);
         let result = self
             .renderer
             .as_ref()
@@ -1728,9 +1911,23 @@ impl Tab {
         if result.is_ok() {
             self.renderer_mounted();
         } else {
+            self.network.dnr_restore_tab_state(previous_dnr);
             self.drop_renderer();
         }
         result
+    }
+
+    fn commit_dnr_document(&self, document: Option<Box<DnrDocument>>) {
+        match document {
+            Some(document) => self.network.dnr_record_document(
+                FrameId::MAIN,
+                None,
+                dnr::DocumentKind::Committed,
+                &document.request,
+                &document.headers,
+            ),
+            None => self.network.dnr_reset_tab(),
+        }
     }
 
     async fn mount_stream(
@@ -1739,6 +1936,7 @@ impl Tab {
         url: &Url,
         space: MainSpace,
         mount: Mount,
+        dnr: Option<Box<DnrDocument>>,
         body: NavBody,
     ) -> Result<Vec<u8>, TabError> {
         match body {
@@ -1752,6 +1950,7 @@ impl Tab {
                         body: bytes,
                         ..mount
                     },
+                    dnr,
                 )
                 .await?;
                 Ok(captured)
@@ -1765,64 +1964,82 @@ impl Tab {
                 self.document_loaded = false;
                 self.mount_generation = self.mount_generation.saturating_add(1);
                 let generation = self.mount_generation;
+                let host = self.renderer.as_ref().map(|renderer| renderer.id());
                 self.tabs.commit_main_document(
                     self.id,
                     url,
                     MainSpace::Set(space.resolve(inherited)),
+                    host,
                 )?;
-                let renderer = self.renderer.as_ref().ok_or(TabError::ActorStopped)?;
-                let stream = match renderer
-                    .start_response(FrameId::MAIN, generation, &mount)
-                    .await
-                {
-                    Ok(stream) => stream,
-                    Err(error) => {
+                let previous_dnr = self.network.dnr_take_tab_state();
+                self.commit_dnr_document(dnr);
+                let result = self
+                    .stream_main_document(generation, &mount, &mut body)
+                    .await;
+                if result.is_err() {
+                    self.network.dnr_restore_tab_state(previous_dnr);
+                }
+                result
+            }
+        }
+    }
+
+    async fn stream_main_document(
+        &mut self,
+        generation: u64,
+        mount: &Mount,
+        body: &mut net::Body,
+    ) -> Result<Vec<u8>, TabError> {
+        let renderer = self.renderer.as_ref().ok_or(TabError::ActorStopped)?;
+        let stream = match renderer
+            .start_response(FrameId::MAIN, generation, mount)
+            .await
+        {
+            Ok(stream) => stream,
+            Err(error) => {
+                self.drop_renderer();
+                return Err(error);
+            }
+        };
+        let mut received = 0usize;
+        let capture_body = self.network.broker().is_active() || self.subscribers.has_subscribers();
+        let mut captured = Vec::new();
+        loop {
+            match body.read_chunk().await {
+                Ok(Some(chunk)) => {
+                    received = received.saturating_add(chunk.len());
+                    if received > MAX_RESPONSE_BODY_BYTES {
+                        let _ = stream.abort(DialFailure::Limit).await;
+                        self.drop_renderer();
+                        return Err(renderer_unavailable(&format!(
+                            "navigation body exceeds {MAX_RESPONSE_BODY_BYTES} bytes ({received} received)"
+                        )));
+                    }
+                    if capture_body {
+                        captured.extend_from_slice(&chunk);
+                    }
+                    if let Err(error) = stream.write(chunk).await {
+                        drop(stream);
                         self.drop_renderer();
                         return Err(error);
                     }
-                };
-                let mut received = 0usize;
-                let capture_body =
-                    self.network.broker().is_active() || self.subscribers.has_subscribers();
-                let mut captured = Vec::new();
-                loop {
-                    match body.read_chunk().await {
-                        Ok(Some(chunk)) => {
-                            received = received.saturating_add(chunk.len());
-                            if received > MAX_RESPONSE_BODY_BYTES {
-                                let _ = stream.abort(DialFailure::Limit).await;
-                                self.drop_renderer();
-                                return Err(renderer_unavailable(&format!(
-                                    "navigation body exceeds {MAX_RESPONSE_BODY_BYTES} bytes ({received} received)"
-                                )));
-                            }
-                            if capture_body {
-                                captured.extend_from_slice(&chunk);
-                            }
-                            if let Err(error) = stream.write(chunk).await {
-                                drop(stream);
-                                self.drop_renderer();
-                                return Err(error);
-                            }
-                        }
-                        Ok(None) => break,
-                        Err(error) => {
-                            let failure = dial_failure(&error);
-                            let _ = stream.abort(failure).await;
-                            self.drop_renderer();
-                            return Err(renderer_unavailable(&error.to_string()));
-                        }
-                    }
                 }
-                let result = stream.finish().await.and_then(reply_unit);
-                if result.is_ok() {
-                    self.renderer_mounted();
-                } else {
+                Ok(None) => break,
+                Err(error) => {
+                    let failure = dial_failure(&error);
+                    let _ = stream.abort(failure).await;
                     self.drop_renderer();
+                    return Err(renderer_unavailable(&error.to_string()));
                 }
-                result.map(|()| captured)
             }
         }
+        let result = stream.finish().await.and_then(reply_unit);
+        if result.is_ok() {
+            self.renderer_mounted();
+        } else {
+            self.drop_renderer();
+        }
+        result.map(|()| captured)
     }
 
     fn drop_renderer(&mut self) {
@@ -1986,7 +2203,7 @@ impl Tab {
         let site = Site::for_url(&url)
             .or_else(|| self.site.clone())
             .unwrap_or_else(|| Site::opaque(self.id));
-        self.mount(&site, &url, space, mount).await
+        self.mount(&site, &url, space, mount, None).await
     }
 
     // https://fetch.spec.whatwg.org/#data-url-processor
@@ -2012,6 +2229,9 @@ impl Tab {
             .await;
         }
         let mounted = self.commit_data_navigation(url).await;
+        if mounted {
+            self.navigation_failed = false;
+        }
         self.record_event(if mounted {
             TabEvent::Navigated
         } else {
@@ -2056,6 +2276,20 @@ impl Tab {
                 .or_else(|| Site::for_url(&url))
                 .unwrap_or_else(|| Site::opaque(self.id))
         };
+        self.commit_local_document(url.clone(), url, content_type, body, site, false)
+            .await
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation
+    async fn commit_local_document(
+        &mut self,
+        document_url: NavigableUrl,
+        history_url: NavigableUrl,
+        content_type: String,
+        body: Vec<u8>,
+        site: Site,
+        opaque_origin: bool,
+    ) -> bool {
         let previous_csp = self.tabs.main_csp(self.id);
         if let Err(error) = self
             .tabs
@@ -2066,8 +2300,8 @@ impl Tab {
             return false;
         }
         self.sync_outgoing_name();
-        let state = self.commit_state(&url);
-        let commit = self.history_commit(&url, &state);
+        let state = self.commit_state(&history_url);
+        let commit = self.history_commit(&history_url, &state);
         let mut history = self.history.clone();
         if !history.commit(commit) {
             if let Err(error) = self.tabs.reset_main_sandbox(self.id, previous_csp) {
@@ -2095,12 +2329,15 @@ impl Tab {
                 viewport: Some(self.viewport),
                 init_scripts: self.init_scripts_for_mount(),
                 bindings: self.bindings_for_mount(),
-                ..ResponseHead::local(url.as_url().clone(), Some(content_type), None)
+                ..ResponseHead::local(document_url.as_url().clone(), Some(content_type), None)
             },
             tab: state,
             body,
         };
-        if let Err(error) = self.mount(&site, &url, MainSpace::Inherit, mount).await {
+        if let Err(error) = self
+            .mount(&site, &document_url, MainSpace::Inherit, mount, None)
+            .await
+        {
             drop(names);
             if let Err(error) = self.tabs.restore_main_document(self.id, previous_main) {
                 logging::debug!(target: "browser::tab", "document restore skipped: {error}");
@@ -2110,23 +2347,55 @@ impl Tab {
             }
             logging::error!(
                 target: "browser::tab",
-                "data navigation mount failed for {}: {error}",
-                log_url(&url)
+                "local navigation mount failed for {}: {error}",
+                log_url(&document_url)
             );
             self.navigation_failed = true;
             return false;
         }
         names.accept();
         self.history = history;
-        if let Err(error) = self.advance_document_url(url.into_url()) {
+        if let Err(error) = self.advance_document_url(document_url.into_url()) {
             logging::debug!(target: "browser::tab", "document advance skipped: {error}");
             self.navigation_failed = true;
             return false;
         }
-        self.navigation_failed = false;
+        // https://html.spec.whatwg.org/multipage/document-lifecycle.html#navigate-ua-inline
+        if opaque_origin {
+            self.document_origin = url::Origin::new_opaque();
+        }
         let title = self.document_title(FrameId::MAIN).await;
-        self.history.set_current_title(title);
+        self.history.set_current_title(title.clone());
+        let _ = self.tabs.set_title(self.id, title);
         true
+    }
+
+    // https://html.spec.whatwg.org/multipage/document-lifecycle.html#navigate-ua-inline — Chrome and Firefox also commit a user agent page on a network error, so the tab leaves the old document and its load event fires.
+    async fn commit_error_document(&mut self, requested: Option<&Url>, failure: &DialFailure) {
+        let document_url = NavigableUrl::about_blank();
+        let history_url = requested
+            .and_then(|url| NavigableUrl::from_url(url.clone()).ok())
+            .unwrap_or_else(|| document_url.clone());
+        let detail = format!("{failure:?}");
+        let target = requested.map_or_else(|| "this address".to_owned(), log_url);
+        let body = format!(
+            "<!doctype html><meta charset=utf-8><title>This page could not be loaded</title>\
+             <h1>This page could not be loaded</h1>\
+             <p>The page at <code>{target}</code> could not be loaded ({detail}).</p>"
+        );
+        if self
+            .commit_local_document(
+                document_url,
+                history_url,
+                "text/html; charset=utf-8".to_owned(),
+                body.into_bytes(),
+                Site::opaque(self.id),
+                true,
+            )
+            .await
+        {
+            self.record_event(TabEvent::Navigated).await;
+        }
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#resetBCName
@@ -2184,17 +2453,16 @@ impl Tab {
             .tabs
             .frame_sandbox(self.id, renderer::FrameId::MAIN)
             .unwrap_or(self.popup_sandbox);
-        !active.origin_is_opaque() && url.origin() == self.document_origin
+        !active.origin_is_opaque() && web_origin::from_url(url) == self.document_origin
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#resetBCName
     fn advance_document_url(&mut self, url: Url) -> Result<(), TabError> {
         if url.scheme() != "about" {
-            self.document_origin = url.origin();
+            self.document_origin = web_origin::from_url(&url);
         }
-        self.tabs
-            .commit_main_document(self.id, &url, MainSpace::Inherit)?;
-        self.tabs.set_main_url(self.id, url.to_string())?;
+        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation — the document was mounted and committed already, so this only advances its URL record.
+        self.tabs.advance_main_document(self.id, &url)?;
         self.document_url = url;
         Ok(())
     }
@@ -2405,9 +2673,12 @@ impl Tab {
         } else {
             NavigationFailure::Failed
         };
-        self.traversal = None;
         self.navigation_failed = true;
         self.record_event(TabEvent::NavigationFailed(reason)).await;
+        if !matches!(failure, DialFailure::Cancelled) {
+            self.commit_error_document(url, failure).await;
+        }
+        self.traversal = None;
     }
 
     async fn commit_navigation(&mut self, mut outcome: NavOutcome) -> Option<Vec<u8>> {
@@ -2467,6 +2738,7 @@ impl Tab {
             }
         };
         let previous_main = self.tabs.main_document(self.id);
+        let dnr = outcome.dnr.take();
         let body = match self
             .mount_stream(
                 &site,
@@ -2477,6 +2749,7 @@ impl Tab {
                     tab: state,
                     body: Vec::new(),
                 },
+                dnr,
                 outcome.body,
             )
             .await
@@ -2507,7 +2780,8 @@ impl Tab {
             return None;
         }
         let title = self.document_title(FrameId::MAIN).await;
-        self.history.set_current_title(title);
+        self.history.set_current_title(title.clone());
+        let _ = self.tabs.set_title(self.id, title);
         Some(body)
     }
 
@@ -2881,26 +3155,14 @@ impl Tab {
             .ok()
             .and_then(|url| NavigableUrl::from_url(url).ok())
             .unwrap_or_else(NavigableUrl::about_blank);
-        let url_str = parsed.to_string();
-        if let Err(error) = self
-            .tabs
-            .set_child_frame_url(self.id, frame, url_str.clone())
-        {
-            logging::debug!(target: "browser::tab", "child frame url skipped: {error}");
+        let Some(attached) =
+            seed_child_navigable(&self.tabs, &mut self.history, self.id, frame, parsed, entry)
+        else {
+            logging::debug!(target: "browser::tab", "frame {frame:?} added after it left the tab");
             return;
-        }
-        self.history.add_frame(frame, parsed, entry, None);
+        };
         self.sync_histories().await;
-        let parent = self
-            .tabs
-            .frame_parent(self.id, frame)
-            .unwrap_or(FrameId::MAIN);
-        self.record_event(TabEvent::FrameAttached {
-            frame,
-            parent,
-            url: url_str,
-        })
-        .await;
+        self.record_event(attached).await;
     }
 
     async fn apply_history_update(
@@ -3185,7 +3447,67 @@ impl Tab {
     }
 
     async fn record_event(&self, event: TabEvent) {
+        self.note_tab_change(&event);
+        // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/devtools/render_frame_devtools_agent_host.cc — a navigation request and every commit revalidate the debugger client attached to the tab.
+        let debugger_request = match &event {
+            TabEvent::NavigationBegan { url, .. }
+            | TabEvent::FrameAttached { url, .. }
+            | TabEvent::FrameNavigated { url, .. }
+            | TabEvent::SameDocumentNavigation { url, .. } => Some(Some(url.as_str())),
+            TabEvent::Navigated => Some(None),
+            _ => None,
+        };
+        if let Some(request) = debugger_request {
+            self.partition
+                .extensions
+                .debugger_navigation(self.id, request);
+        }
+        // https://developer.chrome.com/docs/extensions/reference/api/webNavigation — the tab reports the navigation steps the page sees; timer and console events never reach this API.
+        if matches!(
+            event,
+            TabEvent::NavigationBegan { .. }
+                | TabEvent::FrameAttached { .. }
+                | TabEvent::FrameNavigated { .. }
+                | TabEvent::Navigated
+                | TabEvent::FrameDetached { .. }
+                | TabEvent::DomContentLoaded
+                | TabEvent::FrameDomContentLoaded { .. }
+                | TabEvent::Load
+                | TabEvent::FrameLoad { .. }
+                | TabEvent::NavigationFailed(_)
+                | TabEvent::SameDocumentNavigation { .. }
+        ) {
+            let main_url = matches!(event, TabEvent::Navigated)
+                .then(|| self.tabs.frame_url(self.id, FrameId::MAIN))
+                .flatten();
+            self.partition
+                .extensions
+                .web_navigation(self.id, &event, main_url.as_deref());
+        }
         let _result = self.events.notify(event, Queue::Data).await;
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/tabs#event-onUpdated — main-frame navigation and load drive the tab's status and URL.
+    fn note_tab_change(&self, event: &TabEvent) {
+        match event {
+            TabEvent::NavigationBegan {
+                frame: FrameId::MAIN,
+                url,
+            } => {
+                let _ = self.tabs.begin_navigation(self.id, url);
+            }
+            TabEvent::SameDocumentNavigation {
+                frame: FrameId::MAIN,
+                url,
+                ..
+            } => {
+                let _ = self.tabs.set_main_url(self.id, url.clone());
+            }
+            TabEvent::Load | TabEvent::LoadStopped | TabEvent::NavigationFailed(_) => {
+                let _ = self.tabs.finish_navigation(self.id);
+            }
+            _ => {}
+        }
     }
 
     fn waiting_for_load(&self) -> bool {
@@ -3285,7 +3607,7 @@ async fn coordinator_loop(
             Wake::Command(Some(ServerInput::Notify(_)) | None) => break,
             Wake::Navigation(boxed) => {
                 if let Some((epoch, result)) = *boxed {
-                    tab.handle_navigation(epoch, result).await;
+                    Box::pin(tab.handle_navigation(epoch, result)).await;
                 }
             }
             Wake::Renderer(wake) => {
@@ -3355,6 +3677,10 @@ async fn handle_renderer_wake(
                     }
                 }
             }
+        }
+        // https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-screencastFrame
+        Some(RendererWake::ScreencastFrame(frame)) => {
+            tab.record_event(TabEvent::ScreencastFrame(frame)).await;
         }
         None => {
             let loading = tab.waiting_for_load();
@@ -3431,6 +3757,7 @@ impl Command {
             Command::Goto { reply, .. } => reply.is_closed(),
             Command::AdoptRenderer { reply, .. } => reply.is_closed(),
             Command::Execute { reply, .. } => reply.is_closed(),
+            Command::Css(css) => css.abandoned(),
             Command::Evaluate(evaluate) => evaluate.abandoned(),
             Command::AddInitScript { reply, .. } | Command::DocumentGeneration { reply, .. } => {
                 reply.is_closed()
@@ -3447,6 +3774,7 @@ impl Command {
             }
             Command::Inspect(inspect) => inspect.abandoned(),
             Command::Emulate(emulate) => emulate.abandoned(),
+            Command::Screencast(screencast) => screencast.abandoned(),
         }
     }
 
@@ -3485,6 +3813,7 @@ impl Command {
                 timeout,
                 reply,
             } => answer(reply, execute_script(tab, frame, source, timeout).await),
+            Command::Css(css) => css.serve(tab).await,
             Command::Evaluate(evaluate) => evaluate.serve(tab).await,
             Command::AddInitScript {
                 source,
@@ -3530,6 +3859,7 @@ impl Command {
                 request,
                 reply,
             } => answer(reply, screenshot_frame(tab, frame, request).await),
+            Command::Screencast(screencast) => screencast.serve(tab).await,
             Command::Render { frame, reply } => answer(reply, render_frame(tab, frame).await),
             Command::DocumentGeneration { frame, reply } => {
                 serve_document_generation(tab, frame, reply).await;
@@ -3542,11 +3872,7 @@ impl Command {
             } => {
                 answer(reply, Ok(tab.adopt_renderer(assignment, adoption)));
             }
-            Command::Shutdown { reply } => {
-                tab.stop_renderer();
-                let _result = reply.send(Ok(()));
-                return TabOutcome::Shutdown;
-            }
+            Command::Shutdown { reply } => return shutdown(tab, reply),
         }
         TabOutcome::Continue
     }
@@ -3563,6 +3889,20 @@ impl EmulationCommand {
             }
             Self::SyncIdentity { reply } => answer(reply, sync_identity(tab).await),
             Self::SyncEmulation { reply } => answer(reply, sync_emulation(tab).await),
+        }
+    }
+}
+
+impl ScreencastCommand {
+    async fn serve(self, tab: &mut Tab) {
+        match self {
+            Self::Start { options, reply } => {
+                answer(reply, start_screencast(tab, options).await);
+            }
+            Self::Stop { reply } => answer(reply, stop_screencast(tab).await),
+            Self::FrameAck { session_id, reply } => {
+                answer(reply, screencast_frame_ack(tab, session_id).await);
+            }
         }
     }
 }
@@ -3652,6 +3992,29 @@ async fn execute_script(
     })
     .await
     .and_then(reply_value)
+}
+
+async fn insert_content_css(
+    tab: &mut Tab,
+    frame: FrameId,
+    id: u64,
+    css: String,
+    origin: ::extensions::StyleOrigin,
+) -> Result<(), TabError> {
+    tab.renderer_request(RendererCommand::InsertContentCss {
+        frame,
+        id,
+        css,
+        origin,
+    })
+    .await
+    .and_then(reply_unit)
+}
+
+async fn remove_content_css(tab: &mut Tab, frame: FrameId, id: u64) -> Result<(), TabError> {
+    tab.renderer_request(RendererCommand::RemoveContentCss { frame, id })
+        .await
+        .and_then(reply_unit)
 }
 
 impl EvaluateCommand {
@@ -3807,6 +4170,12 @@ async fn set_time_zone(
     Ok(())
 }
 
+fn shutdown(tab: &mut Tab, reply: ReplySender<()>) -> TabOutcome {
+    tab.stop_renderer();
+    let _result = reply.send(Ok(()));
+    TabOutcome::Shutdown
+}
+
 async fn screenshot_frame(
     tab: &mut Tab,
     frame: FrameId,
@@ -3814,6 +4183,31 @@ async fn screenshot_frame(
 ) -> Result<Vec<u8>, TabError> {
     tab.renderer_request_bytes(RendererCommand::Screenshot { frame, request })
         .await
+}
+
+async fn start_screencast(
+    tab: &mut Tab,
+    options: renderer::ScreencastOptions,
+) -> Result<(), TabError> {
+    tab.renderer_request(RendererCommand::Screencast(
+        RendererScreencastCommand::Start { options },
+    ))
+    .await
+    .and_then(reply_unit)
+}
+
+async fn stop_screencast(tab: &mut Tab) -> Result<(), TabError> {
+    tab.renderer_request(RendererCommand::Screencast(RendererScreencastCommand::Stop))
+        .await
+        .and_then(reply_unit)
+}
+
+async fn screencast_frame_ack(tab: &mut Tab, session_id: u64) -> Result<(), TabError> {
+    tab.renderer_request(RendererCommand::Screencast(
+        RendererScreencastCommand::FrameAck { session_id },
+    ))
+    .await
+    .and_then(reply_unit)
 }
 
 async fn render_frame(tab: &mut Tab, frame: FrameId) -> Result<crate::wire::RgbaFrame, TabError> {
@@ -4189,6 +4583,26 @@ fn reply_document_state(reply: Reply) -> Result<renderer::DocumentLoadState, Tab
     }
 }
 
+// https://html.spec.whatwg.org/multipage/document-sequences.html#create-a-new-child-navigable — the frame registered with the initial about:blank document, and a network commit may already have replaced its URL by the time this event arrives.
+// https://developer.chrome.com/docs/extensions/reference/manifest/content-scripts#frames — a late frame-added event must not overwrite the committed URL the frame's content scripts are matched against, so only history is seeded.
+fn seed_child_navigable(
+    tabs: &TabRegistry,
+    history: &mut SessionHistory,
+    tab: TabId,
+    frame: FrameId,
+    url: NavigableUrl,
+    entry: EntryId,
+) -> Option<TabEvent> {
+    let parent = tabs.frame_parent(tab, frame)?;
+    let attached = TabEvent::FrameAttached {
+        frame,
+        parent,
+        url: url.to_string(),
+    };
+    history.add_frame(frame, url, entry, None);
+    Some(attached)
+}
+
 // https://html.spec.whatwg.org/multipage/document-sequences.html#determining-the-origin
 // https://html.spec.whatwg.org/multipage/browsers.html#sandboxed-origin-browsing-context-flag
 fn frame_document_origin(
@@ -4210,7 +4624,7 @@ fn frame_document_origin(
             .active_entry(frame)
             .and_then(|entry| history.entry_url(entry))?;
         if !(url.scheme() == "about" && matches!(url.path(), "blank" | "srcdoc")) {
-            return Some(url.origin());
+            return Some(web_origin::from_url(url));
         }
         frame = tabs.frame_parent(tab, frame)?;
     }
@@ -4219,7 +4633,7 @@ fn frame_document_origin(
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#can-have-its-url-rewritten
 fn history_url_matches_origin(origin: &url::Origin, current: Option<&Url>, url: &Url) -> bool {
     match origin {
-        url::Origin::Tuple(..) => url.origin() == *origin,
+        url::Origin::Tuple(..) => web_origin::from_url(url) == *origin,
         url::Origin::Opaque(_) => {
             current.is_some_and(|current| same_document(current, url.as_str()))
         }
@@ -4266,8 +4680,8 @@ mod tests {
     use url::Url;
 
     use super::{
-        MainNavigationReports, TabError, TabId, TabTask, frame_document_origin,
-        history_url_matches_origin, same_document, unmounted_document_origin,
+        MainNavigationReports, TabError, TabEvent, TabId, TabTask, frame_document_origin,
+        history_url_matches_origin, same_document, seed_child_navigable, unmounted_document_origin,
     };
     use crate::browser::TabRegistry;
     use crate::history::SessionHistory;
@@ -4356,50 +4770,29 @@ mod tests {
         let tab = TabId::new(1);
         let tabs = TabRegistry::new();
         tabs.add_fixture(tab);
+        let host = crate::wire::RendererAssignmentId::new(1);
         let sandboxed = FrameId::new(2);
         let sandboxed_real_url = FrameId::new(3);
         let inheriting = FrameId::new(4);
         let unsandboxed = FrameId::new(5);
-        assert!(
-            tabs.register_frame(
-                tab,
-                sandboxed,
-                FrameId::MAIN,
-                FrameKind::Child,
-                SandboxFlags::parse(Some(""))
-            )
-            .expect("a fixture tab registers frames")
-        );
-        assert!(
-            tabs.register_frame(
-                tab,
-                sandboxed_real_url,
-                FrameId::MAIN,
-                FrameKind::Child,
-                SandboxFlags::parse(Some(""))
-            )
-            .expect("a fixture tab registers frames")
-        );
-        assert!(
-            tabs.register_frame(
-                tab,
-                inheriting,
-                FrameId::MAIN,
-                FrameKind::Child,
-                SandboxFlags::parse(Some("allow-same-origin"))
-            )
-            .expect("a fixture tab registers frames")
-        );
-        assert!(
-            tabs.register_frame(
-                tab,
-                unsandboxed,
-                FrameId::MAIN,
-                FrameKind::Child,
-                SandboxFlags::empty()
-            )
-            .expect("a fixture tab registers frames")
-        );
+        for (frame, sandbox) in [
+            (sandboxed, Some("")),
+            (sandboxed_real_url, Some("")),
+            (inheriting, Some("allow-same-origin")),
+            (unsandboxed, None),
+        ] {
+            assert!(
+                tabs.register_frame(
+                    tab,
+                    frame,
+                    FrameId::MAIN,
+                    FrameKind::Child,
+                    SandboxFlags::parse(sandbox),
+                    host,
+                )
+                .expect("a fixture tab registers frames")
+            );
+        }
         let mut history = SessionHistory::new(NavigableUrl::about_blank(), None);
         history.add_frame(
             sandboxed,
@@ -4452,6 +4845,69 @@ mod tests {
             origin(unsandboxed),
             Some("https://parent.test".to_owned()),
             "an unsandboxed about:blank child inherits the parent origin"
+        );
+    }
+
+    // https://html.spec.whatwg.org/multipage/document-sequences.html#create-a-new-child-navigable
+    // https://developer.chrome.com/docs/extensions/reference/manifest/content-scripts#frames — the child's content scripts match the URL its commit recorded, so a late frame-added event must not rewind it to about:blank.
+    #[tokio::test]
+    async fn a_frame_added_event_after_the_commit_keeps_the_committed_url() {
+        let tab = TabId::new(1);
+        let tabs = TabRegistry::new();
+        tabs.add_fixture(tab);
+        let host = crate::wire::RendererAssignmentId::new(1);
+        let child = FrameId::new(2);
+        assert!(
+            tabs.register_frame(
+                tab,
+                child,
+                FrameId::MAIN,
+                FrameKind::Child,
+                SandboxFlags::empty(),
+                host,
+            )
+            .expect("a fixture tab registers frames")
+        );
+        let committed = Url::parse("http://127.0.0.1/frame.html").expect("frame url");
+        tabs.commit_child_frame(
+            tab,
+            child,
+            &committed,
+            SandboxFlags::empty(),
+            net::AddressSpace::Local,
+        )
+        .expect("a fixture tab commits frames");
+        let mut history = SessionHistory::new(NavigableUrl::about_blank(), None);
+        let attached = seed_child_navigable(
+            &tabs,
+            &mut history,
+            tab,
+            child,
+            NavigableUrl::about_blank(),
+            EntryId::new(1),
+        );
+        assert_eq!(
+            attached,
+            Some(TabEvent::FrameAttached {
+                frame: child,
+                parent: FrameId::MAIN,
+                url: "about:blank".to_owned(),
+            }),
+            "the attach event still names the initial about:blank document"
+        );
+        assert_eq!(
+            tabs.hosted_frame(tab, host, child)
+                .and_then(|hosted| hosted.url),
+            Some(committed.to_string()),
+            "the frame keeps the URL its network commit recorded"
+        );
+        assert_eq!(
+            history
+                .active_entry(child)
+                .and_then(|entry| history.entry_url(entry))
+                .map(Url::as_str),
+            Some("about:blank"),
+            "history is seeded with the initial about:blank entry"
         );
     }
 

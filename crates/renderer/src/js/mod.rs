@@ -10,6 +10,7 @@ mod bridge;
 mod canvas;
 mod encoding;
 mod events;
+mod extension;
 
 pub(crate) use events::handler_attribute_violations;
 pub(crate) mod fonts;
@@ -42,7 +43,7 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::fmt;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use rquickjs::{
@@ -51,19 +52,33 @@ use rquickjs::{
 };
 use url::Url;
 
+use ::extensions::ExtensionContext;
+
 use crate::protocol::{
-    ConsoleLevel, DialRequest, FrameId, ReferrerRequest, RequestPolicy, TargetName, WindowId,
+    ConsoleLevel, DialRequest, FrameId, ReferrerRequest, RequestPolicy, TargetName, WebSocketId,
+    WebSocketOpenRequest, WebSocketPayload, WebSocketTarget, WindowId,
 };
 
 pub(crate) use world::{CreatorInfo, NavigationReferrer, PolicyContainer, RealmRequest, World};
 
 const MAX_RUNTIME_MEMORY: usize = 256 * 1024 * 1024;
 const MAX_WORKER_RUNTIME_MEMORY: usize = 64 * 1024 * 1024;
+#[cfg(not(target_family = "wasm"))]
 const MAX_RUNTIME_STACK: usize = 512 * 1024;
+// https://tc39.es/ecma262/#sec-agents — on wasm32 each QuickJS frame also uses host engine stack that QuickJS cannot measure, so its own limit must trip first.
+#[cfg(target_family = "wasm")]
+const MAX_RUNTIME_STACK: usize = 192 * 1024;
 const DEFAULT_SCRIPT_BUDGET: Duration = Duration::from_secs(20);
-// https://github.com/quickjs-ng/quickjs/blob/master/quickjs.c#L578 — UA-chosen 50 interrupt polls per millisecond, far above real QuickJS poll rates, so wall-clock runs are not cut early while a frozen host clock still bounds a CPU loop.
+// https://github.com/quickjs-ng/quickjs/blob/master/quickjs.c#L578 — UA-chosen 50 interrupt polls per millisecond; the ceiling only cuts a turn while the host clock has not advanced since the turn began, so a working clock stops a runaway script at its deadline however fast the interpreter polls, and a frozen clock still bounds the loop.
 const JS_INTERRUPT_POLLS_PER_MS: u64 = 50;
 pub const TURN_SCRIPT_BUDGET: Duration = Duration::from_secs(45);
+
+// https://github.com/tinybrowser-dev/tinybrowser/issues/610 — cooperative hosting runs every worker on the one thread that must answer a synchronous network call, so such a call cannot make progress there.
+const BLOCKING_NETWORK_ISSUE: &str = "https://github.com/tinybrowser-dev/tinybrowser/issues/610";
+
+fn unsupported_blocking_network(feature: &str) -> String {
+    format!("{feature} is not supported by the wasm surface; see {BLOCKING_NETWORK_ISSUE}")
+}
 
 #[derive(Clone, Copy)]
 enum MicrotaskCheckpoint {
@@ -91,6 +106,11 @@ static ISOLATED_EXTRA_SHIM: blob::ShimBlob = blob::ShimBlob::new(include_bytes!(
     "/js_blobs/isolated_extra_bundle.deflate"
 )));
 
+static EXTENSION_API_SHIM: blob::ShimBlob = blob::ShimBlob::new(include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/js_blobs/chrome_api.deflate"
+)));
+
 const ISOLATED_DEFERRED_GLOBALS: &[&str] = &[
     "Intl",
     "fetch",
@@ -114,6 +134,8 @@ const ISOLATED_DEFERRED_GLOBALS: &[&str] = &[
     "XMLHttpRequestEventTarget",
     "XMLHttpRequestUpload",
     "ProgressEvent",
+    "WebSocket",
+    "CloseEvent",
     "navigator",
     "Navigator",
     "Origin",
@@ -274,10 +296,16 @@ pub(crate) struct DialOptions {
     pub(crate) cors: crate::protocol::CorsRequest,
     pub(crate) keepalive: bool,
     pub(crate) body_len: u64,
+    // https://fetch.spec.whatwg.org/#concept-request-body
+    pub(crate) has_body: bool,
     pub(crate) integrity: Option<String>,
     pub(crate) cache: crate::protocol::RequestCache,
     pub(crate) delivery: crate::protocol::BodyDelivery,
     pub(crate) referrer_policy: Option<net::ReferrerPolicy>,
+    // https://w3c.github.io/webdriver-bidi/#type-network-request-data
+    pub(crate) initiator_type: Option<net::RequestInitiator>,
+    // https://w3c.github.io/beacon/#sec-sendBeacon-method
+    pub(crate) beacon: bool,
 }
 
 impl DialOptions {
@@ -351,10 +379,18 @@ impl DialOptions {
                 .get::<_, Option<bool>>("keepalive")?
                 .unwrap_or(false),
             body_len: options.get::<_, Option<u64>>("bodySize")?.unwrap_or(0),
+            has_body: options.get::<_, Option<bool>>("hasBody")?.unwrap_or(false),
             integrity: options.get::<_, Option<String>>("integrity")?,
             cache,
             delivery,
             referrer_policy,
+            initiator_type: nullable_enum_member(
+                ctx,
+                options,
+                "initiator",
+                net::RequestInitiator::from_idl,
+            )?,
+            beacon: options.get::<_, Option<bool>>("beacon")?.unwrap_or(false),
         })
     }
 }
@@ -550,7 +586,9 @@ fn dynamic_import<'js>(
     };
     let worker = matches!(
         world.borrow().kind,
-        world::GlobalKind::DedicatedWorker { .. } | world::GlobalKind::SharedWorker { .. }
+        world::GlobalKind::DedicatedWorker { .. }
+            | world::GlobalKind::SharedWorker { .. }
+            | world::GlobalKind::ServiceWorker { .. }
     );
     if worker {
         if let Ok(promise) = rquickjs::Module::load_dynamic(&ctx, basename, specifier, attributes) {
@@ -1070,7 +1108,10 @@ impl JsRealm {
     ) -> Result<crate::js::ScriptValue, JsError> {
         // https://w3c.github.io/webdriver-bidi/#command-script-evaluate
         let _driver = match source {
-            crate::ScriptSource::Browser(_) | crate::ScriptSource::Isolated { .. } => {
+            crate::ScriptSource::Browser(_)
+            | crate::ScriptSource::Isolated { .. }
+            | crate::ScriptSource::ExtensionIsolated { .. }
+            | crate::ScriptSource::ExtensionUserScript { .. } => {
                 Some(DriverScope::enter(&self.world))
             }
             crate::ScriptSource::Page(_) | crate::ScriptSource::BrowserStrict(_) => None,
@@ -1081,7 +1122,9 @@ impl JsRealm {
                     crate::ScriptSource::Page(source) => eval_classic(&ctx, source)?,
                     crate::ScriptSource::Browser(source)
                     | crate::ScriptSource::BrowserStrict(source)
-                    | crate::ScriptSource::Isolated { source, .. } => {
+                    | crate::ScriptSource::Isolated { source, .. }
+                    | crate::ScriptSource::ExtensionIsolated { source, .. }
+                    | crate::ScriptSource::ExtensionUserScript { source, .. } => {
                         let evaluate: Function = ctx.eval(format!(
                             "(function(host) {{ 'use strict'; return (\n{source}\n); }})"
                         ))?;
@@ -1185,6 +1228,34 @@ impl JsRealm {
     }
 
     // https://html.spec.whatwg.org/multipage/workers.html#dom-worker-postmessage
+    // https://w3c.github.io/ServiceWorker/#serviceworkercontainer-interface
+    pub(crate) fn deliver_service_worker_notice(&self, notice: &str) -> Result<(), JsError> {
+        self.with_budget(None, MicrotaskCheckpoint::Perform, || {
+            self.context.with(|ctx| {
+                let deliver: Function = bridge::object(&ctx)?.get("__tbServiceWorkerNotice")?;
+                deliver.call::<_, ()>((notice,))?;
+                Ok(())
+            })
+        })
+    }
+
+    // https://w3c.github.io/ServiceWorker/#extendableevent-interface
+    pub(crate) fn deliver_service_worker_event(
+        &self,
+        event: &service_workers::ServiceWorkerEvent,
+    ) -> Result<(), JsError> {
+        let Ok(json) = serde_json::to_string(event) else {
+            return Ok(());
+        };
+        self.with_budget(None, MicrotaskCheckpoint::Perform, || {
+            self.context.with(|ctx| {
+                let deliver: Function = bridge::object(&ctx)?.get("__tbServiceWorkerEvent")?;
+                deliver.call::<_, ()>((json,))?;
+                Ok(())
+            })
+        })
+    }
+
     pub(crate) fn deliver_worker_event(
         &self,
         worker: u64,
@@ -1196,6 +1267,22 @@ impl JsRealm {
             self.context.with(|ctx| {
                 let deliver: Function = bridge::object(&ctx)?.get("__tbWorkerEvent")?;
                 deliver.call::<_, ()>((worker, payload, ports))?;
+                Ok(())
+            })
+        })
+    }
+
+    // https://html.spec.whatwg.org/multipage/web-messaging.html#message-port-post-message-steps
+    pub(crate) fn deliver_worker_message(
+        &self,
+        payload: &str,
+        ports: &[u64],
+    ) -> Result<(), JsError> {
+        let ports = ports.to_vec();
+        self.with_budget(None, MicrotaskCheckpoint::Perform, || {
+            self.context.with(|ctx| {
+                let deliver: Function = bridge::object(&ctx)?.get("__tbWorkerDeliverMessage")?;
+                deliver.call::<_, ()>((payload, ports))?;
                 Ok(())
             })
         })
@@ -1716,6 +1803,90 @@ impl JsRealm {
         })
     }
 
+    // https://websockets.spec.whatwg.org/#feedback-from-the-protocol
+    pub(crate) fn fire_websocket_event(
+        &self,
+        id: WebSocketId,
+        event: &crate::protocol::WebSocketEvent,
+    ) -> Result<(), JsError> {
+        let id = u32::try_from(id.0).unwrap_or(u32::MAX);
+        self.with_budget(None, MicrotaskCheckpoint::Perform, || {
+            self.context.with(|ctx| {
+                match event {
+                    crate::protocol::WebSocketEvent::Open {
+                        protocol,
+                        extensions,
+                    } => {
+                        let fire: Function = bridge::object(&ctx)?.get("__tbWebSocketOpened")?;
+                        fire.call::<_, ()>((id, protocol.clone(), extensions.clone()))?;
+                    }
+                    crate::protocol::WebSocketEvent::Message(payload) => match payload {
+                        crate::protocol::WebSocketPayload::Text(text) => {
+                            let fire: Function =
+                                bridge::object(&ctx)?.get("__tbFireWebSocketEvent")?;
+                            fire.call::<_, ()>((
+                                id,
+                                "message",
+                                Some(text.clone()),
+                                Option::<TypedArray<'_, u8>>::None,
+                                0_u16,
+                                String::new(),
+                                true,
+                            ))?;
+                        }
+                        crate::protocol::WebSocketPayload::Binary(bytes) => {
+                            let fire: Function =
+                                bridge::object(&ctx)?.get("__tbFireWebSocketEvent")?;
+                            let bytes = TypedArray::new(ctx.clone(), bytes.clone())?;
+                            fire.call::<_, ()>((
+                                id,
+                                "message",
+                                Option::<String>::None,
+                                Some(bytes),
+                                0_u16,
+                                String::new(),
+                                true,
+                            ))?;
+                        }
+                    },
+                    crate::protocol::WebSocketEvent::Sent { bytes } => {
+                        let fire: Function = bridge::object(&ctx)?.get("__tbWebSocketSent")?;
+                        fire.call::<_, ()>((id, u32::try_from(*bytes).unwrap_or(u32::MAX)))?;
+                    }
+                    crate::protocol::WebSocketEvent::Fail => {
+                        let fire: Function = bridge::object(&ctx)?.get("__tbFireWebSocketEvent")?;
+                        fire.call::<_, ()>((
+                            id,
+                            "fail",
+                            Option::<String>::None,
+                            Option::<TypedArray<'_, u8>>::None,
+                            0_u16,
+                            String::new(),
+                            true,
+                        ))?;
+                    }
+                    crate::protocol::WebSocketEvent::Close {
+                        code,
+                        reason,
+                        clean,
+                    } => {
+                        let fire: Function = bridge::object(&ctx)?.get("__tbFireWebSocketEvent")?;
+                        fire.call::<_, ()>((
+                            id,
+                            "close",
+                            Option::<String>::None,
+                            Option::<TypedArray<'_, u8>>::None,
+                            *code,
+                            reason.clone(),
+                            *clean,
+                        ))?;
+                    }
+                }
+                Ok(())
+            })
+        })
+    }
+
     // https://html.spec.whatwg.org/multipage/web-messaging.html#window-post-message-steps
     pub(crate) fn deliver_remote_message(
         &self,
@@ -1749,6 +1920,23 @@ impl JsRealm {
             self.context.with(|ctx| {
                 let deliver: Function = bridge::object(&ctx)?.get("__tbDeliverBroadcast")?;
                 deliver.call::<_, ()>((name, payload, origin, source))?;
+                Ok(())
+            })
+        })
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api — the shim turns the typed event into the listener call for the namespace it belongs to.
+    pub(crate) fn deliver_extension_event(
+        &self,
+        event: &crate::ExtensionApiEvent,
+    ) -> Result<(), JsError> {
+        let payload = event.to_json();
+        let payload =
+            serde_json::to_string(&payload).map_err(|error| JsError::engine(error.to_string()))?;
+        self.with_budget(None, MicrotaskCheckpoint::Perform, || {
+            self.context.with(|ctx| {
+                let deliver: Function = bridge::object(&ctx)?.get("__tbDeliverExtensionEvent")?;
+                deliver.call::<_, ()>((payload,))?;
                 Ok(())
             })
         })
@@ -1872,15 +2060,17 @@ impl JsRealm {
         let poll_count = Rc::clone(&polls);
         let stop = Arc::clone(&self.stop);
         let terminate = self.terminate.clone();
+        let interrupt_started = Instant::now();
         self.runtime.set_interrupt_handler(Some(Box::new(move || {
             let poll = poll_count.get().saturating_add(1);
             poll_count.set(poll);
+            let now = Instant::now();
             let should_interrupt = stop.is_set()
                 || terminate
                     .as_ref()
                     .is_some_and(|terminate| terminate.load(Ordering::Relaxed))
-                || Instant::now() >= deadline
-                || poll >= poll_ceiling;
+                || now >= deadline
+                || (poll >= poll_ceiling && now == interrupt_started);
             flag.set(should_interrupt);
             should_interrupt
         })));
@@ -1986,6 +2176,8 @@ impl JsRealm {
                 Self::install_crypto_host_functions(&ctx)
                     .map_err(|err| Exception::throw_internal(&ctx, &err.to_string()))?;
                 encoding::install(&ctx)?;
+                Self::install_websocket_host_functions(&ctx, &extra_world)
+                    .map_err(|err| Exception::throw_internal(&ctx, &err.to_string()))?;
                 bridge::evaluate_shim(&ctx, &ISOLATED_EXTRA_SHIM)?;
                 crate::js::canvas::install_serialization(&ctx)?;
                 reactions::capture(&ctx)?;
@@ -2054,6 +2246,7 @@ impl JsRealm {
             Self::install_animation_frame_host_functions(&ctx, &self.animation_frames)?;
             install_observation_host_functions(&ctx, &observations_pending)?;
             Self::install_document_host_functions(&ctx, &world)?;
+            Self::install_websocket_host_functions(&ctx, &world)?;
             Self::install_url_host_functions(&ctx, &world)?;
             install_storage_host_functions(&ctx, &world)?;
             install_window_host_functions(&ctx, &world)?;
@@ -2088,8 +2281,28 @@ impl JsRealm {
                 }
                 Self::capture_event_ctors(&ctx, &world);
             }
+            if let Some(context) = extension_context(&world) {
+                Self::install_extension_api_ctx(&ctx, &world, context)?;
+            }
             Ok(())
         })
+    }
+
+    // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#work-in-isolated-worlds — a sandbox world adopted by an extension gains the chrome.* surface of that extension.
+    pub(crate) fn install_extension_api(&self, context: ExtensionContext) -> Result<(), JsError> {
+        let world = self.world.clone();
+        self.context
+            .with(|ctx| Self::install_extension_api_ctx(&ctx, &world, context))
+    }
+
+    fn install_extension_api_ctx(
+        ctx: &Ctx<'_>,
+        world: &Rc<RefCell<World>>,
+        context: ExtensionContext,
+    ) -> Result<(), JsError> {
+        crate::js::extension::install(ctx, world, context)?;
+        bridge::evaluate_shim(ctx, &EXTENSION_API_SHIM)?;
+        Ok(())
     }
 
     // https://html.spec.whatwg.org/multipage/workers.html#the-workerglobalscope-common-interface
@@ -2102,6 +2315,7 @@ impl JsRealm {
             intl::install(&ctx)?;
             self.install_task_host_functions(&ctx, &world)?;
             Self::install_url_host_functions(&ctx, &world)?;
+            Self::install_websocket_host_functions(&ctx, &world)?;
             Self::install_import_scripts_host(&ctx, &world)?;
             Self::install_crypto_host_functions(&ctx)?;
             install_storage_host_functions(&ctx, &world)?;
@@ -2111,6 +2325,9 @@ impl JsRealm {
             // https://html.spec.whatwg.org/multipage/workers.html#apis-available-to-workers
             crate::js::canvas::install(&ctx)?;
             bridge::evaluate_shim(&ctx, &WORKER_APIS_SHIM)?;
+            if let Some(context) = extension_context(&world) {
+                Self::install_extension_api_ctx(&ctx, &world, context)?;
+            }
             Ok(())
         })
     }
@@ -2123,64 +2340,11 @@ impl JsRealm {
         let import_world = world.clone();
         bridge::object(ctx)?.set(
             "__tbImportScripts",
-            Func::from(move |url: String| -> Option<String> {
-                let parsed = url::Url::parse(&url).ok()?;
-                let body = if parsed.scheme() == "data" {
-                    let (content_type, body) = crate::engine::decode_data_url_bounded(&url)?;
-                    if !crate::sniff::extract_mime_type(&content_type)
-                        .is_some_and(|mime| mime.is_javascript())
-                    {
-                        return None;
-                    }
-                    body
-                } else {
-                    if parsed.scheme() != "http" && parsed.scheme() != "https" {
-                        return None;
-                    }
-                    let world = import_world.borrow();
-                    let partition_key = world.partition_key();
-                    let doc = world.doc();
-                    let mut dial = DialRequest::new(
-                        RequestPolicy::ClassicScript { crossorigin: None },
-                        &parsed,
-                        &doc.origin,
-                    );
-                    // https://fetch.spec.whatwg.org/#concept-request-traversable-for-user-prompts
-                    dial.user_prompts = false;
-                    dial.partition_key = partition_key;
-                    dial.referrer = ReferrerRequest::Client {
-                        url: doc.referrer_url.clone(),
-                    };
-                    dial.referrer_policy = doc.policy.referrer_policy.unwrap_or_default();
-                    drop(doc);
-                    dial.timeout = net::RequestTimeout::At(Duration::from_secs(30));
-                    let Ok(outcome) = world
-                        .runtime
-                        .services
-                        .dial_blocking(dial, Duration::from_secs(30))
-                    else {
-                        return None;
-                    };
-                    if !(200..300).contains(&outcome.status) {
-                        return None;
-                    }
-                    if let Some(content_type) = &outcome.content_type
-                        && !crate::sniff::extract_mime_type(content_type)
-                            .is_some_and(|mime| mime.is_javascript())
-                    {
-                        return None;
-                    }
-                    match outcome.body {
-                        crate::protocol::ResponseBody::Bytes(body) => body,
-                        crate::protocol::ResponseBody::Streamed(_)
-                        | crate::protocol::ResponseBody::Undecodable => return None,
-                    }
-                };
-                // https://infra.spec.whatwg.org/#utf-8-decode
-                let source = String::from_utf8_lossy(&body);
-                let source = source.strip_prefix('\u{feff}').unwrap_or(&source);
-                Some(source.to_owned())
-            }),
+            Func::from(
+                move |ctx: Ctx<'_>, url: String| -> rquickjs::Result<Option<String>> {
+                    resolve_imported_script(&ctx, &import_world, &url)
+                },
+            ),
         )?;
         // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-classic-worker-imported-script
         bridge::object(ctx)?.set(
@@ -2209,9 +2373,42 @@ impl JsRealm {
     }
 
     fn install_crypto_host_functions(ctx: &Ctx<'_>) -> Result<(), JsError> {
-        bridge::object(ctx)?.set(
+        let host = bridge::object(ctx)?;
+        host.set(
             "__tbRandomBytes",
             crate::js::host_fn::function(ctx, 1, wrap_random_bytes)?,
+        )?;
+        host.set(
+            "__tbCryptoDigest",
+            crate::js::host_fn::function(ctx, 2, wrap_crypto_digest)?,
+        )?;
+        host.set(
+            "__tbCryptoImportEcdsaP256",
+            crate::js::host_fn::function(ctx, 2, wrap_crypto_import_ecdsa_p256)?,
+        )?;
+        host.set(
+            "__tbCryptoVerifyEcdsaP256",
+            crate::js::host_fn::function(ctx, 4, wrap_crypto_verify_ecdsa_p256)?,
+        )?;
+        host.set(
+            "__tbCryptoGenerateEcdhP256",
+            crate::js::host_fn::function(ctx, 0, wrap_crypto_generate_ecdh_p256)?,
+        )?;
+        host.set(
+            "__tbCryptoImportEcdhP256",
+            crate::js::host_fn::function(ctx, 1, wrap_crypto_import_ecdh_p256)?,
+        )?;
+        host.set(
+            "__tbCryptoEcdhDeriveP256",
+            crate::js::host_fn::function(ctx, 2, wrap_crypto_derive_ecdh_p256)?,
+        )?;
+        host.set(
+            "__tbCryptoHmacSha256",
+            crate::js::host_fn::function(ctx, 2, wrap_crypto_hmac_sha256)?,
+        )?;
+        host.set(
+            "__tbCryptoPbkdf2Sha256",
+            crate::js::host_fn::function(ctx, 4, wrap_crypto_pbkdf2_sha256)?,
         )?;
         Ok(())
     }
@@ -2472,6 +2669,136 @@ impl JsRealm {
         Ok(())
     }
 
+    // https://websockets.spec.whatwg.org/#the-websocket-interface
+    fn install_websocket_host_functions(
+        ctx: &Ctx<'_>,
+        world: &Rc<RefCell<World>>,
+    ) -> Result<(), JsError> {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        let outbox = Rc::clone(&world.borrow().outbox);
+        let target = {
+            let world = world.borrow();
+            match world.kind {
+                world::GlobalKind::Document => WebSocketTarget::Document {
+                    frame: world.frame(),
+                    realm: world.realm_id().0,
+                },
+                world::GlobalKind::DedicatedWorker { id, .. }
+                | world::GlobalKind::SharedWorker { id, .. }
+                | world::GlobalKind::ServiceWorker { id, .. } => {
+                    WebSocketTarget::Worker { worker: id.get() }
+                }
+            }
+        };
+        bridge::object(ctx)?.set(
+            "__tbNextWebSocketId",
+            Func::from(|| NEXT_ID.fetch_add(1, Ordering::Relaxed)),
+        )?;
+        Self::install_websocket_open_host(ctx, world, &outbox, target)?;
+        let send_outbox = Rc::clone(&outbox);
+        bridge::object(ctx)?.set(
+            "__tbWebSocketSend",
+            Func::from(
+                move |id: u32, text: Option<String>, bytes: Option<TypedArray<'_, u8>>| -> bool {
+                    let payload = match (text, bytes) {
+                        (Some(text), _) => WebSocketPayload::Text(text),
+                        (None, Some(bytes)) => WebSocketPayload::Binary(
+                            crate::js::bindings::buffer_source_copy(&bytes),
+                        ),
+                        (None, None) => return false,
+                    };
+                    send_outbox
+                        .borrow_mut()
+                        .push_back(RealmRequest::WebSocketSend {
+                            id: WebSocketId(u64::from(id)),
+                            payload,
+                        });
+                    true
+                },
+            ),
+        )?;
+        let close_outbox = Rc::clone(&outbox);
+        bridge::object(ctx)?.set(
+            "__tbWebSocketClose",
+            Func::from(move |id: u32, code: u16, reason: String| {
+                close_outbox
+                    .borrow_mut()
+                    .push_back(RealmRequest::WebSocketClose {
+                        id: WebSocketId(u64::from(id)),
+                        code,
+                        reason,
+                    });
+            }),
+        )?;
+        let cancel_outbox = Rc::clone(&outbox);
+        bridge::object(ctx)?.set(
+            "__tbWebSocketCancel",
+            Func::from(move |id: u32| {
+                cancel_outbox
+                    .borrow_mut()
+                    .push_back(RealmRequest::WebSocketCancel(WebSocketId(u64::from(id))));
+            }),
+        )?;
+        Ok(())
+    }
+
+    // https://websockets.spec.whatwg.org/#the-websocket-interface
+    fn install_websocket_open_host(
+        ctx: &Ctx<'_>,
+        world: &Rc<RefCell<World>>,
+        outbox: &crate::js::world::Outbox,
+        target: WebSocketTarget,
+    ) -> Result<(), JsError> {
+        let open_outbox = Rc::clone(outbox);
+        let csp_world = Rc::clone(world);
+        let initiator = {
+            let world = world.borrow();
+            let origin = world.doc.borrow().origin.clone();
+            crate::protocol::SerializedOrigin::from(&origin)
+        };
+        bridge::object(ctx)?.set(
+            "__tbWebSocketOpen",
+            Func::from(
+                move |id: u32, url: String, protocols: Vec<String>| -> bool {
+                    let Ok(url) = Url::parse(&url) else {
+                        return false;
+                    };
+                    if !matches!(url.scheme(), "ws" | "wss") || url.fragment().is_some() {
+                        return false;
+                    }
+                    let id = WebSocketId(u64::from(id));
+                    // https://websockets.spec.whatwg.org/#concept-websocket-establish — the CSP check runs on the request URL after ws becomes http and wss becomes https.
+                    let mut csp_url = url.clone();
+                    let csp_scheme = if url.scheme() == "ws" {
+                        "http"
+                    } else {
+                        "https"
+                    };
+                    if csp_url.set_scheme(csp_scheme).is_err() {
+                        return false;
+                    }
+                    if !Self::csp_connect_allows(&csp_world, &csp_url) {
+                        open_outbox
+                            .borrow_mut()
+                            .push_back(RealmRequest::WebSocketFail { target, id });
+                        return true;
+                    }
+                    open_outbox
+                        .borrow_mut()
+                        .push_back(RealmRequest::WebSocketOpen(WebSocketOpenRequest {
+                            id,
+                            target,
+                            url,
+                            initiator: initiator.clone(),
+                            protocols,
+                        }));
+                    true
+                },
+            ),
+        )?;
+        Ok(())
+    }
+
     fn install_csp_host_functions(
         ctx: &Ctx<'_>,
         world: &Rc<RefCell<World>>,
@@ -2541,36 +2868,38 @@ impl JsRealm {
         bridge::object(ctx)?.set(
             "__tbCspAllowsConnect",
             Func::from(move |url: String| {
-                let Ok(url) = url::Url::parse(&url) else {
-                    return false;
-                };
-                let world = csp_world.borrow();
-                let csp = world.effective_csp();
-                let violations = {
-                    let doc = world.doc();
-                    csp.check_request(crate::csp::RequestCheck {
-                        origin: &doc.origin,
-                        document_url: &doc.document_url,
-                        request_url: &url,
-                        destination: crate::csp::Destination::Connect,
-                        script: None,
-                    })
-                };
-                let blocked = crate::csp::blocks(&violations);
-                if blocked {
-                    let target = world.with_main_document(|parsed| crate::dom::tree::NodeId {
-                        document: parsed.id,
-                        node: parsed.document.base.root_node().id,
-                    });
-                    world
-                        .outbox
-                        .borrow_mut()
-                        .push_back(RealmRequest::CspViolation(target, violations));
-                }
-                !blocked
+                Url::parse(&url).is_ok_and(|url| Self::csp_connect_allows(&csp_world, &url))
             }),
         )?;
         Ok(())
+    }
+
+    // https://w3c.github.io/webappsec-csp/#should-request-be-blocked-by-content-security-policy
+    fn csp_connect_allows(world: &Rc<RefCell<World>>, url: &Url) -> bool {
+        let world = world.borrow();
+        let csp = world.effective_csp();
+        let violations = {
+            let doc = world.doc();
+            csp.check_request(crate::csp::RequestCheck {
+                origin: &doc.origin,
+                document_url: &doc.document_url,
+                request_url: url,
+                destination: crate::csp::Destination::Connect,
+                script: None,
+            })
+        };
+        let blocked = crate::csp::blocks(&violations);
+        if blocked {
+            let target = world.with_main_document(|parsed| crate::dom::tree::NodeId {
+                document: parsed.id,
+                node: parsed.document.base.root_node().id,
+            });
+            world
+                .outbox
+                .borrow_mut()
+                .push_back(RealmRequest::CspViolation(target, violations));
+        }
+        !blocked
     }
 
     // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#timer-initialisation-steps
@@ -2739,23 +3068,24 @@ impl JsRealm {
     }
 
     // https://html.spec.whatwg.org/multipage/workers.html#the-workerglobalscope-common-interface
-    fn install_url_host_functions(
-        ctx: &Ctx<'_>,
+    fn install_url_host_functions<'js>(
+        ctx: &Ctx<'js>,
         world: &Rc<RefCell<World>>,
     ) -> Result<(), JsError> {
         let object_url_create = world.clone();
         let object_url_revoke = world.clone();
-        let object_url_contents = world.clone();
+        let object_url_bytes = world.clone();
         let object_url_type = world.clone();
         let url_resolve = world.clone();
         let realm_origin = world.clone();
 
         bridge::object(ctx)?.set(
             "__tbCreateObjectURL",
-            Func::from(move |contents: String, content_type: String| {
-                object_url_create
-                    .borrow_mut()
-                    .create_object_url(contents, content_type)
+            Func::from(move |contents: TypedArray<'_, u8>, content_type: String| {
+                object_url_create.borrow_mut().create_object_url(
+                    crate::js::bindings::buffer_source_copy(&contents),
+                    content_type,
+                )
             }),
         )?;
 
@@ -2767,13 +3097,15 @@ impl JsRealm {
         )?;
 
         bridge::object(ctx)?.set(
-            "__tbObjectUrlContents",
-            Func::from(move |url: String| {
-                object_url_contents
-                    .borrow()
-                    .object_url_contents(&url)
-                    .map(|contents| contents.to_string())
-            }),
+            "__tbObjectUrlBytes",
+            Func::from(
+                move |ctx: Ctx<'js>, url: String| -> rquickjs::Result<Value<'js>> {
+                    match object_url_bytes.borrow().object_url_bytes(&url) {
+                        Some(bytes) => Ok(TypedArray::new(ctx, bytes)?.into_value()),
+                        None => Ok(Value::new_null(ctx)),
+                    }
+                },
+            ),
         )?;
 
         bridge::object(ctx)?.set(
@@ -2909,6 +3241,178 @@ fn random_bytes(ctx: Ctx<'_>, length: usize) -> rquickjs::Result<TypedArray<'_, 
     getrandom::fill(&mut bytes)
         .map_err(|error| Exception::throw_internal(&ctx, &error.to_string()))?;
     TypedArray::new(ctx, bytes)
+}
+
+// https://w3c.github.io/webcrypto/#SubtleCrypto-method-digest
+fn crypto_digest<'js>(
+    ctx: Ctx<'js>,
+    algorithm: String,
+    data: TypedArray<'js, u8>,
+) -> rquickjs::Result<TypedArray<'js, u8>> {
+    use sha1::Sha1;
+    use sha2::{Digest, Sha256, Sha384, Sha512};
+    let bytes = crate::js::bindings::buffer_source_copy(&data);
+    let digest = match algorithm.as_str() {
+        "SHA-1" => Sha1::digest(&bytes).to_vec(),
+        "SHA-256" => Sha256::digest(&bytes).to_vec(),
+        "SHA-384" => Sha384::digest(&bytes).to_vec(),
+        "SHA-512" => Sha512::digest(&bytes).to_vec(),
+        _ => return Err(Exception::throw_range(&ctx, "unsupported digest algorithm")),
+    };
+    TypedArray::new(ctx, digest)
+}
+
+// https://w3c.github.io/webcrypto/#SubtleCrypto-method-importKey — ECDSA and ECDH share the SEC1 raw and SPKI public key formats.
+fn crypto_import_ecdsa_p256<'js>(
+    ctx: Ctx<'js>,
+    format: String,
+    data: TypedArray<'js, u8>,
+) -> rquickjs::Result<TypedArray<'js, u8>> {
+    use p256::ecdsa::VerifyingKey;
+    use p256::pkcs8::DecodePublicKey;
+    let bytes = crate::js::bindings::buffer_source_copy(&data);
+    let key = match format.as_str() {
+        "spki" => VerifyingKey::from_public_key_der(&bytes)
+            .map_err(|_| Exception::throw_type(&ctx, "invalid SPKI public key")),
+        "raw" => VerifyingKey::from_sec1_bytes(&bytes)
+            .map_err(|_| Exception::throw_type(&ctx, "invalid raw public key")),
+        _ => return Err(Exception::throw_range(&ctx, "unsupported key format")),
+    }?;
+    TypedArray::new(ctx, key.to_sec1_point(false).as_bytes().to_vec())
+}
+
+// https://w3c.github.io/webcrypto/#SubtleCrypto-method-verify
+fn crypto_verify_ecdsa_p256(
+    ctx: Ctx<'_>,
+    public_key: TypedArray<'_, u8>,
+    hash: String,
+    signature: TypedArray<'_, u8>,
+    data: TypedArray<'_, u8>,
+) -> rquickjs::Result<bool> {
+    use p256::ecdsa::{Signature, VerifyingKey, signature::hazmat::PrehashVerifier};
+    use sha1::Sha1;
+    use sha2::{Digest, Sha256, Sha384, Sha512};
+    let key_bytes = crate::js::bindings::buffer_source_copy(&public_key);
+    let signature_bytes = crate::js::bindings::buffer_source_copy(&signature);
+    let data_bytes = crate::js::bindings::buffer_source_copy(&data);
+    let key = VerifyingKey::from_sec1_bytes(&key_bytes)
+        .map_err(|_| Exception::throw_type(&ctx, "invalid public key"))?;
+    let signature = Signature::from_slice(&signature_bytes)
+        .map_err(|_| Exception::throw_type(&ctx, "invalid signature"))?;
+    let digest = match hash.as_str() {
+        "SHA-1" => Sha1::digest(&data_bytes).to_vec(),
+        "SHA-256" => Sha256::digest(&data_bytes).to_vec(),
+        "SHA-384" => Sha384::digest(&data_bytes).to_vec(),
+        "SHA-512" => Sha512::digest(&data_bytes).to_vec(),
+        _ => return Err(Exception::throw_range(&ctx, "unsupported hash algorithm")),
+    };
+    Ok(key.verify_prehash(&digest, &signature).is_ok())
+}
+
+// https://w3c.github.io/webcrypto/#ecdh-operations-generate-key — the P-256 private scalar followed by its uncompressed SEC1 public key.
+fn crypto_generate_ecdh_p256(ctx: Ctx<'_>) -> rquickjs::Result<TypedArray<'_, u8>> {
+    loop {
+        let mut scalar = [0_u8; 32];
+        getrandom::fill(&mut scalar)
+            .map_err(|error| Exception::throw_internal(&ctx, &error.to_string()))?;
+        let Ok(secret) = p256::SecretKey::from_slice(&scalar) else {
+            continue;
+        };
+        let public = p256::Sec1Point::from(secret.public_key());
+        let mut bytes = scalar.to_vec();
+        bytes.extend_from_slice(public.as_ref());
+        return TypedArray::new(ctx, bytes);
+    }
+}
+
+// https://w3c.github.io/webcrypto/#ecdh-operations-import-key
+fn crypto_import_ecdh_p256<'js>(
+    ctx: Ctx<'js>,
+    data: TypedArray<'js, u8>,
+) -> rquickjs::Result<TypedArray<'js, u8>> {
+    let bytes = crate::js::bindings::buffer_source_copy(&data);
+    let key = p256::PublicKey::from_sec1_bytes(&bytes)
+        .map_err(|_| Exception::throw_type(&ctx, "invalid raw public key"))?;
+    TypedArray::new(ctx, p256::Sec1Point::from(key).as_ref().to_vec())
+}
+
+// https://w3c.github.io/webcrypto/#ecdh-operations-derive-bits — the shared secret is the x-coordinate of the P-256 point.
+fn crypto_derive_ecdh_p256<'js>(
+    ctx: Ctx<'js>,
+    private_key: TypedArray<'js, u8>,
+    public_key: TypedArray<'js, u8>,
+) -> rquickjs::Result<TypedArray<'js, u8>> {
+    let private = crate::js::bindings::buffer_source_copy(&private_key);
+    let public = crate::js::bindings::buffer_source_copy(&public_key);
+    let secret = p256::SecretKey::from_slice(&private)
+        .map_err(|_| Exception::throw_type(&ctx, "invalid private key"))?;
+    let peer = p256::PublicKey::from_sec1_bytes(&public)
+        .map_err(|_| Exception::throw_type(&ctx, "invalid public key"))?;
+    let shared = p256::ecdh::diffie_hellman(secret.to_nonzero_scalar(), peer.as_affine());
+    TypedArray::new(ctx, shared.raw_secret_bytes().to_vec())
+}
+
+fn hmac_sha256(key: &[u8], message: &[u8]) -> Vec<u8> {
+    use hmac::{Hmac, KeyInit, Mac};
+    use sha2::Sha256;
+    let mut mac =
+        <Hmac<Sha256> as KeyInit>::new_from_slice(key).expect("HMAC accepts any key length");
+    mac.update(message);
+    mac.finalize().into_bytes().to_vec()
+}
+
+// https://w3c.github.io/webcrypto/#hmac-operations-sign
+fn crypto_hmac_sha256<'js>(
+    ctx: Ctx<'js>,
+    key: TypedArray<'js, u8>,
+    data: TypedArray<'js, u8>,
+) -> rquickjs::Result<TypedArray<'js, u8>> {
+    let key = crate::js::bindings::buffer_source_copy(&key);
+    let data = crate::js::bindings::buffer_source_copy(&data);
+    TypedArray::new(ctx, hmac_sha256(&key, &data))
+}
+
+// https://w3c.github.io/webcrypto/#pbkdf2-operations-derive-bits
+// https://www.rfc-editor.org/rfc/rfc8018#section-5.2
+fn crypto_pbkdf2_sha256<'js>(
+    ctx: Ctx<'js>,
+    password: TypedArray<'js, u8>,
+    salt: TypedArray<'js, u8>,
+    iterations: u32,
+    length: u32,
+) -> rquickjs::Result<TypedArray<'js, u8>> {
+    if iterations == 0 {
+        return Err(Exception::throw_range(&ctx, "iterations must be positive"));
+    }
+    if length == 0 || length > 1024 * 1024 {
+        return Err(Exception::throw_range(
+            &ctx,
+            "derived key length is out of range",
+        ));
+    }
+    let password = crate::js::bindings::buffer_source_copy(&password);
+    let salt = crate::js::bindings::buffer_source_copy(&salt);
+    let length = usize::try_from(length)
+        .map_err(|_| Exception::throw_range(&ctx, "derived key length is out of range"))?;
+    let mut output = Vec::with_capacity(length);
+    let blocks = length.div_ceil(32);
+    for block in 1..=blocks {
+        let index = u32::try_from(block)
+            .map_err(|_| Exception::throw_range(&ctx, "derived key length is out of range"))?;
+        let mut input = salt.clone();
+        input.extend_from_slice(&index.to_be_bytes());
+        let mut current = hmac_sha256(&password, &input);
+        let mut accumulated = current.clone();
+        for _ in 1..iterations {
+            current = hmac_sha256(&password, &current);
+            for (target, byte) in accumulated.iter_mut().zip(current.iter()) {
+                *target ^= byte;
+            }
+        }
+        output.extend_from_slice(&accumulated);
+    }
+    output.truncate(length);
+    TypedArray::new(ctx, output)
 }
 
 // https://drafts.csswg.org/resize-observer/#html-event-loop
@@ -3419,8 +3923,22 @@ fn storage_area(ctx: &Ctx<'_>, kind: &str) -> rquickjs::Result<crate::protocol::
         .ok_or_else(|| rquickjs::Exception::throw_type(ctx, "unknown storage area"))
 }
 
+// https://developer.chrome.com/docs/extensions/reference/api — chrome.* exists only in an extension context, never on a web origin.
+fn extension_context(world: &Rc<RefCell<World>>) -> Option<ExtensionContext> {
+    if let Some(extension) = world.borrow().isolated_extension() {
+        return Some(ExtensionContext::ContentScript { extension });
+    }
+    matches!(
+        world.borrow().doc().origin,
+        url::Origin::Tuple(ref scheme, _, _) if scheme == "chrome-extension"
+    )
+    .then_some(ExtensionContext::Page)
+}
+
 impl Drop for JsRealm {
     fn drop(&mut self) {
+        // https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#run-the-animation-frame-callbacks
+        self.animation_frames.borrow_mut().clear();
         bindings::forget_rejections(&self.world);
         bindings::forget_world(&self.context);
         self.context.with(|ctx| bridge::release(&ctx, &self.world));
@@ -3691,6 +4209,25 @@ fn install_sync_fetch(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Result<(), J
                   headers: Vec<Vec<String>>,
                   options: Object<'_>,
                   timeout_ms: f64| {
+                // https://github.com/tinybrowser-dev/tinybrowser/issues/610 — a cooperative surface cannot block its only thread on the network.
+                if let Ok(parsed) = url::Url::parse(&url)
+                    && matches!(parsed.scheme(), "http" | "https")
+                    && !sync_world
+                        .borrow()
+                        .runtime
+                        .worker_dir
+                        .hosting()
+                        .allows_blocking_network()
+                {
+                    return Err(bindings::throw_dom(
+                        options.ctx(),
+                        "NetworkError",
+                        &unsupported_blocking_network(&format!(
+                            "synchronous XMLHttpRequest to {}: URLs",
+                            parsed.scheme()
+                        )),
+                    ));
+                }
                 let headers = header_pairs(headers)?;
                 let method = net::Method::parse(&method)
                     .map_err(|_| rquickjs::Error::new_from_js("method", "HTTP method"))?;
@@ -3729,6 +4266,94 @@ fn install_sync_fetch(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Result<(), J
     Ok(())
 }
 
+// https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-classic-worker-imported-script
+fn resolve_imported_script(
+    ctx: &Ctx<'_>,
+    import_world: &Rc<RefCell<World>>,
+    url: &str,
+) -> rquickjs::Result<Option<String>> {
+    let Some(parsed) = url::Url::parse(url).ok() else {
+        return Ok(None);
+    };
+    let body = if parsed.scheme() == "data" {
+        let Some((content_type, body)) = crate::engine::decode_data_url_bounded(url) else {
+            return Ok(None);
+        };
+        if !crate::sniff::extract_mime_type(&content_type).is_some_and(|mime| mime.is_javascript())
+        {
+            return Ok(None);
+        }
+        body
+    } else {
+        if !matches!(
+            parsed.scheme(),
+            "http" | "https" | web_origin::EXTENSION_SCHEME
+        ) {
+            return Ok(None);
+        }
+        let world = import_world.borrow();
+        // https://github.com/tinybrowser-dev/tinybrowser/issues/610 — an http(s) import needs a network round trip the cooperative surface cannot make.
+        if parsed.scheme() != web_origin::EXTENSION_SCHEME
+            && !world.runtime.worker_dir.hosting().allows_blocking_network()
+        {
+            return Err(bindings::throw_dom(
+                ctx,
+                "NetworkError",
+                &unsupported_blocking_network(&format!(
+                    "importScripts of {}: URLs",
+                    parsed.scheme()
+                )),
+            ));
+        }
+        let partition_key = world.partition_key();
+        let doc = world.doc();
+        let mut dial = DialRequest::new(
+            RequestPolicy::ClassicScript { crossorigin: None },
+            &parsed,
+            &doc.origin,
+        );
+        // https://fetch.spec.whatwg.org/#concept-request-traversable-for-user-prompts
+        dial.user_prompts = false;
+        dial.partition_key = partition_key;
+        dial.referrer = ReferrerRequest::Client {
+            url: doc.referrer_url.clone(),
+        };
+        dial.referrer_policy = doc.policy.referrer_policy.unwrap_or_default();
+        drop(doc);
+        dial.timeout = net::RequestTimeout::At(Duration::from_secs(30));
+        // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/extension_protocols.cc — an extension import is answered from the installed package on the host thread, without a network round trip.
+        let outcome = if parsed.scheme() == web_origin::EXTENSION_SCHEME {
+            world.runtime.services.dial_sync(dial)
+        } else {
+            world
+                .runtime
+                .services
+                .dial_blocking(dial, Duration::from_secs(30))
+        };
+        let Ok(outcome) = outcome else {
+            return Ok(None);
+        };
+        if !(200..300).contains(&outcome.status) {
+            return Ok(None);
+        }
+        if let Some(content_type) = &outcome.content_type
+            && !crate::sniff::extract_mime_type(content_type)
+                .is_some_and(|mime| mime.is_javascript())
+        {
+            return Ok(None);
+        }
+        match outcome.body {
+            crate::protocol::ResponseBody::Bytes(body) => body,
+            crate::protocol::ResponseBody::Streamed(_)
+            | crate::protocol::ResponseBody::Undecodable => return Ok(None),
+        }
+    };
+    // https://infra.spec.whatwg.org/#utf-8-decode
+    let source = String::from_utf8_lossy(&body);
+    let source = source.strip_prefix('\u{feff}').unwrap_or(&source);
+    Ok(Some(source.to_owned()))
+}
+
 fn header_pairs(headers: Vec<Vec<String>>) -> rquickjs::Result<Vec<(String, String)>> {
     headers
         .into_iter()
@@ -3750,7 +4375,10 @@ fn sync_page_fetch(world: &World, request: SyncPageFetch) -> Option<SyncFetchLis
     let Ok(parsed) = url::Url::parse(&request.url) else {
         return None;
     };
-    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+    if !matches!(
+        parsed.scheme(),
+        "http" | "https" | web_origin::EXTENSION_SCHEME
+    ) {
         return None;
     }
     let (origin, referrer_policy) = {
@@ -4237,6 +4865,14 @@ fn millis(delay: f64) -> u32 {
 }
 
 crate::js::host_fn::host_fn!(wrap_random_bytes = random_bytes(ctx, length: usize) -> try TypedArray<'js, u8>);
+crate::js::host_fn::host_fn!(wrap_crypto_digest = crypto_digest(ctx, algorithm: String, data: TypedArray<'js, u8>) -> try TypedArray<'js, u8>);
+crate::js::host_fn::host_fn!(wrap_crypto_import_ecdsa_p256 = crypto_import_ecdsa_p256(ctx, format: String, data: TypedArray<'js, u8>) -> try TypedArray<'js, u8>);
+crate::js::host_fn::host_fn!(wrap_crypto_verify_ecdsa_p256 = crypto_verify_ecdsa_p256(ctx, public_key: TypedArray<'js, u8>, hash: String, signature: TypedArray<'js, u8>, data: TypedArray<'js, u8>) -> try bool);
+crate::js::host_fn::host_fn!(wrap_crypto_generate_ecdh_p256 = crypto_generate_ecdh_p256(ctx) -> try TypedArray<'js, u8>);
+crate::js::host_fn::host_fn!(wrap_crypto_import_ecdh_p256 = crypto_import_ecdh_p256(ctx, data: TypedArray<'js, u8>) -> try TypedArray<'js, u8>);
+crate::js::host_fn::host_fn!(wrap_crypto_derive_ecdh_p256 = crypto_derive_ecdh_p256(ctx, private_key: TypedArray<'js, u8>, public_key: TypedArray<'js, u8>) -> try TypedArray<'js, u8>);
+crate::js::host_fn::host_fn!(wrap_crypto_hmac_sha256 = crypto_hmac_sha256(ctx, key: TypedArray<'js, u8>, data: TypedArray<'js, u8>) -> try TypedArray<'js, u8>);
+crate::js::host_fn::host_fn!(wrap_crypto_pbkdf2_sha256 = crypto_pbkdf2_sha256(ctx, password: TypedArray<'js, u8>, salt: TypedArray<'js, u8>, iterations: u32, length: u32) -> try TypedArray<'js, u8>);
 crate::js::host_fn::host_fn!(wrap_cookie_averse = cookie_averse(ctx, document: Value<'js>) -> bool);
 crate::js::host_fn::host_fn!(wrap_window_global = window_global(ctx, window: u64) -> try Option<Object<'js>>);
 crate::js::host_fn::host_fn!(wrap_window_document = window_document(ctx, window: u64) -> try Value<'js>);

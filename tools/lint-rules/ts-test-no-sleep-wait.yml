@@ -1,0 +1,31 @@
+id: ts-test-no-sleep-wait
+language: Ts
+severity: error
+message: Do not wait with setTimeout or Bun.sleep in a test; await the readiness signal the code under test exposes.
+note: A timer wait races the event loop and slows the suite. A Promise that wraps a timer is a sleep.
+files:
+  - packages/**/test/**/*.ts
+  - packages/**/test/**/*.mjs
+  - packages/**/*.test.ts
+  - packages/**/*.test.mjs
+  - apps/**/test/**/*.ts
+  - apps/**/test/**/*.mjs
+  - apps/**/*.test.ts
+  - apps/**/*.test.mjs
+ignores:
+  - packages/wasm/test/test-support.ts
+  - packages/wasm/test/live-wasm.test.ts
+  - packages/wasm/test/live-bidi-wasm.test.ts
+  - packages/sdk/test/live-wasm.test.ts
+metadata:
+  ignore-reasons:
+    packages/wasm/test/test-support.ts: "holds waitUntil, the only polling sleep"
+    packages/wasm/test/live-wasm.test.ts: "fake servers and page scripts stall on purpose, and the MCP pump loop must keep stepping the engine"
+    packages/wasm/test/live-bidi-wasm.test.ts: "the relay reap must escalate from SIGTERM to SIGKILL on a deadline, and a recording has to accumulate real frames"
+    packages/sdk/test/live-wasm.test.ts: "waits a turn for the event iterator subscription to establish"
+rule:
+  any:
+    - pattern: await new Promise(($RESOLVE) => setTimeout($RESOLVE, $$$))
+    - pattern: await new Promise(($RESOLVE) => { setTimeout($RESOLVE, $$$); })
+    - pattern: await new Promise(($RESOLVE) => setTimeout(() => $RESOLVE($$$), $$$))
+    - pattern: Bun.sleep($$$)

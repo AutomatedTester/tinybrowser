@@ -1,10 +1,14 @@
 mod history;
+mod paint;
 mod rendering;
+mod screencast;
 
 use self::history::FrameHistoryEntry;
+use self::screencast::Screencast;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Bound;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -36,8 +40,8 @@ use crate::protocol::{
 };
 use crate::storage::PendingStorageEvent;
 use crate::worker::{
-    CreatedWorker, SharedWorkerKey, SharedWorkerOptions, WorkerCommand, WorkerDirectory,
-    WorkerError, WorkerHandle, WorkerId, WorkerRequest,
+    CreatedWorker, InlineWorker, SharedWorkerKey, SharedWorkerOptions, WorkerCommand,
+    WorkerDirectory, WorkerError, WorkerHandle, WorkerHosting, WorkerId, WorkerRequest,
 };
 
 struct SharedRealm {
@@ -68,17 +72,19 @@ pub struct EngineGroup {
     registry: Rc<RefCell<RealmRegistry>>,
     pending_windows: Rc<RefCell<Vec<(u64, Engine)>>>,
     fonts: crate::Fonts,
+    worker_hosting: WorkerHosting,
 }
 
 impl EngineGroup {
     #[must_use]
-    pub fn new(fonts: &crate::Fonts) -> Self {
+    pub fn new(fonts: &crate::Fonts, worker_hosting: WorkerHosting) -> Self {
         Self {
             js_runtime: Rc::new(SharedJsRuntime::default()),
             documents: Rc::new(RefCell::new(DocumentStore::default())),
             registry: Rc::new(RefCell::new(RealmRegistry::default())),
             pending_windows: Rc::new(RefCell::new(Vec::new())),
             fonts: fonts.clone(),
+            worker_hosting,
         }
     }
 
@@ -122,12 +128,20 @@ pub struct Engine {
     worker_documents: HashMap<WorkerId, FrameId>,
     // https://w3c.github.io/webdriver-bidi/#event-script-realmCreated
     worker_event_frames: HashMap<WorkerId, FrameId>,
+    // https://w3c.github.io/ServiceWorker/#run-service-worker-algorithm
+    service_workers: HashMap<u64, WorkerId>,
     // https://w3c.github.io/webdriver-bidi/#command-script-evaluate
     pending_worker_scripts: BTreeMap<u64, PendingWorkerScript>,
     worker_script_results: Vec<(u64, Result<RemoteValue, TabError>)>,
     worker_waiters_settled: Vec<u64>,
+    // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model
+    inline_workers: BTreeMap<WorkerId, InlineWorker>,
+    // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — the next slice starts after the last worker stepped, so a worker that spends every slice cannot starve the others.
+    last_stepped_inline_worker: Option<WorkerId>,
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-captureScreenshot
     scene: crate::render::ScenePainter,
+    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-startScreencast
+    screencast: Option<Screencast>,
     // https://html.spec.whatwg.org/multipage/webappapis.html#rendering-opportunity
     last_rendering: Instant,
 }
@@ -166,7 +180,7 @@ impl Engine {
         identity: net::ValidIdentity,
         fonts: &crate::Fonts,
     ) -> Self {
-        let group = EngineGroup::new(fonts);
+        let group = EngineGroup::new(fonts, WorkerHosting::Threads);
         Self::in_group(&group, services, stop, wake, identity)
     }
 
@@ -183,7 +197,7 @@ impl Engine {
         let bindings: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
         let common = Arc::new(crate::js::SharedRuntime::new(
             services,
-            identity.clone(),
+            identity,
             wake,
             stop,
             group.fonts.font_context(),
@@ -191,12 +205,12 @@ impl Engine {
         let worker_dir = Arc::new(WorkerDirectory::new(
             Arc::clone(&common),
             group.js_runtime.time_zone(),
+            group.worker_hosting,
         ));
         let engine_id = group.registry.borrow_mut().allocate_engine();
         let runtime = FrameRuntime {
             common,
             engine_id,
-            identity: Rc::new(RefCell::new(identity)),
             emulation: Rc::new(RefCell::new(crate::protocol::Emulation::default())),
             js_runtime: group.js_runtime.handle(),
             documents: Rc::clone(&group.documents),
@@ -230,10 +244,14 @@ impl Engine {
             shared_workers: HashMap::new(),
             worker_documents: HashMap::new(),
             worker_event_frames: HashMap::new(),
+            service_workers: HashMap::new(),
             pending_worker_scripts: BTreeMap::new(),
             worker_script_results: Vec::new(),
             worker_waiters_settled: Vec::new(),
+            inline_workers: BTreeMap::new(),
+            last_stepped_inline_worker: None,
             scene: crate::render::ScenePainter::new(),
+            screencast: None,
             last_rendering,
         }
     }
@@ -263,7 +281,7 @@ impl Engine {
                 .shared()
                 .expect("a live opener keeps its JavaScript runtime");
             (
-                rt.identity.borrow().clone(),
+                rt.identity(),
                 Arc::clone(&rt.wake),
                 Arc::clone(&rt.stop),
                 js_runtime,
@@ -279,7 +297,7 @@ impl Engine {
         let bindings: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
         let common = Arc::new(crate::js::SharedRuntime::new(
             services,
-            identity.clone(),
+            identity,
             wake,
             stop,
             font_ctx.clone(),
@@ -287,12 +305,12 @@ impl Engine {
         let worker_dir = Arc::new(WorkerDirectory::new(
             Arc::clone(&common),
             js_runtime.time_zone(),
+            opener_world.borrow().runtime.worker_dir.hosting(),
         ));
         let engine_id = registry.borrow_mut().allocate_engine();
         let runtime = FrameRuntime {
             common,
             engine_id,
-            identity: Rc::new(RefCell::new(identity)),
             emulation: Rc::new(RefCell::new(crate::protocol::Emulation::default())),
             js_runtime,
             documents,
@@ -336,10 +354,14 @@ impl Engine {
             shared_workers: HashMap::new(),
             worker_documents: HashMap::new(),
             worker_event_frames: HashMap::new(),
+            service_workers: HashMap::new(),
             pending_worker_scripts: BTreeMap::new(),
             worker_script_results: Vec::new(),
             worker_waiters_settled: Vec::new(),
+            inline_workers: BTreeMap::new(),
+            last_stepped_inline_worker: None,
             scene: crate::render::ScenePainter::new(),
+            screencast: None,
             last_rendering,
         }
     }
@@ -403,10 +425,57 @@ impl Engine {
                 WorkerRequest::Stopped { worker } => {
                     self.record_worker_stopped(worker);
                 }
+                WorkerRequest::ServiceWorkerStopped { worker } => {
+                    if let Some(local) = self.service_workers.remove(&worker) {
+                        self.runtime.worker_dir.terminate(local);
+                    }
+                    self.runtime.services.service_worker_worker_stopped(worker);
+                }
             }
         }
         self.prune_shared_workers();
         applied
+    }
+
+    // https://html.spec.whatwg.org/multipage/workers.html#worker-processing-model
+    fn adopt_inline_workers(&mut self) -> bool {
+        let starts = self.runtime.worker_dir.take_inline_starts();
+        let adopted = !starts.is_empty();
+        for start in starts {
+            let worker = InlineWorker::new(&self.runtime.worker_dir, start);
+            self.inline_workers.insert(worker.id(), worker);
+        }
+        adopted
+    }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model
+    fn drain_inline_workers(&mut self, yield_deadline: Instant, script_deadline: Instant) -> bool {
+        let ids: Vec<WorkerId> = match self.last_stepped_inline_worker {
+            Some(last) => self
+                .inline_workers
+                .range((Bound::Excluded(last), Bound::Unbounded))
+                .chain(self.inline_workers.range(..=last))
+                .map(|(id, _)| *id)
+                .collect(),
+            None => self.inline_workers.keys().copied().collect(),
+        };
+        let mut ran = false;
+        for id in ids {
+            if Instant::now() >= yield_deadline {
+                ran = true;
+                break;
+            }
+            let Some(worker) = self.inline_workers.get_mut(&id) else {
+                continue;
+            };
+            self.last_stepped_inline_worker = Some(id);
+            if worker.step(script_deadline) {
+                ran = true;
+            }
+        }
+        self.inline_workers
+            .retain(|_, worker| !worker.is_finished());
+        ran
     }
 
     // https://html.spec.whatwg.org/multipage/workers.html#run-a-worker
@@ -912,6 +981,7 @@ impl Engine {
             let Some(size) = self.frame_container_size(parent, container) else {
                 continue;
             };
+            self.apply_frame_margins(parent, child, container);
             let parent_epoch = self
                 .frames
                 .get(&parent)
@@ -933,11 +1003,120 @@ impl Engine {
         }
     }
 
+    // https://drafts.csswg.org/css-viewport/#effective-zoom — the effective zoom of an element is the product of its computed zoom and all its flat tree ancestors' computed zoom.
+    fn frame_container_zoom(&self, parent: FrameId, container: crate::dom::tree::NodeId) -> f32 {
+        let Some(document) = self.frames.get(&parent) else {
+            return 1.0;
+        };
+        let world = document.world();
+        let world = world.borrow();
+        let Some(parsed) = world.document(container) else {
+            return 1.0;
+        };
+        parsed
+            .document
+            .base
+            .get_node(container.node)
+            .and_then(|node| {
+                node.primary_styles()
+                    .map(|styles| styles.effective_zoom.value())
+            })
+            .unwrap_or(1.0)
+    }
+
+    // https://html.spec.whatwg.org/multipage/rendering.html#the-page — the container frame element's marginwidth and marginheight supply the body's margins when the body has no margin attribute of its own.
+    fn apply_frame_margins(
+        &mut self,
+        parent: FrameId,
+        child: FrameId,
+        container: crate::dom::tree::NodeId,
+    ) {
+        let (width, height) = {
+            let Some(document) = self.frames.get(&parent) else {
+                return;
+            };
+            let world = document.world();
+            let world = world.borrow();
+            let Some(parsed) = world.document(container) else {
+                return;
+            };
+            let Some(node) = parsed.document.base.get_node(container.node) else {
+                return;
+            };
+            (
+                node.attr(markup5ever::LocalName::from("marginwidth"))
+                    .map(str::to_owned),
+                node.attr(markup5ever::LocalName::from("marginheight"))
+                    .map(str::to_owned),
+            )
+        };
+        if width.is_none() && height.is_none() {
+            return;
+        }
+        let Some(document) = self.frames.get_mut(&child) else {
+            return;
+        };
+        let world = document.world();
+        let world = world.borrow();
+        let Some(mut parsed) = world.main_document_mut() else {
+            return;
+        };
+        let base = &mut parsed.document.base;
+        let Some(body) = base
+            .try_root_element()
+            .and_then(|html| {
+                html.children
+                    .iter()
+                    .filter_map(|id| base.get_node(*id))
+                    .find(|node| {
+                        node.data
+                            .is_element_with_tag_name(&markup5ever::local_name!("body"))
+                    })
+            })
+            .map(|body| body.id)
+        else {
+            return;
+        };
+        let has = |name: &str| {
+            base.get_node(body)
+                .is_some_and(|node| node.attr(markup5ever::LocalName::from(name)).is_some())
+        };
+        let set_width = width.is_some() && !has("marginwidth") && !has("leftmargin");
+        let set_height = height.is_some() && !has("marginheight") && !has("topmargin");
+        if !set_width && !set_height {
+            return;
+        }
+        let mut mutator = base.mutate();
+        if let (true, Some(value)) = (set_width, width) {
+            mutator.set_attribute(
+                body,
+                markup5ever::QualName::new(
+                    None,
+                    markup5ever::ns!(),
+                    markup5ever::LocalName::from("marginwidth"),
+                ),
+                &value,
+            );
+        }
+        if let (true, Some(value)) = (set_height, height) {
+            mutator.set_attribute(
+                body,
+                markup5ever::QualName::new(
+                    None,
+                    markup5ever::ns!(),
+                    markup5ever::LocalName::from("marginheight"),
+                ),
+                &value,
+            );
+        }
+    }
+
     fn frame_container_size(
         &mut self,
         parent: FrameId,
         container: crate::dom::tree::NodeId,
     ) -> Option<(u32, u32)> {
+        let zoom = self.frame_container_zoom(parent, container);
         let document = self.frames.get(&parent)?;
         let world = document.world();
         let world = world.borrow();
@@ -948,16 +1127,19 @@ impl Engine {
         );
         let node = parsed.document.base.get_node(container.node)?;
         let layout = node.final_layout();
-        let width = layout.size.width
+        // https://drafts.csswg.org/css-viewport/#effective-zoom — the child viewport takes the content box's unscaled CSS length, so the layout size is divided by the effective zoom.
+        let width = (layout.size.width
             - layout.border.left
             - layout.border.right
             - layout.padding.left
-            - layout.padding.right;
-        let height = layout.size.height
+            - layout.padding.right)
+            / zoom;
+        let height = (layout.size.height
             - layout.border.top
             - layout.border.bottom
             - layout.padding.top
-            - layout.padding.bottom;
+            - layout.padding.bottom)
+            / zoom;
         #[expect(
             clippy::cast_sign_loss,
             clippy::cast_possible_truncation,
@@ -1316,6 +1498,20 @@ impl Engine {
         result
     }
 
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — the browser knows the extension worker id, and the engine maps it to the local worker it spawned
+    pub fn start_service_worker_execute(
+        &mut self,
+        id: u64,
+        worker: u64,
+        source: crate::ScriptSource<&str>,
+        timeout: Option<Duration>,
+    ) -> Result<(), TabError> {
+        let Some(local) = self.service_workers.get(&worker).copied() else {
+            return Err(TabError::UnknownFrame { frame: worker });
+        };
+        self.start_worker_execute(id, FrameId::worker(local.get()), source, timeout)
+    }
+
     // https://w3c.github.io/webdriver-bidi/#command-script-evaluate
     pub fn start_worker_execute(
         &mut self,
@@ -1371,7 +1567,7 @@ impl Engine {
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setUserAgentOverride
     pub fn set_identity(&mut self, identity: net::ValidIdentity) {
-        *self.runtime.identity.borrow_mut() = identity;
+        self.runtime.set_identity(identity);
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setTimezoneOverride
@@ -1448,6 +1644,22 @@ impl Engine {
         }
     }
 
+    pub fn insert_content_css(
+        &mut self,
+        frame: FrameId,
+        id: u64,
+        css: &str,
+        origin: ::extensions::StyleOrigin,
+    ) -> Result<(), TabError> {
+        self.frame_mut(frame)?.insert_content_css(id, css, origin);
+        Ok(())
+    }
+
+    pub fn remove_content_css(&mut self, frame: FrameId, id: u64) -> Result<(), TabError> {
+        self.frame_mut(frame)?.remove_content_css(id);
+        Ok(())
+    }
+
     pub fn content_size(&mut self, frame: FrameId) -> Result<(f32, f32), TabError> {
         Ok(self.frame_mut(frame)?.content_size())
     }
@@ -1482,6 +1694,11 @@ impl Engine {
         let now = self.runtime.now();
         let epoch = self.runtime.animation_epoch;
         self.frames.values().any(Document::has_ready_work)
+            || self.runtime.worker_dir.has_pending_inline()
+            || self
+                .inline_workers
+                .values()
+                .any(|worker| worker.has_ready_work(now))
             || self.runtime.worker_dir.with_workers(|workers| {
                 workers
                     .values()
@@ -1548,6 +1765,14 @@ impl Engine {
         // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-captureScreenshot
         // https://html.spec.whatwg.org/multipage/webappapis.html#rendering-opportunity — a requested paint is a rendering opportunity, so it consumes one rendering update and then paints what that update produced.
         self.update_rendering();
+        self.paint_frame(frame, request)
+    }
+
+    pub(crate) fn paint_frame(
+        &mut self,
+        frame: FrameId,
+        request: &crate::ScreenshotRequest,
+    ) -> Result<crate::RgbaImage, TabError> {
         let (css_width, css_height) =
             capture_sides(request.viewport_width, request.viewport_height)?;
         let document = self
@@ -1557,6 +1782,8 @@ impl Engine {
         let viewport = Viewport::new(css_width, css_height, document.viewport.device_scale_factor);
         let previous = document.viewport;
         let (width, height) = viewport.physical_size();
+        let sub_document_scenes =
+            self.sub_document_scenes(frame, viewport.device_scale_factor.get());
         let world = document.world();
         let (image, passes) = {
             let world = world.borrow();
@@ -1577,12 +1804,14 @@ impl Engine {
                 &mut parsed.document.base,
                 world.runtime.animation_seconds(),
             );
-            let painted = self.scene.paint(
+            let provider = sub_document_scenes.provider(frame);
+            let painted = self.scene.paint_with_sub_documents(
                 &mut parsed.document.base,
                 width,
                 height,
                 viewport.device_scale_factor.get(),
                 request.omit_background,
+                Some(&provider),
             );
             if resized {
                 parsed
@@ -1674,8 +1903,13 @@ impl Engine {
             ) {
                 return Err(TabError::UnknownFrame { frame: frame.get() });
             }
+            let worker = self
+                .service_workers
+                .get(&raw)
+                .copied()
+                .unwrap_or_else(|| WorkerId::new(raw));
             if !self.runtime.worker_dir.send(
-                WorkerId::new(raw),
+                worker,
                 WorkerCommand::AddJsWaiter {
                     id,
                     source: source.clone(),
@@ -1695,9 +1929,14 @@ impl Engine {
             .find(|waiter| waiter.id == id)
             .map(|waiter| waiter.frame);
         if let Some(raw) = frame.and_then(FrameId::as_worker) {
+            let worker = self
+                .service_workers
+                .get(&raw)
+                .copied()
+                .unwrap_or_else(|| WorkerId::new(raw));
             self.runtime
                 .worker_dir
-                .send(WorkerId::new(raw), WorkerCommand::CancelJsWaiter { id });
+                .send(worker, WorkerCommand::CancelJsWaiter { id });
         }
         self.js_waiters.retain(|waiter| waiter.id != id);
     }
@@ -1782,7 +2021,7 @@ impl Engine {
             if self.update_rendering_if_due() {
                 ran = true;
             }
-            let mut workers_ran = false;
+            let mut workers_ran = self.drain_inline_workers(yield_deadline, script_deadline);
             self.runtime.worker_dir.with_workers(|workers| {
                 for worker in workers.values_mut() {
                     if std::time::Instant::now() >= yield_deadline {
@@ -1916,6 +2155,118 @@ impl Engine {
         Ok(())
     }
 
+    // https://w3c.github.io/ServiceWorker/#extendableevent-interface
+    pub fn receive_service_worker(
+        &mut self,
+        event: service_workers::ServiceWorkerEvent,
+        frame: Option<FrameId>,
+    ) {
+        use service_workers::ServiceWorkerEvent;
+        match event {
+            ServiceWorkerEvent::Start {
+                worker,
+                script_url,
+                scope,
+                worker_type,
+            } => self.start_service_worker(worker, &script_url, &scope, worker_type),
+            ServiceWorkerEvent::Install { worker, .. }
+            | ServiceWorkerEvent::Activate { worker, .. }
+            | ServiceWorkerEvent::Message { worker, .. } => {
+                if let Some(local) = self.service_workers.get(&worker) {
+                    self.runtime.worker_dir.send(
+                        *local,
+                        crate::worker::WorkerCommand::ServiceWorkerEvent(Box::new(event.clone())),
+                    );
+                }
+            }
+            ServiceWorkerEvent::Terminate { worker } => {
+                if let Some(local) = self.service_workers.remove(&worker) {
+                    self.runtime.worker_dir.terminate(local);
+                }
+            }
+            ServiceWorkerEvent::Changed { .. }
+            | ServiceWorkerEvent::Resolved { .. }
+            | ServiceWorkerEvent::Rejected { .. }
+            | ServiceWorkerEvent::Unregistered { .. }
+            | ServiceWorkerEvent::Gone { .. } => {
+                self.queue_service_worker_notice(&event);
+            }
+            ServiceWorkerEvent::ClientMessage { .. } => {
+                self.queue_service_worker_notice_to(&event, frame);
+            }
+        }
+    }
+
+    // https://w3c.github.io/ServiceWorker/#run-service-worker-algorithm — the browser starts a worker with no document, so the script URL alone builds its global.
+    fn start_service_worker(
+        &mut self,
+        worker: u64,
+        script_url: &str,
+        scope: &str,
+        worker_type: service_workers::WorkerType,
+    ) {
+        if self.service_workers.contains_key(&worker) {
+            return;
+        }
+        let Ok(url) = Url::parse(script_url) else {
+            self.runtime
+                .services
+                .service_worker_script_loaded(worker, false);
+            return;
+        };
+        let id = self.runtime.next_worker_id();
+        let created = crate::worker::CreatedWorker::service_worker(
+            id,
+            worker,
+            &url,
+            scope.to_owned(),
+            worker_type == service_workers::WorkerType::Module,
+        );
+        self.service_workers.insert(worker, id);
+        self.runtime.worker_dir.spawn_worker(created);
+    }
+
+    fn queue_service_worker_notice(&mut self, event: &service_workers::ServiceWorkerEvent) {
+        let Ok(json) = serde_json::to_string(event) else {
+            return;
+        };
+        let scope = match event {
+            service_workers::ServiceWorkerEvent::Changed { registration }
+            | service_workers::ServiceWorkerEvent::Resolved { registration, .. } => {
+                Some(registration.scope.as_str())
+            }
+            service_workers::ServiceWorkerEvent::Gone { scope } => Some(scope.as_str()),
+            _ => None,
+        };
+        let origin = scope
+            .and_then(|scope| Url::parse(scope).ok())
+            .map(|url| url.origin());
+        for document in self.frames.values_mut() {
+            if let Some(origin) = &origin
+                && document.world().borrow().doc().origin != *origin
+            {
+                continue;
+            }
+            document.push_service_worker_notice(json.clone());
+        }
+    }
+
+    fn queue_service_worker_notice_to(
+        &mut self,
+        event: &service_workers::ServiceWorkerEvent,
+        frame: Option<FrameId>,
+    ) {
+        let Ok(json) = serde_json::to_string(event) else {
+            return;
+        };
+        let frame = frame
+            .filter(|frame| self.frames.contains_key(frame))
+            .unwrap_or(FrameId::MAIN);
+        if let Some(document) = self.frames.get_mut(&frame) {
+            document.push_service_worker_notice(json);
+        }
+    }
+
     // https://html.spec.whatwg.org/multipage/web-messaging.html#broadcasting-to-other-browsing-contexts
     pub fn receive_broadcast_message(
         &mut self,
@@ -1996,6 +2347,54 @@ impl Engine {
         self.runtime.pending_storage.borrow_mut().push(event);
     }
 
+    // https://websockets.spec.whatwg.org/#feedback-from-the-protocol
+    pub fn receive_websocket_event(
+        &mut self,
+        target: crate::protocol::WebSocketTarget,
+        id: crate::protocol::WebSocketId,
+        event: crate::protocol::WebSocketEvent,
+    ) {
+        match target {
+            crate::protocol::WebSocketTarget::Document { frame, .. } => {
+                if let Some(document) = self.frames.get_mut(&frame) {
+                    document.push_websocket_event(target, id, event);
+                }
+            }
+            crate::protocol::WebSocketTarget::Worker { worker } => {
+                self.runtime.worker_dir.with_workers(|workers| {
+                    if let Some(worker) = workers.get_mut(&WorkerId::new(worker)) {
+                        worker.queue_websocket_event(id, event);
+                    }
+                });
+            }
+        }
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api — the browser owns extension state and pushes typed events back to every context of the extension, per extension. A worker reports the event when its event loop dispatches it, so a queued task keeps the worker alive meanwhile.
+    pub fn receive_extension_event(
+        &mut self,
+        extension: &::extensions::ExtensionId,
+        frame: Option<FrameId>,
+        event: &crate::ExtensionApiEvent,
+    ) {
+        // https://developer.chrome.com/docs/extensions/reference/api/tabs#method-sendMessage — a message addressed to one frame reaches only that frame's document.
+        for (id, document) in &mut self.frames {
+            if frame.is_some_and(|frame| frame != *id) {
+                continue;
+            }
+            document.push_extension_event(*extension, event.clone());
+        }
+        // https://developer.chrome.com/docs/extensions/reference/api — a service worker assignment hosts only its own worker, so the typed event reaches that global alone.
+        let workers: Vec<crate::worker::WorkerId> =
+            self.service_workers.values().copied().collect();
+        for local in workers {
+            let _sent = self.runtime.worker_dir.send(
+                local,
+                crate::worker::WorkerCommand::ExtensionEvent(Box::new(event.clone())),
+            );
+        }
+    }
+
     fn drain_storage_events(&mut self) {
         let pending: Vec<PendingStorageEvent> =
             std::mem::take(&mut *self.runtime.pending_storage.borrow_mut());
@@ -2034,6 +2433,7 @@ impl Engine {
     #[must_use]
     fn next_task_deadline(&self) -> Option<Instant> {
         let epoch = self.runtime.animation_epoch;
+        let now = self.runtime.now();
         self.frames
             .values()
             .filter_map(Document::next_deadline)
@@ -2043,6 +2443,12 @@ impl Engine {
                     .filter_map(|worker| worker.next_deadline(epoch))
                     .min()
             }))
+            .chain(
+                self.inline_workers
+                    .values()
+                    .filter_map(InlineWorker::next_deadline),
+            )
+            .chain(self.runtime.worker_dir.has_pending_inline().then_some(now))
             .chain(
                 self.pending_worker_scripts
                     .values()
@@ -2055,6 +2461,7 @@ impl Engine {
         let mut applied = false;
         loop {
             let workers = self.adopt_worker_requests();
+            let inline = self.adopt_inline_workers();
             let adopted = self.adopt_pending_frames();
             self.sync_child_frame_viewports();
             let removed = self.runtime.shared.lock().take_removed_frames();
@@ -2081,6 +2488,7 @@ impl Engine {
             } = self.take_pending_work();
             let deliveries = self.runtime.shared.lock().take_deliveries();
             let had_work = workers
+                || inline
                 || adopted
                 || ran_scripts
                 || !removed_containers.is_empty()
@@ -2119,6 +2527,7 @@ impl Engine {
                 continue;
             };
             work.ran_scripts |= document.run_deferred_scripts();
+            work.ran_scripts |= document.resume_parser_awaiting_realm();
             work.removed_containers
                 .extend(document.take_removed_containers());
             work.navigations.extend(
@@ -2458,7 +2867,10 @@ impl Engine {
         if self.runtime.shared.lock().tree.parent(child).is_none() {
             return false;
         }
-        if !matches!(url.scheme(), "http" | "https" | "data" | "blob") {
+        if !matches!(
+            url.scheme(),
+            "http" | "https" | "data" | "blob" | web_origin::EXTENSION_SCHEME
+        ) {
             return false;
         }
         let Some(document) = self.frames.get(&child) else {
@@ -2567,15 +2979,7 @@ impl Engine {
         {
             return false;
         }
-        let frame_gate = (check_frame_src && matches!(url.scheme(), "http" | "https"))
-            .then(|| {
-                embedder.and_then(|embedder| {
-                    self.frames
-                        .get(&embedder)
-                        .map(|document| document.redirect_gate(crate::csp::Destination::Frame))
-                })
-            })
-            .flatten();
+        let frame_gate = self.frame_redirect_gate(check_frame_src, url, embedder);
         match url.scheme() {
             "about" => {
                 self.install_sandbox(child, navigation);
@@ -2590,7 +2994,7 @@ impl Engine {
                 self.install_sandbox(child, navigation);
                 self.load_blob_frame(child, initiator, url, navigation);
             }
-            "http" | "https" => {
+            "http" | "https" | web_origin::EXTENSION_SCHEME => {
                 // https://github.com/privacycg/CHIPS#computing-the-cookie-partition-key
                 let top_level_navigation = {
                     let shared = self.runtime.shared.lock();
@@ -2605,7 +3009,7 @@ impl Engine {
                 let origin = self
                     .frames
                     .get(&initiator)
-                    .map_or_else(|| url.origin(), Document::dial_initiator);
+                    .map_or_else(|| web_origin::from_url(url), Document::dial_initiator);
                 // https://w3c.github.io/webappsec-referrer-policy/#determine-requests-referrer
                 let (referrer, referrer_policy) = self.navigation_referrer(initiator, navigation);
                 // https://w3c.github.io/webappsec-csp/#frame-ancestors-navigation-response
@@ -2665,6 +3069,27 @@ impl Engine {
         true
     }
 
+    fn frame_redirect_gate(
+        &self,
+        check_frame_src: bool,
+        url: &Url,
+        embedder: Option<FrameId>,
+    ) -> Option<crate::RedirectGate> {
+        if !check_frame_src
+            || !matches!(
+                url.scheme(),
+                "http" | "https" | web_origin::EXTENSION_SCHEME
+            )
+        {
+            return None;
+        }
+        Some(
+            self.frames
+                .get(&embedder?)?
+                .redirect_gate(crate::csp::Destination::Frame),
+        )
+    }
+
     fn delegate_cross_site_navigation(
         &self,
         child: FrameId,
@@ -2675,12 +3100,11 @@ impl Engine {
         if navigation.method != net::Method::GET || !navigation.body.is_empty() {
             return false;
         }
-        if self
-            .frames
-            .get(&child)
-            .and_then(|document| net::site(document.url()))
-            == net::site(url)
-        {
+        let same_site = match self.frames.get(&child) {
+            Some(document) => same_site(document.url(), url),
+            None => net::site(url).is_none(),
+        };
+        if same_site {
             return false;
         }
         let (_, referrer_policy) = self.navigation_referrer(initiator, navigation);
@@ -2834,7 +3258,7 @@ impl Engine {
         let loaded = self.frames.get(&parent).and_then(|document| {
             let key = key.as_str();
             Some((
-                document.object_url_contents(key)?,
+                document.object_url_bytes(key)?,
                 document.object_url_type(key),
                 document.object_url_origin(key)?,
             ))
@@ -2852,7 +3276,7 @@ impl Engine {
                 Some(policy),
             );
             document.set_document_referrer(referrer);
-            document.install_frame_response(&head, contents.as_bytes(), Some(origin));
+            document.install_frame_response(&head, &contents, Some(origin));
         }
     }
 
@@ -3158,7 +3582,9 @@ impl Engine {
     }
 
     pub fn shutdown(&mut self) {
+        self.screencast = None;
         self.runtime.worker_dir.terminate_all();
+        self.inline_workers.clear();
         self.shared_workers.clear();
         self.forget_window_registration();
         for document in self.frames.values_mut() {
@@ -3167,7 +3593,9 @@ impl Engine {
     }
 
     pub fn release(&mut self) {
+        self.screencast = None;
         self.runtime.worker_dir.terminate_all();
+        self.inline_workers.clear();
         self.shared_workers.clear();
         self.forget_window_registration();
         for document in self.frames.values_mut() {
@@ -3200,6 +3628,16 @@ pub fn decode_data_url_bounded(raw: &str) -> Option<(String, Vec<u8>)> {
         return None;
     }
     Some((content_type, body))
+}
+
+// https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks
+fn same_site(left: &Url, right: &Url) -> bool {
+    if left.scheme() == web_origin::EXTENSION_SCHEME
+        || right.scheme() == web_origin::EXTENSION_SCHEME
+    {
+        return web_origin::from_url(left) == web_origin::from_url(right);
+    }
+    net::site(left) == net::site(right)
 }
 
 fn percent_decode(source: &str) -> String {
@@ -3280,6 +3718,7 @@ fn nanos_until(now: Instant, deadline: Instant) -> u64 {
 impl Drop for Engine {
     fn drop(&mut self) {
         self.runtime.worker_dir.terminate_all();
+        self.inline_workers.clear();
         self.shared_workers.clear();
         self.forget_window_registration();
         self.frames.clear();
@@ -3353,6 +3792,21 @@ mod navigator_tests {
         assert_eq!(evaluate("navigator.productSub"), "20100101");
         assert_eq!(evaluate("navigator.oscpu"), "ProbeOS 1.0");
         assert_eq!(evaluate("navigator.taintEnabled()"), "false");
+        drop(evaluate);
+
+        // https://html.spec.whatwg.org/multipage/system-state.html#dom-navigator-useragent
+        let live = net::ValidIdentity::try_from(net::Identity {
+            user_agent: net::UserAgent::parse("live/2").expect("user agent"),
+            navigator_platform: "LiveOS 2.0".to_owned(),
+            ..net::Identity::default()
+        })
+        .expect("identity");
+        engine.set_identity(live);
+        let mut evaluate = |source: &str| engine.eval_in(FrameId::MAIN, source).expect("evaluate");
+        assert_eq!(evaluate("navigator.userAgent"), "live/2");
+        assert_eq!(evaluate("navigator.appVersion"), "live/2");
+        assert_eq!(evaluate("navigator.platform"), "LiveOS 2.0");
+        assert_eq!(evaluate("navigator.oscpu"), "LiveOS 2.0");
     }
 }
 
@@ -3742,9 +4196,10 @@ mod data_url_tests {
 
 #[cfg(test)]
 mod messaging_tests {
-    use super::{Engine, FrameId, Mount, ResponseHead};
-    use crate::test_services::{ManualClock, NullServices};
+    use super::{Engine, EngineGroup, FrameId, Mount, ResponseHead};
+    use crate::test_services::{HeldScripts, ManualClock, NullServices, ServiceWorkerHostEvent};
     use std::sync::Arc;
+    use test_support::wait_until;
     use url::Url;
 
     fn engine() -> Engine {
@@ -3755,6 +4210,169 @@ mod messaging_tests {
             net::ValidIdentity::default(),
             &crate::Fonts::system(),
         )
+    }
+
+    // https://html.spec.whatwg.org/multipage/workers.html#worker-processing-model
+    fn cooperative_engine() -> Engine {
+        cooperative_engine_with(Arc::new(NullServices::default()))
+    }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model
+    fn cooperative_engine_with(services: Arc<dyn crate::BrowserServices>) -> Engine {
+        let group = EngineGroup::new(&crate::Fonts::system(), crate::WorkerHosting::Cooperative);
+        Engine::in_group(
+            &group,
+            services,
+            Arc::new(crate::js::Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+        )
+    }
+
+    // https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-width — an image with no layout box reports its intrinsic size instead of zero.
+    #[test]
+    fn a_detached_image_reports_its_intrinsic_size() {
+        let mut engine = engine();
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &mount("https://example.test/", "<!doctype html><title>img</title>"),
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        evaluate(
+            &mut engine,
+            "window.img = new Image();\
+             window.img.src = 'data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIxMCIgaGVpZ2h0PSIxMiI+PC9zdmc+';",
+        );
+        drain_until(&mut engine, |engine| {
+            engine
+                .eval_in(FrameId::MAIN, "String(window.img.naturalWidth)")
+                .is_ok_and(|width| width == "10")
+        });
+        assert_eq!(
+            engine
+                .eval_in(
+                    FrameId::MAIN,
+                    "String(window.img.width) + 'x' + window.img.height"
+                )
+                .expect("intrinsic size"),
+            "10x12"
+        );
+    }
+
+    // https://webidl.spec.whatwg.org/#legacy-platform-object-ownpropertykeys — listing a form's own keys looks each supported name up again, and that lookup records a past name while the key list is being built.
+    #[test]
+    fn form_own_keys_with_a_named_control_lists_its_name() {
+        let mut engine = engine();
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &mount(
+                    "https://example.test/",
+                    "<!doctype html><form id=f><input name=q><input name=r></form>",
+                ),
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        assert_eq!(
+            evaluate(
+                &mut engine,
+                "Object.getOwnPropertyNames(document.getElementById('f')).join(',')"
+            ),
+            "0,1,q,r"
+        );
+        assert_eq!(
+            evaluate(
+                &mut engine,
+                "Reflect.ownKeys(document.getElementById('f')).length"
+            ),
+            "4"
+        );
+    }
+
+    // https://w3c.github.io/FileAPI/#blob-url-resolve — fetch and XMLHttpRequest read a blob URL's bytes unchanged, including bytes that are not UTF-8.
+    #[test]
+    fn fetch_and_xhr_read_a_binary_blob_url_unchanged() {
+        let mut engine = engine();
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &mount(
+                    "https://example.test/",
+                    "<!doctype html><title>blob</title>",
+                ),
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        evaluate(
+            &mut engine,
+            "(() => {\
+               const url = URL.createObjectURL(new Blob([new Uint8Array([0, 255, 128, 1, 254])]));\
+               const list = (buffer) => Array.from(new Uint8Array(buffer)).join(',');\
+               window.fetched = null;\
+               window.requested = null;\
+               fetch(url).then((response) => response.arrayBuffer())\
+                 .then((buffer) => { window.fetched = list(buffer); });\
+               const xhr = new XMLHttpRequest();\
+               xhr.open('GET', url);\
+               xhr.responseType = 'arraybuffer';\
+               xhr.onload = () => { window.requested = list(xhr.response); };\
+               xhr.send();\
+               const sync = new XMLHttpRequest();\
+               sync.open('GET', URL.createObjectURL(new Blob(['h\u{e9}llo \u{2713}'])), false);\
+               sync.send();\
+               window.synced = sync.responseText;\
+             })()",
+        );
+        drain_until(&mut engine, |engine| {
+            engine
+                .eval_in(
+                    FrameId::MAIN,
+                    "String(window.fetched !== null && window.requested !== null)",
+                )
+                .is_ok_and(|done| done == "true")
+        });
+        assert_eq!(evaluate(&mut engine, "window.fetched"), "0,255,128,1,254");
+        assert_eq!(evaluate(&mut engine, "window.requested"), "0,255,128,1,254");
+        assert_eq!(
+            evaluate(&mut engine, "window.synced"),
+            "h\u{e9}llo \u{2713}"
+        );
+    }
+
+    fn cooperative_page(engine: &mut Engine) {
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &mount(
+                    "https://example.test/",
+                    "<!doctype html><title>cooperative</title>",
+                ),
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+    }
+
+    fn drain_until(engine: &mut Engine, mut done: impl FnMut(&mut Engine) -> bool) {
+        wait_until(
+            "the cooperative worker to make progress",
+            std::time::Duration::from_secs(10),
+            || {
+                let _ready = engine.drain_ready();
+                done(engine).then_some(())
+            },
+        );
+    }
+
+    fn evaluate(engine: &mut Engine, source: &str) -> String {
+        engine.eval_in(FrameId::MAIN, source).expect("evaluate")
+    }
+
+    fn data_url(source: &str) -> String {
+        let encoded =
+            percent_encoding::utf8_percent_encode(source, percent_encoding::NON_ALPHANUMERIC);
+        format!("data:text/javascript,{encoded}")
     }
 
     fn clocked_engine() -> (Engine, Arc<ManualClock>) {
@@ -4036,16 +4654,17 @@ mod messaging_tests {
                 ",
             )
             .expect("start");
-        for _ in 0..40 {
-            std::thread::sleep(std::time::Duration::from_millis(2));
-            let _ready = engine.drain_ready();
-            let done = engine
-                .eval_in(FrameId::MAIN, "window.__idb !== null")
-                .expect("probe");
-            if done == "true" {
-                break;
-            }
-        }
+        wait_until(
+            "the IndexedDB script to set window.__idb",
+            std::time::Duration::from_secs(10),
+            || {
+                let _ready = engine.drain_ready();
+                let done = engine
+                    .eval_in(FrameId::MAIN, "window.__idb !== null")
+                    .expect("probe");
+                (done == "true").then_some(())
+            },
+        );
         assert_eq!(
             engine
                 .eval_in(FrameId::MAIN, "String(window.__idb)")
@@ -4139,16 +4758,17 @@ mod messaging_tests {
                 ",
             )
             .expect("start");
-        for _ in 0..40 {
-            std::thread::sleep(std::time::Duration::from_millis(2));
-            let _ready = engine.drain_ready();
-            let done = engine
-                .eval_in(FrameId::MAIN, "window.__guards !== null")
-                .expect("probe");
-            if done == "true" {
-                break;
-            }
-        }
+        wait_until(
+            "the IndexedDB guard script to set window.__guards",
+            std::time::Duration::from_secs(10),
+            || {
+                let _ready = engine.drain_ready();
+                let done = engine
+                    .eval_in(FrameId::MAIN, "window.__guards !== null")
+                    .expect("probe");
+                (done == "true").then_some(())
+            },
+        );
         assert_eq!(
             engine
                 .eval_in(FrameId::MAIN, "String(window.__guards)")
@@ -4945,26 +5565,24 @@ mod messaging_tests {
     }
 
     fn next_worker_event(engine: &mut Engine) -> (FrameId, crate::protocol::BrowserEvent) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        loop {
-            let _ready = engine.drain_ready();
-            let found = engine
-                .take_browser_events()
-                .expect("events")
-                .into_iter()
-                .find(|(_, event)| {
-                    matches!(
-                        event,
-                        crate::protocol::BrowserEvent::WorkerStarted(_)
-                            | crate::protocol::BrowserEvent::WorkerStopped { .. }
-                    )
-                });
-            if let Some(event) = found {
-                return event;
-            }
-            assert!(std::time::Instant::now() < deadline, "no worker event");
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+        wait_until(
+            "a worker browser event",
+            std::time::Duration::from_secs(10),
+            || {
+                let _ready = engine.drain_ready();
+                engine
+                    .take_browser_events()
+                    .expect("events")
+                    .into_iter()
+                    .find(|(_, event)| {
+                        matches!(
+                            event,
+                            crate::protocol::BrowserEvent::WorkerStarted(_)
+                                | crate::protocol::BrowserEvent::WorkerStopped { .. }
+                        )
+                    })
+            },
+        )
     }
 
     fn start_worker_script(
@@ -4980,23 +5598,18 @@ mod messaging_tests {
             crate::ScriptSource::Browser(source),
             None,
         )?;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        loop {
-            let _ready = engine.drain_ready();
-            if let Some((_, result)) = engine
-                .take_worker_script_results()
-                .into_iter()
-                .find(|(reply, _)| *reply == id)
-            {
-                return result;
-            }
-            if std::time::Instant::now() >= deadline {
-                return Err(crate::TabError::Script(
-                    crate::protocol::ScriptFailure::Interrupted,
-                ));
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
+        let (_, result) = wait_until(
+            "the worker script result",
+            std::time::Duration::from_secs(10),
+            || {
+                let _ready = engine.drain_ready();
+                engine
+                    .take_worker_script_results()
+                    .into_iter()
+                    .find(|(reply, _)| *reply == id)
+            },
+        );
+        result
     }
 
     fn worker_events_for(
@@ -5097,6 +5710,60 @@ mod messaging_tests {
         );
     }
 
+    // https://html.spec.whatwg.org/multipage/workers.html#workernavigator
+    // https://html.spec.whatwg.org/multipage/system-state.html#dom-navigator-useragent
+    #[test]
+    fn a_worker_reads_the_live_user_agent() {
+        let mut engine = engine();
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &mount("https://example.test/", "<!doctype html><body>"),
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        let _events = engine.take_browser_events();
+        engine
+            .eval_in(
+                FrameId::MAIN,
+                "window.w = new Worker(URL.createObjectURL(new Blob(['self.ready = true'])))",
+            )
+            .expect("spawn");
+        let (
+            _,
+            crate::protocol::BrowserEvent::WorkerStarted(crate::protocol::WorkerStart {
+                worker,
+                ..
+            }),
+        ) = next_worker_event(&mut engine)
+        else {
+            panic!("the first worker event is its start");
+        };
+        let default = net::ValidIdentity::default()
+            .user_agent()
+            .as_str()
+            .to_owned();
+        assert_eq!(
+            start_worker_script(&mut engine, worker, "navigator.userAgent").expect("user agent"),
+            crate::RemoteValue::String(default)
+        );
+
+        let identity = net::ValidIdentity::try_from(net::IdentitySpec::Custom(
+            net::UserAgent::parse("worker-live/1.0").expect("user agent"),
+        ))
+        .expect("identity");
+        engine.set_identity(identity);
+        assert_eq!(
+            start_worker_script(&mut engine, worker, "navigator.userAgent").expect("user agent"),
+            crate::RemoteValue::String("worker-live/1.0".to_owned()),
+            "a worker reads the identity the engine holds now"
+        );
+
+        engine
+            .eval_in(FrameId::MAIN, "w.terminate()")
+            .expect("terminate");
+    }
+
     // https://w3c.github.io/webdriver-bidi/#command-script-evaluate
     #[test]
     fn a_worker_promise_settles_without_blocking_the_main_thread() {
@@ -5146,18 +5813,14 @@ mod messaging_tests {
             "2",
             "the renderer main thread keeps running while the worker awaits its timer"
         );
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        loop {
-            let _ready = engine.drain_ready();
-            if engine.settle_js_waiters().contains(&1) {
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the worker promise never settled"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
+        wait_until(
+            "the worker promise to settle",
+            std::time::Duration::from_secs(10),
+            || {
+                let _ready = engine.drain_ready();
+                engine.settle_js_waiters().contains(&1).then_some(())
+            },
+        );
         assert_eq!(
             start_worker_script(&mut engine, worker, "self.answer").expect("worker script"),
             crate::RemoteValue::Number(42.0),
@@ -5203,18 +5866,14 @@ mod messaging_tests {
         engine
             .eval_in(FrameId::MAIN, "w.terminate()")
             .expect("terminate");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        loop {
-            let _ready = engine.drain_ready();
-            if engine.settle_js_waiters().contains(&7) {
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "a terminated worker left its waiter hanging"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
+        wait_until(
+            "a terminated worker to settle its waiter",
+            std::time::Duration::from_secs(10),
+            || {
+                let _ready = engine.drain_ready();
+                engine.settle_js_waiters().contains(&7).then_some(())
+            },
+        );
         assert!(
             start_worker_script(&mut engine, worker, "1").is_err(),
             "a stopped worker runs no script"
@@ -5899,6 +6558,38 @@ mod messaging_tests {
         assert!(leaked.is_empty(), "released worlds still alive: {leaked:?}");
     }
 
+    // https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#run-the-animation-frame-callbacks
+    #[test]
+    fn releasing_the_engine_with_a_pending_animation_frame_does_not_leak_the_realm() {
+        let mut engine = engine();
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &mount(
+                    "https://example.test/pending-frame",
+                    "<!doctype html><p>x</p>",
+                ),
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        engine
+            .eval_in(FrameId::MAIN, "requestAnimationFrame(() => {})")
+            .expect("schedule an animation frame");
+        let world = std::rc::Rc::downgrade(
+            &engine
+                .frames
+                .get(&FrameId::MAIN)
+                .expect("main frame")
+                .world(),
+        );
+        engine.release();
+        drop(engine);
+        assert!(
+            world.upgrade().is_none(),
+            "a pending animation frame callback must not keep the realm alive"
+        );
+    }
+
     // https://html.spec.whatwg.org/multipage/document-lifecycle.html#destroy-a-document
     #[test]
     fn navigating_frees_the_previous_isolated_world() {
@@ -6332,6 +7023,138 @@ mod messaging_tests {
         );
     }
 
+    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-startScreencast — Chromium accepts a screencast before the tab has a document and sends the first frame once one paints.
+    #[test]
+    fn screencast_starts_before_the_tab_has_a_document() {
+        let mut engine = engine();
+        engine
+            .start_screencast(&crate::ScreencastOptions {
+                session_id: 7,
+                format: crate::ScreencastFormat::Png,
+                max_width: None,
+                max_height: None,
+                every_nth_frame: std::num::NonZeroU32::MIN,
+            })
+            .expect("starting without a document must succeed");
+        assert_eq!(
+            engine.take_screencast_frames().len(),
+            0,
+            "starting without a document must not produce a frame"
+        );
+
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &mount(
+                    "https://example.test/screencast-recover",
+                    "<!doctype html><body style=\"margin:0\"><div style=\"width:32px;height:32px;background:rgb(1,2,3)\"></div>",
+                ),
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        let mut frames = engine.take_screencast_frames();
+        if frames.is_empty() {
+            engine.update_rendering();
+            frames = engine.take_screencast_frames();
+        }
+        assert_eq!(
+            frames.len(),
+            1,
+            "the first document paint must produce the frame"
+        );
+        assert_eq!(frames[0].session_id, 7);
+    }
+
+    // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-iframe-element — the content document is rendered in the iframe's content box, over the element's own background.
+    #[test]
+    fn iframe_content_paints_into_screenshots() {
+        let mut engine = engine();
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &mount(
+                    "https://example.test/iframe-paint",
+                    "<!doctype html><body style=\"margin:0\"><iframe style=\"background:#ffff00;width:200px;height:100px;border:0\" srcdoc=\"<!doctype html><body style='margin:0;background:#ff0000'></body>\"></iframe><div style=\"width:400px;height:200px;background:#00ff00\"></div>",
+                ),
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        let frame = engine
+            .render_frame(
+                FrameId::MAIN,
+                &crate::ScreenshotRequest {
+                    viewport_width: 400,
+                    viewport_height: 300,
+                    clip: None,
+                    format: crate::ScreenshotFormat::Png,
+                    omit_background: false,
+                },
+            )
+            .expect("render");
+        let at = |x: u32, y: u32| {
+            let i = ((y * 400 + x) * 4) as usize;
+            frame.data[i..i + 4].to_vec()
+        };
+        assert_eq!(
+            at(10, 10),
+            [255, 0, 0, 255],
+            "the child document's red body covers the iframe's yellow element background"
+        );
+        assert_eq!(
+            at(199, 99),
+            [255, 0, 0, 255],
+            "the child paints through the far corner of the content box"
+        );
+        assert_eq!(at(10, 120), [0, 255, 0, 255]);
+    }
+
+    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-startScreencast — a paint of the captured frame includes its nested documents, so a change in a child document is damage the screencast must report.
+    #[test]
+    fn a_child_frame_change_produces_a_screencast_frame() {
+        let mut engine = engine();
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &mount(
+                    "https://example.test/screencast-iframe",
+                    "<!doctype html><body style=\"margin:0\"><iframe style=\"border:0;width:64px;height:64px\" srcdoc=\"<!doctype html><body style='margin:0;background:#ff0000'></body>\"></iframe></body>",
+                ),
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        engine.update_rendering();
+        engine
+            .start_screencast(&crate::ScreencastOptions {
+                session_id: 3,
+                format: crate::ScreencastFormat::Png,
+                max_width: None,
+                max_height: None,
+                every_nth_frame: std::num::NonZeroU32::MIN,
+            })
+            .expect("start screencast");
+        assert_eq!(
+            engine.take_screencast_frames().len(),
+            1,
+            "starting the screencast paints the page"
+        );
+        engine.screencast_frame_ack(3);
+        let child = engine
+            .frames
+            .keys()
+            .copied()
+            .find(|frame| *frame != FrameId::MAIN)
+            .expect("the iframe document");
+        engine
+            .eval_in(child, "document.body.style.background = '#00ff00'")
+            .expect("change the child document");
+        engine.update_rendering();
+        assert_eq!(
+            engine.take_screencast_frames().len(),
+            1,
+            "a change in the iframe document must produce a screencast frame"
+        );
+    }
+
     #[test]
     fn canvas_2d_paints_into_screenshot() {
         let mut engine = engine();
@@ -6665,6 +7488,358 @@ mod messaging_tests {
             "the queued hashchange task fires on the next task turn"
         );
     }
+
+    // https://html.spec.whatwg.org/multipage/workers.html#dom-worker-postmessage
+    #[test]
+    fn a_cooperative_worker_answers_a_message() {
+        let mut engine = cooperative_engine();
+        cooperative_page(&mut engine);
+        evaluate(
+            &mut engine,
+            "window.__got = null;\
+             window.__w = new Worker(URL.createObjectURL(new Blob([\
+               'onmessage = (event) => postMessage(event.data + 1);'\
+             ], {type: 'text/javascript'})));\
+             window.__w.onmessage = (event) => { window.__got = event.data; };\
+             window.__w.postMessage(41);\
+             ''",
+        );
+        drain_until(&mut engine, |engine| {
+            evaluate(engine, "String(window.__got)") == "42"
+        });
+    }
+
+    // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#dom-settimeout
+    #[test]
+    fn a_cooperative_worker_fires_its_timer() {
+        let mut engine = cooperative_engine();
+        cooperative_page(&mut engine);
+        evaluate(
+            &mut engine,
+            "window.__got = null;\
+             window.__w = new Worker(URL.createObjectURL(new Blob([\
+               'onmessage = () => setTimeout(() => postMessage(\"tick\"), 5);'\
+             ], {type: 'text/javascript'})));\
+             window.__w.onmessage = (event) => { window.__got = event.data; };\
+             window.__w.postMessage('go');\
+             ''",
+        );
+        drain_until(&mut engine, |engine| {
+            evaluate(engine, "String(window.__got)") == "tick"
+        });
+    }
+
+    // https://fetch.spec.whatwg.org/#concept-fetch
+    #[test]
+    fn a_cooperative_worker_fetches() {
+        let held = Arc::new(HeldScripts::new(&[(
+            "https://example.test/payload",
+            "body-text",
+        )]));
+        let services: Arc<dyn crate::BrowserServices> =
+            Arc::new(NullServices::holding_scripts(Arc::clone(&held)));
+        let mut engine = cooperative_engine_with(services);
+        cooperative_page(&mut engine);
+        evaluate(
+            &mut engine,
+            "window.__got = null;\
+             window.__w = new Worker(URL.createObjectURL(new Blob([\
+               'onmessage = () => fetch(\"https://example.test/payload\")\
+                 .then((response) => response.text())\
+                 .then((text) => postMessage(\"body:\" + text),\
+                       () => postMessage(\"failed\"));'\
+             ], {type: 'text/javascript'})));\
+             window.__w.onmessage = (event) => { window.__got = event.data; };\
+             window.__w.postMessage('go');\
+             ''",
+        );
+        drain_until(&mut engine, |_| !held.request_urls().is_empty());
+        held.release();
+        drain_until(&mut engine, |engine| {
+            evaluate(engine, "String(window.__got)") == "body:body-text"
+        });
+    }
+
+    // https://html.spec.whatwg.org/multipage/workers.html#dom-dedicatedworkerglobalscope-close
+    #[test]
+    fn a_cooperative_worker_closes_itself() {
+        let mut engine = cooperative_engine();
+        cooperative_page(&mut engine);
+        evaluate(
+            &mut engine,
+            "window.__got = null;\
+             window.__w = new Worker(URL.createObjectURL(new Blob([\
+               'onmessage = () => { self.close(); }'\
+             ], {type: 'text/javascript'})));\
+             window.__w.onmessage = (event) => { window.__got = event.data; };\
+             window.__w.postMessage('go');\
+             ''",
+        );
+        drain_until(&mut engine, |engine| !engine.has_active_workers());
+        assert_eq!(evaluate(&mut engine, "String(window.__got)"), "null");
+    }
+
+    // https://html.spec.whatwg.org/multipage/workers.html#dom-worker-terminate
+    #[test]
+    fn a_cooperative_worker_terminates() {
+        let mut engine = cooperative_engine();
+        cooperative_page(&mut engine);
+        evaluate(
+            &mut engine,
+            "window.__beats = 0;\
+             window.__w = new Worker(URL.createObjectURL(new Blob([\
+               'onmessage = () => { window; postMessage(\"alive\"); }'\
+             ], {type: 'text/javascript'})));\
+             window.__w.onmessage = () => { window.__beats += 1; };\
+             ''",
+        );
+        drain_until(&mut engine, |engine| engine.inline_workers.len() == 1);
+        evaluate(&mut engine, "window.__w.terminate(); ''");
+        drain_until(&mut engine, |engine| engine.inline_workers.is_empty());
+        assert_eq!(
+            evaluate(&mut engine, "String(window.__beats)"),
+            "0",
+            "a terminated worker runs no message task"
+        );
+        assert!(
+            engine
+                .take_browser_events()
+                .expect("events")
+                .iter()
+                .any(|(_, event)| matches!(
+                    event,
+                    crate::protocol::BrowserEvent::WorkerStopped { .. }
+                )),
+            "terminate reports the worker stopped"
+        );
+    }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — a worker task runs to the script deadline like a page task, not to the slice deadline.
+    #[test]
+    fn a_cooperative_worker_task_outlives_the_slice() {
+        let mut engine = cooperative_engine();
+        cooperative_page(&mut engine);
+        evaluate(
+            &mut engine,
+            "window.__got = null;\
+             window.__w = new Worker(URL.createObjectURL(new Blob([\
+               'onmessage = () => { const t = Date.now(); while (Date.now() - t < 30) {} postMessage(\"done\"); };'\
+             ], {type: 'text/javascript'})));\
+             window.__w.onmessage = (event) => { window.__got = event.data; };\
+             window.__w.postMessage(\"go\");\
+             ''",
+        );
+        for _ in 0..200 {
+            let _more = engine.drain_ready_slice(
+                std::time::Instant::now() + std::time::Duration::from_millis(5),
+                std::time::Instant::now() + std::time::Duration::from_secs(5),
+            );
+            if evaluate(&mut engine, "String(window.__got)") == "done" {
+                return;
+            }
+        }
+        panic!("a worker task longer than the slice never finished");
+    }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — a worker whose tasks spend every slice still leaves a turn for the next worker.
+    #[test]
+    fn a_busy_cooperative_worker_does_not_starve_the_next_worker() {
+        let mut engine = cooperative_engine();
+        cooperative_page(&mut engine);
+        evaluate(
+            &mut engine,
+            "window.__got = null;\
+             window.__busy = new Worker(URL.createObjectURL(new Blob([\
+               'onmessage = () => { const t = Date.now(); while (Date.now() - t < 20) {} };\\n' +\
+               'postMessage(\"spinning\");'\
+             ], {type: 'text/javascript'})));\
+             for (let i = 0; i < 500; i++) { window.__busy.postMessage(i); }\
+             window.__busy.onmessage = () => {\
+               window.__quiet = new Worker(URL.createObjectURL(new Blob([\
+                 'onmessage = () => postMessage(\"quiet\");'\
+               ], {type: 'text/javascript'})));\
+               window.__quiet.onmessage = (event) => { window.__got = event.data; };\
+               window.__quiet.postMessage(\"go\");\
+             };\
+             ''",
+        );
+        for _ in 0..200 {
+            let _more = engine.drain_ready_slice(
+                std::time::Instant::now() + std::time::Duration::from_millis(5),
+                std::time::Instant::now() + std::time::Duration::from_secs(5),
+            );
+            if evaluate(&mut engine, "String(window.__got)") == "quiet" {
+                return;
+            }
+        }
+        panic!("the quiet worker never ran while the busy worker spent every slice");
+    }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — a worker that keeps posting to itself must still yield the engine at the slice deadline.
+    #[test]
+    fn a_cooperative_worker_yields_at_the_slice_deadline() {
+        let mut engine = cooperative_engine();
+        cooperative_page(&mut engine);
+        evaluate(
+            &mut engine,
+            "window.__beats = 0;\
+             window.__timer = 0;\
+             window.__w = new Worker(URL.createObjectURL(new Blob([\
+               'onmessage = () => postMessage(\"beat\");'\
+             ], {type: 'text/javascript'})));\
+             window.__w.onmessage = () => {\
+               window.__beats += 1;\
+               window.__w.postMessage(\"again\");\
+             };\
+             setTimeout(() => { window.__timer = 1; }, 0);\
+             window.__w.postMessage(\"start\");\
+             ''",
+        );
+        let started = std::time::Instant::now();
+        let _more = engine.drain_ready_slice(
+            std::time::Instant::now() + std::time::Duration::from_millis(5),
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "the cooperative worker yields at the slice deadline instead of draining forever"
+        );
+        assert_eq!(
+            evaluate(&mut engine, "String(window.__timer)"),
+            "1",
+            "the page runs in the same slice as a self-posting worker"
+        );
+    }
+
+    // https://w3c.github.io/ServiceWorker/#run-service-worker-algorithm
+    #[test]
+    fn a_cooperative_service_worker_installs_activates_and_answers() {
+        let services = Arc::new(NullServices::default());
+        let mut engine = cooperative_engine_with(services.clone());
+        cooperative_page(&mut engine);
+        let scope = "https://example.test/";
+        let script_url = data_url(
+            "self.addEventListener('install', () => { self.__install = 1; });\
+             self.addEventListener('activate', () => { self.__activate = 1; });\
+             self.addEventListener('message', (event) => { self.__message = event.data; });",
+        );
+        engine.receive_service_worker(
+            service_workers::ServiceWorkerEvent::Start {
+                worker: 1,
+                script_url: script_url.clone(),
+                scope: scope.to_owned(),
+                worker_type: service_workers::WorkerType::Classic,
+            },
+            None,
+        );
+        drain_until(&mut engine, |_| {
+            services.service_worker_events().iter().any(|event| {
+                matches!(
+                    event,
+                    ServiceWorkerHostEvent::ScriptLoaded { loaded: true, .. }
+                )
+            })
+        });
+
+        let registration = service_worker_registration(1, &script_url, scope);
+        engine.receive_service_worker(
+            service_workers::ServiceWorkerEvent::Install {
+                worker: 1,
+                registration: registration.clone(),
+            },
+            None,
+        );
+        drain_until(&mut engine, |_| {
+            services.service_worker_events().iter().any(|event| {
+                matches!(
+                    event,
+                    ServiceWorkerHostEvent::InstallFinished { success: true, .. }
+                )
+            })
+        });
+
+        engine.receive_service_worker(
+            service_workers::ServiceWorkerEvent::Activate {
+                worker: 1,
+                registration,
+            },
+            None,
+        );
+        drain_until(&mut engine, |_| {
+            services
+                .service_worker_events()
+                .iter()
+                .any(|event| matches!(event, ServiceWorkerHostEvent::ActivateFinished { .. }))
+        });
+
+        engine.receive_service_worker(
+            service_workers::ServiceWorkerEvent::Message {
+                worker: 1,
+                data: "\"hello\"".to_owned(),
+                client: service_workers::ServiceWorkerClient {
+                    id: service_workers::ClientId::new("live-client"),
+                    url: scope.to_owned(),
+                },
+            },
+            None,
+        );
+        let message = run_service_worker_script(&mut engine, 1, "String(self.__message)");
+        assert_eq!(message, "hello", "the service worker answered a message");
+
+        engine.receive_service_worker(
+            service_workers::ServiceWorkerEvent::Terminate { worker: 1 },
+            None,
+        );
+        drain_until(&mut engine, |_| {
+            services
+                .service_worker_events()
+                .iter()
+                .any(|event| matches!(event, ServiceWorkerHostEvent::Stopped { .. }))
+        });
+    }
+
+    fn service_worker_registration(
+        worker: u64,
+        script_url: &str,
+        scope: &str,
+    ) -> service_workers::RegistrationSnapshot {
+        service_workers::RegistrationSnapshot {
+            scope: scope.to_owned(),
+            script_url: script_url.to_owned(),
+            update_via_cache: service_workers::UpdateViaCache::Imports,
+            installing: Some(service_workers::WorkerSnapshot {
+                id: worker,
+                script_url: script_url.to_owned(),
+                worker_type: service_workers::WorkerType::Classic,
+                state: service_workers::WorkerState::Installing,
+            }),
+            waiting: None,
+            active: None,
+        }
+    }
+
+    fn run_service_worker_script(engine: &mut Engine, worker: u64, source: &str) -> String {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        engine
+            .start_service_worker_execute(id, worker, crate::ScriptSource::Browser(source), None)
+            .expect("start service worker script");
+        let (_, result) = wait_until(
+            "the service worker script result",
+            std::time::Duration::from_secs(10),
+            || {
+                let _ready = engine.drain_ready();
+                engine
+                    .take_worker_script_results()
+                    .into_iter()
+                    .find(|(reply, _)| *reply == id)
+            },
+        );
+        match result.expect("service worker script") {
+            crate::RemoteValue::String(text) => text,
+            other => panic!("expected a string, got {other:?}"),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -6677,7 +7852,7 @@ mod local_popup_tests {
     // https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-auxiliary-browsing-context
     #[test]
     fn a_same_site_popup_shares_the_openers_javascript_runtime() {
-        let group = EngineGroup::new(&crate::Fonts::system());
+        let group = EngineGroup::new(&crate::Fonts::system(), crate::WorkerHosting::Threads);
         let tab = crate::protocol::TabState {
             id: Some(crate::protocol::WindowId::new(2)),
             name: crate::protocol::ContextName::parse("peer"),
@@ -6959,6 +8134,287 @@ mod emulation_tests {
                  GeolocationPositionError.POSITION_UNAVAILABLE"
             ),
             "function:2"
+        );
+    }
+}
+
+// https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-iframe-element
+#[cfg(test)]
+mod paint_tests {
+    use super::{Engine, FrameId, Mount, ResponseHead};
+    use crate::ScreenshotRequest;
+    use crate::test_services::NullServices;
+    use std::sync::Arc;
+    use url::Url;
+
+    fn engine() -> Engine {
+        Engine::new(
+            Arc::new(NullServices::default()),
+            Arc::new(crate::js::Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+            &crate::Fonts::system(),
+        )
+    }
+
+    fn mount(engine: &mut Engine, body: &str) {
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &Mount {
+                    head: ResponseHead::local(
+                        Url::parse("https://example.test/").expect("URL"),
+                        Some("text/html".to_owned()),
+                        None,
+                    ),
+                    tab: crate::protocol::TabState::default(),
+                    body: body.as_bytes().to_vec(),
+                },
+            )
+            .expect("mount");
+    }
+
+    fn settle(engine: &mut Engine) {
+        for _ in 0..5 {
+            let _ = engine.drain_ready();
+        }
+    }
+
+    fn evaluate(engine: &mut Engine, source: &str) {
+        engine.eval_in(FrameId::MAIN, source).expect("evaluate");
+    }
+
+    fn screenshot(engine: &mut Engine, width: u32, height: u32) -> crate::RgbaImage {
+        engine
+            .render_frame(
+                FrameId::MAIN,
+                &ScreenshotRequest {
+                    viewport_width: width,
+                    viewport_height: height,
+                    clip: None,
+                    format: crate::ScreenshotFormat::Png,
+                    omit_background: false,
+                },
+            )
+            .expect("render")
+    }
+
+    fn pixel(image: &crate::RgbaImage, x: u32, y: u32) -> [u8; 4] {
+        let offset = ((y * image.width + x) * 4) as usize;
+        image.data[offset..offset + 4]
+            .try_into()
+            .expect("one pixel")
+    }
+
+    // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-iframe-element — the child document paints into the iframe's content box, between its borders.
+    #[test]
+    fn srcdoc_iframe_paints_the_child_document_inside_the_content_box() {
+        let mut engine = engine();
+        mount(
+            &mut engine,
+            "<!doctype html><body style=\"margin:0;background:rgb(255,255,255)\">\
+             <iframe style=\"border:10px solid rgb(255,255,0);width:100px;height:60px\" \
+             srcdoc=\"<!doctype html><body style='margin:0;background:rgb(200,0,0)'></body>\"></iframe></body>",
+        );
+        settle(&mut engine);
+        let image = screenshot(&mut engine, 140, 100);
+        assert_eq!(pixel(&image, 5, 30), [255, 255, 0, 255], "left border");
+        assert_eq!(
+            pixel(&image, 50, 30),
+            [200, 0, 0, 255],
+            "the child body paints inside the iframe"
+        );
+        assert_eq!(pixel(&image, 110, 30), [255, 255, 0, 255], "right border");
+        assert_eq!(
+            pixel(&image, 50, 5),
+            [255, 255, 0, 255],
+            "top border covers the child at the edge"
+        );
+    }
+
+    // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-iframe-element — a nested iframe's document is painted into its own content box, recursively.
+    #[test]
+    fn nested_iframes_paint_their_documents() {
+        let mut engine = engine();
+        let child = "<!doctype html><body style=\"margin:0;background:rgb(200,0,0)\">\
+             <iframe style=\"border:0;width:60px;height:40px\" srcdoc=\"<!doctype html><body style='margin:0;background:rgb(0,200,0)'></body>\"></iframe>\
+             </body>";
+        mount(
+            &mut engine,
+            &format!(
+                "<!doctype html><body style=\"margin:0;background:rgb(255,255,255)\">\
+                 <iframe style=\"border:0;width:120px;height:80px\" srcdoc=\"{}\"></iframe></body>",
+                child.replace('"', "&quot;")
+            ),
+        );
+        settle(&mut engine);
+        let image = screenshot(&mut engine, 140, 100);
+        assert_eq!(
+            pixel(&image, 30, 20),
+            [0, 200, 0, 255],
+            "the grandchild paints inside the nested content box"
+        );
+        assert_eq!(
+            pixel(&image, 100, 60),
+            [200, 0, 0, 255],
+            "the child document paints around the nested iframe"
+        );
+    }
+
+    // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-iframe-element — the child has its own viewport scroll offset.
+    #[test]
+    fn iframe_paints_the_childs_scroll_offset() {
+        let mut engine = engine();
+        mount(
+            &mut engine,
+            "<!doctype html><body style=\"margin:0\">\
+             <iframe id=f style=\"border:0;width:100px;height:60px\" srcdoc=\"\
+             <!doctype html><body style='margin:0'>\
+             <div style='height:20px;background:rgb(0,200,0)'></div>\
+             <div style='height:180px;background:rgb(200,0,0)'></div>\
+             </body>\"></iframe></body>",
+        );
+        settle(&mut engine);
+        let before = screenshot(&mut engine, 100, 60);
+        assert_eq!(pixel(&before, 50, 10), [0, 200, 0, 255], "unscrolled top");
+        evaluate(
+            &mut engine,
+            "document.getElementById('f').contentWindow.scrollTo(0, 30)",
+        );
+        settle(&mut engine);
+        let after = screenshot(&mut engine, 100, 60);
+        assert_eq!(
+            pixel(&after, 50, 10),
+            [200, 0, 0, 255],
+            "the child viewport scrolls its own content"
+        );
+        assert_eq!(pixel(&after, 50, 50), [200, 0, 0, 255], "unscrolled bottom");
+    }
+
+    // https://drafts.csswg.org/css-overflow/#overflow-clip — an ancestor's clip clips the iframe's painted content.
+    #[test]
+    fn iframe_content_is_clipped_by_an_ancestor_overflow() {
+        let mut engine = engine();
+        mount(
+            &mut engine,
+            "<!doctype html><body style=\"margin:0;background:rgb(255,255,255)\">\
+             <div style=\"width:100px;height:40px;overflow:hidden\">\
+             <iframe style=\"display:block;border:0;width:100px;height:100px\" \
+             srcdoc=\"<!doctype html><body style='margin:0;background:rgb(200,0,0)'></body>\"></iframe>\
+             </div></body>",
+        );
+        settle(&mut engine);
+        let image = screenshot(&mut engine, 100, 100);
+        assert_eq!(pixel(&image, 50, 20), [200, 0, 0, 255], "inside the clip");
+        assert_eq!(
+            pixel(&image, 50, 60),
+            [255, 255, 255, 255],
+            "the clipped part of the child must not paint"
+        );
+    }
+
+    // https://drafts.csswg.org/css2/#propdef-visibility — a hidden iframe paints neither its box nor its child document.
+    #[test]
+    fn visibility_hidden_iframe_paints_nothing() {
+        let mut engine = engine();
+        mount(
+            &mut engine,
+            "<!doctype html><body style=\"margin:0;background:rgb(255,255,0)\">\
+             <iframe style=\"border:0;width:100px;height:60px;visibility:hidden\" \
+             srcdoc=\"<!doctype html><body style='margin:0;background:rgb(200,0,0)'></body>\"></iframe></body>",
+        );
+        settle(&mut engine);
+        let image = screenshot(&mut engine, 100, 60);
+        assert_eq!(
+            pixel(&image, 50, 30),
+            [255, 255, 0, 255],
+            "the hidden iframe's child must not paint"
+        );
+    }
+
+    // https://dom.spec.whatwg.org/#concept-shadow-root — a frame element is painted from its own box wherever it sits, including inside a shadow tree.
+    #[test]
+    fn iframe_in_a_shadow_root_paints_into_the_content_box() {
+        let mut engine = engine();
+        mount(
+            &mut engine,
+            "<!doctype html><body style=\"margin:0;background:rgb(0,200,0)\">\
+             <script>\
+             const host = document.createElement('div');\
+             document.body.appendChild(host);\
+             const shadow = host.attachShadow({mode: 'open'});\
+             const frame = document.createElement('iframe');\
+             frame.style.cssText = 'display:block;border:0;width:40px;height:40px;margin:10px';\
+             frame.srcdoc = \"<!doctype html><body style='margin:0;background:rgb(200,0,0)'></body>\";\
+             shadow.appendChild(frame);\
+             </script></body>",
+        );
+        settle(&mut engine);
+        let image = screenshot(&mut engine, 80, 60);
+        assert_eq!(
+            pixel(&image, 30, 30),
+            [200, 0, 0, 255],
+            "the shadow tree's iframe paints its content document"
+        );
+        assert_eq!(
+            pixel(&image, 60, 30),
+            [0, 200, 0, 255],
+            "outside the iframe the parent document paints"
+        );
+    }
+
+    // https://drafts.csswg.org/css-viewport/#effective-zoom — the effective zoom of a frame element multiplies into every nested document, not only the document that contains the element.
+    #[test]
+    fn nested_iframes_inherit_the_outer_zoom() {
+        let mut engine = engine();
+        let child = "<!doctype html><body style='margin:0'>\
+             <iframe style='border:0;width:20px;height:20px' srcdoc=\"\
+             <!doctype html><body style='margin:0;background:rgb(200,0,0)'></body>\"></iframe>\
+             </body>";
+        mount(
+            &mut engine,
+            &format!(
+                "<!doctype html><body style=\"margin:0\">\
+                 <iframe style=\"border:0;width:50px;height:50px;zoom:2\" srcdoc=\"{}\"></iframe></body>",
+                child.replace('"', "&quot;")
+            ),
+        );
+        settle(&mut engine);
+        let image = screenshot(&mut engine, 120, 120);
+        assert_eq!(
+            pixel(&image, 35, 35),
+            [200, 0, 0, 255],
+            "the inner document's scene is magnified by the outer frame's zoom"
+        );
+        assert_eq!(
+            pixel(&image, 45, 45),
+            [255, 255, 255, 255],
+            "the inner scene is still clipped to the inner frame's box"
+        );
+    }
+
+    // https://drafts.csswg.org/css-viewport/#effective-zoom — a zoomed iframe lays its child out in unscaled CSS pixels and magnifies the painted scene.
+    #[test]
+    fn zoomed_iframe_scales_the_child_scene() {
+        let mut engine = engine();
+        mount(
+            &mut engine,
+            "<!doctype html><body style=\"margin:0\">\
+             <iframe style=\"border:0;width:10px;height:10px;zoom:2\" \
+             srcdoc=\"<!doctype html><body style='margin:0;background:rgb(0,200,0)'>\
+             <div style='width:5px;height:5px;background:rgb(200,0,0)'></div></body>\"></iframe></body>",
+        );
+        settle(&mut engine);
+        let image = screenshot(&mut engine, 40, 40);
+        assert_eq!(
+            pixel(&image, 7, 7),
+            [200, 0, 0, 255],
+            "the 5px child box covers 10 device pixels at zoom 2"
+        );
+        assert_eq!(
+            pixel(&image, 15, 15),
+            [0, 200, 0, 255],
+            "the child viewport itself is 20 device pixels wide"
         );
     }
 }

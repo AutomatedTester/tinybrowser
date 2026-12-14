@@ -12,11 +12,15 @@ export type {
   DomRect,
   EngineExports,
   EngineProtocol,
+  ExtensionFiles,
+  ExtensionReadOutcome,
   FetchError,
   FetchHeader,
   FetchOutcome,
   FetchRequest,
   FetchResponse,
+  FileReadError,
+  FileReadOutcome,
   FrameEvent,
   FrameEventType,
   FrameInfo,
@@ -24,7 +28,6 @@ export type {
   Identity,
   IndexedDbOrigin,
   InputEvent,
-  Instantiate,
   KeyEventPayload,
   KeyInput,
   NavigationReason,
@@ -38,24 +41,31 @@ export type {
   PromptKind,
   PromptOutcome,
   PromptRequest,
+  RawBrowser,
+  RawBrowserConstructor,
+  RawBrowserOptions,
   RawCdpSession,
-  RawCdpSessionConstructor,
-  RawContext,
-  RawContextConstructor,
   RawEngine,
+  RawExtensionAction,
+  RawExtensionGrant,
+  RawExtensionInstallError,
+  RawExtensionMissingPermissions,
+  RawExtensionSource,
   RawGotoOutcome,
   RawHistoryHandling,
   RawIdentitySpec,
   RawInputEvent,
+  RawInstallLifetime,
+  RawInstalledExtension,
   RawKeyEvent,
   RawOpenedTab,
   RawPointerEvent,
   RawScreenshotRequest,
   RawTab,
-  RawTabConstructor,
+  RawUserContext,
+  RawUserContextOptions,
   RawWebDriverClassicResult,
   RawWebDriverCore,
-  RawWebDriverCoreConstructor,
   RawWebDriverHttpReply,
   RawWebDriverOutbound,
   RawWheelEvent,
@@ -79,6 +89,9 @@ export type {
   WebDriverClassicReply,
   WebDriverClassicResult,
   WebDriverCoreOutbound,
+  WebSocketConnect,
+  WebSocketHandshake,
+  WebSocketLike,
   WheelEventPayload,
   WitCookie,
   WitHistoryEntry,
@@ -88,6 +101,7 @@ export type {
   WitStorageState,
   WitTabState,
 } from "./types.js";
+export type { Instantiate } from "./instantiate.js";
 export {
   BrowserDisposedError,
   DomNodeError,
@@ -108,33 +122,63 @@ export {
 } from "./state.js";
 
 export {
-  BrowserContext,
+  BrowserExtension,
   BrowserTab,
-  createTinyBrowser,
   DEFAULT_NAVIGATION_BUDGET,
+  ExtensionInstallError,
   HOST_INTERFACE,
   TinyBrowser,
+  TinyBrowserError,
+  UserContext,
 } from "./driver.js";
 export type {
-  CreateContextOptions,
+  CreateUserContextOptions,
+  EvaluateOptions,
+  ExtensionGrant,
+  ExtensionInfo,
+  ExtensionInstallErrorCode,
+  ExtensionInstallSource,
+  ExtensionLifetime,
+  ExtensionSourceKind,
+  InstallExtensionOptions,
   IdleOptions,
   NavigationOptions,
   OpenedTab,
   TinyBrowserOptions,
 } from "./driver.js";
 
-export { createFetchTransport, HostBridge } from "./transport.js";
+export {
+  ProxyWebSocket,
+  WebSocketFactory,
+  domWebSocket,
+  headerWebSocket,
+} from "./web-socket.js";
+export type { ProxyWebSocketOptions } from "./web-socket.js";
+export { Network, ProxyHttpClient, fetchHttpClientLayer, makeFetchHttpClient, makeNetwork } from "./network.js";
 export type {
   FetchLike,
-  FetchTransportOptions,
   HopInfo,
   HopSettledInfo,
-  HostBridgeOptions,
-  Transport,
-} from "./transport.js";
+  NetworkOptions,
+  NetworkService,
+  ProxyHttpClientOptions,
+} from "./network.js";
+export {
+  CORE_MODULE_NAME,
+  CORE_MODULE_NAMES,
+  WasmModule,
+  WasmModuleError,
+} from "./wasm-module.js";
+export type { WasmModuleService } from "./wasm-module.js";
+
+export { MemoryFileSystem } from "./memory-file-system.js";
 
 export { CdpAdapter, CdpSession } from "./cdp.js";
 export type { CdpAdapterHost } from "./cdp.js";
+export { createCdpSocket } from "./cdp-socket.js";
+export type { CdpSocketHost } from "./cdp-socket.js";
+export { createBidiSocket } from "./bidi-socket.js";
+export type { BidiSocketHost } from "./bidi-socket.js";
 export { WebDriverAdapter, WebDriverCore } from "./webdriver.js";
 export type { WebDriverAdapterHost } from "./webdriver.js";
 export type {
@@ -151,5 +195,22 @@ export type {
   WebDriverOutbound,
 } from "./protocol.js";
 
-export { createMinimalWasi, WASI_IMPORT_NAMES, WasiExitError } from "./wasi.js";
-export type { MinimalWasiOptions, WasiImports } from "./wasi.js";
+export { layerCdpRoutes } from "./serve-cdp.js";
+export type { CdpServeTarget } from "./serve-cdp.js";
+export {
+  DEFAULT_MAX_BODY_BYTES,
+  layerWebDriverRoutes,
+  WebDriverServing,
+} from "./serve-webdriver.js";
+export type {
+  WebDriverRoutesOptions,
+  WebDriverServeTarget,
+} from "./serve-webdriver.js";
+
+export { createMinimalWasi, WASI_IMPORT_NAMES, Wasi, WasiExitError } from "./wasi.js";
+export type {
+  MinimalWasiOptions,
+  WasiImports,
+  WasiService,
+  WasiSinks,
+} from "./wasi.js";

@@ -12,7 +12,7 @@ export interface MarkdownResult {
   readonly totalChars: number;
 }
 
-export interface InlineSegment {
+interface InlineSegment {
   readonly text: string;
   readonly href?: string;
   readonly code?: boolean;
@@ -45,17 +45,17 @@ export type ContentBlock =
     }
   | { readonly type: "rule" };
 
-export interface StructuredHeading {
+interface StructuredHeading {
   readonly level: number;
   readonly text: string;
 }
 
-export interface StructuredLink {
+interface StructuredLink {
   readonly text: string;
   readonly href: string;
 }
 
-export interface StructuredField {
+interface StructuredField {
   readonly tag: string;
   readonly type?: string;
   readonly name?: string;
@@ -64,7 +64,7 @@ export interface StructuredField {
   readonly value?: string;
 }
 
-export interface StructuredForm {
+interface StructuredForm {
   readonly id?: string;
   readonly name?: string;
   readonly action?: string;
@@ -72,7 +72,7 @@ export interface StructuredForm {
   readonly fields: StructuredField[];
 }
 
-export interface StructuredTable {
+interface StructuredTable {
   readonly headers: string[];
   readonly rows: string[][];
 }
@@ -134,12 +134,12 @@ function readStringArray(value: unknown): string[] {
 }
 
 function escapeInline(text: string): string {
-  return text.replace(/([\\`*_[\]<>])/g, "\\$1");
+  return text.replaceAll(/([\\`*_[\]<>])/g, String.raw`\$1`);
 }
 
 function renderHref(href: string): string {
   if (/[\s()<>]/.test(href)) {
-    return `<${href.replace(/[<>\n]/g, "")}>`;
+    return `<${href.replaceAll(/[<>\n]/g, "")}>`;
   }
   return href;
 }
@@ -161,8 +161,11 @@ function renderSegment(segment: InlineSegment): string {
 }
 
 function renderSegments(segments: readonly InlineSegment[]): string {
-  return segments.map(renderSegment).join("").replace(/\s+/g, " ").trim();
+  return segments.map(renderSegment).join("").replaceAll(/\s+/g, " ").trim();
 }
+
+const cell = (value: string | undefined): string =>
+  (value ?? "").replaceAll('|', String.raw`\|`).replaceAll(/\s+/g, " ").trim();
 
 function renderTable(headers: readonly string[], rows: readonly string[][]): string {
   const columns = Math.max(
@@ -170,8 +173,6 @@ function renderTable(headers: readonly string[], rows: readonly string[][]): str
     rows.reduce((width, row) => Math.max(width, row.length), 0),
   );
   if (columns === 0) return "";
-  const cell = (value: string | undefined): string =>
-    (value ?? "").replace(/\|/g, "\\|").replace(/\s+/g, " ").trim();
   const header =
     headers.length === 0
       ? `| ${Array.from({ length: columns }, () => "").join(" | ")} |`
@@ -554,7 +555,7 @@ export function extractMarkdown(
     options.maxChars === undefined
       ? DEFAULT_MARKDOWN_CHARS
       : Math.max(Math.trunc(options.maxChars), MIN_MARKDOWN_CHARS);
-  const raw = tab.evalBounded(markdownScript(onlyMainContent), MARKDOWN_TIMEOUT_MS);
+  const raw = tab.evaluate(markdownScript(onlyMainContent), { timeoutMs: MARKDOWN_TIMEOUT_MS });
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
@@ -836,7 +837,7 @@ function parseStructuredTable(value: unknown): StructuredTable | undefined {
 }
 
 export function extractStructured(tab: BrowserTab): StructuredExtract {
-  const raw = tab.evalBounded(structuredScript(), STRUCTURED_TIMEOUT_MS);
+  const raw = tab.evaluate(structuredScript(), { timeoutMs: STRUCTURED_TIMEOUT_MS });
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);

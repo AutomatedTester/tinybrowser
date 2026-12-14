@@ -5,9 +5,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 use url::Url;
 
 use crate::protocol::{
-    BrowsingContextHost, DialCancellation, DialCompletion, DialFailure, DialRequest, FrameId,
-    MessagingHost, NetworkHost, StorageChange, StorageError, StorageHost, StorageKind,
+    BrowsingContextHost, ClientId, DialCancellation, DialCompletion, DialFailure, DialRequest,
+    FrameId, MessagingHost, NetworkHost, ServiceWorkerHost, ServiceWorkerOutcome, StorageChange,
+    StorageError, StorageHost, StorageKind,
 };
+use service_workers::{JobError, RegistrationSnapshot, UpdateViaCache, WorkerType};
 
 pub(crate) struct ManualClock {
     epoch: std::time::SystemTime,
@@ -146,6 +148,15 @@ pub(crate) struct NullServices {
     hanging_dial: Option<(Arc<AtomicBool>, Arc<AtomicBool>)>,
     held_scripts: Option<Arc<HeldScripts>>,
     clock: rt::Clock,
+    service_worker_events: Mutex<Vec<ServiceWorkerHostEvent>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ServiceWorkerHostEvent {
+    ScriptLoaded { worker: u64, loaded: bool },
+    InstallFinished { worker: u64, success: bool },
+    ActivateFinished { worker: u64 },
+    Stopped { worker: u64 },
 }
 
 impl NullServices {
@@ -180,6 +191,13 @@ impl NullServices {
             held_scripts: Some(held),
             ..Self::default()
         }
+    }
+
+    pub(crate) fn service_worker_events(&self) -> Vec<ServiceWorkerHostEvent> {
+        self.service_worker_events
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     pub(crate) fn opening_local_window(
@@ -377,7 +395,7 @@ impl StorageHost for NullServices {
         &self,
         scope: u64,
         origin: &crate::protocol::SerializedOrigin,
-        contents: String,
+        contents: Vec<u8>,
         content_type: String,
     ) -> Option<String> {
         let origin = match origin {
@@ -508,4 +526,117 @@ impl MessagingHost for NullServices {
         _channel: u64,
     ) {
     }
+}
+
+impl crate::protocol::ExtensionHost for NullServices {
+    fn extension_call(
+        &self,
+        _context: crate::ExtensionContext,
+        _frame: FrameId,
+        _call: crate::ExtensionApiCall,
+    ) -> crate::ExtensionApiReply {
+        crate::ExtensionApiReply::Error {
+            message: "extension APIs are unavailable".to_owned(),
+        }
+    }
+
+    fn document_content_scripts(
+        &self,
+        _frame: FrameId,
+        _url: &url::Url,
+    ) -> Vec<crate::ContentScriptInjection> {
+        Vec::new()
+    }
+}
+
+impl ServiceWorkerHost for NullServices {
+    fn register_service_worker(
+        &self,
+        _frame: FrameId,
+        _script_url: &str,
+        _scope: Option<&str>,
+        _worker_type: WorkerType,
+        _update_via_cache: UpdateViaCache,
+        _client_url: &str,
+    ) -> Result<ServiceWorkerOutcome, JobError> {
+        Err(JobError::NotFound)
+    }
+
+    fn service_worker_registration(
+        &self,
+        _frame: FrameId,
+        _client_url: &str,
+    ) -> Option<RegistrationSnapshot> {
+        None
+    }
+
+    fn service_worker_registrations(
+        &self,
+        _frame: FrameId,
+        _client_url: &str,
+    ) -> Vec<RegistrationSnapshot> {
+        Vec::new()
+    }
+
+    fn update_service_worker(
+        &self,
+        _frame: FrameId,
+        _scope: &str,
+        _client_url: &str,
+    ) -> Result<u64, JobError> {
+        Err(JobError::NotFound)
+    }
+
+    fn unregister_service_worker(
+        &self,
+        _frame: FrameId,
+        _scope: &str,
+        _client_url: &str,
+    ) -> Result<u64, JobError> {
+        Err(JobError::NotFound)
+    }
+
+    fn post_service_worker_message(
+        &self,
+        _frame: FrameId,
+        _scope: &str,
+        _data: &str,
+        _client_url: &str,
+    ) -> bool {
+        false
+    }
+
+    fn skip_service_worker_waiting(&self, _worker: u64) {}
+
+    fn post_client_message(&self, _worker: u64, _client: &ClientId, _data: &str) {}
+
+    fn service_worker_script_loaded(&self, worker: u64, loaded: bool) {
+        self.service_worker_events
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(ServiceWorkerHostEvent::ScriptLoaded { worker, loaded });
+    }
+
+    fn service_worker_install_finished(&self, worker: u64, success: bool) {
+        self.service_worker_events
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(ServiceWorkerHostEvent::InstallFinished { worker, success });
+    }
+
+    fn service_worker_activate_finished(&self, worker: u64) {
+        self.service_worker_events
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(ServiceWorkerHostEvent::ActivateFinished { worker });
+    }
+
+    fn service_worker_worker_stopped(&self, worker: u64) {
+        self.service_worker_events
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(ServiceWorkerHostEvent::Stopped { worker });
+    }
+
+    fn service_worker_extension_dispatched(&self, _worker: u64) {}
 }

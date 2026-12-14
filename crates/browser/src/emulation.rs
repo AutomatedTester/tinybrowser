@@ -86,6 +86,25 @@ pub enum EmulationUpdate {
     MediaFeatures(Option<MediaFeatures>),
     // https://w3c.github.io/webdriver-bidi/#command-emulation-setTouchOverride
     MaxTouchPoints(Option<u32>),
+    // https://w3c.github.io/webdriver-bidi/#command-emulation-setNetworkConditions
+    Offline(Option<bool>),
+}
+
+impl EmulationUpdate {
+    // https://w3c.github.io/webdriver-bidi/#webdriver-configuration — clearing a stored value unset that configuration for its target
+    #[must_use]
+    pub fn cleared(&self) -> Self {
+        match self {
+            Self::ScriptingDisabled(_) => Self::ScriptingDisabled(None),
+            Self::Geolocation(_) => Self::Geolocation(None),
+            Self::ScreenOrientation(_) => Self::ScreenOrientation(None),
+            Self::ForcedColors(_) => Self::ForcedColors(None),
+            Self::BypassCsp(_) => Self::BypassCsp(None),
+            Self::MediaFeatures(_) => Self::MediaFeatures(None),
+            Self::MaxTouchPoints(_) => Self::MaxTouchPoints(None),
+            Self::Offline(_) => Self::Offline(None),
+        }
+    }
 }
 
 // https://w3c.github.io/webdriver-bidi/#webdriver-configuration
@@ -107,6 +126,10 @@ pub struct EmulationConfig {
     media_features: Scoped<MediaFeatures>,
     // https://w3c.github.io/webdriver-bidi/#session-emulated-maxtouchpoints
     max_touch_points: Scoped<u32>,
+    // https://w3c.github.io/webdriver-bidi/#emulated-network-conditions-struct
+    offline: Scoped<bool>,
+    // https://w3c.github.io/webdriver-bidi/#session-emulated-user-agent
+    identity: Scoped<net::ValidIdentity>,
 }
 
 impl EmulationConfig {
@@ -130,7 +153,30 @@ impl EmulationConfig {
             EmulationUpdate::MaxTouchPoints(points) => {
                 self.max_touch_points.store(target, points);
             }
+            EmulationUpdate::Offline(offline) => {
+                self.offline.store(target, offline);
+            }
         }
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-network-is-offline
+    #[must_use]
+    pub(crate) fn offline(&self, tab: Option<TabId>, user_context: &UserContextId) -> bool {
+        self.offline
+            .resolve(tab, user_context)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-emulation-setUserAgentOverride
+    pub(crate) fn store_identity(&mut self, target: Target, identity: Option<net::ValidIdentity>) {
+        self.identity.store(target, identity);
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#get-webdriver-configuration-value
+    #[must_use]
+    pub(crate) fn identity(&self, user_context: &UserContextId) -> Option<net::ValidIdentity> {
+        self.identity.resolve(None, user_context).cloned()
     }
 
     // https://w3c.github.io/webdriver-bidi/#store-webdriver-configuration
@@ -189,6 +235,7 @@ impl EmulationConfig {
         self.bypass_csp.forget_tab(tab);
         self.media_features.forget_tab(tab);
         self.max_touch_points.forget_tab(tab);
+        self.offline.forget_tab(tab);
     }
 
     pub(crate) fn forget_user_context(&mut self, user_context: &UserContextId) {
@@ -200,6 +247,7 @@ impl EmulationConfig {
         self.bypass_csp.forget_user_context(user_context);
         self.media_features.forget_user_context(user_context);
         self.max_touch_points.forget_user_context(user_context);
+        self.offline.forget_user_context(user_context);
     }
 }
 
@@ -458,5 +506,37 @@ mod tests {
             config.resolve(Some(tab), &user_context).max_touch_points,
             None
         );
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-emulation-setNetworkConditions
+    #[test]
+    fn offline_conditions_follow_the_same_scope_precedence() {
+        let tab = TabId::new(1);
+        let other = TabId::new(2);
+        let user_context = context_id("work");
+        let mut config = EmulationConfig::default();
+        assert!(!config.offline(Some(tab), &user_context));
+        config.store(Target::Global, EmulationUpdate::Offline(Some(true)));
+        assert!(config.offline(Some(tab), &user_context));
+        config.store(
+            Target::UserContext(user_context.clone()),
+            EmulationUpdate::Offline(Some(false)),
+        );
+        assert!(!config.offline(Some(tab), &user_context));
+        config.store(Target::Tab(tab), EmulationUpdate::Offline(Some(true)));
+        assert!(config.offline(Some(tab), &user_context));
+        assert!(
+            !config.offline(Some(other), &user_context),
+            "a tab override does not leak to its user context"
+        );
+        config.store(Target::Tab(tab), EmulationUpdate::Offline(None));
+        assert!(!config.offline(Some(tab), &user_context));
+        config.store(
+            Target::UserContext(user_context.clone()),
+            EmulationUpdate::Offline(None),
+        );
+        assert!(config.offline(Some(tab), &user_context));
+        config.store(Target::Global, EmulationUpdate::Offline(None));
+        assert!(!config.offline(Some(tab), &user_context));
     }
 }

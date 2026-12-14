@@ -22,7 +22,7 @@ use crate::js::canvas::{Canvas2D, CanvasId, Gradient, Pattern, SourceImage};
 use crate::messaging::{MAX_FRAMES, SharedHandle};
 use crate::protocol::{
     FrameId, SandboxFlag, SandboxFlags, StorageChange, StorageError, StorageKey, StorageKind,
-    TargetName,
+    TargetName, WebSocketId, WebSocketOpenRequest, WebSocketPayload, WebSocketTarget,
 };
 
 pub(crate) use crate::protocol::PolicyContainer;
@@ -52,6 +52,8 @@ pub(crate) struct RealmRegistry {
     next_remote: u64,
     canvases: HashMap<CanvasId, CanvasSlot>,
     canvas_nodes: HashMap<NodeId, CanvasId>,
+    // https://html.spec.whatwg.org/multipage/canvas.html#the-canvas-element — every write to a canvas bitmap changes what a paint produces, and none of those writes runs a style or layout pass.
+    canvas_generation: u64,
     next_canvas: u64,
     next_realm: u64,
     bitmaps: HashMap<u64, BitmapPixels>,
@@ -333,7 +335,12 @@ impl RealmRegistry {
     pub(crate) fn set_canvas_mode(&mut self, id: CanvasId, mode: CanvasMode) {
         if let Some(slot) = self.canvases.get_mut(&id) {
             slot.mode = mode;
+            self.canvas_generation = self.canvas_generation.wrapping_add(1);
         }
+    }
+
+    pub(crate) fn canvas_generation(&self) -> u64 {
+        self.canvas_generation
     }
 
     pub(crate) fn canvas_node(&self, id: CanvasId) -> Option<NodeId> {
@@ -364,6 +371,7 @@ impl RealmRegistry {
         if let Some(canvas) = &mut slot.canvas {
             canvas.reset_for_resize(width, height);
         }
+        self.canvas_generation = self.canvas_generation.wrapping_add(1);
     }
 
     pub(crate) fn detach_canvas(&mut self, id: CanvasId) {
@@ -372,6 +380,7 @@ impl RealmRegistry {
             slot.width = 0;
             slot.height = 0;
             slot.canvas = None;
+            self.canvas_generation = self.canvas_generation.wrapping_add(1);
         }
     }
 
@@ -380,6 +389,7 @@ impl RealmRegistry {
         if slot.mode == CanvasMode::Detached {
             return None;
         }
+        self.canvas_generation = self.canvas_generation.wrapping_add(1);
         let (width, height) = (slot.width, slot.height);
         Some(
             slot.canvas
@@ -421,6 +431,7 @@ impl RealmRegistry {
             return false;
         };
         canvas.clear_bitmap();
+        self.canvas_generation = self.canvas_generation.wrapping_add(1);
         true
     }
 
@@ -1036,6 +1047,13 @@ pub(crate) enum GlobalKind {
         name: String,
         module: bool,
     },
+    // https://w3c.github.io/ServiceWorker/#serviceworkerglobalscope-interface
+    ServiceWorker {
+        id: crate::worker::WorkerId,
+        worker: u64,
+        scope: String,
+        module: bool,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -1057,6 +1075,8 @@ pub(crate) struct IsolatedRealm {
     pub(crate) name: String,
     // https://w3c.github.io/webappsec-csp/#csp-list
     pub(crate) csp: Option<crate::csp::List>,
+    // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#work-in-isolated-worlds — the extension whose content script owns this world.
+    pub(crate) extension: Option<::extensions::ExtensionId>,
 }
 
 #[derive(Default)]
@@ -1355,6 +1375,23 @@ pub(crate) enum RealmRequest {
     ClearTimer(super::ClearTimeoutRequest),
     Fetch(Box<super::JsFetchRequest>),
     AbortFetch(super::AbortFetchRequest),
+    // https://websockets.spec.whatwg.org/#the-websocket-interface
+    WebSocketOpen(WebSocketOpenRequest),
+    // https://websockets.spec.whatwg.org/#concept-websocket-establish
+    WebSocketFail {
+        target: WebSocketTarget,
+        id: WebSocketId,
+    },
+    WebSocketSend {
+        id: WebSocketId,
+        payload: WebSocketPayload,
+    },
+    WebSocketClose {
+        id: WebSocketId,
+        code: u16,
+        reason: String,
+    },
+    WebSocketCancel(WebSocketId),
     Script {
         element: NodeId,
         run: ScriptRunMode,
@@ -1495,8 +1532,8 @@ pub(crate) struct DocumentState {
     pub(crate) controls: HashMap<NodeId, ControlState>,
     // https://html.spec.whatwg.org/multipage/parsing.html#the-input-stream — keyed by document so `document.open()` on an inert document cannot disturb the main parser.
     pub(crate) html_parsers: HashMap<u32, crate::html_parse::HtmlParser>,
-    // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element — a script the tokenizer finished before the realm existed.
-    pub(crate) pending_inline_script: Option<(u32, BlitzNodeId)>,
+    // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element — a script the tokenizer paused on before the realm existed or before document_start scripts ran.
+    pub(crate) pending_parser_script: Option<(u32, BlitzNodeId)>,
     // https://html.spec.whatwg.org/multipage/parsing.html#script-nesting-level
     pub(crate) script_nesting_level: usize,
     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#throw-on-dynamic-markup-insertion-counter
@@ -1593,7 +1630,7 @@ impl DocumentState {
         self.dialog_previously_focused.clear();
         self.form_past_names.borrow_mut().clear();
         self.html_parsers.clear();
-        self.pending_inline_script = None;
+        self.pending_parser_script = None;
         self.script_nesting_level = 0;
         self.throw_on_dynamic_markup_insertion = 0;
         self.ignore_opens_during_unload = 0;
@@ -1696,7 +1733,7 @@ impl World {
             secure_context::CreatorContext::None,
         );
         let realm = runtime.registry.borrow_mut().allocate_realm();
-        let origin = document_url.origin();
+        let origin = web_origin::from_url(&document_url);
         let doc = Rc::new(RefCell::new(DocumentData {
             document: None,
             owned: HashSet::new(),
@@ -1803,7 +1840,11 @@ impl World {
             compiling_handler: Cell::new(false),
             browser_eval_depth: Cell::new(0),
             driver_timers: RefCell::new(HashSet::new()),
-            isolated: Some(IsolatedRealm { name, csp: None }),
+            isolated: Some(IsolatedRealm {
+                name,
+                csp: None,
+                extension: None,
+            }),
             isolated_wrappers: RefCell::new(HashMap::new()),
             timer_string: Cell::new(false),
             outbox: Rc::clone(&main.outbox),
@@ -1868,6 +1909,20 @@ impl World {
             .map(|isolated| isolated.name.as_str())
     }
 
+    // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#work-in-isolated-worlds
+    pub(crate) fn isolated_extension(&self) -> Option<::extensions::ExtensionId> {
+        self.isolated
+            .as_ref()
+            .and_then(|isolated| isolated.extension)
+    }
+
+    // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#work-in-isolated-worlds
+    pub(crate) fn set_isolated_extension(&mut self, extension: ::extensions::ExtensionId) {
+        if let Some(isolated) = self.isolated.as_mut() {
+            isolated.extension = Some(extension);
+        }
+    }
+
     // https://w3c.github.io/webappsec-csp/#csp-list
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-createIsolatedWorld
     pub(crate) fn effective_csp(&self) -> crate::csp::List {
@@ -1903,6 +1958,31 @@ impl World {
         world
     }
 
+    // https://w3c.github.io/ServiceWorker/#serviceworkerglobalscope-interface
+    pub(crate) fn new_service_worker(
+        document_url: Url,
+        frame: FrameId,
+        runtime: &FrameRuntime,
+        id: crate::worker::WorkerId,
+        service_worker: crate::worker::ServiceWorkerContext,
+        module: bool,
+    ) -> Self {
+        let mut world = Self::new(
+            document_url,
+            frame,
+            runtime,
+            Rc::new(RefCell::new(Vec::new())),
+            Rc::new(RefCell::new(Vec::new())),
+        );
+        world.kind = GlobalKind::ServiceWorker {
+            id,
+            worker: service_worker.worker,
+            scope: service_worker.scope,
+            module,
+        };
+        world
+    }
+
     // https://html.spec.whatwg.org/multipage/workers.html#shared-workers-and-the-sharedworkerglobalscope-interface
     pub(crate) fn new_shared_worker(
         document_url: Url,
@@ -1927,17 +2007,30 @@ impl World {
         matches!(self.kind, GlobalKind::SharedWorker { .. })
     }
 
+    // https://w3c.github.io/ServiceWorker/#serviceworkerglobalscope-interface
+    pub(crate) fn is_service_worker(&self) -> bool {
+        matches!(self.kind, GlobalKind::ServiceWorker { .. })
+    }
+
+    pub(crate) fn service_worker(&self) -> Option<(u64, &str)> {
+        match &self.kind {
+            GlobalKind::ServiceWorker { worker, scope, .. } => Some((*worker, scope)),
+            _ => None,
+        }
+    }
+
     pub(crate) fn worker_is_module(&self) -> bool {
         match &self.kind {
             GlobalKind::Document => false,
             GlobalKind::DedicatedWorker { module, .. }
-            | GlobalKind::SharedWorker { module, .. } => *module,
+            | GlobalKind::SharedWorker { module, .. }
+            | GlobalKind::ServiceWorker { module, .. } => *module,
         }
     }
 
     pub(crate) fn worker_name(&self) -> Option<&str> {
         match &self.kind {
-            GlobalKind::Document => None,
+            GlobalKind::Document | GlobalKind::ServiceWorker { .. } => None,
             GlobalKind::DedicatedWorker { name, .. } | GlobalKind::SharedWorker { name, .. } => {
                 Some(name)
             }
@@ -1947,15 +2040,17 @@ impl World {
     pub(crate) fn worker_id(&self) -> Option<crate::worker::WorkerId> {
         match &self.kind {
             GlobalKind::Document => None,
-            GlobalKind::DedicatedWorker { id, .. } | GlobalKind::SharedWorker { id, .. } => {
-                Some(*id)
-            }
+            GlobalKind::DedicatedWorker { id, .. }
+            | GlobalKind::SharedWorker { id, .. }
+            | GlobalKind::ServiceWorker { id, .. } => Some(*id),
         }
     }
 
     pub(crate) fn worker_parent(&self) -> Option<FrameId> {
         match &self.kind {
-            GlobalKind::Document | GlobalKind::SharedWorker { .. } => None,
+            GlobalKind::Document
+            | GlobalKind::SharedWorker { .. }
+            | GlobalKind::ServiceWorker { .. } => None,
             GlobalKind::DedicatedWorker { parent, .. } => Some(*parent),
         }
     }
@@ -2064,6 +2159,10 @@ impl World {
 
     pub(crate) fn registry(&self) -> Rc<RefCell<RealmRegistry>> {
         Rc::clone(&self.runtime.registry)
+    }
+
+    pub(crate) fn canvas_generation(&self) -> u64 {
+        self.runtime.registry.borrow().canvas_generation()
     }
 
     pub(crate) fn owner_world(&self, id: NodeId) -> Option<Rc<RefCell<World>>> {
@@ -2691,7 +2790,7 @@ impl World {
             if url.scheme() == "blob" {
                 return self.object_url_origin(url.as_str()).is_some();
             }
-            url.origin() == self.doc.borrow().origin
+            web_origin::from_url(url) == self.doc.borrow().origin
         })
     }
 
@@ -2808,11 +2907,11 @@ impl World {
 
     // https://html.spec.whatwg.org/multipage/browsers.html#concept-origin
     pub(crate) fn origin_string(&self) -> String {
-        self.doc.borrow().origin.ascii_serialization()
+        web_origin::serialize(&self.doc.borrow().origin)
     }
 
     pub(crate) fn set_url(&mut self, url: Url) {
-        let origin = url.origin();
+        let origin = web_origin::from_url(&url);
         self.set_url_with_origin(url, origin);
     }
 
@@ -2932,7 +3031,7 @@ impl World {
             (doc.document_url.clone(), doc.origin.clone())
         };
         match origin {
-            url::Origin::Tuple(..) => url.origin() == origin,
+            url::Origin::Tuple(..) => web_origin::from_url(url) == origin,
             url::Origin::Opaque(_) => {
                 let blob_origin = if url.scheme() == "blob" {
                     self.object_url_origin(url.as_str())
@@ -3586,7 +3685,7 @@ impl World {
 
     pub(crate) fn create_object_url(
         &mut self,
-        contents: String,
+        contents: Vec<u8>,
         content_type: String,
     ) -> Option<String> {
         let (scope, origin) = {
@@ -3601,7 +3700,8 @@ impl World {
             .create_object_url(scope, &origin, contents, content_type)
     }
 
-    pub(crate) fn object_url_contents(&self, url: &str) -> Option<Arc<str>> {
+    // https://w3c.github.io/FileAPI/#blob-url-resolve
+    pub(crate) fn object_url_bytes(&self, url: &str) -> Option<Vec<u8>> {
         let (scope, origin) = {
             let doc = self.doc.borrow();
             (
@@ -3612,7 +3712,16 @@ impl World {
         self.runtime
             .services
             .resolve_object_url(scope, &origin, url)
-            .map(|record| Arc::from(record.contents))
+            .map(|record| record.contents)
+    }
+
+    pub(crate) fn object_url_text(&self, url: &str) -> Option<String> {
+        Some(String::from_utf8_lossy(&self.object_url_bytes(url)?).into_owned())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn object_url_contents(&self, url: &str) -> Option<Arc<str>> {
+        self.object_url_text(url).map(Arc::from)
     }
 
     pub(crate) fn object_url_type(&self, url: &str) -> Option<Arc<str>> {

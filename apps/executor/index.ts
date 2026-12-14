@@ -11,26 +11,14 @@ import {
   router,
   string,
 } from "apps";
-import {
-  parseStorageState,
-  parseTabState,
-  type NavigationResult,
-  type TabState,
-} from "@tinybrowser/wasm";
+import type { JsonValue } from "apps";
+import { parseStorageState, parseTabState } from "@tinybrowser/wasm";
+import type { NavigationResult, TabState } from "@tinybrowser/wasm";
 
-import {
-  type Action,
-  parseActions,
-  runActions,
-} from "./act.js";
-import {
-  captureSnapshot,
-  type CapturedSnapshot,
-  pageSnapshot,
-  recentErrors as keepErrors,
-  withEphemeralTab,
-  withSessionTab,
-} from "./browser.js";
+import { parseActions, runActions } from "./act.js";
+import type { Action } from "./act.js";
+import { captureSnapshot, pageSnapshot, recentErrors as keepErrors, withEphemeralTab, withSessionTab } from "./browser.js";
+import type { CapturedSnapshot } from "./browser.js";
 import { extractMarkdown, extractStructured } from "./content.js";
 import {
   evalNavigationOptions,
@@ -40,28 +28,8 @@ import {
 } from "./navigation.js";
 import { screenshotOutput, screenshotResult } from "./screenshot.js";
 import type { ScrollMetrics, SnapshotResult } from "./snapshot.js";
-import {
-  cloneSession,
-  configureSession,
-  deleteSession,
-  getSession,
-  hasTab,
-  listSessions,
-  listTabs,
-  loadSessionInfo,
-  loadSnapshotState,
-  loadStorageState,
-  loadTabState,
-  readArtifact,
-  readLogs,
-  saveArtifact,
-  saveSessionState,
-  type DialogPolicy,
-  type LogKind,
-  type SessionInfo,
-  type SessionProfile,
-  type StoredLogEntry,
-} from "./store.js";
+import { cloneSession, configureSession, deleteSession, getSession, hasTab, listSessions, listTabs, loadSessionInfo, loadSnapshotState, loadStorageState, loadTabState, readArtifact, readLogs, saveArtifact, saveSessionState } from "./store.js";
+import type { DialogPolicy, LogKind, SessionInfo, SessionProfile, StoredLogEntry } from "./store.js";
 
 const DEFAULT_VIEWPORT = { width: 1280, height: 800 } as const;
 
@@ -406,18 +374,6 @@ const clipSchema = object({
   height: number(),
 });
 
-const actionOutput = object({
-  ok: boolean(),
-  changed: boolean(),
-  navigated: boolean(),
-  url: string(),
-  title: string(),
-  executed: number(),
-  haltedAt: number().optional(),
-  error: string().optional(),
-  code: string().optional(),
-});
-
 const actOutput = object({
   sessionId: string(),
   tabId: string(),
@@ -696,7 +652,7 @@ const navigate = mutation(
           : { userAgent: input.userAgent }),
       },
       async (session) => {
-        const result = await session.tab.goto(
+        const result = await session.tab.navigate(
           input.url,
           navigationOptions(input, ctx.signal),
         );
@@ -763,7 +719,7 @@ const read = mutation(
       return withEphemeralTab({
         fetch: (requestUrl, init) => ctx.fetch(requestUrl, init),
         work: async (tab) => {
-          const result = await tab.goto(
+          const result = await tab.navigate(
             url,
             navigationOptions(input, ctx.signal),
           );
@@ -795,7 +751,7 @@ const read = mutation(
           input.url === undefined
             ? session.tab.lastResponse()?.status
             : ensureNavigation(
-                await session.tab.goto(
+                await session.tab.navigate(
                   input.url,
                   navigationOptions(input, ctx.signal),
                 ),
@@ -862,7 +818,7 @@ const snapshot = mutation(
       return withEphemeralTab({
         fetch: (requestUrl, init) => ctx.fetch(requestUrl, init),
         work: async (tab) => {
-          const result = await tab.goto(
+          const result = await tab.navigate(
             url,
             navigationOptions(input, ctx.signal),
           );
@@ -887,7 +843,7 @@ const snapshot = mutation(
           input.url === undefined
             ? session.tab.lastResponse()?.status
             : ensureNavigation(
-                await session.tab.goto(
+                await session.tab.navigate(
                   input.url,
                   navigationOptions(input, ctx.signal),
                 ),
@@ -903,6 +859,30 @@ const snapshot = mutation(
     );
   },
 );
+
+function runExtract(
+  tab: Parameters<typeof extractStructured>[0],
+  statusCode: number | undefined,
+) {
+  const structured = extractStructured(tab);
+  return {
+    url: tab.url(),
+    title: tab.title(),
+    ...(statusCode === undefined ? {} : { statusCode }),
+    jsonLd: structured.jsonLd.map((entry) => structuredClone(entry) as JsonValue),
+    meta: structured.meta,
+    openGraph: structured.openGraph,
+    twitter: structured.twitter,
+    ...(structured.canonical === undefined
+      ? {}
+      : { canonical: structured.canonical }),
+    headings: structured.headings,
+    links: structured.links,
+    linksTruncated: structured.linksTruncated,
+    forms: structured.forms,
+    tables: structured.tables,
+  };
+}
 
 const extract = mutation(
   {
@@ -920,28 +900,6 @@ const extract = mutation(
     output: extractOutput,
   },
   async (ctx, input) => {
-    const run = (tab: Parameters<typeof extractStructured>[0], statusCode: number | undefined) => {
-      const structured = extractStructured(tab);
-      return {
-        url: tab.url(),
-        title: tab.title(),
-        ...(statusCode === undefined ? {} : { statusCode }),
-        jsonLd: structured.jsonLd.map((entry) =>
-          JSON.parse(JSON.stringify(entry)),
-        ),
-        meta: structured.meta,
-        openGraph: structured.openGraph,
-        twitter: structured.twitter,
-        ...(structured.canonical === undefined
-          ? {}
-          : { canonical: structured.canonical }),
-        headings: structured.headings,
-        links: structured.links,
-        linksTruncated: structured.linksTruncated,
-        forms: structured.forms,
-        tables: structured.tables,
-      };
-    };
     if (input.sessionId === undefined) {
       if (input.url === undefined) {
         throw new Error("extract needs url when sessionId is omitted");
@@ -950,11 +908,11 @@ const extract = mutation(
       return withEphemeralTab({
         fetch: (requestUrl, init) => ctx.fetch(requestUrl, init),
         work: async (tab) => {
-          const result = await tab.goto(
+          const result = await tab.navigate(
             url,
             navigationOptions(input, ctx.signal),
           );
-          return run(tab, ensureNavigation(result));
+          return runExtract(tab, ensureNavigation(result));
         },
       });
     }
@@ -972,12 +930,12 @@ const extract = mutation(
           input.url === undefined
             ? session.tab.lastResponse()?.status
             : ensureNavigation(
-                await session.tab.goto(
+                await session.tab.navigate(
                   input.url,
                   navigationOptions(input, ctx.signal),
                 ),
               );
-        return run(session.tab, statusCode);
+        return runExtract(session.tab, statusCode);
       },
     );
   },
@@ -1037,7 +995,7 @@ const screenshot = mutation(
         outputWidth = input.width ?? Math.max(content.width, width);
         height = input.height ?? Math.max(content.height, viewport.height);
       }
-      const bytes = await tab.screenshot({
+      const bytes = await tab.captureScreenshot({
         width: outputWidth,
         height,
         ...(input.clip === undefined ? {} : { clip: input.clip }),
@@ -1068,7 +1026,7 @@ const screenshot = mutation(
       return withEphemeralTab({
         fetch: (requestUrl, init) => ctx.fetch(requestUrl, init),
         work: async (tab) => {
-          const result = await tab.goto(
+          const result = await tab.navigate(
             url,
             navigationOptions(input, ctx.signal),
           );
@@ -1091,7 +1049,7 @@ const screenshot = mutation(
       async (session) => {
         if (input.url !== undefined) {
           ensureNavigation(
-            await session.tab.goto(
+            await session.tab.navigate(
               input.url,
               navigationOptions(input, ctx.signal),
             ),
@@ -1216,7 +1174,7 @@ const evaluate = mutation(
                 session.storedState ?? emptyTabState,
                 evalNavigationOptions(input, ctx.signal),
               )
-            : await session.tab.goto(
+            : await session.tab.navigate(
                 input.url,
                 evalNavigationOptions(input, ctx.signal),
               );
@@ -1257,7 +1215,7 @@ const back = mutation(
         fetch: (url, init) => ctx.fetch(url, init),
       },
       async (session) => {
-        const result = await session.tab.back(
+        const result = await session.tab.traverseHistory(-1, 
           navigationOptions(input, ctx.signal),
         );
         const logs = session.drainLogs();
@@ -1300,7 +1258,7 @@ const forward = mutation(
         fetch: (url, init) => ctx.fetch(url, init),
       },
       async (session) => {
-        const result = await session.tab.forward(
+        const result = await session.tab.traverseHistory(1, 
           navigationOptions(input, ctx.signal),
         );
         const logs = session.drainLogs();

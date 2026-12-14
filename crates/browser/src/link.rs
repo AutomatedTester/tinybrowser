@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::fmt;
 use std::future::Future;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -13,6 +14,10 @@ use crate::browser::TabRegistry;
 use crate::carrier::{FRAME_CAPACITY, RendererCarrier};
 use crate::context::{PartitionServices, UserContextId};
 use crate::exchange::{self, Frame, Queue, RequestId, ServerInput};
+use crate::extension::{
+    ExtensionCaller, ExtensionContextKind, TabsService, WindowsService, extension_url,
+    validate_world_id,
+};
 use crate::manager::RendererId;
 use crate::renderer_session::{BrowserToRenderer, RendererToBrowser, SyncServiceHost};
 use crate::site::Site;
@@ -20,7 +25,15 @@ use crate::storage::SessionStorage;
 use crate::wire::{
     BodyChunk, BrowserCall, BrowsingContextCall, Command as RendererCommand, FromRenderer,
     HostNotice, MessagingCall, NetworkCall, RendererAssignmentId, RendererCall, RendererNotice,
-    RendererReply, Reply, ResponseStart, ServiceCall, ServiceReply, StorageCall,
+    RendererReply, Reply, ResponseStart, ServiceCall, ServiceReply, ServiceWorkerCall,
+    ServiceWorkerNotice, ServiceWorkerReply, ServiceWorkerTarget, StorageCall, WebSocketCall,
+    WebSocketOpen,
+};
+use ::extensions::{
+    ActionApiCall, CssInjection, ExtensionApiCall, ExtensionApiReply, ExtensionContext,
+    InjectionResult, InjectionTarget, OffscreenApiCall, RuntimeApiCall, ScriptInjection,
+    ScriptingApiCall, StructuredValue, StyleOrigin, UserScriptInjection, UserScriptsApiCall, World,
+    user_script_world_name,
 };
 use renderer::{FrameId, Mount, RendererEvent, StorageChange, StorageKey, StorageKind, TabError};
 use rt::JoinHandle;
@@ -36,7 +49,34 @@ pub const DEFAULT_RENDERER_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RendererCallPolicy {
-    pub request_timeout: Duration,
+    request_timeout: Duration,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ZeroRendererRequestTimeout;
+
+impl fmt::Display for ZeroRendererRequestTimeout {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("expected a positive number of milliseconds")
+    }
+}
+
+impl std::error::Error for ZeroRendererRequestTimeout {}
+
+impl RendererCallPolicy {
+    pub fn with_request_timeout_millis(millis: u64) -> Result<Self, ZeroRendererRequestTimeout> {
+        if millis == 0 {
+            return Err(ZeroRendererRequestTimeout);
+        }
+        Ok(Self {
+            request_timeout: Duration::from_millis(millis),
+        })
+    }
+
+    #[must_use]
+    pub const fn request_timeout(&self) -> Duration {
+        self.request_timeout
+    }
 }
 
 impl Default for RendererCallPolicy {
@@ -44,17 +84,6 @@ impl Default for RendererCallPolicy {
         Self {
             request_timeout: DEFAULT_RENDERER_REQUEST_TIMEOUT,
         }
-    }
-}
-
-impl RendererCallPolicy {
-    #[must_use]
-    pub fn from_env() -> Self {
-        let request_timeout = std::env::var_os("TINYBROWSER_RENDERER_REQUEST_TIMEOUT_MS")
-            .and_then(|value| value.to_str()?.parse::<u64>().ok())
-            .filter(|millis| *millis > 0)
-            .map_or(DEFAULT_RENDERER_REQUEST_TIMEOUT, Duration::from_millis);
-        Self { request_timeout }
     }
 }
 
@@ -91,7 +120,89 @@ pub(crate) struct RendererHandle {
     pub(crate) assignments: AtomicUsize,
     events: Mutex<Option<EventSubscription>>,
     policy: RendererCallPolicy,
-    _slot: tokio::sync::OwnedSemaphorePermit,
+    pub(crate) slot: RendererSlot,
+}
+
+// https://source.chromium.org/chromium/chromium/src/+/main:content/browser/renderer_host/render_process_host_impl.cc — a process leaves the renderer budget when its teardown finishes, not when its last tab lets go. A page may wait for that release, because the teardown is bounded and the process is already gone; a live renderer never gives its slot back, so waiting for one would hang.
+pub(crate) struct RendererSlot {
+    state: Mutex<SlotState>,
+    teardowns: Arc<AtomicUsize>,
+    released: Arc<watch::Sender<u64>>,
+}
+
+struct SlotState {
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    teardown: bool,
+}
+
+impl RendererSlot {
+    pub(crate) fn new(
+        permit: tokio::sync::OwnedSemaphorePermit,
+        teardowns: Arc<AtomicUsize>,
+        released: Arc<watch::Sender<u64>>,
+    ) -> Self {
+        Self {
+            state: Mutex::new(SlotState {
+                permit: Some(permit),
+                teardown: false,
+            }),
+            teardowns,
+            released,
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, SlotState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/renderer_host/render_process_host_impl.cc — a closing tab's page is on its way out before its task finishes shutting down, which is the window a page needing the budget must wait for.
+    pub(crate) fn begin_teardown(&self) {
+        let mut state = self.lock();
+        if state.teardown || state.permit.is_none() {
+            return;
+        }
+        state.teardown = true;
+        self.teardowns.fetch_add(1, Ordering::AcqRel);
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/renderer_host/render_process_host_impl.cc — the process was adopted again before its teardown started, so its slot is not coming back.
+    pub(crate) fn cancel_teardown(&self) {
+        let canceled = {
+            let mut state = self.lock();
+            std::mem::take(&mut state.teardown)
+        };
+        if canceled {
+            self.teardowns.fetch_sub(1, Ordering::AcqRel);
+            wake_slot_waiters(&self.released);
+        }
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/renderer_host/render_process_host_impl.cc — the process is gone: its slot is free no matter who still holds the handle.
+    pub(crate) fn release(&self) {
+        let (permit, teardown) = {
+            let mut state = self.lock();
+            (state.permit.take(), std::mem::take(&mut state.teardown))
+        };
+        let Some(permit) = permit else {
+            return;
+        };
+        if teardown {
+            self.teardowns.fetch_sub(1, Ordering::AcqRel);
+        }
+        drop(permit);
+        wake_slot_waiters(&self.released);
+    }
+}
+
+impl Drop for RendererSlot {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+pub(crate) fn wake_slot_waiters(released: &watch::Sender<u64>) {
+    let next = released.borrow().wrapping_add(1);
+    let _ = released.send(next);
 }
 
 pub(crate) struct ResponseWriter {
@@ -144,7 +255,7 @@ impl RendererHandle {
         future: impl Future<Output = Result<T, exchange::Error>>,
     ) -> Result<T, TabError> {
         let started = Instant::now();
-        match timeout(self.policy.request_timeout, future).await {
+        match timeout(self.policy.request_timeout(), future).await {
             Ok(Ok(value)) => Ok(value),
             Ok(Err(_)) => Err(TabError::ActorStopped),
             Err(_) => {
@@ -176,27 +287,45 @@ impl RendererHandle {
             }
         };
         if bound_fresh {
-            let subscription = subscribe_renderer_events(
-                partition,
+            let subscription =
+                subscribe_renderer_events(partition, &self.client, &self.kill, self.id, registry);
+            *self.events.lock().unwrap_or_else(PoisonError::into_inner) = Some(subscription);
+            let detach = attach_service_workers(
+                &partition.service_workers,
+                self.id,
                 &self.client,
                 &self.kill,
-                self.id,
-                Arc::clone(registry),
             );
-            *self.events.lock().unwrap_or_else(PoisonError::into_inner) = Some(subscription);
+            self.tasks
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(detach);
         }
         Ok(())
     }
 
-    pub(crate) async fn assign_notify(&self, assignment: RendererAssignmentId) -> io::Result<()> {
-        self.client
-            .notify(HostNotice::Assign { assignment }, Queue::Data)
-            .await
-            .map_err(|_| io::Error::other("renderer stopped"))
+    pub(crate) async fn assign(&self, assignment: RendererAssignmentId) -> Result<(), TabError> {
+        let response = self
+            .bounded(
+                self.client
+                    .call(RendererCall::Assign { assignment }, Queue::Data),
+            )
+            .await?;
+        decode_reply(assignment, response).and_then(|reply| match reply {
+            Reply::Unit(result) => result,
+            other => Err(TabError::RendererUnavailable {
+                message: format!("unexpected assignment reply: {other:?}"),
+            }),
+        })
     }
 
     pub(crate) fn notify_lossy(&self, notice: HostNotice) -> bool {
         self.client.try_notify_lossy(notice, Queue::Data).is_ok()
+    }
+
+    // https://websockets.spec.whatwg.org/#feedback-from-the-protocol — an event a page waits on must not be dropped when the bounded queue is full, so the driver waits for room.
+    pub(crate) async fn notify(&self, notice: HostNotice) -> bool {
+        self.client.notify(notice, Queue::Data).await.is_ok()
     }
 
     pub(crate) fn try_notify_release(&self, assignment: RendererAssignmentId) {
@@ -362,6 +491,8 @@ impl RendererHandle {
                 let _ = timeout(remaining, &mut task).await;
             }
         }
+        // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/renderer_host/render_process_host_impl.cc — the process is gone, so its slot returns to the budget here, even while another reference still holds this handle.
+        self.slot.release();
     }
 }
 
@@ -422,6 +553,7 @@ struct ServiceContext {
     browser: crate::browser::BrowserHandle,
     dials: Arc<Mutex<HashMap<RequestId, ActiveDial>>>,
     prompt: Option<Arc<crate::prompt::PromptHandler>>,
+    extension_api: Arc<crate::extension::ExtensionApi>,
 }
 
 async fn reader_task(
@@ -489,6 +621,13 @@ async fn reader_task(
                     break;
                 }
             }
+            Frame::Notify(RendererNotice::ScreencastFrame { assignment, frame }) => {
+                if route_screencast_frame(&failure.registry, failure.renderer, assignment, frame)
+                    .is_err()
+                {
+                    break;
+                }
+            }
             other => {
                 if failure.router.route(other).is_err() {
                     break;
@@ -512,6 +651,7 @@ async fn service_task(mut server: BrowserServiceServer, context: ServiceContext)
             ServerInput::Notify(
                 RendererNotice::Events { .. }
                 | RendererNotice::WaiterSettled { .. }
+                | RendererNotice::ScreencastFrame { .. }
                 | RendererNotice::Ready
                 | RendererNotice::StartupFailed { .. },
             )
@@ -557,6 +697,23 @@ fn route_waiter_settled(
     Ok(())
 }
 
+// https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-screencastFrame
+fn route_screencast_frame(
+    registry: &AssignmentRegistry,
+    renderer: RendererId,
+    assignment: RendererAssignmentId,
+    frame: renderer::ScreencastFrame,
+) -> Result<(), RendererViolation> {
+    let Some(assignment) = live_assignment(registry, renderer, assignment)? else {
+        return Ok(());
+    };
+    if assignment.publish_screencast_frame(frame) {
+        Err(RendererViolation)
+    } else {
+        Ok(())
+    }
+}
+
 fn live_assignment(
     registry: &AssignmentRegistry,
     renderer: RendererId,
@@ -589,22 +746,27 @@ struct DialTask {
     tabs: TabRegistry,
     browser: crate::browser::BrowserHandle,
     site: Site,
-    tab_id: TabId,
+    tab_id: Option<TabId>,
 }
 
 impl DialTask {
     async fn race(&mut self) -> Result<renderer::DialOutcome, renderer::DialFailure> {
+        let top_frame = self
+            .tab_id
+            .and_then(|tab_id| self.tabs.frame_url(tab_id, FrameId::MAIN))
+            .and_then(|url| Url::parse(&url).ok());
         tokio::select! {
             biased;
             _ = self.kill.changed() => Err(renderer::DialFailure::Cancelled),
             _ = self.cancel.changed() => Err(renderer::DialFailure::Cancelled),
-            result = self.network.dial_request(
+            result = Box::pin(self.network.dial_request(
                 &self.request,
                 &self.initiator,
                 self.initiator_space,
                 self.assignment,
                 self.redirect.as_ref(),
-            ) => result,
+                top_frame.as_ref(),
+            )) => result,
         }
     }
 
@@ -625,7 +787,8 @@ impl DialTask {
     ) -> Result<renderer::DialOutcome, renderer::DialFailure> {
         self.cancel_streamed(outcome);
         if redirect_is_bodyless_get(&self.request, hop_status)
-            && let Ok(handle) = self.browser.tab(self.tab_id)
+            && let Some(tab_id) = self.tab_id
+            && let Ok(handle) = self.browser.tab(tab_id)
         {
             let navigation = crate::actor::NavigationInitiator {
                 origin: self.initiator.clone(),
@@ -677,15 +840,17 @@ impl DialTask {
         }
         if self.request.policy == renderer::RequestPolicy::FrameLoad
             && let Some(frame) = self.request.frame
+            && let Some(tab_id) = self.tab_id
             && let Ok(head) = &outcome
         {
             let mut cancel = |stream| self.network.cancel_stream(self.assignment, stream);
             let committed = commit_frame_load(
                 &self.tabs,
                 &self.site,
-                self.tab_id,
+                tab_id,
                 frame,
                 head,
+                self.assignment,
                 &mut cancel,
             );
             if committed
@@ -693,6 +858,44 @@ impl DialTask {
                 && let Some(assignment) = self.registry.resolve(self.assignment)
             {
                 assignment.refresh_grants(&self.tabs);
+            }
+            if committed
+                && !matches!(outcome.as_ref(), Ok(head) if matches!(head.status, 204 | 205 | 304))
+            {
+                if let Ok(head) = &outcome {
+                    let initiator = crate::network::origin_url(&self.initiator);
+                    let top_frame = self
+                        .tabs
+                        .frame_url(tab_id, FrameId::MAIN)
+                        .and_then(|url| Url::parse(&url).ok());
+                    let resource_type = if frame == FrameId::MAIN {
+                        dnr::ResourceType::MainFrame
+                    } else {
+                        dnr::ResourceType::SubFrame
+                    };
+                    let request = self.network.dnr_request(
+                        head.final_url.clone(),
+                        &head.final_method,
+                        resource_type,
+                        initiator.as_ref(),
+                        top_frame.as_ref(),
+                        Some(frame),
+                    );
+                    let parent = self.tabs.parent_of(tab_id, frame);
+                    self.network.dnr_record_document(
+                        frame,
+                        parent,
+                        dnr::DocumentKind::Committed,
+                        &request,
+                        &head.headers,
+                    );
+                }
+            } else if !committed {
+                if frame == FrameId::MAIN {
+                    self.network.dnr_reset_tab();
+                } else {
+                    self.network.dnr_forget_frame(frame);
+                }
             }
             if !committed {
                 outcome = Err(renderer::DialFailure::Cancelled);
@@ -748,15 +951,19 @@ async fn route_service_call(
             }
             send_reply(&context.responder, id, ServiceReply::Unit).await?;
         }
+        ServiceCall::ServiceWorker(call) => {
+            logging::trace!(target: "browser::service_worker", "async call {:?}", call);
+            let reply = route_service_worker_call(context, &assignment, call)?;
+            send_reply(&context.responder, id, ServiceReply::ServiceWorker(reply)).await?;
+        }
         ServiceCall::Messaging(MessagingCall::BroadcastPost {
             origin,
             name,
             payload,
             channel,
         }) => {
-            let origin = context
-                .tabs
-                .storage_key(assignment.tab, &assignment.site, &origin)
+            let origin = assignment
+                .storage_key(&context.tabs, &origin)
                 .ok_or(RendererViolation)?;
             assignment
                 .partition
@@ -775,6 +982,26 @@ async fn route_service_call(
         ServiceCall::BrowsingContext(call) => {
             return route_window_call(context, &assignment, id, call).await;
         }
+        ServiceCall::WebSocket(call) => {
+            return route_websocket_call(context, id, assignment_id, &assignment, call).await;
+        }
+        ServiceCall::Extension {
+            context: extension_context,
+            frame,
+            call,
+        } => {
+            let reply = context.extension_call(&assignment, extension_context, frame, call);
+            send_reply(&context.responder, id, ServiceReply::Extension(reply)).await?;
+        }
+        ServiceCall::ContentScripts { frame, url } => {
+            let injections = context.document_content_scripts(&assignment, frame, &url);
+            send_reply(
+                &context.responder,
+                id,
+                ServiceReply::ContentScripts(injections),
+            )
+            .await?;
+        }
     }
     Ok(())
 }
@@ -789,6 +1016,7 @@ fn destination_matches_policy(request: &renderer::DialRequest) -> bool {
             matches!(request.destination, net::Destination::Iframe)
         }
         renderer::RequestPolicy::Fetch(_)
+        | renderer::RequestPolicy::Ping(_)
         | renderer::RequestPolicy::ClassicScript { .. }
         | renderer::RequestPolicy::WorkerScript
         | renderer::RequestPolicy::ModuleWorkerScript { .. }
@@ -809,15 +1037,6 @@ fn partition_key_for(request: &renderer::DialRequest, site: &crate::site::Site) 
         net::Destination::Document { .. } => net::site(&request.url).map(|site| site.to_string()),
         net::Destination::Iframe | net::Destination::Subresource => site.as_partition_key(),
     }
-}
-
-// https://wicg.github.io/private-network-access/#integration-with-fetch
-pub(crate) fn dial_initiator_space(
-    tabs: &TabRegistry,
-    tab: TabId,
-    initiator: &url::Origin,
-) -> net::AddressSpace {
-    tabs.address_space_for(tab, initiator)
 }
 
 // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks
@@ -866,10 +1085,161 @@ fn redirect_navigation_referrer(
 ) -> Option<Url> {
     match &request.referrer {
         renderer::ReferrerRequest::Client { url } | renderer::ReferrerRequest::Url(url) => {
-            (url.origin() == *initiator).then(|| url.clone())
+            // https://url.spec.whatwg.org/#origin — an extension URL keeps the tuple origin the browser assigns its scheme
+            (web_origin::from_url(url) == *initiator).then(|| url.clone())
         }
         renderer::ReferrerRequest::NoReferrer => None,
     }
+}
+
+// https://html.spec.whatwg.org/multipage/browsers.html#determining-the-origin — the browser records the URL of every response it served. Only a data:, blob:, about:blank or about:srcdoc document is committed inside the renderer, and its reported URL may only stand in for a frame the browser has not committed.
+#[derive(Clone, Copy)]
+enum CssAction {
+    Insert,
+    Remove,
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/scripting#method-executeScript — Chrome words a host denial differently for a document target than for a user script target.
+#[derive(Clone, Copy)]
+enum AccessKind {
+    Host,
+    Page,
+}
+
+impl AccessKind {
+    fn message(self, url: &str) -> String {
+        match self {
+            Self::Host => format!(
+                "Cannot access contents of url \"{url}\". Extension manifest must request permission to access this host."
+            ),
+            Self::Page => "Cannot access contents of the page. Extension manifest must request permission to access the respective host.".to_owned(),
+        }
+    }
+}
+
+fn api_error(message: String) -> ExtensionApiReply {
+    ExtensionApiReply::Error { message }
+}
+
+fn content_script_unavailable() -> ExtensionApiReply {
+    api_error("This API is not available to content scripts.".to_owned())
+}
+
+fn structured_value(value: renderer::RemoteValue) -> StructuredValue {
+    match value {
+        renderer::RemoteValue::Undefined
+        | renderer::RemoteValue::Null
+        | renderer::RemoteValue::Node(_) => StructuredValue::Null,
+        renderer::RemoteValue::Bool(value) => StructuredValue::Bool(value),
+        renderer::RemoteValue::Number(value) => StructuredValue::Number(value),
+        renderer::RemoteValue::String(value) => StructuredValue::String(value),
+        renderer::RemoteValue::List(values) => {
+            StructuredValue::Array(values.into_iter().map(structured_value).collect())
+        }
+        renderer::RemoteValue::Map(values) => StructuredValue::Object(
+            values
+                .into_iter()
+                .map(|(key, value)| (key, structured_value(value)))
+                .collect(),
+        ),
+    }
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/scripting#method-executeScript — the renderer evaluates the browser-injected string as an expression, so a text script travels through an indirect eval, which returns the script's completion value like an injected file.
+fn eval_script(body: &str) -> Result<String, String> {
+    serde_json::to_string(body)
+        .map(|encoded| format!("(0, eval)({encoded})"))
+        .map_err(|_| "Could not serialize the script source.".to_owned())
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/scripting#method-removeCSS — an insertion is identified by the extension, the origin and the exact text or file name, so removing different CSS or a different origin matches nothing.
+fn css_id(extension: ::extensions::ExtensionId, origin: StyleOrigin, parts: &[&str]) -> u64 {
+    let mut bytes = extension.to_string().into_bytes();
+    bytes.push(0);
+    bytes.extend_from_slice(origin.name().as_bytes());
+    bytes.push(0);
+    for part in parts {
+        bytes.extend_from_slice(part.as_bytes());
+        bytes.push(0);
+    }
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+async fn apply_css(
+    browser: &crate::browser::BrowserHandle,
+    tab: TabId,
+    frames: &[crate::frames::FrameInfo],
+    items: &[(u64, String)],
+    origin: StyleOrigin,
+    action: CssAction,
+) -> Option<String> {
+    let Ok(handle) = browser.tab(tab) else {
+        return Some(format!("No tab with id: {}", tab.get()));
+    };
+    for frame in frames {
+        for (id, css) in items {
+            let result = match action {
+                CssAction::Insert => handle.insert_content_css(frame.id, *id, css, origin).await,
+                CssAction::Remove => handle.remove_content_css(frame.id, *id).await,
+            };
+            if result.is_err() {
+                return Some("Could not inject the style sheet.".to_owned());
+            }
+        }
+    }
+    None
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/offscreen#method-createDocument — the URL is relative to the extension or an absolute URL of that same extension.
+fn offscreen_url(extension: ::extensions::ExtensionId, url: &str) -> Option<Url> {
+    let parsed = match Url::parse(url) {
+        Ok(url) => url,
+        Err(_) => Url::parse(&format!(
+            "{}/{}",
+            extension.host(),
+            url.trim_start_matches('/')
+        ))
+        .ok()?,
+    };
+    if parsed.scheme() != "chrome-extension" {
+        return None;
+    }
+    if parsed.host_str() != Some(extension.to_string().as_str()) {
+        return None;
+    }
+    Some(parsed)
+}
+
+fn content_script_url(recorded: &Url, reported: &Url, initiator: Option<&Url>) -> Option<Url> {
+    if recorded == reported {
+        return Some(recorded.clone());
+    }
+    // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#run-time — the committed document is the one that runs, so a renderer cannot rewrite it.
+    if recorded.as_str() != "about:blank" {
+        return Some(recorded.clone());
+    }
+    // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-origin — a data: document has an opaque origin, so it makes no origin claim to check.
+    if reported.scheme() == "data" {
+        return Some(reported.clone());
+    }
+    if reported.scheme() == "about" && matches!(reported.path(), "blank" | "srcdoc") {
+        return Some(reported.clone());
+    }
+    // https://w3c.github.io/FileAPI/#blob-url-resolve — a blob: URL names the origin of the document that minted it, which must be the creator's site.
+    if reported.scheme() == "blob" {
+        let creator = initiator.and_then(Site::for_url);
+        let claimed = Site::for_origin(&reported.origin());
+        return match (creator, claimed) {
+            (Some(creator), Some(claimed)) if creator == claimed => Some(reported.clone()),
+            _ => None,
+        };
+    }
+    None
 }
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#check-a-navigation-response's-adherence-to-x-frame-options
@@ -881,6 +1251,7 @@ fn commit_frame_load(
     tab: TabId,
     frame: FrameId,
     head: &renderer::DialOutcome,
+    host: RendererAssignmentId,
     cancel_stream: &mut dyn FnMut(renderer::StreamId),
 ) -> bool {
     if frame == FrameId::MAIN {
@@ -899,6 +1270,7 @@ fn commit_frame_load(
                 tab,
                 &head.final_url,
                 crate::frames::MainSpace::Set(head.address_space),
+                Some(host),
             )
             .is_err()
         {
@@ -918,6 +1290,168 @@ fn commit_frame_load(
         .is_ok()
 }
 
+async fn route_websocket_call(
+    context: &ServiceContext,
+    id: RequestId,
+    _assignment_id: RendererAssignmentId,
+    assignment: &Assignment,
+    call: WebSocketCall,
+) -> Result<(), RendererViolation> {
+    let reply = websocket_control(context, assignment, call)?;
+    send_reply(&context.responder, id, reply).await
+}
+
+// https://websockets.spec.whatwg.org/#the-websocket-interface
+fn websocket_control(
+    context: &ServiceContext,
+    assignment: &Assignment,
+    call: WebSocketCall,
+) -> Result<ServiceReply, RendererViolation> {
+    match call {
+        WebSocketCall::Open(open) => {
+            open_websocket(context, assignment, *open)?;
+            Ok(ServiceReply::Unit)
+        }
+        WebSocketCall::Send { id, payload } => {
+            let _sent = assignment
+                .websockets
+                .send(id, crate::websocket::SocketCommand::Send(payload));
+            Ok(ServiceReply::Unit)
+        }
+        WebSocketCall::Close { id, code, reason } => {
+            let _sent = assignment
+                .websockets
+                .send(id, crate::websocket::SocketCommand::Close { code, reason });
+            Ok(ServiceReply::Unit)
+        }
+        WebSocketCall::Cancel { id } => {
+            let _removed = assignment.websockets.remove(id);
+            Ok(ServiceReply::Unit)
+        }
+    }
+}
+
+// https://websockets.spec.whatwg.org/#concept-websocket-establish
+fn open_websocket(
+    context: &ServiceContext,
+    assignment: &Assignment,
+    open: WebSocketOpen,
+) -> Result<(), RendererViolation> {
+    let initiator = match assignment.site.authorize_origin(&open.initiator) {
+        Some(initiator) => initiator,
+        None if open.initiator.is_opaque() => url::Origin::new_opaque(),
+        None => return Err(RendererViolation),
+    };
+    // https://websockets.spec.whatwg.org/#dom-websocket-websocket
+    if !matches!(open.url.scheme(), "ws" | "wss") || open.url.fragment().is_some() {
+        fail_websocket(assignment, open.target, open.id);
+        return Ok(());
+    }
+    // https://www.w3.org/TR/mixed-content/#should-block-fetch
+    let secure_client = secure_context::is_potentially_trustworthy(&initiator_url(&initiator));
+    if secure_client && !secure_context::is_potentially_trustworthy(&open.url) {
+        fail_websocket(assignment, open.target, open.id);
+        return Ok(());
+    }
+    let space = assignment.address_space(&context.tabs, &initiator);
+    let process = Arc::clone(assignment.process());
+    let network = assignment.network.clone();
+    let registry = Arc::downgrade(&assignment.websockets);
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    if !assignment.websockets.insert(open.id, tx) {
+        return Err(RendererViolation);
+    }
+    let assignment_id = assignment.id();
+    let target = open.target;
+    let frame = match target {
+        renderer::WebSocketTarget::Document { frame, .. } => Some(frame),
+        renderer::WebSocketTarget::Worker { .. } => None,
+    };
+    let id = open.id;
+    let request = net::WebSocketRequest {
+        url: open.url,
+        origin: initiator,
+        protocols: open.protocols,
+        initiator_space: space,
+        destination: net::Destination::Subresource,
+        partition_key: assignment.site.as_partition_key(),
+        owner: Some(assignment_id.get()),
+        header_modifications: Vec::new(),
+        cookie_header: None,
+        deadline: None,
+        max_message_bytes: crate::websocket::MAX_MESSAGE_BYTES,
+    };
+    rt::spawn(async move {
+        // https://websockets.spec.whatwg.org/#feedback-from-the-protocol
+        let notify = |event: renderer::WebSocketEvent| {
+            let process = Arc::clone(&process);
+            async move {
+                let _sent = process
+                    .notify(crate::wire::HostNotice::WebSocketEvent {
+                        assignment: assignment_id,
+                        target,
+                        id,
+                        event,
+                    })
+                    .await;
+            }
+        };
+        if let Ok(socket) = network.websocket(request, frame).await {
+            crate::websocket::drive(process, assignment_id, target, id, socket, rx, registry).await;
+        } else {
+            notify(renderer::WebSocketEvent::Fail).await;
+            notify(renderer::WebSocketEvent::Close {
+                code: 1006,
+                reason: String::new(),
+                clean: false,
+            })
+            .await;
+            if let Some(registry) = registry.upgrade() {
+                let _removed = registry.remove(id);
+            }
+        }
+    });
+    Ok(())
+}
+
+// https://websockets.spec.whatwg.org/#feedback-from-the-protocol
+fn fail_websocket(
+    assignment: &Assignment,
+    target: renderer::WebSocketTarget,
+    id: renderer::WebSocketId,
+) {
+    let process = Arc::clone(assignment.process());
+    let assignment_id = assignment.id();
+    rt::spawn(async move {
+        for event in [
+            renderer::WebSocketEvent::Fail,
+            renderer::WebSocketEvent::Close {
+                code: 1006,
+                reason: String::new(),
+                clean: false,
+            },
+        ] {
+            let _sent = process
+                .notify(crate::wire::HostNotice::WebSocketEvent {
+                    assignment: assignment_id,
+                    target,
+                    id,
+                    event,
+                })
+                .await;
+        }
+    });
+}
+
+fn initiator_url(origin: &url::Origin) -> Url {
+    match origin {
+        url::Origin::Tuple(..) => {
+            Url::parse(&origin.ascii_serialization()).unwrap_or_else(|_| net::about_blank())
+        }
+        url::Origin::Opaque(_) => net::about_blank(),
+    }
+}
+
 fn route_dial_call(
     context: &ServiceContext,
     id: RequestId,
@@ -926,15 +1460,11 @@ fn route_dial_call(
     mut request: Box<renderer::DialRequest>,
 ) -> Result<(), RendererViolation> {
     // https://fetch.spec.whatwg.org/#concept-request-origin
-    let initiator =
-        match context
-            .tabs
-            .authorize_origin(assignment.tab, &assignment.site, &request.initiator)
-        {
-            Some(initiator) => initiator,
-            None if request.initiator.is_opaque() => url::Origin::new_opaque(),
-            None => return Err(RendererViolation),
-        };
+    let initiator = match assignment.authorize_origin(&context.tabs, &request.initiator) {
+        Some(initiator) => initiator,
+        None if request.initiator.is_opaque() => url::Origin::new_opaque(),
+        None => return Err(RendererViolation),
+    };
     if !destination_matches_policy(&request) {
         return Err(RendererViolation);
     }
@@ -942,7 +1472,7 @@ fn route_dial_call(
         return Err(RendererViolation);
     }
     // https://wicg.github.io/private-network-access/#integration-with-fetch
-    let initiator_space = dial_initiator_space(&context.tabs, assignment.tab, &initiator);
+    let initiator_space = assignment.address_space(&context.tabs, &initiator);
     request.partition_key = partition_key_for(&request, &assignment.site);
     let blocked_navigation = Arc::new(Mutex::new(None));
     let redirect = main_frame_redirect_gate(&assignment.site, &request, &blocked_navigation);
@@ -977,7 +1507,7 @@ fn route_dial_call(
         tabs: context.tabs.clone(),
         browser: context.browser.clone(),
         site: assignment.site.clone(),
-        tab_id: assignment.tab,
+        tab_id: assignment.tab(),
     };
     rt::spawn(async move {
         let outcome = task.run().await;
@@ -997,9 +1527,12 @@ fn route_dial_call(
 }
 
 fn message_related(context: &ServiceContext, assignment: &Assignment, target: TabId) -> bool {
-    target == assignment.tab
-        || context.tabs.opener(target) == Some(assignment.tab)
-        || context.tabs.opener(assignment.tab) == Some(target)
+    let Some(tab) = assignment.tab() else {
+        return false;
+    };
+    target == tab
+        || context.tabs.opener(target) == Some(tab)
+        || context.tabs.opener(tab) == Some(target)
 }
 
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#script-closable
@@ -1039,7 +1572,7 @@ fn frame_blocked_by_headers(
     url: &Url,
     ancestors: &[url::Origin],
 ) -> bool {
-    let target_origin = url.origin();
+    let target_origin = web_origin::from_url(url);
     let mut has_frame_ancestors = false;
     for (name, value) in headers {
         if !name.eq_ignore_ascii_case("content-security-policy") {
@@ -1166,13 +1699,13 @@ fn window_initiator(
         user_activated,
     } = source;
     // https://w3c.github.io/webappsec-referrer-policy/#determine-requests-referrer
-    let origin = match tabs.authorize_origin(assignment.tab, &assignment.site, &claim) {
+    let origin = match assignment.authorize_origin(tabs, &claim) {
         Some(origin) => origin,
         None if claim.is_opaque() => url::Origin::new_opaque(),
         None => return Err(RendererViolation),
     };
-    let referrer = tabs
-        .allows_url(assignment.tab, &assignment.site, &referrer)
+    let referrer = assignment
+        .allows_url(tabs, &referrer)
         .then_some(referrer)
         .filter(|referrer| referrer.origin() == origin);
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#window-open-steps
@@ -1219,7 +1752,10 @@ fn plan_window_open(
         return Err(RendererViolation);
     }
     // https://html.spec.whatwg.org/multipage/browsers.html#sandboxed-auxiliary-navigation-browsing-context-flag
-    let Some(active) = context.tabs.frame_sandbox(assignment.tab, source.frame) else {
+    let Some(tab) = assignment.tab() else {
+        return Err(RendererViolation);
+    };
+    let Some(active) = context.tabs.frame_sandbox(tab, source.frame) else {
         return Err(RendererViolation);
     };
     if active.blocks_auxiliary_navigation() {
@@ -1246,7 +1782,7 @@ fn plan_window_open(
         crate::browser::OpenWindowOptions {
             url,
             target,
-            source: Some(assignment.tab),
+            source: Some(tab),
             source_frame: calling_frame,
             opener,
             initiator,
@@ -1270,11 +1806,10 @@ async fn open_browser_window(
             id: renderer::WindowId::new(opened.handle.id().get()),
             local: opened.local,
         });
-    if let Some(opened) = &window {
-        context.tabs.emit(
-            assignment.tab,
-            crate::actor::TabEvent::WindowOpened(opened.id.get()),
-        );
+    if let (Some(opened), Some(tab)) = (&window, assignment.tab()) {
+        context
+            .tabs
+            .emit(tab, crate::actor::TabEvent::WindowOpened(opened.id.get()));
     }
     window
 }
@@ -1465,17 +2000,20 @@ impl WindowRouter<'_> {
             assignment,
             request: id,
         } = self;
-        let Some(target) = context.tabs.find_by_name(assignment.tab, &name) else {
+        let Some(caller) = assignment.tab() else {
+            return Err(RendererViolation);
+        };
+        let Some(target) = context.tabs.find_by_name(caller, &name) else {
             return send_reply(&context.responder, id, ServiceReply::Window(None)).await;
         };
         if let Some(url) = url.and_then(navigable_popup_url) {
             // https://html.spec.whatwg.org/multipage/browsers.html#sandboxed-navigation-browsing-context-flag
-            let Some(active) = context.tabs.frame_sandbox(assignment.tab, source.frame) else {
+            let Some(active) = context.tabs.frame_sandbox(caller, source.frame) else {
                 return Err(RendererViolation);
             };
-            let created_by_caller = context.tabs.opener(target) == Some(assignment.tab)
+            let created_by_caller = context.tabs.opener(target) == Some(caller)
                 && context.tabs.opener_frame(target) == Some(source.frame);
-            if target != assignment.tab && active.blocks_navigation() && !created_by_caller {
+            if target != caller && active.blocks_navigation() && !created_by_caller {
                 logging::debug!(
                     target: "browser::tabs",
                     "window.open navigation refused: a sandboxed document cannot navigate another browsing context"
@@ -1500,6 +2038,10 @@ async fn route_window_call(
     id: RequestId,
     call: BrowsingContextCall,
 ) -> Result<(), RendererViolation> {
+    // https://w3c.github.io/ServiceWorker/#service-worker-lifetime — a client-less worker owns no browsing context, so it cannot open, name, navigate or close one.
+    let Some(tab) = assignment.tab() else {
+        return Err(RendererViolation);
+    };
     match call {
         BrowsingContextCall::WindowOpen {
             url,
@@ -1517,7 +2059,7 @@ async fn route_window_call(
         }
         BrowsingContextCall::WindowName { change } => {
             // https://html.spec.whatwg.org/multipage/document-sequences.html#the-rules-for-choosing-a-navigable
-            match context.tabs.rename(assignment.tab, change) {
+            match context.tabs.rename(tab, change) {
                 Ok(())
                 | Err(
                     crate::browser::RegistryError::UnknownTab(_)
@@ -1558,17 +2100,12 @@ async fn route_window_call(
             let target = TabId::new(window.get());
             // https://html.spec.whatwg.org/multipage/window-object.html#dom-window-close
             send_reply(&context.responder, id, ServiceReply::Unit).await?;
-            spawn_window_close(
-                context.browser.clone(),
-                context.tabs.clone(),
-                assignment.tab,
-                target,
-            );
+            spawn_window_close(context.browser.clone(), context.tabs.clone(), tab, target);
         }
         BrowsingContextCall::Opener => {
             let opener = context
                 .tabs
-                .opener(assignment.tab)
+                .opener(tab)
                 .map(|tab| renderer::WindowId::new(tab.get()));
             send_reply(&context.responder, id, ServiceReply::Window(opener)).await?;
         }
@@ -1581,15 +2118,7 @@ async fn route_window_call(
             message,
             default_value,
         } => {
-            spawn_user_prompt(
-                context,
-                assignment.tab,
-                id,
-                frame,
-                kind,
-                message,
-                default_value,
-            );
+            spawn_user_prompt(context, tab, id, frame, kind, message, default_value);
         }
     }
     Ok(())
@@ -1602,10 +2131,7 @@ async fn route_window_message(
     window: renderer::WindowId,
     message: renderer::PostedMessage,
 ) -> Result<(), RendererViolation> {
-    if !context
-        .tabs
-        .allows_message_origin(assignment.tab, &assignment.site, &message.origin)
-    {
+    if !assignment.allows_message_origin(&context.tabs, &message.origin) {
         return Err(RendererViolation);
     }
     let target = TabId::new(window.get());
@@ -1624,6 +2150,9 @@ async fn route_navigate_top_level(
     url: Url,
     source: renderer::NavigationSource,
 ) -> Result<(), RendererViolation> {
+    let Some(tab) = assignment.tab() else {
+        return Err(RendererViolation);
+    };
     if let Some(url) = navigable_popup_url(url) {
         let initiator = window_initiator(
             &context.tabs,
@@ -1631,7 +2160,7 @@ async fn route_navigate_top_level(
             source,
             renderer::OpenerPolicy::Keep,
         )?;
-        if let Ok(handle) = context.browser.tab(assignment.tab) {
+        if let Ok(handle) = context.browser.tab(tab) {
             rt::spawn(async move {
                 let _result = handle.goto_from(url.as_str(), initiator).await;
             });
@@ -1677,9 +2206,12 @@ async fn route_frame_created(
     kind: renderer::FrameKind,
     sandbox: renderer::SandboxFlags,
 ) -> Result<(), RendererViolation> {
+    let Some(tab) = assignment.tab() else {
+        return Err(RendererViolation);
+    };
     match context
         .tabs
-        .register_frame(assignment.tab, frame, parent, kind, sandbox)
+        .register_frame(tab, frame, parent, kind, sandbox, assignment.id())
     {
         Ok(false) => return Err(RendererViolation),
         Ok(true)
@@ -1697,7 +2229,10 @@ async fn route_frame_destroyed(
     id: RequestId,
     frame: FrameId,
 ) -> Result<(), RendererViolation> {
-    match context.tabs.remove_frame(assignment.tab, frame) {
+    let Some(tab) = assignment.tab() else {
+        return Err(RendererViolation);
+    };
+    match context.tabs.remove_frame(tab, frame) {
         Ok(true) => assignment.refresh_grants(&context.tabs),
         Ok(false) => return Err(RendererViolation),
         Err(
@@ -1801,7 +2336,7 @@ impl StorageRouter<'_> {
         &self,
         scope: u64,
         origin: &renderer::SerializedOrigin,
-        contents: String,
+        contents: Vec<u8>,
         content_type: String,
     ) -> Result<ServiceReply, RendererViolation> {
         let origin = self.authorize_blob_origin(origin)?;
@@ -1856,11 +2391,7 @@ impl StorageRouter<'_> {
         &self,
         claim: &renderer::SerializedOrigin,
     ) -> Result<Option<url::Origin>, RendererViolation> {
-        match self
-            .context
-            .tabs
-            .authorize_origin(self.authority.tab, &self.authority.site, claim)
-        {
+        match self.authority.authorize_origin(&self.context.tabs, claim) {
             Some(origin) => Ok(Some(origin)),
             None if claim.is_opaque() => Ok(None),
             None => Err(RendererViolation),
@@ -1929,20 +2460,15 @@ impl StorageRouter<'_> {
     }
 
     fn key(&self, origin: &renderer::SerializedOrigin) -> Result<StorageKey, RendererViolation> {
-        self.context
-            .tabs
-            .storage_key(self.authority.tab, &self.authority.site, origin)
+        self.authority
+            .storage_key(&self.context.tabs, origin)
             .ok_or(RendererViolation)
     }
 
     fn authorize_cookie_url(&self, url: &str) -> Result<Url, RendererViolation> {
         Url::parse(url)
             .ok()
-            .filter(|parsed| {
-                self.context
-                    .tabs
-                    .allows_url(self.authority.tab, &self.authority.site, parsed)
-            })
+            .filter(|parsed| self.authority.allows_url(&self.context.tabs, parsed))
             .ok_or(RendererViolation)
     }
 
@@ -1951,11 +2477,7 @@ impl StorageRouter<'_> {
             .ok()
             .filter(|parsed| {
                 matches!(parsed.scheme(), "about" | "data")
-                    || self.context.tabs.allows_url(
-                        self.authority.tab,
-                        &self.authority.site,
-                        parsed,
-                    )
+                    || self.authority.allows_url(&self.context.tabs, parsed)
             })
             .map(|_| ())
             .ok_or(RendererViolation)
@@ -1964,7 +2486,10 @@ impl StorageRouter<'_> {
     fn get(&self, kind: StorageKind, origin: &StorageKey, key: &str) -> ServiceReply {
         let value = match kind {
             StorageKind::Local => self.authority.partition.local_storage.get(origin, key),
-            StorageKind::Session => self.context.sessions.get(self.authority.tab, origin, key),
+            StorageKind::Session => self
+                .authority
+                .tab()
+                .and_then(|tab| self.context.sessions.get(tab, origin, key)),
             StorageKind::IndexedDb => self.authority.partition.indexed_db.get(origin, key),
         };
         ServiceReply::StorageValue(value)
@@ -1973,7 +2498,10 @@ impl StorageRouter<'_> {
     fn keys(&self, kind: StorageKind, origin: &StorageKey) -> ServiceReply {
         let keys = match kind {
             StorageKind::Local => self.authority.partition.local_storage.keys(origin),
-            StorageKind::Session => self.context.sessions.keys(self.authority.tab, origin),
+            StorageKind::Session => self
+                .authority
+                .tab()
+                .map_or_else(Vec::new, |tab| self.context.sessions.keys(tab, origin)),
             StorageKind::IndexedDb => self.authority.partition.indexed_db.keys(origin),
         };
         ServiceReply::StorageKeys(keys)
@@ -1996,9 +2524,8 @@ impl StorageRouter<'_> {
                 .local_storage
                 .set(origin, key, value),
             StorageKind::Session => {
-                self.context
-                    .sessions
-                    .set(self.authority.tab, origin, key, value)
+                let tab = self.authority.tab().ok_or(RendererViolation)?;
+                self.context.sessions.set(tab, origin, key, value)
             }
             StorageKind::IndexedDb => self.authority.partition.indexed_db.set(origin, key, value),
         };
@@ -2023,10 +2550,10 @@ impl StorageRouter<'_> {
         self.authorize_storage_event_url(url)?;
         let change = match kind {
             StorageKind::Local => self.authority.partition.local_storage.remove(origin, key),
-            StorageKind::Session => self
-                .context
-                .sessions
-                .remove(self.authority.tab, origin, key),
+            StorageKind::Session => {
+                let tab = self.authority.tab().ok_or(RendererViolation)?;
+                self.context.sessions.remove(tab, origin, key)
+            }
             StorageKind::IndexedDb => self.authority.partition.indexed_db.remove(origin, key),
         };
         self.publish(source, kind, origin, url, change.as_ref());
@@ -2043,7 +2570,10 @@ impl StorageRouter<'_> {
         self.authorize_storage_event_url(url)?;
         let change = match kind {
             StorageKind::Local => self.authority.partition.local_storage.clear(origin),
-            StorageKind::Session => self.context.sessions.clear(self.authority.tab, origin),
+            StorageKind::Session => {
+                let tab = self.authority.tab().ok_or(RendererViolation)?;
+                self.context.sessions.clear(tab, origin)
+            }
             StorageKind::IndexedDb => self.authority.partition.indexed_db.clear(origin),
         };
         self.publish(source, kind, origin, url, change.as_ref());
@@ -2131,9 +2661,7 @@ impl ServiceContext {
                 payload,
                 channel,
             }) => {
-                let origin = self
-                    .tabs
-                    .storage_key(authority.tab, &authority.site, &origin)?;
+                let origin = authority.storage_key(&self.tabs, &origin)?;
                 authority
                     .partition
                     .events
@@ -2145,7 +2673,25 @@ impl ServiceContext {
                     }));
                 Some(ServiceReply::Unit)
             }
+            ServiceCall::ServiceWorker(call) => Some(ServiceReply::ServiceWorker(
+                route_service_worker_call(self, &authority, call).ok()?,
+            )),
             ServiceCall::BrowsingContext(call) => self.sync_window_call(&authority, call),
+            // https://websockets.spec.whatwg.org/#concept-websocket-establish — establishment spawns on the browser runtime, so a synchronous host call leaves it to the asynchronous service path.
+            ServiceCall::WebSocket(_) => None,
+            ServiceCall::Extension {
+                context: extension_context,
+                frame,
+                call,
+            } => Some(ServiceReply::Extension(self.extension_call(
+                &authority,
+                extension_context,
+                frame,
+                call,
+            ))),
+            ServiceCall::ContentScripts { frame, url } => Some(ServiceReply::ContentScripts(
+                self.document_content_scripts(&authority, frame, &url),
+            )),
             ServiceCall::Network(NetworkCall::CancelStream { id }) => {
                 authority.network.cancel_stream(assignment, id);
                 Some(ServiceReply::Unit)
@@ -2153,9 +2699,28 @@ impl ServiceContext {
             ServiceCall::Network(NetworkCall::DialRead { id }) => {
                 Some(sync_dial_read(&self.kill, &authority, assignment, id))
             }
-            ServiceCall::Network(NetworkCall::Dial(_)) => Some(ServiceReply::Dial(Box::new(Err(
-                renderer::DialFailure::Connect,
-            )))),
+            ServiceCall::Network(NetworkCall::Dial(request)) => {
+                if request.url.scheme() != crate::extension::EXTENSION_SCHEME
+                    || !destination_matches_policy(&request)
+                    || !main_frame_load_allowed(&authority.site, &request)
+                {
+                    return Some(ServiceReply::Dial(Box::new(Err(
+                        renderer::DialFailure::Connect,
+                    ))));
+                }
+                let initiator = match authority.authorize_origin(&self.tabs, &request.initiator) {
+                    Some(initiator) => initiator,
+                    None if request.initiator.is_opaque() => url::Origin::new_opaque(),
+                    None => {
+                        return Some(ServiceReply::Dial(Box::new(Err(
+                            renderer::DialFailure::Connect,
+                        ))));
+                    }
+                };
+                Some(ServiceReply::Dial(Box::new(
+                    authority.network.extension_dial_sync(&request, &initiator),
+                )))
+            }
             ServiceCall::Network(NetworkCall::CancelDial { .. }) => Some(ServiceReply::Unit),
         }
     }
@@ -2168,9 +2733,11 @@ impl ServiceContext {
         kind: renderer::FrameKind,
         sandbox: renderer::SandboxFlags,
     ) -> Option<ServiceReply> {
+        // https://w3c.github.io/ServiceWorker/#service-worker-lifetime — a client-less worker owns no browsing context.
+        let tab = assignment.tab()?;
         match self
             .tabs
-            .register_frame(assignment.tab, frame, parent, kind, sandbox)
+            .register_frame(tab, frame, parent, kind, sandbox, assignment.id())
         {
             Ok(true)
             | Err(
@@ -2186,7 +2753,8 @@ impl ServiceContext {
         assignment: &Assignment,
         frame: FrameId,
     ) -> Option<ServiceReply> {
-        match self.tabs.remove_frame(assignment.tab, frame) {
+        let tab = assignment.tab()?;
+        match self.tabs.remove_frame(tab, frame) {
             Ok(true) => {
                 assignment.refresh_grants(&self.tabs);
                 Some(ServiceReply::Unit)
@@ -2199,14 +2767,816 @@ impl ServiceContext {
         }
     }
 
+    fn extension_call(
+        &self,
+        assignment: &Arc<Assignment>,
+        context: ExtensionContext,
+        frame: FrameId,
+        call: ExtensionApiCall,
+    ) -> ExtensionApiReply {
+        let caller = match self.extension_caller(assignment, context, frame) {
+            Ok(caller) => caller,
+            Err(reply) => return reply,
+        };
+        let extension = caller.extension;
+        let kind = caller.kind;
+        let reply = match call {
+            // https://developer.chrome.com/docs/extensions/reference/api/scripting — a call that targets a tab names its frames against the browser's own commit records, so the browser answers it where it can reach the tab registry.
+            ExtensionApiCall::Scripting(ScriptingApiCall::ExecuteScript(injection)) => {
+                self.scripting_execute(&caller, &injection)
+            }
+            ExtensionApiCall::Scripting(ScriptingApiCall::InsertCss(injection)) => {
+                self.scripting_css(&caller, &injection, CssAction::Insert)
+            }
+            ExtensionApiCall::Scripting(ScriptingApiCall::RemoveCss(injection)) => {
+                self.scripting_css(&caller, &injection, CssAction::Remove)
+            }
+            ExtensionApiCall::UserScripts(UserScriptsApiCall::Execute(injection)) => {
+                self.user_scripts_execute(&caller, &injection)
+            }
+            ExtensionApiCall::Offscreen(OffscreenApiCall::CreateDocument {
+                url,
+                reasons,
+                justification,
+            }) => self.offscreen_create(&caller, &url, &reasons, &justification),
+            ExtensionApiCall::Offscreen(OffscreenApiCall::CloseDocument) => {
+                self.offscreen_close(&caller)
+            }
+            ExtensionApiCall::Offscreen(OffscreenApiCall::HasDocument) => {
+                self.offscreen_has(&caller)
+            }
+            // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#understand-content-script-capabilities — a content script never sees the browser's tab or window surface.
+            ExtensionApiCall::Tabs(_)
+            | ExtensionApiCall::Windows(_)
+            | ExtensionApiCall::Action(_)
+                if kind == ExtensionContextKind::ContentScript =>
+            {
+                ExtensionApiReply::Error {
+                    message: "This API is not available to content scripts.".to_owned(),
+                }
+            }
+            ExtensionApiCall::Tabs(call) => TabsService {
+                registry: &self.tabs,
+                browser: &self.browser,
+                api: &self.extension_api,
+            }
+            .call(&caller, call),
+            ExtensionApiCall::Windows(call) => WindowsService {
+                registry: &self.tabs,
+                browser: &self.browser,
+                api: &self.extension_api,
+            }
+            .call(&caller, call),
+            ExtensionApiCall::Action(ActionApiCall::OpenPopup { window_id }) => {
+                self.open_action_popup(&caller, window_id)
+            }
+            // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#understand-content-script-capabilities — a content script never opens the options page or reloads the extension.
+            ExtensionApiCall::Runtime(RuntimeApiCall::OpenOptionsPage)
+                if kind != ExtensionContextKind::ContentScript =>
+            {
+                self.open_options_page(extension, assignment)
+            }
+            ExtensionApiCall::Runtime(RuntimeApiCall::Reload)
+                if kind != ExtensionContextKind::ContentScript =>
+            {
+                self.reload_extension(extension);
+                ExtensionApiReply::Value(::extensions::StructuredValue::Null)
+            }
+            call => self.extension_api.dispatch(&caller, call),
+        };
+        assignment
+            .partition
+            .service_workers
+            .touch_assignment(assignment.id());
+        reply
+    }
+
+    fn extension_caller(
+        &self,
+        assignment: &Arc<Assignment>,
+        context: ExtensionContext,
+        frame: FrameId,
+    ) -> Result<ExtensionCaller, ExtensionApiReply> {
+        let tab = assignment.tab();
+        let (extension, kind, url, sender_frame) = match context {
+            ExtensionContext::Page => {
+                let Site::Extension(extension) = assignment.site else {
+                    return Err(ExtensionApiReply::Error {
+                        message: "Extension context invalidated.".to_owned(),
+                    });
+                };
+                // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — a worker owns no frame, and the browser knows which assignment it is.
+                if assignment
+                    .partition
+                    .service_workers
+                    .is_extension_worker(extension, assignment.id())
+                {
+                    (
+                        extension,
+                        ExtensionContextKind::ServiceWorker,
+                        Some(extension_url(extension, "/")),
+                        None,
+                    )
+                } else {
+                    let Some(tab) = tab else {
+                        return Err(ExtensionApiReply::Error {
+                            message: "Extension context invalidated.".to_owned(),
+                        });
+                    };
+                    // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks — a renderer may only speak for a frame it committed in this tab.
+                    let Some(hosted) = self.tabs.hosted_frame(tab, assignment.id(), frame) else {
+                        return Err(ExtensionApiReply::Error {
+                            message: "Extension context invalidated.".to_owned(),
+                        });
+                    };
+                    // https://developer.chrome.com/docs/extensions/reference/api/runtime#type-MessageSender — a document sender names the tab, not a subframe.
+                    (extension, ExtensionContextKind::Document, hosted.url, None)
+                }
+            }
+            // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts — a web-page renderer may only speak for an extension this frame actually hosts.
+            ExtensionContext::ContentScript { extension } => {
+                let Some(tab) = tab else {
+                    return Err(ExtensionApiReply::Error {
+                        message: "Extension context invalidated.".to_owned(),
+                    });
+                };
+                let Some(hosted) = self.tabs.hosted_frame(tab, assignment.id(), frame) else {
+                    return Err(ExtensionApiReply::Error {
+                        message: "Extension context invalidated.".to_owned(),
+                    });
+                };
+                let hosted_here = hosted
+                    .content_scripts
+                    .iter()
+                    .any(|world| world.extension == extension);
+                if !hosted_here {
+                    return Err(ExtensionApiReply::Error {
+                        message: "Extension context invalidated.".to_owned(),
+                    });
+                }
+                // https://developer.chrome.com/docs/extensions/reference/api/runtime#type-MessageSender — only a content script sender names its frame.
+                (
+                    extension,
+                    ExtensionContextKind::ContentScript,
+                    hosted.url,
+                    Some(frame.get()),
+                )
+            }
+        };
+        if kind == ExtensionContextKind::Document && frame != FrameId::MAIN {
+            return Err(ExtensionApiReply::Error {
+                message: "Extension context invalidated.".to_owned(),
+            });
+        }
+        Ok(ExtensionCaller {
+            extension,
+            assignment: assignment.id(),
+            tab: tab.map(TabId::get),
+            frame: sender_frame,
+            url,
+            kind,
+        })
+    }
+    // https://developer.chrome.com/docs/extensions/reference/api/scripting#method-executeScript
+    fn scripting_execute(
+        &self,
+        caller: &ExtensionCaller,
+        injection: &ScriptInjection,
+    ) -> ExtensionApiReply {
+        if caller.kind == ExtensionContextKind::ContentScript {
+            return content_script_unavailable();
+        }
+        if let Err(reply) = self.extension_api.require_scripting(caller) {
+            return reply;
+        }
+        let extension = caller.extension;
+        let (tab, frames) =
+            match self.scripting_frames(extension, &injection.target, AccessKind::Host) {
+                Ok(frames) => frames,
+                Err(message) => return api_error(message),
+            };
+        let source = match self.script_source(extension, injection) {
+            Ok(source) => source,
+            Err(message) => return api_error(message),
+        };
+        let world = match injection.world {
+            World::Main => renderer::ScriptSource::Page(source),
+            World::Isolated => renderer::ScriptSource::ExtensionIsolated {
+                extension,
+                world: self.extension_api.extension_name(extension),
+                source,
+            },
+            World::UserScript => {
+                return api_error(
+                    "The USER_SCRIPT world is only available to user scripts.".to_owned(),
+                );
+            }
+        };
+        self.spawn_script(extension, tab, frames, world)
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/userScripts#method-execute
+    fn user_scripts_execute(
+        &self,
+        caller: &ExtensionCaller,
+        injection: &UserScriptInjection,
+    ) -> ExtensionApiReply {
+        if caller.kind == ExtensionContextKind::ContentScript {
+            return content_script_unavailable();
+        }
+        if let Err(reply) = self.extension_api.require_user_scripts(caller) {
+            return reply;
+        }
+        let extension = caller.extension;
+        if let Err(message) = validate_world_id(injection.world_id.as_deref()) {
+            return api_error(message);
+        }
+        let (tab, frames) =
+            match self.scripting_frames(extension, &injection.target, AccessKind::Page) {
+                Ok(frames) => frames,
+                Err(message) => return api_error(message),
+            };
+        let sources = match self
+            .extension_api
+            .resolve_user_script_sources(extension, &injection.js)
+        {
+            Ok(sources) => sources,
+            Err(message) => return api_error(message),
+        };
+        let world = renderer::ScriptSource::ExtensionUserScript {
+            extension,
+            world: user_script_world_name(
+                &self.extension_api.extension_name(extension),
+                injection.world_id.as_deref().filter(|id| !id.is_empty()),
+            ),
+            source: match eval_script(&sources.join("\n")) {
+                Ok(source) => source,
+                Err(message) => return api_error(message),
+            },
+        };
+        self.spawn_script(extension, tab, frames, world)
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/scripting#method-insertCSS
+    fn scripting_css(
+        &self,
+        caller: &ExtensionCaller,
+        injection: &CssInjection,
+        action: CssAction,
+    ) -> ExtensionApiReply {
+        if caller.kind == ExtensionContextKind::ContentScript {
+            return content_script_unavailable();
+        }
+        if let Err(reply) = self.extension_api.require_scripting(caller) {
+            return reply;
+        }
+        let extension = caller.extension;
+        let (tab, frames) =
+            match self.scripting_frames(extension, &injection.target, AccessKind::Host) {
+                Ok(frames) => frames,
+                Err(message) => return api_error(message),
+            };
+        let items = match self.css_items(extension, injection) {
+            Ok(items) => items,
+            Err(message) => return api_error(message),
+        };
+        let origin = injection.origin;
+        let request_id = self.extension_api.next_id();
+        let api = Arc::clone(&self.extension_api);
+        let browser = self.browser.clone();
+        rt::spawn(async move {
+            let error = apply_css(&browser, tab, &frames, &items, origin, action).await;
+            match error {
+                Some(message) => api.resolve_pending(extension, request_id, None, Some(message)),
+                None => api.resolve_pending(
+                    extension,
+                    request_id,
+                    Some(::extensions::StructuredValue::Null),
+                    None,
+                ),
+            }
+        });
+        ExtensionApiReply::Pending(request_id)
+    }
+
+    fn css_items(
+        &self,
+        extension: ::extensions::ExtensionId,
+        injection: &CssInjection,
+    ) -> Result<Vec<(u64, String)>, String> {
+        let origin = injection.origin;
+        match (&injection.css, &injection.files) {
+            (Some(_), Some(_)) | (None, None) => {
+                Err("Exactly one of 'css' and 'files' must be specified.".to_owned())
+            }
+            (Some(css), None) => Ok(vec![(
+                css_id(extension, origin, &[css.as_str()]),
+                css.clone(),
+            )]),
+            (None, Some(files)) => {
+                if files.is_empty() {
+                    return Err("At least one file must be specified.".to_owned());
+                }
+                check_duplicate_files(files)?;
+                let bodies = self.extension_api.resolve_script_files(extension, files)?;
+                let mut items = Vec::with_capacity(files.len());
+                for (file, body) in files.iter().zip(bodies) {
+                    items.push((css_id(extension, origin, &[file.as_str()]), body));
+                }
+                Ok(items)
+            }
+        }
+    }
+
+    fn script_source(
+        &self,
+        extension: ::extensions::ExtensionId,
+        injection: &ScriptInjection,
+    ) -> Result<String, String> {
+        if injection.func.is_some() && injection.function.is_some() {
+            return Err(
+                "Both 'func' and 'function' were specified. Only 'func' should be used.".to_owned(),
+            );
+        }
+        let function = injection.func.as_deref().or(injection.function.as_deref());
+        match (function, &injection.files) {
+            (Some(function), None) => {
+                let args = injection.args.clone().unwrap_or_default();
+                let args = serde_json::to_string(&args)
+                    .map_err(|_| "Could not serialize the arguments.".to_owned())?;
+                Ok(format!("({function}).apply(undefined, {args})"))
+            }
+            (Some(_), Some(_)) => {
+                Err("Exactly one of 'func' and 'files' must be specified".to_owned())
+            }
+            (None, Some(files)) => {
+                if files.is_empty() {
+                    return Err("At least one file must be specified.".to_owned());
+                }
+                if injection.args.as_ref().is_some_and(|args| !args.is_empty()) {
+                    return Err("'args' may not be used with file injections.".to_owned());
+                }
+                check_duplicate_files(files)?;
+                let body = self
+                    .extension_api
+                    .resolve_script_files(extension, files)?
+                    .join("\n");
+                eval_script(&body)
+            }
+            (None, None) => Err("Exactly one of 'func' and 'files' must be specified".to_owned()),
+        }
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/scripting#type-InjectionTarget — a target names frames by the browser's own commit records, never by a value the renderer supplies.
+    fn scripting_frames(
+        &self,
+        extension: ::extensions::ExtensionId,
+        target: &InjectionTarget,
+        access: AccessKind,
+    ) -> Result<(TabId, Vec<crate::frames::FrameInfo>), String> {
+        let tab_id = target.tab_id;
+        let tab = u64::try_from(tab_id)
+            .ok()
+            .map(TabId::new)
+            .ok_or_else(|| format!("No tab with id: {tab_id}"))?;
+        if self.browser.tab(tab).is_err() {
+            return Err(format!("No tab with id: {tab_id}"));
+        }
+        let frames = self.tabs.frame_snapshot(tab);
+        let Some(main) = frames.iter().find(|frame| frame.id == FrameId::MAIN) else {
+            return Err(format!("No tab with id: {tab_id}"));
+        };
+        if !self.scripting_frame_allowed(extension, tab, &main.url) {
+            return Err(access.message(&main.url));
+        }
+        if target.all_frames && (target.frame_ids.is_some() || target.document_ids.is_some()) {
+            return Err(
+                "Cannot specify 'allFrames' if either 'frameIds' or 'documentIds' is specified."
+                    .to_owned(),
+            );
+        }
+        if target.frame_ids.is_some() && target.document_ids.is_some() {
+            return Err("Cannot specify both 'frameIds' and 'documentIds'.".to_owned());
+        }
+        if let Some(ids) = &target.frame_ids {
+            let mut selected = Vec::with_capacity(ids.len());
+            for id in ids {
+                let frame = frames
+                    .iter()
+                    .find(|frame| i64::try_from(frame.id.get()).ok() == Some(*id))
+                    .ok_or_else(|| format!("No frame with id {id} in tab with id {tab_id}"))?;
+                if !self.scripting_frame_allowed(extension, tab, &frame.url) {
+                    return Err(access.message(&frame.url));
+                }
+                if !selected
+                    .iter()
+                    .any(|existing: &crate::frames::FrameInfo| existing.id == frame.id)
+                {
+                    selected.push(frame.clone());
+                }
+            }
+            return Ok((tab, selected));
+        }
+        if let Some(ids) = &target.document_ids {
+            let mut selected = Vec::with_capacity(ids.len());
+            for id in ids {
+                let frame = frames
+                    .iter()
+                    .find(|frame| frame.document_id == *id)
+                    .ok_or_else(|| format!("No document with id {id} in tab with id {tab_id}"))?;
+                if !self.scripting_frame_allowed(extension, tab, &frame.url) {
+                    return Err(access.message(&frame.url));
+                }
+                if !selected
+                    .iter()
+                    .any(|existing: &crate::frames::FrameInfo| existing.id == frame.id)
+                {
+                    selected.push(frame.clone());
+                }
+            }
+            return Ok((tab, selected));
+        }
+        if target.all_frames {
+            return Ok((
+                tab,
+                frames
+                    .into_iter()
+                    .filter(|frame| self.scripting_frame_allowed(extension, tab, &frame.url))
+                    .collect(),
+            ));
+        }
+        Ok((tab, vec![main.clone()]))
+    }
+
+    fn scripting_frame_allowed(
+        &self,
+        extension: ::extensions::ExtensionId,
+        tab: TabId,
+        url: &str,
+    ) -> bool {
+        let Ok(url) = Url::parse(url) else {
+            return false;
+        };
+        self.extension_api
+            .scripting_frame_allowed(extension, tab, &url)
+    }
+
+    fn spawn_script(
+        &self,
+        extension: ::extensions::ExtensionId,
+        tab: TabId,
+        frames: Vec<crate::frames::FrameInfo>,
+        source: renderer::ScriptSource<String>,
+    ) -> ExtensionApiReply {
+        // https://developer.chrome.com/docs/extensions/reference/api/scripting#method-executeScript — a script injected into the isolated world joins that extension's content-script worlds, so its chrome.runtime calls name a context the browser hosts and tabs.sendMessage reaches the listeners it registers.
+        if let renderer::ScriptSource::ExtensionIsolated { .. } = &source {
+            let world = crate::frames::ContentScriptWorld {
+                extension,
+                name: self.extension_api.extension_name(extension),
+            };
+            for frame in &frames {
+                let mut worlds = self.tabs.content_scripts(tab, frame.id);
+                if !worlds.contains(&world) {
+                    worlds.push(world.clone());
+                    if self.tabs.set_content_scripts(tab, frame.id, worlds).is_ok() {
+                        self.tabs.emit(
+                            tab,
+                            crate::actor::TabEvent::ContentScriptWorld {
+                                frame: frame.id,
+                                extension,
+                                name: world.name.clone(),
+                            },
+                        );
+                    }
+                }
+                if let Some(host) = self.tabs.frame_host(tab, frame.id)
+                    && let Some(assignment) = self.registry.live_assignment(host)
+                {
+                    assignment.subscribe_content_script(extension);
+                }
+            }
+        }
+        let request_id = self.extension_api.next_id();
+        let api = Arc::clone(&self.extension_api);
+        let browser = self.browser.clone();
+        rt::spawn(async move {
+            let mut results = Vec::with_capacity(frames.len());
+            for frame in frames {
+                let frame_id = frame.id.get();
+                let entry = match browser.tab(tab) {
+                    Ok(handle) => match handle
+                        .execute_script(crate::actor::ExecuteScriptOptions {
+                            frame: frame.id,
+                            source: source.as_ref(),
+                            timeout: None,
+                        })
+                        .await
+                    {
+                        Ok(value) => InjectionResult {
+                            document_id: frame.document_id.clone(),
+                            frame_id,
+                            result: Some(structured_value(value)),
+                            error: None,
+                        },
+                        // https://developer.chrome.com/docs/extensions/reference/api/scripting#method-executeScript — a script that throws still answers that frame, with a null result.
+                        Err(TabError::Script(_)) => InjectionResult {
+                            document_id: frame.document_id.clone(),
+                            frame_id,
+                            result: Some(StructuredValue::Null),
+                            error: None,
+                        },
+                        Err(_) => InjectionResult {
+                            document_id: frame.document_id.clone(),
+                            frame_id,
+                            result: None,
+                            error: Some("Could not execute the script.".to_owned()),
+                        },
+                    },
+                    Err(_) => InjectionResult {
+                        document_id: frame.document_id.clone(),
+                        frame_id,
+                        result: None,
+                        error: Some(format!("No tab with id: {}", tab.get())),
+                    },
+                };
+                results.push(entry.to_structured());
+            }
+            api.resolve_pending(
+                extension,
+                request_id,
+                Some(StructuredValue::Array(results)),
+                None,
+            );
+        });
+        ExtensionApiReply::Pending(request_id)
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/offscreen#method-createDocument
+    fn offscreen_create(
+        &self,
+        caller: &ExtensionCaller,
+        url: &str,
+        reasons: &[String],
+        _justification: &str,
+    ) -> ExtensionApiReply {
+        if caller.kind == ExtensionContextKind::ContentScript {
+            return content_script_unavailable();
+        }
+        if let Err(reply) = self.extension_api.require_offscreen(caller) {
+            return reply;
+        }
+        let extension = caller.extension;
+        let Some(url) = offscreen_url(extension, url) else {
+            return api_error("Invalid URL.".to_owned());
+        };
+        if reasons.is_empty() {
+            return api_error("A reason must be provided.".to_owned());
+        }
+        if self.browser.has_offscreen_document(extension) {
+            return api_error("Only a single offscreen document may be created.".to_owned());
+        }
+        let request_id = self.extension_api.next_id();
+        let api = Arc::clone(&self.extension_api);
+        let browser = self.browser.clone();
+        rt::spawn(async move {
+            match browser.create_offscreen_document(extension, url).await {
+                Ok(_) => {
+                    api.resolve_pending(extension, request_id, Some(StructuredValue::Null), None);
+                }
+                Err(crate::browser::BrowserError::OffscreenExists) => api.resolve_pending(
+                    extension,
+                    request_id,
+                    None,
+                    Some("Only a single offscreen document may be created.".to_owned()),
+                ),
+                Err(_) => api.resolve_pending(
+                    extension,
+                    request_id,
+                    None,
+                    Some("Failed to create the offscreen document.".to_owned()),
+                ),
+            }
+        });
+        ExtensionApiReply::Pending(request_id)
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/offscreen#method-closeDocument
+    fn offscreen_close(&self, caller: &ExtensionCaller) -> ExtensionApiReply {
+        if caller.kind == ExtensionContextKind::ContentScript {
+            return content_script_unavailable();
+        }
+        if let Err(reply) = self.extension_api.require_offscreen(caller) {
+            return reply;
+        }
+        let extension = caller.extension;
+        if !self.browser.has_offscreen_document(extension) {
+            return api_error("No current offscreen document.".to_owned());
+        }
+        let request_id = self.extension_api.next_id();
+        let api = Arc::clone(&self.extension_api);
+        let browser = self.browser.clone();
+        rt::spawn(async move {
+            let _closed = browser.close_offscreen_document(extension).await;
+            api.resolve_pending(extension, request_id, Some(StructuredValue::Null), None);
+        });
+        ExtensionApiReply::Pending(request_id)
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/offscreen#method-hasDocument
+    fn offscreen_has(&self, caller: &ExtensionCaller) -> ExtensionApiReply {
+        if caller.kind == ExtensionContextKind::ContentScript {
+            return content_script_unavailable();
+        }
+        if let Err(reply) = self.extension_api.require_offscreen(caller) {
+            return reply;
+        }
+        ExtensionApiReply::Value(StructuredValue::Bool(
+            self.browser.has_offscreen_document(caller.extension),
+        ))
+    }
+
+    // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts — the browser matches the document its own commit recorded against every installed declaration, and only then records the worlds a frame hosts.
+    fn document_content_scripts(
+        &self,
+        assignment: &Arc<Assignment>,
+        frame: FrameId,
+        reported_url: &Url,
+    ) -> Vec<::extensions::ContentScriptInjection> {
+        let Some(tab) = assignment.tab() else {
+            return Vec::new();
+        };
+        // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks — a renderer may only speak for a frame it committed in this tab.
+        let Some(recorded) = self
+            .tabs
+            .hosted_frame(tab, assignment.id(), frame)
+            .and_then(|hosted| hosted.url)
+            .and_then(|url| Url::parse(&url).ok())
+        else {
+            return Vec::new();
+        };
+        let initiator = self.frame_initiator(tab, frame);
+        let Some(document_url) = content_script_url(&recorded, reported_url, initiator.as_ref())
+        else {
+            return Vec::new();
+        };
+        let request = ::extensions::ContentScriptRequest {
+            url: document_url,
+            // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#inject-into-related-frames — only the tab's own document is the top frame, whatever the renderer names.
+            top_frame: frame == FrameId::MAIN,
+        };
+        let injections = self
+            .extension_api
+            .content_scripts(&request, initiator.as_ref());
+        let mut worlds: Vec<crate::frames::ContentScriptWorld> = Vec::new();
+        for injection in &injections {
+            assignment.subscribe_content_script(injection.extension);
+            let world = crate::frames::ContentScriptWorld {
+                extension: injection.extension,
+                name: injection.name.clone(),
+            };
+            if !worlds.contains(&world) {
+                worlds.push(world);
+            }
+        }
+        if self
+            .tabs
+            .set_content_scripts(tab, frame, worlds.clone())
+            .is_ok()
+        {
+            for world in worlds {
+                self.tabs.emit(
+                    tab,
+                    crate::actor::TabEvent::ContentScriptWorld {
+                        frame,
+                        extension: world.extension,
+                        name: world.name,
+                    },
+                );
+            }
+        }
+        injections
+    }
+
+    // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#inject-into-related-frames — the initiator is the nearest ancestor document, skipping the intermediate about:blank frames an iframe starts in.
+    fn frame_initiator(&self, tab: TabId, frame: FrameId) -> Option<Url> {
+        let mut parent = self.tabs.frame_parent(tab, frame);
+        while let Some(current) = parent {
+            let url = self.tabs.frame_url(tab, current)?;
+            let parsed = Url::parse(&url).ok()?;
+            if parsed.scheme() != "about" {
+                return Some(parsed);
+            }
+            parent = self.tabs.frame_parent(tab, current);
+        }
+        None
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/action#method-openPopup — the popup opens as a normal page tied to the active tab of the named window.
+    fn open_action_popup(
+        &self,
+        caller: &ExtensionCaller,
+        window_id: Option<i64>,
+    ) -> ExtensionApiReply {
+        let context = match window_id {
+            Some(window_id) => match self.tabs.window_context(window_id) {
+                Some(context) => context,
+                None => {
+                    return ExtensionApiReply::Error {
+                        message: format!("No window with id: {window_id}."),
+                    };
+                }
+            },
+            None => caller
+                .tab
+                .map_or_default(|tab| self.tabs.user_context(TabId::new(tab))),
+        };
+        let Some(tab) = self.tabs.active_tab(&context) else {
+            return ExtensionApiReply::Error {
+                message: "Could not find an active browser window.".to_owned(),
+            };
+        };
+        if self
+            .extension_api
+            .action_view(caller.extension, Some(tab))
+            .popup
+            .is_none()
+        {
+            return ExtensionApiReply::Error {
+                message: "Extension does not have a popup on the active tab.".to_owned(),
+            };
+        }
+        let browser = self.browser.clone();
+        let api = std::sync::Arc::clone(&self.extension_api);
+        let extension = caller.extension;
+        let assignment = caller.assignment;
+        let request_id = api.next_id();
+        rt::spawn(async move {
+            let reply = match browser.trigger_extension_action(extension, tab).await {
+                Ok(_) => ExtensionApiReply::Value(::extensions::StructuredValue::Null),
+                Err(error) => ExtensionApiReply::Error {
+                    message: error.to_string(),
+                },
+            };
+            api.respond(extension, assignment, request_id, reply);
+        });
+        ExtensionApiReply::Pending(request_id)
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/runtime#method-openOptionsPage
+    fn open_options_page(
+        &self,
+        extension: ::extensions::ExtensionId,
+        assignment: &Assignment,
+    ) -> ExtensionApiReply {
+        let Some(page) = self.extension_api.options_page(extension) else {
+            return ExtensionApiReply::Error {
+                message: "Could not create an options page.".to_owned(),
+            };
+        };
+        let url = extension_url(extension, &page);
+        let user_context = assignment
+            .tab()
+            .map_or_else(crate::context::UserContextId::default_context, |tab| {
+                self.tabs.user_context(tab)
+            });
+        let browser = self.browser.clone();
+        rt::spawn(async move {
+            if let Ok(tab) = browser.create_tab(&user_context).await {
+                let _result = tab.goto(&url).await;
+            }
+        });
+        ExtensionApiReply::Value(::extensions::StructuredValue::Null)
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/runtime#method-reload — every context of the extension reloads, which is each tab the extension owns.
+    fn reload_extension(&self, extension: ::extensions::ExtensionId) {
+        let mut tabs: Vec<TabId> = self
+            .registry
+            .assignments_for_site(&Site::Extension(extension))
+            .into_iter()
+            .filter_map(|assignment| assignment.tab())
+            .collect();
+        tabs.sort_unstable();
+        tabs.dedup();
+        for tab in tabs {
+            if let Ok(handle) = self.browser.tab(tab) {
+                rt::spawn(async move {
+                    let _result = handle.reload().await;
+                });
+            }
+        }
+    }
+
     fn sync_window_call(
         &self,
         assignment: &Arc<Assignment>,
         call: BrowsingContextCall,
     ) -> Option<ServiceReply> {
+        // https://w3c.github.io/ServiceWorker/#service-worker-lifetime — a client-less worker owns no browsing context.
+        let caller = assignment.tab()?;
         match call {
             BrowsingContextCall::WindowName { change } => {
-                match self.tabs.rename(assignment.tab, change) {
+                match self.tabs.rename(caller, change) {
                     Ok(())
                     | Err(
                         crate::browser::RegistryError::UnknownTab(_)
@@ -2224,7 +3594,7 @@ impl ServiceContext {
                         renderer::OpenerPolicy::Keep,
                     )
                     .ok()?;
-                    if let Ok(handle) = self.browser.tab(assignment.tab) {
+                    if let Ok(handle) = self.browser.tab(caller) {
                         rt::spawn(async move {
                             let _result = handle.goto_from(url.as_str(), initiator).await;
                         });
@@ -2238,13 +3608,12 @@ impl ServiceContext {
                 opener,
                 source,
             } => {
-                let target = self.tabs.find_by_name(assignment.tab, &name)?;
+                let target = self.tabs.find_by_name(caller, &name)?;
                 if let Some(url) = url.and_then(navigable_popup_url) {
-                    let active = self.tabs.frame_sandbox(assignment.tab, source.frame)?;
-                    let created_by_caller = self.tabs.opener(target) == Some(assignment.tab)
+                    let active = self.tabs.frame_sandbox(caller, source.frame)?;
+                    let created_by_caller = self.tabs.opener(target) == Some(caller)
                         && self.tabs.opener_frame(target) == Some(source.frame);
-                    if target == assignment.tab || !active.blocks_navigation() || created_by_caller
-                    {
+                    if target == caller || !active.blocks_navigation() || created_by_caller {
                         let initiator =
                             window_initiator(&self.tabs, assignment, source, opener).ok()?;
                         if let Ok(handle) = self.browser.tab(target) {
@@ -2269,17 +3638,12 @@ impl ServiceContext {
             }
             BrowsingContextCall::WindowClose { window } => {
                 let target = TabId::new(window.get());
-                spawn_window_close(
-                    self.browser.clone(),
-                    self.tabs.clone(),
-                    assignment.tab,
-                    target,
-                );
+                spawn_window_close(self.browser.clone(), self.tabs.clone(), caller, target);
                 Some(ServiceReply::Unit)
             }
             BrowsingContextCall::Opener => Some(ServiceReply::Window(
                 self.tabs
-                    .opener(assignment.tab)
+                    .opener(caller)
                     .map(|tab| renderer::WindowId::new(tab.get())),
             )),
             BrowsingContextCall::WindowMessage { window, message } => {
@@ -2306,10 +3670,7 @@ impl ServiceContext {
         window: renderer::WindowId,
         message: renderer::PostedMessage,
     ) -> Option<ServiceReply> {
-        if !self
-            .tabs
-            .allows_message_origin(assignment.tab, &assignment.site, &message.origin)
-        {
+        if !assignment.allows_message_origin(&self.tabs, &message.origin) {
             return None;
         }
         let target = TabId::new(window.get());
@@ -2342,6 +3703,19 @@ impl ServiceContext {
             None => renderer::PromptOutcome::Dismissed,
         })
     }
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/scripting#method-executeScript — a file named twice is one injection, so Chrome rejects the call.
+fn check_duplicate_files(files: &[String]) -> Result<(), String> {
+    let mut seen: Vec<String> = Vec::with_capacity(files.len());
+    for file in files {
+        let normalized = file.trim_start_matches('/').to_owned();
+        if seen.contains(&normalized) {
+            return Err(format!("Duplicate file specified: '{file}'."));
+        }
+        seen.push(normalized);
+    }
+    Ok(())
 }
 
 fn broadcast_local_storage_event(
@@ -2395,37 +3769,40 @@ fn subscribe_renderer_events(
     client: &RendererClient,
     kill: &watch::Sender<bool>,
     renderer: RendererId,
-    registry: Arc<AssignmentRegistry>,
+    registry: &Arc<AssignmentRegistry>,
 ) -> EventSubscription {
     let client = client.clone();
     let kill = kill.clone();
-    partition.events.subscribe(Box::new(move |event| {
-        // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks
-        if !registry.renderer_hosts_origin(renderer, event.origin().origin()) {
-            return true;
-        }
-        let notice = match event {
-            ContextEvent::Storage(event) => HostNotice::StorageEvent {
-                origin: event.origin.clone(),
-                kind: event.kind,
-                key: event.key.clone(),
-                old_value: event.old_value.clone(),
-                new_value: event.new_value.clone(),
-                url: event.url.clone(),
-                source: event.source,
-            },
-            ContextEvent::Broadcast(message) => HostNotice::BroadcastMessage {
-                origin: message.origin.clone(),
-                name: message.name.clone(),
-                payload: message.payload.clone(),
-                source: Some(message.source),
-            },
-        };
-        if client.try_notify_lossy(notice, Queue::Data).is_ok() {
-            true
-        } else {
-            let _result = kill.send(true);
-            false
+    partition.events.subscribe(Box::new({
+        let registry = Arc::clone(registry);
+        move |event| {
+            // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks
+            if !registry.renderer_hosts_origin(renderer, event.origin().origin()) {
+                return true;
+            }
+            let notice = match event {
+                ContextEvent::Storage(event) => HostNotice::StorageEvent {
+                    origin: event.origin.clone(),
+                    kind: event.kind,
+                    key: event.key.clone(),
+                    old_value: event.old_value.clone(),
+                    new_value: event.new_value.clone(),
+                    url: event.url.clone(),
+                    source: event.source,
+                },
+                ContextEvent::Broadcast(message) => HostNotice::BroadcastMessage {
+                    origin: message.origin.clone(),
+                    name: message.name.clone(),
+                    payload: message.payload.clone(),
+                    source: Some(message.source),
+                },
+            };
+            if client.try_notify_lossy(notice, Queue::Data).is_ok() {
+                true
+            } else {
+                let _result = kill.send(true);
+                false
+            }
         }
     }))
 }
@@ -2439,13 +3816,14 @@ pub(crate) struct RendererServices {
     pub(crate) tabs: TabRegistry,
     pub(crate) carrier: Arc<dyn RendererCarrier>,
     pub(crate) policy: RendererCallPolicy,
+    pub(crate) extension_api: Arc<crate::extension::ExtensionApi>,
 }
 
 pub(crate) async fn spawn_process(
     id: RendererId,
     bound: Option<(RendererLock, PartitionServices)>,
     services: RendererServices,
-    slot: tokio::sync::OwnedSemaphorePermit,
+    slot: RendererSlot,
 ) -> io::Result<RendererHandle> {
     let RendererServices {
         identity,
@@ -2456,6 +3834,7 @@ pub(crate) async fn spawn_process(
         tabs,
         carrier,
         policy,
+        extension_api,
     } = services;
     let prompt = carrier.prompt_handler();
     let (kill, kill_rx) = watch::channel(false);
@@ -2467,14 +3846,18 @@ pub(crate) async fn spawn_process(
         services: services_install,
     } = carrier.spawn(kill_rx).await?;
     let (client, server, router) = exchange::endpoint(to_renderer, FRAME_CAPACITY);
-    let (lock, events) = match bound {
+    let (lock, events, service_workers) = match bound {
         Some((lock, partition)) => {
-            let subscription =
-                subscribe_renderer_events(&partition, &client, &kill, id, Arc::clone(&registry));
-            (Some(lock), Some(subscription))
+            let subscription = subscribe_renderer_events(&partition, &client, &kill, id, &registry);
+            (
+                Some(lock),
+                Some(subscription),
+                Some(Arc::clone(&partition.service_workers)),
+            )
         }
-        None => (None, None),
+        None => (None, None, None),
     };
+    let detach = service_workers.map(|broker| attach_service_workers(&broker, id, &client, &kill));
     let alive = Arc::new(AtomicBool::new(true));
     let (ready_tx, ready_rx) = oneshot::channel();
     let failure = LinkFailure {
@@ -2496,6 +3879,7 @@ pub(crate) async fn spawn_process(
         browser,
         dials: Arc::new(Mutex::new(HashMap::new())),
         prompt,
+        extension_api,
     };
     if let Some(install) = services_install {
         let _ = install.send(Arc::new(SyncRouter {
@@ -2505,6 +3889,9 @@ pub(crate) async fn spawn_process(
     let reader_task = rt::spawn(reader_task(from_renderer, broken, failure, Some(ready_tx)));
     let service_task = rt::spawn(service_task(server, service_context));
     let mut tasks = vec![reader_task, service_task];
+    if let Some(detach) = detach {
+        tasks.push(detach);
+    }
     tasks.extend(carrier_tasks);
     if let Err(error) = complete_handshake(&client, identity, ready_rx).await {
         let _ = kill.send(true);
@@ -2527,8 +3914,153 @@ pub(crate) async fn spawn_process(
         assignments: AtomicUsize::new(0),
         events: Mutex::new(events),
         policy,
-        _slot: slot,
+        slot,
     })
+}
+
+// https://w3c.github.io/ServiceWorker/#service-worker-registration-lifetime — the sink lives as long as the renderer link, so a dead renderer stops receiving its workers' events.
+fn attach_service_workers(
+    broker: &Arc<crate::service_worker::ServiceWorkerBroker>,
+    renderer: RendererId,
+    client: &RendererClient,
+    kill: &watch::Sender<bool>,
+) -> JoinHandle<()> {
+    let mut released = kill.subscribe();
+    let detach_broker = Arc::clone(broker);
+    let detach = rt::spawn(async move {
+        loop {
+            if released.changed().await.is_err() || *released.borrow() {
+                detach_broker.detach(renderer);
+                return;
+            }
+        }
+    });
+    broker.attach(
+        renderer,
+        Arc::new(LinkServiceWorkerPort {
+            client: client.clone(),
+        }),
+    );
+    detach
+}
+
+struct LinkServiceWorkerPort {
+    client: RendererClient,
+}
+
+// https://w3c.github.io/ServiceWorker/#service-worker-registration-lifetime — a closed link is a renderer that can no longer run or reach its workers.
+impl crate::service_worker::ServiceWorkerPort for LinkServiceWorkerPort {
+    fn worker_event(
+        &self,
+        assignment: RendererAssignmentId,
+        frame: Option<renderer::FrameId>,
+        event: service_workers::ServiceWorkerEvent,
+    ) -> bool {
+        self.client
+            .try_notify_lossy(
+                HostNotice::ServiceWorker(ServiceWorkerNotice {
+                    target: ServiceWorkerTarget::Worker { assignment, frame },
+                    event,
+                }),
+                Queue::Data,
+            )
+            .is_ok()
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api — an extension event reaches the worker global exactly as it reaches an extension page.
+    fn extension_event(
+        &self,
+        assignment: RendererAssignmentId,
+        extension: ::extensions::ExtensionId,
+        event: ::extensions::ExtensionApiEvent,
+    ) -> bool {
+        self.client
+            .try_notify_lossy(
+                HostNotice::ExtensionEvent {
+                    extension,
+                    target: assignment,
+                    frame: None,
+                    event,
+                },
+                Queue::Data,
+            )
+            .is_ok()
+    }
+
+    // https://w3c.github.io/ServiceWorker/#update-worker-state-algorithm
+    fn registration_event(&self, event: service_workers::ServiceWorkerEvent) -> bool {
+        self.client
+            .try_notify_lossy(
+                HostNotice::ServiceWorker(ServiceWorkerNotice {
+                    target: ServiceWorkerTarget::Registration,
+                    event,
+                }),
+                Queue::Data,
+            )
+            .is_ok()
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — the worker's renderer evaluates a devtools expression in the global it hosts
+    fn execute_script(
+        &self,
+        assignment: RendererAssignmentId,
+        worker: u64,
+        source: renderer::ScriptSource,
+        timeout: Option<std::time::Duration>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<renderer::RemoteValue, TabError>> + Send>,
+    > {
+        let client = self.client.clone();
+        Box::pin(async move {
+            let reply = client
+                .call(
+                    RendererCall::Command {
+                        assignment,
+                        command: RendererCommand::ExecuteServiceWorkerScript {
+                            worker,
+                            source,
+                            timeout_ms: timeout.map(|timeout| {
+                                u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX)
+                            }),
+                        },
+                    },
+                    Queue::Data,
+                )
+                .await
+                .map_err(|_| TabError::RendererCrashed)?;
+            match reply.reply {
+                Reply::Value(result) => result,
+                _ => Err(TabError::ActorStopped),
+            }
+        })
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-script-evaluate — the worker's renderer owns the wait and reports it settled
+    fn wait_for_js(
+        &self,
+        assignment: RendererAssignmentId,
+        frame: renderer::FrameId,
+        id: u64,
+        source: renderer::ScriptSource,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), TabError>> + Send>> {
+        let client = self.client.clone();
+        Box::pin(async move {
+            let reply = client
+                .call(
+                    RendererCall::Command {
+                        assignment,
+                        command: RendererCommand::WaitForJs { id, frame, source },
+                    },
+                    Queue::Data,
+                )
+                .await
+                .map_err(|_| TabError::RendererCrashed)?;
+            match reply.reply {
+                Reply::Unit(result) => result,
+                _ => Err(TabError::ActorStopped),
+            }
+        })
+    }
 }
 
 async fn complete_handshake(
@@ -2556,6 +4088,254 @@ async fn complete_handshake(
             "renderer handshake timed out",
         )),
     }
+}
+
+// https://w3c.github.io/ServiceWorker/#serviceworkercontainer-interface
+fn route_service_worker_call(
+    context: &ServiceContext,
+    assignment: &Assignment,
+    call: ServiceWorkerCall,
+) -> Result<ServiceWorkerReply, RendererViolation> {
+    let broker = Arc::clone(&assignment.partition.service_workers);
+    match call {
+        ServiceWorkerCall::Register {
+            frame,
+            script_url,
+            scope,
+            worker_type,
+            update_via_cache,
+            client_url,
+        } => {
+            let door = ServiceWorkerDoor::open(context, assignment, &broker, frame, &client_url)?;
+            door.register(&script_url, scope.as_deref(), worker_type, update_via_cache)
+        }
+        ServiceWorkerCall::GetRegistration { frame, client_url } => {
+            let door = ServiceWorkerDoor::open(context, assignment, &broker, frame, &client_url)?;
+            Ok(door.registration())
+        }
+        ServiceWorkerCall::GetRegistrations { frame, client_url } => {
+            let door = ServiceWorkerDoor::open(context, assignment, &broker, frame, &client_url)?;
+            Ok(door.registrations())
+        }
+        ServiceWorkerCall::Update {
+            frame,
+            scope,
+            client_url,
+        } => {
+            let door = ServiceWorkerDoor::open(context, assignment, &broker, frame, &client_url)?;
+            door.update(&scope)
+        }
+        ServiceWorkerCall::Unregister {
+            frame,
+            scope,
+            client_url,
+        } => {
+            let door = ServiceWorkerDoor::open(context, assignment, &broker, frame, &client_url)?;
+            door.unregister(&scope)
+        }
+        ServiceWorkerCall::PostMessage {
+            frame,
+            scope,
+            data,
+            client_url,
+        } => {
+            let door = ServiceWorkerDoor::open(context, assignment, &broker, frame, &client_url)?;
+            door.post_message(&scope, data)
+        }
+        // https://w3c.github.io/ServiceWorker/#service-workerglobalscope-interface
+        ServiceWorkerCall::SkipWaiting { worker } => {
+            broker.skip_waiting(worker, context.renderer);
+            Ok(ServiceWorkerReply::Unit)
+        }
+        ServiceWorkerCall::ClientMessage {
+            worker,
+            client,
+            data,
+        } => {
+            broker.client_message(worker, &client, data, context.renderer);
+            Ok(ServiceWorkerReply::Unit)
+        }
+        ServiceWorkerCall::ScriptLoaded { worker, loaded } => {
+            broker.script_loaded(worker, loaded, context.renderer);
+            Ok(ServiceWorkerReply::Unit)
+        }
+        ServiceWorkerCall::InstallFinished { worker, success } => {
+            broker.install_finished(worker, success, context.renderer);
+            Ok(ServiceWorkerReply::Unit)
+        }
+        ServiceWorkerCall::ActivateFinished { worker } => {
+            broker.activate_finished(worker, context.renderer);
+            Ok(ServiceWorkerReply::Unit)
+        }
+        ServiceWorkerCall::WorkerStopped { worker } => {
+            broker.worker_stopped(worker, context.renderer);
+            Ok(ServiceWorkerReply::Unit)
+        }
+        // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — DidDispatchEvent resets the idle timer once the task has reached the worker
+        ServiceWorkerCall::ExtensionEventDispatched { worker } => {
+            broker.extension_event_dispatched(worker, context.renderer);
+            Ok(ServiceWorkerReply::Unit)
+        }
+    }
+}
+
+// https://w3c.github.io/ServiceWorker/#service-worker-client-concept — a container call names one document frame this renderer owns, and the storage key its origin reaches.
+struct ServiceWorkerDoor {
+    broker: Arc<crate::service_worker::ServiceWorkerBroker>,
+    client: crate::service_worker::ClientRef,
+    storage: Option<service_workers::StorageKey>,
+    client_url: String,
+}
+
+impl ServiceWorkerDoor {
+    fn open(
+        context: &ServiceContext,
+        assignment: &Assignment,
+        broker: &Arc<crate::service_worker::ServiceWorkerBroker>,
+        frame: FrameId,
+        client_url: &str,
+    ) -> Result<Self, RendererViolation> {
+        let Some(tab) = assignment.tab() else {
+            return Err(RendererViolation);
+        };
+        if frame != FrameId::MAIN && context.tabs.frame_parent(tab, frame).is_none() {
+            return Err(RendererViolation);
+        }
+        let url = Url::parse(client_url).map_err(|_| RendererViolation)?;
+        // https://wicg.github.io/private-network-access/#integration-with-service-workers — the worker inherits the address space of the same-origin client that registers it.
+        let space = assignment.address_space(&context.tabs, &web_origin::from_url(&url));
+        Ok(Self {
+            broker: Arc::clone(broker),
+            client: crate::service_worker::ClientRef {
+                renderer: context.renderer,
+                assignment: assignment.id(),
+                frame,
+                space,
+            },
+            storage: service_worker_storage(&context.tabs, assignment, client_url)?,
+            client_url: client_url.to_owned(),
+        })
+    }
+
+    // https://w3c.github.io/ServiceWorker/#start-register-algorithm
+    fn register(
+        self,
+        script_url: &str,
+        scope: Option<&str>,
+        worker_type: service_workers::WorkerType,
+        update_via_cache: service_workers::UpdateViaCache,
+    ) -> Result<ServiceWorkerReply, RendererViolation> {
+        let Some(storage_key) = self.storage else {
+            return Ok(ServiceWorkerReply::Error(
+                service_workers::JobError::Security,
+            ));
+        };
+        let input = service_workers::RegisterInput {
+            script_url: parse_service_worker_url(script_url)?,
+            scope: scope.map(parse_service_worker_url).transpose()?,
+            worker_type,
+            update_via_cache,
+            service_worker_allowed: None,
+        };
+        Ok(
+            match self
+                .broker
+                .register(&storage_key, &self.client_url, input, self.client)
+            {
+                Ok(reply) => reply,
+                Err(error) => ServiceWorkerReply::Error(error),
+            },
+        )
+    }
+
+    // https://w3c.github.io/ServiceWorker/#get-registration-algorithm
+    fn registration(&self) -> ServiceWorkerReply {
+        self.storage
+            .as_ref()
+            .map_or(ServiceWorkerReply::Registration(None), |storage_key| {
+                ServiceWorkerReply::Registration(
+                    self.broker.registration(storage_key, &self.client_url),
+                )
+            })
+    }
+
+    // https://w3c.github.io/ServiceWorker/#get-registrations-algorithm
+    fn registrations(&self) -> ServiceWorkerReply {
+        self.storage.as_ref().map_or(
+            ServiceWorkerReply::Registrations(Vec::new()),
+            |storage_key| ServiceWorkerReply::Registrations(self.broker.registrations(storage_key)),
+        )
+    }
+
+    // https://w3c.github.io/ServiceWorker/#update-algorithm
+    fn update(&self, scope: &str) -> Result<ServiceWorkerReply, RendererViolation> {
+        let Some(storage_key) = self.storage.as_ref() else {
+            return Ok(ServiceWorkerReply::Error(
+                service_workers::JobError::Security,
+            ));
+        };
+        let scope = parse_service_worker_url(scope)?;
+        Ok(match self.broker.update(storage_key, &scope, self.client) {
+            Ok(job) => ServiceWorkerReply::Queued { job },
+            Err(error) => ServiceWorkerReply::Error(error),
+        })
+    }
+
+    // https://w3c.github.io/ServiceWorker/#unregister-algorithm
+    fn unregister(&self, scope: &str) -> Result<ServiceWorkerReply, RendererViolation> {
+        let Some(storage_key) = self.storage.as_ref() else {
+            return Ok(ServiceWorkerReply::Error(
+                service_workers::JobError::Security,
+            ));
+        };
+        let scope = parse_service_worker_url(scope)?;
+        Ok(ServiceWorkerReply::Queued {
+            job: self.broker.unregister(storage_key, &scope, self.client),
+        })
+    }
+
+    // https://w3c.github.io/ServiceWorker/#service-worker-postmessage
+    fn post_message(
+        self,
+        scope: &str,
+        data: String,
+    ) -> Result<ServiceWorkerReply, RendererViolation> {
+        let Some(storage_key) = self.storage else {
+            return Ok(ServiceWorkerReply::Error(
+                service_workers::JobError::Security,
+            ));
+        };
+        let scope = parse_service_worker_url(scope)?;
+        Ok(
+            if self
+                .broker
+                .post_message(&storage_key, &scope, &self.client_url, data, self.client)
+            {
+                ServiceWorkerReply::Posted
+            } else {
+                ServiceWorkerReply::Error(service_workers::JobError::NotFound)
+            },
+        )
+    }
+}
+
+// https://w3c.github.io/ServiceWorker/#dfn-storage-key
+fn service_worker_storage(
+    tabs: &crate::browser::TabRegistry,
+    assignment: &Assignment,
+    client_url: &str,
+) -> Result<Option<service_workers::StorageKey>, RendererViolation> {
+    let url = Url::parse(client_url).map_err(|_| RendererViolation)?;
+    let claim = renderer::SerializedOrigin::from(&web_origin::from_url(&url));
+    let Some(origin) = assignment.authorize_origin(tabs, &claim) else {
+        return Ok(None);
+    };
+    Ok(StorageKey::from_origin(&origin)
+        .map(|key| service_workers::StorageKey::new(key.to_string())))
+}
+
+fn parse_service_worker_url(raw: &str) -> Result<Url, RendererViolation> {
+    Url::parse(raw).map_err(|_| RendererViolation)
 }
 
 #[cfg(test)]
@@ -2956,8 +4736,7 @@ mod tests {
         let tabs = TabRegistry::new();
         let tab = TabId::new(1);
         assert_eq!(
-            super::dial_initiator_space(
-                &tabs,
+            tabs.address_space_for(
                 tab,
                 &Url::parse("https://public.example/").expect("url").origin()
             ),
@@ -3055,7 +4834,15 @@ mod tests {
         let mut cancelled = Vec::new();
         let allowed = {
             let mut cancel = |stream| cancelled.push(stream);
-            super::commit_frame_load(tabs, site, tab, FrameId::MAIN, head, &mut cancel)
+            super::commit_frame_load(
+                tabs,
+                site,
+                tab,
+                FrameId::MAIN,
+                head,
+                crate::wire::RendererAssignmentId::new(1),
+                &mut cancel,
+            )
         };
         (allowed, cancelled)
     }
@@ -3084,8 +4871,7 @@ mod tests {
             "the rejected streamed body is cancelled"
         );
         assert_eq!(
-            super::dial_initiator_space(
-                &tabs,
+            tabs.address_space_for(
                 tab,
                 &Url::parse("https://public.example/").expect("url").origin()
             ),
@@ -3102,8 +4888,7 @@ mod tests {
         let (allowed, _) = commit(&tabs, &site, tab, &committed);
         assert!(allowed);
         assert_eq!(
-            super::dial_initiator_space(
-                &tabs,
+            tabs.address_space_for(
                 tab,
                 &Url::parse("https://public.example/").expect("url").origin()
             ),
@@ -3122,13 +4907,69 @@ mod tests {
         let (allowed, _) = commit(&fresh, &site, fresh_tab, &no_content);
         assert!(allowed);
         assert_eq!(
-            super::dial_initiator_space(
-                &fresh,
+            fresh.address_space_for(
                 fresh_tab,
                 &Url::parse("https://public.example/").expect("url").origin()
             ),
             net::AddressSpace::Public,
             "a 204 never commits a main document"
+        );
+    }
+
+    // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#run-time — a document the browser committed runs against the browser's URL.
+    #[test]
+    fn a_renderer_cannot_replace_the_committed_document_url() {
+        let recorded = Url::parse("https://site.example/page").expect("url");
+        let claimed = Url::parse("https://other.example/page").expect("url");
+        assert_eq!(
+            super::content_script_url(&recorded, &claimed, None),
+            Some(recorded.clone()),
+            "a claim from another site never becomes the match URL"
+        );
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation
+    #[test]
+    fn a_renderer_cannot_name_a_committed_url_for_an_uncommitted_frame() {
+        let recorded = Url::parse("about:blank").expect("url");
+        let claimed = Url::parse("https://other.example/page").expect("url");
+        assert_eq!(
+            super::content_script_url(&recorded, &claimed, None),
+            None,
+            "the browser has not committed an http document for this frame"
+        );
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-origin
+    // https://w3c.github.io/FileAPI/#blob-url-resolve
+    #[test]
+    fn a_local_document_may_name_its_inherited_or_opaque_origin() {
+        let recorded = Url::parse("about:blank").expect("url");
+        let creator = Url::parse("https://site.example/frame").expect("url");
+
+        let srcdoc = Url::parse("about:srcdoc").expect("url");
+        assert_eq!(
+            super::content_script_url(&recorded, &srcdoc, Some(&creator)),
+            Some(srcdoc)
+        );
+
+        let data = Url::parse("data:text/html,<p>").expect("url");
+        assert_eq!(
+            super::content_script_url(&recorded, &data, Some(&creator)),
+            Some(data)
+        );
+
+        let same_site_blob = Url::parse("blob:https://site.example/2f3a").expect("blob URL");
+        assert_eq!(
+            super::content_script_url(&recorded, &same_site_blob, Some(&creator)),
+            Some(same_site_blob)
+        );
+
+        let other_site_blob = Url::parse("blob:https://other.example/2f3a").expect("blob URL");
+        assert_eq!(
+            super::content_script_url(&recorded, &other_site_blob, Some(&creator)),
+            None,
+            "a blob: claim names the creator's site, so another site is refused"
         );
     }
 }

@@ -8,14 +8,69 @@ pub use crate::time_zone::{InvalidTimeZone, TimeZone};
 
 pub use net::fetch::{
     BodyDelivery, CorsMode, CorsRequest, DialFailure, DialKind, DialOutcome, DialRequest, FrameId,
-    MAX_RESPONSE_BODY_BYTES, ReferrerRequest, RequestCache, RequestPolicy, ResponseBody,
-    SandboxFlag, SandboxFlags, SerializedOrigin, StreamId, cross_origin_credentials,
+    MAX_RESPONSE_BODY_BYTES, ReferrerRequest, RequestCache, RequestInitiator, RequestPolicy,
+    ResponseBody, SandboxFlag, SandboxFlags, SerializedOrigin, StreamId, cross_origin_credentials,
 };
 pub use webstorage::{
     BlobRecord, STORAGE_QUOTA_BYTES, StorageChange, StorageError, StorageKey, StorageKind,
 };
 
 use net::cors::CrossOrigin;
+pub use service_workers::{ClientId, ServiceWorkerClient};
+use service_workers::{JobError, RegistrationSnapshot, UpdateViaCache, WorkerType};
+
+// https://websockets.spec.whatwg.org/#the-websocket-interface
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct WebSocketId(pub u64);
+
+// https://websockets.spec.whatwg.org/#the-websocket-interface — delivery stays in the realm that created the socket, which is a frame realm or a worker global.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WebSocketTarget {
+    Document { frame: FrameId, realm: u64 },
+    Worker { worker: u64 },
+}
+
+// https://websockets.spec.whatwg.org/#data-frames
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum WebSocketPayload {
+    Text(String),
+    Binary(#[serde(with = "net::wire_bytes::vec_u8")] Vec<u8>),
+}
+
+// https://websockets.spec.whatwg.org/#the-websocket-interface
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum WebSocketEvent {
+    // https://websockets.spec.whatwg.org/#feedback-from-the-protocol
+    Open {
+        protocol: Option<String>,
+        extensions: String,
+    },
+    // https://websockets.spec.whatwg.org/#receiving-a-message
+    Message(WebSocketPayload),
+    // https://websockets.spec.whatwg.org/#dom-websocket-bufferedamount
+    Sent {
+        bytes: u64,
+    },
+    // https://websockets.spec.whatwg.org/#feedback-from-the-protocol
+    Fail,
+    // https://websockets.spec.whatwg.org/#feedback-from-the-protocol
+    Close {
+        code: u16,
+        reason: String,
+        clean: bool,
+    },
+}
+
+// https://websockets.spec.whatwg.org/#concept-websocket-establish
+#[derive(Clone, Debug)]
+pub struct WebSocketOpenRequest {
+    pub id: WebSocketId,
+    pub target: WebSocketTarget,
+    pub url: Url,
+    // https://fetch.spec.whatwg.org/#concept-request-origin
+    pub initiator: SerializedOrigin,
+    pub protocols: Vec<String>,
+}
 
 // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#cors-settings-attributes
 #[must_use]
@@ -96,7 +151,22 @@ pub enum ScriptSource<T = String> {
     Page(T),
     Browser(T),
     BrowserStrict(T),
-    Isolated { world: T, source: T },
+    Isolated {
+        world: T,
+        source: T,
+    },
+    // https://developer.chrome.com/docs/extensions/reference/api/scripting#type-ExecutionWorld — ISOLATED names the extension's content script world, which the browser may create before any declaration ran.
+    ExtensionIsolated {
+        extension: extensions::ExtensionId,
+        world: T,
+        source: T,
+    },
+    // https://developer.chrome.com/docs/extensions/reference/api/userScripts — a user script world is separate from the content script world, and a registered world id names its own.
+    ExtensionUserScript {
+        extension: extensions::ExtensionId,
+        world: T,
+        source: T,
+    },
 }
 
 impl ScriptSource {
@@ -107,6 +177,24 @@ impl ScriptSource {
             Self::Browser(source) => ScriptSource::Browser(source),
             Self::BrowserStrict(source) => ScriptSource::BrowserStrict(source),
             Self::Isolated { world, source } => ScriptSource::Isolated { world, source },
+            Self::ExtensionIsolated {
+                extension,
+                world,
+                source,
+            } => ScriptSource::ExtensionIsolated {
+                extension: *extension,
+                world,
+                source,
+            },
+            Self::ExtensionUserScript {
+                extension,
+                world,
+                source,
+            } => ScriptSource::ExtensionUserScript {
+                extension: *extension,
+                world,
+                source,
+            },
         }
     }
 }
@@ -119,6 +207,24 @@ impl ScriptSource<&str> {
             Self::Browser(source) => ScriptSource::Browser(source.to_owned()),
             Self::BrowserStrict(source) => ScriptSource::BrowserStrict(source.to_owned()),
             Self::Isolated { world, source } => ScriptSource::Isolated {
+                world: world.to_owned(),
+                source: source.to_owned(),
+            },
+            Self::ExtensionIsolated {
+                extension,
+                world,
+                source,
+            } => ScriptSource::ExtensionIsolated {
+                extension,
+                world: world.to_owned(),
+                source: source.to_owned(),
+            },
+            Self::ExtensionUserScript {
+                extension,
+                world,
+                source,
+            } => ScriptSource::ExtensionUserScript {
+                extension,
                 world: world.to_owned(),
                 source: source.to_owned(),
             },
@@ -1020,6 +1126,15 @@ pub enum ScreenshotFormat {
     Webp,
 }
 
+impl From<ScreencastFormat> for ScreenshotFormat {
+    fn from(format: ScreencastFormat) -> Self {
+        match format {
+            ScreencastFormat::Png => Self::Png,
+            ScreencastFormat::Jpeg { quality } => Self::Jpeg { quality },
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ScreenshotRequest {
     pub viewport_width: u32,
@@ -1037,6 +1152,43 @@ pub struct ScreenshotClip {
     pub y: f32,
     pub width: f32,
     pub height: f32,
+}
+
+// https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-startScreencast
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ScreencastFormat {
+    Png,
+    Jpeg { quality: u8 },
+}
+
+// https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-startScreencast
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreencastOptions {
+    pub session_id: u64,
+    pub format: ScreencastFormat,
+    pub max_width: Option<u32>,
+    pub max_height: Option<u32>,
+    pub every_nth_frame: std::num::NonZeroU32,
+}
+
+// https://chromedevtools.github.io/devtools-protocol/tot/Page/#type-ScreencastFrameMetadata
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ScreencastMetadata {
+    pub offset_top: f64,
+    pub page_scale_factor: f64,
+    pub device_width: f64,
+    pub device_height: f64,
+    pub scroll_offset_x: f64,
+    pub scroll_offset_y: f64,
+    pub timestamp: f64,
+}
+
+// https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-screencastFrame
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ScreencastFrame {
+    pub session_id: u64,
+    pub data: Vec<u8>,
+    pub metadata: ScreencastMetadata,
 }
 
 // https://chromedevtools.github.io/devtools-protocol/tot/DOM/
@@ -1317,6 +1469,28 @@ pub trait NetworkHost: Send + Sync + 'static {
 
     // https://xhr.spec.whatwg.org/#the-send(
     fn dial_sync(&self, request: DialRequest) -> Result<DialOutcome, DialFailure>;
+
+    // https://websockets.spec.whatwg.org/#concept-websocket-establish
+    fn websocket_open(&self, request: WebSocketOpenRequest) -> bool {
+        let _ = request;
+        false
+    }
+
+    // https://websockets.spec.whatwg.org/#dom-websocket-send
+    fn websocket_send(&self, id: WebSocketId, payload: WebSocketPayload) -> bool {
+        let _ = (id, payload);
+        false
+    }
+
+    // https://websockets.spec.whatwg.org/#dom-websocket-close
+    fn websocket_close(&self, id: WebSocketId, code: u16, reason: &str) {
+        let _ = (id, code, reason);
+    }
+
+    // https://websockets.spec.whatwg.org/#close-the-websocket
+    fn websocket_cancel(&self, id: WebSocketId) {
+        let _ = id;
+    }
 }
 
 pub struct NoNetwork;
@@ -1424,7 +1598,7 @@ pub trait StorageHost: Send + Sync + 'static {
         &self,
         scope: u64,
         origin: &SerializedOrigin,
-        contents: String,
+        contents: Vec<u8>,
         content_type: String,
     ) -> Option<String>;
 
@@ -1773,6 +1947,128 @@ pub trait MessagingHost: Send + Sync + 'static {
     fn broadcast_post(&self, origin: &StorageKey, name: &str, payload: &str, channel: u64);
 }
 
+// https://developer.chrome.com/docs/extensions/reference/api — every chrome.* call is one typed request to the browser, which owns the extension state and the caller identity.
+pub trait ExtensionHost: Send + Sync + 'static {
+    fn extension_call(
+        &self,
+        context: extensions::ExtensionContext,
+        frame: FrameId,
+        call: extensions::ExtensionApiCall,
+    ) -> extensions::ExtensionApiReply;
+
+    // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts — the browser matches the declared scripts against its own committed URL and returns the typed injections for one document.
+    fn document_content_scripts(
+        &self,
+        frame: FrameId,
+        url: &url::Url,
+    ) -> Vec<extensions::ContentScriptInjection>;
+}
+
+pub struct NoExtensionHost;
+
+impl ExtensionHost for NoExtensionHost {
+    fn extension_call(
+        &self,
+        _context: extensions::ExtensionContext,
+        _frame: FrameId,
+        _call: extensions::ExtensionApiCall,
+    ) -> extensions::ExtensionApiReply {
+        extensions::ExtensionApiReply::Error {
+            message: "extension APIs are unavailable".to_owned(),
+        }
+    }
+
+    fn document_content_scripts(
+        &self,
+        _frame: FrameId,
+        _url: &url::Url,
+    ) -> Vec<extensions::ContentScriptInjection> {
+        Vec::new()
+    }
+}
+
+// https://w3c.github.io/ServiceWorker/#serviceworkercontainer-interface
+#[derive(Clone, Debug)]
+pub enum ServiceWorkerOutcome {
+    // https://w3c.github.io/ServiceWorker/#register-algorithm — step 5 — an identical registration resolves immediately.
+    Registration(RegistrationSnapshot),
+    // https://w3c.github.io/ServiceWorker/#register-algorithm — step 6
+    Job(u64),
+}
+
+pub trait ServiceWorkerHost: Send + Sync + 'static {
+    // https://w3c.github.io/ServiceWorker/#navigator-service-worker-register
+    fn register_service_worker(
+        &self,
+        frame: FrameId,
+        script_url: &str,
+        scope: Option<&str>,
+        worker_type: WorkerType,
+        update_via_cache: UpdateViaCache,
+        client_url: &str,
+    ) -> Result<ServiceWorkerOutcome, JobError>;
+
+    // https://w3c.github.io/ServiceWorker/#navigator-service-worker-getRegistration
+    fn service_worker_registration(
+        &self,
+        frame: FrameId,
+        client_url: &str,
+    ) -> Option<RegistrationSnapshot>;
+
+    // https://w3c.github.io/ServiceWorker/#navigator-service-worker-getRegistrations
+    fn service_worker_registrations(
+        &self,
+        frame: FrameId,
+        client_url: &str,
+    ) -> Vec<RegistrationSnapshot>;
+
+    // https://w3c.github.io/ServiceWorker/#navigator-service-worker-update
+    fn update_service_worker(
+        &self,
+        frame: FrameId,
+        scope: &str,
+        client_url: &str,
+    ) -> Result<u64, JobError>;
+
+    // https://w3c.github.io/ServiceWorker/#navigator-service-worker-unregister
+    fn unregister_service_worker(
+        &self,
+        frame: FrameId,
+        scope: &str,
+        client_url: &str,
+    ) -> Result<u64, JobError>;
+
+    // https://w3c.github.io/ServiceWorker/#service-worker-postmessage
+    fn post_service_worker_message(
+        &self,
+        frame: FrameId,
+        scope: &str,
+        data: &str,
+        client_url: &str,
+    ) -> bool;
+
+    // https://w3c.github.io/ServiceWorker/#service-worker-global-scope-skipwaiting
+    fn skip_service_worker_waiting(&self, worker: u64);
+
+    // https://w3c.github.io/ServiceWorker/#client-postmessage
+    fn post_client_message(&self, worker: u64, client: &ClientId, data: &str);
+
+    // https://w3c.github.io/ServiceWorker/#update-algorithm — step 8
+    fn service_worker_script_loaded(&self, worker: u64, loaded: bool);
+
+    // https://w3c.github.io/ServiceWorker/#installation-algorithm — steps 10-21
+    fn service_worker_install_finished(&self, worker: u64, success: bool);
+
+    // https://w3c.github.io/ServiceWorker/#activation-algorithm — step 11
+    fn service_worker_activate_finished(&self, worker: u64);
+
+    // https://w3c.github.io/ServiceWorker/#terminate-service-worker-algorithm
+    fn service_worker_worker_stopped(&self, worker: u64);
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — the renderer reports a queued extension task reached the worker
+    fn service_worker_extension_dispatched(&self, worker: u64);
+}
+
 // https://html.spec.whatwg.org/multipage/web-messaging.html#window-post-message-steps
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TargetOrigin {
@@ -1804,7 +2100,7 @@ impl Serialize for TargetOrigin {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self {
             Self::Any => serializer.serialize_str("*"),
-            Self::Exact(origin) => serializer.serialize_str(&origin.ascii_serialization()),
+            Self::Exact(origin) => serializer.serialize_str(&net::serialize_origin(origin)),
         }
     }
 }
@@ -1830,10 +2126,18 @@ pub struct PostedMessage {
     pub payload: String,
 }
 
-pub trait BrowserServices: NetworkHost + StorageHost + BrowsingContextHost + MessagingHost {}
+pub trait BrowserServices:
+    NetworkHost + StorageHost + BrowsingContextHost + MessagingHost + ExtensionHost + ServiceWorkerHost
+{
+}
 
 impl<T> BrowserServices for T where
-    T: NetworkHost + StorageHost + BrowsingContextHost + MessagingHost
+    T: NetworkHost
+        + StorageHost
+        + BrowsingContextHost
+        + MessagingHost
+        + ExtensionHost
+        + ServiceWorkerHost
 {
 }
 
