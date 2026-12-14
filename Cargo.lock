@@ -3164,6 +3164,7 @@ dependencies = [
  "enumerated",
  "extensions",
  "fixed_decimal",
+ "flate2",
  "fontconfig-parser",
  "getrandom",
  "hmac",

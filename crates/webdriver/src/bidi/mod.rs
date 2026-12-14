@@ -1231,6 +1231,7 @@ async fn dispatch_command(state: &Arc<BidiState>, method: &str, params: &Value) 
         "browsingContext.captureScreenshot" => {
             browsing_context::capture_screenshot(state, params).await
         }
+        "browsingContext.print" => browsing_context::print(state, params).await,
         "browsingContext.locateNodes" => browsing_context::locate_nodes(state, params).await,
         "browsingContext.handleUserPrompt" => {
             browsing_context::handle_user_prompt(state, params).await

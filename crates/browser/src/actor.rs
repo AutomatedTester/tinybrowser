@@ -347,6 +347,7 @@ enum Command {
         request: renderer::ScreenshotRequest,
         reply: ReplySender<Vec<u8>>,
     },
+    Print(PrintCommand),
     Screencast(ScreencastCommand),
     Render {
         frame: FrameId,
@@ -450,6 +451,28 @@ impl CssCommand {
                 answer(reply, remove_content_css(tab, frame, id).await);
             }
         }
+    }
+}
+
+// https://w3c.github.io/webdriver-bidi/#command-browsingContext-print
+struct PrintCommand {
+    frame: FrameId,
+    request: renderer::PrintRequest,
+    reply: ReplySender<Vec<u8>>,
+}
+
+impl PrintCommand {
+    async fn serve(self, tab: &mut Tab) {
+        let Self {
+            frame,
+            request,
+            reply,
+        } = self;
+        answer(
+            reply,
+            tab.renderer_request_bytes(RendererCommand::Print { frame, request })
+                .await,
+        );
     }
 }
 
@@ -987,6 +1010,22 @@ impl TabHandle {
             frame,
             request,
             reply,
+        })
+        .await
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-browsingContext-print
+    pub async fn print(
+        &self,
+        frame: FrameId,
+        request: renderer::PrintRequest,
+    ) -> Result<Vec<u8>, TabError> {
+        self.ask(|reply| {
+            Command::Print(PrintCommand {
+                frame,
+                request,
+                reply,
+            })
         })
         .await
     }
@@ -4273,7 +4312,9 @@ impl Command {
             Command::ContentSize { reply, .. } => reply.is_closed(),
             Command::ScheduleState { reply } => reply.is_closed(),
             Command::Dom { reply, .. } => reply.is_closed(),
-            Command::Screenshot { reply, .. } => reply.is_closed(),
+            Command::Screenshot { reply, .. } | Command::Print(PrintCommand { reply, .. }) => {
+                reply.is_closed()
+            }
             Command::Render { reply, .. } => reply.is_closed(),
             Command::RunUntilLoadTimeout { reply, .. } | Command::RunUntilJsTrue { reply, .. } => {
                 reply.is_closed()
@@ -4365,6 +4406,7 @@ impl Command {
                 request,
                 reply,
             } => answer(reply, screenshot_frame(tab, frame, request).await),
+            Command::Print(print) => print.serve(tab).await,
             Command::Screencast(screencast) => screencast.serve(tab).await,
             Command::Render { frame, reply } => answer(reply, render_frame(tab, frame).await),
             Command::DocumentGeneration { frame, reply } => {

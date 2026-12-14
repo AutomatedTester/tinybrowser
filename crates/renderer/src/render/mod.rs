@@ -1,10 +1,13 @@
 mod blitz;
+mod pdf;
 mod png;
 mod providers;
 
 pub(crate) use blitz::{
-    INVALID_BASE_URL, MAX_VIEWPORT_SIDE, ScenePainter, blitz_base_url, resolve_until_settled,
+    INVALID_BASE_URL, MAX_VIEWPORT_SIDE, PagePaint, ScenePainter, blitz_base_url,
+    resolve_until_settled,
 };
+pub(crate) use pdf::{PdfPage, PdfText, write_pdf};
 pub(crate) use png::encode_screenshot;
 pub(crate) use providers::{BlitzFetch, BlitzHandler, TinyNetProvider, TinyShell};
 

@@ -863,6 +863,205 @@ pub(crate) async fn capture_screenshot(state: &Arc<BidiState>, params: &Value) -
     Ok(json!({ "data": crate::session::encode_base64(&bytes) }))
 }
 
+// https://www.w3.org/TR/css-values-4/#absolute-lengths — 1in is 2.54cm and 96px.
+const CSS_PX_PER_CM: f64 = 96.0 / 2.54;
+// https://w3c.github.io/webdriver-bidi/#command-browsingContext-print — "Minimum size is 1pt x 1pt".
+const MIN_PAGE_SIDE_CM: f64 = 0.0352;
+
+fn print_length(
+    map: &Map<String, Value>,
+    key: &str,
+    default: f64,
+    minimum: f64,
+) -> Result<f64, BidiError> {
+    match map.get(key) {
+        None => Ok(default),
+        Some(Value::Number(number)) => {
+            let value = number.as_f64().unwrap_or(f64::NAN);
+            if value.is_finite() && value >= minimum {
+                Ok(value)
+            } else {
+                Err(BidiError::invalid_argument(format!(
+                    "{key} must be a number >= {minimum}"
+                )))
+            }
+        }
+        Some(_) => Err(BidiError::invalid_argument(format!(
+            "{key} must be a number"
+        ))),
+    }
+}
+
+fn optional_print_object<'a>(
+    map: &'a Map<String, Value>,
+    key: &str,
+) -> Result<Option<&'a Map<String, Value>>, BidiError> {
+    match map.get(key) {
+        None => Ok(None),
+        Some(Value::Object(object)) => Ok(Some(object)),
+        Some(_) => Err(BidiError::invalid_argument(format!(
+            "{key} must be an object"
+        ))),
+    }
+}
+
+// https://w3c.github.io/webdriver/#dfn-parse-as-an-integer
+fn parse_page_number(input: &str) -> Result<u32, BidiError> {
+    let stripped = input.trim();
+    if stripped.is_empty() || !stripped.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(BidiError::invalid_argument(format!(
+            "invalid page number: {input:?}"
+        )));
+    }
+    Ok(stripped.parse::<u32>().unwrap_or(u32::MAX))
+}
+
+// https://w3c.github.io/webdriver/#dfn-parse-a-page-range — the steps that need the page count run in the renderer once the document is paginated.
+fn parse_page_ranges(value: Option<&Value>) -> Result<Vec<browser::PageRange>, BidiError> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    let Value::Array(ranges) = value else {
+        return Err(BidiError::invalid_argument("pageRanges must be an array"));
+    };
+    let mut parsed = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        match range {
+            Value::Number(number) => {
+                let Some(page) = number.as_u64() else {
+                    return Err(BidiError::invalid_argument(format!(
+                        "page range {number} is not a non-negative integer"
+                    )));
+                };
+                let page = u32::try_from(page).unwrap_or(u32::MAX);
+                parsed.push(browser::PageRange {
+                    first: page,
+                    last: Some(page),
+                });
+            }
+            Value::String(text) => {
+                let parts: Vec<&str> = text.split('-').collect();
+                match parts.as_slice() {
+                    [page] => {
+                        let page = parse_page_number(page)?;
+                        parsed.push(browser::PageRange {
+                            first: page,
+                            last: Some(page),
+                        });
+                    }
+                    [lower, upper] => {
+                        let first = if lower.trim().is_empty() {
+                            1
+                        } else {
+                            parse_page_number(lower)?
+                        };
+                        let last = if upper.trim().is_empty() {
+                            None
+                        } else {
+                            Some(parse_page_number(upper)?)
+                        };
+                        if let Some(last) = last
+                            && first > last
+                        {
+                            return Err(BidiError::invalid_argument(format!(
+                                "page range {text:?} starts after it ends"
+                            )));
+                        }
+                        parsed.push(browser::PageRange { first, last });
+                    }
+                    _ => {
+                        return Err(BidiError::invalid_argument(format!(
+                            "invalid page range: {text:?}"
+                        )));
+                    }
+                }
+            }
+            _ => {
+                return Err(BidiError::invalid_argument(
+                    "page ranges must be integers or strings",
+                ));
+            }
+        }
+    }
+    Ok(parsed)
+}
+
+// https://w3c.github.io/webdriver-bidi/#command-browsingContext-print
+pub(crate) async fn print(state: &Arc<BidiState>, params: &Value) -> BidiResult {
+    let map = require_object(params, "params")?;
+    let ctx = require_str(map, "context")?;
+    let background = optional_bool(map, "background")?.unwrap_or(false);
+    let margin = optional_print_object(map, "margin")?;
+    let margin = |key: &str| margin.map_or(Ok(1.0), |margin| print_length(margin, key, 1.0, 0.0));
+    let (top, bottom, left, right) = (
+        margin("top")?,
+        margin("bottom")?,
+        margin("left")?,
+        margin("right")?,
+    );
+    let landscape = match optional_str(map, "orientation")? {
+        None | Some("portrait") => false,
+        Some("landscape") => true,
+        Some(other) => {
+            return Err(BidiError::invalid_argument(format!(
+                "invalid orientation: {other}"
+            )));
+        }
+    };
+    let page = optional_print_object(map, "page")?;
+    let page = |key: &str, default: f64| {
+        page.map_or(Ok(default), |page| {
+            print_length(page, key, default, MIN_PAGE_SIDE_CM)
+        })
+    };
+    let (page_width, page_height) = (page("width", 21.59)?, page("height", 27.94)?);
+    let page_ranges = parse_page_ranges(map.get("pageRanges"))?;
+    let scale = match map.get("scale") {
+        None => 1.0,
+        Some(Value::Number(number)) => {
+            let scale = number.as_f64().unwrap_or(f64::NAN);
+            if !(0.1..=2.0).contains(&scale) {
+                return Err(BidiError::invalid_argument(format!(
+                    "scale must be between 0.1 and 2.0, got {number}"
+                )));
+            }
+            scale
+        }
+        Some(_) => return Err(BidiError::invalid_argument("scale must be a number")),
+    };
+    let shrink_to_fit = optional_bool(map, "shrinkToFit")?.unwrap_or(true);
+    let (tab, frame) = resolve_context(state, ctx).await?;
+    let (page_width, page_height) = if landscape {
+        (page_height, page_width)
+    } else {
+        (page_width, page_height)
+    };
+    // https://github.com/w3c/webdriver-bidi/issues/473 — margins that leave no page area cannot be printed.
+    if page_width - left - right < 0.0 || page_height - top - bottom < 0.0 {
+        return Err(BidiError::unsupported_operation(
+            "the margins leave no page area to print into",
+        ));
+    }
+    let request = browser::PrintRequest {
+        page_width: page_width * CSS_PX_PER_CM,
+        page_height: page_height * CSS_PX_PER_CM,
+        margin_top: top * CSS_PX_PER_CM,
+        margin_right: right * CSS_PX_PER_CM,
+        margin_bottom: bottom * CSS_PX_PER_CM,
+        margin_left: left * CSS_PX_PER_CM,
+        scale,
+        shrink_to_fit,
+        background,
+        page_ranges,
+    };
+    let bytes = tab.print(frame, request).await.map_err(|err| match err {
+        TabError::InvalidPageRange { .. } => BidiError::invalid_argument(err.to_string()),
+        TabError::UnknownFrame { .. } => BidiError::no_such_frame(err.to_string()),
+        other => BidiError::unknown_error(other.to_string()),
+    })?;
+    Ok(json!({ "data": crate::session::encode_base64(&bytes) }))
+}
+
 fn build_locate_nodes_script(
     ctx: &str,
     locator: &Value,
@@ -1201,6 +1400,35 @@ pub(crate) async fn set_bypass_csp(state: &Arc<BidiState>, params: &Value) -> Bi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // https://w3c.github.io/webdriver/#dfn-parse-a-page-range
+    #[test]
+    fn parses_page_ranges_before_pagination() {
+        let range = |first, last| browser::PageRange { first, last };
+        assert_eq!(
+            parse_page_ranges(Some(&json!([7, "7", " 2 - 4 ", "-2", "9-"]))).expect("ranges"),
+            vec![
+                range(7, Some(7)),
+                range(7, Some(7)),
+                range(2, Some(4)),
+                range(1, Some(2)),
+                range(9, None),
+            ]
+        );
+        for invalid in [
+            json!(42),
+            json!([4.2]),
+            json!(["4.2"]),
+            json!(["3-2"]),
+            json!(["a-2"]),
+            json!(["1:2"]),
+            json!(["1-2-3"]),
+            json!([null]),
+            json!([[]]),
+        ] {
+            assert!(parse_page_ranges(Some(&invalid)).is_err(), "{invalid}");
+        }
+    }
 
     fn frame(id: u64, parent: Option<u64>, url: &str) -> FrameInfo {
         FrameInfo {
