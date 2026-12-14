@@ -174,19 +174,7 @@ async fn enabled_tabs(state: &Arc<BidiState>, event: &str) -> Vec<TabId> {
 // https://w3c.github.io/webdriver-bidi/#command-session-unsubscribe
 pub(crate) async fn unsubscribe(state: &Arc<BidiState>, params: &Value) -> BidiResult {
     let map = require_object(params, "params")?;
-    let has_subs = map.contains_key("subscriptions");
-    let has_events = map.contains_key("events");
-    if has_subs && has_events {
-        return Err(BidiError::invalid_argument(
-            "cannot specify both subscriptions and events",
-        ));
-    }
-    if has_subs {
-        if map.contains_key("contexts") {
-            return Err(BidiError::invalid_argument(
-                "cannot specify both subscriptions and contexts",
-            ));
-        }
+    if map.contains_key("subscriptions") {
         let Some(subs) = map.get("subscriptions").and_then(Value::as_array) else {
             return Err(BidiError::invalid_argument(
                 "subscriptions must be an array",
