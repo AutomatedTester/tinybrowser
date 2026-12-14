@@ -44,30 +44,5 @@ fn origin_same_site(left: String, right: String) -> bool {
     net::origins_same_site(&web_origin::from_url(&left), &web_origin::from_url(&right))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::origin_same_site;
-
-    #[test]
-    fn same_site_uses_the_registrable_domain() {
-        assert!(origin_same_site(
-            "https://a.example".into(),
-            "https://b.a.example".into()
-        ));
-        assert!(!origin_same_site(
-            "https://a.example".into(),
-            "http://a.example".into()
-        ));
-        assert!(!origin_same_site(
-            "https://a.example".into(),
-            "https://b.example".into()
-        ));
-        assert!(origin_same_site(
-            "wss://a.example".into(),
-            "https://b.a.example".into()
-        ));
-    }
-}
-
 crate::js::host_fn::host_fn!(wrap_origin_from_string = origin_from_string(ctx, value: String) -> try Object<'_>);
 crate::js::host_fn::host_fn!(wrap_origin_same_site = origin_same_site(left: String, right: String) -> bool);

@@ -4441,42 +4441,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn vector_raster_size_upscales_to_the_destination_scale() {
-        let size = vector_raster_size(
-            10,
-            10,
-            Rect::new(0.0, 0.0, 10.0, 10.0),
-            Rect::new(0.0, 0.0, 100.0, 100.0),
-            2.0,
-            2.0,
-        );
-        assert_eq!(size, Some((200, 200)));
-    }
-
-    #[test]
-    fn vector_raster_size_keeps_the_intrinsic_size_for_a_downscale() {
-        let size = vector_raster_size(
-            100,
-            100,
-            Rect::new(0.0, 0.0, 100.0, 100.0),
-            Rect::new(0.0, 0.0, 10.0, 10.0),
-            1.0,
-            1.0,
-        );
-        assert_eq!(size, Some((100, 100)));
-    }
-
-    #[test]
-    fn vector_raster_size_scales_a_source_subrect_back_to_the_whole_image() {
-        let size = vector_raster_size(
-            100,
-            100,
-            Rect::new(0.0, 0.0, 50.0, 50.0),
-            Rect::new(0.0, 0.0, 100.0, 100.0),
-            2.0,
-            2.0,
-        );
-        assert_eq!(size, Some((400, 400)));
+    fn vector_raster_size_follows_the_destination_scale_and_subrect() {
+        let cases = [
+            (
+                10,
+                10,
+                Rect::new(0.0, 0.0, 10.0, 10.0),
+                Rect::new(0.0, 0.0, 100.0, 100.0),
+                2.0,
+                2.0,
+                Some((200, 200)),
+            ),
+            (
+                100,
+                100,
+                Rect::new(0.0, 0.0, 100.0, 100.0),
+                Rect::new(0.0, 0.0, 10.0, 10.0),
+                1.0,
+                1.0,
+                Some((100, 100)),
+            ),
+            (
+                100,
+                100,
+                Rect::new(0.0, 0.0, 50.0, 50.0),
+                Rect::new(0.0, 0.0, 100.0, 100.0),
+                2.0,
+                2.0,
+                Some((400, 400)),
+            ),
+        ];
+        for (width, height, src, dst, scale_x, scale_y, expected) in cases {
+            assert_eq!(
+                vector_raster_size(width, height, src, dst, scale_x, scale_y),
+                expected
+            );
+        }
     }
 
     #[test]
@@ -4499,29 +4499,17 @@ mod tests {
 
     #[test]
     fn svg_raster_cache_reuses_a_raster_for_the_same_tree_and_size() {
-        let svg = test_svg("<rect width=\"4\" height=\"4\"/>", 4, 4);
+        let first = test_svg("<rect width=\"4\" height=\"4\"/>", 4, 4);
+        let second = test_svg("<circle cx=\"2\" cy=\"2\" r=\"2\"/>", 4, 4);
         let mut cache = SvgRasterCache::default();
         let pixels: Arc<[u8]> = Arc::from(vec![7u8; 4 * 4 * 4].into_boxed_slice());
-        cache.insert(&svg, 4, 4, pixels.clone());
-        let hit = cache.get(&svg, 4, 4).expect("cached raster");
+        cache.insert(&first, 4, 4, pixels.clone());
+        let hit = cache.get(&first, 4, 4).expect("cached raster");
         assert!(
             Arc::ptr_eq(&pixels, &hit),
             "a repeated draw must reuse the cached raster, not copy or redraw it"
         );
-        assert!(cache.get(&svg, 5, 5).is_none(), "a new size must miss");
-    }
-
-    #[test]
-    fn svg_raster_cache_keys_on_the_parsed_tree() {
-        let first = test_svg("<rect width=\"4\" height=\"4\"/>", 4, 4);
-        let second = test_svg("<circle cx=\"2\" cy=\"2\" r=\"2\"/>", 4, 4);
-        let mut cache = SvgRasterCache::default();
-        cache.insert(
-            &first,
-            4,
-            4,
-            Arc::from(vec![0u8; 4 * 4 * 4].into_boxed_slice()),
-        );
+        assert!(cache.get(&first, 5, 5).is_none(), "a new size must miss");
         assert!(
             cache.get(&second, 4, 4).is_none(),
             "a different SVG at the same size must not reuse the raster"

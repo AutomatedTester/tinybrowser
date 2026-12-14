@@ -13,7 +13,7 @@ import {
 } from "apps";
 import type { JsonValue } from "apps";
 import { parseStorageState, parseTabState } from "@tinybrowser/wasm";
-import type { NavigationResult, TabState } from "@tinybrowser/wasm";
+import type { BrowserTab, FetchLike, NavigationResult, TabState } from "@tinybrowser/wasm";
 
 import { parseActions, runActions } from "./act.js";
 import type { Action } from "./act.js";
@@ -28,8 +28,8 @@ import {
 } from "./navigation.js";
 import { screenshotOutput, screenshotResult } from "./screenshot.js";
 import type { ScrollMetrics, SnapshotResult } from "./snapshot.js";
-import { cloneSession, configureSession, deleteSession, getSession, hasTab, listSessions, listTabs, loadSessionInfo, loadSnapshotState, loadStorageState, loadTabState, readArtifact, readLogs, saveArtifact, saveSessionState } from "./store.js";
-import type { DialogPolicy, LogKind, SessionInfo, SessionProfile, StoredLogEntry } from "./store.js";
+import { cloneSession, configureSession, deleteSession, getSession, hasTab, listSessions, listTabs, loadSessionInfo, loadSnapshotState, loadStorageState, loadTabState, parseDialogPolicy, parseLogKind, readArtifact, readLogs, saveArtifact, saveSessionState } from "./store.js";
+import type { SessionInfo, SessionProfile, SqlLike, StoredLogEntry } from "./store.js";
 
 const DEFAULT_VIEWPORT = { width: 1280, height: 800 } as const;
 
@@ -448,18 +448,6 @@ function requireSessionTab(
   }
 }
 
-function parseDialogPolicy(value: string): DialogPolicy {
-  switch (value) {
-    case "accept":
-    case "dismiss":
-      return value;
-    default:
-      throw new Error(
-        `invalid dialogPolicy "${value}"; expected accept or dismiss`,
-      );
-  }
-}
-
 interface ProfileInput {
   readonly label?: string | undefined;
   readonly userAgent?: string | undefined;
@@ -514,20 +502,6 @@ function toProfile(input: ProfileInput | undefined): SessionProfile {
   };
 }
 
-function parseLogKind(value: string | undefined): LogKind | undefined {
-  if (value === undefined) return undefined;
-  switch (value) {
-    case "console":
-    case "pageerror":
-    case "network":
-      return value;
-    default:
-      throw new Error(
-        `invalid log kind "${value}"; expected console, pageerror, or network`,
-      );
-  }
-}
-
 function ensureNavigation(result: NavigationResult): number | undefined {
   if (!result.ok) {
     throw new Error(
@@ -535,6 +509,72 @@ function ensureNavigation(result: NavigationResult): number | undefined {
     );
   }
   return result.status;
+}
+
+interface PageTabInput {
+  readonly url?: string | undefined;
+  readonly tabId: string;
+  readonly waitUntil?: string | undefined;
+  readonly timeoutMs?: number | undefined;
+  readonly maxSteps?: number | undefined;
+}
+
+interface PageTabContext {
+  readonly sql: SqlLike;
+  readonly fetch: FetchLike;
+  readonly signal: AbortSignal;
+}
+
+async function withStatelessPageTab<T>(
+  ctx: PageTabContext,
+  input: PageTabInput,
+  name: "read" | "snapshot" | "extract" | "screenshot",
+  work: (tab: BrowserTab, statusCode: number | undefined) => Promise<T> | T,
+): Promise<T> {
+  if (input.url === undefined) {
+    throw new Error(`${name} needs url when sessionId is omitted`);
+  }
+  const url = input.url;
+  return withEphemeralTab({
+    fetch: (requestUrl, init) => ctx.fetch(requestUrl, init),
+    work: async (tab) => {
+      const result = await tab.navigate(
+        url,
+        navigationOptions(input, ctx.signal),
+      );
+      return work(tab, ensureNavigation(result));
+    },
+  });
+}
+
+async function withSessionPageTab<T>(
+  ctx: PageTabContext,
+  sessionId: string,
+  input: PageTabInput,
+  work: (tab: BrowserTab, statusCode: number | undefined) => Promise<T> | T,
+): Promise<T> {
+  return withSessionTab(
+    ctx.sql,
+    {
+      sessionId,
+      tabId: input.tabId,
+      fetch: (requestUrl, init) => ctx.fetch(requestUrl, init),
+      restore: input.url === undefined,
+      navigation: navigationOptions(input, ctx.signal),
+    },
+    async (session) => {
+      const statusCode =
+        input.url === undefined
+          ? session.tab.lastResponse()?.status
+          : ensureNavigation(
+              await session.tab.navigate(
+                input.url,
+                navigationOptions(input, ctx.signal),
+              ),
+            );
+      return work(session.tab, statusCode);
+    },
+  );
 }
 
 function snapshotOutputOf(
@@ -712,69 +752,38 @@ const read = mutation(
       ...(input.maxChars === undefined ? {} : { maxChars: input.maxChars }),
     };
     if (input.sessionId === undefined) {
-      if (input.url === undefined) {
-        throw new Error("read needs url when sessionId is omitted");
-      }
-      const url = input.url;
-      return withEphemeralTab({
-        fetch: (requestUrl, init) => ctx.fetch(requestUrl, init),
-        work: async (tab) => {
-          const result = await tab.navigate(
-            url,
-            navigationOptions(input, ctx.signal),
-          );
-          const statusCode = ensureNavigation(result);
-          const content = extractMarkdown(tab, options);
-          return {
-            url: tab.url(),
-            title: tab.title(),
-            ...(statusCode === undefined ? {} : { statusCode }),
-            markdown: content.markdown,
-            truncated: content.truncated,
-            totalChars: content.totalChars,
-          };
-        },
-      });
-    }
-    const sessionId = input.sessionId;
-    return withSessionTab(
-      ctx.sql,
-      {
-        sessionId,
-        tabId: input.tabId,
-        fetch: (requestUrl, init) => ctx.fetch(requestUrl, init),
-        restore: input.url === undefined,
-        navigation: navigationOptions(input, ctx.signal),
-      },
-      async (session) => {
-        const statusCode =
-          input.url === undefined
-            ? session.tab.lastResponse()?.status
-            : ensureNavigation(
-                await session.tab.navigate(
-                  input.url,
-                  navigationOptions(input, ctx.signal),
-                ),
-              );
-        const content = extractMarkdown(session.tab, options);
-        const handle = content.truncated
-          ? saveArtifact(ctx.sql, {
-              sessionId,
-              kind: "markdown",
-              content: content.fullMarkdown,
-            }).handle
-          : undefined;
+      return withStatelessPageTab(ctx, input, "read", (tab, statusCode) => {
+        const content = extractMarkdown(tab, options);
         return {
-          url: session.tab.url(),
-          title: session.tab.title(),
+          url: tab.url(),
+          title: tab.title(),
           ...(statusCode === undefined ? {} : { statusCode }),
           markdown: content.markdown,
           truncated: content.truncated,
           totalChars: content.totalChars,
-          ...(handle === undefined ? {} : { handle }),
         };
-      },
-    );
+      });
+    }
+    const sessionId = input.sessionId;
+    return withSessionPageTab(ctx, sessionId, input, (tab, statusCode) => {
+      const content = extractMarkdown(tab, options);
+      const handle = content.truncated
+        ? saveArtifact(ctx.sql, {
+            sessionId,
+            kind: "markdown",
+            content: content.fullMarkdown,
+          }).handle
+        : undefined;
+      return {
+        url: tab.url(),
+        title: tab.title(),
+        ...(statusCode === undefined ? {} : { statusCode }),
+        markdown: content.markdown,
+        truncated: content.truncated,
+        totalChars: content.totalChars,
+        ...(handle === undefined ? {} : { handle }),
+      };
+    });
   },
 );
 
@@ -811,52 +820,20 @@ const snapshot = mutation(
       ...(input.maxChars === undefined ? {} : { maxChars: input.maxChars }),
     };
     if (input.sessionId === undefined) {
-      if (input.url === undefined) {
-        throw new Error("snapshot needs url when sessionId is omitted");
-      }
-      const url = input.url;
-      return withEphemeralTab({
-        fetch: (requestUrl, init) => ctx.fetch(requestUrl, init),
-        work: async (tab) => {
-          const result = await tab.navigate(
-            url,
-            navigationOptions(input, ctx.signal),
-          );
-          const statusCode = ensureNavigation(result);
-          const captured = captureSnapshot(tab, options);
-          return snapshotOutputOf(captured, statusCode);
-        },
-      });
+      return withStatelessPageTab(ctx, input, "snapshot", (tab, statusCode) =>
+        snapshotOutputOf(captureSnapshot(tab, options), statusCode),
+      );
     }
     const sessionId = input.sessionId;
-    return withSessionTab(
-      ctx.sql,
-      {
+    return withSessionPageTab(ctx, sessionId, input, (tab, statusCode) => {
+      const captured = captureSnapshot(tab, {
+        ...options,
+        sql: ctx.sql,
         sessionId,
         tabId: input.tabId,
-        fetch: (requestUrl, init) => ctx.fetch(requestUrl, init),
-        restore: input.url === undefined,
-        navigation: navigationOptions(input, ctx.signal),
-      },
-      async (session) => {
-        const statusCode =
-          input.url === undefined
-            ? session.tab.lastResponse()?.status
-            : ensureNavigation(
-                await session.tab.navigate(
-                  input.url,
-                  navigationOptions(input, ctx.signal),
-                ),
-              );
-        const captured = captureSnapshot(session.tab, {
-          ...options,
-          sql: ctx.sql,
-          sessionId,
-          tabId: input.tabId,
-        });
-        return snapshotOutputOf(captured, statusCode);
-      },
-    );
+      });
+      return snapshotOutputOf(captured, statusCode);
+    });
   },
 );
 
@@ -901,42 +878,12 @@ const extract = mutation(
   },
   async (ctx, input) => {
     if (input.sessionId === undefined) {
-      if (input.url === undefined) {
-        throw new Error("extract needs url when sessionId is omitted");
-      }
-      const url = input.url;
-      return withEphemeralTab({
-        fetch: (requestUrl, init) => ctx.fetch(requestUrl, init),
-        work: async (tab) => {
-          const result = await tab.navigate(
-            url,
-            navigationOptions(input, ctx.signal),
-          );
-          return runExtract(tab, ensureNavigation(result));
-        },
-      });
+      return withStatelessPageTab(ctx, input, "extract", (tab, statusCode) =>
+        runExtract(tab, statusCode),
+      );
     }
-    return withSessionTab(
-      ctx.sql,
-      {
-        sessionId: input.sessionId,
-        tabId: input.tabId,
-        fetch: (requestUrl, init) => ctx.fetch(requestUrl, init),
-        restore: input.url === undefined,
-        navigation: navigationOptions(input, ctx.signal),
-      },
-      async (session) => {
-        const statusCode =
-          input.url === undefined
-            ? session.tab.lastResponse()?.status
-            : ensureNavigation(
-                await session.tab.navigate(
-                  input.url,
-                  navigationOptions(input, ctx.signal),
-                ),
-              );
-        return runExtract(session.tab, statusCode);
-      },
+    return withSessionPageTab(ctx, input.sessionId, input, (tab, statusCode) =>
+      runExtract(tab, statusCode),
     );
   },
 );
@@ -1019,44 +966,14 @@ const screenshot = mutation(
       });
     };
     if (input.sessionId === undefined) {
-      if (input.url === undefined) {
-        throw new Error("screenshot needs url when sessionId is omitted");
-      }
-      const url = input.url;
-      return withEphemeralTab({
-        fetch: (requestUrl, init) => ctx.fetch(requestUrl, init),
-        work: async (tab) => {
-          const result = await tab.navigate(
-            url,
-            navigationOptions(input, ctx.signal),
-          );
-          ensureNavigation(result);
-          return shoot(tab, undefined);
-        },
-      });
+      return withStatelessPageTab(ctx, input, "screenshot", (tab) =>
+        shoot(tab, undefined),
+      );
     }
     requireSession(ctx.sql, input.sessionId);
     const profile = getSession(ctx.sql, input.sessionId)?.profile;
-    return withSessionTab(
-      ctx.sql,
-      {
-        sessionId: input.sessionId,
-        tabId: input.tabId,
-        fetch: (requestUrl, init) => ctx.fetch(requestUrl, init),
-        restore: input.url === undefined,
-        navigation: navigationOptions(input, ctx.signal),
-      },
-      async (session) => {
-        if (input.url !== undefined) {
-          ensureNavigation(
-            await session.tab.navigate(
-              input.url,
-              navigationOptions(input, ctx.signal),
-            ),
-          );
-        }
-        return shoot(session.tab, profile);
-      },
+    return withSessionPageTab(ctx, input.sessionId, input, (tab) =>
+      shoot(tab, profile),
     );
   },
 );
@@ -1191,91 +1108,54 @@ const evaluate = mutation(
     ),
 );
 
-const back = mutation(
-  {
-    description:
-      "Move a session tab back through its persisted history, wait for the page, persist the new state, and return the page plus recent errors.",
-    annotations: { openWorldHint: true },
-    input: object({
-      sessionId: sessionIdSchema,
-      tabId: tabIdSchema,
-      waitUntil: waitUntilSchema,
-      timeoutMs: timeoutMsSchema,
-      maxSteps: maxStepsSchema,
-    }),
-    output: navigationOutput,
-  },
-  async (ctx, input) => {
-    requireSessionTab(ctx.sql, input.sessionId, input.tabId);
-    return withSessionTab(
-      ctx.sql,
-      {
-        sessionId: input.sessionId,
-        tabId: input.tabId,
-        fetch: (url, init) => ctx.fetch(url, init),
-      },
-      async (session) => {
-        const result = await session.tab.traverseHistory(-1, 
-          navigationOptions(input, ctx.signal),
-        );
-        const logs = session.drainLogs();
-        return {
-          ...pageOutput(
-            input.sessionId,
-            input.tabId,
-            pageSnapshot(session.tab),
-            result,
-          ),
-          ...(result.status === undefined ? {} : { statusCode: result.status }),
-          recentErrors: keepErrors(logs),
-        };
-      },
-    );
-  },
-);
+function historyMutation(direction: "back" | "forward") {
+  const delta = direction === "back" ? -1 : 1;
+  return mutation(
+    {
+      description: `Move a session tab ${direction} through its persisted history, wait for the page, persist the new state, and return the page plus recent errors.`,
+      annotations: { openWorldHint: true },
+      input: object({
+        sessionId: sessionIdSchema,
+        tabId: tabIdSchema,
+        waitUntil: waitUntilSchema,
+        timeoutMs: timeoutMsSchema,
+        maxSteps: maxStepsSchema,
+      }),
+      output: navigationOutput,
+    },
+    async (ctx, input) => {
+      requireSessionTab(ctx.sql, input.sessionId, input.tabId);
+      return withSessionTab(
+        ctx.sql,
+        {
+          sessionId: input.sessionId,
+          tabId: input.tabId,
+          fetch: (url, init) => ctx.fetch(url, init),
+        },
+        async (session) => {
+          const result = await session.tab.traverseHistory(
+            delta,
+            navigationOptions(input, ctx.signal),
+          );
+          const logs = session.drainLogs();
+          return {
+            ...pageOutput(
+              input.sessionId,
+              input.tabId,
+              pageSnapshot(session.tab),
+              result,
+            ),
+            ...(result.status === undefined ? {} : { statusCode: result.status }),
+            recentErrors: keepErrors(logs),
+          };
+        },
+      );
+    },
+  );
+}
 
-const forward = mutation(
-  {
-    description:
-      "Move a session tab forward through its persisted history, wait for the page, persist the new state, and return the page plus recent errors.",
-    annotations: { openWorldHint: true },
-    input: object({
-      sessionId: sessionIdSchema,
-      tabId: tabIdSchema,
-      waitUntil: waitUntilSchema,
-      timeoutMs: timeoutMsSchema,
-      maxSteps: maxStepsSchema,
-    }),
-    output: navigationOutput,
-  },
-  async (ctx, input) => {
-    requireSessionTab(ctx.sql, input.sessionId, input.tabId);
-    return withSessionTab(
-      ctx.sql,
-      {
-        sessionId: input.sessionId,
-        tabId: input.tabId,
-        fetch: (url, init) => ctx.fetch(url, init),
-      },
-      async (session) => {
-        const result = await session.tab.traverseHistory(1, 
-          navigationOptions(input, ctx.signal),
-        );
-        const logs = session.drainLogs();
-        return {
-          ...pageOutput(
-            input.sessionId,
-            input.tabId,
-            pageSnapshot(session.tab),
-            result,
-          ),
-          ...(result.status === undefined ? {} : { statusCode: result.status }),
-          recentErrors: keepErrors(logs),
-        };
-      },
-    );
-  },
-);
+const back = historyMutation("back");
+const forward = historyMutation("forward");
 
 const logs = mutation(
   {
@@ -1297,7 +1177,8 @@ const logs = mutation(
   },
   async (ctx, input) => {
     requireSession(ctx.sql, input.sessionId);
-    const kind = parseLogKind(input.kind);
+    const kind =
+      input.kind === undefined ? undefined : parseLogKind(input.kind);
     const page = readLogs(ctx.sql, input.sessionId, input.tabId, {
       ...(kind === undefined ? {} : { kind }),
       ...(input.unreadOnly === undefined

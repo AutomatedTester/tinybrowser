@@ -1,7 +1,7 @@
 import { pathToFileURL } from "node:url";
 
+import { startDaemon } from "../lib/test-runner.mjs";
 import { BidiConnection } from "./bidi.mjs";
-import { startDaemon } from "./daemon.mjs";
 import { startTestServer } from "./server.mjs";
 
 const RESULT = "tinybrowser:extensionTest.result";
@@ -32,7 +32,10 @@ async function execute(worker) {
   let failedTest = null;
   try {
     server = await startTestServer(worker.testRoot);
-    daemon = await startDaemon(worker.binary, worker.resolve);
+    daemon = await startDaemon(worker.binary, "tinybrowser-extension-test-", [
+      "--extension-test-api",
+      ...worker.resolve.map((rule) => `--resolve=${rule}`),
+    ]);
     connection = await BidiConnection.connect(daemon.origin, worker.protocolTimeout);
 
     let finished = false;

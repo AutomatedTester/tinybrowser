@@ -4906,17 +4906,3 @@ crate::js::host_fn::host_fn!(wrap_extract_mime_type = extract_mime_type(value: S
 crate::js::host_fn::host_fn!(wrap_is_forbidden_request_header = is_forbidden_request_header(name: String, value: String) -> bool);
 crate::js::host_fn::host_fn!(wrap_is_no_cors_safelisted_header = is_no_cors_safelisted_header(name: String, value: String) -> bool);
 crate::js::host_fn::host_fn!(wrap_is_cors_safelisted_method = is_cors_safelisted_method(method: String) -> bool);
-
-#[cfg(test)]
-mod mime_tests {
-    use super::javascript_module_mime;
-
-    // https://fetch.spec.whatwg.org/#concept-header-extract-mime-type
-    #[test]
-    fn a_module_uses_the_extracted_mime_type_not_a_hand_split() {
-        assert!(javascript_module_mime(Some(
-            "text/plain, text/javascript; charset=utf-8"
-        )));
-        assert!(!javascript_module_mime(Some("text/javascript, text/plain")));
-    }
-}

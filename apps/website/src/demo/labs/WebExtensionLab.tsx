@@ -5,7 +5,7 @@ import * as AsyncResult from "effect/reactivity/AsyncResult"
 import type { InputEvent } from "@tinybrowser/wasm"
 
 import type { ubolAtom } from "../browser-runtime"
-import { WEBDRIVER_KEYS, canvasPoint, formatError, inputModifiers } from "../engine"
+import { canvasPoint, formatError, keyInputEvent, putRgba } from "../engine"
 import type { DemoContext, WorkerOpenedTab } from "../panels/context"
 import type { WorkerExtension, WorkerTab } from "../worker/client"
 import { setCanvasScale } from "../scale"
@@ -274,12 +274,7 @@ export function ExtensionPane(props: { ctx: DemoContext; ubol: typeof ubolAtom }
       canvas.style.width = `${width}px`
       canvas.style.height = `${height}px`
       setCanvasScale(canvas, frame.width / width)
-      const rgba = frame.rgba
-      const pixels =
-        rgba.buffer instanceof ArrayBuffer
-          ? new Uint8ClampedArray(rgba.buffer, rgba.byteOffset, rgba.byteLength)
-          : new Uint8ClampedArray(rgba)
-      context.putImageData(new ImageData(pixels, frame.width, frame.height), 0, 0)
+      putRgba(context, frame)
       setBlank(false)
       setError(null)
     } catch (cause: unknown) {
@@ -445,11 +440,8 @@ export function ExtensionPane(props: { ctx: DemoContext; ubol: typeof ubolAtom }
     canvasPoint(event.currentTarget, event)
 
   const key = (tag: "key-down" | "key-up", event: KeyboardEvent): void => {
-    if (event.metaKey || event.ctrlKey) return
-    const mapped = WEBDRIVER_KEYS[event.key] ?? (event.key.length === 1 ? event.key : null)
-    if (mapped === null) return
-    event.preventDefault()
-    void dispatch({ tag, val: { key: mapped, modifiers: inputModifiers(event) } })
+    const input = keyInputEvent(tag, event)
+    if (input !== null) void dispatch(input)
   }
 
   return (

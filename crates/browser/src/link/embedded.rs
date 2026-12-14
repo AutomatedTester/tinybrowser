@@ -493,6 +493,32 @@ mod tests {
         .expect("browser opens")
     }
 
+    fn run_embedded<'a, F>(
+        timeout: Duration,
+        future: F,
+        message: &'a str,
+    ) -> Pin<Box<dyn Future<Output = ()> + 'a>>
+    where
+        F: Future<Output = ()> + 'a,
+    {
+        Box::pin(async move {
+            let local = LocalSet::new();
+            let _entered = local.enter();
+            let completed = rt::timeout(timeout, local.run_until(future)).await;
+            assert!(completed.is_ok(), "{message}");
+        })
+    }
+
+    async fn open_page(browser: &Browser, url: &str) -> crate::actor::TabHandle {
+        let tab = browser
+            .handle()
+            .create_tab(&UserContextId::default_context())
+            .await
+            .expect("tab");
+        tab.goto(url).await.expect("page");
+        tab
+    }
+
     struct TestTransport;
 
     impl net::Transport for TestTransport {
@@ -569,33 +595,12 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn embedded_carrier_answers_synchronous_host_calls_on_one_thread() {
-        let local = LocalSet::new();
-        let _entered = local.enter();
-        let completed = rt::timeout(
+        run_embedded(
             Duration::from_secs(30),
-            local.run_until(async {
-                    let transport = TransportConfig::Custom(Arc::new(
-                        || Arc::new(TestTransport) as Arc<dyn net::Transport>,
-                    ));
-                    let browser = Browser::new(BrowserOptions {
-                        config: BrowserConfig {
-                            profile: Profile::default(),
-                            network: net::AgentOptions::default(),
-                            renderer_call_policy: RendererCallPolicy::default(),
-                            ..BrowserConfig::default()
-                        },
-                        persistence: ProfilePersistence::Memory,
-                        transport,
-                        carrier: Arc::new(EmbeddedCarrier::new()),
-                        permission_request: None,
-                        extension_test: false,
-                    })
-                    .expect("browser opens");
-                    let handle = browser.handle();
-                    let first = handle.create_tab(&UserContextId::default_context()).await.expect("first tab");
-                    first.goto("https://example.test/a").await.expect("first page");
-                    let second = handle.create_tab(&UserContextId::default_context()).await.expect("second tab");
-                    second.goto("https://example.test/b").await.expect("second page");
+            async {
+                    let browser = open(Arc::new(EmbeddedCarrier::new()));
+                    let first = open_page(&browser, "https://example.test/a").await;
+                    let second = open_page(&browser, "https://example.test/b").await;
 
                     second
                         .execute_script(page(
@@ -655,29 +660,19 @@ mod tests {
                     );
 
                     browser.close().await.expect("browser closes");
-                }),
+                },
+            "the embedded carrier deadlocked a synchronous service call",
         )
         .await;
-        assert!(
-            completed.is_ok(),
-            "the embedded carrier deadlocked a synchronous service call"
-        );
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn a_worker_websocket_open_runs_on_the_browser_runtime() {
-        let local = LocalSet::new();
-        let _entered = local.enter();
-        let completed = rt::timeout(
+        run_embedded(
             Duration::from_secs(30),
-            local.run_until(async {
+            async {
                 let browser = open(Arc::new(EmbeddedCarrier::new()));
-                let tab = browser
-                    .handle()
-                    .create_tab(&UserContextId::default_context())
-                    .await
-                    .expect("tab");
-                tab.goto("https://example.test/a").await.expect("page");
+                let tab = open_page(&browser, "https://example.test/a").await;
 
                 tab.execute_script(page(
                     r"
@@ -715,22 +710,17 @@ mod tests {
                 );
 
                 browser.close().await.expect("browser closes");
-            }),
+            },
+            "a worker's WebSocket open panicked or never reached the browser runtime",
         )
         .await;
-        assert!(
-            completed.is_ok(),
-            "a worker's WebSocket open panicked or never reached the browser runtime"
-        );
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn kill_breaks_the_embedded_session_and_fails_requests() {
-        let local = LocalSet::new();
-        let _entered = local.enter();
-        let completed = rt::timeout(
+        run_embedded(
             Duration::from_secs(10),
-            local.run_until(async {
+            async {
                 let (kill, kill_rx) = watch::channel(false);
                 let carrier = EmbeddedCarrier::new();
                 let RendererLink {
@@ -774,28 +764,19 @@ mod tests {
                     *broken.borrow_and_update(),
                     "the killed session reports itself broken"
                 );
-            }),
+            },
+            "kill did not stop the embedded session",
         )
         .await;
-        assert!(completed.is_ok(), "kill did not stop the embedded session");
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn evaluate_returns_the_javascript_string_coercion() {
-        let local = LocalSet::new();
-        let _entered = local.enter();
-        let completed = rt::timeout(
+        run_embedded(
             Duration::from_secs(60),
-            local.run_until(async {
+            async {
                 let browser = open(Arc::new(EmbeddedCarrier::new()));
-                let tab = browser
-                    .handle()
-                    .create_tab(&UserContextId::default_context())
-                    .await
-                    .expect("tab");
-                tab.goto("https://example.test/a")
-                    .await
-                    .expect("first page");
+                let tab = open_page(&browser, "https://example.test/a").await;
 
                 let cases = [
                     ("null", ""),
@@ -822,31 +803,20 @@ mod tests {
                 );
 
                 browser.close().await.expect("browser closes");
-            }),
+            },
+            "evaluate did not answer through the embedded carrier",
         )
         .await;
-        assert!(
-            completed.is_ok(),
-            "evaluate did not answer through the embedded carrier"
-        );
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn embedded_render_document_generation_and_fonts() {
-        let local = LocalSet::new();
-        let _entered = local.enter();
-        let completed = rt::timeout(
+        run_embedded(
             Duration::from_secs(60),
-            local.run_until(async {
+            async {
                 let browser = open(Arc::new(EmbeddedCarrier::new()));
                 let handle = browser.handle();
-                let tab = handle
-                    .create_tab(&UserContextId::default_context())
-                    .await
-                    .expect("tab");
-                tab.goto("https://example.test/a")
-                    .await
-                    .expect("first page");
+                let tab = open_page(&browser, "https://example.test/a").await;
                 let first = tab
                     .document_generation(FrameId::MAIN)
                     .await
@@ -901,22 +871,17 @@ mod tests {
                     .register_font(FALLBACK_FONT.to_vec())
                     .expect("the browser registers a fallback font");
                 browser.close().await.expect("browser closes");
-            }),
+            },
+            "the embedded carrier failed render, document generation, or font registration",
         )
         .await;
-        assert!(
-            completed.is_ok(),
-            "the embedded carrier failed render, document generation, or font registration"
-        );
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn embedded_prompt_handler_answers_synchronously() {
-        let local = LocalSet::new();
-        let _entered = local.enter();
-        let completed = rt::timeout(
+        run_embedded(
             Duration::from_secs(30),
-            local.run_until(async {
+            async {
                 let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
                 let handler: Arc<PromptHandler> = {
                     let seen = Arc::clone(&seen);
@@ -939,12 +904,7 @@ mod tests {
                 let browser = open(Arc::new(
                     EmbeddedCarrier::new().with_prompt_handler(handler),
                 ));
-                let tab = browser
-                    .handle()
-                    .create_tab(&UserContextId::default_context())
-                    .await
-                    .expect("tab");
-                tab.goto("https://example.test/a").await.expect("page");
+                let tab = open_page(&browser, "https://example.test/a").await;
 
                 let answer = tab
                     .execute_script(page("window.prompt('name?')"))
@@ -972,22 +932,17 @@ mod tests {
                     assert_eq!(seen[1].kind, renderer::PromptKind::Confirm);
                 }
                 browser.close().await.expect("browser closes");
-            }),
+            },
+            "the synchronous prompt handler deadlocked or was ignored",
         )
         .await;
-        assert!(
-            completed.is_ok(),
-            "the synchronous prompt handler deadlocked or was ignored"
-        );
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn fragment_goto_is_reported_and_reload_remounts_a_hashed_document() {
-        let local = LocalSet::new();
-        let _entered = local.enter();
-        let completed = rt::timeout(
+        run_embedded(
             Duration::from_secs(60),
-            local.run_until(async {
+            async {
                 let browser = open(Arc::new(EmbeddedCarrier::new()));
                 let tab = browser
                     .handle()
@@ -1063,28 +1018,19 @@ mod tests {
                     "a fragment navigation keeps the reloaded document"
                 );
                 browser.close().await.expect("browser closes");
-            }),
+            },
+            "the fragment navigation or reload hung",
         )
         .await;
-        assert!(completed.is_ok(), "the fragment navigation or reload hung");
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn reload_after_a_fragment_navigation_keeps_a_live_document() {
-        let local = LocalSet::new();
-        let _entered = local.enter();
-        let completed = rt::timeout(
+        run_embedded(
             Duration::from_secs(60),
-            local.run_until(async {
+            async {
                 let browser = open(Arc::new(EmbeddedCarrier::new()));
-                let tab = browser
-                    .handle()
-                    .create_tab(&UserContextId::default_context())
-                    .await
-                    .expect("tab");
-                tab.goto("https://example.test/a")
-                    .await
-                    .expect("first page");
+                let tab = open_page(&browser, "https://example.test/a").await;
                 assert!(
                     tab.run_until_load_timeout(Duration::from_secs(10))
                         .await
@@ -1134,10 +1080,10 @@ mod tests {
                     "the reload commits a fresh document at the fragment URL"
                 );
                 browser.close().await.expect("browser closes");
-            }),
+            },
+            "the reload hung",
         )
         .await;
-        assert!(completed.is_ok(), "the reload hung");
     }
 
     // https://w3c.github.io/ServiceWorker/#dom-serviceworker-postmessage — the worker answers the client that posted.
@@ -1230,21 +1176,12 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn a_service_worker_answers_a_message_after_its_page_closes() {
-        let local = LocalSet::new();
-        let _entered = local.enter();
-        let completed = rt::timeout(
+        run_embedded(
             Duration::from_secs(60),
-            local.run_until(async {
+            async {
                 let (browser, script_fetches) = open_service_workers();
                 let handle = browser.handle();
-                let first = handle
-                    .create_tab(&UserContextId::default_context())
-                    .await
-                    .expect("first tab");
-                first
-                    .goto("https://example.test/page")
-                    .await
-                    .expect("first page");
+                let first = open_page(&browser, "https://example.test/page").await;
                 first
                     .execute_script(page(
                         "window.ready = false; navigator.serviceWorker.register('/sw.js').then(() => navigator.serviceWorker.ready).then(() => { window.ready = true; });",
@@ -1282,14 +1219,7 @@ mod tests {
                 handle.close_tab(first.id()).await.expect("first tab closes");
                 rt::sleep(Duration::from_millis(500)).await;
 
-                let second = handle
-                    .create_tab(&UserContextId::default_context())
-                    .await
-                    .expect("second tab");
-                second
-                    .goto("https://example.test/page")
-                    .await
-                    .expect("second page");
+                let second = open_page(&browser, "https://example.test/page").await;
                 second
                     .execute_script(page(
                         "window.reply = null; navigator.serviceWorker.addEventListener('message', (event) => { window.reply = event.data; }); navigator.serviceWorker.getRegistration().then((registration) => registration.active.postMessage('ping'));",
@@ -1313,20 +1243,18 @@ mod tests {
                     "the idle worker restarted from its script for the new message"
                 );
                 browser.close().await.expect("browser closes");
-            }),
+            },
+            "the service worker message hung",
         )
         .await;
-        assert!(completed.is_ok(), "the service worker message hung");
     }
 
     // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/service_worker/service_worker_context_wrapper.cc — destroying a user context stops its service workers, so each worker's renderer assignment dies with the partition instead of spending the browser's renderer budget for the rest of the session. A worker kept alive by its idle timer would otherwise hold its renderer until that timer fires.
     #[tokio::test(flavor = "current_thread")]
     async fn removing_a_user_context_releases_the_renderers_of_its_service_workers() {
-        let local = LocalSet::new();
-        let _entered = local.enter();
-        let completed = rt::timeout(
+        run_embedded(
             Duration::from_secs(20),
-            local.run_until(async {
+            async {
                 let (browser, _) = open_service_workers_with(
                     ServiceWorkerIdleTimeout::with_millis(60_000)
                         .expect("60 seconds is positive"),
@@ -1365,23 +1293,18 @@ mod tests {
                         .expect("the context closes");
                 }
                 browser.close().await.expect("browser closes");
-            }),
+            },
+            "removing a user context kept its service workers' renderers busy",
         )
         .await;
-        assert!(
-            completed.is_ok(),
-            "removing a user context kept its service workers' renderers busy"
-        );
     }
 
     // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/renderer_host/render_process_host_impl.cc — a navigation waits for a renderer process that is being torn down, because that teardown is bounded and the process is already gone.
     #[tokio::test(flavor = "current_thread")]
     async fn a_page_waits_for_a_renderer_slot_instead_of_failing_its_navigation() {
-        let local = LocalSet::new();
-        let _entered = local.enter();
-        let completed = rt::timeout(
+        run_embedded(
             Duration::from_secs(30),
-            local.run_until(async {
+            async {
                 let browser = open(Arc::new(EmbeddedCarrier::new()));
                 let handle = browser.handle();
                 let mut tabs = Vec::new();
@@ -1449,23 +1372,18 @@ mod tests {
                     .await
                     .expect("the busy context closes");
                 browser.close().await.expect("browser closes");
-            }),
+            },
+            "a page failed its navigation while another renderer was being torn down",
         )
         .await;
-        assert!(
-            completed.is_ok(),
-            "a page failed its navigation while another renderer was being torn down"
-        );
     }
 
     // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/renderer_host/render_process_host_impl.cc — a live renderer never gives its slot back, so a page that finds every slot held by one must fail its navigation at once instead of waiting for a release that never comes.
     #[tokio::test(flavor = "current_thread")]
     async fn a_page_fails_at_once_when_live_renderers_hold_every_slot() {
-        let local = LocalSet::new();
-        let _entered = local.enter();
-        let completed = rt::timeout(
+        run_embedded(
             Duration::from_secs(20),
-            Box::pin(local.run_until(async {
+            async {
                 let browser = open(Arc::new(EmbeddedCarrier::new()));
                 let handle = browser.handle();
                 let mut tabs = Vec::new();
@@ -1517,22 +1435,17 @@ mod tests {
                         .expect("the context closes");
                 }
                 browser.close().await.expect("browser closes");
-            })),
+            },
+            "a full budget of live renderers hung the page",
         )
         .await;
-        assert!(
-            completed.is_ok(),
-            "a full budget of live renderers hung the page"
-        );
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn a_browser_registration_without_a_client_observes_activation() {
-        let local = LocalSet::new();
-        let _entered = local.enter();
-        let completed = rt::timeout(
+        run_embedded(
             Duration::from_secs(60),
-            local.run_until(async {
+            async {
                 let (browser, script_fetches) = open_service_workers();
                 let registration = browser
                     .handle()
@@ -1560,9 +1473,9 @@ mod tests {
                     "the browser starts the worker once"
                 );
                 browser.close().await.expect("browser closes");
-            }),
+            },
+            "the browser-owned registration hung",
         )
         .await;
-        assert!(completed.is_ok(), "the browser-owned registration hung");
     }
 }

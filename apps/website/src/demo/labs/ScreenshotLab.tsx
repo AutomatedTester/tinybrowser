@@ -2,6 +2,7 @@ import { Show, createMemo, createSignal, onSettled } from "solid-js"
 import type { ScreenshotFormat } from "@tinybrowser/wasm"
 import type { DemoContext } from "../panels/context"
 import { formatBytes } from "../shell/console"
+import { ariaBool } from "../ui"
 import "./labs.css"
 
 type FormatKind = "png" | "jpeg"
@@ -21,8 +22,6 @@ interface Capture {
 }
 
 const FULL_PAGE_MAX_HEIGHT = 4000
-
-const ariaBool = (value: boolean): "true" | "false" => (value ? "true" : "false")
 
 function formatMime(kind: FormatKind): string {
   return kind === "png" ? "image/png" : "image/jpeg"

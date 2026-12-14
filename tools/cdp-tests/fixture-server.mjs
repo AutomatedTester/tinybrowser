@@ -1,6 +1,14 @@
-import { createReadStream, statSync } from "node:fs";
 import { createServer } from "node:http";
-import { extname, resolve, sep } from "node:path";
+import { extname } from "node:path";
+
+import {
+  contentTypeFor,
+  listenOnRandomPort,
+  regularFile,
+  resolveWithinRoot,
+  sendText,
+  streamFile,
+} from "../lib/test-runner.mjs";
 
 const CONTENT_TYPES = new Map([
   [".css", "text/css"],
@@ -35,45 +43,33 @@ export async function startFixtureServer(root) {
           .replace(/^\//, ""),
       );
     } catch {
-      response.writeHead(400, { "content-type": "text/plain" });
-      response.end("invalid path");
+      sendText(response, 400, "invalid path");
       return;
     }
-    const file = resolve(root, decoded);
-    if (file !== root && !file.startsWith(`${root}${sep}`)) {
-      response.writeHead(403, { "content-type": "text/plain" });
-      response.end("forbidden");
+    const file = resolveWithinRoot(root, decoded);
+    if (file === null) {
+      sendText(response, 403, "forbidden");
       return;
     }
 
     if ([".cgi", ".php", ".pl", ".py"].includes(extname(file))) {
       missing.add(url.pathname);
-      response.writeHead(501, { "content-type": "text/plain" });
-      response.end("dynamic fixture unsupported");
+      sendText(response, 501, "dynamic fixture unsupported");
       return;
     }
 
-    try {
-      if (!statSync(file).isFile()) throw new Error("not a file");
-      response.writeHead(200, {
-        "content-type": CONTENT_TYPES.get(extname(file)) ?? "application/octet-stream",
-      });
-      createReadStream(file).pipe(response);
-    } catch {
+    const path = regularFile(file);
+    if (path === null) {
       missing.add(url.pathname);
-      response.writeHead(404, { "content-type": "text/plain" });
-      response.end("not found");
+      sendText(response, 404, "not found");
+      return;
     }
+    streamFile(response, path, contentTypeFor(path, CONTENT_TYPES));
   });
 
-  await new Promise((resolveListen, rejectListen) => {
-    server.once("error", rejectListen);
-    server.listen(0, "127.0.0.1", resolveListen);
-  });
-  const address = server.address();
-  if (address === null || typeof address === "string") throw new Error("fixture server has no port");
+  const port = await listenOnRandomPort(server);
   return {
-    origin: `http://127.0.0.1:${address.port}`,
+    origin: `http://127.0.0.1:${port}`,
     close: () => new Promise((resolveClose, rejectClose) =>
       server.close((error) => error ? rejectClose(error) : resolveClose())),
     missingRequests: () => [...missing].filter((path) => path !== "/favicon.ico").sort(),

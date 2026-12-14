@@ -29,13 +29,12 @@ import {
   styleExpression,
   visibleRows,
 } from "./elements"
+import { ariaBool } from "../ui"
 import "./elements.css"
 
 const REFRESH_DEBOUNCE_MS = 180
 const ROW_HEIGHT = 20
 const HTML_NAMESPACE = "http://www.w3.org/1999/xhtml"
-
-const ariaBool = (value: boolean): "true" | "false" => (value ? "true" : "false")
 
 interface NodeDetails {
   key: string

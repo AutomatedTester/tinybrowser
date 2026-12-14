@@ -2,9 +2,17 @@ import { chromium } from "@playwright/test";
 
 import { expect, test } from "./fixtures";
 
-test("page globals and prototypes do not expose browser internals", async ({ daemon }) => {
-  const browser = await chromium.connectOverCDP(daemon.origin);
+async function withBrowser(wsUrl, fn) {
+  const browser = await chromium.connectOverCDP(wsUrl);
   try {
+    await fn(browser);
+  } finally {
+    await browser.close();
+  }
+}
+
+test("page globals and prototypes do not expose browser internals", async ({ daemon }) => {
+  await withBrowser(daemon.origin, async (browser) => {
     const page = browser.contexts()[0].pages()[0];
     const exposed = await page.evaluate(() => {
       const objects = [globalThis, document, new EventTarget(), new MessageChannel().port1];
@@ -21,28 +29,22 @@ test("page globals and prototypes do not expose browser internals", async ({ dae
       return Array.from(names).sort();
     });
     expect(exposed).toEqual([]);
-  } finally {
-    await browser.close();
-  }
+  });
 });
 
 test("debugger handles do not publish their storage to page code", async ({ daemon }) => {
-  const browser = await chromium.connectOverCDP(daemon.origin);
-  try {
+  await withBrowser(daemon.origin, async (browser) => {
     const page = browser.contexts()[0].pages()[0];
     const handle = await page.evaluateHandle(() => ({ value: 42 }));
     expect(await handle.evaluate(object => object.value)).toBe(42);
     expect(await page.evaluate(() => Object.getOwnPropertyNames(globalThis).filter(name => /^__tb/.test(name)).sort())).toEqual([]);
     expect(await page.evaluate(() => [typeof host, typeof initializeBrowser])).toEqual(["undefined", "undefined"]);
     await handle.dispose();
-  } finally {
-    await browser.close();
-  }
+  });
 });
 
 test("shim objects have no discoverable backing storage", async ({ daemon }) => {
-  const browser = await chromium.connectOverCDP(daemon.origin);
-  try {
+  await withBrowser(daemon.origin, async (browser) => {
     const page = browser.contexts()[0].pages()[0];
     const exposed = await page.evaluate(() => {
       const objects = [
@@ -65,14 +67,11 @@ test("shim objects have no discoverable backing storage", async ({ daemon }) => 
       return exposed.sort();
     });
     expect(exposed).toEqual([]);
-  } finally {
-    await browser.close();
-  }
+  });
 });
 
 test("navigation replaces private realm state without publishing it", async ({ daemon }) => {
-  const browser = await chromium.connectOverCDP(daemon.origin);
-  try {
+  await withBrowser(daemon.origin, async (browser) => {
     const page = browser.contexts()[0].pages()[0];
     for (const suffix of ["first", "second"]) {
       await page.goto(`${daemon.pageUrl}?${suffix}`);
@@ -80,14 +79,11 @@ test("navigation replaces private realm state without publishing it", async ({ d
       expect(await page.evaluate(() => window.payload)).toBe("payload");
       expect(await page.evaluate(() => Object.getOwnPropertyNames(globalThis).filter(name => /^__tb/.test(name)).sort())).toEqual([]);
     }
-  } finally {
-    await browser.close();
-  }
+  });
 });
 
 test("isolated worlds share document state, focus and events with the page", async ({ daemon }) => {
-  const browser = await chromium.connectOverCDP(daemon.origin);
-  try {
+  await withBrowser(daemon.origin, async (browser) => {
     const page = browser.contexts()[0].pages()[0];
     await page.setContent(`
       <input id="input" value="some value">
@@ -142,14 +138,11 @@ test("isolated worlds share document state, focus and events with the page", asy
     expect(result.value).toBe(10);
     expect(await page.evaluate(() => document.querySelector("#input").selectionEnd)).toBe(10);
     expect(await page.evaluate(() => window.__events)).toBeUndefined();
-  } finally {
-    await browser.close();
-  }
+  });
 });
 
 test("replaced event constructors cannot choose trusted delivery objects", async ({ daemon }) => {
-  const browser = await chromium.connectOverCDP(daemon.origin);
-  try {
+  await withBrowser(daemon.origin, async (browser) => {
     const page = browser.contexts()[0].pages()[0];
     await page.goto(daemon.pageUrl);
     const result = await page.evaluate(() => new Promise(resolve => {
@@ -164,14 +157,11 @@ test("replaced event constructors cannot choose trusted delivery objects", async
       postMessage({ text: "genuine" }, "*");
     }));
     expect(result).toEqual({ data: { text: "genuine" }, trusted: true, interceptions: 0, forgedTrusted: false });
-  } finally {
-    await browser.close();
-  }
+  });
 });
 
 test("native capabilities do not pass through replaced Function.apply", async ({ daemon }) => {
-  const browser = await chromium.connectOverCDP(daemon.origin);
-  try {
+  await withBrowser(daemon.origin, async (browser) => {
     const page = browser.contexts()[0].pages()[0];
     const leaked = await page.evaluate(() => {
       const original = Function.prototype.apply;
@@ -186,14 +176,11 @@ test("native capabilities do not pass through replaced Function.apply", async ({
       return captures;
     });
     expect(leaked).toBe(0);
-  } finally {
-    await browser.close();
-  }
+  });
 });
 
 test("stream callbacks receive no backing-state receiver", async ({ daemon }) => {
-  const browser = await chromium.connectOverCDP(daemon.origin);
-  try {
+  await withBrowser(daemon.origin, async (browser) => {
     const page = browser.contexts()[0].pages()[0];
     const receivers = await page.evaluate(async () => {
       const pullSource = {
@@ -252,14 +239,11 @@ test("stream callbacks receive no backing-state receiver", async ({ daemon }) =>
       transformed: true,
       flushed: true,
     });
-  } finally {
-    await browser.close();
-  }
+  });
 });
 
 test("replaced collection methods cannot observe hidden header storage", async ({ daemon }) => {
-  const browser = await chromium.connectOverCDP(daemon.origin);
-  try {
+  await withBrowser(daemon.origin, async (browser) => {
     const page = browser.contexts()[0].pages()[0];
     const result = await page.evaluate(() => {
       const headers = new Headers({ original: "value" });
@@ -275,14 +259,11 @@ test("replaced collection methods cannot observe hidden header storage", async (
       return { captures, value };
     });
     expect(result).toEqual({ captures: 0, value: "added" });
-  } finally {
-    await browser.close();
-  }
+  });
 });
 
 test("same-origin frame methods recognize objects without exposing slots", async ({ daemon }) => {
-  const browser = await chromium.connectOverCDP(daemon.origin);
-  try {
+  await withBrowser(daemon.origin, async (browser) => {
     const page = browser.contexts()[0].pages()[0];
     await page.goto(daemon.pageUrl);
     await page.evaluate(() => {
@@ -302,14 +283,11 @@ test("same-origin frame methods recognize objects without exposing slots", async
       };
     });
     expect(result).toEqual({ size: 7, keys: [], internals: [] });
-  } finally {
-    await browser.close();
-  }
+  });
 });
 
 test("debugger tables bypass page-replaced Object.create", async ({ daemon }) => {
-  const browser = await chromium.connectOverCDP(daemon.origin);
-  try {
+  await withBrowser(daemon.origin, async (browser) => {
     const page = browser.contexts()[0].pages()[0];
     await page.evaluate(() => {
       globalThis.originalCreate = Object.create;
@@ -327,14 +305,11 @@ test("debugger tables bypass page-replaced Object.create", async ({ daemon }) =>
     });
     expect(captured).toEqual([]);
     await handle.dispose();
-  } finally {
-    await browser.close();
-  }
+  });
 });
 
 test("constructor and iterator hooks cannot capture stored header pairs or blob bytes", async ({ daemon }) => {
-  const browser = await chromium.connectOverCDP(daemon.origin);
-  try {
+  await withBrowser(daemon.origin, async (browser) => {
     const page = browser.contexts()[0].pages()[0];
     const result = await page.evaluate(async () => {
       const headers = new Headers({ original: "value" });
@@ -360,14 +335,11 @@ test("constructor and iterator hooks cannot capture stored header pairs or blob 
       return { captures, value, bytes: Array.from(await bytes) };
     });
     expect(result).toEqual({ captures: 0, value: "b", bytes: [111, 114, 105, 103, 105, 110, 97, 108] });
-  } finally {
-    await browser.close();
-  }
+  });
 });
 
 test("deletion and inherited setters cannot expose retained collection lists", async ({ daemon }) => {
-  const browser = await chromium.connectOverCDP(daemon.origin);
-  try {
+  await withBrowser(daemon.origin, async (browser) => {
     const page = browser.contexts()[0].pages()[0];
     const result = await page.evaluate(() => {
       const headers = new Headers({ keep: "original", remove: "unused" });
@@ -396,14 +368,11 @@ test("deletion and inherited setters cannot expose retained collection lists", a
       return { captures, headers: headers.get("keep"), params: params.get("keep"), form: form.get("keep") };
     });
     expect(result).toEqual({ captures: 0, headers: "original", params: "original", form: "original" });
-  } finally {
-    await browser.close();
-  }
+  });
 });
 
 test("blob decoding and FormData iteration do not call replaced storage methods", async ({ daemon }) => {
-  const browser = await chromium.connectOverCDP(daemon.origin);
-  try {
+  await withBrowser(daemon.origin, async (browser) => {
     const page = browser.contexts()[0].pages()[0];
     const result = await page.evaluate(async () => {
       const blob = new Blob(["original"]);
@@ -428,14 +397,11 @@ test("blob decoding and FormData iteration do not call replaced storage methods"
       return { captures, text: await text, entry };
     });
     expect(result).toEqual({ captures: 0, text: "original", entry: ["keep", "original"] });
-  } finally {
-    await browser.close();
-  }
+  });
 });
 
 test("input delivery ignores replaced constructors and superclass links", async ({ daemon }) => {
-  const browser = await chromium.connectOverCDP(daemon.origin);
-  try {
+  await withBrowser(daemon.origin, async (browser) => {
     const page = browser.contexts()[0].pages()[0];
     await page.goto(daemon.interactiveUrl);
     await page.evaluate(() => {
@@ -457,14 +423,11 @@ test("input delivery ignores replaced constructors and superclass links", async 
       return { captures: constructorCaptures, deliveries: inputDeliveries, forgedTrusted: forgedInput.isTrusted };
     });
     expect(result).toEqual({ captures: 0, deliveries: [{ forged: false, trusted: true }], forgedTrusted: false });
-  } finally {
-    await browser.close();
-  }
+  });
 });
 
 test("private registries do not use replaced Map and Set methods", async ({ daemon }) => {
-  const browser = await chromium.connectOverCDP(daemon.origin);
-  try {
+  await withBrowser(daemon.origin, async (browser) => {
     const page = browser.contexts()[0].pages()[0];
     await page.goto(daemon.pageUrl);
     const result = await page.evaluate(() => {
@@ -484,14 +447,11 @@ test("private registries do not use replaced Map and Set methods", async ({ daem
       return { captures, name, storage: localStorage.getItem("probe") };
     });
     expect(result).toEqual({ captures: 0, name: "Example", storage: "original" });
-  } finally {
-    await browser.close();
-  }
+  });
 });
 
 test("debugger metadata bypasses replaced JSON serialization and inherited toJSON", async ({ daemon }) => {
-  const browser = await chromium.connectOverCDP(daemon.origin);
-  try {
+  await withBrowser(daemon.origin, async (browser) => {
     const page = browser.contexts()[0].pages()[0];
     await page.evaluate(() => {
       globalThis.originalStringify = JSON.stringify;
@@ -514,14 +474,11 @@ test("debugger metadata bypasses replaced JSON serialization and inherited toJSO
     expect(captures).toBe(0);
     expect(await handle.evaluate(object => object.value)).toBe(42);
     await handle.dispose();
-  } finally {
-    await browser.close();
-  }
+  });
 });
 
 test("inherited descriptor hooks cannot intercept private element creation", async ({ daemon }) => {
-  const browser = await chromium.connectOverCDP(daemon.origin);
-  try {
+  await withBrowser(daemon.origin, async (browser) => {
     const page = browser.contexts()[0].pages()[0];
     const result = await page.evaluate(() => {
       const headers = new Headers();
@@ -538,14 +495,11 @@ test("inherited descriptor hooks cannot intercept private element creation", asy
       return { captures, error, value: headers.get("keep") };
     });
     expect(result).toEqual({ captures: 0, error: null, value: "original" });
-  } finally {
-    await browser.close();
-  }
+  });
 });
 
 test("replaced global constructors do not expose proxy handlers or change delivered event types", async ({ daemon }) => {
-  const browser = await chromium.connectOverCDP(daemon.origin);
-  try {
+  await withBrowser(daemon.origin, async (browser) => {
     const page = browser.contexts()[0].pages()[0];
     await page.goto(daemon.pageUrl);
     const result = await page.evaluate(() => new Promise(resolve => {
@@ -564,14 +518,11 @@ test("replaced global constructors do not expose proxy handlers or change delive
       postMessage("genuine", "*");
     }));
     expect(result).toEqual({ proxyCaptures: 0, type: "message", data: "genuine", storage: "original" });
-  } finally {
-    await browser.close();
-  }
+  });
 });
 
 test("internal scheduling bypasses replaced public timer and microtask functions", async ({ daemon }) => {
-  const browser = await chromium.connectOverCDP(daemon.origin);
-  try {
+  await withBrowser(daemon.origin, async (browser) => {
     const page = browser.contexts()[0].pages()[0];
     const result = await page.evaluate(async () => {
       const originalTimeout = setTimeout;
@@ -598,14 +549,11 @@ test("internal scheduling bypasses replaced public timer and microtask functions
       return { captures, done: done.sort() };
     });
     expect(result).toEqual({ captures: 0, done: ["abort", "frame", "observer", "original"] });
-  } finally {
-    await browser.close();
-  }
+  });
 });
 
 test("XHR state and received bytes bypass inherited and typed-array hooks", async ({ daemon }) => {
-  const browser = await chromium.connectOverCDP(daemon.origin);
-  try {
+  await withBrowser(daemon.origin, async (browser) => {
     const page = browser.contexts()[0].pages()[0];
     await page.goto(daemon.pageUrl);
     const result = await page.evaluate(async () => {
@@ -653,14 +601,11 @@ test("XHR state and received bytes bypass inherited and typed-array hooks", asyn
       return { stateCaptures, byteCaptures, headerCaptures, contentType, text, retained: new TextDecoder().decode(xhr.response) };
     });
     expect(result).toEqual({ stateCaptures: 0, byteCaptures: 0, headerCaptures: 0, contentType: "text/plain", text: "payload", retained: "payload" });
-  } finally {
-    await browser.close();
-  }
+  });
 });
 
 test("borrowed Window listeners retain foreign global identity", async ({ daemon }) => {
-  const browser = await chromium.connectOverCDP(daemon.origin);
-  try {
+  await withBrowser(daemon.origin, async (browser) => {
     const page = browser.contexts()[0].pages()[0];
     await page.goto(daemon.pageUrl);
     const result = await page.evaluate(async () => {
@@ -683,14 +628,11 @@ test("borrowed Window listeners retain foreign global identity", async ({ daemon
       return { parentCount, childCount, removedCount: deliveries.length };
     });
     expect(result).toEqual({ parentCount: 0, childCount: 1, removedCount: 1 });
-  } finally {
-    await browser.close();
-  }
+  });
 });
 
 test("private FileList iteration bypasses replaced array iterators and stays exhausted", async ({ daemon }) => {
-  const browser = await chromium.connectOverCDP(daemon.origin);
-  try {
+  await withBrowser(daemon.origin, async (browser) => {
     const page = browser.contexts()[0].pages()[0];
     const result = await page.evaluate(() => {
       const transfer = new DataTransfer();
@@ -709,7 +651,5 @@ test("private FileList iteration bypasses replaced array iterators and stays exh
       } finally { Array.prototype[Symbol.iterator] = original; }
     });
     expect(result).toEqual({ captures: 0, firstName: "first", finished: true, stillFinished: true, length: 2 });
-  } finally {
-    await browser.close();
-  }
+  });
 });

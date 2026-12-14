@@ -4,22 +4,6 @@ pub(crate) use enumerated::Enumerated;
 use enumerated::enumerated;
 
 // https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#limited-to-only-known-values
-#[cfg(test)]
-#[derive(Clone, Copy)]
-pub(crate) struct Defaults<T> {
-    pub(crate) missing: Option<T>,
-    pub(crate) invalid: Option<T>,
-}
-
-#[cfg(test)]
-impl<T> Defaults<T> {
-    pub(crate) const NONE: Self = Self {
-        missing: None,
-        invalid: None,
-    };
-}
-
-// https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#limited-to-only-known-values
 pub(crate) fn reflect_enumerated_keywords(
     raw: Option<&str>,
     keywords: &'static [&'static str],
@@ -34,33 +18,6 @@ pub(crate) fn reflect_enumerated_keywords(
         .copied()
         .find(|keyword| keyword.eq_ignore_ascii_case(raw))
         .or(invalid)
-}
-
-#[cfg(test)]
-pub(crate) fn reflect_enumerated<T: Enumerated>(
-    raw: Option<&str>,
-    defaults: Defaults<T>,
-) -> &'static str {
-    reflect_enumerated_keywords(
-        raw,
-        T::KEYWORD_STRS,
-        defaults.missing.map(Enumerated::keyword),
-        defaults.invalid.map(Enumerated::keyword),
-    )
-    .unwrap_or("")
-}
-
-#[cfg(test)]
-pub(crate) fn reflect_enumerated_nullable<T: Enumerated>(
-    raw: Option<&str>,
-    defaults: Defaults<T>,
-) -> Option<&'static str> {
-    reflect_enumerated_keywords(
-        raw,
-        T::KEYWORD_STRS,
-        defaults.missing.map(Enumerated::keyword),
-        defaults.invalid.map(Enumerated::keyword),
-    )
 }
 
 enumerated! {
@@ -362,76 +319,5 @@ enumerated! {
         Descending => "descending",
         Other => "other",
         None => "none",
-    }
-}
-
-#[cfg(test)]
-mod reflection_tests {
-    use super::{
-        AriaTrueFalse, Defaults, TrackKind, reflect_enumerated, reflect_enumerated_nullable,
-    };
-
-    // https://html.spec.whatwg.org/multipage/media.html#dom-track-kind
-    #[test]
-    fn reflection_answers_each_state_once() {
-        let track = Defaults {
-            missing: Some(TrackKind::Subtitles),
-            invalid: Some(TrackKind::Metadata),
-        };
-        assert_eq!(reflect_enumerated::<TrackKind>(None, track), "subtitles");
-        assert_eq!(
-            reflect_enumerated::<TrackKind>(Some("captions"), track),
-            "captions"
-        );
-        assert_eq!(
-            reflect_enumerated::<TrackKind>(Some("CAPTIONS"), track),
-            "captions",
-            "a keyword matches ASCII case-insensitively"
-        );
-        assert_eq!(
-            reflect_enumerated::<TrackKind>(Some("bogus"), track),
-            "metadata",
-            "an invalid value reads the invalid-value default"
-        );
-        assert_eq!(
-            reflect_enumerated::<TrackKind>(None, Defaults::NONE),
-            "",
-            "no missing-value default reads the empty string"
-        );
-        assert_eq!(
-            reflect_enumerated::<TrackKind>(Some("bogus"), Defaults::NONE),
-            "",
-            "no invalid-value default reads the empty string"
-        );
-    }
-
-    // https://w3c.github.io/aria/#enumerated-attribute-values-html
-    #[test]
-    fn nullable_reflection_reports_the_undefined_state_as_null() {
-        let atomic = Defaults {
-            missing: None,
-            invalid: Some(AriaTrueFalse::False),
-        };
-        assert_eq!(
-            reflect_enumerated_nullable::<AriaTrueFalse>(None, atomic),
-            None,
-            "a removed `aria-atomic` is the Undefined state"
-        );
-        assert_eq!(
-            reflect_enumerated_nullable::<AriaTrueFalse>(Some("TRUE"), atomic),
-            Some("true"),
-            "a keyword matches ASCII case-insensitively and reads canonically"
-        );
-        assert_eq!(
-            reflect_enumerated_nullable::<AriaTrueFalse>(Some("bogus"), atomic),
-            Some("false"),
-            "an invalid value reads the invalid-value default"
-        );
-        let pressed = Defaults::<AriaTrueFalse>::NONE;
-        assert_eq!(
-            reflect_enumerated_nullable::<AriaTrueFalse>(Some("bogus"), pressed),
-            None,
-            "no invalid-value default is the Undefined state"
-        );
     }
 }

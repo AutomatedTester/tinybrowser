@@ -1,19 +1,10 @@
 import { assert, choice, expect, host, test, type Choice } from "@anomaly/tear/mbt";
 
 import type {
-  FetchOutcome,
-  RawBrowser,
-  RawCdpSession,
-  RawExtensionAction,
-  RawExtensionGrant,
-  RawExtensionSource,
-  RawInstalledExtension,
-  RawUserContext,
-  RawUserContextOptions,
-  RawWebDriverCore,
   WebsocketMessage,
   WebsocketOutcome,
 } from "../../src/types.js";
+import { asReply, RecordingEngine, type Reply } from "./shared.js";
 
 const OWNERS = [0, 1] as const;
 
@@ -22,11 +13,11 @@ type SocketEvent =
   | { kind: "message"; id: number; accepted: boolean }
   | { kind: "close"; id: number; accepted: boolean };
 
-class RecordingEngine implements RawBrowser {
+class SocketRecordingEngine extends RecordingEngine {
   readonly events: SocketEvent[] = [];
   readonly open = new Set<number>();
 
-  completeWebsocket(id: bigint, outcome: WebsocketOutcome): boolean {
+  override completeWebsocket(id: bigint, outcome: WebsocketOutcome): boolean {
     const key = Number(id);
     const accepted = !this.open.has(key);
     this.events.push({ kind: "open", id: key, tag: outcome.tag, accepted });
@@ -34,13 +25,13 @@ class RecordingEngine implements RawBrowser {
     return accepted;
   }
 
-  receiveWebsocket(id: bigint, _message: WebsocketMessage): boolean {
+  override receiveWebsocket(id: bigint, _message: WebsocketMessage): boolean {
     const accepted = this.open.has(Number(id));
     this.events.push({ kind: "message", id: Number(id), accepted });
     return accepted;
   }
 
-  closedWebsocket(
+  override closedWebsocket(
     id: bigint,
     _clean: boolean,
     _code: number,
@@ -49,69 +40,6 @@ class RecordingEngine implements RawBrowser {
     const accepted = this.open.delete(Number(id));
     this.events.push({ kind: "close", id: Number(id), accepted });
     return accepted;
-  }
-
-  createUserContext(_options: RawUserContextOptions): RawUserContext {
-    throw new Error("the tear socket model does not create user contexts");
-  }
-
-  createCdpSession(_targetTab?: bigint): RawCdpSession {
-    throw new Error("the tear socket model does not create CDP sessions");
-  }
-
-  createWebdriverCore(_wsBaseUrl?: string): RawWebDriverCore {
-    throw new Error("the tear socket model does not create WebDriver cores");
-  }
-
-  installExtension(
-    _source: RawExtensionSource,
-    _grant: RawExtensionGrant,
-  ): string {
-    throw new Error("the tear socket model does not install extensions");
-  }
-
-  uninstallExtension(_id: string): void {
-    throw new Error("the tear socket model does not uninstall extensions");
-  }
-
-  extensions(): RawInstalledExtension[] {
-    return [];
-  }
-
-  extensionActionView(_id: string, _tab?: bigint): RawExtensionAction {
-    throw new Error("the tear socket model does not read extension actions");
-  }
-
-  registerFont(_data: Uint8Array): number {
-    throw new Error("the tear socket model does not register fonts");
-  }
-
-  completeFileRead(_id: bigint, _outcome: unknown): boolean {
-    throw new Error("the tear socket model does not read files");
-  }
-
-  completeExtensionRead(_id: bigint, _outcome: unknown): boolean {
-    throw new Error("the tear socket model does not read an extension");
-  }
-
-  completeFetch(_id: bigint, _outcome: FetchOutcome): boolean {
-    throw new Error("the tear socket model does not fetch");
-  }
-
-  step(): bigint | undefined {
-    throw new Error("the tear socket model drives no engine step");
-  }
-
-  cdpJsonVersion(_wsHost: string): string {
-    throw new Error("the tear socket model exposes no CDP");
-  }
-
-  cdpJsonList(_wsHost: string): string {
-    throw new Error("the tear socket model exposes no CDP");
-  }
-
-  cdpJsonProtocol(): string {
-    throw new Error("the tear socket model exposes no CDP");
   }
 }
 
@@ -177,14 +105,14 @@ const { HostBridge } = await import("../../src/host-bridge.js");
 interface SocketApp {
   nextId: number;
   readonly bridge: InstanceType<typeof HostBridge>;
-  readonly engine: RecordingEngine;
+  readonly engine: SocketRecordingEngine;
   readonly sockets: Map<number, FakeSocket>;
   readonly wakes: number[];
   readonly errors: unknown[];
 }
 
 function openBridge(): SocketApp {
-  const engine = new RecordingEngine();
+  const engine = new SocketRecordingEngine();
   const registry = new Map<number, FakeSocket>();
   const wakes: number[] = [];
   const errors: unknown[] = [];
@@ -223,19 +151,6 @@ type ChoiceAct =
 type Act =
   | { op: "start"; id: number; owner: number; bad: boolean }
   | Exclude<ChoiceAct, { op: "start" }>;
-
-type Reply = { accepted: boolean };
-
-function asReply(value: unknown): Reply {
-  if (typeof value !== "object" || value === null) {
-    throw new Error("the socket host returned no reply");
-  }
-  const accepted: unknown = Reflect.get(value, "accepted");
-  if (typeof accepted !== "boolean") {
-    throw new Error("the socket host replied without accepted");
-  }
-  return { accepted };
-}
 
 const bridge = host<SocketApp, Act, Reply, { events: SocketEvent[]; wakes: number[]; errors: number }>({
   open: () => openBridge(),

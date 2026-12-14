@@ -5303,12 +5303,12 @@ mod tests {
 
     const OBSERVER: u64 = 1_000_000;
 
-    fn events(api: &Arc<ExtensionApi>, extension: ExtensionId) -> Seen {
+    fn subscribe(api: &Arc<ExtensionApi>, extension: ExtensionId, assignment: u64) -> Seen {
         let events = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&events);
         let subscription = api.hub().subscribe(
             extension,
-            RendererAssignmentId::new(OBSERVER),
+            RendererAssignmentId::new(assignment),
             super::super::ExtensionListenerKind::ExtensionContext,
             Box::new(move |event, _frame| {
                 sink.lock()
@@ -5317,6 +5317,14 @@ mod tests {
                 true
             }),
         );
+        Seen {
+            events,
+            _subscription: subscription,
+        }
+    }
+
+    fn events(api: &Arc<ExtensionApi>, extension: ExtensionId) -> Seen {
+        let seen = subscribe(api, extension, OBSERVER);
         for event in [WakeableEvent::RuntimeConnect, WakeableEvent::RuntimeMessage] {
             value(api.dispatch(
                 &caller(extension, OBSERVER),
@@ -5326,15 +5334,14 @@ mod tests {
                 }),
             ));
         }
-        Seen {
-            events,
-            _subscription: subscription,
-        }
+        seen
     }
 
-    async fn api_with(
+    async fn open_api(
         clock: rt::Clock,
         permission_request: Option<Arc<PermissionRequestHandler>>,
+        source: ExtensionInstallSource,
+        granted: GrantedPermissions,
     ) -> (Arc<ExtensionApi>, ExtensionId) {
         let registry = Arc::new(
             ExtensionRegistry::open(
@@ -5350,17 +5357,7 @@ mod tests {
             .expect("registry"),
         );
         let (id, _) = registry
-            .install(
-                install_source(),
-                GrantedPermissions::new(
-                    [
-                        ::extensions::Permission::Storage,
-                        ::extensions::Permission::Alarms,
-                    ],
-                    [],
-                ),
-                InstallLifetime::Session,
-            )
+            .install(source, granted, InstallLifetime::Session)
             .await
             .expect("install");
         let api = ExtensionApi::open(
@@ -5378,48 +5375,52 @@ mod tests {
         (api, id)
     }
 
+    async fn api_with(
+        clock: rt::Clock,
+        permission_request: Option<Arc<PermissionRequestHandler>>,
+    ) -> (Arc<ExtensionApi>, ExtensionId) {
+        open_api(
+            clock,
+            permission_request,
+            install_source(),
+            GrantedPermissions::new(
+                [
+                    ::extensions::Permission::Storage,
+                    ::extensions::Permission::Alarms,
+                ],
+                [],
+            ),
+        )
+        .await
+    }
+
     async fn api() -> (Arc<ExtensionApi>, ExtensionId) {
         api_with(rt::Clock::default(), None).await
     }
 
     async fn api_with_dnr() -> (Arc<ExtensionApi>, ExtensionId) {
-        let registry = Arc::new(
-            ExtensionRegistry::open(
-                Arc::new(MemoryProfileStorage),
-                net::Agent::with_transport(
-                    net::AgentOptions {
-                        clock: rt::Clock::default(),
-                        ..net::AgentOptions::default()
-                    },
-                    Arc::new(Unreachable),
-                ),
-            )
-            .expect("registry"),
-        );
-        let (id, _) = registry
-            .install(
-                crate::extension::test_support::dnr_install_source(),
-                GrantedPermissions::new(
-                    [::extensions::Permission::DeclarativeNetRequest],
-                    [::extensions::MatchPattern::parse("<all_urls>").expect("pattern")],
-                ),
-                InstallLifetime::Session,
-            )
-            .await
-            .expect("install");
-        let api = ExtensionApi::open(
-            registry,
-            Arc::new(MemoryProfileStorage),
+        open_api(
             rt::Clock::default(),
-            vec!["en-US".to_owned(), "en".to_owned()],
             None,
-            false,
-            false,
-            crate::browser::TabRegistry::new(),
-            Arc::new(crate::storage::CookieStores::default()),
+            crate::extension::test_support::dnr_install_source(),
+            GrantedPermissions::new(
+                [::extensions::Permission::DeclarativeNetRequest],
+                [::extensions::MatchPattern::parse("<all_urls>").expect("pattern")],
+            ),
         )
-        .expect("api");
-        (api, id)
+        .await
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a port endpoint id is a small positive integer"
+    )]
+    fn endpoint(reply: ExtensionApiReply) -> u64 {
+        let StructuredValue::Number(value) = value(reply) else {
+            panic!("expected a port");
+        };
+        value as u64
     }
 
     fn dnr(value: DeclarativeNetRequestApiCall) -> ExtensionApiCall {
@@ -5475,19 +5476,7 @@ mod tests {
     #[tokio::test]
     async fn a_document_listener_routes_connects_without_waking_the_worker() {
         let (api, id) = api().await;
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let sink = Arc::clone(&seen);
-        let _subscription = api.hub().subscribe(
-            id,
-            RendererAssignmentId::new(1),
-            super::super::ExtensionListenerKind::ExtensionContext,
-            Box::new(move |event, _frame| {
-                sink.lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .push(event.clone());
-                true
-            }),
-        );
+        let seen = subscribe(&api, id, 1);
         value(api.dispatch(
             &caller(id, 1),
             ExtensionApiCall::Runtime(RuntimeApiCall::ListenerRegistered {
@@ -5500,7 +5489,7 @@ mod tests {
             ExtensionApiCall::Runtime(RuntimeApiCall::Connect { name: None }),
         ));
         assert!(matches!(
-            seen.lock().unwrap_or_else(PoisonError::into_inner).last(),
+            seen.lock().last(),
             Some(ExtensionApiEvent::Runtime(
                 RuntimeApiEvent::PortConnect { .. }
             ))
@@ -5965,23 +5954,12 @@ mod tests {
         let (api, id) = api().await;
         let source = caller(id, 1);
         let seen = events(&api, id);
-        let endpoint = match api.dispatch(
+        let endpoint = endpoint(api.dispatch(
             &source,
             ExtensionApiCall::Runtime(RuntimeApiCall::Connect {
                 name: Some("work".to_owned()),
             }),
-        ) {
-            ExtensionApiReply::Value(StructuredValue::Number(endpoint)) => {
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    clippy::cast_sign_loss,
-                    reason = "a port endpoint id is a small positive integer"
-                )]
-                let endpoint = endpoint as u64;
-                endpoint
-            }
-            other => panic!("expected a port, got {other:?}"),
-        };
+        ));
         let target = {
             let seen = seen.lock();
             match seen.first() {
@@ -6040,38 +6018,15 @@ mod tests {
     #[tokio::test]
     async fn a_connect_with_no_listener_disconnects_the_opener() {
         let (api, id) = api().await;
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let sink = Arc::clone(&seen);
-        let _subscription = api.hub().subscribe(
-            id,
-            RendererAssignmentId::new(1),
-            super::super::ExtensionListenerKind::ExtensionContext,
-            Box::new(move |event, _frame| {
-                sink.lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .push(event.clone());
-                true
-            }),
-        );
-        let reply = api.dispatch(
+        let seen = subscribe(&api, id, 1);
+        let source = endpoint(api.dispatch(
             &caller(id, 1),
             ExtensionApiCall::Runtime(RuntimeApiCall::Connect {
                 name: Some("work".to_owned()),
             }),
-        );
-        let StructuredValue::Number(source) = value(reply) else {
-            panic!("expected a port");
-        };
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "a port endpoint id is a small positive integer"
-        )]
-        let source = source as u64;
+        ));
         assert!(matches!(
-            seen.lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .last(),
+            seen.lock().last(),
             Some(ExtensionApiEvent::Runtime(RuntimeApiEvent::PortDisconnect {
                 endpoint,
                 error: Some(message),

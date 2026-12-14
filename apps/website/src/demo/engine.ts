@@ -1,3 +1,4 @@
+import type { InputEvent } from "@tinybrowser/wasm"
 import { drawPaintDiffOverlay } from "./overlays"
 import { canvasScale, setCanvasScale } from "./scale"
 import type { WorkerRenderOptions, WorkerTab, WorkerUserContext } from "./worker/client"
@@ -66,6 +67,20 @@ export function inputModifiers(event: KeyboardEvent): number {
   return (event.altKey ? 1 : 0) + (event.shiftKey ? 8 : 0)
 }
 
+export function keyInputEvent(tag: "key-down" | "key-up", event: KeyboardEvent): InputEvent | null {
+  if (event.metaKey || event.ctrlKey) return null
+  const key = WEBDRIVER_KEYS[event.key] ?? (event.key.length === 1 ? event.key : null)
+  if (key === null) return null
+  event.preventDefault()
+  return {
+    tag,
+    val: {
+      key,
+      modifiers: inputModifiers(event),
+    },
+  }
+}
+
 export const HIGHLIGHT_SCRIPT = `(() => {
   const id = '__tb_hl';
   const existing = document.getElementById(id);
@@ -129,6 +144,18 @@ export function clearOverlayCanvas(target: HTMLCanvasElement): void {
   if (ctx) ctx.clearRect(0, 0, target.width, target.height)
 }
 
+export function putRgba(
+  context: CanvasRenderingContext2D,
+  frame: { rgba: Uint8Array; width: number; height: number },
+): void {
+  const { rgba } = frame
+  const pixels =
+    rgba.buffer instanceof ArrayBuffer
+      ? new Uint8ClampedArray(rgba.buffer, rgba.byteOffset, rgba.byteLength)
+      : new Uint8ClampedArray(rgba)
+  context.putImageData(new ImageData(pixels, frame.width, frame.height), 0, 0)
+}
+
 export async function paintCanvas(options: {
   session: SessionState
   targetCanvas: HTMLCanvasElement
@@ -167,12 +194,7 @@ export async function paintCanvas(options: {
     setCanvasScale(targetCanvas, frame.width / width)
     setCanvasScale(targetOverlay, frame.width / width)
 
-    const rgba = frame.rgba
-    const pixels =
-      rgba.buffer instanceof ArrayBuffer
-        ? new Uint8ClampedArray(rgba.buffer, rgba.byteOffset, rgba.byteLength)
-        : new Uint8ClampedArray(rgba)
-    ctx.putImageData(new ImageData(pixels, frame.width, frame.height), 0, 0)
+    putRgba(ctx, frame)
 
     let diffTimer: ReturnType<typeof setTimeout> | undefined
 

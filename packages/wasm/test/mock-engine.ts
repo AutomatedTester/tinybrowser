@@ -920,13 +920,10 @@ export class MockBrowser implements RawBrowser {
     return [...this.state.extensions];
   }
 
-  actionViews: Array<{ id: string; tab: bigint | undefined }> = [];
-
   extensionActionView(
     id: string,
     tab: bigint | undefined,
   ): RawExtensionAction {
-    this.actionViews.push({ id, tab });
     const view: RawExtensionAction = {
       extension: id,
       badgeText: "9",

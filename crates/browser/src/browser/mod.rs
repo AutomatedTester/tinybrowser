@@ -620,10 +620,6 @@ impl BrowserHandle {
         }
         let Some(popup_path) = popup else {
             let click = crate::extension::ExtensionActionClick { extension: id, tab };
-            self.context
-                .extension_api()
-                .actions()
-                .push_click(click.extension, click.tab);
             if let Some(snapshot) = self.tabs.snapshot(tab) {
                 self.context.extension_api().action_clicked(id, &snapshot);
             }
@@ -672,11 +668,6 @@ impl BrowserHandle {
             .dispatch_extension_command(id, command, snapshot.as_ref())
     }
 
-    #[must_use]
-    pub fn take_extension_action_clicks(&self) -> Vec<crate::extension::ExtensionActionClick> {
-        self.context.extension_api().actions().take_clicks()
-    }
-
     // https://developer.chrome.com/docs/extensions/reference/api/action — an embedder reads the effective state (per-tab layered over global) and draws the toolbar entry.
     #[must_use]
     pub fn extension_action_view(
@@ -685,13 +676,6 @@ impl BrowserHandle {
         tab: Option<TabId>,
     ) -> crate::extension::ExtensionActionView {
         self.context.extension_api().action_view(id, tab)
-    }
-
-    #[must_use]
-    pub fn subscribe_extension_action_changes(
-        &self,
-    ) -> broadcast::Receiver<crate::extension::ExtensionActionChange> {
-        self.context.extension_api().actions().subscribe()
     }
 
     #[must_use]

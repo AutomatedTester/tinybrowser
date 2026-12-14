@@ -8,7 +8,8 @@ use serde_json::json;
 use sha1::{Digest as _, Sha1};
 
 use crate::fixture::{
-    Fixture, TestServer, evaluate, load_page, ok, open_page, poll_until, redirect, server,
+    Fixture, TestServer, evaluate, load_page, ok, open_page, poll_until, redirect, request_header,
+    server,
 };
 
 const PAGE: &str = r"<!doctype html><body>
@@ -73,13 +74,6 @@ fn a_redirected_handshake_fires_error_then_close_1006() {
 // https://www.rfc-editor.org/rfc/rfc6455#section-1.3
 const WEBSOCKET_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
-fn header_value<'a>(head: &'a str, name: &str) -> Option<&'a str> {
-    head.lines().find_map(|line| {
-        let (field, value) = line.split_once(':')?;
-        field.eq_ignore_ascii_case(name).then(|| value.trim())
-    })
-}
-
 // https://www.rfc-editor.org/rfc/rfc6455#section-4.2.2
 fn accept_key(key: &str) -> String {
     let mut digest = Sha1::new();
@@ -124,7 +118,7 @@ fn serve_websocket(mut stream: std::net::TcpStream, requests: &Arc<Mutex<Vec<Str
         }
     }
     let head = String::from_utf8_lossy(&head).into_owned();
-    let key = header_value(&head, "sec-websocket-key").map(str::to_owned);
+    let key = request_header(&head, "sec-websocket-key").map(str::to_owned);
     requests.lock().expect("websocket log").push(head);
     let Some(key) = key else {
         return;

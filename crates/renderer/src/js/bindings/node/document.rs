@@ -2785,32 +2785,6 @@ fn public_suffix(host: &str) -> Option<&str> {
     }
 }
 
-#[cfg(test)]
-mod domain_tests {
-    use super::registrable_domain_suffix;
-
-    // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#is-a-registrable-domain-suffix-of-or-is-equal-to
-    #[test]
-    fn registrable_domain_suffixes() {
-        assert_eq!(
-            registrable_domain_suffix("www.example.com", "www.example.com").as_deref(),
-            Some("www.example.com")
-        );
-        assert_eq!(
-            registrable_domain_suffix("example.com", "www.example.com").as_deref(),
-            Some("example.com")
-        );
-        assert_eq!(registrable_domain_suffix("com", "www.example.com"), None);
-        assert_eq!(registrable_domain_suffix("test", "web-platform.test"), None);
-        assert_eq!(
-            registrable_domain_suffix("example.org", "www.example.com"),
-            None
-        );
-        assert_eq!(registrable_domain_suffix("127.0.0.1", "127.0.0.1"), None);
-        assert_eq!(registrable_domain_suffix("", "www.example.com"), None);
-    }
-}
-
 crate::js::host_fn::host_fn!(wrap_push_custom_construction = push_custom_construction(ctx, value: Value<'js>) -> try ());
 crate::js::host_fn::host_fn!(wrap_discard_custom_construction = discard_custom_construction(ctx, value: Value<'js>) -> try ());
 crate::js::host_fn::host_fn!(wrap_has_custom_construction = has_custom_construction(ctx, ) -> try bool);

@@ -1,4 +1,5 @@
 import { MAX_VIEWPORT_WIDTH, type UserAgentPreset } from "../engine"
+import { ariaBool } from "../ui"
 
 interface SettingsPanelProps {
   ready: boolean
@@ -16,8 +17,6 @@ interface SettingsPanelProps {
   uaPreset: UserAgentPreset
   onUserAgent: (preset: UserAgentPreset) => void
 }
-
-const ariaBool = (value: boolean): "true" | "false" => (value ? "true" : "false")
 
 export function SettingsPanel(props: SettingsPanelProps) {
   return (

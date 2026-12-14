@@ -8,6 +8,7 @@ import type {
 } from "@tinybrowser/wasm"
 
 import type { WorkerTab } from "../worker/client"
+import { nodeHandleKey } from "./elements"
 
 const AX_TREE_OPTIONS: AxTreeOptions = {
   root: undefined,
@@ -143,7 +144,7 @@ const LAYOUT_PARENT: WalkParent = {
 
 function flattenAxTree(tree: AxTree): Array<AgentRow> {
   const byKey = new Map<string, AxNode>()
-  for (const node of tree.nodes) byKey.set(handleKey(node.handle), node)
+  for (const node of tree.nodes) byKey.set(nodeHandleKey(node.handle), node)
 
   const childrenOf = new Map<string, Array<AxNode>>()
   const roots: Array<AxNode> = []
@@ -152,7 +153,7 @@ function flattenAxTree(tree: AxTree): Array<AgentRow> {
       roots.push(node)
       continue
     }
-    const parentKey = handleKey(node.parent)
+    const parentKey = nodeHandleKey(node.parent)
     if (!byKey.has(parentKey)) {
       roots.push(node)
       continue
@@ -162,7 +163,7 @@ function flattenAxTree(tree: AxTree): Array<AgentRow> {
     else siblings.push(node)
   }
   if (tree.root !== undefined) {
-    const root = byKey.get(handleKey(tree.root))
+    const root = byKey.get(nodeHandleKey(tree.root))
     if (root !== undefined) roots.unshift(root)
   }
 
@@ -170,7 +171,7 @@ function flattenAxTree(tree: AxTree): Array<AgentRow> {
   const visited = new Set<string>()
   let refCount = 0
   const walk = (node: AxNode, depth: number, parent: WalkParent): void => {
-    const key = handleKey(node.handle)
+    const key = nodeHandleKey(node.handle)
     if (visited.has(key)) return
     visited.add(key)
 
@@ -234,14 +235,14 @@ function flattenAxTree(tree: AxTree): Array<AgentRow> {
 }
 
 function isLayoutTable(node: AxNode, childrenOf: Map<string, Array<AxNode>>): boolean {
-  const stack = [...(childrenOf.get(handleKey(node.handle)) ?? [])]
+  const stack = [...(childrenOf.get(nodeHandleKey(node.handle)) ?? [])]
   while (stack.length > 0) {
     const child = stack.pop()
     if (child === undefined) continue
     const role = displayRole(child.role)
     if (role === "table") continue
     if (role === "columnheader" || role === "rowheader" || role === "caption") return false
-    const grandchildren = childrenOf.get(handleKey(child.handle))
+    const grandchildren = childrenOf.get(nodeHandleKey(child.handle))
     if (grandchildren !== undefined) stack.push(...grandchildren)
   }
   return true
@@ -251,10 +252,6 @@ function displayRole(role: string): string {
   if (role === "RootWebArea") return "document"
   if (role === "StaticText") return "text"
   return role.charAt(0).toLowerCase() + role.slice(1)
-}
-
-function handleKey(handle: NodeHandle): string {
-  return `${handle.frame}:${handle.node}:${handle.documentGeneration}`
 }
 
 function linkUrl(node: AxNode): string | null {

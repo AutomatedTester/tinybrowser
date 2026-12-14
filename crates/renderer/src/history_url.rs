@@ -52,6 +52,26 @@ mod tests {
                 false,
             ),
             ("https://example.com/home", "http://example.com/home", false),
+            (
+                "https://example.com/home",
+                "https://example.com:8443/home",
+                false,
+            ),
+            (
+                "https://example.com:8443/a",
+                "https://example.com:8443/b",
+                true,
+            ),
+            (
+                "https://user:a@example.com/",
+                "https://user:b@example.com/",
+                false,
+            ),
+            (
+                "https://user@example.com/",
+                "https://user@example.com/x",
+                true,
+            ),
             ("file:///path/to/x", "file:///path/to/x#hash", true),
             ("file:///path/to/x", "file:///path/to/x?search", true),
             ("file:///path/to/x", "file:///path/to/y", false),

@@ -15,8 +15,9 @@ use logging::Level;
 use serde_json::json;
 
 use crate::fixture::{
-    BidiSocket, Fixture, PIXEL, TestServer, attach, bidi_call, evaluate, load_page, ok, poll_until,
-    request_header, wait_for_load, wait_for_page_url,
+    BidiSocket, Fixture, PIXEL, TestServer, archive_extension, attach, bidi_call,
+    bidi_call_collecting, bidi_connect, bidi_runtime, evaluate, load_page, ok, poll_until,
+    request_header, wait_for_load, wait_for_page_url, web_store_reachable,
 };
 
 const ROOT: &str = "/tmp/tinybrowser-e2e-extension";
@@ -88,11 +89,7 @@ fn try_install_all(
     fixture: &Fixture,
     installs: Vec<UnpackedInstall>,
 ) -> Vec<Result<ExtensionId, ExtensionInstallError>> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("runtime");
-    let result = runtime.block_on(async {
+    bidi_runtime().block_on(async {
         let browser = Browser::new(BrowserOptions {
             config: BrowserConfig {
                 profile: Profile::default_named(),
@@ -128,9 +125,7 @@ fn try_install_all(
         }
         browser.close().await.expect("close");
         installed
-    });
-    drop(runtime);
-    result
+    })
 }
 
 fn api_files() -> FileMap {
@@ -529,21 +524,28 @@ const WINDOW_CREATE_WORKER: &str = r"chrome.windows.create({url: ['about:blank',
   .then(reply => chrome.storage.local.set({windowProbe: {id: reply.id, tabs: reply.tabs.length}}))
   .catch(error => chrome.storage.local.set({windowProbe: {error: String(error)}}));";
 
-fn write_worker_reply_extension(root: &Path) {
+fn write_extension_dir(root: &Path, files: &[(&str, &[u8])]) {
     std::fs::create_dir_all(root).expect("extension dir");
-    std::fs::write(
-        root.join("manifest.json"),
-        br#"{"manifest_version": 3, "name": "Worker Reply", "version": "1.0",
+    for &(name, contents) in files {
+        std::fs::write(root.join(name), contents)
+            .unwrap_or_else(|error| panic!("write {name}: {error}"));
+    }
+}
+
+fn write_worker_reply_extension(root: &Path) {
+    write_extension_dir(
+        root,
+        &[
+            (
+                "manifest.json",
+                br#"{"manifest_version": 3, "name": "Worker Reply", "version": "1.0",
             "permissions": ["storage"],
             "background": {"service_worker": "worker.js"}}"#,
-    )
-    .expect("manifest");
-    std::fs::write(root.join("worker.js"), WINDOW_CREATE_WORKER.as_bytes()).expect("worker");
-    std::fs::write(
-        root.join("page.html"),
-        b"<!doctype html><title>Worker reply</title>",
-    )
-    .expect("page");
+            ),
+            ("worker.js", WINDOW_CREATE_WORKER.as_bytes()),
+            ("page.html", b"<!doctype html><title>Worker reply</title>"),
+        ],
+    );
 }
 
 #[test]
@@ -553,16 +555,13 @@ fn a_service_worker_receives_the_reply_to_its_window_create() {
     let _ = fixture.wait_json();
     let root = fixture.data().join("worker-reply-extension");
     write_worker_reply_extension(&root);
-    let id = cli_stdout(&run_cli(
-        &fixture,
-        &[
-            "extension",
-            "install",
-            "--path",
-            root.to_str().expect("utf8 path"),
-            "--grant-declared",
-        ],
-    ));
+    let id = cli_stdout(&fixture.run_cli(&[
+        "extension",
+        "install",
+        "--path",
+        root.to_str().expect("utf8 path"),
+        "--grant-declared",
+    ]));
     assert_eq!(id.len(), 32, "{id}");
     let mut client = fixture.connect();
     let page = load_page(
@@ -831,16 +830,13 @@ fn the_browser_mcp_extension_drives_a_browser_over_mcp() {
     let mut fixture = Fixture::new("tinybrowser-extension-browser-mcp");
     fixture.spawn_daemon();
     let _ = fixture.wait_json();
-    let installed = run_cli(
-        &fixture,
-        &[
-            "extension",
-            "install",
-            "--path",
-            paths.extension.to_str().expect("utf8 path"),
-            "--grant-declared",
-        ],
-    );
+    let installed = fixture.run_cli(&[
+        "extension",
+        "install",
+        "--path",
+        paths.extension.to_str().expect("utf8 path"),
+        "--grant-declared",
+    ]);
     let id = cli_stdout(&installed);
     assert_eq!(id.len(), 32, "{id}");
     let mut client = fixture.connect();
@@ -1120,10 +1116,12 @@ chrome.runtime.onInstalled.addListener((details) => {
 ";
 
 fn write_api_surface_extension(root: &Path) {
-    std::fs::create_dir_all(root).expect("extension dir");
-    std::fs::write(
-        root.join("manifest.json"),
-        br#"{"manifest_version": 3, "name": "API Surface Extension", "version": "1.0",
+    write_extension_dir(
+        root,
+        &[
+            (
+                "manifest.json",
+                br#"{"manifest_version": 3, "name": "API Surface Extension", "version": "1.0",
             "permissions": ["storage", "tabs"],
             "background": {"service_worker": "background.js", "type": "module"},
             "commands": {"probe-command": {
@@ -1131,19 +1129,15 @@ fn write_api_surface_extension(root: &Path) {
                 "description": "Run the probe"
             }},
             "action": {"default_popup": "popup.html"}}"#,
-    )
-    .expect("manifest");
-    std::fs::write(
-        root.join("popup.html"),
-        b"<!doctype html><title>Surface popup</title><script src=\"popup.js\"></script>",
-    )
-    .expect("popup");
-    std::fs::write(root.join("popup.js"), SURFACE_POPUP_SCRIPT.as_bytes()).expect("popup script");
-    std::fs::write(
-        root.join("background.js"),
-        SURFACE_BACKGROUND_SCRIPT.as_bytes(),
-    )
-    .expect("background script");
+            ),
+            (
+                "popup.html",
+                b"<!doctype html><title>Surface popup</title><script src=\"popup.js\"></script>",
+            ),
+            ("popup.js", SURFACE_POPUP_SCRIPT.as_bytes()),
+            ("background.js", SURFACE_BACKGROUND_SCRIPT.as_bytes()),
+        ],
+    );
 }
 
 fn trigger_popup(client: &mut cdp::Client, extension: &str, tab: &str) -> (String, String) {
@@ -1270,20 +1264,22 @@ globalThis.capture = (async () => {
 ";
 
 fn write_capture_popup_extension(root: &Path) {
-    std::fs::create_dir_all(root).expect("extension dir");
-    std::fs::write(
-        root.join("manifest.json"),
-        br#"{"manifest_version": 3, "name": "Capture Popup", "version": "1.0",
+    write_extension_dir(
+        root,
+        &[
+            (
+                "manifest.json",
+                br#"{"manifest_version": 3, "name": "Capture Popup", "version": "1.0",
             "permissions": ["tabs"], "host_permissions": ["<all_urls>"],
             "action": {"default_popup": "popup.html"}}"#,
-    )
-    .expect("manifest");
-    std::fs::write(
-        root.join("popup.html"),
-        b"<!doctype html><title>Capture popup</title><script src=\"popup.js\"></script>",
-    )
-    .expect("popup");
-    std::fs::write(root.join("popup.js"), CAPTURE_POPUP_SCRIPT.as_bytes()).expect("popup script");
+            ),
+            (
+                "popup.html",
+                b"<!doctype html><title>Capture popup</title><script src=\"popup.js\"></script>",
+            ),
+            ("popup.js", CAPTURE_POPUP_SCRIPT.as_bytes()),
+        ],
+    );
 }
 
 // https://developer.chrome.com/docs/extensions/reference/api/tabs#method-captureVisibleTab — a popup is not a tab, so it captures the page it covers and receives the image as a data URL.
@@ -1352,16 +1348,13 @@ fn a_cli_install_activates_on_the_next_daemon_start() {
     let root = fixture.data().join("pending-extension");
     write_api_surface_extension(&root);
 
-    let id = cli_stdout(&run_cli(
-        &fixture,
-        &[
-            "extension",
-            "install",
-            "--path",
-            root.to_str().expect("utf8 path"),
-            "--grant-declared",
-        ],
-    ));
+    let id = cli_stdout(&fixture.run_cli(&[
+        "extension",
+        "install",
+        "--path",
+        root.to_str().expect("utf8 path"),
+        "--grant-declared",
+    ]));
     assert_eq!(id.len(), 32, "{id}");
 
     fixture.spawn_daemon();
@@ -1386,16 +1379,6 @@ fn a_cli_install_activates_on_the_next_daemon_start() {
         (items["installedReason"] == json!("install")).then_some(items)
     });
     assert_eq!(stored["installedReason"], json!("install"));
-}
-
-fn web_store_reachable() -> bool {
-    use std::net::{TcpStream, ToSocketAddrs};
-    let Ok(addresses) = "clients2.google.com:443".to_socket_addrs() else {
-        return false;
-    };
-    addresses
-        .into_iter()
-        .any(|address| TcpStream::connect_timeout(&address, Duration::from_secs(2)).is_ok())
 }
 
 const UBOL: &str = "ddkjiahejlhfcafbddmgiahcphecmpfh";
@@ -1425,16 +1408,13 @@ fn ublock_origin_lite_blocks_ads_hides_elements_and_disables_the_site() {
 }
 
 fn ubol_start(fixture: &mut Fixture) -> Ubol {
-    let install = run_cli(
-        fixture,
-        &[
-            "extension",
-            "install",
-            "--web-store",
-            UBOL,
-            "--grant-declared",
-        ],
-    );
+    let install = fixture.run_cli(&[
+        "extension",
+        "install",
+        "--web-store",
+        UBOL,
+        "--grant-declared",
+    ]);
     assert!(
         install.status.success(),
         "the Web Store install failed: {}",
@@ -1664,60 +1644,52 @@ fn click_popup_level(client: &mut cdp::Client, session: &str, level: u8) {
 }
 
 fn write_popup_extension(root: &Path) {
-    std::fs::create_dir_all(root).expect("extension dir");
-    std::fs::write(
-        root.join("manifest.json"),
-        br#"{"manifest_version": 3, "name": "Popup Extension", "version": "1.0",
+    write_extension_dir(
+        root,
+        &[
+            (
+                "manifest.json",
+                br#"{"manifest_version": 3, "name": "Popup Extension", "version": "1.0",
             "action": {"default_popup": "popup.html"}}"#,
-    )
-    .expect("manifest");
-    std::fs::write(
-        root.join("popup.html"),
-        b"<!doctype html><title>Popup page</title><p id=popup>open</p>",
-    )
-    .expect("popup");
+            ),
+            (
+                "popup.html",
+                b"<!doctype html><title>Popup page</title><p id=popup>open</p>",
+            ),
+        ],
+    );
 }
 
 fn write_storage_extension(root: &Path, name: &str) {
-    std::fs::create_dir_all(root).expect("extension dir");
-    std::fs::write(
-        root.join("manifest.json"),
-        format!(
-            r#"{{"manifest_version": 3, "name": "{name}", "version": "1.0",
+    let manifest = format!(
+        r#"{{"manifest_version": 3, "name": "{name}", "version": "1.0",
                 "permissions": ["storage"], "action": {{"default_popup": "popup.html"}}}}"#
-        ),
-    )
-    .expect("manifest");
-    std::fs::write(
-        root.join("popup.html"),
-        b"<!doctype html><title>Storage popup</title><p id=popup>open</p>",
-    )
-    .expect("popup");
+    );
+    write_extension_dir(
+        root,
+        &[
+            ("manifest.json", manifest.as_bytes()),
+            (
+                "popup.html",
+                b"<!doctype html><title>Storage popup</title><p id=popup>open</p>",
+            ),
+        ],
+    );
 }
 
 fn write_declaring_extension(root: &Path) {
-    std::fs::create_dir_all(root).expect("extension dir");
-    std::fs::write(
-        root.join("manifest.json"),
-        br#"{"manifest_version": 3, "name": "Declaring Extension", "version": "1.0",
+    write_extension_dir(
+        root,
+        &[(
+            "manifest.json",
+            br#"{"manifest_version": 3, "name": "Declaring Extension", "version": "1.0",
             "permissions": ["storage"], "host_permissions": ["https://example.test/*"]}"#,
-    )
-    .expect("manifest");
+        )],
+    );
 }
 
 fn write_archive_extension(path: &Path) {
-    use base64::Engine as _;
-    use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-
-    let key = BASE64_STANDARD.encode(b"a development public key in DER");
-    let manifest = format!(
-        r#"{{"manifest_version": 3, "name": "Archive Extension", "version": "1.0", "key": "{key}"}}"#
-    );
-    let archive = crate::fixture::extension_archive(&[
-        ("manifest.json", manifest.as_bytes()),
-        ("page.html", b"<!doctype html><title>Archive page</title>"),
-    ]);
-    std::fs::write(path, archive).expect("archive");
+    std::fs::write(path, archive_extension()).expect("archive");
 }
 
 fn extension_ids(client: &mut cdp::Client) -> Vec<String> {
@@ -1797,12 +1769,13 @@ fn daemon_startup_extension_opens_its_popup_for_the_triggering_tab() {
 fn trigger_action_without_a_popup_replies_with_an_empty_object() {
     let mut fixture = Fixture::new("tinybrowser-extension-no-popup");
     let root = fixture.data().join("no-popup-extension");
-    std::fs::create_dir_all(&root).expect("extension dir");
-    std::fs::write(
-        root.join("manifest.json"),
-        br#"{"manifest_version": 3, "name": "No Popup", "version": "1.0"}"#,
-    )
-    .expect("manifest");
+    write_extension_dir(
+        &root,
+        &[(
+            "manifest.json",
+            br#"{"manifest_version": 3, "name": "No Popup", "version": "1.0"}"#,
+        )],
+    );
     fixture.spawn_daemon_args(
         &[
             "--extension",
@@ -1866,18 +1839,9 @@ fn load_unpacked_installs_from_a_directory_and_uninstall_removes_it() {
     );
 }
 
-fn run_cli(fixture: &Fixture, args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_tinybrowser"))
-        .args(args)
-        .env("XDG_RUNTIME_DIR", fixture.runtime())
-        .env("XDG_DATA_HOME", fixture.data())
-        .output()
-        .expect("run tinybrowser")
-}
-
 // https://developer.chrome.com/docs/extensions/reference/api — daemon.json may still name the process `daemon stop` just ended, so drop the record before waiting for the replacement.
 fn restart_daemon(fixture: &mut Fixture, extra: &[&str], env: &[(&str, &str)]) {
-    let stopped = run_cli(fixture, &["daemon", "stop"]);
+    let stopped = fixture.run_cli(&["daemon", "stop"]);
     assert!(stopped.status.success(), "{stopped:?}");
     let _ = std::fs::remove_file(fixture.runtime().join("tinybrowser/default/daemon.json"));
     fixture.spawn_daemon_args(extra, env);
@@ -1894,7 +1858,7 @@ fn cli_stdout(output: &std::process::Output) -> String {
 }
 
 fn cli_list(fixture: &Fixture) -> serde_json::Value {
-    let listed = cli_stdout(&run_cli(fixture, &["extension", "list", "--json"]));
+    let listed = cli_stdout(&fixture.run_cli(&["extension", "list", "--json"]));
     serde_json::from_str(&listed).expect("json list")
 }
 
@@ -1918,21 +1882,19 @@ fn the_cli_installs_lists_and_uninstalls_into_a_stopped_profile() {
     write_popup_extension(&root);
     let path = root.to_str().expect("utf8 path");
 
-    let id = cli_stdout(&run_cli(
-        &fixture,
-        &["extension", "install", "--path", path, "--grant-declared"],
-    ));
+    let id =
+        cli_stdout(&fixture.run_cli(&["extension", "install", "--path", path, "--grant-declared"]));
     assert_eq!(id.len(), 32, "{id}");
 
     let rows = cli_list(&fixture);
     assert_listed(&rows, &id, "Popup Extension", "persistent", "unpacked");
-    let text = cli_stdout(&run_cli(&fixture, &["extension", "list"]));
+    let text = cli_stdout(&fixture.run_cli(&["extension", "list"]));
     assert!(
         text.contains("LIFETIME") && text.contains("SOURCE") && text.contains("persistent"),
         "{text}"
     );
 
-    cli_stdout(&run_cli(&fixture, &["extension", "uninstall", &id]));
+    cli_stdout(&fixture.run_cli(&["extension", "uninstall", &id]));
     assert_eq!(cli_list(&fixture), json!([]));
 }
 
@@ -1943,15 +1905,12 @@ fn the_cli_refuses_an_install_with_no_grant_and_lists_what_the_manifest_declares
     let root = fixture.data().join("declaring-extension");
     write_declaring_extension(&root);
 
-    let output = run_cli(
-        &fixture,
-        &[
-            "extension",
-            "install",
-            "--path",
-            root.to_str().expect("utf8 path"),
-        ],
-    );
+    let output = fixture.run_cli(&[
+        "extension",
+        "install",
+        "--path",
+        root.to_str().expect("utf8 path"),
+    ]);
     assert_eq!(output.status.code(), Some(2), "{output:?}");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("no grant was given"), "{stderr}");
@@ -1987,22 +1946,19 @@ fn the_cli_installs_and_triggers_through_a_running_daemon() {
     let _ = fixture.wait_json();
     let mut client = fixture.connect();
 
-    let id = cli_stdout(&run_cli(
-        &fixture,
-        &[
-            "extension",
-            "install",
-            "--path",
-            root.to_str().expect("utf8 path"),
-            "--grant-declared",
-        ],
-    ));
+    let id = cli_stdout(&fixture.run_cli(&[
+        "extension",
+        "install",
+        "--path",
+        root.to_str().expect("utf8 path"),
+        "--grant-declared",
+    ]));
 
-    let listed = cli_stdout(&run_cli(&fixture, &["extension", "list", "--json"]));
+    let listed = cli_stdout(&fixture.run_cli(&["extension", "list", "--json"]));
     let rows: serde_json::Value = serde_json::from_str(&listed).expect("json list");
     assert_listed(&rows, &id, "Popup Extension", "persistent", "unpacked");
 
-    let status = cli_stdout(&run_cli(&fixture, &["daemon", "status"]));
+    let status = cli_stdout(&fixture.run_cli(&["daemon", "status"]));
     assert!(
         status.contains("\"ready\":true") || status.contains("\"ready\": true"),
         "daemon status reads readiness over BiDi: {status}"
@@ -2017,10 +1973,7 @@ fn the_cli_installs_and_triggers_through_a_running_daemon() {
         .call("Target.createTarget", &json!({"url": "about:blank"}), None)
         .expect("create");
     let tab = created["targetId"].as_str().expect("target id").to_owned();
-    let popup = cli_stdout(&run_cli(
-        &fixture,
-        &["extension", "trigger-action", &id, "--tab", &tab],
-    ));
+    let popup = cli_stdout(&fixture.run_cli(&["extension", "trigger-action", &id, "--tab", &tab]));
     let session = attach(&mut client, &popup);
     wait_for_page_url(
         &mut client,
@@ -2033,15 +1986,15 @@ fn the_cli_installs_and_triggers_through_a_running_daemon() {
         json!("Popup page")
     );
 
-    let stopped = run_cli(&fixture, &["daemon", "stop"]);
+    let stopped = fixture.run_cli(&["daemon", "stop"]);
     assert!(stopped.status.success(), "{stopped:?}");
-    let listed_without_daemon = cli_stdout(&run_cli(&fixture, &["extension", "list", "--json"]));
+    let listed_without_daemon = cli_stdout(&fixture.run_cli(&["extension", "list", "--json"]));
     assert_eq!(
         listed, listed_without_daemon,
         "list output must not depend on whether a daemon is running"
     );
 
-    cli_stdout(&run_cli(&fixture, &["extension", "uninstall", &id]));
+    cli_stdout(&fixture.run_cli(&["extension", "uninstall", &id]));
     assert_eq!(cli_list(&fixture), json!([]));
 }
 
@@ -2056,27 +2009,21 @@ fn the_cli_installs_an_archive_and_a_listed_grant_through_a_daemon_and_both_pers
     fixture.spawn_daemon();
     let _ = fixture.wait_json();
 
-    let archive_id = cli_stdout(&run_cli(
-        &fixture,
-        &[
-            "extension",
-            "install",
-            "--archive",
-            archive.to_str().expect("utf8 path"),
-            "--grant-declared",
-        ],
-    ));
-    let listed_id = cli_stdout(&run_cli(
-        &fixture,
-        &[
-            "extension",
-            "install",
-            "--path",
-            listed_root.to_str().expect("utf8 path"),
-            "--grant",
-            "storage",
-        ],
-    ));
+    let archive_id = cli_stdout(&fixture.run_cli(&[
+        "extension",
+        "install",
+        "--archive",
+        archive.to_str().expect("utf8 path"),
+        "--grant-declared",
+    ]));
+    let listed_id = cli_stdout(&fixture.run_cli(&[
+        "extension",
+        "install",
+        "--path",
+        listed_root.to_str().expect("utf8 path"),
+        "--grant",
+        "storage",
+    ]));
 
     let with_daemon = cli_list(&fixture);
     assert_listed(
@@ -2094,7 +2041,7 @@ fn the_cli_installs_an_archive_and_a_listed_grant_through_a_daemon_and_both_pers
         "unpacked",
     );
 
-    let stopped = run_cli(&fixture, &["daemon", "stop"]);
+    let stopped = fixture.run_cli(&["daemon", "stop"]);
     assert!(stopped.status.success(), "{stopped:?}");
     let without_daemon = cli_list(&fixture);
     assert_eq!(with_daemon, without_daemon);
@@ -2330,28 +2277,29 @@ fn allow_all_page_state(client: &mut cdp::Client, page: &str) -> serde_json::Val
 }
 
 fn write_allow_all_extension(root: &Path) {
-    std::fs::create_dir_all(root).expect("extension dir");
-    std::fs::write(
-        root.join("manifest.json"),
-        br#"{"manifest_version": 3, "name": "Allow All Extension", "version": "1.0",
+    write_extension_dir(
+        root,
+        &[
+            (
+                "manifest.json",
+                br#"{"manifest_version": 3, "name": "Allow All Extension", "version": "1.0",
             "permissions": ["declarativeNetRequest"],
             "host_permissions": ["<all_urls>"],
             "action": {"default_popup": "popup.html"},
             "declarative_net_request": {"rule_resources": [
                 {"id": "main", "enabled": true, "path": "rules.json"}]}}"#,
-    )
-    .expect("manifest");
-    std::fs::write(
-        root.join("rules.json"),
-        br#"[{"id": 2, "priority": 1, "action": {"type": "block"},
+            ),
+            (
+                "rules.json",
+                br#"[{"id": 2, "priority": 1, "action": {"type": "block"},
              "condition": {"urlFilter": "/blocked.js", "resourceTypes": ["script"]}}]"#,
-    )
-    .expect("rules");
-    std::fs::write(
-        root.join("popup.html"),
-        b"<!doctype html><title>Allow All popup</title>",
-    )
-    .expect("popup");
+            ),
+            (
+                "popup.html",
+                b"<!doctype html><title>Allow All popup</title>",
+            ),
+        ],
+    );
 }
 
 // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest
@@ -2491,10 +2439,12 @@ fn assert_dnr_api_state(state: &serde_json::Value) {
 }
 
 fn write_dnr_api_extension(root: &Path) {
-    std::fs::create_dir_all(root).expect("extension dir");
-    std::fs::write(
-        root.join("manifest.json"),
-        br#"{"manifest_version": 3, "name": "DNR API Extension", "version": "1.0",
+    write_extension_dir(
+        root,
+        &[
+            (
+                "manifest.json",
+                br#"{"manifest_version": 3, "name": "DNR API Extension", "version": "1.0",
             "permissions": ["declarativeNetRequest"],
             "host_permissions": ["<all_urls>"],
             "action": {"default_popup": "popup.html"},
@@ -2502,26 +2452,21 @@ fn write_dnr_api_extension(root: &Path) {
                 {"id": "main", "enabled": true, "path": "rules.json"},
                 {"id": "extra", "enabled": false, "path": "extra-rules.json"},
                 {"id": "broken", "enabled": false, "path": "broken-rules.json"}]}}"#,
-    )
-    .expect("manifest");
-    std::fs::write(
-        root.join("rules.json"),
-        br#"[{"id": 1, "priority": 1, "action": {"type": "block"},
+            ),
+            (
+                "rules.json",
+                br#"[{"id": 1, "priority": 1, "action": {"type": "block"},
              "condition": {"urlFilter": "/static-blocked", "resourceTypes": ["image"]}}]"#,
-    )
-    .expect("rules");
-    std::fs::write(
-        root.join("extra-rules.json"),
-        br#"[{"id": 1, "priority": 1, "action": {"type": "block"},
+            ),
+            (
+                "extra-rules.json",
+                br#"[{"id": 1, "priority": 1, "action": {"type": "block"},
              "condition": {"urlFilter": "/extra-blocked", "resourceTypes": ["image"]}}]"#,
-    )
-    .expect("extra rules");
-    std::fs::write(root.join("broken-rules.json"), b"not json").expect("broken rules");
-    std::fs::write(
-        root.join("popup.html"),
-        b"<!doctype html><title>DNR popup</title>",
-    )
-    .expect("popup");
+            ),
+            ("broken-rules.json", b"not json"),
+            ("popup.html", b"<!doctype html><title>DNR popup</title>"),
+        ],
+    );
 }
 
 const DNR_API_SCRIPT: &str = r"(async () => {
@@ -2608,30 +2553,6 @@ const DNR_API_SCRIPT: &str = r"(async () => {
     limit,
   };
 })()";
-
-fn bidi_runtime() -> tokio::runtime::Runtime {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("runtime")
-}
-
-async fn bidi_connect(fixture: &Fixture) -> (BidiSocket, u64) {
-    let url = format!("ws://{}/session", fixture.endpoint());
-    let (mut socket, _response) = tokio_tungstenite::connect_async(&url)
-        .await
-        .expect("bidi websocket");
-    let mut next_id = 1;
-    let opened = bidi_call(
-        &mut socket,
-        &mut next_id,
-        "session.new",
-        json!({"capabilities": {}}),
-    )
-    .await;
-    assert_eq!(opened["type"], json!("success"), "{opened}");
-    (socket, next_id)
-}
 
 // https://w3c.github.io/webdriver-bidi/#protocol-modules — a vendor-prefixed module carries the install grant and the listing fields no standard command has
 #[test]
@@ -2795,7 +2716,7 @@ fn a_cli_session_leaves_a_concurrent_bidi_session_and_its_tab_open() {
             .expect("context")
             .to_owned();
 
-        let listed = cli_stdout(&run_cli(&fixture, &["extension", "list", "--json"]));
+        let listed = cli_stdout(&fixture.run_cli(&["extension", "list", "--json"]));
         assert_eq!(listed, "[]");
 
         let tree = bidi_call(
@@ -2817,7 +2738,7 @@ fn a_cli_session_leaves_a_concurrent_bidi_session_and_its_tab_open() {
         bidi_call(&mut socket, &mut next_id, "session.end", json!({})).await;
     });
 
-    let status = cli_stdout(&run_cli(&fixture, &["daemon", "status"]));
+    let status = cli_stdout(&fixture.run_cli(&["daemon", "status"]));
     assert!(
         status.contains("\"state\":\"running\""),
         "the daemon survives a client session.end: {status}"
@@ -2872,36 +2793,6 @@ async fn assert_trigger_rejects_a_frame_context(
     )
     .await;
     assert_eq!(framed["error"], json!("invalid argument"), "{framed}");
-}
-
-async fn bidi_call_collecting(
-    socket: &mut BidiSocket,
-    next_id: &mut u64,
-    method: &str,
-    params: serde_json::Value,
-) -> (serde_json::Value, Vec<serde_json::Value>) {
-    use futures_util::{SinkExt as _, StreamExt as _};
-
-    let id = *next_id;
-    *next_id += 1;
-    let payload = json!({"id": id, "method": method, "params": params}).to_string();
-    socket
-        .send(tokio_tungstenite::tungstenite::Message::text(payload))
-        .await
-        .expect("send");
-    let mut events = Vec::new();
-    loop {
-        let message = socket.next().await.expect("reply").expect("frame");
-        if let tokio_tungstenite::tungstenite::Message::Text(text) = message {
-            let reply: serde_json::Value = serde_json::from_str(&text).expect("bidi json");
-            if reply["id"] == json!(id) {
-                return (reply, events);
-            }
-            if reply["type"] == json!("event") {
-                events.push(reply);
-            }
-        }
-    }
 }
 
 async fn bidi_event_within(socket: &mut BidiSocket, window: Duration) -> Option<serde_json::Value> {
@@ -3399,17 +3290,18 @@ fn concurrent_bidi_sessions_keep_preloads_and_shared_ids_per_session() {
 }
 
 fn write_worker_extension(root: &Path) {
-    std::fs::create_dir_all(root).expect("extension dir");
-    std::fs::write(
-        root.join("manifest.json"),
-        br#"{"manifest_version": 3, "name": "Worker Extension", "version": "1.0",
+    write_extension_dir(
+        root,
+        &[
+            (
+                "manifest.json",
+                br#"{"manifest_version": 3, "name": "Worker Extension", "version": "1.0",
             "permissions": ["storage", "alarms"],
             "background": {"service_worker": "worker.js"}}"#,
-    )
-    .expect("manifest");
-    std::fs::write(
-        root.join("worker.js"),
-        br"chrome.runtime.onInstalled.addListener(() => {
+            ),
+            (
+                "worker.js",
+                br"chrome.runtime.onInstalled.addListener(() => {
   chrome.storage.local.set({installed: 1});
   chrome.test.log('the background worker installed');
   chrome.alarms.create('wake', {when: Date.now() + 800});
@@ -3433,21 +3325,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   });
   return true;
 });",
-    )
-    .expect("worker");
-    std::fs::write(
-        root.join("page.html"),
-        b"<!doctype html><title>worker page</title><script src=\"page.js\"></script>",
-    )
-    .expect("page");
-    std::fs::write(
-        root.join("probe.html"),
-        b"<!doctype html><title>worker probe</title>",
-    )
-    .expect("probe");
-    std::fs::write(
-        root.join("page.js"),
-        br"(async () => {
+            ),
+            (
+                "page.html",
+                b"<!doctype html><title>worker page</title><script src=\"page.js\"></script>",
+            ),
+            ("probe.html", b"<!doctype html><title>worker probe</title>"),
+            (
+                "page.js",
+                br"(async () => {
   try {
     const reply = await chrome.runtime.sendMessage({ping: 1});
     const state = await chrome.storage.local.get(['installed', 'pings']);
@@ -3456,23 +3342,25 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     document.title = 'error:' + String(error && error.message ? error.message : error);
   }
 })();",
-    )
-    .expect("page script");
+            ),
+        ],
+    );
 }
 
 fn write_busy_alarm_extension(root: &Path) {
-    std::fs::create_dir_all(root).expect("extension dir");
-    std::fs::write(
-        root.join("manifest.json"),
-        br#"{"manifest_version": 3, "name": "Busy Alarm Extension", "version": "1.0",
+    // https://developer.chrome.com/docs/extensions/reference/api/alarms — the alarm becomes due while the message handler still blocks the worker's event loop
+    write_extension_dir(
+        root,
+        &[
+            (
+                "manifest.json",
+                br#"{"manifest_version": 3, "name": "Busy Alarm Extension", "version": "1.0",
             "permissions": ["storage", "alarms"],
             "background": {"service_worker": "worker.js"}}"#,
-    )
-    .expect("manifest");
-    // https://developer.chrome.com/docs/extensions/reference/api/alarms — the alarm becomes due while the message handler still blocks the worker's event loop
-    std::fs::write(
-        root.join("worker.js"),
-        br"chrome.runtime.onInstalled.addListener(() => {
+            ),
+            (
+                "worker.js",
+                br"chrome.runtime.onInstalled.addListener(() => {
   chrome.storage.local.set({installed: 1});
 });
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -3487,43 +3375,41 @@ chrome.alarms.onAlarm.addListener((alarm) => {
   chrome.storage.local.get({alarms: 0}).then(value =>
     chrome.storage.local.set({alarms: value.alarms + 1, lastAlarm: alarm.name}));
 });",
-    )
-    .expect("worker");
-    std::fs::write(
-        root.join("page.html"),
-        b"<!doctype html><title>busy alarm page</title>",
-    )
-    .expect("page");
+            ),
+            (
+                "page.html",
+                b"<!doctype html><title>busy alarm page</title>",
+            ),
+        ],
+    );
 }
 
 fn write_import_scripts_extension(root: &Path) {
-    std::fs::create_dir_all(root).expect("extension dir");
-    std::fs::write(
-        root.join("manifest.json"),
-        br#"{"manifest_version": 3, "name": "Import Scripts Extension", "version": "1.0",
+    write_extension_dir(
+        root,
+        &[
+            (
+                "manifest.json",
+                br#"{"manifest_version": 3, "name": "Import Scripts Extension", "version": "1.0",
             "permissions": ["storage"],
             "background": {"service_worker": "background.js"}}"#,
-    )
-    .expect("manifest");
-    std::fs::write(root.join("lib.js"), b"self.__lib = (self.__lib || 0) + 1;").expect("lib");
-    std::fs::write(
-        root.join("background.js"),
-        b"importScripts('lib.js');\nchrome.storage.local.set({background: self.__lib});",
-    )
-    .expect("background");
-    std::fs::write(
-        root.join("dedicated.js"),
-        b"importScripts('lib.js');\nonmessage = () => postMessage(self.__lib);",
-    )
-    .expect("dedicated");
-    std::fs::write(
-        root.join("page.html"),
-        b"<!doctype html><title>import scripts page</title><script src=\"page.js\"></script>",
-    )
-    .expect("page");
-    std::fs::write(
-        root.join("page.js"),
-        br"(async () => {
+            ),
+            ("lib.js", b"self.__lib = (self.__lib || 0) + 1;"),
+            (
+                "background.js",
+                b"importScripts('lib.js');\nchrome.storage.local.set({background: self.__lib});",
+            ),
+            (
+                "dedicated.js",
+                b"importScripts('lib.js');\nonmessage = () => postMessage(self.__lib);",
+            ),
+            (
+                "page.html",
+                b"<!doctype html><title>import scripts page</title><script src=\"page.js\"></script>",
+            ),
+            (
+                "page.js",
+                br"(async () => {
   try {
     const worker = new Worker('dedicated.js');
     const reply = await new Promise((resolve, reject) => {
@@ -3537,8 +3423,9 @@ fn write_import_scripts_extension(root: &Path) {
     document.title = 'error:' + String(error && error.message ? error.message : error);
   }
 })();",
-    )
-    .expect("page script");
+            ),
+        ],
+    );
 }
 
 // https://html.spec.whatwg.org/multipage/workers.html#dom-workerglobalscope-importscripts — an extension worker imports a packaged script from the installed extension without a network round trip
@@ -3549,16 +3436,13 @@ fn an_extension_worker_imports_a_packaged_script() {
     write_import_scripts_extension(&root);
     fixture.spawn_daemon_args(&["--extension-test-api"], &[]);
     let _ = fixture.wait_json();
-    let id = cli_stdout(&run_cli(
-        &fixture,
-        &[
-            "extension",
-            "install",
-            "--path",
-            root.to_str().expect("utf8 path"),
-            "--grant-declared",
-        ],
-    ));
+    let id = cli_stdout(&fixture.run_cli(&[
+        "extension",
+        "install",
+        "--path",
+        root.to_str().expect("utf8 path"),
+        "--grant-declared",
+    ]));
     let mut client = fixture.connect();
     let session = load_page(
         &mut client,
@@ -3572,7 +3456,7 @@ fn an_extension_worker_imports_a_packaged_script() {
         "the dedicated worker and the background worker each imported the packaged script"
     );
     drop(client);
-    let stopped = run_cli(&fixture, &["daemon", "stop"]);
+    let stopped = fixture.run_cli(&["daemon", "stop"]);
     assert!(stopped.status.success(), "{stopped:?}");
 }
 
@@ -3626,16 +3510,13 @@ fn the_background_service_worker_runs_answers_messages_and_restarts() {
         &[("TINYBROWSER_SERVICE_WORKER_IDLE_MS", "300")],
     );
     let _ = fixture.wait_json();
-    let id = cli_stdout(&run_cli(
-        &fixture,
-        &[
-            "extension",
-            "install",
-            "--path",
-            root.to_str().expect("utf8 path"),
-            "--grant-declared",
-        ],
-    ));
+    let id = cli_stdout(&fixture.run_cli(&[
+        "extension",
+        "install",
+        "--path",
+        root.to_str().expect("utf8 path"),
+        "--grant-declared",
+    ]));
     let mut client = fixture.connect();
 
     let worker_url = format!("chrome-extension://{id}/worker.js");
@@ -3680,7 +3561,7 @@ fn the_background_service_worker_runs_answers_messages_and_restarts() {
     wait_for_service_worker(&mut client, Some(&worker_url), "the worker never restarted");
 
     drop(client);
-    let stopped = run_cli(&fixture, &["daemon", "stop"]);
+    let stopped = fixture.run_cli(&["daemon", "stop"]);
     assert!(stopped.status.success(), "{stopped:?}");
     fixture.spawn_daemon_args(
         &["--extension-test-api"],
@@ -3718,16 +3599,13 @@ fn an_alarm_queued_for_a_busy_worker_is_not_lost_to_the_idle_stop() {
         &[("TINYBROWSER_SERVICE_WORKER_IDLE_MS", "300")],
     );
     let _ = fixture.wait_json();
-    let id = cli_stdout(&run_cli(
-        &fixture,
-        &[
-            "extension",
-            "install",
-            "--path",
-            root.to_str().expect("utf8 path"),
-            "--grant-declared",
-        ],
-    ));
+    let id = cli_stdout(&fixture.run_cli(&[
+        "extension",
+        "install",
+        "--path",
+        root.to_str().expect("utf8 path"),
+        "--grant-declared",
+    ]));
     let mut client = fixture.connect();
     let session = load_page(
         &mut client,
@@ -3763,7 +3641,7 @@ fn an_alarm_queued_for_a_busy_worker_is_not_lost_to_the_idle_stop() {
     );
 
     drop(client);
-    let stopped = run_cli(&fixture, &["daemon", "stop"]);
+    let stopped = fixture.run_cli(&["daemon", "stop"]);
     assert!(stopped.status.success(), "{stopped:?}");
 }
 
@@ -4217,26 +4095,26 @@ const TABS_PROBE_SCRIPT: &str = r"
 ";
 
 fn write_tabs_extension(root: &Path, name: &str, tabs_permission: bool) {
-    std::fs::create_dir_all(root).expect("extension dir");
     let permissions = if tabs_permission {
         r#""permissions": ["tabs"],"#
     } else {
         ""
     };
-    std::fs::write(
-        root.join("manifest.json"),
-        format!(
-            r#"{{"manifest_version": 3, "name": "{name}", "version": "1.0", {permissions}
+    let manifest = format!(
+        r#"{{"manifest_version": 3, "name": "{name}", "version": "1.0", {permissions}
                 "action": {{"default_title": "Probe Title"}}}}"#
-        ),
-    )
-    .expect("manifest");
-    std::fs::write(
-        root.join("probe.html"),
-        b"<!doctype html><title>Probe</title><script src=\"probe.js\"></script>",
-    )
-    .expect("probe page");
-    std::fs::write(root.join("probe.js"), TABS_PROBE_SCRIPT.as_bytes()).expect("probe script");
+    );
+    write_extension_dir(
+        root,
+        &[
+            ("manifest.json", manifest.as_bytes()),
+            (
+                "probe.html",
+                b"<!doctype html><title>Probe</title><script src=\"probe.js\"></script>",
+            ),
+            ("probe.js", TABS_PROBE_SCRIPT.as_bytes()),
+        ],
+    );
 }
 
 fn probe_extension(fixture: &Fixture, id: ExtensionId) -> serde_json::Value {
@@ -4469,18 +4347,17 @@ fn triggering_the_action_grants_the_active_tab_origin_until_it_navigates() {
 }
 
 fn write_active_tab_extension(root: &Path) {
-    std::fs::create_dir_all(root).expect("extension dir");
-    std::fs::write(
-        root.join("manifest.json"),
-        br#"{"manifest_version": 3, "name": "Active Tab Probe", "version": "1.0",
+    write_extension_dir(
+        root,
+        &[
+            (
+                "manifest.json",
+                br#"{"manifest_version": 3, "name": "Active Tab Probe", "version": "1.0",
             "permissions": ["activeTab"], "action": {"default_title": "Active"}}"#,
-    )
-    .expect("manifest");
-    std::fs::write(
-        root.join("probe.html"),
-        b"<!doctype html><title>Active probe</title>",
-    )
-    .expect("probe page");
+            ),
+            ("probe.html", b"<!doctype html><title>Active probe</title>"),
+        ],
+    );
 }
 
 async fn bidi_install_path(socket: &mut BidiSocket, next_id: &mut u64, root: &Path) -> String {
@@ -6604,16 +6481,13 @@ fn opencode_browse_pairs_and_drives_a_page_through_mcp() {
     let mut pair = BrowseLines::spawn(&binary, &["pair", "--wait-seconds", "180"], &home, port);
     let code = pair.wait_for("Pairing code: ", Duration::from_secs(90));
 
-    let id = cli_stdout(&run_cli(
-        &fixture,
-        &[
-            "extension",
-            "install",
-            "--web-store",
-            OPENCODE_BROWSE,
-            "--grant-declared",
-        ],
-    ));
+    let id = cli_stdout(&fixture.run_cli(&[
+        "extension",
+        "install",
+        "--web-store",
+        OPENCODE_BROWSE,
+        "--grant-declared",
+    ]));
     assert_eq!(id, OPENCODE_BROWSE);
 
     fixture.spawn_daemon();

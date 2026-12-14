@@ -16,14 +16,14 @@ import gzip
 import json
 import tempfile
 from dataclasses import dataclass
-from enum import Enum
 from pathlib import Path
+
+from results import unexpected_subs
 
 MESSAGE_CHARS = 160
 GROUP_EXAMPLES = 3
 HISTORY_RUNS = 10
 BODY_LIMIT = 50_000
-GITHUB_BODY_LIMIT = 65_536
 PASSING = ("PASS", "OK")
 RESULTS_FILE = "regressions.json"
 REGRESSION_STATE_FILE = "regressions-issue.json"
@@ -37,18 +37,6 @@ NAVIGATION_FAILURE = ("navigation failed: Failed", "navigation failed")
 INFRA_STATUSES = ("INFRA",)
 RETRY_ATTEMPTS = 3
 RETRY_CAP = 100
-
-
-class Verdict(Enum):
-    REGRESSION = "regression"
-    FLAKY = "flaky"
-
-
-@dataclass(frozen=True)
-class Context:
-    chunk: str
-    file_status: str
-    message: str
 
 
 def first_line(text: str) -> str:
@@ -109,20 +97,6 @@ def merged_retry_status(attempts: list[dict]) -> str:
     if outcome in ("FAIL", "TIMEOUT", "ERROR", "CRASH", "INFRA", "FLAKY"):
         return outcome
     return attempts[-1].get("status", outcome)
-
-
-def is_expected(entry: dict) -> bool:
-    status = entry.get("status")
-    if status in (entry.get("known_intermittent") or []):
-        return True
-    expected = entry.get("expected")
-    if expected is None:
-        return True
-    return status == expected
-
-
-def unexpected_subs(subtests: list) -> list[dict]:
-    return [s for s in subtests if s.get("status") != "SKIP" and not is_expected(s)]
 
 
 def needs_retry(result: dict, include_timeout: bool = True) -> bool:
@@ -1168,7 +1142,6 @@ def selftest() -> None:
     }
     flaky_body = render_flaky(many, window, flaky_diff, "R", "U", "S")
     assert len(flaky_body) <= BODY_LIMIT
-    assert len(flaky_body) < GITHUB_BODY_LIMIT
     assert "5000 flaky files" in flaky_body
     assert "more files" in flaky_body
     assert "S/blob/main/regressions.json" in flaky_body
@@ -1190,7 +1163,6 @@ def selftest() -> None:
     ]
     issue_body = render_issue(huge_records, huge_infra, diff, "R", "U", "S")
     assert len(issue_body) <= BODY_LIMIT
-    assert len(issue_body) < GITHUB_BODY_LIMIT
     assert "more regressions" in issue_body
     assert "more groups" in issue_body
     assert "wpt-regression-data" not in issue_body

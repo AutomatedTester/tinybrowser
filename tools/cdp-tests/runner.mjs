@@ -1,8 +1,16 @@
-import { fork } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { readdir } from "node:fs/promises";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+
+import {
+  forkWorker,
+  globPattern,
+  installSignalHandlers,
+  parsePositiveInteger,
+  runWorkers,
+  superviseWorker,
+} from "../lib/test-runner.mjs";
 
 const TOOLS = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(TOOLS, "../..");
@@ -19,14 +27,7 @@ const CORPORA = [
   },
 ];
 
-const activeWorkers = new Set();
-let runTemporaryRoot = null;
-
-function parsePositiveInteger(raw, name) {
-  const value = Number(raw);
-  if (!Number.isInteger(value) || value < 1) throw new Error(`${name} must be a positive integer`);
-  return value;
-}
+let temporaryRoot = null;
 
 function parseArguments(args) {
   const options = {
@@ -147,11 +148,6 @@ function blockedURL(test) {
   return null;
 }
 
-function globPattern(pattern) {
-  const escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, "\\$&");
-  return new RegExp(`^${escaped.replaceAll("*", ".*")}$`);
-}
-
 function selectTests(tests, options) {
   if (options.all && options.patterns.length === 0) return tests;
   if (options.patterns.length === 0) {
@@ -164,19 +160,6 @@ function selectTests(tests, options) {
   return selected;
 }
 
-function killWorker(worker) {
-  if (worker.pid === undefined) return;
-  for (const target of [-worker.pid, worker.pid]) {
-    try {
-      process.kill(target, "SIGKILL");
-    } catch (error) {
-      if (error.code !== "ESRCH" && error.code !== "EPERM") {
-        console.error(`cannot signal ${target}: ${error.message}`);
-      }
-    }
-  }
-}
-
 function runOne(test, input) {
   const blocked = blockedURL(test);
   if (blocked) {
@@ -186,89 +169,30 @@ function runOne(test, input) {
       status: "MISSING_FIXTURE",
     });
   }
-  return new Promise((resolveResult) => {
-    const worker = fork(WORKER, [], {
-      detached: true,
-      env: {
-        ...process.env,
-        TINYBROWSER_CDP_WORKER_INPUT: JSON.stringify({
-          all: input.all,
-          binary: input.binary,
-          corpus: test.corpus,
-          expectedFile: test.expectedFile,
-          id: test.id,
-          protocolTimeout: Math.max(100, Math.floor(input.timeoutMs * 0.8)),
-          testFile: test.testFile,
-          testPath: test.path,
-        }),
-        TMPDIR: input.temporaryRoot,
-      },
-      execArgv: ["--experimental-vm-modules"],
-      stdio: ["ignore", "pipe", "pipe", "ipc"],
-    });
-    activeWorkers.add(worker);
-    let stderr = "";
-    worker.stderr.on("data", (chunk) => {
-      stderr = (stderr + chunk).slice(-4_000);
-    });
-    worker.stdout.resume();
-    let finished = false;
-    const timer = setTimeout(() => {
-      finish({
-        id: test.id,
-        message: `${test.id} exceeded ${input.timeoutMs} ms`,
-        status: "TIMEOUT",
-      });
-    }, input.timeoutMs);
-
-    function describe(message) {
-      const tail = stderr.trim().replaceAll(/\s+/g, " ").slice(-500);
-      return tail ? `${message} (worker stderr: ${tail})` : message;
-    }
-
-    function finish(result) {
-      if (finished) return;
-      finished = true;
-      clearTimeout(timer);
-      activeWorkers.delete(worker);
-      killWorker(worker);
-      resolveResult(result);
-    }
-
-    worker.once("message", (message) => {
-      if (message?.type === "result" && message.result?.id === test.id) {
-        finish(message.result);
-      } else {
-        finish({ id: test.id, message: describe("worker returned an invalid result"), status: "CRASH" });
-      }
-    });
-    worker.once("error", (error) => {
-      finish({ id: test.id, message: describe(error.stack ?? String(error)), status: "CRASH" });
-    });
-    worker.once("exit", (code, signal) => {
-      finish({
-        id: test.id,
-        message: describe(`worker exited before reporting (code=${code}, signal=${signal})`),
-        status: "CRASH",
-      });
-    });
+  const worker = forkWorker(WORKER, {
+    inputVariable: "TINYBROWSER_CDP_WORKER_INPUT",
+    input: {
+      all: input.all,
+      binary: input.binary,
+      corpus: test.corpus,
+      expectedFile: test.expectedFile,
+      id: test.id,
+      protocolTimeout: Math.max(100, Math.floor(input.timeoutMs * 0.8)),
+      testFile: test.testFile,
+      testPath: test.path,
+    },
+    temporaryRoot: input.temporaryRoot,
+    execArgv: ["--experimental-vm-modules"],
   });
-}
-
-async function runWorkers(tests, jobs, input) {
-  const results = new Array(tests.length);
-  let next = 0;
-  async function worker() {
-    while (next < tests.length) {
-      const index = next++;
-      const result = await runOne(tests[index], input);
-      results[index] = result;
-      const detail = result.status === "PASS" ? "" : ` ${result.message ?? ""}`;
-      console.log(`${result.status.padEnd(20)} ${result.id}${detail}`.trimEnd());
-    }
-  }
-  await Promise.all(Array.from({ length: Math.min(jobs, tests.length) }, worker));
-  return results;
+  return superviseWorker(worker, {
+    expectedId: test.id,
+    timeoutMs: input.timeoutMs,
+    timeoutResult: {
+      id: test.id,
+      message: `${test.id} exceeded ${input.timeoutMs} ms`,
+      status: "TIMEOUT",
+    },
+  });
 }
 
 function printDetails(results, verbose) {
@@ -300,17 +224,17 @@ async function main() {
   const binary = process.env.TINYBROWSER_BINARY;
   if (!binary) throw new Error("TINYBROWSER_BINARY is not set; run ./tools/cdp-tests/run");
   console.log(`Running ${selected.length} of ${tests.length} Blink CDP tests using ${options.jobs} worker(s)`);
-  const temporaryRoot = join(ROOT, "target/cdp-tmp");
-  runTemporaryRoot = temporaryRoot;
+  temporaryRoot = join(ROOT, "target/cdp-tmp");
   rmSync(temporaryRoot, { recursive: true, force: true });
   mkdirSync(temporaryRoot, { recursive: true });
   try {
-    const results = await runWorkers(selected, options.jobs, {
+    const input = {
       all: options.all,
       binary,
       temporaryRoot,
       timeoutMs: options.timeoutMs,
-    });
+    };
+    const results = await runWorkers(selected, options.jobs, (test) => runOne(test, input));
     printDetails(results, options.verbose);
     const resultsFile = process.env.TINYBROWSER_CDP_RESULTS ?? join(ROOT, "target/cdp-results.json");
     writeFileSync(resultsFile, `${JSON.stringify(results, null, 2)}\n`);
@@ -320,12 +244,8 @@ async function main() {
   }
 }
 
-for (const [signal, exitCode] of [["SIGINT", 130], ["SIGTERM", 143]]) {
-  process.once(signal, () => {
-    for (const worker of activeWorkers) killWorker(worker);
-    if (runTemporaryRoot) rmSync(runTemporaryRoot, { recursive: true, force: true });
-    process.exit(exitCode);
-  });
-}
+installSignalHandlers(() => {
+  if (temporaryRoot) rmSync(temporaryRoot, { recursive: true, force: true });
+});
 
 await main();

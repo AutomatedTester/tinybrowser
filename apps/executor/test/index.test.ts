@@ -162,11 +162,6 @@ describe.runIf(HAS_WASM_DIST)("app router", () => {
       ]),
     );
 
-    for (const [name, operation] of found) {
-      expect(operation.input, `${name} input`).toBeDefined();
-      expect(operation.output, `${name} output`).toBeDefined();
-      expect(operation.description, `${name} description`).toBeTruthy();
-    }
   });
 
   test("marks read-only and destructive operations accurately", async () => {

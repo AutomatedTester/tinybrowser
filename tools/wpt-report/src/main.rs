@@ -32,6 +32,44 @@ fn take_value(args: &[String], index: &mut usize, arg: &str) -> Result<String, S
     Err(format!("{arg} needs a value"))
 }
 
+fn option_value(
+    args: &[String],
+    index: &mut usize,
+    arg: &str,
+    flag: &str,
+) -> Result<String, String> {
+    match take_value(args, index, arg) {
+        Ok(value) if !value.is_empty() => Ok(value),
+        _ => Err(format!("{flag} needs a value")),
+    }
+}
+
+fn optional_value(args: &[String], index: &mut usize, arg: &str) -> Result<Option<String>, String> {
+    Ok(Some(take_value(args, index, arg)?).filter(|value| !value.is_empty()))
+}
+
+fn parse_options(
+    args: &[String],
+    mut visit: impl FnMut(&str, &str, &mut usize) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        let name = arg.split('=').next().unwrap_or(arg);
+        visit(arg, name, &mut index)?;
+        index += 1;
+    }
+    Ok(())
+}
+
+macro_rules! parse_or_die {
+    ($scope:expr, $args:expr, $visit:expr) => {
+        if let Err(message) = parse_options($args, $visit) {
+            return die($scope, &message, 2);
+        }
+    };
+}
+
 fn cmd_summarize(args: &[String]) -> ExitCode {
     let Some(path) = args.first().map(PathBuf::from) else {
         return die("summarize", "need a report path", 2);
@@ -75,41 +113,30 @@ fn parse_merge_args(args: &[String]) -> Result<MergeOptions, String> {
         corpus_dir: None,
         strict: false,
     };
-    let mut i = 0;
-    while i < args.len() {
-        let arg = &args[i];
-        let name = arg.split('=').next().unwrap_or(arg);
-        match name {
-            "--out" => match take_value(args, &mut i, arg) {
-                Ok(value) if !value.is_empty() => opts.out = Some(PathBuf::from(value)),
-                _ => return Err(String::from("--out needs a value")),
-            },
-            "--summary-out" => match take_value(args, &mut i, arg) {
-                Ok(value) if !value.is_empty() => opts.summary_out = Some(PathBuf::from(value)),
-                _ => return Err(String::from("--summary-out needs a value")),
-            },
-            "--product-revision" => match take_value(args, &mut i, arg) {
-                Ok(value) if !value.is_empty() => opts.product_revision = Some(value),
-                _ => return Err(String::from("--product-revision needs a value")),
-            },
-            "--corpus" => match take_value(args, &mut i, arg) {
-                Ok(value) if !value.is_empty() => opts.corpus_path = Some(PathBuf::from(value)),
-                _ => return Err(String::from("--corpus needs a value")),
-            },
-            "--corpus-dir" => match take_value(args, &mut i, arg) {
-                Ok(value) if !value.is_empty() => opts.corpus_dir = Some(PathBuf::from(value)),
-                _ => return Err(String::from("--corpus-dir needs a value")),
-            },
-            "--strict-skips" => opts.strict = true,
-            _ if arg.starts_with('-') => {
-                return Err(format!(
-                    "merge takes report files, not {arg} (chunk flags belong to `run`)"
-                ));
-            }
-            _ => opts.reports.push(PathBuf::from(arg)),
+    parse_options(args, |arg, name, i| match name {
+        "--out" => {
+            option_value(args, i, arg, "--out").map(|value| opts.out = Some(PathBuf::from(value)))
         }
-        i += 1;
-    }
+        "--summary-out" => option_value(args, i, arg, "--summary-out")
+            .map(|value| opts.summary_out = Some(PathBuf::from(value))),
+        "--product-revision" => option_value(args, i, arg, "--product-revision")
+            .map(|value| opts.product_revision = Some(value)),
+        "--corpus" => option_value(args, i, arg, "--corpus")
+            .map(|value| opts.corpus_path = Some(PathBuf::from(value))),
+        "--corpus-dir" => option_value(args, i, arg, "--corpus-dir")
+            .map(|value| opts.corpus_dir = Some(PathBuf::from(value))),
+        "--strict-skips" => {
+            opts.strict = true;
+            Ok(())
+        }
+        _ if arg.starts_with('-') => Err(format!(
+            "merge takes report files, not {arg} (chunk flags belong to `run`)"
+        )),
+        _ => {
+            opts.reports.push(PathBuf::from(arg));
+            Ok(())
+        }
+    })?;
     if opts.reports.is_empty() {
         return Err(String::from("merge needs at least one report file"));
     }
@@ -302,27 +329,19 @@ fn cmd_publish(args: &[String]) -> ExitCode {
     let mut data_dir: Option<PathBuf> = None;
     let mut sha: Option<String> = None;
 
-    let mut i = 0;
-    while i < args.len() {
-        let arg = &args[i];
-        let name = arg.split('=').next().unwrap_or(arg);
-        match name {
-            "--record" => match take_value(args, &mut i, arg) {
-                Ok(value) if !value.is_empty() => record_path = Some(PathBuf::from(value)),
-                _ => return die("publish", "--record needs a value", 2),
-            },
-            "--data" => match take_value(args, &mut i, arg) {
-                Ok(value) if !value.is_empty() => data_dir = Some(PathBuf::from(value)),
-                _ => return die("publish", "--data needs a value", 2),
-            },
-            "--sha" => match take_value(args, &mut i, arg) {
-                Ok(value) => sha = if value.is_empty() { None } else { Some(value) },
-                Err(_) => sha = None,
-            },
-            _ => return die("publish", &format!("unexpected argument {arg}"), 2),
+    parse_or_die!("publish", args, |arg, name, i| match name {
+        "--record" => option_value(args, i, arg, "--record")
+            .map(|value| record_path = Some(PathBuf::from(value))),
+        "--data" =>
+            option_value(args, i, arg, "--data").map(|value| data_dir = Some(PathBuf::from(value))),
+        "--sha" => {
+            sha = take_value(args, i, arg)
+                .ok()
+                .filter(|value| !value.is_empty());
+            Ok(())
         }
-        i += 1;
-    }
+        _ => Err(format!("unexpected argument {arg}")),
+    });
 
     let (Some(record_path), Some(data_dir)) = (record_path, data_dir) else {
         return die("publish", "need --record and --data", 2);
@@ -352,37 +371,17 @@ fn cmd_retry_selection(args: &[String]) -> ExitCode {
     let mut wpt_revision: Option<String> = None;
     let mut out: Option<PathBuf> = None;
 
-    let mut i = 0;
-    while i < args.len() {
-        let arg = &args[i];
-        let name = arg.split('=').next().unwrap_or(arg);
-        match name {
-            "--report" => match take_value(args, &mut i, arg) {
-                Ok(value) if !value.is_empty() => report = Some(PathBuf::from(value)),
-                _ => return die("retry-selection", "--report needs a value", 2),
-            },
-            "--history" => match take_value(args, &mut i, arg) {
-                Ok(value) if !value.is_empty() => history = Some(PathBuf::from(value)),
-                _ => return die("retry-selection", "--history needs a value", 2),
-            },
-            "--sha" => match take_value(args, &mut i, arg) {
-                Ok(value) => sha = if value.is_empty() { None } else { Some(value) },
-                Err(error) => return die("retry-selection", &error, 2),
-            },
-            "--wpt-revision" => match take_value(args, &mut i, arg) {
-                Ok(value) => {
-                    wpt_revision = if value.is_empty() { None } else { Some(value) };
-                }
-                Err(error) => return die("retry-selection", &error, 2),
-            },
-            "--out" => match take_value(args, &mut i, arg) {
-                Ok(value) if !value.is_empty() => out = Some(PathBuf::from(value)),
-                _ => return die("retry-selection", "--out needs a value", 2),
-            },
-            _ => return die("retry-selection", &format!("unexpected argument {arg}"), 2),
-        }
-        i += 1;
-    }
+    parse_or_die!("retry-selection", args, |arg, name, i| match name {
+        "--report" =>
+            option_value(args, i, arg, "--report").map(|value| report = Some(PathBuf::from(value))),
+        "--history" => option_value(args, i, arg, "--history")
+            .map(|value| history = Some(PathBuf::from(value))),
+        "--sha" => optional_value(args, i, arg).map(|value| sha = value),
+        "--wpt-revision" => optional_value(args, i, arg).map(|value| wpt_revision = value),
+        "--out" =>
+            option_value(args, i, arg, "--out").map(|value| out = Some(PathBuf::from(value))),
+        _ => Err(format!("unexpected argument {arg}")),
+    });
 
     let (Some(report), Some(history), Some(out)) = (report, history, out) else {
         return die("retry-selection", "need --report, --history and --out", 2);
@@ -413,19 +412,11 @@ fn cmd_retry_selection(args: &[String]) -> ExitCode {
 
 fn cmd_summary(args: &[String]) -> ExitCode {
     let mut data_dir: Option<PathBuf> = None;
-    let mut i = 0;
-    while i < args.len() {
-        let arg = &args[i];
-        let name = arg.split('=').next().unwrap_or(arg);
-        match name {
-            "--data" => match take_value(args, &mut i, arg) {
-                Ok(value) if !value.is_empty() => data_dir = Some(PathBuf::from(value)),
-                _ => return die("summary", "--data needs a value", 2),
-            },
-            _ => return die("summary", &format!("unexpected argument {arg}"), 2),
-        }
-        i += 1;
-    }
+    parse_or_die!("summary", args, |arg, name, i| match name {
+        "--data" =>
+            option_value(args, i, arg, "--data").map(|value| data_dir = Some(PathBuf::from(value))),
+        _ => Err(format!("unexpected argument {arg}")),
+    });
 
     let Some(data_dir) = data_dir else {
         return die("summary", "need --data", 2);
@@ -458,23 +449,13 @@ fn cmd_summary(args: &[String]) -> ExitCode {
 fn cmd_emit_ts(args: &[String]) -> ExitCode {
     let mut out: Option<PathBuf> = None;
     let mut check: Option<PathBuf> = None;
-    let mut i = 0;
-    while i < args.len() {
-        let arg = &args[i];
-        let name = arg.split('=').next().unwrap_or(arg);
-        match name {
-            "--out" => match take_value(args, &mut i, arg) {
-                Ok(value) if !value.is_empty() => out = Some(PathBuf::from(value)),
-                _ => return die("emit-ts", "--out needs a value", 2),
-            },
-            "--check" => match take_value(args, &mut i, arg) {
-                Ok(value) if !value.is_empty() => check = Some(PathBuf::from(value)),
-                _ => return die("emit-ts", "--check needs a value", 2),
-            },
-            _ => return die("emit-ts", &format!("unexpected argument {arg}"), 2),
-        }
-        i += 1;
-    }
+    parse_or_die!("emit-ts", args, |arg, name, i| match name {
+        "--out" =>
+            option_value(args, i, arg, "--out").map(|value| out = Some(PathBuf::from(value))),
+        "--check" =>
+            option_value(args, i, arg, "--check").map(|value| check = Some(PathBuf::from(value))),
+        _ => Err(format!("unexpected argument {arg}")),
+    });
 
     let generated = emit_typescript();
     if let Some(path) = check {

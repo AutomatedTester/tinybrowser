@@ -54,6 +54,30 @@ export interface WorkerRenderOptions {
   deferBlankFrame?: boolean
 }
 
+function optionFields<Wait extends string>(
+  options:
+    | {
+        waitUntil?: Wait | undefined
+        timeoutMs?: number | undefined
+        maxSteps?: number | undefined
+        maxIdleSteps?: number | undefined
+      }
+    | undefined,
+): {
+  waitUntil?: Wait
+  timeoutMs?: number
+  maxSteps?: number
+  maxIdleSteps?: number
+} {
+  if (options === undefined) return {}
+  return {
+    ...(options.waitUntil === undefined ? {} : { waitUntil: options.waitUntil }),
+    ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+    ...(options.maxSteps === undefined ? {} : { maxSteps: options.maxSteps }),
+    ...(options.maxIdleSteps === undefined ? {} : { maxIdleSteps: options.maxIdleSteps }),
+  }
+}
+
 export type TabEventListener = (entry: FrameEvent) => void
 
 export interface WorkerPushHandlers {
@@ -286,11 +310,11 @@ export class WorkerTab {
   }
 
   async navigate(url: string, options?: WorkerNavigationOptions): Promise<NavigationResult> {
-    const fields: RequestFields<"navigate"> = { tabId: this.tabId, url }
-    if (options?.waitUntil !== undefined) fields.waitUntil = options.waitUntil
-    if (options?.timeoutMs !== undefined) fields.timeoutMs = options.timeoutMs
-    if (options?.maxSteps !== undefined) fields.maxSteps = options.maxSteps
-    if (options?.maxIdleSteps !== undefined) fields.maxIdleSteps = options.maxIdleSteps
+    const fields: RequestFields<"navigate"> = {
+      tabId: this.tabId,
+      url,
+      ...optionFields<WaitUntil>(options),
+    }
     return this.browser.request("navigate", fields, options?.signal)
   }
 
@@ -299,21 +323,20 @@ export class WorkerTab {
     url?: string,
     options?: WorkerNavigationOptions,
   ): Promise<NavigationResult> {
-    const fields: RequestFields<"setContent"> = { tabId: this.tabId, html }
+    const fields: RequestFields<"setContent"> = {
+      tabId: this.tabId,
+      html,
+      ...optionFields<WaitUntil>(options),
+    }
     if (url !== undefined) fields.url = url
-    if (options?.waitUntil !== undefined) fields.waitUntil = options.waitUntil
-    if (options?.timeoutMs !== undefined) fields.timeoutMs = options.timeoutMs
-    if (options?.maxSteps !== undefined) fields.maxSteps = options.maxSteps
-    if (options?.maxIdleSteps !== undefined) fields.maxIdleSteps = options.maxIdleSteps
     return this.browser.request("setContent", fields, options?.signal)
   }
 
   async waitForIdle(options?: WorkerIdleOptions): Promise<NavigationResult> {
-    const fields: RequestFields<"waitForIdle"> = { tabId: this.tabId }
-    if (options?.waitUntil !== undefined) fields.waitUntil = options.waitUntil
-    if (options?.timeoutMs !== undefined) fields.timeoutMs = options.timeoutMs
-    if (options?.maxSteps !== undefined) fields.maxSteps = options.maxSteps
-    if (options?.maxIdleSteps !== undefined) fields.maxIdleSteps = options.maxIdleSteps
+    const fields: RequestFields<"waitForIdle"> = {
+      tabId: this.tabId,
+      ...optionFields<"networkidle" | "quiet">(options),
+    }
     return this.browser.request("waitForIdle", fields, options?.signal)
   }
 
@@ -321,11 +344,11 @@ export class WorkerTab {
     delta: number,
     options?: WorkerNavigationOptions,
   ): Promise<NavigationResult> {
-    const fields: RequestFields<"traverseHistory"> = { tabId: this.tabId, delta }
-    if (options?.waitUntil !== undefined) fields.waitUntil = options.waitUntil
-    if (options?.timeoutMs !== undefined) fields.timeoutMs = options.timeoutMs
-    if (options?.maxSteps !== undefined) fields.maxSteps = options.maxSteps
-    if (options?.maxIdleSteps !== undefined) fields.maxIdleSteps = options.maxIdleSteps
+    const fields: RequestFields<"traverseHistory"> = {
+      tabId: this.tabId,
+      delta,
+      ...optionFields<WaitUntil>(options),
+    }
     return this.browser.request("traverseHistory", fields, options?.signal)
   }
 

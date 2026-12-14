@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { dirname } from "node:path";
 
-import { startDaemon } from "./daemon.mjs";
+import { startDaemon } from "../lib/test-runner.mjs";
 import { startFixtureServer } from "./fixture-server.mjs";
 import {
   CommandError,
@@ -61,7 +61,7 @@ async function execute(input) {
   let result;
   try {
     fixture = await startFixtureServer(input.corpus.root);
-    daemon = await startDaemon(input.binary);
+    daemon = await startDaemon(input.binary, "tinybrowser-cdp-");
     const directoryURL = new URL(`inspector-protocol/${dirname(input.testPath)}/`, `${fixture.origin}/`);
     const testURL = new URL(`inspector-protocol/${input.testPath}`, `${fixture.origin}/`).href;
     const harnessResult = await runInspectorTest({

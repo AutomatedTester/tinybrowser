@@ -2073,20 +2073,12 @@ mod tests {
 
     #[test]
     fn leftover_chunks_after_cancel_are_ignored() {
-        let mut streams = ResponseStreams::default();
-        let mut engines = HashMap::new();
-        let id = RequestId::new(1);
-        streams.cancel(id, &mut engines);
-        assert!(streams.push(id, b"leftover", &mut engines).is_ok());
-        assert!(streams.is_cancelled(id));
-    }
-
-    #[test]
-    fn cancel_before_start_ignores_later_chunks() {
-        let mut streams = ResponseStreams::default();
-        let mut engines = HashMap::new();
-        let id = RequestId::new(7);
-        streams.cancel(id, &mut engines);
-        assert!(streams.push(id, b"early", &mut engines).is_ok());
+        for id in [RequestId::new(1), RequestId::new(7)] {
+            let mut streams = ResponseStreams::default();
+            let mut engines = HashMap::new();
+            streams.cancel(id, &mut engines);
+            assert!(streams.push(id, b"leftover", &mut engines).is_ok());
+            assert!(streams.is_cancelled(id));
+        }
     }
 }

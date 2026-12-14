@@ -262,7 +262,7 @@ function parseSameSiteRaw(value: string | null): "Default" | undefined {
   throw new Error(`invalid raw cookie same-site: ${value}`);
 }
 
-function parseDialogPolicy(value: string): DialogPolicy {
+export function parseDialogPolicy(value: string): DialogPolicy {
   switch (value) {
     case "dismiss":
     case "accept":
@@ -1420,7 +1420,7 @@ export interface LogPage {
   readonly hasMore: boolean;
 }
 
-function parseLogKind(value: string): LogKind {
+export function parseLogKind(value: string): LogKind {
   switch (value) {
     case "console":
     case "pageerror":

@@ -1,21 +1,7 @@
 use std::time::{Duration, Instant};
 
-use crate::fixture::{Fixture, TestServer, ok, pid_alive, renderer_children};
+use crate::fixture::{Fixture, TestServer, attach_target, ok, pid_alive, renderer_children};
 use serde_json::{Value, json};
-
-fn attach(client: &mut cdp::Client, target: &str) -> String {
-    let attached = client
-        .call(
-            "Target.attachToTarget",
-            &json!({"targetId": target, "flatten": true}),
-            None,
-        )
-        .expect("attach");
-    attached["sessionId"]
-        .as_str()
-        .expect("sessionId")
-        .to_owned()
-}
 
 fn create(client: &mut cdp::Client) -> String {
     let result = client
@@ -31,7 +17,7 @@ fn close(client: &mut cdp::Client, target: &str) {
 }
 
 fn eval(client: &mut cdp::Client, target: &str, script: &str) -> Result<String, String> {
-    let session = attach(client, target);
+    let session = attach_target(client, target);
     let result = client
         .call(
             "Runtime.evaluate",
@@ -103,7 +89,7 @@ fn spawn(fixture: &mut Fixture) -> (cdp::Client, String) {
 fn renderer_process_survives_non_finite_results() {
     let mut fixture = Fixture::new("tinybrowser-renderer");
     let (mut client, created) = spawn(&mut fixture);
-    let session = attach(&mut client, &created);
+    let session = attach_target(&mut client, &created);
 
     let infinity = client
         .call(
@@ -160,7 +146,7 @@ fn aborted_tab_releases_its_assignment() {
     let _ = fixture.wait_json();
     let mut client = fixture.connect();
     let target = create(&mut client);
-    let session = attach(&mut client, &target);
+    let session = attach_target(&mut client, &target);
     client
         .call("Page.enable", &json!({}), Some(&session))
         .expect("enable");
@@ -232,7 +218,7 @@ fn a_wedged_renderer_is_interrupted_and_the_tab_recovers() {
     let _ = fixture.wait_json();
     let mut client = fixture.connect();
     let target = create(&mut client);
-    let session = attach(&mut client, &target);
+    let session = attach_target(&mut client, &target);
     client
         .call("Page.enable", &json!({}), Some(&session))
         .expect("enable");
@@ -281,7 +267,7 @@ fn post_message_to_a_busy_tab_does_not_block_the_sender() {
     let mut client = fixture.connect();
     let initial = target_ids(&mut client);
     let sender = create(&mut client);
-    let session = attach(&mut client, &sender);
+    let session = attach_target(&mut client, &sender);
     client
         .call("Page.enable", &json!({}), Some(&session))
         .expect("enable");
@@ -377,7 +363,7 @@ fn window_messages_are_limited_to_related_tabs() {
     let _ = fixture.wait_json();
     let mut client = fixture.connect();
     let sender = create(&mut client);
-    let session = attach(&mut client, &sender);
+    let session = attach_target(&mut client, &sender);
     client
         .call("Page.enable", &json!({}), Some(&session))
         .expect("enable");
@@ -446,7 +432,7 @@ fn legal_storage_values_do_not_kill_the_renderer() {
     let _ = fixture.wait_json();
     let mut client = fixture.connect();
     let target = create(&mut client);
-    let session = attach(&mut client, &target);
+    let session = attach_target(&mut client, &target);
     client
         .call("Page.enable", &json!({}), Some(&session))
         .expect("enable");
@@ -573,8 +559,8 @@ fn same_site_assignments_share_only_after_the_process_budget() {
     let mut client = fixture.connect();
     let first = create(&mut client);
     let second = create(&mut client);
-    let first_session = attach(&mut client, &first);
-    let second_session = attach(&mut client, &second);
+    let first_session = attach_target(&mut client, &first);
+    let second_session = attach_target(&mut client, &second);
     for session in [&first_session, &second_session] {
         client
             .call("Page.enable", &json!({}), Some(session))

@@ -1025,6 +1025,20 @@ mod tests {
             .emulation
     }
 
+    fn emulation_fixture() -> (BrowserContext, UserContextId, TabId) {
+        let context = context();
+        let user_context = context.create_user_context(ResolvedUserContextOptions::default());
+        (context, user_context, TabId::new(1))
+    }
+
+    fn resolve_emulation(
+        context: &BrowserContext,
+        user_context: &UserContextId,
+        tab: TabId,
+    ) -> renderer::Emulation {
+        emulation(context, user_context).resolve(Some(tab))
+    }
+
     #[test]
     fn a_user_context_keeps_its_own_identity() {
         let context = context();
@@ -1113,9 +1127,7 @@ mod tests {
     // https://w3c.github.io/webdriver-bidi/#get-webdriver-configuration-value
     #[test]
     fn emulation_overrides_follow_the_tab_context_and_global_precedence() {
-        let context = context();
-        let user_context = context.create_user_context(ResolvedUserContextOptions::default());
-        let tab = TabId::new(1);
+        let (context, user_context, tab) = emulation_fixture();
         let other = TabId::new(2);
         let position =
             renderer::GeolocationEmulation::Position(Box::new(renderer::GeolocationCoordinates {
@@ -1142,14 +1154,14 @@ mod tests {
             EmulationUpdate::ForcedColors(Some(renderer::ForcedColorsTheme::Dark))
         ));
 
-        let resolved = emulation(&context, &user_context).resolve(Some(tab));
+        let resolved = resolve_emulation(&context, &user_context, tab);
         assert_eq!(resolved.geolocation, Some(position.clone()));
         assert_eq!(resolved.screen_orientation, Some(orientation));
         assert_eq!(
             resolved.forced_colors,
             Some(renderer::ForcedColorsTheme::Dark)
         );
-        let sibling = emulation(&context, &user_context).resolve(Some(other));
+        let sibling = resolve_emulation(&context, &user_context, other);
         assert_eq!(sibling.geolocation, Some(position));
         assert_eq!(sibling.screen_orientation, Some(orientation));
         assert_eq!(
@@ -1159,17 +1171,13 @@ mod tests {
 
         context.close_tab(tab);
         assert_eq!(
-            emulation(&context, &user_context)
-                .resolve(Some(tab))
-                .forced_colors,
+            resolve_emulation(&context, &user_context, tab).forced_colors,
             None,
             "closing a tab forgets its override"
         );
         assert!(context.remove_user_context(&user_context));
         assert_eq!(
-            emulation(&context, &UserContextId::default_context())
-                .resolve(Some(tab))
-                .screen_orientation,
+            resolve_emulation(&context, &UserContextId::default_context(), tab).screen_orientation,
             None,
             "removing a user context forgets its override"
         );
@@ -1178,9 +1186,7 @@ mod tests {
     // https://w3c.github.io/webdriver-bidi/#store-webdriver-configuration
     #[test]
     fn clearing_a_target_restores_the_value_stored_at_the_scope_below_it() {
-        let context = context();
-        let user_context = context.create_user_context(ResolvedUserContextOptions::default());
-        let tab = TabId::new(1);
+        let (context, user_context, tab) = emulation_fixture();
         let global =
             renderer::ScreenOrientation::new(renderer::OrientationType::LandscapePrimary, false);
         let inherited =
@@ -1197,17 +1203,13 @@ mod tests {
                 EmulationUpdate::ScreenOrientation(Some(orientation))
             ));
         }
-        let resolved = |tab| {
-            emulation(&context, &user_context)
-                .resolve(Some(tab))
-                .screen_orientation
-        };
-        assert_eq!(resolved(tab), Some(own));
+        let orientation = |tab| resolve_emulation(&context, &user_context, tab).screen_orientation;
+        assert_eq!(orientation(tab), Some(own));
         assert!(
             context.store_emulation(Target::Tab(tab), EmulationUpdate::ScreenOrientation(None))
         );
         assert_eq!(
-            resolved(tab),
+            orientation(tab),
             Some(inherited),
             "clearing a tab override falls back to its user context"
         );
@@ -1216,7 +1218,7 @@ mod tests {
             EmulationUpdate::ScreenOrientation(None)
         ));
         assert_eq!(
-            resolved(tab),
+            orientation(tab),
             Some(global),
             "clearing a user context override falls back to the global value"
         );

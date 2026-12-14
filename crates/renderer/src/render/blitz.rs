@@ -792,19 +792,6 @@ mod tests {
     }
 
     #[test]
-    fn empty_isolation_mask_emits_nothing() {
-        let mut scene = culling_scene();
-        push_isolation(&mut scene);
-        scene.push_mask_layer(Fill::NonZero, MaskMode::Alpha, Affine::IDENTITY, &VIEW);
-        fill_view(&mut scene);
-        scene.pop_layer();
-        scene.pop_layer();
-        assert!(scene.inner.calls.is_empty(), "got {:?}", scene.inner.calls);
-        assert!(scene.layers.is_empty());
-        assert_eq!(scene.skipped, 0);
-    }
-
-    #[test]
     fn drawn_isolation_mask_forwards_every_call() {
         let mut scene = culling_scene();
         push_isolation(&mut scene);

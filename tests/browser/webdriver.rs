@@ -5,7 +5,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::fixture::{
-    BidiSocket, Fixture, PIXEL, TestServer, bidi_call, ok, poll_until, renderer_children,
+    BidiSocket, Fixture, PIXEL, TestServer, archive_extension, base64_decode, bidi_call,
+    bidi_runtime, ok, png_dimensions, poll_until, renderer_children,
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -113,11 +114,7 @@ fn https_server() -> (String, TestServer) {
 }
 
 fn navigate_new_session(addr: &str, url: &str) -> Value {
-    let created = request(addr, "POST", "/session", Some("{}"));
-    let id = created["value"]["sessionId"]
-        .as_str()
-        .expect("session id")
-        .to_owned();
+    let id = create_session(addr);
     request(
         addr,
         "POST",
@@ -200,11 +197,7 @@ fn session_execute_script_roundtrip() {
     let status = request(&addr, "GET", "/status", None);
     assert_eq!(status["value"]["ready"], json!(true));
 
-    let created = request(&addr, "POST", "/session", Some("{}"));
-    let id = created["value"]["sessionId"]
-        .as_str()
-        .expect("session id")
-        .to_owned();
+    let id = create_session(&addr);
 
     let added = request(
         &addr,
@@ -270,11 +263,7 @@ fn session_execute_script_roundtrip() {
 fn execute_sync_waits_for_returned_promise_or_script_timeout() {
     let (addr, _fixture) = start(Vec::new());
 
-    let created = request(&addr, "POST", "/session", Some("{}"));
-    let id = created["value"]["sessionId"]
-        .as_str()
-        .expect("session id")
-        .to_owned();
+    let id = create_session(&addr);
 
     let resolved = request(
         &addr,
@@ -365,34 +354,17 @@ fn execute_sync_waits_for_returned_promise_or_script_timeout() {
 
 #[test]
 fn navigate_returns_after_load_not_after_timers() {
-    let server = TestServer::start(
-        vec![(
-            "/",
-            ok(
-                "text/html",
-                b"<!doctype html><script>window.early = 1; setTimeout(function() { window.late = 1; }, 30000);</script>",
-            ),
-        )],
-        None,
+    let server = spawn_page(
+        "<!doctype html><script>window.early = 1; setTimeout(function() { window.late = 1; }, 30000);</script>",
     );
     let server_addr = server.address();
 
     let (addr, _fixture) = start(Vec::new());
 
-    let created = request(&addr, "POST", "/session", Some("{}"));
-    let id = created["value"]["sessionId"]
-        .as_str()
-        .expect("session id")
-        .to_owned();
+    let id = create_session(&addr);
 
     let started = Instant::now();
-    let navigated = request(
-        &addr,
-        "POST",
-        &format!("/session/{id}/url"),
-        Some(&format!(r#"{{"url":"http://{server_addr}/"}}"#)),
-    );
-    assert_eq!(navigated["value"], json!(null));
+    navigate(&addr, &id, &format!("http://{server_addr}/"));
     assert!(
         started.elapsed() < Duration::from_secs(2),
         "navigate waited for host timers"
@@ -469,18 +441,8 @@ document.addEventListener('load', (event) => { window.documentHits.push(event.ta
     let server_addr = server.address();
 
     let (addr, _fixture) = start(Vec::new());
-    let created = request(&addr, "POST", "/session", Some("{}"));
-    let id = created["value"]["sessionId"]
-        .as_str()
-        .expect("session id")
-        .to_owned();
-    let navigated = request(
-        &addr,
-        "POST",
-        &format!("/session/{id}/url"),
-        Some(&format!(r#"{{"url":"http://{server_addr}/"}}"#)),
-    );
-    assert_eq!(navigated["value"], json!(null));
+    let id = create_session(&addr);
+    navigate(&addr, &id, &format!("http://{server_addr}/"));
 
     let hits = request(
         &addr,
@@ -507,22 +469,12 @@ document.addEventListener('load', (event) => { window.documentHits.push(event.ta
 
 #[test]
 fn new_window_uses_builder_resolve_map() {
-    let server = TestServer::start(
-        vec![(
-            "/",
-            ok("text/html", b"<!doctype html><title>mapped</title>"),
-        )],
-        None,
-    );
+    let server = spawn_page("<!doctype html><title>mapped</title>");
     let server_addr = server.address();
 
     let (addr, _fixture) = start(vec!["--resolve=*.test=127.0.0.1".to_owned()]);
 
-    let created = request(&addr, "POST", "/session", Some("{}"));
-    let id = created["value"]["sessionId"]
-        .as_str()
-        .expect("session id")
-        .to_owned();
+    let id = create_session(&addr);
 
     let opened = request(
         &addr,
@@ -541,16 +493,11 @@ fn new_window_uses_builder_resolve_map() {
         Some(&format!(r#"{{"handle":"{handle}"}}"#)),
     );
 
-    let navigated = request(
+    navigate(
         &addr,
-        "POST",
-        &format!("/session/{id}/url"),
-        Some(&format!(
-            r#"{{"url":"http://web-platform.test:{}/"}}"#,
-            server_addr.port()
-        )),
+        &id,
+        &format!("http://web-platform.test:{}/", server_addr.port()),
     );
-    assert_eq!(navigated["value"], json!(null));
 
     let current = request(&addr, "GET", &format!("/session/{id}/url"), None);
     assert_eq!(
@@ -563,11 +510,7 @@ fn new_window_uses_builder_resolve_map() {
 fn one_session_delete_closes_tabs_close_last_window_invalidates() {
     let (addr, _fixture) = start(Vec::new());
 
-    let created = request(&addr, "POST", "/session", Some("{}"));
-    let id = created["value"]["sessionId"]
-        .as_str()
-        .expect("session id")
-        .to_owned();
+    let id = create_session(&addr);
     let second = request(&addr, "POST", "/session", Some("{}"));
     assert_eq!(second["value"]["error"], json!("session not created"));
 
@@ -581,11 +524,7 @@ fn one_session_delete_closes_tabs_close_last_window_invalidates() {
     let gone = request(&addr, "GET", &format!("/session/{id}/window"), None);
     assert_eq!(gone["value"]["error"], json!("invalid session id"));
 
-    let created = request(&addr, "POST", "/session", Some("{}"));
-    let id = created["value"]["sessionId"]
-        .as_str()
-        .expect("session id")
-        .to_owned();
+    let id = create_session(&addr);
     let handles = request(&addr, "GET", &format!("/session/{id}/window/handles"), None);
     assert_eq!(
         handles["value"].as_array().map(Vec::len),
@@ -966,11 +905,7 @@ fn window_rect_roundtrip() {
 #[test]
 fn execute_sync_interrupts_infinite_loop() {
     let (addr, _fixture) = start(Vec::new());
-    let created = request(&addr, "POST", "/session", Some("{}"));
-    let id = created["value"]["sessionId"]
-        .as_str()
-        .expect("session id")
-        .to_owned();
+    let id = create_session(&addr);
     request(
         &addr,
         "POST",
@@ -995,11 +930,7 @@ fn execute_sync_interrupts_infinite_loop() {
 #[test]
 fn unknown_element_click_and_perform_actions_validation() {
     let (addr, _fixture) = start(Vec::new());
-    let created = request(&addr, "POST", "/session", Some("{}"));
-    let id = created["value"]["sessionId"]
-        .as_str()
-        .expect("session id")
-        .to_owned();
+    let id = create_session(&addr);
     let click = request(
         &addr,
         "POST",
@@ -1039,10 +970,7 @@ fn bidi_session_roundtrip() {
         .to_owned();
     assert!(url.ends_with(&id), "{url} must name the session");
 
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("runtime");
+    let runtime = bidi_runtime();
     runtime.block_on(async {
         let (mut socket, _response) = tokio_tungstenite::connect_async(&url)
             .await
@@ -1102,10 +1030,7 @@ fn bidi_sessionless_commands_are_static_or_rejected() {
     let (addr, _fixture) = start(Vec::new());
     let ready = request(&addr, "GET", "/status", None);
     assert_eq!(ready["value"]["ready"], json!(true), "{ready}");
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("runtime");
+    let runtime = bidi_runtime();
     runtime.block_on(async {
         let (mut socket, _response) =
             tokio_tungstenite::connect_async(format!("ws://{addr}/session"))
@@ -2006,13 +1931,6 @@ impl Bidi {
     }
 }
 
-fn bidi_runtime() -> tokio::runtime::Runtime {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("runtime")
-}
-
 // https://w3c.github.io/webdriver-bidi/#type-script-RealmType — an extension service worker is a service-worker realm, and script.evaluate reaches the worker global
 #[test]
 fn bidi_lists_and_evaluates_in_an_extension_service_worker_realm() {
@@ -2908,10 +2826,7 @@ fn bidi_viewport_scale_roundtrip() {
         .expect("webSocketUrl capability")
         .to_owned();
 
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("runtime");
+    let runtime = bidi_runtime();
     runtime.block_on(async {
         let (mut socket, _response) = tokio_tungstenite::connect_async(&url)
             .await
@@ -3001,11 +2916,7 @@ fn bidi_viewport_scale_roundtrip() {
 #[test]
 fn take_screenshot_returns_png_bytes() {
     let (addr, _fixture) = start(Vec::new());
-    let created = request(&addr, "POST", "/session", Some("{}"));
-    let id = created["value"]["sessionId"]
-        .as_str()
-        .expect("session id")
-        .to_owned();
+    let id = create_session(&addr);
     let response = send(&addr, "GET", &format!("/session/{id}/screenshot"), None);
     assert_eq!(response.status, 200, "take screenshot status");
     assert_eq!(
@@ -3017,41 +2928,11 @@ fn take_screenshot_returns_png_bytes() {
     let encoded = shot["value"].as_str().expect("base64 screenshot string");
     let png = base64_decode(encoded);
     assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n", "not a PNG");
-    let width = u32::from_be_bytes(png[16..20].try_into().expect("width"));
-    let height = u32::from_be_bytes(png[20..24].try_into().expect("height"));
-    assert_eq!((width, height), (800, 600), "unexpected viewport capture");
-}
-
-fn png_dimensions(png: &[u8]) -> (u32, u32) {
-    assert!(png.len() >= 24, "a truncated PNG");
-    (
-        u32::from_be_bytes(png[16..20].try_into().expect("four bytes")),
-        u32::from_be_bytes(png[20..24].try_into().expect("four bytes")),
-    )
-}
-
-fn base64_decode(input: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(input.len() * 3 / 4);
-    let mut buf = 0u32;
-    let mut bits = 0u8;
-    for byte in input.bytes() {
-        let val = match byte {
-            b'A'..=b'Z' => byte - b'A',
-            b'a'..=b'z' => byte - b'a' + 26,
-            b'0'..=b'9' => byte - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            b'=' | b'\n' | b'\r' | b' ' => continue,
-            other => panic!("invalid base64 byte: {other}"),
-        };
-        buf = (buf << 6) | u32::from(val);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push(((buf >> bits) & 0xff) as u8);
-        }
-    }
-    out
+    assert_eq!(
+        png_dimensions(&png),
+        (800, 600),
+        "unexpected viewport capture"
+    );
 }
 
 #[test]
@@ -3076,11 +2957,7 @@ fn renderer_death_fails_a_pending_navigation_and_the_session_recovers() {
     );
     let daemon = fixture.children()[0].id();
 
-    let created = request(&addr, "POST", "/session", Some("{}"));
-    let id = created["value"]["sessionId"]
-        .as_str()
-        .expect("session id")
-        .to_owned();
+    let id = create_session(&addr);
     let body = json!({"url": url}).to_string();
     let navigate_addr = addr.clone();
     let navigate_id = id.clone();
@@ -3161,19 +3038,9 @@ fn element_click_activates_user() {
         </script>";
     let server = TestServer::start(vec![("/page", ok("text/html", html.as_bytes()))], None);
     let (addr, _fixture) = start(Vec::new());
-    let created = request(&addr, "POST", "/session", Some("{}"));
-    let id = created["value"]["sessionId"]
-        .as_str()
-        .expect("session id")
-        .to_owned();
+    let id = create_session(&addr);
     let url = format!("http://{}/page", server.address());
-    let nav = request(
-        &addr,
-        "POST",
-        &format!("/session/{id}/url"),
-        Some(&json!({"url": url}).to_string()),
-    );
-    assert_eq!(nav["value"], Value::Null, "{nav}");
+    navigate(&addr, &id, &url);
     let found = request(
         &addr,
         "POST",
@@ -3211,19 +3078,9 @@ fn send_keys_preserves_focus_keycode_and_fractional_pointer_move() {
         </script>";
     let server = TestServer::start(vec![("/page", ok("text/html", html.as_bytes()))], None);
     let (addr, _fixture) = start(Vec::new());
-    let created = request(&addr, "POST", "/session", Some("{}"));
-    let id = created["value"]["sessionId"]
-        .as_str()
-        .expect("session id")
-        .to_owned();
+    let id = create_session(&addr);
     let url = format!("http://{}/page", server.address());
-    let nav = request(
-        &addr,
-        "POST",
-        &format!("/session/{id}/url"),
-        Some(&json!({"url": url}).to_string()),
-    );
-    assert_eq!(nav["value"], Value::Null, "{nav}");
+    navigate(&addr, &id, &url);
     let body = request(
         &addr,
         "POST",
@@ -3284,19 +3141,9 @@ fn xpath_locator_and_dom_xpath_api() {
         <ul id=list><li class=item>alpha</li><li class=item>beta</li></ul>";
     let server = TestServer::start(vec![("/page", ok("text/html", html.as_bytes()))], None);
     let (addr, _fixture) = start(Vec::new());
-    let created = request(&addr, "POST", "/session", Some("{}"));
-    let id = created["value"]["sessionId"]
-        .as_str()
-        .expect("session id")
-        .to_owned();
+    let id = create_session(&addr);
     let url = format!("http://{}/page", server.address());
-    let nav = request(
-        &addr,
-        "POST",
-        &format!("/session/{id}/url"),
-        Some(&json!({"url": url}).to_string()),
-    );
-    assert_eq!(nav["value"], Value::Null, "{nav}");
+    navigate(&addr, &id, &url);
 
     let found_all = request(
         &addr,
@@ -3391,11 +3238,7 @@ fn classic_session_uses_isolated_user_context_without_touching_cdp_default_conte
         )
         .expect("cdp setCookie");
 
-    let created = request(&addr, "POST", "/session", Some("{}"));
-    let sid = created["value"]["sessionId"]
-        .as_str()
-        .expect("session id")
-        .to_owned();
+    let sid = create_session(&addr);
     let handles = request(
         &addr,
         "GET",
@@ -3407,12 +3250,7 @@ fn classic_session_uses_isolated_user_context_without_touching_cdp_default_conte
         Some(1),
         "classic session must only see its own isolated tab: {handles}"
     );
-    let _ = request(
-        &addr,
-        "POST",
-        &format!("/session/{sid}/url"),
-        Some(&json!({"url": url}).to_string()),
-    );
+    navigate(&addr, &sid, &url);
     let wd_cookies = request(&addr, "GET", &format!("/session/{sid}/cookie"), None);
     assert_eq!(
         wd_cookies["value"],
@@ -3457,12 +3295,9 @@ fn bidi_web_extension_installs_a_base64_archive_and_uninstalls_it() {
         .as_str()
         .expect("webSocketUrl capability")
         .to_owned();
-    let archive = BASE64_STANDARD.encode(extension_archive());
+    let archive = BASE64_STANDARD.encode(archive_extension());
 
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("runtime");
+    let runtime = bidi_runtime();
     runtime.block_on(async {
         let (mut socket, _response) = tokio_tungstenite::connect_async(&url)
             .await
@@ -3559,10 +3394,7 @@ fn bidi_web_extension_reads_a_path_and_rejects_bad_base64() {
         .expect("webSocketUrl capability")
         .to_owned();
 
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("runtime");
+    let runtime = bidi_runtime();
     runtime.block_on(async {
         let (mut socket, _response) = tokio_tungstenite::connect_async(&url)
             .await
@@ -3607,15 +3439,4 @@ fn bidi_web_extension_reads_a_path_and_rejects_bad_base64() {
         .await;
         assert_eq!(removed["type"], json!("success"), "{removed}");
     });
-}
-
-fn extension_archive() -> Vec<u8> {
-    let key = BASE64_STANDARD.encode(b"a development public key in DER");
-    let manifest = format!(
-        r#"{{"manifest_version": 3, "name": "Archive Extension", "version": "1.0", "key": "{key}"}}"#
-    );
-    crate::fixture::extension_archive(&[
-        ("manifest.json", manifest.as_bytes()),
-        ("page.html", b"<!doctype html><title>Archive page</title>"),
-    ])
 }

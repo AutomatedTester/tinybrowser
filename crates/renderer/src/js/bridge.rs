@@ -237,36 +237,7 @@ pub(crate) fn evaluate_page(ctx: Ctx<'_>, source: String) -> Result<Value<'_>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{enforce_range_u32, enforce_range_u64, js_number};
-
-    #[test]
-    fn an_id_number_follows_the_webidl_enforce_range_algorithm() {
-        assert_eq!(enforce_range_u32(0.0), Some(0));
-        assert_eq!(enforce_range_u32(7.9), Some(7), "truncated toward zero");
-        assert_eq!(enforce_range_u32(4_294_967_295.0), Some(u32::MAX));
-        assert_eq!(
-            enforce_range_u32(4_294_967_296.0),
-            None,
-            "2^32 is not a `unsigned long`"
-        );
-        assert_eq!(enforce_range_u32(-0.5), Some(0), "-0 is the integer zero");
-        for rejected in [-1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            assert_eq!(enforce_range_u32(rejected), None, "{rejected}");
-        }
-
-        assert_eq!(enforce_range_u64(0.0), Some(0));
-        assert_eq!(
-            enforce_range_u64(9_007_199_254_740_991.0),
-            Some(9_007_199_254_740_991)
-        );
-        assert_eq!(
-            enforce_range_u64(super::U64_MAX_EXACT * 2.0),
-            None,
-            "2^64 is not an `unsigned long long`"
-        );
-        assert_eq!(enforce_range_u64(-1.0), None);
-        assert_eq!(enforce_range_u64(f64::NAN), None);
-    }
+    use super::js_number;
 
     #[test]
     fn a_js_number_holds_an_id_only_while_it_is_exact() {

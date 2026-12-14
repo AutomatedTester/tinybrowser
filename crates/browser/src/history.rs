@@ -83,11 +83,6 @@ impl HistoryEntry {
     pub fn local_html(&self) -> Option<&str> {
         self.local_html.as_deref()
     }
-
-    #[must_use]
-    pub fn is_local(&self) -> bool {
-        self.local_html.is_some()
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -868,13 +868,97 @@ mod tests {
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#resetBCName
     #[test]
-    fn a_cross_origin_commit_clears_a_top_level_name() {
-        let mut tree = tree();
-        tree.set_name(FrameId::MAIN, "shared".to_owned());
-        assert!(!tree.reset_name_on_cross_origin_navigation(FrameId::MAIN, true));
-        assert_eq!(tree.name(FrameId::MAIN), "shared");
-        assert!(tree.reset_name_on_cross_origin_navigation(FrameId::MAIN, false));
-        assert_eq!(tree.name(FrameId::MAIN), "");
+    fn a_cross_origin_navigation_resets_names_by_frame_kind() {
+        type Case = (
+            &'static str,
+            u64,
+            Option<&'static str>,
+            bool,
+            bool,
+            Option<&'static str>,
+            bool,
+        );
+        let cases: &[Case] = &[
+            (
+                "same origin keeps a top-level name",
+                1,
+                Some("shared"),
+                true,
+                false,
+                Some("shared"),
+                false,
+            ),
+            (
+                "cross origin clears a top-level name",
+                1,
+                Some("shared"),
+                false,
+                true,
+                None,
+                false,
+            ),
+            (
+                "a child navigable keeps its name",
+                2,
+                Some("frame"),
+                false,
+                false,
+                Some("frame"),
+                false,
+            ),
+            (
+                "the main frame name stays for a tab",
+                1,
+                Some("tab"),
+                false,
+                false,
+                Some("tab"),
+                true,
+            ),
+            (
+                "the main frame name clears when the tab does not keep it",
+                1,
+                Some("tab"),
+                false,
+                true,
+                None,
+                false,
+            ),
+            (
+                "an absent name reports no change",
+                1,
+                None,
+                false,
+                false,
+                None,
+                false,
+            ),
+            (
+                "an empty name reports no change",
+                1,
+                Some(""),
+                false,
+                false,
+                Some(""),
+                false,
+            ),
+        ];
+        for &(label, frame, name, same_origin, expected_change, expected_name, tab_keeps) in cases {
+            let mut tree = tree();
+            let frame = FrameId::new(frame);
+            if let Some(name) = name {
+                tree.set_name(frame, name.to_owned());
+            }
+            if tab_keeps {
+                tree.set_main_auxiliary_with_opener(true);
+            }
+            assert_eq!(
+                tree.reset_name_on_cross_origin_navigation(frame, same_origin),
+                expected_change,
+                "{label}"
+            );
+            assert_eq!(tree.name(frame), expected_name.unwrap_or(""), "{label}");
+        }
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#resetBCName
@@ -897,35 +981,6 @@ mod tests {
         tree.remove(FrameId::new(2));
         assert!(tree.reset_name_on_cross_origin_navigation(orphan, false));
         assert_eq!(tree.name(orphan), "");
-    }
-
-    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#resetBCName
-    #[test]
-    fn a_child_navigable_keeps_its_name_across_origins() {
-        let mut tree = tree();
-        tree.set_name(FrameId::new(2), "frame".to_owned());
-        assert!(!tree.reset_name_on_cross_origin_navigation(FrameId::new(2), false));
-        assert_eq!(tree.name(FrameId::new(2)), "frame");
-    }
-
-    #[test]
-    fn the_main_frame_name_clears_unless_the_tab_keeps_it() {
-        let mut tree = tree();
-        tree.set_name(FrameId::new(1), "tab".to_owned());
-        tree.set_main_auxiliary_with_opener(true);
-        assert!(!tree.reset_name_on_cross_origin_navigation(FrameId::new(1), false));
-        assert_eq!(tree.name(FrameId::new(1)), "tab");
-        tree.set_main_auxiliary_with_opener(false);
-        assert!(tree.reset_name_on_cross_origin_navigation(FrameId::new(1), false));
-        assert_eq!(tree.name(FrameId::new(1)), "");
-    }
-
-    #[test]
-    fn clearing_an_absent_name_reports_no_change() {
-        let mut tree = tree();
-        assert!(!tree.reset_name_on_cross_origin_navigation(FrameId::new(1), false));
-        tree.set_name(FrameId::new(1), String::new());
-        assert!(!tree.reset_name_on_cross_origin_navigation(FrameId::new(1), false));
     }
 
     // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-csp-is-bypassed

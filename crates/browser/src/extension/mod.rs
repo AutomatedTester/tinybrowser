@@ -18,8 +18,7 @@ mod test;
 mod windows;
 
 pub use action::{
-    ExtensionActionChange, ExtensionActionClick, ExtensionActionResult, ExtensionActionView,
-    ExtensionTriggerError,
+    ExtensionActionClick, ExtensionActionResult, ExtensionActionView, ExtensionTriggerError,
 };
 pub(crate) use api::validate_world_id;
 pub use api::{PermissionRequest, PermissionRequestHandler};

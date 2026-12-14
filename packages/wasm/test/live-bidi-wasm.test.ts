@@ -5,7 +5,7 @@ import type { ChildProcess } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, statSync } from "node:fs";
 import { createServer } from "node:http";
 import type { Server } from "node:http";
-import { createServer as createTcpServer, Socket } from "node:net";
+import { createServer as createTcpServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Readable } from "node:stream";
@@ -14,8 +14,11 @@ import { fileURLToPath } from "node:url";
 import type { TinyBrowserPromise } from "../dist/promise/index.js";
 import { serveWebDriver } from "../dist/promise/index.js";
 import type { WebDriverServerHandle } from "../dist/promise/index.js";
-import { launchLiveBrowser } from "./live-harness.js";
-import { waitUntil } from "./test-support.js";
+import {
+  browseEnvironment,
+  launchLiveBrowser,
+  waitForListening,
+} from "./live-harness.js";
 
 const WASM_DIRECTORY = fileURLToPath(new URL("../dist/wasm/", import.meta.url));
 const FONT_PATH = fileURLToPath(
@@ -110,24 +113,6 @@ function startServer(): Promise<TestServer> {
   });
 }
 
-function tcpReachable(host: string, port: number): Promise<boolean> {
-  return new Promise((resolve) => {
-    const socket = new Socket();
-    let settled = false;
-    const finish = (reached: boolean): void => {
-      if (settled) return;
-      settled = true;
-      socket.destroy();
-      resolve(reached);
-    };
-    socket.setTimeout(2_000);
-    socket.once("connect", () => finish(true));
-    socket.once("timeout", () => finish(false));
-    socket.once("error", () => finish(false));
-    socket.connect(port, host);
-  });
-}
-
 function freePort(): Promise<number> {
   return new Promise((resolve, reject) => {
     const server = createTcpServer();
@@ -143,34 +128,6 @@ function freePort(): Promise<number> {
       server.close(() => resolve(port));
     });
   });
-}
-
-async function waitForListening(port: number, timeoutMs: number): Promise<void> {
-  await waitUntil(`the browse relay to listen on ${port}`, timeoutMs, async () =>
-    (await tcpReachable("127.0.0.1", port)) ? true : undefined,
-  );
-}
-
-function browseEnvironment(home: string, port: number): Record<string, string> {
-  const env: Record<string, string> = {};
-  for (const [name, value] of Object.entries(process.env)) {
-    if (value !== undefined) env[name] = value;
-  }
-  return {
-    ...env,
-    HOME: home,
-    XDG_DATA_HOME: join(home, "data"),
-    XDG_CONFIG_HOME: join(home, "config"),
-    XDG_STATE_HOME: join(home, "state"),
-    XDG_CACHE_HOME: join(home, "cache"),
-    XDG_RUNTIME_DIR: join(home, "run"),
-    OPENCODE_BROWSER_HOME: join(home, "browse"),
-    OPENCODE_BROWSER_PORT: String(port),
-    OPENCODE_BROWSER_AUTOSTART: "0",
-    OPENCODE_BROWSER_AUTO_UPDATE: "off",
-    OPENCODE_BROWSER_UPDATE_CHECK: "0",
-    OPENCODE_BROWSER_FILE_ROOTS: join(home, "files"),
-  };
 }
 
 async function readStream(stream: Readable): Promise<string> {

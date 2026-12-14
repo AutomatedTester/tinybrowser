@@ -1,12 +1,11 @@
 import { For } from "solid-js"
 import { LABS, type LabId } from "../labs"
+import { ariaBool } from "../ui"
 
 interface LabSwitchProps {
   active: LabId
   onSelect: (id: LabId) => void
 }
-
-const ariaBool = (value: boolean): "true" | "false" => (value ? "true" : "false")
 
 export function LabSwitch(props: LabSwitchProps) {
   return (

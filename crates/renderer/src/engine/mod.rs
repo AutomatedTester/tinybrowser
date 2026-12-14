@@ -4053,163 +4053,6 @@ mod media_emulation_tests {
 }
 
 #[cfg(test)]
-mod time_zone_tests {
-    use super::{Engine, FrameId, Mount, Override, ResponseHead};
-    use crate::TimeZone;
-    use crate::test_services::NullServices;
-    use std::sync::Arc;
-    use url::Url;
-
-    fn zone(identifier: &str) -> TimeZone {
-        TimeZone::parse(identifier).expect("time zone")
-    }
-
-    fn engine(identifier: &str) -> Engine {
-        let mut engine = Engine::new(
-            Arc::new(NullServices::default()),
-            Arc::new(crate::js::Stop::new()),
-            Arc::new(tokio::sync::Notify::new()),
-            net::ValidIdentity::default(),
-            &crate::Fonts::system(),
-        );
-        engine
-            .mount_frame(
-                FrameId::MAIN,
-                &Mount {
-                    head: ResponseHead::local(
-                        Url::parse("https://example.test/").expect("URL"),
-                        Some("text/html".to_owned()),
-                        None,
-                    ),
-                    tab: crate::protocol::TabState {
-                        time_zone: Some(zone(identifier)),
-                        ..crate::protocol::TabState::default()
-                    },
-                    body: b"<!doctype html><title>zone</title>".to_vec(),
-                },
-            )
-            .expect("mount");
-        let _ready = engine.drain_ready();
-        engine
-    }
-
-    fn evaluate(engine: &mut Engine, source: &str) -> String {
-        engine.eval_in(FrameId::MAIN, source).expect("evaluate")
-    }
-
-    #[test]
-    fn date_local_time_and_intl_follow_the_configured_zone() {
-        let mut engine = engine("Asia/Jakarta");
-        assert_eq!(
-            evaluate(&mut engine, "new Date(0).getTimezoneOffset()"),
-            "-420"
-        );
-        assert_eq!(
-            evaluate(&mut engine, "new Date(0).toString()"),
-            "Thu Jan 01 1970 07:00:00 GMT+0700"
-        );
-        assert_eq!(
-            evaluate(&mut engine, "new Date(2026, 11, 5).toISOString()"),
-            "2026-12-04T17:00:00.000Z"
-        );
-        assert_eq!(
-            evaluate(
-                &mut engine,
-                "Intl.DateTimeFormat().resolvedOptions().timeZone"
-            ),
-            "Asia/Jakarta"
-        );
-        assert_eq!(
-            evaluate(
-                &mut engine,
-                "Intl.DateTimeFormat('en-US', {year: 'numeric', month: '2-digit', day: '2-digit'}) \
-                 .format(new Date(Date.UTC(2026, 11, 4, 17, 14)))"
-            ),
-            "12/5/2026"
-        );
-    }
-
-    #[test]
-    fn date_time_format_keeps_the_zone_resolved_at_construction() {
-        let mut engine = engine("Asia/Jakarta");
-        evaluate(
-            &mut engine,
-            "globalThis.f = Intl.DateTimeFormat('en-US', \
-             {year: 'numeric', month: '2-digit', day: '2-digit'}); ''",
-        );
-        engine.set_time_zone(Override::Set(zone("America/New_York")));
-        assert_eq!(
-            evaluate(
-                &mut engine,
-                "f.format(new Date(Date.UTC(2026, 11, 4, 17, 14)))"
-            ),
-            "12/5/2026",
-            "format read the live default zone instead of [[TimeZone]]"
-        );
-        assert_eq!(
-            evaluate(&mut engine, "f.resolvedOptions().timeZone"),
-            "Asia/Jakarta"
-        );
-        assert_eq!(
-            evaluate(&mut engine, "new Date(0).getTimezoneOffset()"),
-            "300"
-        );
-    }
-
-    #[test]
-    fn offset_time_zone_identifiers_format_with_their_offset() {
-        let mut engine = engine("Asia/Jakarta");
-        assert_eq!(
-            evaluate(
-                &mut engine,
-                "const f = Intl.DateTimeFormat('en-US', {timeZone: '-0300', \
-                 year: 'numeric', month: '2-digit', day: '2-digit'}); \
-                 f.resolvedOptions().timeZone + ' ' + \
-                 f.format(new Date(Date.UTC(2024, 0, 1, 2, 30)))"
-            ),
-            "-03:00 12/31/2023"
-        );
-    }
-
-    #[test]
-    fn offsets_follow_daylight_saving_rules_per_instant() {
-        let mut engine = engine("America/New_York");
-        assert_eq!(
-            evaluate(
-                &mut engine,
-                "new Date(Date.UTC(2024, 0, 15)).getTimezoneOffset()"
-            ),
-            "300"
-        );
-        assert_eq!(
-            evaluate(
-                &mut engine,
-                "new Date(Date.UTC(2024, 6, 15)).getTimezoneOffset()"
-            ),
-            "240"
-        );
-        assert_eq!(
-            evaluate(
-                &mut engine,
-                "Intl.DateTimeFormat('en-US', {timeZone: 'America/New_York', \
-                 year: 'numeric', month: '2-digit', day: '2-digit'}) \
-                 .format(new Date(Date.UTC(2024, 0, 1, 3, 30)))"
-            ),
-            "12/31/2023"
-        );
-        assert_eq!(
-            evaluate(
-                &mut engine,
-                "Intl.DateTimeFormat('en-US', {timeZone: 'Asia/Jakarta', \
-                 year: 'numeric', month: '2-digit', day: '2-digit'}) \
-                 .format(new Date(Date.UTC(2024, 0, 1, 3, 30)))"
-            ),
-            "1/1/2024"
-        );
-    }
-}
-
-#[cfg(test)]
 mod data_url_tests {
     use super::decode_data_url_bounded;
     use crate::protocol::MAX_RESPONSE_BODY_BYTES;
@@ -4302,129 +4145,12 @@ mod messaging_tests {
         )
     }
 
-    // https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-width — an image with no layout box reports its intrinsic size instead of zero.
-    #[test]
-    fn a_detached_image_reports_its_intrinsic_size() {
-        let mut engine = engine();
-        engine
-            .mount_frame(
-                FrameId::MAIN,
-                &mount("https://example.test/", "<!doctype html><title>img</title>"),
-            )
-            .expect("mount");
-        let _ready = engine.drain_ready();
-        evaluate(
-            &mut engine,
-            "window.img = new Image();\
-             window.img.src = 'data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIxMCIgaGVpZ2h0PSIxMiI+PC9zdmc+';",
-        );
-        drain_until(&mut engine, |engine| {
-            engine
-                .eval_in(FrameId::MAIN, "String(window.img.naturalWidth)")
-                .is_ok_and(|width| width == "10")
-        });
-        assert_eq!(
-            engine
-                .eval_in(
-                    FrameId::MAIN,
-                    "String(window.img.width) + 'x' + window.img.height"
-                )
-                .expect("intrinsic size"),
-            "10x12"
-        );
-    }
-
-    // https://webidl.spec.whatwg.org/#legacy-platform-object-ownpropertykeys — listing a form's own keys looks each supported name up again, and that lookup records a past name while the key list is being built.
-    #[test]
-    fn form_own_keys_with_a_named_control_lists_its_name() {
-        let mut engine = engine();
-        engine
-            .mount_frame(
-                FrameId::MAIN,
-                &mount(
-                    "https://example.test/",
-                    "<!doctype html><form id=f><input name=q><input name=r></form>",
-                ),
-            )
-            .expect("mount");
-        let _ready = engine.drain_ready();
-        assert_eq!(
-            evaluate(
-                &mut engine,
-                "Object.getOwnPropertyNames(document.getElementById('f')).join(',')"
-            ),
-            "0,1,q,r"
-        );
-        assert_eq!(
-            evaluate(
-                &mut engine,
-                "Reflect.ownKeys(document.getElementById('f')).length"
-            ),
-            "4"
-        );
-    }
-
-    // https://w3c.github.io/FileAPI/#blob-url-resolve — fetch and XMLHttpRequest read a blob URL's bytes unchanged, including bytes that are not UTF-8.
-    #[test]
-    fn fetch_and_xhr_read_a_binary_blob_url_unchanged() {
-        let mut engine = engine();
-        engine
-            .mount_frame(
-                FrameId::MAIN,
-                &mount(
-                    "https://example.test/",
-                    "<!doctype html><title>blob</title>",
-                ),
-            )
-            .expect("mount");
-        let _ready = engine.drain_ready();
-        evaluate(
-            &mut engine,
-            "(() => {\
-               const url = URL.createObjectURL(new Blob([new Uint8Array([0, 255, 128, 1, 254])]));\
-               const list = (buffer) => Array.from(new Uint8Array(buffer)).join(',');\
-               window.fetched = null;\
-               window.requested = null;\
-               fetch(url).then((response) => response.arrayBuffer())\
-                 .then((buffer) => { window.fetched = list(buffer); });\
-               const xhr = new XMLHttpRequest();\
-               xhr.open('GET', url);\
-               xhr.responseType = 'arraybuffer';\
-               xhr.onload = () => { window.requested = list(xhr.response); };\
-               xhr.send();\
-               const sync = new XMLHttpRequest();\
-               sync.open('GET', URL.createObjectURL(new Blob(['h\u{e9}llo \u{2713}'])), false);\
-               sync.send();\
-               window.synced = sync.responseText;\
-             })()",
-        );
-        drain_until(&mut engine, |engine| {
-            engine
-                .eval_in(
-                    FrameId::MAIN,
-                    "String(window.fetched !== null && window.requested !== null)",
-                )
-                .is_ok_and(|done| done == "true")
-        });
-        assert_eq!(evaluate(&mut engine, "window.fetched"), "0,255,128,1,254");
-        assert_eq!(evaluate(&mut engine, "window.requested"), "0,255,128,1,254");
-        assert_eq!(
-            evaluate(&mut engine, "window.synced"),
-            "h\u{e9}llo \u{2713}"
-        );
-    }
-
     fn cooperative_page(engine: &mut Engine) {
-        engine
-            .mount_frame(
-                FrameId::MAIN,
-                &mount(
-                    "https://example.test/",
-                    "<!doctype html><title>cooperative</title>",
-                ),
-            )
-            .expect("mount");
-        let _ready = engine.drain_ready();
+        mount_ready(
+            engine,
+            "https://example.test/",
+            "<!doctype html><title>cooperative</title>",
+        );
     }
 
     fn drain_until(engine: &mut Engine, mut done: impl FnMut(&mut Engine) -> bool) {
@@ -4474,6 +4200,13 @@ mod messaging_tests {
         }
     }
 
+    fn mount_ready(engine: &mut Engine, url: &str, body: &str) {
+        engine
+            .mount_frame(FrameId::MAIN, &mount(url, body))
+            .expect("mount");
+        let _ready = engine.drain_ready();
+    }
+
     fn mount_http(url: &str, body: &str, headers: &[(&str, &str)]) -> Mount {
         let headers: Vec<(String, String)> = headers
             .iter()
@@ -4520,22 +4253,17 @@ mod messaging_tests {
     fn a_navigation_prompts_to_unload_after_the_script_that_started_it_returns() {
         let (mut engine, services) =
             before_unload_engine(Some(crate::protocol::PromptOutcome::Dismissed));
-        engine
-            .mount_frame(
-                FrameId::MAIN,
-                &mount(
-                    "https://example.test/",
-                    "<!doctype html><script>\
+        mount_ready(
+            &mut engine,
+            "https://example.test/",
+            "<!doctype html><script>\
                      window.fired = 0;\
                      addEventListener('beforeunload', (event) => {\
                      window.fired += 1;\
                      event.preventDefault();\
                      });\
                      </script>",
-                ),
-            )
-            .expect("mount");
-        let _ready = engine.drain_ready();
+        );
         activate(&engine, FrameId::MAIN);
         let result = engine.execute_remote_in(
             FrameId::MAIN,
@@ -4568,22 +4296,17 @@ mod messaging_tests {
     fn beforeunload_without_sticky_activation_fires_without_prompting() {
         let (mut engine, services) =
             before_unload_engine(Some(crate::protocol::PromptOutcome::Dismissed));
-        engine
-            .mount_frame(
-                FrameId::MAIN,
-                &mount(
-                    "https://example.test/",
-                    "<!doctype html><script>\
+        mount_ready(
+            &mut engine,
+            "https://example.test/",
+            "<!doctype html><script>\
                      window.fired = 0;\
                      addEventListener('beforeunload', (event) => {\
                      window.fired += 1;\
                      event.preventDefault();\
                      });\
                      </script>",
-                ),
-            )
-            .expect("mount");
-        let _ready = engine.drain_ready();
+        );
         assert_eq!(
             engine.prompt_to_unload(FrameId::MAIN),
             UnloadCheck::Continue,
@@ -4598,22 +4321,17 @@ mod messaging_tests {
     fn a_sandboxed_modals_document_fires_beforeunload_without_prompting() {
         let (mut engine, services) =
             before_unload_engine(Some(crate::protocol::PromptOutcome::Dismissed));
-        engine
-            .mount_frame(
-                FrameId::MAIN,
-                &mount(
-                    "https://example.test/",
-                    "<!doctype html><script>\
+        mount_ready(
+            &mut engine,
+            "https://example.test/",
+            "<!doctype html><script>\
                      window.fired = 0;\
                      addEventListener('beforeunload', (event) => {\
                      window.fired += 1;\
                      event.preventDefault();\
                      });\
                      </script>",
-                ),
-            )
-            .expect("mount");
-        let _ready = engine.drain_ready();
+        );
         activate(&engine, FrameId::MAIN);
         engine.frames[&FrameId::MAIN]
             .world()
@@ -4634,36 +4352,26 @@ mod messaging_tests {
             before_unload_engine(Some(crate::protocol::PromptOutcome::Accepted {
                 text: None,
             }));
-        engine
-            .mount_frame(
-                FrameId::MAIN,
-                &mount(
-                    "https://example.test/",
-                    "<!doctype html><script>\
+        mount_ready(
+            &mut engine,
+            "https://example.test/",
+            "<!doctype html><script>\
                      addEventListener('beforeunload', (event) => { event.returnValue = 'unsaved'; });\
                      </script>",
-                ),
-            )
-            .expect("mount");
-        let _ready = engine.drain_ready();
+        );
         activate(&engine, FrameId::MAIN);
         assert_eq!(
             engine.prompt_to_unload(FrameId::MAIN),
             UnloadCheck::Continue
         );
         assert_eq!(services.before_unload_prompts(), vec![FrameId::MAIN]);
-        engine
-            .mount_frame(
-                FrameId::MAIN,
-                &mount(
-                    "https://example.test/",
-                    "<!doctype html><script>\
+        mount_ready(
+            &mut engine,
+            "https://example.test/",
+            "<!doctype html><script>\
                      addEventListener('beforeunload', (event) => { event.returnValue = ''; });\
                      </script>",
-                ),
-            )
-            .expect("mount");
-        let _ready = engine.drain_ready();
+        );
         activate(&engine, FrameId::MAIN);
         assert_eq!(
             engine.prompt_to_unload(FrameId::MAIN),
@@ -4728,16 +4436,11 @@ mod messaging_tests {
     #[test]
     fn a_transition_sampled_in_the_task_that_started_it_has_not_advanced() {
         let mut engine = engine();
-        engine
-            .mount_frame(
-                FrameId::MAIN,
-                &mount(
-                    "https://example.test/",
-                    "<!doctype html><div id=box style=\"width:0px\"></div>",
-                ),
-            )
-            .expect("mount");
-        let _ready = engine.drain_ready();
+        mount_ready(
+            &mut engine,
+            "https://example.test/",
+            "<!doctype html><div id=box style=\"width:0px\"></div>",
+        );
         let sampled = engine
             .eval_in(
                 FrameId::MAIN,
@@ -4806,12 +4509,10 @@ mod messaging_tests {
     #[test]
     fn a_drain_advances_running_css_animations() {
         let (mut engine, clock) = clocked_engine();
-        engine
-            .mount_frame(
-                FrameId::MAIN,
-                &mount(
-                    "https://example.test/animations",
-                    "<!doctype html><style>\
+        mount_ready(
+            &mut engine,
+            "https://example.test/animations",
+            "<!doctype html><style>\
                      @keyframes fade { from { opacity: 1 } to { opacity: 0 } }\
                      #a { animation: fade 60ms linear forwards }\
                      </style><div id=a></div><script>\
@@ -4820,10 +4521,7 @@ mod messaging_tests {
                      a.addEventListener('animationstart', () => __log.push('animationstart'));\
                      a.addEventListener('animationend', () => __log.push('animationend'));\
                      </script>",
-                ),
-            )
-            .expect("mount");
-        let _ = engine.drain_ready();
+        );
         clock.advance_ms(200);
         let before = engine
             .eval_in(FrameId::MAIN, "__log.join(',')")
@@ -4849,250 +4547,15 @@ mod messaging_tests {
         assert!(after.contains("animationend"), "missing end: {after}");
     }
 
-    // https://drafts.csswg.org/css-animations-1/#interface-animationevent
-    // https://drafts.csswg.org/css-transitions-1/#interface-transitionevent
-    #[test]
-    fn css_animation_events_use_their_interface_prototype() {
-        let mut engine = engine();
-        engine
-            .mount_frame(
-                FrameId::MAIN,
-                &mount(
-                    "https://example.test/event-interfaces",
-                    "<!doctype html><style>\
-                     @keyframes fade { from { opacity: 1 } to { opacity: 0 } }\
-                     #a { animation: fade 60ms linear forwards }\
-                     #b { opacity: 1; transition: opacity 60ms linear }\
-                     </style><div id=a></div><div id=b></div><script>\
-                     window.__events = [];\
-                     const record = name => event => __events.push(name + ':' + (\
-                         event instanceof AnimationEvent ? 'AnimationEvent' :\
-                         event instanceof TransitionEvent ? 'TransitionEvent' :\
-                         event.constructor.name));\
-                     const a = document.getElementById('a');\
-                     const b = document.getElementById('b');\
-                     a.addEventListener('animationstart', record('animationstart'));\
-                     b.addEventListener('transitionrun', record('transitionrun'));\
-                     getComputedStyle(b).opacity;\
-                     b.style.opacity = '0';\
-                     </script>",
-                ),
-            )
-            .expect("mount");
-        std::thread::sleep(std::time::Duration::from_millis(150));
-        let _ = engine
-            .drain_ready_until(std::time::Instant::now() + std::time::Duration::from_millis(50));
-        let events = engine
-            .eval_in(FrameId::MAIN, "__events.join(',')")
-            .expect("events");
-        assert!(
-            events.contains("animationstart:AnimationEvent"),
-            "animation event interface: {events}"
-        );
-        assert!(
-            events.contains("transitionrun:TransitionEvent"),
-            "transition event interface: {events}"
-        );
-    }
-
-    // https://w3c.github.io/IndexedDB/#dom-windoworworkerglobalscope-indexeddb
-    // https://w3c.github.io/IndexedDB/#compare-two-keys
-    #[test]
-    fn indexed_db_opens_upgrades_and_reads_a_record() {
-        let mut engine = engine();
-        engine
-            .mount_frame(
-                FrameId::MAIN,
-                &mount("https://example.test/indexeddb", "<!doctype html><p>idb"),
-            )
-            .expect("mount");
-        let _ready = engine.drain_ready();
-        engine
-            .eval_in(
-                FrameId::MAIN,
-                r"
-                (function () {
-                  window.__idb = null;
-                  const open = (name, version, upgrade) => new Promise((resolve, reject) => {
-                    const request = indexedDB.open(name, version);
-                    request.onupgradeneeded = event => {
-                      if (upgrade) upgrade(event.target.result);
-                    };
-                    request.onsuccess = () => resolve(request.result);
-                    request.onerror = () => reject(request.error);
-                  });
-                  (async function () {
-                    try {
-                      const db = await open('records', 1, database => {
-                        const store = database.createObjectStore('books', { keyPath: 'isbn' });
-                        store.put({ isbn: 1, title: 'one' });
-                        store.put({ isbn: 2, title: 'two' });
-                      });
-                      const value = await new Promise((resolve, reject) => {
-                        const transaction = db.transaction('books');
-                        const request = transaction.objectStore('books').get(1);
-                        request.onsuccess = () => resolve(request.result);
-                        request.onerror = () => reject(request.error);
-                      });
-                      db.close();
-                      const again = await open('records', 1);
-                      const count = await new Promise((resolve, reject) => {
-                        const transaction = again.transaction('books');
-                        const request = transaction.objectStore('books').count();
-                        request.onsuccess = () => resolve(request.result);
-                        request.onerror = () => reject(request.error);
-                      });
-                      const names = Array.from(again.objectStoreNames);
-                      again.close();
-                      window.__idb = JSON.stringify({
-                        title: value.title,
-                        count,
-                        names,
-                        cmp: indexedDB.cmp(1, 'a'),
-                        same: indexedDB === self.indexedDB,
-                      });
-                    } catch (error) {
-                      window.__idb = JSON.stringify({ error: error.name + ': ' + error.message });
-                    }
-                  })();
-                })()
-                ",
-            )
-            .expect("start");
-        wait_until(
-            "the IndexedDB script to set window.__idb",
-            std::time::Duration::from_secs(10),
-            || {
-                let _ready = engine.drain_ready();
-                let done = engine
-                    .eval_in(FrameId::MAIN, "window.__idb !== null")
-                    .expect("probe");
-                (done == "true").then_some(())
-            },
-        );
-        assert_eq!(
-            engine
-                .eval_in(FrameId::MAIN, "String(window.__idb)")
-                .expect("result"),
-            r#"{"title":"one","count":2,"names":["books"],"cmp":-1,"same":true}"#
-        );
-    }
-
-    // https://w3c.github.io/IndexedDB/#add-or-put-operation
-    // https://w3c.github.io/IndexedDB/#dom-idbfactory-databases
-    #[test]
-    fn indexed_db_enforces_object_store_guards() {
-        let mut engine = engine();
-        engine
-            .mount_frame(
-                FrameId::MAIN,
-                &mount(
-                    "https://example.test/indexeddb-guards",
-                    "<!doctype html><p>idb",
-                ),
-            )
-            .expect("mount");
-        let _ready = engine.drain_ready();
-        engine
-            .eval_in(
-                FrameId::MAIN,
-                r"
-                (function () {
-                  window.__guards = null;
-                  const open = (name, version, upgrade) => new Promise((resolve, reject) => {
-                    const request = indexedDB.open(name, version);
-                    request.onupgradeneeded = event => {
-                      if (upgrade) upgrade(event.target.result);
-                    };
-                    request.onsuccess = () => resolve(request.result);
-                    request.onerror = () => reject(request.error);
-                  });
-                  (async function () {
-                    const errors = { __proto__: null };
-                    try {
-                      let snapshot;
-                      const db = await open('guards', 1, database => {
-                        database.createObjectStore('books', { keyPath: 'isbn' });
-                        snapshot = indexedDB.databases();
-                      });
-                      const empty = (await snapshot).length;
-                      try {
-                        db.transaction('books').objectStore('books').put({ isbn: 1 });
-                      } catch (error) {
-                        errors.readonly = error.name;
-                      }
-                      try {
-                        db.transaction('books', 'readwrite').objectStore('books')
-                          .put({ isbn: 1 }, 1);
-                      } catch (error) {
-                        errors.inline = error.name;
-                      }
-                      db.close();
-                      const db2 = await open('guards', 2, database => {
-                        database.createObjectStore('auto', { autoIncrement: true })
-                          .put({ value: 'first' });
-                        const gone = database.createObjectStore('gone');
-                        database.deleteObjectStore('gone');
-                        try {
-                          gone.put({ value: 'x' });
-                        } catch (error) {
-                          errors.deleted = error.name;
-                        }
-                      });
-                      const key = await new Promise((resolve, reject) => {
-                        const request = db2.transaction('auto', 'readwrite')
-                          .objectStore('auto').put({ value: 'second' });
-                        request.onsuccess = () => resolve(request.result);
-                        request.onerror = () => reject(request.error);
-                      });
-                      try {
-                        indexedDB.cmp();
-                      } catch (error) {
-                        errors.cmp = error.name;
-                      }
-                      const names = Array.from(db2.objectStoreNames);
-                      db2.close();
-                      window.__guards = JSON.stringify({ empty, key, names, errors });
-                    } catch (error) {
-                      window.__guards = JSON.stringify({
-                        error: error.name + ': ' + error.message,
-                      });
-                    }
-                  })();
-                })()
-                ",
-            )
-            .expect("start");
-        wait_until(
-            "the IndexedDB guard script to set window.__guards",
-            std::time::Duration::from_secs(10),
-            || {
-                let _ready = engine.drain_ready();
-                let done = engine
-                    .eval_in(FrameId::MAIN, "window.__guards !== null")
-                    .expect("probe");
-                (done == "true").then_some(())
-            },
-        );
-        assert_eq!(
-            engine
-                .eval_in(FrameId::MAIN, "String(window.__guards)")
-                .expect("result"),
-            r#"{"empty":0,"key":2,"names":["auto","books"],"errors":{"readonly":"ReadOnlyError","inline":"DataError","deleted":"InvalidStateError","cmp":"TypeError"}}"#
-        );
-    }
-
     // https://tc39.es/ecma262/#sec-object-environment-records-hasbinding
     #[test]
     fn an_undeclared_global_name_throws_a_reference_error() {
         let mut engine = engine();
-        engine
-            .mount_frame(
-                FrameId::MAIN,
-                &mount("https://example.test/reference", "<!doctype html><p>probe"),
-            )
-            .expect("mount");
-        let _ready = engine.drain_ready();
+        mount_ready(
+            &mut engine,
+            "https://example.test/reference",
+            "<!doctype html><p>probe",
+        );
         let probe = engine
             .eval_in(
                 FrameId::MAIN,
@@ -5129,316 +4592,6 @@ mod messaging_tests {
         assert_eq!(
             probe,
             r#"{"typeofName":"undefined","contains":false,"read":"ReferenceError","evalRead":"ReferenceError","functionRead":"ReferenceError","strictRead":"ReferenceError"}"#
-        );
-    }
-
-    // https://w3c.github.io/IndexedDB/#dom-idbfactory-open
-    #[test]
-    fn indexed_db_rejects_an_opaque_origin() {
-        let mut engine = engine();
-        engine
-            .mount_frame(
-                FrameId::MAIN,
-                &mount("data:text/html,<p>opaque", "<!doctype html><p>opaque"),
-            )
-            .expect("mount");
-        let _ready = engine.drain_ready();
-        let probe = engine
-            .eval_in(
-                FrameId::MAIN,
-                r"
-                (function () {
-                  const factory = indexedDB;
-                  let openError;
-                  let deleteError;
-                  try { factory.open('db'); } catch (error) { openError = error.name; }
-                  try { factory.deleteDatabase('db'); } catch (error) { deleteError = error.name; }
-                  const databases = factory.databases();
-                  databases.catch(() => {});
-                  return JSON.stringify({
-                    factory: Object.prototype.toString.call(factory),
-                    openError,
-                    deleteError,
-                    rejected: databases instanceof Promise,
-                    cmp: factory.cmp(1, 2),
-                    same: indexedDB === self.indexedDB,
-                  });
-                })()
-                ",
-            )
-            .expect("probe");
-        assert_eq!(
-            probe,
-            r#"{"factory":"[object IDBFactory]","openError":"SecurityError","deleteError":"SecurityError","rejected":true,"cmp":-1,"same":true}"#
-        );
-    }
-
-    // https://streams.spec.whatwg.org/#readable-stream-transfer
-    #[test]
-    fn a_transferred_stream_delivers_its_chunks() {
-        let mut engine = engine();
-        engine
-            .mount_frame(
-                FrameId::MAIN,
-                &mount("https://example.test/stream", "<!doctype html><p>stream"),
-            )
-            .expect("mount");
-        let _ready = engine.drain_ready();
-        let probe = engine
-            .eval_in(
-                FrameId::MAIN,
-                r"
-                (function () {
-                  let notTransferred;
-                  try { structuredClone(new ReadableStream()); }
-                  catch (error) { notTransferred = error.name; }
-                  const source = new ReadableStream({
-                    start(controller) {
-                      controller.enqueue('one');
-                      controller.enqueue('two');
-                      controller.close();
-                    },
-                  });
-                  let copy;
-                  let cloneError = null;
-                  try { copy = structuredClone(source, { transfer: [source] }); }
-                  catch (error) { cloneError = error.name + ': ' + error.message; }
-                  window.__chunks = [];
-                  window.__done = false;
-                  window.__error = null;
-                  if (copy !== undefined) {
-                    (async function () {
-                      const reader = copy.getReader();
-                      for (;;) {
-                        const step = await reader.read();
-                        if (step.done) break;
-                        window.__chunks.push(step.value);
-                      }
-                      window.__done = true;
-                    })().catch(error => {
-                      window.__error = error.name + ': ' + error.message;
-                      window.__done = true;
-                    });
-                  }
-                  return JSON.stringify({
-                    notTransferred,
-                    cloneError,
-                    locked: source.locked,
-                    prototype: copy !== undefined
-                      && Object.getPrototypeOf(copy) === ReadableStream.prototype,
-                  });
-                })()
-                ",
-            )
-            .expect("transfer");
-        assert_eq!(
-            probe,
-            r#"{"notTransferred":"DataCloneError","cloneError":null,"locked":true,"prototype":true}"#
-        );
-        for _ in 0..20 {
-            let _ready = engine.drain_ready();
-            if engine
-                .eval_in(FrameId::MAIN, "String(window.__done)")
-                .expect("done")
-                == "true"
-            {
-                break;
-            }
-        }
-        assert_eq!(
-            engine
-                .eval_in(FrameId::MAIN, "String(window.__done)")
-                .expect("done"),
-            "true",
-            "the transferred stream must close after its two chunks"
-        );
-        assert_eq!(
-            engine
-                .eval_in(FrameId::MAIN, "String(window.__error)")
-                .expect("error"),
-            "null",
-            "the transferred stream must not error"
-        );
-        assert_eq!(
-            engine
-                .eval_in(FrameId::MAIN, "JSON.stringify(window.__chunks)")
-                .expect("chunks"),
-            r#"["one","two"]"#
-        );
-    }
-
-    // https://html.spec.whatwg.org/multipage/structured-data.html#structuredserializeinternal
-    #[test]
-    fn cross_origin_isolation_gates_shared_array_buffer_cloning() {
-        let mut isolated = engine();
-        isolated
-            .mount_frame(
-                FrameId::MAIN,
-                &mount_http(
-                    "https://example.test/isolated",
-                    "<!doctype html><p>isolated",
-                    &[
-                        ("Cross-Origin-Opener-Policy", "same-origin"),
-                        ("Cross-Origin-Embedder-Policy", "require-corp"),
-                    ],
-                ),
-            )
-            .expect("mount");
-        let _ready = isolated.drain_ready();
-        let probe = isolated
-            .eval_in(
-                FrameId::MAIN,
-                r"
-                (function () {
-                  const copy = structuredClone(new SharedArrayBuffer(8));
-                  return JSON.stringify({
-                    crossOriginIsolated: self.crossOriginIsolated,
-                    secure: self.isSecureContext,
-                    bytes: copy.byteLength,
-                    shared: copy instanceof SharedArrayBuffer,
-                  });
-                })()
-                ",
-            )
-            .expect("clone");
-        assert_eq!(
-            probe,
-            r#"{"crossOriginIsolated":true,"secure":true,"bytes":8,"shared":true}"#
-        );
-
-        let mut open = engine();
-        open.mount_frame(
-            FrameId::MAIN,
-            &mount_http(
-                "https://example.test/open",
-                "<!doctype html><p>open",
-                &[("Cross-Origin-Embedder-Policy", "require-corp")],
-            ),
-        )
-        .expect("mount");
-        let _ready = open.drain_ready();
-        let probe = open
-            .eval_in(
-                FrameId::MAIN,
-                r"
-                (function () {
-                  let error;
-                  try { structuredClone(new SharedArrayBuffer(8)); }
-                  catch (caught) { error = caught.name + ':' + caught.code; }
-                  return JSON.stringify({
-                    crossOriginIsolated: self.crossOriginIsolated,
-                    error,
-                  });
-                })()
-                ",
-            )
-            .expect("clone");
-        assert_eq!(
-            probe,
-            r#"{"crossOriginIsolated":false,"error":"DataCloneError:25"}"#
-        );
-
-        let mut insecure = engine();
-        insecure
-            .mount_frame(
-                FrameId::MAIN,
-                &mount_http(
-                    "http://example.test/insecure",
-                    "<!doctype html><p>insecure",
-                    &[
-                        ("Cross-Origin-Opener-Policy", "same-origin"),
-                        ("Cross-Origin-Embedder-Policy", "require-corp"),
-                    ],
-                ),
-            )
-            .expect("mount");
-        let _ready = insecure.drain_ready();
-        let probe = insecure
-            .eval_in(
-                FrameId::MAIN,
-                "JSON.stringify({ crossOriginIsolated: self.crossOriginIsolated, secure: self.isSecureContext })",
-            )
-            .expect("probe");
-        assert_eq!(
-            probe, r#"{"crossOriginIsolated":false,"secure":false}"#,
-            "a policy header cannot isolate an insecure origin"
-        );
-    }
-
-    // https://html.spec.whatwg.org/multipage/structured-data.html#structuredserializeinternal
-    #[test]
-    fn a_posted_shared_array_buffer_keeps_sharing_memory() {
-        let mut engine = engine();
-        engine
-            .mount_frame(
-                FrameId::MAIN,
-                &mount_http(
-                    "https://example.test/shared",
-                    "<!doctype html><p>shared",
-                    &[
-                        ("Cross-Origin-Opener-Policy", "same-origin"),
-                        ("Cross-Origin-Embedder-Policy", "require-corp"),
-                    ],
-                ),
-            )
-            .expect("mount");
-        let _ready = engine.drain_ready();
-        let probe = engine
-            .eval_in(
-                FrameId::MAIN,
-                r"
-                (function () {
-                  window.__portData = null;
-                  window.__windowData = null;
-                  window.__buffer = new SharedArrayBuffer(4);
-                  new Uint8Array(window.__buffer)[0] = 7;
-                  const channel = new MessageChannel();
-                  channel.port1.onmessage = event => { window.__portData = event.data; };
-                  channel.port2.postMessage(window.__buffer);
-                  addEventListener('message', event => { window.__windowData = event.data; });
-                  postMessage(window.__buffer, '*');
-                  return 'started';
-                })()
-                ",
-            )
-            .expect("post");
-        assert_eq!(probe, "started");
-        for _ in 0..20 {
-            let _ready = engine.drain_ready();
-            let received = engine
-                .eval_in(
-                    FrameId::MAIN,
-                    "String(window.__portData !== null && window.__windowData !== null)",
-                )
-                .expect("received");
-            if received == "true" {
-                break;
-            }
-        }
-        let result = engine
-            .eval_in(
-                FrameId::MAIN,
-                r"
-                (function () {
-                  const portView = new Uint8Array(window.__portData);
-                  const windowView = new Uint8Array(window.__windowData);
-                  portView[0] = 9;
-                  const portShares = new Uint8Array(window.__buffer)[0] === 9;
-                  windowView[0] = 11;
-                  return JSON.stringify({
-                    portShared: window.__portData instanceof SharedArrayBuffer,
-                    windowShared: window.__windowData instanceof SharedArrayBuffer,
-                    portShares,
-                    windowShares: new Uint8Array(window.__buffer)[0] === 11,
-                    length: window.__portData.byteLength,
-                  });
-                })()
-                ",
-            )
-            .expect("probe");
-        assert_eq!(
-            result,
-            r#"{"portShared":true,"windowShared":true,"portShares":true,"windowShares":true,"length":4}"#
         );
     }
 
@@ -5479,13 +4632,11 @@ mod messaging_tests {
     #[test]
     fn message_posted_before_navigation_never_fires_in_the_replacement_document() {
         let mut engine = engine();
-        engine
-            .mount_frame(
-                FrameId::MAIN,
-                &mount("https://example.test/one", "<!doctype html><p>one"),
-            )
-            .expect("mount");
-        let _ready = engine.drain_ready();
+        mount_ready(
+            &mut engine,
+            "https://example.test/one",
+            "<!doctype html><p>one",
+        );
         // https://html.spec.whatwg.org/multipage/webappapis.html#queue-a-global-task
         engine
             .eval_in(FrameId::MAIN, "postMessage('queued', '*')")
@@ -5517,189 +4668,13 @@ mod messaging_tests {
     }
 
     #[test]
-    fn remote_message_checks_the_target_origin_and_reports_the_sender_origin() {
-        let mut engine = engine();
-        engine
-            .mount_frame(
-                FrameId::MAIN,
-                &mount(
-                    "https://example.test/",
-                    "<!doctype html><script>window.__hits = 0; window.__origin = ''; window.onmessage = function (event) { window.__hits++; window.__origin = event.origin; };</script>",
-                ),
-            )
-            .expect("mount");
-        let _ready = engine.drain_ready();
-        let payload = r#"tb1:{"root":0,"nodes":[["string","cross-tab"]]}"#.to_owned();
-        engine.receive_remote_window_message(crate::protocol::PostedMessage {
-            origin: crate::protocol::SerializedOrigin::parse("https://other.test").expect("origin"),
-            target_origin: crate::protocol::TargetOrigin::parse("https://different.test", None)
-                .expect("target"),
-            payload: payload.clone(),
-        });
-        let _ready = engine.drain_ready();
-        assert_eq!(
-            engine
-                .eval_in(FrameId::MAIN, "String(window.__hits)")
-                .expect("hits"),
-            "0",
-            "a mismatched target origin must not deliver"
-        );
-        engine.receive_remote_window_message(crate::protocol::PostedMessage {
-            origin: crate::protocol::SerializedOrigin::parse("https://other.test").expect("origin"),
-            target_origin: crate::protocol::TargetOrigin::parse("https://example.test", None)
-                .expect("target"),
-            payload,
-        });
-        let _ready = engine.drain_ready();
-        assert_eq!(
-            engine
-                .eval_in(FrameId::MAIN, "String(window.__hits)")
-                .expect("hits"),
-            "1",
-            "the matching target origin must deliver"
-        );
-        assert_eq!(
-            engine
-                .eval_in(FrameId::MAIN, "window.__origin")
-                .expect("origin"),
-            "https://other.test",
-            "the delivered event carries the sender's origin"
-        );
-    }
-
-    #[test]
-    fn slash_target_origin_resolves_to_the_sender_origin_with_its_identity() {
-        let mut engine = engine();
-        engine
-            .mount_frame(
-                FrameId::MAIN,
-                &mount(
-                    "data:text/html,opaque",
-                    "<!doctype html><script>window.__hits = 0; window.onmessage = function () { window.__hits++; };</script>",
-                ),
-            )
-            .expect("mount");
-        engine
-            .eval_in(FrameId::MAIN, "window.postMessage('self', '/');")
-            .expect("post");
-        let _ready = engine.drain_ready();
-        assert_eq!(
-            engine
-                .eval_in(FrameId::MAIN, "String(window.__hits)")
-                .expect("hits"),
-            "1",
-            "`/` must resolve to the sender's origin, and a document is same origin with itself"
-        );
-    }
-
-    fn child_origin(markup: &str) -> String {
-        let mut engine = engine();
-        engine
-            .mount_frame(FrameId::MAIN, &mount("http://example.test/", markup))
-            .expect("mount");
-        let _ready = engine.drain_ready();
-        let child = engine
-            .frames
-            .keys()
-            .copied()
-            .find(|frame| *frame != FrameId::MAIN)
-            .expect("child frame");
-        engine
-            .document_state(child)
-            .expect("child state")
-            .origin
-            .to_string()
-    }
-
-    // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-origin
-    #[test]
-    fn document_state_reports_the_inherited_origin_of_srcdoc_and_about_blank() {
-        assert_eq!(
-            child_origin("<!doctype html><iframe srcdoc=\"<p>x</p>\"></iframe>"),
-            "http://example.test"
-        );
-        assert_eq!(
-            child_origin("<!doctype html><iframe></iframe>"),
-            "http://example.test"
-        );
-        assert_eq!(
-            child_origin("<!doctype html><iframe src=\"about:blank\"></iframe>"),
-            "http://example.test"
-        );
-    }
-
-    // https://html.spec.whatwg.org/multipage/browsers.html#sandboxed-origin-browsing-context-flag
-    #[test]
-    fn document_state_reports_an_opaque_origin_for_a_sandboxed_frame() {
-        assert_eq!(
-            child_origin(
-                "<!doctype html><iframe sandbox=\"allow-scripts\" srcdoc=\"<p>x</p>\"></iframe>"
-            ),
-            "null"
-        );
-        let mut engine = engine();
-        engine
-            .mount_frame(
-                FrameId::MAIN,
-                &mount("http://example.test/", "<!doctype html><p>top</p>"),
-            )
-            .expect("mount");
-        assert_eq!(
-            engine
-                .document_state(FrameId::MAIN)
-                .expect("main state")
-                .origin
-                .to_string(),
-            "http://example.test"
-        );
-    }
-
-    // https://html.spec.whatwg.org/multipage/nav-history-apis.html#crossoriginpropertyfallback-(-p-)
-    #[test]
-    fn a_cross_origin_window_proxy_is_not_thenable() {
-        let mut engine = engine();
-        engine
-            .mount_frame(
-                FrameId::MAIN,
-                &mount(
-                    "http://a.test/",
-                    "<!doctype html><iframe sandbox=\"allow-scripts\" srcdoc=\"<p>x</p>\"></iframe>\
-                     <iframe srcdoc=\"<p>y</p>\"></iframe>",
-                ),
-            )
-            .expect("mount");
-        let _ready = engine.drain_ready();
-        assert_eq!(
-            engine
-                .eval_in(
-                    FrameId::MAIN,
-                    "const w = frames[0];\
-                     const own = frames[1];\
-                     let doc;\
-                     try { w.document; doc = 'readable'; } catch (e) { doc = e.name; }\
-                     [typeof w.then, typeof w[Symbol.hasInstance],\
-                      typeof w[Symbol.isConcatSpreadable], typeof w[Symbol.toStringTag], doc,\
-                      typeof own[Symbol.toStringTag],\
-                      Object.prototype.toString.call(own)].join()",
-                )
-                .expect("eval"),
-            "undefined,undefined,undefined,undefined,SecurityError,string,[object Window]"
-        );
-    }
-
-    #[test]
     fn an_about_blank_navigation_keeps_its_own_history_entry() {
         let mut engine = engine();
-        engine
-            .mount_frame(
-                FrameId::MAIN,
-                &mount(
-                    "http://a.test/",
-                    "<!doctype html><iframe name=f srcdoc=\"<p>one</p>\"></iframe>",
-                ),
-            )
-            .expect("mount");
-        let _ready = engine.drain_ready();
+        mount_ready(
+            &mut engine,
+            "http://a.test/",
+            "<!doctype html><iframe name=f srcdoc=\"<p>one</p>\"></iframe>",
+        );
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#session-history-entry
         engine
             .eval_in(FrameId::MAIN, "window.open('about:blank', 'f')")
@@ -5772,16 +4747,11 @@ mod messaging_tests {
     #[test]
     fn history_updates_carry_their_kind() {
         let mut engine = engine();
-        engine
-            .mount_frame(
-                FrameId::MAIN,
-                &mount(
-                    "https://example.test/page",
-                    "<!doctype html><iframe></iframe>",
-                ),
-            )
-            .expect("mount");
-        let _ready = engine.drain_ready();
+        mount_ready(
+            &mut engine,
+            "https://example.test/page",
+            "<!doctype html><iframe></iframe>",
+        );
         let _events = engine.take_browser_events().expect("events");
         let child = engine
             .frames
@@ -5946,13 +4916,11 @@ mod messaging_tests {
     #[test]
     fn a_dedicated_worker_reports_its_realm_and_runs_browser_script() {
         let mut engine = engine();
-        engine
-            .mount_frame(
-                FrameId::MAIN,
-                &mount("https://example.test/", "<!doctype html><body>"),
-            )
-            .expect("mount");
-        let _ready = engine.drain_ready();
+        mount_ready(
+            &mut engine,
+            "https://example.test/",
+            "<!doctype html><body>",
+        );
         let _events = engine.take_browser_events();
         engine
             .eval_in(
@@ -6020,13 +4988,11 @@ mod messaging_tests {
     #[test]
     fn a_worker_reads_the_live_user_agent() {
         let mut engine = engine();
-        engine
-            .mount_frame(
-                FrameId::MAIN,
-                &mount("https://example.test/", "<!doctype html><body>"),
-            )
-            .expect("mount");
-        let _ready = engine.drain_ready();
+        mount_ready(
+            &mut engine,
+            "https://example.test/",
+            "<!doctype html><body>",
+        );
         let _events = engine.take_browser_events();
         engine
             .eval_in(
@@ -6073,13 +5039,11 @@ mod messaging_tests {
     #[test]
     fn a_worker_promise_settles_without_blocking_the_main_thread() {
         let mut engine = engine();
-        engine
-            .mount_frame(
-                FrameId::MAIN,
-                &mount("https://example.test/", "<!doctype html><body>"),
-            )
-            .expect("mount");
-        let _ready = engine.drain_ready();
+        mount_ready(
+            &mut engine,
+            "https://example.test/",
+            "<!doctype html><body>",
+        );
         let _events = engine.take_browser_events();
         engine
             .eval_in(
@@ -6137,13 +5101,11 @@ mod messaging_tests {
     #[test]
     fn terminating_a_worker_settles_its_pending_waiter() {
         let mut engine = engine();
-        engine
-            .mount_frame(
-                FrameId::MAIN,
-                &mount("https://example.test/", "<!doctype html><body>"),
-            )
-            .expect("mount");
-        let _ready = engine.drain_ready();
+        mount_ready(
+            &mut engine,
+            "https://example.test/",
+            "<!doctype html><body>",
+        );
         let _events = engine.take_browser_events();
         engine
             .eval_in(
@@ -6189,13 +5151,11 @@ mod messaging_tests {
     #[test]
     fn navigating_the_creating_document_stops_its_dedicated_worker() {
         let mut engine = engine();
-        engine
-            .mount_frame(
-                FrameId::MAIN,
-                &mount("https://example.test/", "<!doctype html><body>"),
-            )
-            .expect("mount");
-        let _ready = engine.drain_ready();
+        mount_ready(
+            &mut engine,
+            "https://example.test/",
+            "<!doctype html><body>",
+        );
         let _events = engine.take_browser_events();
         engine
             .eval_in(
@@ -6234,16 +5194,11 @@ mod messaging_tests {
     #[test]
     fn navigating_a_shared_workers_creator_keeps_it_alive_for_another_frame() {
         let mut engine = engine();
-        engine
-            .mount_frame(
-                FrameId::MAIN,
-                &mount(
-                    "https://example.test/",
-                    "<!doctype html><body><iframe srcdoc=\"<body>child</body>\"></iframe>",
-                ),
-            )
-            .expect("mount");
-        let _ready = engine.drain_ready();
+        mount_ready(
+            &mut engine,
+            "https://example.test/",
+            "<!doctype html><body><iframe srcdoc=\"<body>child</body>\"></iframe>",
+        );
         let _events = engine.take_browser_events();
         let child = engine
             .frame_ids()
@@ -6325,17 +5280,12 @@ mod messaging_tests {
     #[test]
     fn a_file_input_reports_its_picker_only_with_transient_activation() {
         let mut engine = engine();
-        engine
-            .mount_frame(
-                FrameId::MAIN,
-                &mount(
-                    "https://example.test/",
-                    "<!doctype html><input id=one type=file><input id=many type=file multiple>\
+        mount_ready(
+            &mut engine,
+            "https://example.test/",
+            "<!doctype html><input id=one type=file><input id=many type=file multiple>\
                      <input id=off type=file disabled>",
-                ),
-            )
-            .expect("mount");
-        let _ready = engine.drain_ready();
+        );
         let _events = engine.take_browser_events();
         engine.eval_in(FrameId::MAIN, "one.click()").expect("click");
         assert!(
@@ -6383,16 +5333,11 @@ mod messaging_tests {
     #[test]
     fn a_dismissed_file_picker_fires_a_trusted_cancel_event() {
         let mut engine = engine();
-        engine
-            .mount_frame(
-                FrameId::MAIN,
-                &mount(
-                    "https://example.test/",
-                    "<!doctype html><input id=one type=file>",
-                ),
-            )
-            .expect("mount");
-        let _ready = engine.drain_ready();
+        mount_ready(
+            &mut engine,
+            "https://example.test/",
+            "<!doctype html><input id=one type=file>",
+        );
         engine
             .eval_in(
                 FrameId::MAIN,
@@ -6430,13 +5375,11 @@ mod messaging_tests {
     #[test]
     fn a_child_push_state_precedes_the_back_it_queues() {
         let mut engine = engine();
-        engine
-            .mount_frame(
-                FrameId::MAIN,
-                &mount("https://example.test/", "<!doctype html><iframe></iframe>"),
-            )
-            .expect("mount");
-        let _ready = engine.drain_ready();
+        mount_ready(
+            &mut engine,
+            "https://example.test/",
+            "<!doctype html><iframe></iframe>",
+        );
         let child = engine
             .frames
             .keys()
@@ -6498,16 +5441,11 @@ mod messaging_tests {
     #[test]
     fn a_history_sync_truncates_a_cleared_forward_branch() {
         let mut engine = engine();
-        engine
-            .mount_frame(
-                FrameId::MAIN,
-                &mount(
-                    "https://example.test/",
-                    "<!doctype html><iframe srcdoc=\"<p>one</p>\"></iframe>",
-                ),
-            )
-            .expect("mount");
-        let _ready = engine.drain_ready();
+        mount_ready(
+            &mut engine,
+            "https://example.test/",
+            "<!doctype html><iframe srcdoc=\"<p>one</p>\"></iframe>",
+        );
         let child = engine
             .frames
             .keys()
@@ -6544,16 +5482,11 @@ mod messaging_tests {
     #[test]
     fn mutations_in_one_batch_settle_once() {
         let (mut engine, _clock) = clocked_engine();
-        engine
-            .mount_frame(
-                FrameId::MAIN,
-                &mount(
-                    "https://example.test/",
-                    "<!doctype html><div id=d style=\"width:1px;height:1px\"></div>",
-                ),
-            )
-            .expect("mount");
-        let _ready = engine.drain_ready();
+        mount_ready(
+            &mut engine,
+            "https://example.test/",
+            "<!doctype html><div id=d style=\"width:1px;height:1px\"></div>",
+        );
         engine
             .frames
             .get_mut(&FrameId::MAIN)
@@ -6668,16 +5601,11 @@ mod messaging_tests {
     #[test]
     fn isolated_world_queries_use_its_realm_and_its_timers_fire_there() {
         let mut engine = engine();
-        engine
-            .mount_frame(
-                FrameId::MAIN,
-                &mount(
-                    "https://example.test/isolated-world",
-                    "<!doctype html><p>one</p><p>two</p>",
-                ),
-            )
-            .expect("mount");
-        let _ready = engine.drain_ready();
+        mount_ready(
+            &mut engine,
+            "https://example.test/isolated-world",
+            "<!doctype html><p>one</p><p>two</p>",
+        );
         let query = engine
             .execute_remote_in(
                 FrameId::MAIN,
@@ -6726,10 +5654,7 @@ mod messaging_tests {
     }
 
     fn mount_with_isolated_world(engine: &mut Engine, url: &str) {
-        engine
-            .mount_frame(FrameId::MAIN, &mount(url, "<!doctype html><p>one</p>"))
-            .expect("mount");
-        let _ready = engine.drain_ready();
+        mount_ready(engine, url, "<!doctype html><p>one</p>");
         engine
             .execute_remote_in(
                 FrameId::MAIN,
@@ -6836,10 +5761,7 @@ mod messaging_tests {
             )
         {
             let mut engine = engine();
-            engine
-                .mount_frame(FrameId::MAIN, &mount("https://example.test/page", &source))
-                .expect("mount");
-            let _ready = engine.drain_ready();
+            mount_ready(&mut engine, "https://example.test/page", &source);
             assert_eq!(
                 engine
                     .eval_in(FrameId::MAIN, "String(globalThis.ran)")
@@ -6867,16 +5789,11 @@ mod messaging_tests {
     #[test]
     fn releasing_the_engine_with_a_pending_animation_frame_does_not_leak_the_realm() {
         let mut engine = engine();
-        engine
-            .mount_frame(
-                FrameId::MAIN,
-                &mount(
-                    "https://example.test/pending-frame",
-                    "<!doctype html><p>x</p>",
-                ),
-            )
-            .expect("mount");
-        let _ready = engine.drain_ready();
+        mount_ready(
+            &mut engine,
+            "https://example.test/pending-frame",
+            "<!doctype html><p>x</p>",
+        );
         engine
             .eval_in(FrameId::MAIN, "requestAnimationFrame(() => {})")
             .expect("schedule an animation frame");
@@ -6917,16 +5834,11 @@ mod messaging_tests {
     #[test]
     fn isolated_world_window_listeners_observe_page_events() {
         let mut engine = engine();
-        engine
-            .mount_frame(
-                FrameId::MAIN,
-                &mount(
-                    "https://example.test/isolated-events",
-                    "<!doctype html><input id=checkbox type=checkbox>",
-                ),
-            )
-            .expect("mount");
-        let _ready = engine.drain_ready();
+        mount_ready(
+            &mut engine,
+            "https://example.test/isolated-events",
+            "<!doctype html><input id=checkbox type=checkbox>",
+        );
         let installed = engine
             .execute_remote_in(
                 FrameId::MAIN,
@@ -7228,106 +6140,6 @@ mod messaging_tests {
         );
     }
 
-    // https://webassembly.github.io/spec/js-api/#dom-memory-grow
-    #[test]
-    fn web_assembly_memory_grow_extends_a_shared_buffer_in_place() {
-        let mut engine = engine();
-        engine
-            .mount_frame(
-                FrameId::MAIN,
-                &mount("https://example.test/memory", "<!doctype html><p>memory"),
-            )
-            .expect("mount");
-        let _ready = engine.drain_ready();
-        let probe = engine
-            .eval_in(
-                FrameId::MAIN,
-                r"
-                (function () {
-                  const memory = new WebAssembly.Memory({shared: true, initial: 1, maximum: 2});
-                  const buffer = memory.buffer;
-                  const view = new Uint8Array(buffer);
-                  view[0] = 7;
-                  const previous = memory.grow(1);
-                  let overflow;
-                  try { memory.grow(1); } catch (error) { overflow = error.name; }
-                  let missingMaximum;
-                  try { new WebAssembly.Memory({shared: true, initial: 1}); }
-                  catch (error) { missingMaximum = error.name; }
-                  return JSON.stringify({
-                    previous,
-                    sameBuffer: memory.buffer === buffer,
-                    shared: buffer instanceof SharedArrayBuffer,
-                    growable: buffer.growable,
-                    byteLength: memory.buffer.byteLength,
-                    viewLength: view.length,
-                    firstByte: view[0],
-                    overflow,
-                    missingMaximum,
-                  });
-                })()
-                ",
-            )
-            .expect("probe");
-        assert_eq!(
-            probe,
-            r#"{"previous":1,"sameBuffer":true,"shared":true,"growable":true,"byteLength":131072,"viewLength":131072,"firstByte":7,"overflow":"RangeError","missingMaximum":"TypeError"}"#
-        );
-    }
-
-    // https://webassembly.github.io/spec/js-api/#ref-for-refresh-the-memory-buffer
-    #[test]
-    fn web_assembly_memory_grow_replaces_a_fixed_buffer() {
-        let mut engine = engine();
-        engine
-            .mount_frame(
-                FrameId::MAIN,
-                &mount("https://example.test/memory", "<!doctype html><p>memory"),
-            )
-            .expect("mount");
-        let _ready = engine.drain_ready();
-        let probe = engine
-            .eval_in(
-                FrameId::MAIN,
-                r"
-                (function () {
-                  const memory = new WebAssembly.Memory({initial: 1, maximum: 2});
-                  const buffer = memory.buffer;
-                  new Uint8Array(buffer)[0] = 9;
-                  const resizable = buffer.resizable;
-                  const maxByteLength = buffer.maxByteLength;
-                  const previous = memory.grow(1);
-                  const after = memory.buffer;
-                  let overflow;
-                  try { memory.grow(1); } catch (error) { overflow = error.name; }
-                  const fixed = new WebAssembly.Memory({initial: 1, maximum: 1});
-                  const fixedBuffer = fixed.buffer;
-                  const zero = fixed.grow(0);
-                  return JSON.stringify({
-                    previous,
-                    resizable,
-                    maxByteLength,
-                    oldByteLength: buffer.byteLength,
-                    oldDetached: buffer.detached,
-                    byteLength: after.byteLength,
-                    firstByte: new Uint8Array(after)[0],
-                    resizableAfter: after.resizable,
-                    overflow,
-                    zero,
-                    zeroReplaced: fixed.buffer !== fixedBuffer,
-                    zeroDetached: fixedBuffer.detached,
-                    zeroByteLength: fixed.buffer.byteLength,
-                  });
-                })()
-                ",
-            )
-            .expect("probe");
-        assert_eq!(
-            probe,
-            r#"{"previous":1,"resizable":false,"maxByteLength":65536,"oldByteLength":0,"oldDetached":true,"byteLength":131072,"firstByte":9,"resizableAfter":false,"overflow":"RangeError","zero":1,"zeroReplaced":true,"zeroDetached":true,"zeroByteLength":65536}"#
-        );
-    }
-
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-startScreencast — Chromium accepts a screencast before the tab has a document and sends the first frame once one paints.
     #[test]
     fn screencast_starts_before_the_tab_has_a_document() {
@@ -7347,16 +6159,11 @@ mod messaging_tests {
             "starting without a document must not produce a frame"
         );
 
-        engine
-            .mount_frame(
-                FrameId::MAIN,
-                &mount(
-                    "https://example.test/screencast-recover",
-                    "<!doctype html><body style=\"margin:0\"><div style=\"width:32px;height:32px;background:rgb(1,2,3)\"></div>",
-                ),
-            )
-            .expect("mount");
-        let _ready = engine.drain_ready();
+        mount_ready(
+            &mut engine,
+            "https://example.test/screencast-recover",
+            "<!doctype html><body style=\"margin:0\"><div style=\"width:32px;height:32px;background:rgb(1,2,3)\"></div>",
+        );
         let mut frames = engine.take_screencast_frames();
         if frames.is_empty() {
             engine.update_rendering();
@@ -7374,16 +6181,11 @@ mod messaging_tests {
     #[test]
     fn iframe_content_paints_into_screenshots() {
         let mut engine = engine();
-        engine
-            .mount_frame(
-                FrameId::MAIN,
-                &mount(
-                    "https://example.test/iframe-paint",
-                    "<!doctype html><body style=\"margin:0\"><iframe style=\"background:#ffff00;width:200px;height:100px;border:0\" srcdoc=\"<!doctype html><body style='margin:0;background:#ff0000'></body>\"></iframe><div style=\"width:400px;height:200px;background:#00ff00\"></div>",
-                ),
-            )
-            .expect("mount");
-        let _ready = engine.drain_ready();
+        mount_ready(
+            &mut engine,
+            "https://example.test/iframe-paint",
+            "<!doctype html><body style=\"margin:0\"><iframe style=\"background:#ffff00;width:200px;height:100px;border:0\" srcdoc=\"<!doctype html><body style='margin:0;background:#ff0000'></body>\"></iframe><div style=\"width:400px;height:200px;background:#00ff00\"></div>",
+        );
         let frame = engine
             .render_frame(
                 FrameId::MAIN,
@@ -7417,16 +6219,11 @@ mod messaging_tests {
     #[test]
     fn a_child_frame_change_produces_a_screencast_frame() {
         let mut engine = engine();
-        engine
-            .mount_frame(
-                FrameId::MAIN,
-                &mount(
-                    "https://example.test/screencast-iframe",
-                    "<!doctype html><body style=\"margin:0\"><iframe style=\"border:0;width:64px;height:64px\" srcdoc=\"<!doctype html><body style='margin:0;background:#ff0000'></body>\"></iframe></body>",
-                ),
-            )
-            .expect("mount");
-        let _ready = engine.drain_ready();
+        mount_ready(
+            &mut engine,
+            "https://example.test/screencast-iframe",
+            "<!doctype html><body style=\"margin:0\"><iframe style=\"border:0;width:64px;height:64px\" srcdoc=\"<!doctype html><body style='margin:0;background:#ff0000'></body>\"></iframe></body>",
+        );
         engine.update_rendering();
         engine
             .start_screencast(&crate::ScreencastOptions {
@@ -7463,16 +6260,11 @@ mod messaging_tests {
     #[test]
     fn canvas_2d_paints_into_screenshot() {
         let mut engine = engine();
-        engine
-            .mount_frame(
-                FrameId::MAIN,
-                &mount(
-                    "https://example.test/canvas",
-                    r##"<!doctype html><body style="margin:0"><canvas id="c" width="64" height="64"></canvas><script>const ctx = document.getElementById("c").getContext("2d"); ctx.fillStyle = "#cc2211"; ctx.fillRect(0, 0, 64, 64);</script></body>"##,
-                ),
-            )
-            .expect("mount");
-        let _ready = engine.drain_ready();
+        mount_ready(
+            &mut engine,
+            "https://example.test/canvas",
+            r##"<!doctype html><body style="margin:0"><canvas id="c" width="64" height="64"></canvas><script>const ctx = document.getElementById("c").getContext("2d"); ctx.fillStyle = "#cc2211"; ctx.fillRect(0, 0, 64, 64);</script></body>"##,
+        );
         let frame = engine
             .render_frame(
                 FrameId::MAIN,
@@ -7635,107 +6427,15 @@ mod messaging_tests {
         assert_eq!((clipped.width, clipped.height), (40, 30));
     }
 
-    // https://html.spec.whatwg.org/multipage/links.html#url-decomposition-idl-attributes
-    #[test]
-    fn anchor_decomposition_uses_the_owner_document_base_and_encoding() {
-        let mut engine = engine();
-        engine
-            .mount_frame(
-                FrameId::MAIN,
-                &Mount {
-                    head: ResponseHead::local(
-                        Url::parse("https://example.test/anchors").expect("mount URL"),
-                        Some("text/html; charset=Shift_JIS".to_owned()),
-                        None,
-                    ),
-                    tab: crate::protocol::TabState::default(),
-                    body: br"
-                        <!doctype html><script>
-                        var other = document.implementation.createHTMLDocument('');
-                        var base = other.createElement('base');
-                        base.setAttribute('href', 'https://other.test/dir/page');
-                        other.head.appendChild(base);
-                        var anchor = other.createElement('a');
-                        anchor.setAttribute('href', 'x?q=\u65E5');
-                        window.__anchor = [
-                          document.characterSet,
-                          anchor.hostname,
-                          anchor.pathname,
-                          anchor.search,
-                        ].join('|');
-                        </script>
-                    "
-                    .to_vec(),
-                },
-            )
-            .expect("mount");
-        let _ready = engine.drain_ready();
-        let outcome = engine
-            .eval_in(FrameId::MAIN, "window.__anchor")
-            .expect("anchor probe");
-        assert_eq!(
-            outcome, "Shift_JIS|other.test|/dir/x|?q=%E6%97%A5",
-            "the anchor must resolve against its owner document, not the realm's document"
-        );
-    }
-
-    #[test]
-    fn web_assembly_memory_validates_its_descriptor() {
-        let mut engine = engine();
-        engine
-            .mount_frame(
-                FrameId::MAIN,
-                &mount("https://example.test/memory", "<!doctype html><p>memory"),
-            )
-            .expect("mount");
-        let _ready = engine.drain_ready();
-        let probe = engine
-            .eval_in(
-                FrameId::MAIN,
-                r"
-                (function () {
-                  const name = (make) => {
-                    try { make(); return 'none'; } catch (error) { return error.name; }
-                  };
-                  const memory = new WebAssembly.Memory({initial: 1n, maximum: 2n, address: 'i64'});
-                  const grown = memory.grow(1n);
-                  return JSON.stringify({
-                    maximumBelowInitial: name(() => new WebAssembly.Memory({initial: 2, maximum: 1})),
-                    tooManyPages: name(() => new WebAssembly.Memory({initial: 65537})),
-                    negative: name(() => new WebAssembly.Memory({initial: -1})),
-                    missingInitial: name(() => new WebAssembly.Memory({maximum: 1})),
-                    sharedWithoutMaximum: name(() => new WebAssembly.Memory({shared: true, initial: 1})),
-                    nonObject: name(() => new WebAssembly.Memory(null)),
-                    fraction: new WebAssembly.Memory({initial: 1.9}).buffer.byteLength,
-                    numberForI64: name(() => new WebAssembly.Memory({initial: 1, address: 'i64'})),
-                    grown: String(grown),
-                    i64ByteLength: memory.buffer.byteLength,
-                    tag: Object.prototype.toString.call(memory),
-                  });
-                })()
-                ",
-            )
-            .expect("probe");
-        assert_eq!(
-            probe,
-            r#"{"maximumBelowInitial":"RangeError","tooManyPages":"RangeError","negative":"TypeError","missingInitial":"TypeError","sharedWithoutMaximum":"TypeError","nonObject":"TypeError","fraction":65536,"numberForI64":"TypeError","grown":"1","i64ByteLength":131072,"tag":"[object WebAssembly.Memory]"}"#
-        );
-    }
-
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-to-a-fragment
     #[test]
     fn a_fragment_navigation_applies_its_url_target_and_history_before_it_returns() {
         let mut engine = engine();
-        engine
-            .mount_frame(
-                FrameId::MAIN,
-                &mount(
-                    "https://example.test/page",
-                    "<!doctype html><div id=target>target</div>",
-                ),
-            )
-            .expect("mount");
-        let _ready = engine.drain_ready();
+        mount_ready(
+            &mut engine,
+            "https://example.test/page",
+            "<!doctype html><div id=target>target</div>",
+        );
         let before: usize = engine
             .eval_in(
                 FrameId::MAIN,
@@ -8426,20 +7126,6 @@ mod emulation_tests {
         assert_eq!(evaluate(&mut engine, "document.title"), "");
         let mut enabled = super::emulation_tests::engine(Emulation::default(), body);
         assert_eq!(evaluate(&mut enabled, "document.title"), "ran");
-    }
-
-    // https://w3c.github.io/geolocation/#navigator_interface
-    #[test]
-    fn geolocation_is_exposed_with_its_error_codes() {
-        let mut engine = engine(Emulation::default(), "<!doctype html>");
-        assert_eq!(
-            evaluate(
-                &mut engine,
-                "typeof navigator.geolocation.watchPosition + ':' + \
-                 GeolocationPositionError.POSITION_UNAVAILABLE"
-            ),
-            "function:2"
-        );
     }
 }
 

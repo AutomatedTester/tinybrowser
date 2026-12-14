@@ -494,16 +494,44 @@ mod tests {
     fn a_testdriver_testharness_is_selected_and_skipped() {
         let root = checkout("testdriver");
         let manifest = serde_json::json!({
-            "items": {"testharness": {"t.html": ["h", [null, {"testdriver": true}]]}}
+            "items": {"testharness": {
+                "t.html": ["h", [null, {"testdriver": true}]],
+                "plain.html": ["p", [null, {}]]
+            }}
         });
         fs::write(root.join("t.html"), "<script src=/resources/testdriver.js>").expect("test");
+        fs::write(root.join("plain.html"), "<p>plain</p>").expect("plain");
         fs::write(
             root.join("MANIFEST.json"),
             serde_json::to_vec(&manifest).expect("manifest"),
         )
         .expect("manifest written");
-        let cases = select(&root, &["t.html".into()], &all()).expect("selection");
-        assert_eq!(cases[0].kind, Kind::Testdriver);
+        let paths = ["t.html".to_string(), "plain.html".to_string()];
+        let cases = select(&root, &paths, &all()).expect("selection");
+        assert_eq!(cases.len(), 2);
+        assert_eq!(cases[0].relative, "plain.html");
+        assert_eq!(cases[0].kind, Kind::Testharness);
+        assert_eq!(cases[1].relative, "t.html");
+        assert_eq!(cases[1].kind, Kind::Testdriver);
+        let without = select(
+            &root,
+            &paths,
+            &Selection {
+                offset: 0,
+                limit: usize::MAX,
+                shard: None,
+                exclude_testdriver: true,
+                exclude: Vec::new(),
+            },
+        )
+        .expect("without testdriver");
+        assert_eq!(
+            without
+                .iter()
+                .map(|case| case.relative.as_str())
+                .collect::<Vec<_>>(),
+            vec!["plain.html"]
+        );
         fs::remove_dir_all(&root).expect("checkout removed");
     }
 
@@ -565,6 +593,7 @@ mod tests {
         expected.sort();
         assert_eq!(seen, expected);
 
+        assert!(whole.iter().any(|case| case.kind == Kind::Testdriver));
         let mut without = select(
             &root,
             &paths,
@@ -582,10 +611,18 @@ mod tests {
             "the excluded kind is gone"
         );
         without.sort_by(|left, right| left.relative.cmp(&right.relative));
-        assert!(
-            expected
+        let mut expected_without: Vec<String> = whole
+            .iter()
+            .filter(|case| case.kind != Kind::Testdriver)
+            .map(|case| case.relative.clone())
+            .collect();
+        expected_without.sort();
+        assert_eq!(
+            without
                 .iter()
-                .any(|relative| relative == "dom/nodes/driver.html")
+                .map(|case| case.relative.clone())
+                .collect::<Vec<_>>(),
+            expected_without
         );
         fs::remove_dir_all(&root).expect("checkout removed");
     }

@@ -5641,48 +5641,60 @@ mod tests {
     }
 
     #[test]
-    fn a_report_before_a_page_navigation_sends_one_event() {
-        let mut reports = MainNavigationReports::default();
-        assert!(!reports.report("https://example.test/a"));
-        assert!(reports.page_navigation_began("https://example.test/a"));
-    }
-
-    #[test]
-    fn a_page_navigation_before_a_report_sends_one_event() {
-        let mut reports = MainNavigationReports::default();
-        assert!(!reports.page_navigation_began("https://example.test/a"));
-        assert!(reports.report("https://example.test/a"));
-    }
-
-    #[test]
-    fn a_report_for_another_url_does_not_pair() {
-        let mut reports = MainNavigationReports::default();
-        assert!(!reports.report("https://example.test/a"));
-        assert!(!reports.page_navigation_began("https://example.test/b"));
-    }
-
-    #[test]
-    fn a_page_navigation_without_a_report_sends_its_own_event() {
-        let mut reports = MainNavigationReports::default();
-        assert!(!reports.page_navigation_began("https://example.test/a"));
-        assert!(!reports.page_navigation_began("https://example.test/a"));
-    }
-
-    #[test]
-    fn two_page_navigations_to_the_same_url_send_two_events() {
-        let mut reports = MainNavigationReports::default();
-        assert!(!reports.report("https://example.test/a"));
-        assert!(reports.page_navigation_began("https://example.test/a"));
-        assert!(!reports.report("https://example.test/a"));
-        assert!(reports.page_navigation_began("https://example.test/a"));
-    }
-
-    #[test]
-    fn interleaved_reports_and_begins_pair_by_url() {
-        let mut reports = MainNavigationReports::default();
-        assert!(!reports.report("https://example.test/a"));
-        assert!(!reports.report("https://example.test/b"));
-        assert!(reports.page_navigation_began("https://example.test/a"));
-        assert!(reports.page_navigation_began("https://example.test/b"));
+    fn main_navigation_reports_pair_a_report_with_the_matching_begun_navigation() {
+        enum Op {
+            Report,
+            Begin,
+        }
+        type Step<'a> = (Op, &'a str, bool);
+        use Op::{Begin, Report};
+        let a = "https://example.test/a";
+        let b = "https://example.test/b";
+        let cases: [(&str, &[Step<'_>]); 6] = [
+            (
+                "report before begin",
+                &[(Report, a, false), (Begin, a, true)],
+            ),
+            (
+                "begin before report",
+                &[(Begin, a, false), (Report, a, true)],
+            ),
+            (
+                "other url does not pair",
+                &[(Report, a, false), (Begin, b, false)],
+            ),
+            (
+                "begin without report",
+                &[(Begin, a, false), (Begin, a, false)],
+            ),
+            (
+                "two rounds",
+                &[
+                    (Report, a, false),
+                    (Begin, a, true),
+                    (Report, a, false),
+                    (Begin, a, true),
+                ],
+            ),
+            (
+                "interleaved",
+                &[
+                    (Report, a, false),
+                    (Report, b, false),
+                    (Begin, a, true),
+                    (Begin, b, true),
+                ],
+            ),
+        ];
+        for (name, steps) in cases {
+            let mut reports = MainNavigationReports::default();
+            for (index, (op, url, expected)) in steps.iter().enumerate() {
+                let actual = match op {
+                    Report => reports.report(url),
+                    Begin => reports.page_navigation_began(url),
+                };
+                assert_eq!(actual, *expected, "{name} step {index}");
+            }
+        }
     }
 }

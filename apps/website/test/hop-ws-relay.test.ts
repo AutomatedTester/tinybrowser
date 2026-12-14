@@ -69,6 +69,22 @@ function startRelay(
   return { client, requests }
 }
 
+async function startConnected(
+  protocol = "",
+  extensions = "",
+): Promise<Relay & { upstream: FakeSocket }> {
+  const upstream = new FakeSocket()
+  const started = startRelay(async () => ({
+    tag: "ok",
+    socket: upstream,
+    protocol,
+    extensions,
+  }))
+  started.client.message(encodeRelayRequest(handshake()))
+  await tick()
+  return { ...started, upstream }
+}
+
 afterEach(() => {
   vi.useRealTimers()
 })
@@ -96,32 +112,14 @@ describe("relay wire", () => {
 
 describe("serveRelay", () => {
   it("connects upstream from the first message and reports the protocol", async () => {
-    const upstream = new FakeSocket()
-    const { client, requests } = startRelay(async () => ({
-      tag: "ok",
-      socket: upstream,
-      protocol: "chat",
-      extensions: "",
-    }))
-
-    client.message(encodeRelayRequest(handshake()))
-    await tick()
+    const { client, requests } = await startConnected("chat")
 
     expect(requests).toEqual([handshake()])
     expect(client.sent).toEqual(['{"protocol":"chat","extensions":""}'])
   })
 
   it("passes text and binary frames through both ways", async () => {
-    const upstream = new FakeSocket()
-    const { client } = startRelay(async () => ({
-      tag: "ok",
-      socket: upstream,
-      protocol: "",
-      extensions: "",
-    }))
-
-    client.message(encodeRelayRequest(handshake()))
-    await tick()
+    const { client, upstream } = await startConnected()
 
     client.message("hello")
     expect(upstream.sent).toEqual(["hello"])
@@ -133,48 +131,21 @@ describe("serveRelay", () => {
   })
 
   it("mirrors a client close to upstream", async () => {
-    const upstream = new FakeSocket()
-    const { client } = startRelay(async () => ({
-      tag: "ok",
-      socket: upstream,
-      protocol: "",
-      extensions: "",
-    }))
-
-    client.message(encodeRelayRequest(handshake()))
-    await tick()
+    const { client, upstream } = await startConnected()
 
     client.receiveClose(1000, "done", true)
     expect(upstream.closes).toEqual([[1000, "done"]])
   })
 
   it("mirrors an upstream close to the client", async () => {
-    const upstream = new FakeSocket()
-    const { client } = startRelay(async () => ({
-      tag: "ok",
-      socket: upstream,
-      protocol: "",
-      extensions: "",
-    }))
-
-    client.message(encodeRelayRequest(handshake()))
-    await tick()
+    const { client, upstream } = await startConnected()
 
     upstream.receiveClose(1000, "done", true)
     expect(client.closes).toEqual([[1000, "done"]])
   })
 
   it("mirrors a reserved close code with no code", async () => {
-    const upstream = new FakeSocket()
-    const { client } = startRelay(async () => ({
-      tag: "ok",
-      socket: upstream,
-      protocol: "",
-      extensions: "",
-    }))
-
-    client.message(encodeRelayRequest(handshake()))
-    await tick()
+    const { client, upstream } = await startConnected()
 
     upstream.receiveClose(1001, "going away", true)
     expect(client.closes).toEqual([[undefined, undefined]])

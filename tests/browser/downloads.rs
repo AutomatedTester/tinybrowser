@@ -3,7 +3,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
-use crate::fixture::{Response, TestServer, ok};
+use crate::fixture::{Response, TestServer, bidi_runtime, ok};
 use crate::webdriver::{Bidi, start};
 
 const BODY: &[u8] = b"downloaded body";
@@ -18,13 +18,6 @@ fn download_folder(prefix: &str) -> PathBuf {
         .expect("time")
         .as_nanos();
     std::env::temp_dir().join(format!("tinybrowser-{prefix}-{stamp}"))
-}
-
-fn runtime() -> tokio::runtime::Runtime {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("runtime")
 }
 
 async fn save_into(bidi: &mut Bidi, folder: &Path) {
@@ -82,7 +75,7 @@ fn a_content_disposition_attachment_downloads_and_reports_both_events() {
     let (addr, _fixture) = start(Vec::new());
     let folder = download_folder("bidi-download");
 
-    runtime().block_on(async {
+    bidi_runtime().block_on(async {
         let mut bidi = Bidi::connect(&addr).await;
         save_into(&mut bidi, &folder).await;
         subscribe(&mut bidi).await;
@@ -124,7 +117,7 @@ fn a_sandboxed_frame_without_allow_downloads_cannot_download() {
     let (addr, _fixture) = start(Vec::new());
     let folder = download_folder("bidi-download-sandboxed");
 
-    runtime().block_on(async {
+    bidi_runtime().block_on(async {
         let mut bidi = Bidi::connect(&addr).await;
         save_into(&mut bidi, &folder).await;
         subscribe(&mut bidi).await;

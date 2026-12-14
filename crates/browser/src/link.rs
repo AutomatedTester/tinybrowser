@@ -4398,20 +4398,39 @@ mod tests {
     use crate::browser::TabRegistry;
 
     #[cfg(not(target_family = "wasm"))]
+    use std::future::pending;
+    #[cfg(not(target_family = "wasm"))]
+    use std::time::{Duration, Instant};
+    #[cfg(not(target_family = "wasm"))]
+    use tokio::sync::watch;
+
+    #[cfg(not(target_family = "wasm"))]
+    fn assert_kill_ends_wait(message: &str, wait: impl FnOnce(&watch::Sender<bool>) -> Option<u8>) {
+        let (killed, _receiver) = watch::channel(false);
+        let sender = killed.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            let _ = sender.send(true);
+        });
+        let started = Instant::now();
+        assert_eq!(wait(&killed), None, "{message}");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{message}: the kill signal ends the wait promptly"
+        );
+        handle.join().expect("kill thread");
+    }
+
+    #[cfg(not(target_family = "wasm"))]
     #[test]
     fn a_host_call_ends_at_its_bound_and_at_the_kill_signal() {
-        use std::future::pending;
-        use std::time::Duration;
-
-        use tokio::sync::watch;
-
         let (kill, _receiver) = watch::channel(false);
         assert_eq!(
             super::block_on_host_call(&kill, Duration::from_secs(1), async { 7 }),
             Some(7),
             "a ready call returns its value"
         );
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         assert_eq!(
             super::block_on_host_call(&kill, Duration::from_millis(20), pending::<u8>()),
             None,
@@ -4423,35 +4442,15 @@ mod tests {
             "the bound ends the call promptly, not at some longer internal default"
         );
 
-        let (killed, _receiver) = watch::channel(false);
-        let handle = {
-            let killed = killed.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(20));
-                let _ = killed.send(true);
-            })
-        };
-        let started = std::time::Instant::now();
-        assert_eq!(
-            super::block_on_host_call(&killed, Duration::from_secs(30), pending::<u8>()),
-            None,
-            "a killed renderer stops waiting long before its bound"
+        assert_kill_ends_wait(
+            "a killed renderer stops waiting long before its bound",
+            |killed| super::block_on_host_call(killed, Duration::from_secs(30), pending::<u8>()),
         );
-        assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "the kill signal, not the 30s bound, ends the wait"
-        );
-        handle.join().expect("kill thread");
     }
 
     #[cfg(not(target_family = "wasm"))]
     #[test]
     fn a_body_read_waits_for_the_producer_and_ends_at_the_kill_signal() {
-        use std::future::pending;
-        use std::time::{Duration, Instant};
-
-        use tokio::sync::watch;
-
         let (kill, _receiver) = watch::channel(false);
         let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
         let producer = std::thread::spawn(move || {
@@ -4467,25 +4466,10 @@ mod tests {
         assert!(started.elapsed() >= Duration::from_millis(100));
         producer.join().expect("producer thread");
 
-        let (killed, _receiver) = watch::channel(false);
-        let handle = {
-            let killed = killed.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(20));
-                let _ = killed.send(true);
-            })
-        };
-        let started = Instant::now();
-        assert_eq!(
-            super::block_on_host_call_until_killed(&killed, pending::<u8>()),
-            None,
-            "a killed browser ends the read instead of leaking the renderer thread"
+        assert_kill_ends_wait(
+            "a killed browser ends the read instead of leaking the renderer thread",
+            |killed| super::block_on_host_call_until_killed(killed, pending::<u8>()),
         );
-        assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "the kill signal ends the wait"
-        );
-        handle.join().expect("kill thread");
     }
 
     // https://docs.rs/tokio/latest/tokio/task/coop/fn.unconstrained.html

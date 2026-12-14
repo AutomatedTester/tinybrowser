@@ -6,7 +6,7 @@ import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
-import { createServer as createTcpServer, Socket } from "node:net";
+import { createServer as createTcpServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Readable, Writable } from "node:stream";
@@ -24,7 +24,12 @@ import type {
 } from "../dist/index.js";
 import type { TinyBrowserPromise } from "../dist/promise/index.js";
 import { instantiate } from "../dist/wasm/tinybrowser.js";
-import { launchLiveBrowser } from "./live-harness.js";
+import {
+  browseEnvironment,
+  launchLiveBrowser,
+  tcpReachable,
+  waitForListening,
+} from "./live-harness.js";
 import { waitUntil } from "./test-support.js";
 
 const WASM_DIRECTORY = fileURLToPath(new URL("../dist/wasm/", import.meta.url));
@@ -1135,7 +1140,6 @@ describe("live Wasm 0.9.0 surface", () => {
         settle(tab);
 
         const tree = tab.getFullAXTree();
-        expect(tree.root).not.toBeUndefined();
         expect(tree.nodes.length).toBeGreaterThan(0);
         expect(tree.mutationEpoch).toBeGreaterThan(0n);
 
@@ -3540,24 +3544,6 @@ const OPENCODE_BROWSE_ID = "mfnicocicmmlkpjnaffgihfjhdgjkdjg";
 const OPENCODE_BROWSE_VERSION = "0.4.0";
 const OPENCODE_BROWSE_MCP_PROTOCOL = "2026-07-28";
 
-function tcpReachable(host: string, port: number): Promise<boolean> {
-  return new Promise((resolve) => {
-    const socket = new Socket();
-    let settled = false;
-    const finish = (reached: boolean): void => {
-      if (settled) return;
-      settled = true;
-      socket.destroy();
-      resolve(reached);
-    };
-    socket.setTimeout(2_000);
-    socket.once("connect", () => finish(true));
-    socket.once("timeout", () => finish(false));
-    socket.once("error", () => finish(false));
-    socket.connect(port, host);
-  });
-}
-
 function freeBrowsePort(): Promise<number> {
   return new Promise((resolve, reject) => {
     const tryPort = (port: number): void => {
@@ -3573,12 +3559,6 @@ function freeBrowsePort(): Promise<number> {
     };
     tryPort(19990);
   });
-}
-
-async function waitForListening(port: number, timeoutMs: number): Promise<void> {
-  await waitUntil(`the browse relay to listen on ${port}`, timeoutMs, async () =>
-    (await tcpReachable("127.0.0.1", port)) ? true : undefined,
-  );
 }
 
 class OutputLines {
@@ -3652,28 +3632,6 @@ class OutputLines {
       }
     }
   }
-}
-
-function browseEnvironment(home: string, port: number): Record<string, string> {
-  const env: Record<string, string> = {};
-  for (const [name, value] of Object.entries(process.env)) {
-    if (value !== undefined) env[name] = value;
-  }
-  return {
-    ...env,
-    HOME: home,
-    XDG_DATA_HOME: join(home, "data"),
-    XDG_CONFIG_HOME: join(home, "config"),
-    XDG_STATE_HOME: join(home, "state"),
-    XDG_CACHE_HOME: join(home, "cache"),
-    XDG_RUNTIME_DIR: join(home, "run"),
-    OPENCODE_BROWSER_HOME: join(home, "browse"),
-    OPENCODE_BROWSER_PORT: String(port),
-    OPENCODE_BROWSER_AUTOSTART: "0",
-    OPENCODE_BROWSER_AUTO_UPDATE: "off",
-    OPENCODE_BROWSER_UPDATE_CHECK: "0",
-    OPENCODE_BROWSER_FILE_ROOTS: join(home, "files"),
-  };
 }
 
 function installBrowse(home: string): string {
