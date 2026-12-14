@@ -2,47 +2,19 @@ import coreWasm from "@tinybrowser/wasm/dist/wasm/tinybrowser.core.wasm";
 import core2Wasm from "@tinybrowser/wasm/dist/wasm/tinybrowser.core2.wasm";
 import core3Wasm from "@tinybrowser/wasm/dist/wasm/tinybrowser.core3.wasm";
 import { instantiate } from "@tinybrowser/wasm/instantiate";
-import {
-  type BrowserContext,
-  type BrowserTab,
-  type FetchLike,
-  type FetchOutcome,
-  type FetchRequest,
-  type FrameEvent,
-  type NavigationOptions,
-  type PromptHandler,
-  type TabState,
-  type TinyBrowser,
-  type Transport,
-} from "@tinybrowser/wasm";
-import {
-  createWorkersModules,
-  createWorkersTransport,
-  createWorkersWasi,
-  instantiateWorkers,
-} from "@tinybrowser/wasm/workers";
+import { CORE_MODULE_NAMES, MemoryFileSystem, WebSocketFactory, headerWebSocket, makeFetchHttpClient, makeNetwork, Network, TinyBrowser, WasmModule, Wasi } from "@tinybrowser/wasm";
+import type { BrowserTab, FetchLike, FetchOutcome, FetchRequest, FrameEvent, NavigationOptions, NetworkService, PromptHandler, TabState, UserContext } from "@tinybrowser/wasm";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as ManagedRuntime from "effect/ManagedRuntime";
+import type * as HttpClient from "effect/http/HttpClient";
 
 import { executorFonts } from "./fonts.js";
 import type { PageSnapshot } from "./navigation.js";
-import {
-  collectScrollMetrics,
-  formatSnapshot,
-  type SnapshotResult,
-} from "./snapshot.js";
-import {
-  appendLogs,
-  getSession,
-  loadSnapshotState,
-  loadStorageState,
-  loadTabState,
-  saveArtifact,
-  saveSessionState,
-  saveSnapshotState,
-  type LogEntryInput,
-  type SessionProfile,
-  type SqlLike,
-  type StoredSnapshot,
-} from "./store.js";
+import { collectScrollMetrics, formatSnapshot } from "./snapshot.js";
+import type { SnapshotResult } from "./snapshot.js";
+import { appendLogs, getSession, loadSnapshotState, loadStorageState, loadTabState, saveArtifact, saveSessionState, saveSnapshotState } from "./store.js";
+import type { LogEntryInput, SessionProfile, SqlLike, StoredSnapshot } from "./store.js";
 
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 const DEFAULT_VIEWPORT = {
@@ -52,39 +24,52 @@ const DEFAULT_VIEWPORT = {
 } as const;
 const SNAPSHOT_MAX_NODES = 2000;
 
-class OwnerFetchTransport implements Transport {
-  readonly #transports = new Map<bigint, Transport>();
+const NETWORK_OPTIONS = {
+  maxBodyBytes: MAX_BODY_BYTES,
+  stripCloudflareHeaders: true,
+} as const;
+
+class OwnerNetwork implements NetworkService {
+  readonly #clients = new Map<bigint, HttpClient.HttpClient>();
 
   register(owner: bigint, fetch: FetchLike): void {
-    if (this.#transports.has(owner)) {
-      throw new Error(`fetch transport already registered for owner ${owner}`);
+    if (this.#clients.has(owner)) {
+      throw new Error(`fetch client already registered for owner ${owner}`);
     }
-    this.#transports.set(
-      owner,
-      createWorkersTransport({
-        fetch: (url, init) => fetch(url, init),
-        maxBodyBytes: MAX_BODY_BYTES,
-      }),
-    );
+    this.#clients.set(owner, makeFetchHttpClient(fetch));
   }
 
   unregister(owner: bigint): void {
-    this.#transports.delete(owner);
+    this.#clients.delete(owner);
   }
 
-  exchange(
-    request: FetchRequest,
-    signal: AbortSignal,
-  ): Promise<FetchOutcome> {
-    const transport = this.#transports.get(request.owner);
-    if (transport === undefined) {
-      return Promise.resolve({ tag: "err", val: "cancelled" });
+  exchange(request: FetchRequest): Effect.Effect<FetchOutcome> {
+    const client = this.#clients.get(request.owner);
+    if (client === undefined) {
+      return Effect.succeed({ tag: "err", val: "cancelled" });
     }
-    return transport.exchange(request, signal);
+    return makeNetwork(client, NETWORK_OPTIONS).exchange(request);
   }
 }
 
-const ownerTransport = new OwnerFetchTransport();
+const ownerNetwork = new OwnerNetwork();
+
+const BROWSER_LAYER = TinyBrowser.layer({
+  instantiate,
+  fonts: executorFonts(),
+}).pipe(
+  Layer.provide(
+    WasmModule.layerModules({
+      [CORE_MODULE_NAMES.core]: coreWasm,
+      [CORE_MODULE_NAMES.core2]: core2Wasm,
+      [CORE_MODULE_NAMES.core3]: core3Wasm,
+    }),
+  ),
+  Layer.provide(Layer.succeed(Network, ownerNetwork)),
+  Layer.provide(WebSocketFactory.layer(headerWebSocket)),
+  Layer.provide(MemoryFileSystem.layer({})),
+  Layer.provide(Wasi.layer()),
+);
 
 function stableTabState(state: TabState): TabState {
   if (state.url !== "about:blank") return state;
@@ -99,24 +84,15 @@ let browserPromise: Promise<TinyBrowser> | undefined;
 
 async function createBrowser(): Promise<TinyBrowser> {
   try {
-    return await instantiateWorkers({
-      instantiate,
-      modules: createWorkersModules({
-        core: coreWasm,
-        core2: core2Wasm,
-        core3: core3Wasm,
-      }),
-      wasi: createWorkersWasi(),
-      transport: ownerTransport,
-      fonts: executorFonts(),
-    });
+    const runtime = ManagedRuntime.make(BROWSER_LAYER);
+    return await runtime.runPromise(TinyBrowser);
   } catch (error) {
     browserPromise = undefined;
     throw error;
   }
 }
 
-export function getBrowser(): Promise<TinyBrowser> {
+function getBrowser(): Promise<TinyBrowser> {
   if (browserPromise === undefined) {
     browserPromise = createBrowser();
   }
@@ -133,20 +109,20 @@ function promptHandler(policy: SessionProfile["dialogPolicy"]): PromptHandler {
   return () => ({ tag: "dismissed" });
 }
 
-export function applyProfile(
-  context: BrowserContext,
+function applyProfile(
+  context: UserContext,
   tab: BrowserTab,
   profile: SessionProfile,
 ): void {
   for (const script of profile.initScripts ?? []) {
-    context.addInitScript(script);
+    context.addPreloadScript(script);
   }
   context.setPromptHandler(promptHandler(profile.dialogPolicy));
   const viewport = profile.viewport ?? DEFAULT_VIEWPORT;
   tab.setDeviceScaleFactor(viewport.deviceScaleFactor ?? 1);
   tab.setViewport(viewport.width, viewport.height);
   if (profile.extraHeaders !== undefined && profile.extraHeaders.length > 0) {
-    tab.setExtraHeaders(
+    tab.setExtraHTTPHeaders(
       profile.extraHeaders.map((header) => ({
         name: header.name,
         value: header.value,
@@ -154,7 +130,7 @@ export function applyProfile(
     );
   }
   if (profile.blockedUrls !== undefined && profile.blockedUrls.length > 0) {
-    tab.setBlockedUrls([...profile.blockedUrls]);
+    tab.setBlockedURLs([...profile.blockedUrls]);
   }
 }
 
@@ -193,7 +169,7 @@ function consoleLog(event: FrameEvent): LogEntryInput | undefined {
   }
 }
 
-export function drainTabLogs(
+function drainTabLogs(
   tab: BrowserTab,
   captured: readonly FrameEvent[] = [],
 ): LogEntryInput[] {
@@ -232,7 +208,7 @@ export function captureSnapshot(
   tab: BrowserTab,
   options: CaptureSnapshotOptions = {},
 ): CapturedSnapshot {
-  const tree = tab.axTree({
+  const tree = tab.getFullAXTree({
     includeIgnored: false,
     includeText: true,
     maxNodes: SNAPSHOT_MAX_NODES,
@@ -304,8 +280,8 @@ export interface SessionTabOptions {
   readonly navigation?: NavigationOptions;
 }
 
-export interface SessionTab {
-  readonly context: BrowserContext;
+interface SessionTab {
+  readonly context: UserContext;
   readonly tab: BrowserTab;
   readonly tabId: string;
   readonly storedState: TabState | undefined;
@@ -325,13 +301,13 @@ export async function withSessionTab<T>(
   const storedState = loadTabState(sql, options.sessionId, options.tabId);
   const storageState = loadStorageState(sql, options.sessionId);
   const userAgent = options.userAgent ?? profile.userAgent;
-  const context = engine.createContext({
+  const context = engine.createUserContext({
     storageState,
-    ...(userAgent === undefined ? {} : { userAgent }),
+    ...(userAgent === undefined ? {} : { identity: { userAgent } }),
   });
-  const tab = context.openTab();
+  const tab = context.createTab();
   const owner = tab.owner();
-  ownerTransport.register(owner, options.fetch);
+  ownerNetwork.register(owner, options.fetch);
   const captured: FrameEvent[] = [];
   tab.setEventListener((event) => {
     captured.push(event);
@@ -401,7 +377,7 @@ export async function withSessionTab<T>(
       tab.dispose();
       context.dispose();
     } finally {
-      ownerTransport.unregister(owner);
+      ownerNetwork.unregister(owner);
     }
   }
 
@@ -420,14 +396,14 @@ export async function withEphemeralTab<T>(
 ): Promise<T> {
   const engine = await getBrowser();
   const profile = options.profile ?? {};
-  const context = engine.createContext(
+  const context = engine.createUserContext(
     profile.userAgent === undefined
       ? {}
       : { identity: { userAgent: profile.userAgent } },
   );
-  const tab = context.openTab();
+  const tab = context.createTab();
   const owner = tab.owner();
-  ownerTransport.register(owner, options.fetch);
+  ownerNetwork.register(owner, options.fetch);
 
   let failure: { readonly error: unknown } | undefined;
   let result: T | undefined;
@@ -441,7 +417,7 @@ export async function withEphemeralTab<T>(
       tab.dispose();
       context.dispose();
     } finally {
-      ownerTransport.unregister(owner);
+      ownerNetwork.unregister(owner);
     }
   }
 

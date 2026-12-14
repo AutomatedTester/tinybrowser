@@ -1,7 +1,8 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
+use ::extensions::ExtensionId;
 use tokio::sync::mpsc;
 
 use crate::actor::TabId;
@@ -10,7 +11,7 @@ use crate::link::{RendererHandle, ResponseWriter};
 use crate::manager::RendererId;
 use crate::network::TabNetworkHandle;
 use crate::site::Site;
-use crate::wire::{Command as RendererCommand, RendererAssignmentId, Reply};
+use crate::wire::{Command as RendererCommand, HostNotice, RendererAssignmentId, Reply};
 use renderer::{FrameId, Mount, RendererEvent, TabError};
 
 const EVENT_SUBSCRIBER_CAPACITY: usize = 4096;
@@ -19,6 +20,8 @@ const EVENT_SUBSCRIBER_CAPACITY: usize = 4096;
 pub(crate) enum RendererWake {
     Events(u64, Vec<(FrameId, RendererEvent)>),
     WaiterSettled(u64),
+    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-screencastFrame
+    ScreencastFrame(renderer::ScreencastFrame),
 }
 
 impl RendererWake {
@@ -27,15 +30,51 @@ impl RendererWake {
     }
 }
 
+// https://w3c.github.io/ServiceWorker/#service-worker-lifetime — a service worker's lifetime is independent of any client, so its renderer assignment serves an origin, not a tab.
+#[derive(Clone, Debug)]
+pub(crate) enum AssignmentClient {
+    // https://html.spec.whatwg.org/multipage/browsers.html#browsing-context
+    Tab(TabId),
+    // https://w3c.github.io/ServiceWorker/#run-service-worker-algorithm
+    ServiceWorker { space: net::AddressSpace },
+}
+
+impl AssignmentClient {
+    #[must_use]
+    pub(crate) fn tab(&self) -> Option<TabId> {
+        match self {
+            Self::Tab(tab) => Some(*tab),
+            Self::ServiceWorker { .. } => None,
+        }
+    }
+
+    // https://wicg.github.io/private-network-access/#integration-with-fetch
+    #[must_use]
+    pub(crate) fn address_space(
+        &self,
+        tabs: &crate::browser::TabRegistry,
+        initiator: &url::Origin,
+    ) -> net::AddressSpace {
+        match self {
+            Self::Tab(tab) => tabs.address_space_for(*tab, initiator),
+            Self::ServiceWorker { space, .. } => *space,
+        }
+    }
+}
+
 pub(crate) struct Assignment {
     id: RendererAssignmentId,
     process: Arc<RendererHandle>,
     registry: Arc<AssignmentRegistry>,
-    pub(crate) tab: TabId,
+    client: AssignmentClient,
     pub(crate) site: Site,
     pub(crate) network: TabNetworkHandle,
     pub(crate) partition: PartitionServices,
+    // https://websockets.spec.whatwg.org/#concept-websocket-connection — the assignment owns its sockets, so releasing it drops every command sender and ends the drivers.
+    pub(crate) websockets: Arc<crate::websocket::WebSocketRegistry>,
     subscribers: Mutex<Vec<mpsc::Sender<RendererWake>>>,
+    // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts — a web document that hosts a content script listens for that extension's events, one subscription per hosted extension.
+    extension_events: Mutex<BTreeMap<ExtensionId, crate::extension::ExtensionEventSubscription>>,
 }
 
 impl Assignment {
@@ -50,18 +89,119 @@ impl Assignment {
     }
 
     #[must_use]
+    pub(crate) fn renderer(&self) -> RendererId {
+        self.process.id
+    }
+
+    #[must_use]
+    pub(crate) fn tab(&self) -> Option<TabId> {
+        self.client.tab()
+    }
+
+    #[must_use]
     pub(crate) fn hosted_by(&self, renderer: crate::manager::RendererId) -> bool {
         self.process.id == renderer
     }
 
+    // https://w3c.github.io/ServiceWorker/#service-worker-client-concept
+    #[must_use]
+    pub(crate) fn authorize_origin(
+        &self,
+        tabs: &crate::browser::TabRegistry,
+        claim: &renderer::SerializedOrigin,
+    ) -> Option<url::Origin> {
+        match self.client.tab() {
+            Some(tab) => tabs.authorize_origin(tab, &self.site, claim),
+            None => self.site.authorize_origin(claim),
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn allows_url(&self, tabs: &crate::browser::TabRegistry, url: &url::Url) -> bool {
+        match self.client.tab() {
+            Some(tab) => tabs.allows_url(tab, &self.site, url),
+            None => self.site.allows_url(url),
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn allows_message_origin(
+        &self,
+        tabs: &crate::browser::TabRegistry,
+        claim: &renderer::SerializedOrigin,
+    ) -> bool {
+        match self.client.tab() {
+            Some(tab) => tabs.allows_message_origin(tab, &self.site, claim),
+            None => self.site.allows_message_origin(claim),
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn storage_key(
+        &self,
+        tabs: &crate::browser::TabRegistry,
+        claim: &renderer::SerializedOrigin,
+    ) -> Option<renderer::StorageKey> {
+        renderer::StorageKey::from_origin(&self.authorize_origin(tabs, claim)?)
+    }
+
+    #[must_use]
+    pub(crate) fn address_space(
+        &self,
+        tabs: &crate::browser::TabRegistry,
+        initiator: &url::Origin,
+    ) -> net::AddressSpace {
+        self.client.address_space(tabs, initiator)
+    }
+
     // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks
     pub(crate) fn refresh_grants(&self, tabs: &crate::browser::TabRegistry) {
-        let sites = tabs.granted_sites(self.tab, &self.site);
+        let sites = if let Some(tab) = self.client.tab() {
+            tabs.granted_sites(tab, &self.site)
+        } else {
+            let mut sites = HashSet::new();
+            if matches!(self.site, Site::Tuple(_) | Site::Extension(_)) {
+                sites.insert(self.site.clone());
+            }
+            sites
+        };
+        let key = match self.client.tab() {
+            Some(tab) => GrantKey::Tab(tab),
+            None => GrantKey::Assignment(self.id),
+        };
         self.registry
             .grants
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .updated(self.process.id, self.tab, sites);
+            .updated(self.process.id, key, sites);
+    }
+
+    // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts — a document that hosts a content script listens for that extension's events.
+    pub(crate) fn subscribe_content_script(&self, extension: ExtensionId) {
+        let mut events = self
+            .extension_events
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if events.contains_key(&extension) {
+            return;
+        }
+        let process = Arc::clone(&self.process);
+        let id = self.id;
+        let tab = self.tab();
+        let subscription = self.partition.extensions.hub().subscribe(
+            extension,
+            id,
+            crate::extension::ExtensionListenerKind::ContentScript { tab },
+            Box::new(move |event, frame| {
+                process.notify_lossy(HostNotice::ExtensionEvent {
+                    extension,
+                    target: id,
+                    frame,
+                    event: event.clone(),
+                })
+            }),
+        );
+        events.insert(extension, subscription);
     }
 
     pub(crate) async fn request(&self, command: RendererCommand) -> Result<Reply, TabError> {
@@ -124,6 +264,11 @@ impl Assignment {
         self.publish(&RendererWake::WaiterSettled(id))
     }
 
+    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-screencastFrame
+    pub(crate) fn publish_screencast_frame(&self, frame: renderer::ScreencastFrame) -> bool {
+        self.publish(&RendererWake::ScreencastFrame(frame))
+    }
+
     pub(crate) fn close_subscribers(&self) {
         self.subscribers
             .lock()
@@ -157,10 +302,11 @@ impl Drop for Assignment {
         logging::debug!(
             target: "browser::assignment",
             "assignment released: tab={:?} id={:?}",
-            self.tab,
+            self.client.tab(),
             self.id
         );
         self.registry.note_released(self.id);
+        self.partition.extensions.release_assignment(self.id);
         self.network.release_streams(self.id);
         self.partition.object_urls.unload_owner(self.id);
         self.registry
@@ -168,13 +314,21 @@ impl Drop for Assignment {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&self.id);
+        let key = match self.client.tab() {
+            Some(tab) => GrantKey::Tab(tab),
+            None => GrantKey::Assignment(self.id),
+        };
         self.registry
             .grants
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .released(self.process.id, self.tab);
+            .released(self.process.id, key);
         self.process.try_notify_release(self.id);
         self.process.assignments.fetch_sub(1, Ordering::Relaxed);
+        // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/renderer_host/render_process_host_impl.cc — the last tab lets go of the process now; its slot starts leaving the budget before the teardown finishes, and a waiting page may take it as soon as it is freed.
+        if self.process.assignments.load(Ordering::Relaxed) == 0 {
+            self.process.slot.begin_teardown();
+        }
         let _ = self.registry.releases.send(Arc::clone(&self.process));
     }
 }
@@ -188,58 +342,64 @@ pub(crate) struct AssignmentRegistry {
 }
 
 // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum GrantKey {
+    Tab(TabId),
+    // https://w3c.github.io/ServiceWorker/#service-worker-lifetime — a client-less assignment holds no tab, so its grant is kept per assignment.
+    Assignment(RendererAssignmentId),
+}
+
 #[derive(Default)]
 struct RendererGrants {
-    renderers: HashMap<RendererId, HashMap<TabId, (usize, HashSet<Site>)>>,
+    renderers: HashMap<RendererId, HashMap<GrantKey, (usize, HashSet<Site>)>>,
 }
 
 impl RendererGrants {
-    fn inserted(&mut self, renderer: RendererId, tab: TabId, sites: HashSet<Site>) {
-        let tabs = self.renderers.entry(renderer).or_default();
-        match tabs.get_mut(&tab) {
+    fn inserted(&mut self, renderer: RendererId, key: GrantKey, sites: HashSet<Site>) {
+        let grants = self.renderers.entry(renderer).or_default();
+        match grants.get_mut(&key) {
             Some((count, current)) => {
                 *count += 1;
                 *current = sites;
             }
             None => {
-                tabs.insert(tab, (1, sites));
+                grants.insert(key, (1, sites));
             }
         }
     }
 
-    fn updated(&mut self, renderer: RendererId, tab: TabId, sites: HashSet<Site>) {
-        let tabs = self.renderers.entry(renderer).or_default();
-        match tabs.get_mut(&tab) {
+    fn updated(&mut self, renderer: RendererId, key: GrantKey, sites: HashSet<Site>) {
+        let grants = self.renderers.entry(renderer).or_default();
+        match grants.get_mut(&key) {
             Some((_, current)) => *current = sites,
             None => {
-                tabs.insert(tab, (1, sites));
+                grants.insert(key, (1, sites));
             }
         }
     }
 
-    fn released(&mut self, renderer: RendererId, tab: TabId) {
-        let Some(tabs) = self.renderers.get_mut(&renderer) else {
+    fn released(&mut self, renderer: RendererId, key: GrantKey) {
+        let Some(grants) = self.renderers.get_mut(&renderer) else {
             return;
         };
-        if let Some((count, _)) = tabs.get_mut(&tab) {
+        if let Some((count, _)) = grants.get_mut(&key) {
             *count -= 1;
             if *count == 0 {
-                tabs.remove(&tab);
+                grants.remove(&key);
             }
         }
-        if tabs.is_empty() {
+        if grants.is_empty() {
             self.renderers.remove(&renderer);
         }
     }
 
     fn hosts(&self, renderer: RendererId, origin: &url::Origin) -> bool {
-        let Some(site) = net::site_for_origin(origin) else {
+        let Some(site) = Site::for_origin(origin) else {
             return false;
         };
-        let site = Site::Tuple(site);
         self.renderers
             .get(&renderer)
-            .is_some_and(|tabs| tabs.values().any(|(_, sites)| sites.contains(&site)))
+            .is_some_and(|grants| grants.values().any(|(_, sites)| sites.contains(&site)))
     }
 }
 
@@ -254,37 +414,90 @@ impl AssignmentRegistry {
         }
     }
 
+    // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/renderer_host/render_process_host_impl.cc — a closed tab's renderer is already on its way out, even though its task keeps the assignment until shutdown finishes. A page that needs the budget must wait for that teardown rather than fail, and only the tab's last assignment releases the process.
+    pub(crate) fn begin_tab_teardown(&self, tab: TabId) {
+        let closing: Vec<Arc<Assignment>> = self
+            .live
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .filter_map(Weak::upgrade)
+            .filter(|assignment| assignment.client.tab() == Some(tab))
+            .collect();
+        for assignment in closing {
+            if assignment.process.assignments.load(Ordering::Relaxed) == 1 {
+                assignment.process.slot.begin_teardown();
+            }
+        }
+    }
+
     pub(crate) fn reserve(
         self: &Arc<Self>,
         process: Arc<RendererHandle>,
-        tab: TabId,
+        client: AssignmentClient,
         site: Site,
         network: TabNetworkHandle,
         partition: PartitionServices,
     ) -> Arc<Assignment> {
         let id = RendererAssignmentId::new(self.next.fetch_add(1, Ordering::Relaxed));
+        let extension_events = Mutex::new(BTreeMap::new());
+        match site {
+            // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — a worker is a task queue, not a context hub subscriber, so the browser hands its events to the broker.
+            Site::Extension(extension)
+                if !matches!(&client, AssignmentClient::ServiceWorker { .. }) =>
+            {
+                // https://developer.chrome.com/docs/extensions/reference/api — each extension context listens for itself, so a broadcast counts contexts, not renderers.
+                let process = Arc::clone(&process);
+                extension_events
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(
+                        extension,
+                        partition.extensions.hub().subscribe(
+                            extension,
+                            id,
+                            crate::extension::ExtensionListenerKind::ExtensionContext,
+                            Box::new(move |event, frame| {
+                                process.notify_lossy(HostNotice::ExtensionEvent {
+                                    extension,
+                                    target: id,
+                                    frame,
+                                    event: event.clone(),
+                                })
+                            }),
+                        ),
+                    );
+            }
+            Site::Extension(_) | Site::Tuple(_) | Site::Opaque(_) => {}
+        }
         let assignment = Arc::new(Assignment {
             id,
             process,
             registry: Arc::clone(self),
-            tab,
+            client,
             site: site.clone(),
             network,
             partition,
+            websockets: Arc::new(crate::websocket::WebSocketRegistry::default()),
             subscribers: Mutex::new(Vec::new()),
+            extension_events,
         });
         self.live
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(id, Arc::downgrade(&assignment));
         let mut sites = HashSet::new();
-        if matches!(site, Site::Tuple(_)) {
+        if !matches!(site, Site::Opaque(_)) {
             sites.insert(site);
         }
+        let key = match assignment.tab() {
+            Some(tab) => GrantKey::Tab(tab),
+            None => GrantKey::Assignment(id),
+        };
         self.grants
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .inserted(assignment.process.id, tab, sites);
+            .inserted(assignment.process.id, key, sites);
         assignment
             .process
             .assignments
@@ -312,6 +525,25 @@ impl AssignmentRegistry {
             .hosts(renderer, origin)
     }
 
+    pub(crate) fn assignments_for_site(&self, site: &Site) -> Vec<Arc<Assignment>> {
+        self.live
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .filter_map(Weak::upgrade)
+            .filter(|assignment| assignment.site == *site)
+            .collect()
+    }
+
+    #[must_use]
+    pub(crate) fn live_assignment(&self, id: RendererAssignmentId) -> Option<Arc<Assignment>> {
+        self.live
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&id)
+            .and_then(Weak::upgrade)
+    }
+
     pub(crate) fn close_renderer(&self, renderer: crate::manager::RendererId) {
         let assignments: Vec<Arc<Assignment>> = self
             .live
@@ -337,7 +569,7 @@ impl AssignmentRegistry {
 
 #[cfg(test)]
 mod tests {
-    use super::RendererGrants;
+    use super::{GrantKey, RendererGrants};
     use crate::actor::TabId;
     use crate::manager::RendererId;
     use crate::site::Site;
@@ -360,7 +592,7 @@ mod tests {
         let mut grants = RendererGrants::default();
         grants.inserted(
             renderer,
-            tab,
+            GrantKey::Tab(tab),
             HashSet::from([site("https://main.example/")]),
         );
         assert!(grants.hosts(renderer, &origin("https://cdn.main.example/x")));
@@ -369,7 +601,7 @@ mod tests {
 
         grants.updated(
             renderer,
-            tab,
+            GrantKey::Tab(tab),
             HashSet::from([site("https://main.example/"), site("https://bank.example/")]),
         );
         assert!(grants.hosts(renderer, &origin("https://bank.example/")));
@@ -381,14 +613,14 @@ mod tests {
         let tab = TabId::new(1);
         let sites = HashSet::from([site("https://main.example/")]);
         let mut grants = RendererGrants::default();
-        grants.inserted(renderer, tab, sites.clone());
-        grants.inserted(renderer, tab, sites);
-        grants.released(renderer, tab);
+        grants.inserted(renderer, GrantKey::Tab(tab), sites.clone());
+        grants.inserted(renderer, GrantKey::Tab(tab), sites);
+        grants.released(renderer, GrantKey::Tab(tab));
         assert!(
             grants.hosts(renderer, &origin("https://main.example/")),
             "a replaced assignment still holds the tab"
         );
-        grants.released(renderer, tab);
+        grants.released(renderer, GrantKey::Tab(tab));
         assert!(!grants.hosts(renderer, &origin("https://main.example/")));
     }
 }

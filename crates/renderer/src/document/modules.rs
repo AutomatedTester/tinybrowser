@@ -352,7 +352,10 @@ impl Document {
         root_checked: bool,
     ) -> Result<(), ()> {
         let url = &key.url;
-        if url.scheme() != "http" && url.scheme() != "https" {
+        if !matches!(
+            url.scheme(),
+            "http" | "https" | web_origin::EXTENSION_SCHEME
+        ) {
             return Err(());
         }
         let (inputs, delays_load) = {
@@ -455,9 +458,7 @@ impl Document {
             let world = self.world.borrow();
             match url.scheme() {
                 // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-single-module-script
-                "blob" => world
-                    .object_url_contents(url.as_str())
-                    .map(|contents| contents.to_string().into_bytes()),
+                "blob" => world.object_url_text(url.as_str()).map(String::into_bytes),
                 "data" => {
                     // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-single-module-script
                     crate::engine::decode_data_url_bounded(url.as_str())

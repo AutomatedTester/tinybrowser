@@ -1,0 +1,28 @@
+id: effect-no-imperative-run
+valid:
+  - |
+    const fibers = yield* FiberMap.make<bigint, FetchOutcome>();
+    const runFetch = yield* FiberMap.runtimePromise(fibers)<Network>();
+  - |
+    const program = Effect.gen(function* () {
+      return yield* work;
+    });
+  - |
+    const wake = Effect.runSync(Queue.dropping<void>(1));
+  - |
+    export function makeFetchHttpClient(fetchImpl: FetchLike): HttpClient.HttpClient {
+      return Effect.runSync(build(fetchImpl));
+    }
+invalid:
+  - |
+    export function makeOtherClient(fetchImpl: FetchLike): HttpClient.HttpClient {
+      return Effect.runSync(build(fetchImpl));
+    }
+  - |
+    const value = Effect.runSync(effect);
+  - |
+    await Effect.runPromise(program);
+  - |
+    Effect.runFork(loop);
+  - |
+    const load = Effect.runPromiseWith(context)(effect);

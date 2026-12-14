@@ -47,7 +47,7 @@ pub(crate) async fn create(state: &Arc<BidiState>, params: &Value) -> BidiResult
     if !matches!(kind, "tab" | "window") {
         return Err(BidiError::invalid_argument(format!("invalid type: {kind}")));
     }
-    let _background = optional_bool(map, "background")?;
+    let background = optional_bool(map, "background")?.unwrap_or(false);
     let ref_tab = if let Some(ref_ctx) = optional_str(map, "referenceContext")? {
         let (tab, frame) = resolve_context(state, ref_ctx).await?;
         if frame != FrameId::MAIN {
@@ -85,6 +85,9 @@ pub(crate) async fn create(state: &Arc<BidiState>, params: &Value) -> BidiResult
         .map_err(|err| BidiError::unknown_error(err.to_string()))?;
     let _ = tab.load_html("<!doctype html><title></title>").await;
     state.attach_tab(tab.id(), crate::bidi::TabAttach::Created);
+    if !background {
+        crate::lock(&state.client_windows).activate(tab.id());
+    }
     Ok(json!({
         "context": format_context_id(tab.id(), FrameId::MAIN),
         "userContext": user_context.as_str(),
@@ -243,7 +246,7 @@ pub(crate) async fn navigate(state: &Arc<BidiState>, params: &Value) -> BidiResu
             .navigations
             .lock()
             .await
-            .request(tab.id(), frame, resolved.as_str());
+            .request(tab.id(), frame, resolved.as_str(), wait == "none");
     let events = tab.subscribe().ok();
 
     let begun = async {
@@ -327,8 +330,13 @@ async fn wait_unless_aborted(
     events: Option<tokio::sync::mpsc::Receiver<TabEvent>>,
     mut ended: tokio::sync::oneshot::Receiver<NavigationEnd>,
 ) -> Result<Option<String>, BidiError> {
+    // https://w3c.github.io/webdriver-bidi/#await-a-navigation — `wait: none` waits for "committed", and a failed navigation ends the wait with an error.
     if wait == "none" {
-        return Ok(None);
+        return navigation_end(
+            ended
+                .await
+                .map_err(|_| BidiError::unknown_error("the navigation ended without a status"))?,
+        );
     }
     if let Ok(end) = ended.try_recv() {
         return navigation_end(end);
@@ -342,7 +350,7 @@ async fn wait_unless_aborted(
 
 fn navigation_end(end: NavigationEnd) -> Result<Option<String>, BidiError> {
     match end {
-        NavigationEnd::Aborted { url } => Ok(Some(url)),
+        NavigationEnd::Aborted { url } | NavigationEnd::Committed { url } => Ok(Some(url)),
         NavigationEnd::Failed => Err(BidiError::unknown_error("navigation failed")),
     }
 }
@@ -400,11 +408,12 @@ pub(crate) async fn reload(state: &Arc<BidiState>, params: &Value) -> BidiResult
         .document_url(frame)
         .await
         .map_err(|err| BidiError::unknown_error(err.to_string()))?;
-    let (nav_id, ended) = state
-        .navigations
-        .lock()
-        .await
-        .request(tab.id(), frame, &url);
+    let (nav_id, ended) =
+        state
+            .navigations
+            .lock()
+            .await
+            .request(tab.id(), frame, &url, wait == "none");
     let events = tab.subscribe().ok();
     let begun = async {
         if frame == FrameId::MAIN {
@@ -482,12 +491,14 @@ pub(crate) async fn traverse_history(state: &Arc<BidiState>, params: &Value) -> 
 pub(crate) async fn activate(state: &Arc<BidiState>, params: &Value) -> BidiResult {
     let map = require_object(params, "params")?;
     let ctx = require_str(map, "context")?;
-    let (_tab, frame) = resolve_context(state, ctx).await?;
+    let (tab, frame) = resolve_context(state, ctx).await?;
     if frame != FrameId::MAIN {
         return Err(BidiError::invalid_argument(
             "activate requires a top-level browsing context",
         ));
     }
+    let _transition = state.client_window_transition.lock().await;
+    crate::lock(&state.client_windows).activate(tab.id());
     Ok(json!({}))
 }
 
@@ -1181,7 +1192,9 @@ mod tests {
             id: FrameId::new(id),
             parent: parent.map(FrameId::new),
             url: url.to_owned(),
+            document_id: String::new(),
             name: None,
+            content_scripts: Vec::new(),
         }
     }
 

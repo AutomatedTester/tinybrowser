@@ -59,6 +59,7 @@ env:
   WPT_SHARDS_PER_CHUNK: "12"
   WPT_TEST_TYPES: ${{ inputs.test-types || 'testharness crashtest reftest wdspec' }}
   WPT_EXCLUDE: ${{ inputs.exclude || 'worker' }}
+  WPT_MAX_INFRA: "25"
 
 jobs:
   wpt-plan:
@@ -105,6 +106,23 @@ jobs:
         with:
           name: wpt-manifest
           path: wpt-manifest/
+          retention-days: 3
+      - name: Fetch the published WPT history
+        run: |
+          set -euo pipefail
+          mkdir -p wpt-history
+          url="https://raw.githubusercontent.com/tinybrowser-dev/tinybrowser-wpt-results/main/history.jsonl.gz"
+          if curl -fsSL "$url" -o wpt-history/history.jsonl.gz; then
+            echo "history: $(zcat wpt-history/history.jsonl.gz | wc -l) scored runs"
+          else
+            rm -f wpt-history/history.jsonl.gz
+            echo "::warning::no published history at $url; chunk retries are skipped"
+            echo "unavailable" > wpt-history/UNAVAILABLE
+          fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wpt-history
+          path: wpt-history/
           retention-days: 3
 
   build-browser-wpt:
@@ -222,6 +240,10 @@ jobs:
         with:
           name: wpt-manifest
           path: wpt-manifest
+      - uses: actions/download-artifact@v8
+        with:
+          name: wpt-history
+          path: wpt-history
       - name: Shared manifest
         run: |
           if [[ -f wpt-manifest/MANIFEST.json ]]; then
@@ -242,11 +264,28 @@ jobs:
           last=$(( ${{ matrix.chunk }} * WPT_SHARDS_PER_CHUNK ))
           python3 tools/wpt/cli.py run in-process / \
             --fast-binary "$PWD/wpt-harness" \
+            --history "$PWD/wpt-history/history.jsonl.gz" \
+            --sha "$GITHUB_SHA" \
+            --wpt-revision "${{ steps.wpt.outputs.rev }}" \
             --jobs 1 \
             --workers 3 \
             --shards "$(( WPT_HARNESS_CHUNKS * WPT_SHARDS_PER_CHUNK ))" \
             --shard "$first-$last" \
             --report "$REPORT" 2>&1 | tee "$RAW"
+      - name: Classify infrastructure failures
+        if: ${{ always() }}
+        env:
+          REPORT: ${{ github.workspace }}/wpt-report-harness-${{ matrix.chunk }}.json
+        run: |
+          set -euo pipefail
+          if [[ ! -f "$REPORT" ]]; then
+            echo "::error::$REPORT missing; the chunk produced no report"
+            exit 1
+          fi
+          python3 tools/wpt/cli.py report-health --report "$REPORT" \
+            --chunk "harness-${{ matrix.chunk }}" --max-infra "$WPT_MAX_INFRA" \
+            --summary-out health.md
+          cat health.md >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() }}
         with:
@@ -265,7 +304,7 @@ jobs:
 
   wpt-webdriver:
     name: "wpt: webdriver #${{ matrix.chunk }}"
-    needs: [wpt-plan, build-browser-wpt]
+    needs: [wpt-plan, wpt-build-tools, build-browser-wpt]
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     strategy:
@@ -291,6 +330,14 @@ jobs:
         with:
           name: wpt-manifest
           path: wpt-manifest
+      - uses: actions/download-artifact@v8
+        with:
+          name: wpt-report-bin
+          path: bin
+      - uses: actions/download-artifact@v8
+        with:
+          name: wpt-history
+          path: wpt-history
       - name: Shared manifest
         run: |
           if [[ -f wpt-manifest/MANIFEST.json ]]; then
@@ -304,9 +351,10 @@ jobs:
           BINARY: ${{ github.workspace }}/tinybrowser-wpt
           REPORT: ${{ github.workspace }}/wpt-report-webdriver-${{ matrix.chunk }}.json
           RAW: ${{ github.workspace }}/wpt-report-webdriver-${{ matrix.chunk }}.raw.log
+          WPT_REPORT_BIN: ${{ github.workspace }}/bin/wpt-report
         run: |
           set -euo pipefail
-          chmod +x "$BINARY"
+          chmod +x "$BINARY" bin/wpt-report
           excludes=()
           for value in $WPT_EXCLUDE; do excludes+=("--exclude=$value"); done
           types=()
@@ -319,6 +367,9 @@ jobs:
             --exclude-in-process \
             --shard "${{ matrix.chunk }}" \
             --shards "$WPT_WEBDRIVER_CHUNKS" \
+            --history "$PWD/wpt-history/history.jsonl.gz" \
+            --sha "$GITHUB_SHA" \
+            --wpt-revision "${{ steps.wpt.outputs.rev }}" \
             -- \
             --no-manifest-update \
             --log-wptreport "$REPORT" \
@@ -327,6 +378,20 @@ jobs:
             --processes 4 \
             "${excludes[@]}" \
             --test-types "${types[@]}"
+      - name: Classify infrastructure failures
+        if: ${{ always() }}
+        env:
+          REPORT: ${{ github.workspace }}/wpt-report-webdriver-${{ matrix.chunk }}.json
+        run: |
+          set -euo pipefail
+          if [[ ! -f "$REPORT" ]]; then
+            echo "::error::$REPORT missing; the chunk produced no report"
+            exit 1
+          fi
+          python3 tools/wpt/cli.py report-health --report "$REPORT" \
+            --chunk "webdriver-${{ matrix.chunk }}" --max-infra "$WPT_MAX_INFRA" \
+            --summary-out health.md
+          cat health.md >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() }}
         with:
@@ -492,9 +557,12 @@ jobs:
           publish_status=$?
           set -e
           report=""
+          mkdir -p wpt-regressions
           if [[ "$publish_status" -eq 0 ]]; then
             report="$(python3 tools/wpt/cli.py summary --data "$scratch" 2>&1)"
+            cp "$scratch/regressions.json" wpt-regressions/regressions.json
           fi
+          printf '%s\n%s\n' "$publish" "$report" > wpt-regressions/report.txt
           {
             echo
             echo "## WPT regressions (report only, not a check result)"
@@ -508,6 +576,13 @@ jobs:
             fi
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() && hashFiles('wpt-regressions/report.txt') != '' }}
+        with:
+          name: wpt-regressions-report
+          path: wpt-regressions/
+          if-no-files-found: error
+          retention-days: 30
       - uses: actions/create-github-app-token@v3
         id: app-token
         if: ${{ !cancelled() && github.ref == 'refs/heads/main' && github.event_name == 'push' }}
@@ -537,6 +612,10 @@ jobs:
             results
           python3 tools/wpt/cli.py publish \
             --record run.json --data results --sha "$GITHUB_SHA"
+          python3 tools/wpt/cli.py regression-state \
+            --diff results/regressions.json \
+            --previous-state results/regressions-issue.json \
+            --out results/regressions-issue.json
           python3 tools/wpt/cli.py summary --data results >> "$GITHUB_STEP_SUMMARY"
           cd results
           if [[ -z "$(git status --porcelain)" ]]; then
@@ -552,6 +631,8 @@ jobs:
         if: ${{ always() && steps.publish.outcome == 'success' && hashFiles('results/regressions.json') != '' }}
         with:
           name: wpt-regressions
-          path: results/regressions.json
+          path: |
+            results/regressions.json
+            results/regressions-issue.json
           if-no-files-found: error
           retention-days: 7

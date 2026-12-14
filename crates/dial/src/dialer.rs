@@ -17,6 +17,8 @@ use crate::{DialHead, Initiator, dial_failure, outbound_request, sent_headers, w
 pub struct DialOptions {
     pub overrides: net::RequestOverrides,
     pub credentials: Option<net::BasicCredentials>,
+    // https://developer.chrome.com/docs/extensions/develop/concepts/network-requests — an extension whose manifest grants the host reaches it without a CORS check
+    pub cors_exempt: bool,
 }
 
 pub trait Admission: Send + Sync {
@@ -137,6 +139,7 @@ impl Dialer {
         outbound.credentials = options.credentials;
         outbound.overrides = options.overrides;
         outbound.owner = self.owner;
+        outbound.cors_exempt = options.cors_exempt;
         // https://www.rfc-editor.org/rfc/rfc9111#section-4.1
         let mut sent = sent_headers(&outbound);
         if let Some(cookie) = self.agent.outbound_cookie_header(&outbound) {
@@ -436,6 +439,19 @@ mod tests {
                 })
             })
         }
+
+        fn websocket(
+            &self,
+            _request: net::WireWebSocketRequest,
+            _budget: net::HopBudget,
+        ) -> Pin<Box<dyn Future<Output = Result<net::WireWebSocket, NetError>> + Send + '_>>
+        {
+            Box::pin(async {
+                Err(NetError::Transport(net::TransportError::Connect(
+                    "the recording transport has no sockets".into(),
+                )))
+            })
+        }
     }
 
     fn test_request(url: &str, policy: RequestPolicy, referrer: ReferrerRequest) -> DialRequest {
@@ -489,6 +505,19 @@ mod tests {
                         address_space: net::AddressSpace::Public,
                     })
                 }
+            })
+        }
+
+        fn websocket(
+            &self,
+            _request: net::WireWebSocketRequest,
+            _budget: net::HopBudget,
+        ) -> Pin<Box<dyn Future<Output = Result<net::WireWebSocket, NetError>> + Send + '_>>
+        {
+            Box::pin(async {
+                Err(NetError::Transport(net::TransportError::Connect(
+                    "the revalidating transport has no sockets".into(),
+                )))
             })
         }
     }
@@ -621,6 +650,7 @@ mod tests {
                 DialOptions {
                     overrides: overrides.clone(),
                     credentials: None,
+                    cors_exempt: false,
                 },
                 &Unlimited,
                 DialDelivery::Buffered,
@@ -639,6 +669,7 @@ mod tests {
                 DialOptions {
                     overrides,
                     credentials: None,
+                    cors_exempt: false,
                 },
                 &Unlimited,
                 DialDelivery::Buffered,

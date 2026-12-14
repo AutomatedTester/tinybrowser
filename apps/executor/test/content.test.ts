@@ -1,14 +1,9 @@
-import { describe, expect, test } from "bun:test";
+import { describe, test, expect } from "vitest";
 
 import type { BrowserTab } from "@tinybrowser/wasm";
 
-import {
-  extractMarkdown,
-  extractStructured,
-  renderContentBlocks,
-  type ContentBlock,
-  type StructuredExtract,
-} from "../content.js";
+import { extractMarkdown, extractStructured, renderContentBlocks } from "../content.js";
+import type { ContentBlock, StructuredExtract } from "../content.js";
 
 function fakeTab(payload: unknown): {
   readonly tab: BrowserTab;
@@ -16,7 +11,8 @@ function fakeTab(payload: unknown): {
 } {
   const calls: Array<{ source: string; timeoutMs: number }> = [];
   const tab = {
-    evalBounded(source: string, timeoutMs: number): string {
+    evaluate(source: string, options?: { timeoutMs?: number }): string {
+      const timeoutMs = options?.timeoutMs ?? 0;
       calls.push({ source, timeoutMs });
       return typeof payload === "string" ? payload : JSON.stringify(payload);
     },

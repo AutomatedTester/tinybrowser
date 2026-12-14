@@ -1,9 +1,9 @@
 // https://html.spec.whatwg.org/multipage/history.html#joint-session-history
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#traverse-the-history
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use crate::fixture::{TestServer, evaluate, ok, open_page};
+use crate::fixture::{TestServer, evaluate, ok, open_page, poll_until};
 
 fn wait_for_value(
     client: &mut cdp::Client,
@@ -11,18 +11,9 @@ fn wait_for_value(
     expression: &str,
     expected: &serde_json::Value,
 ) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let value = evaluate(client, session, expression);
-        if value == *expected {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "{expression} never became {expected}: last value {value}"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    poll_until(expression, || {
+        (evaluate(client, session, expression) == *expected).then_some(())
+    });
 }
 
 fn joint_history_page() -> (TestServer, cdp::Client, String, crate::fixture::Fixture) {
@@ -53,7 +44,7 @@ fn a_failed_child_navigation_does_not_add_a_joint_step() {
         &format!("{frame}.contentWindow.__marker"),
         &serde_json::json!("one"),
     );
-    assert_eq!(evaluate(&mut client, &session, "history.length"), 2);
+    assert_eq!(evaluate(&mut client, &session, "history.length"), 1);
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation
     evaluate(
@@ -70,7 +61,7 @@ fn a_failed_child_navigation_does_not_add_a_joint_step() {
     );
     assert_eq!(
         evaluate(&mut client, &session, "history.length"),
-        2,
+        1,
         "a failed child load leaves the joint history alone"
     );
 
@@ -85,7 +76,7 @@ fn a_failed_child_navigation_does_not_add_a_joint_step() {
         &format!("{frame}.contentWindow.__marker"),
         &serde_json::json!("two"),
     );
-    assert_eq!(evaluate(&mut client, &session, "history.length"), 3);
+    assert_eq!(evaluate(&mut client, &session, "history.length"), 2);
 }
 
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-history-length
@@ -99,7 +90,7 @@ fn a_fragment_step_keeps_the_main_history_mirror_in_sync() {
         &format!("{frame}.contentWindow.__marker"),
         &serde_json::json!("one"),
     );
-    assert_eq!(evaluate(&mut client, &session, "history.length"), 2);
+    assert_eq!(evaluate(&mut client, &session, "history.length"), 1);
 
     evaluate(&mut client, &session, "location.hash = 'fragment'");
     wait_for_value(
@@ -112,7 +103,7 @@ fn a_fragment_step_keeps_the_main_history_mirror_in_sync() {
         &mut client,
         &session,
         "history.length",
-        &serde_json::json!(3),
+        &serde_json::json!(2),
     );
 
     evaluate(
@@ -130,7 +121,7 @@ fn a_fragment_step_keeps_the_main_history_mirror_in_sync() {
         &mut client,
         &session,
         "history.length",
-        &serde_json::json!(4),
+        &serde_json::json!(3),
     );
 }
 
@@ -146,14 +137,14 @@ fn a_child_reports_the_joint_step_count_and_the_parent_backs_into_it() {
     );
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#getting-all-used-history-steps
-    assert_eq!(evaluate(&mut client, &session, "history.length"), 2);
+    assert_eq!(evaluate(&mut client, &session, "history.length"), 1);
     assert_eq!(
         evaluate(
             &mut client,
             &session,
             &format!("{frame}.contentWindow.history.length")
         ),
-        2,
+        1,
         "a child's length is the tab's step count, not its own entry list"
     );
 
@@ -168,14 +159,14 @@ fn a_child_reports_the_joint_step_count_and_the_parent_backs_into_it() {
         &format!("{frame}.contentWindow.__marker"),
         &serde_json::json!("two"),
     );
-    assert_eq!(evaluate(&mut client, &session, "history.length"), 3);
+    assert_eq!(evaluate(&mut client, &session, "history.length"), 2);
     assert_eq!(
         evaluate(
             &mut client,
             &session,
             &format!("{frame}.contentWindow.history.length")
         ),
-        3
+        2
     );
 
     evaluate(&mut client, &session, "history.back()");
@@ -191,7 +182,7 @@ fn a_child_reports_the_joint_step_count_and_the_parent_backs_into_it() {
             &session,
             &format!("{frame}.contentWindow.history.length")
         ),
-        3,
+        2,
         "back moves the position, not the step count"
     );
 

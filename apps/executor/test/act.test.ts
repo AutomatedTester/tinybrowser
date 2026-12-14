@@ -1,26 +1,16 @@
-import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { existsSync } from "node:fs";
+import { describe, test, expect, beforeAll, afterAll } from "vitest";
+
 import { createServer } from "node:http";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 
 import type { BrowserTab, TinyBrowser } from "@tinybrowser/wasm";
+import type { TinyBrowserPromise } from "@tinybrowser/wasm/promise";
 
 import { parseActions, runActions } from "../act.js";
 import { collectScrollMetrics, formatSnapshot } from "../snapshot.js";
 import type { StoredRefEntry, StoredSnapshot } from "../store.js";
-
-setDefaultTimeout(30_000);
-
-const WASM_DIST_DIR = fileURLToPath(
-  new URL("../../../packages/wasm/dist/", import.meta.url),
-);
-const WASM_DIRECTORY = join(WASM_DIST_DIR, "wasm");
-const HAS_WASM_DIST =
-  existsSync(join(WASM_DIST_DIR, "index.js")) &&
-  existsSync(join(WASM_DIRECTORY, "tinybrowser.js")) &&
-  existsSync(join(WASM_DIRECTORY, "tinybrowser.core.wasm"));
+import { HAS_WASM_DIST, WASM_DIRECTORY } from "./wasm-dist.js";
 
 const APP_PATH = "/app";
 const OTHER_PATH = "/other";
@@ -102,7 +92,7 @@ interface LiveServer {
 }
 
 let live: LiveServer;
-let browser: TinyBrowser;
+let browser: TinyBrowserPromise;
 
 async function startServer(): Promise<LiveServer> {
   const server = createServer(
@@ -139,13 +129,13 @@ async function startServer(): Promise<LiveServer> {
     baseUrl: `http://127.0.0.1:${address.port}`,
     close: async () => {
       server.closeAllConnections();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await new Promise<void>((resolve) => { server.close(() => resolve()); });
     },
   };
 }
 
 function snapshotStored(tab: BrowserTab): StoredSnapshot {
-  const tree = tab.axTree({
+  const tree = tab.getFullAXTree({
     includeIgnored: false,
     includeText: true,
     maxNodes: 2000,
@@ -198,10 +188,10 @@ function fakeRef(
   return { ...base, ref, name, nth: 99 };
 }
 
-async function openApp(): Promise<{ tab: BrowserTab; context: ReturnType<TinyBrowser["createContext"]> }> {
-  const context = browser.createContext();
-  const tab = context.openTab();
-  const navigation = await tab.goto(`${live.baseUrl}${APP_PATH}`, {
+async function openApp(): Promise<{ tab: BrowserTab; context: ReturnType<TinyBrowser["createUserContext"]> }> {
+  const context = browser.createUserContext();
+  const tab = context.createTab();
+  const navigation = await tab.navigate(`${live.baseUrl}${APP_PATH}`, {
     waitUntil: "load",
   });
   expect(navigation.ok).toBe(true);
@@ -222,27 +212,38 @@ describe("act parsing", () => {
   });
 });
 
-describe.if(HAS_WASM_DIST)("live act actions", () => {
+describe.runIf(HAS_WASM_DIST)("live act actions", () => {
   beforeAll(async () => {
-    const [{ createTinyBrowser }, nodeModule, { instantiate }] =
-      await Promise.all([
-        import("@tinybrowser/wasm"),
-        import("@tinybrowser/wasm/node"),
-        import("@tinybrowser/wasm/instantiate"),
-      ]);
+    const [{ createTinyBrowser, headerWebSocket }, { instantiate }] = await Promise.all([
+      import("@tinybrowser/wasm/promise"),
+      import("@tinybrowser/wasm/instantiate"),
+    ]);
+    const { readFile } = await import("node:fs/promises");
+    const names = [
+      "tinybrowser.core.wasm",
+      "tinybrowser.core2.wasm",
+      "tinybrowser.core3.wasm",
+    ];
+    const bytes = Object.fromEntries(
+      await Promise.all(
+        names.map(
+          async (name) =>
+            [name, new Uint8Array(await readFile(join(WASM_DIRECTORY, name)))] as const,
+        ),
+      ),
+    );
     live = await startServer();
     browser = await createTinyBrowser({
       instantiate,
-      module: nodeModule.createNodeModuleLoader(
-        join(WASM_DIRECTORY, "tinybrowser.core.wasm"),
-      ),
-      wasi: nodeModule.createNodeWasi(),
-      transport: nodeModule.createNodeTransport(),
+      module: { bytes },
+      fetch: globalThis.fetch,
+      webSocket: headerWebSocket,
+      files: {},
     });
   });
 
   afterAll(async () => {
-    browser.dispose();
+    await browser.close();
     await live.close();
   });
   test("clicks by ref, selector, and modifier-free pointer", async () => {
@@ -256,13 +257,13 @@ describe.if(HAS_WASM_DIST)("live act actions", () => {
       );
       expect(byRef.ok).toBe(true);
       expect(byRef.executed).toBe(1);
-      expect(tab.eval("String(window.__count)")).toBe("1");
+      expect(tab.evaluate("String(window.__count)")).toBe("1");
 
       const bySelector = await runActions(tab, [
         { op: "click", selector: "#increment" },
       ]);
       expect(bySelector.ok).toBe(true);
-      expect(tab.eval("String(window.__count)")).toBe("2");
+      expect(tab.evaluate("String(window.__count)")).toBe("2");
     } finally {
       tab.dispose();
       context.dispose();
@@ -292,9 +293,9 @@ describe.if(HAS_WASM_DIST)("live act actions", () => {
       );
       expect(result.ok).toBe(true);
       expect(result.executed).toBe(2);
-      expect(tab.eval("String(window.__fill)")).toBe("Ada");
-      expect(tab.eval("String(window.__change)")).toBe("Ada");
-      expect(tab.eval("String(window.__key)")).toBe("Enter:true:true");
+      expect(tab.evaluate("String(window.__fill)")).toBe("Ada");
+      expect(tab.evaluate("String(window.__change)")).toBe("Ada");
+      expect(tab.evaluate("String(window.__key)")).toBe("Enter:true:true");
     } finally {
       tab.dispose();
       context.dispose();
@@ -316,7 +317,7 @@ describe.if(HAS_WASM_DIST)("live act actions", () => {
       );
       expect(result.ok).toBe(true);
       expect(result.executed).toBe(2);
-      expect(tab.eval("String(window.__select)")).toBe("c");
+      expect(tab.evaluate("String(window.__select)")).toBe("c");
     } finally {
       tab.dispose();
       context.dispose();
@@ -337,7 +338,7 @@ describe.if(HAS_WASM_DIST)("live act actions", () => {
         { snapshotId: snapshot.snapshotId, storedSnapshot: snapshot },
       );
       expect(checked.ok).toBe(true);
-      expect(tab.eval("String(window.__checked)")).toBe("true");
+      expect(tab.evaluate("String(window.__checked)")).toBe("true");
 
       const unchecked = await runActions(
         tab,
@@ -345,7 +346,7 @@ describe.if(HAS_WASM_DIST)("live act actions", () => {
         { snapshotId: snapshot.snapshotId, storedSnapshot: snapshot },
       );
       expect(unchecked.ok).toBe(true);
-      expect(tab.eval("String(window.__checked)")).toBe("false");
+      expect(tab.evaluate("String(window.__checked)")).toBe("false");
     } finally {
       tab.dispose();
       context.dispose();
@@ -373,7 +374,7 @@ describe.if(HAS_WASM_DIST)("live act actions", () => {
         { op: "scroll", direction: "down", amount: 4 },
       ]);
       expect(scrolled.ok).toBe(true);
-      expect(Number(tab.eval("String(window.scrollY)"))).toBeGreaterThan(0);
+      expect(Number(tab.evaluate("String(window.scrollY)"))).toBeGreaterThan(0);
     } finally {
       tab.dispose();
       context.dispose();
@@ -402,7 +403,7 @@ describe.if(HAS_WASM_DIST)("live act actions", () => {
         { snapshotId: snapshot.snapshotId, storedSnapshot: snapshot },
       );
       expect(result.ok).toBe(true);
-      expect(tab.eval("String(window.__upload)")).toBe(
+      expect(tab.evaluate("String(window.__upload)")).toBe(
         "1:note.txt:text/plain",
       );
     } finally {
@@ -437,7 +438,7 @@ describe.if(HAS_WASM_DIST)("live act actions", () => {
     try {
       const snapshot = snapshotStored(tab);
       const increment = refFor(snapshot, "button", "Increment");
-      const navigation = await tab.goto(`${live.baseUrl}${OTHER_PATH}`, {
+      const navigation = await tab.navigate(`${live.baseUrl}${OTHER_PATH}`, {
         waitUntil: "load",
       });
       expect(navigation.ok).toBe(true);
@@ -451,7 +452,7 @@ describe.if(HAS_WASM_DIST)("live act actions", () => {
       expect(staleSnapshot.code).toBe("stale_snapshot");
       expect(staleSnapshot.executed).toBe(0);
 
-      await tab.goto(`${live.baseUrl}${APP_PATH}`, { waitUntil: "load" });
+      await tab.navigate(`${live.baseUrl}${APP_PATH}`, { waitUntil: "load" });
       const current = snapshotStored(tab);
       const missing = {
         ...current,
@@ -494,7 +495,7 @@ describe.if(HAS_WASM_DIST)("live act actions", () => {
       expect(result.executed).toBe(1);
       expect(result.haltedAt).toBe(1);
       expect(result.code).toBe("stale_ref");
-      expect(tab.eval("String(window.__count)")).toBe("1");
+      expect(tab.evaluate("String(window.__count)")).toBe("1");
     } finally {
       tab.dispose();
       context.dispose();

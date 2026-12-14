@@ -1,3 +1,14 @@
+import type { Socket as EffectSocket } from "effect/socket/Socket";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as FiberMap from "effect/FiberMap";
+import * as FiberSet from "effect/FiberSet";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
+import * as Schema from "effect/Schema";
+
 import {
   cookieFromWit,
   decodeDomString,
@@ -7,24 +18,32 @@ import {
   tabStateToWit,
 } from "./state.js";
 import { CdpAdapter, CdpSession } from "./cdp.js";
+import { createCdpSocket } from "./cdp-socket.js";
+import { createBidiSocket } from "./bidi-socket.js";
 import { BrowserDisposedError, DomNodeError, resourceDispose } from "./types.js";
+import { Network } from "./network.js";
+import { readExtensionDirectory, readFiles } from "./file-reads.js";
+import { WasmModule } from "./wasm-module.js";
+import { Wasi } from "./wasi.js";
+import { stepLoop } from "./step-loop.js";
 import type {
   AxNode,
   AxTree,
   AxTreeOptions,
   BudgetOptions,
   ContentSize,
-  CoreModuleLoader,
   DomError,
   DomRect,
   EngineExports,
   EngineProtocol,
+  ExtensionReadOutcome,
   FetchHeader,
+  FetchOutcome,
+  FileReadOutcome,
   FrameEvent,
   FrameInfo,
   Identity,
   InputEvent,
-  Instantiate,
   KeyInput,
   NavigationReason,
   NavigationResponse,
@@ -35,11 +54,19 @@ import type {
   PromptKind,
   PromptOutcome,
   PromptRequest,
-  RawContext,
+  RawUserContext,
+  RawBrowser,
+  RawBrowserOptions,
   RawEngine,
+  RawExtensionAction,
+  RawExtensionGrant,
+  RawExtensionInstallError,
+  RawExtensionMissingPermissions,
+  RawExtensionSource,
   RawGotoOutcome,
   RawIdentitySpec,
   RawInputEvent,
+  RawInstalledExtension,
   RawOpenedTab,
   RawPointerEvent,
   RawScreenshotRequest,
@@ -55,10 +82,9 @@ import type {
   WaitUntil,
 } from "./types.js";
 import { WebDriverAdapter, WebDriverCore } from "./webdriver.js";
-import { HostBridge } from "./transport.js";
-import type { Transport } from "./transport.js";
-import { createMinimalWasi } from "./wasi.js";
-import type { WasiImports } from "./wasi.js";
+import { HostBridge } from "./host-bridge.js";
+import { WebSocketFactory } from "./web-socket.js";
+import type { Instantiate } from "./instantiate.js";
 
 export const HOST_INTERFACE = "tinybrowser:browser/host";
 
@@ -84,23 +110,152 @@ function identityToWit(identity: Identity): RawIdentitySpec {
   return { tag: "custom", val: identity.userAgent };
 }
 
+function extensionSourceToWit(source: ExtensionInstallSource): RawExtensionSource {
+  if (source.type === "archive") return { tag: "archive", val: source.bytes };
+  return {
+    tag: "files",
+    val: {
+      files: Object.entries(source.files),
+      rootPathForId: source.rootPathForId,
+    },
+  };
+}
+
+function extensionGrantToWit(grant: ExtensionGrant): RawExtensionGrant {
+  if (grant === "declared") return { tag: "declared" };
+  if (
+    !Array.isArray(grant.permissions) ||
+    !Array.isArray(grant.hostPermissions)
+  ) {
+    throw new TypeError(
+      "a listed extension grant requires permissions and hostPermissions arrays",
+    );
+  }
+  return {
+    tag: "listed",
+    val: {
+      permissions: [...grant.permissions],
+      hostPermissions: [...grant.hostPermissions],
+    },
+  };
+}
+
+function extensionInstallErrorPayload(
+  error: unknown,
+): RawExtensionInstallError | undefined {
+  if (!(error instanceof Error)) return undefined;
+  const payload: unknown = Reflect.get(error, "payload");
+  if (typeof payload !== "object" || payload === null) return undefined;
+  switch (Reflect.get(payload, "tag")) {
+    case "missing-permissions": {
+      const missing: unknown = Reflect.get(payload, "val");
+      if (typeof missing !== "object" || missing === null) return undefined;
+      const permissions: unknown = Reflect.get(missing, "permissions");
+      const hosts: unknown = Reflect.get(missing, "hosts");
+      if (!isStringArray(permissions) || !isStringArray(hosts)) return undefined;
+      return { tag: "missing-permissions", val: { permissions, hosts } };
+    }
+    case "invalid-package":
+    case "persist": {
+      const reason: unknown = Reflect.get(payload, "val");
+      if (typeof reason !== "string") return undefined;
+      return { tag: Reflect.get(payload, "tag"), val: reason };
+    }
+    default:
+      return undefined;
+  }
+}
+
+function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((item) => typeof item === "string");
+}
+
+export class TinyBrowserError extends Schema.TaggedError<TinyBrowserError>()(
+  "TinyBrowserError",
+  {
+    message: Schema.String,
+  },
+) {}
+
 export interface TinyBrowserOptions {
   instantiate: Instantiate;
-  module: CoreModuleLoader;
-  transport: Transport;
-  wasi?: WasiImports;
   fonts?: readonly Uint8Array[];
   loadFonts?: () => Promise<readonly Uint8Array[]>;
   onWake?: (owner: bigint) => void;
   onError?: (error: unknown) => void;
   onUserPrompt?: PromptHandler;
+  profile?: string;
+  identity?: Identity;
+  userAgent?: string;
+  proxy?: string;
+  resolve?: readonly string[];
+  tlsCa?: readonly string[];
+  logLevel?: string;
+  rendererRequestTimeoutMs?: number;
+  serviceWorkerIdleTimeoutMs?: number;
+  extensionTestApi?: boolean;
+  allowUserScripts?: boolean;
 }
 
-export interface CreateContextOptions {
+type EngineOptions = Omit<TinyBrowserOptions, "instantiate">;
+
+function browserOptionsFrom(options: TinyBrowserOptions): RawBrowserOptions {
+  if (options.identity !== undefined && options.userAgent !== undefined) {
+    throw new Error("identity and userAgent cannot be used together");
+  }
+  const rendererRequestTimeoutMs = options.rendererRequestTimeoutMs;
+  if (
+    rendererRequestTimeoutMs !== undefined &&
+    (!Number.isSafeInteger(rendererRequestTimeoutMs) ||
+      rendererRequestTimeoutMs <= 0)
+  ) {
+    throw new RangeError(
+      "rendererRequestTimeoutMs must be a positive safe integer",
+    );
+  }
+  const serviceWorkerIdleTimeoutMs = options.serviceWorkerIdleTimeoutMs;
+  if (
+    serviceWorkerIdleTimeoutMs !== undefined &&
+    (!Number.isSafeInteger(serviceWorkerIdleTimeoutMs) ||
+      serviceWorkerIdleTimeoutMs <= 0)
+  ) {
+    throw new RangeError(
+      "serviceWorkerIdleTimeoutMs must be a positive safe integer",
+    );
+  }
+  return {
+    profile: options.profile ?? "default",
+    ...(options.identity === undefined
+      ? {}
+      : { identity: identityToWit(options.identity) }),
+    ...(options.userAgent === undefined
+      ? {}
+      : { userAgent: options.userAgent }),
+    ...(options.proxy === undefined ? {} : { proxy: options.proxy }),
+    resolve: [...(options.resolve ?? [])],
+    tlsCa: [...(options.tlsCa ?? [])],
+    logLevel: options.logLevel ?? "info",
+    ...(rendererRequestTimeoutMs === undefined
+      ? {}
+      : { rendererRequestTimeoutMs: BigInt(rendererRequestTimeoutMs) }),
+    ...(serviceWorkerIdleTimeoutMs === undefined
+      ? {}
+      : { serviceWorkerIdleTimeoutMs: BigInt(serviceWorkerIdleTimeoutMs) }),
+    extensionTestApi: options.extensionTestApi ?? false,
+    allowUserScripts: options.allowUserScripts ?? false,
+  };
+}
+
+export interface CreateUserContextOptions {
   identity?: Identity;
   timeZone?: string;
   storageState?: StorageState;
   onUserPrompt?: PromptHandler;
+}
+
+export interface EvaluateOptions {
+  frame?: bigint | number;
+  timeoutMs?: number;
 }
 
 export interface NavigationOptions extends BudgetOptions {
@@ -117,8 +272,89 @@ export interface OpenedTab {
   tab: BrowserTab;
 }
 
-interface BrowserContextInit {
-  raw: RawContext;
+export type ExtensionLifetime = "persistent" | "session";
+
+export type ExtensionSourceKind = "unpacked" | "archive" | "webStore";
+
+function extensionSourceKind(source: string): ExtensionSourceKind {
+  switch (source) {
+    case "unpacked":
+      return source;
+    case "archive":
+      return source;
+    case "webStore":
+      return source;
+    default:
+      throw new Error(`unknown extension source ${source}`);
+  }
+}
+
+export interface ExtensionInfo {
+  id: string;
+  name: string;
+  version: string;
+  lifetime: ExtensionLifetime;
+  source: ExtensionSourceKind;
+}
+
+// https://w3c.github.io/webdriver-bidi/#command-webExtension-install
+export type ExtensionInstallSource =
+  | { type: "archive"; bytes: Uint8Array }
+  | { type: "files"; files: Record<string, Uint8Array>; rootPathForId: string };
+
+export type ExtensionGrant =
+  | "declared"
+  | { permissions: readonly string[]; hostPermissions: readonly string[] };
+
+export interface InstallExtensionOptions {
+  grant: ExtensionGrant;
+}
+
+export type ExtensionInstallErrorCode =
+  | "missing-permissions"
+  | "invalid-package"
+  | "persist";
+
+function missingPermissionsMessage(missing: RawExtensionMissingPermissions): string {
+  const permissions = missing.permissions.join(", ");
+  const hosts = missing.hosts.join(", ");
+  if (missing.permissions.length > 0 && missing.hosts.length > 0) {
+    return `API permissions [${permissions}] and host permissions [${hosts}]`;
+  }
+  if (missing.permissions.length > 0) return `API permissions [${permissions}]`;
+  if (missing.hosts.length > 0) return `host permissions [${hosts}]`;
+  return "no permissions";
+}
+
+function extensionInstallErrorMessage(payload: RawExtensionInstallError): string {
+  switch (payload.tag) {
+    case "missing-permissions":
+      return `the grant does not cover what the manifest requires: ${missingPermissionsMessage(payload.val)}`;
+    case "invalid-package":
+      return payload.val;
+    case "persist":
+      return `extension profile write failed: ${payload.val}`;
+  }
+}
+
+export class ExtensionInstallError extends Error {
+  readonly code: ExtensionInstallErrorCode;
+  readonly missingPermissions: readonly string[];
+  readonly missingHostPermissions: readonly string[];
+
+  constructor(payload: RawExtensionInstallError) {
+    super(extensionInstallErrorMessage(payload));
+    this.name = "ExtensionInstallError";
+    this.code = payload.tag;
+    this.missingPermissions =
+      payload.tag === "missing-permissions" ? payload.val.permissions : [];
+    this.missingHostPermissions =
+      payload.tag === "missing-permissions" ? payload.val.hosts : [];
+  }
+}
+
+interface UserContextInit {
+  raw: RawUserContext;
   bridge: HostBridge;
   wakeups: OwnerWakeups;
   router: PromptRouter;
@@ -128,7 +364,7 @@ interface BrowserContextInit {
 
 interface BrowserTabInit {
   raw: RawTab;
-  context: BrowserContext;
+  context: UserContext;
   bridge: HostBridge;
   wakeups: OwnerWakeups;
   router: PromptRouter;
@@ -138,7 +374,7 @@ interface BrowserTabInit {
 
 interface PromptScope {
   tab?: BrowserTab;
-  context?: BrowserContext;
+  context?: UserContext;
 }
 
 class PromptRouter {
@@ -391,28 +627,20 @@ class WakeBus {
   }
 }
 
-function requireEngineProtocol(raw: RawEngine): EngineProtocol {
-  const {
-    CdpSession,
-    WebdriverCore,
-    step,
-    cdpVersion,
-    cdpList,
-    cdpProtocol,
-  } = raw;
-  if (
-    CdpSession === undefined ||
-    WebdriverCore === undefined ||
-    step === undefined ||
-    cdpVersion === undefined ||
-    cdpList === undefined ||
-    cdpProtocol === undefined
-  ) {
+function requireEngineProtocol(raw: RawBrowser): EngineProtocol {
+  const missing = [
+    "createCdpSession",
+    "step",
+    "cdpJsonVersion",
+    "cdpJsonList",
+    "cdpJsonProtocol",
+  ].find((name) => typeof Reflect.get(raw, name) !== "function");
+  if (missing !== undefined) {
     throw new Error(
-      "the WebAssembly engine does not expose the CDP and WebDriver protocol surface",
+      `the WebAssembly engine does not expose ${missing} on its browser resource`,
     );
   }
-  return { CdpSession, WebdriverCore, step, cdpVersion, cdpList, cdpProtocol };
+  return raw;
 }
 
 function nowMs(): number {
@@ -471,16 +699,47 @@ function deviceScaleFactor(value: number, name: string): number {
   return value;
 }
 
-export class TinyBrowser {
-  readonly raw: RawEngine;
+export interface TinyBrowser {
+  readonly raw: RawBrowser;
+  readonly bridge: HostBridge;
+  readonly fontFamilyCount: number;
+  createUserContext(options?: CreateUserContextOptions): UserContext;
+  registerFont(data: Uint8Array): number;
+  onWake(listener: () => void): () => void;
+  step(): bigint | null;
+  cdpJsonVersion(webSocketHost: string): string;
+  cdpJsonList(webSocketHost: string): string;
+  cdpJsonProtocol(): string;
+  createCdpSession(targetTab?: bigint): CdpSession;
+  cdpSocket(targetTab?: bigint): EffectSocket;
+  bidiSocket(): EffectSocket;
+  createWebDriverSession(wsBaseUrl?: string): WebDriverCore;
+  createCdpAdapter(): CdpAdapter;
+  installExtension(
+    source: ExtensionInstallSource,
+    options: InstallExtensionOptions,
+  ): BrowserExtension;
+  uninstallExtension(extension: BrowserExtension | string): void;
+  getExtensions(): BrowserExtension[];
+  createWebDriverAdapter(wsBaseUrl?: string): WebDriverAdapter;
+  isDisposed(): boolean;
+  dispose(): void;
+  readonly [Symbol.dispose]: () => void;
+  /** @internal */
+  retainStepLoop(): () => void;
+}
+
+class EngineHost implements TinyBrowser {
+  readonly raw: RawBrowser;
   readonly bridge: HostBridge;
   readonly #root: EngineExports;
   readonly #wakeups: OwnerWakeups;
   readonly #router: PromptRouter;
   readonly #wake: WakeBus;
-  readonly #contexts = new Set<BrowserContext>();
+  readonly #contexts = new Set<UserContext>();
   readonly #adapters = new Set<{ dispose(): void }>();
   readonly #loadFonts: (() => Promise<readonly Uint8Array[]>) | undefined;
+  readonly #retain: () => () => void;
   #fontsLoading: Promise<void> | undefined;
   #fontsLoaded = false;
   #fontFamilyCount = 0;
@@ -489,40 +748,49 @@ export class TinyBrowser {
 
   constructor(
     root: EngineExports,
+    raw: RawBrowser,
     bridge: HostBridge,
     wakeups: OwnerWakeups,
     router: PromptRouter,
     wake: WakeBus,
-    options: TinyBrowserOptions,
+    options: EngineOptions,
+    retain: () => () => void,
   ) {
     this.#root = root;
-    this.raw = root.engine;
+    this.raw = raw;
     this.bridge = bridge;
     this.#wakeups = wakeups;
     this.#router = router;
     this.#wake = wake;
+    this.#retain = retain;
     this.#loadFonts = options.loadFonts;
     for (const font of options.fonts ?? []) {
       this.#fontFamilyCount += this.raw.registerFont(font);
     }
   }
 
+  retainStepLoop(): () => void {
+    return this.#retain();
+  }
+
   get fontFamilyCount(): number {
     return this.#fontFamilyCount;
   }
 
-  createContext(options: CreateContextOptions = {}): BrowserContext {
+  createUserContext(options: CreateUserContextOptions = {}): UserContext {
     this.#assertLive();
     const witState =
       options.storageState === undefined
         ? undefined
         : storageStateToWit(options.storageState);
-    const rawContext = new this.raw.Context(
-      options.identity === undefined ? undefined : identityToWit(options.identity),
-      options.timeZone ?? hostTimeZone(),
-    );
-    let context: BrowserContext;
-    context = new BrowserContext({
+    const rawContext = this.raw.createUserContext({
+      ...(options.identity === undefined
+        ? {}
+        : { identity: identityToWit(options.identity) }),
+      timeZone: options.timeZone ?? hostTimeZone(),
+    });
+    let context: UserContext;
+    context = new UserContext({
       raw: rawContext,
       bridge: this.bridge,
       wakeups: this.#wakeups,
@@ -557,31 +825,39 @@ export class TinyBrowser {
     return this.#protocolSurface().step() ?? null;
   }
 
-  cdpVersion(webSocketHost: string): string {
+  cdpJsonVersion(webSocketHost: string): string {
     this.#assertLive();
-    return this.#protocolSurface().cdpVersion(webSocketHost);
+    return this.#protocolSurface().cdpJsonVersion(webSocketHost);
   }
 
-  cdpList(webSocketHost: string): string {
+  cdpJsonList(webSocketHost: string): string {
     this.#assertLive();
-    return this.#protocolSurface().cdpList(webSocketHost);
+    return this.#protocolSurface().cdpJsonList(webSocketHost);
   }
 
-  cdpProtocol(): string {
+  cdpJsonProtocol(): string {
     this.#assertLive();
-    return this.#protocolSurface().cdpProtocol();
+    return this.#protocolSurface().cdpJsonProtocol();
   }
 
-  openCdpSession(targetTab?: bigint): CdpSession {
+  createCdpSession(targetTab?: bigint): CdpSession {
     this.#assertLive();
-    const Cdp = this.#protocolSurface().CdpSession;
-    return new CdpSession(new Cdp(targetTab));
+    return new CdpSession(this.#protocolSurface().createCdpSession(targetTab));
   }
 
-  openWebDriver(wsBaseUrl?: string): WebDriverCore {
+  cdpSocket(targetTab?: bigint): EffectSocket {
     this.#assertLive();
-    const WebdriverCore = this.#protocolSurface().WebdriverCore;
-    return new WebDriverCore(new WebdriverCore(wsBaseUrl));
+    return createCdpSocket(this, targetTab);
+  }
+
+  bidiSocket(): EffectSocket {
+    this.#assertLive();
+    return createBidiSocket(this);
+  }
+
+  createWebDriverSession(wsBaseUrl?: string): WebDriverCore {
+    this.#assertLive();
+    return new WebDriverCore(this.raw.createWebdriverCore(wsBaseUrl));
   }
 
   createCdpAdapter(): CdpAdapter {
@@ -594,11 +870,47 @@ export class TinyBrowser {
     return adapter;
   }
 
+  // https://w3c.github.io/webdriver-bidi/#command-webExtension-install
+  installExtension(
+    source: ExtensionInstallSource,
+    options: InstallExtensionOptions,
+  ): BrowserExtension {
+    this.#assertLive();
+    let id: string;
+    try {
+      id = this.raw.installExtension(
+        extensionSourceToWit(source),
+        extensionGrantToWit(options.grant),
+      );
+    } catch (error) {
+      const payload = extensionInstallErrorPayload(error);
+      if (payload === undefined) throw error;
+      throw new ExtensionInstallError(payload);
+    }
+    const info = this.raw.extensions().find((extension) => extension.id === id);
+    if (info === undefined) {
+      throw new Error(`installed extension ${id} is missing from the extension list`);
+    }
+    return new BrowserExtension(this, info);
+  }
+
+  // https://w3c.github.io/webdriver-bidi/#command-webExtension-uninstall
+  uninstallExtension(extension: BrowserExtension | string): void {
+    this.#assertLive();
+    const id = typeof extension === "string" ? extension : extension.id;
+    this.raw.uninstallExtension(id);
+    if (typeof extension !== "string") extension.markUninstalled();
+  }
+
+  getExtensions(): BrowserExtension[] {
+    this.#assertLive();
+    return this.raw.extensions().map((info) => new BrowserExtension(this, info));
+  }
+
   createWebDriverAdapter(wsBaseUrl?: string): WebDriverAdapter {
     this.#assertLive();
-    const WebdriverCore = this.#protocolSurface().WebdriverCore;
     const adapter = new WebDriverAdapter(
-      new WebdriverCore(wsBaseUrl),
+      this.raw.createWebdriverCore(wsBaseUrl),
       { onWake: (listener) => this.onWake(listener) },
     );
     this.#adapters.add(adapter);
@@ -649,8 +961,8 @@ export class TinyBrowser {
   }
 }
 
-export class BrowserContext {
-  readonly raw: RawContext;
+export class UserContext {
+  readonly raw: RawUserContext;
   readonly #bridge: HostBridge;
   readonly #wakeups: OwnerWakeups;
   readonly #router: PromptRouter;
@@ -660,7 +972,7 @@ export class BrowserContext {
   #promptHandler: PromptHandler | undefined;
   #disposed = false;
 
-  constructor(init: BrowserContextInit) {
+  constructor(init: UserContextInit) {
     this.raw = init.raw;
     this.#bridge = init.bridge;
     this.#wakeups = init.wakeups;
@@ -683,10 +995,10 @@ export class BrowserContext {
     return this.raw.userAgent();
   }
 
-  openTab(url = "about:blank", html = ""): BrowserTab {
+  createTab(): BrowserTab {
     this.#assertLive();
     const rawTab = this.#router.run({ context: this }, () =>
-      this.raw.openTab(url, html),
+      this.raw.createTab(),
     );
     return this.#wrapTab(rawTab);
   }
@@ -701,9 +1013,9 @@ export class BrowserContext {
     return Array.from(this.raw.takeClosedTabs());
   }
 
-  cookies(): StorageCookie[] {
+  getCookies(): StorageCookie[] {
     this.#assertLive();
-    return this.raw.cookies().map(cookieFromWit);
+    return this.raw.getCookies().map(cookieFromWit);
   }
 
   setCookie(url: string, header: string): boolean {
@@ -711,9 +1023,9 @@ export class BrowserContext {
     return this.raw.setCookie(url, header);
   }
 
-  clearCookies(): void {
+  deleteCookies(): void {
     this.#assertLive();
-    this.raw.clearCookies();
+    this.raw.deleteCookies();
   }
 
   localStorage(origin: string): StorageEntry[] {
@@ -739,14 +1051,14 @@ export class BrowserContext {
     this.raw.importStorageState(storageStateToWit(state));
   }
 
-  addInitScript(script: string): bigint {
+  addPreloadScript(script: string): bigint {
     this.#assertLive();
-    return this.raw.addInitScript(script);
+    return this.raw.addPreloadScript(script);
   }
 
-  removeInitScript(id: bigint): void {
+  removePreloadScript(id: bigint): void {
     this.#assertLive();
-    this.raw.removeInitScript(id);
+    this.raw.removePreloadScript(id);
   }
 
   clearCache(): void {
@@ -776,6 +1088,12 @@ export class BrowserContext {
     this.dispose();
   }
 
+  /** @internal */
+  adoptTab(rawTab: RawTab): BrowserTab {
+    this.#assertLive();
+    return this.#wrapTab(rawTab);
+  }
+
   #wrapTab(rawTab: RawTab): BrowserTab {
     let tab: BrowserTab;
     tab = new BrowserTab({
@@ -802,13 +1120,13 @@ export class BrowserContext {
   }
 
   #assertLive(): void {
-    if (this.#disposed) throw new BrowserDisposedError("BrowserContext");
+    if (this.#disposed) throw new BrowserDisposedError("UserContext");
   }
 }
 
 export class BrowserTab {
   readonly raw: RawTab;
-  readonly #context: BrowserContext;
+  readonly #context: UserContext;
   readonly #bridge: HostBridge;
   readonly #wakeups: OwnerWakeups;
   readonly #router: PromptRouter;
@@ -849,6 +1167,11 @@ export class BrowserTab {
     return this.#owner;
   }
 
+  /** @internal */
+  get context(): UserContext {
+    return this.#context;
+  }
+
   url(): string {
     this.#assertLive();
     return this.raw.url();
@@ -869,9 +1192,11 @@ export class BrowserTab {
     return this.raw.userAgent();
   }
 
-  setIdentity(value?: Identity): void {
+  setUserAgentOverride(value?: Identity): void {
     this.#assertLive();
-    this.raw.setIdentity(value === undefined ? undefined : identityToWit(value));
+    this.raw.setUserAgentOverride(
+      value === undefined ? undefined : identityToWit(value),
+    );
   }
 
   canGoBack(): boolean {
@@ -884,14 +1209,17 @@ export class BrowserTab {
     return this.raw.canGoForward();
   }
 
-  goto(url: string, options: NavigationOptions = {}): Promise<NavigationResult> {
+  navigate(
+    url: string,
+    options: NavigationOptions = {},
+  ): Promise<NavigationResult> {
     this.#assertLive();
     const startedAt = nowMs();
     let outcome: RawGotoOutcome;
     try {
       outcome = this.#run(() => {
         this.#deliverEvents(this.raw.events());
-        return this.raw.goto(url);
+        return this.raw.navigate(url);
       });
     } catch (error) {
       return Promise.resolve(
@@ -904,9 +1232,9 @@ export class BrowserTab {
     return this.#pump(true, options, "load", startedAt);
   }
 
-  mount(
-    url: string,
+  setContent(
     html: string,
+    url = "about:blank",
     options: NavigationOptions = {},
   ): Promise<NavigationResult> {
     this.#assertLive();
@@ -914,7 +1242,7 @@ export class BrowserTab {
     try {
       this.#run(() => {
         this.#deliverEvents(this.raw.events());
-        this.raw.mount(url, html);
+        this.raw.setContent(html, url);
       });
     } catch (error) {
       return Promise.resolve(
@@ -924,14 +1252,20 @@ export class BrowserTab {
     return this.#pump(true, options, "load", startedAt);
   }
 
-  back(options: NavigationOptions = {}): Promise<NavigationResult> {
+  traverseHistory(
+    delta: number,
+    options: NavigationOptions = {},
+  ): Promise<NavigationResult> {
     this.#assertLive();
+    if (!Number.isSafeInteger(delta)) {
+      throw new RangeError("traverseHistory delta must be a safe integer");
+    }
     const startedAt = nowMs();
     let moved: boolean;
     try {
       moved = this.#run(() => {
         this.#deliverEvents(this.raw.events());
-        return this.raw.back();
+        return this.raw.traverseHistory(delta);
       });
     } catch (error) {
       return Promise.resolve(
@@ -943,33 +1277,7 @@ export class BrowserTab {
         this.#failureResult(
           startedAt,
           "navigation-failed",
-          "no previous history entry",
-        ),
-      );
-    }
-    return this.#pump(true, options, "load", startedAt);
-  }
-
-  forward(options: NavigationOptions = {}): Promise<NavigationResult> {
-    this.#assertLive();
-    const startedAt = nowMs();
-    let moved: boolean;
-    try {
-      moved = this.#run(() => {
-        this.#deliverEvents(this.raw.events());
-        return this.raw.forward();
-      });
-    } catch (error) {
-      return Promise.resolve(
-        this.#failureResult(startedAt, "navigation-failed", formatError(error)),
-      );
-    }
-    if (!moved) {
-      return Promise.resolve(
-        this.#failureResult(
-          startedAt,
-          "navigation-failed",
-          "no next history entry",
+          delta < 0 ? "no previous history entry" : "no next history entry",
         ),
       );
     }
@@ -1003,38 +1311,15 @@ export class BrowserTab {
     };
   }
 
-  eval(source: string): string {
+  evaluate(expression: string, options: EvaluateOptions = {}): string {
     this.#assertLive();
-    return this.#run(() => this.raw.eval(source));
-  }
-
-  evalBounded(source: string, timeoutMs: number): string {
-    this.#assertLive();
-    const timeout = budgetValue(timeoutMs, 1, "evalBounded timeoutMs");
-    return this.#run(() => this.raw.evalBounded(source, BigInt(timeout)));
-  }
-
-  evalIn(frame: bigint | number, source: string): string {
-    this.#assertLive();
-    return this.#run(() =>
-      this.raw.evalIn(frameId(frame), source),
-    );
-  }
-
-  evalBoundedIn(
-    frame: bigint | number,
-    source: string,
-    timeoutMs?: number,
-  ): string {
-    this.#assertLive();
-    const timeout = budgetValue(
-      timeoutMs,
-      DEFAULT_NAVIGATION_BUDGET.timeoutMs,
-      "evalBoundedIn timeoutMs",
-    );
-    return this.#run(() =>
-      this.raw.evalBoundedIn(frameId(frame), source, BigInt(timeout)),
-    );
+    const frame =
+      options.frame === undefined ? undefined : frameId(options.frame);
+    const timeout =
+      options.timeoutMs === undefined
+        ? undefined
+        : BigInt(budgetValue(options.timeoutMs, 1, "evaluate timeoutMs"));
+    return this.#run(() => this.raw.evaluate(expression, frame, timeout));
   }
 
   frames(): FrameInfo[] {
@@ -1052,14 +1337,14 @@ export class BrowserTab {
     return this.raw.documentGeneration(frameId(frame));
   }
 
-  axTree(options?: Partial<AxTreeOptions>): AxTree {
+  getFullAXTree(options?: Partial<AxTreeOptions>): AxTree {
     this.#assertLive();
-    return this.raw.axTree(rawAxTreeOptions(options));
+    return this.raw.getFullAxTree(rawAxTreeOptions(options));
   }
 
-  axNode(node: NodeHandle): AxNode {
+  getPartialAXTree(node: NodeHandle): AxNode {
     this.#assertLive();
-    return withDomErrors(() => this.raw.axNode(node));
+    return withDomErrors(() => this.raw.getPartialAxTree(node));
   }
 
   nodeBox(node: NodeHandle): DomRect | null {
@@ -1107,21 +1392,21 @@ export class BrowserTab {
     return withDomErrors(() => this.raw.querySelectorAll(root, selector));
   }
 
-  setFileInput(
+  setFileInputFiles(
     selector: string,
     files: UploadFile[],
     append = false,
   ): void {
     this.#assertLive();
-    this.#run(() => this.raw.setFileInput(selector, files, append));
+    this.#run(() => this.raw.setFileInputFiles(selector, files, append));
   }
 
-  setExtraHeaders(headers: FetchHeader[]): void {
+  setExtraHTTPHeaders(headers: FetchHeader[]): void {
     this.#assertLive();
-    this.raw.setExtraHeaders(headers);
+    this.raw.setExtraHttpHeaders(headers);
   }
 
-  setBlockedUrls(patterns: string[]): void {
+  setBlockedURLs(patterns: string[]): void {
     this.#assertLive();
     this.raw.setBlockedUrls(patterns);
   }
@@ -1131,12 +1416,12 @@ export class BrowserTab {
     this.#run(() => this.raw.stopLoading());
   }
 
-  async screenshot(request: ScreenshotRequest): Promise<Uint8Array> {
+  async captureScreenshot(request: ScreenshotRequest): Promise<Uint8Array> {
     this.#assertLive();
     const raw = rawScreenshotRequest(request);
     await this.#ensureFonts();
     this.#assertLive();
-    return this.raw.screenshot(raw);
+    return this.raw.captureScreenshot(raw);
   }
 
   dispatchInput(event: InputEvent): void {
@@ -1217,14 +1502,14 @@ export class BrowserTab {
     };
   }
 
-  addInitScript(script: string): bigint {
+  addPreloadScript(script: string): bigint {
     this.#assertLive();
-    return this.raw.addInitScript(script);
+    return this.raw.addPreloadScript(script);
   }
 
-  removeInitScript(id: bigint): void {
+  removePreloadScript(id: bigint): void {
     this.#assertLive();
-    this.raw.removeInitScript(id);
+    this.raw.removePreloadScript(id);
   }
 
   addBinding(name: string): void {
@@ -1595,37 +1880,213 @@ export class BrowserTab {
   }
 }
 
-export async function createTinyBrowser(
-  options: TinyBrowserOptions,
-): Promise<TinyBrowser> {
-  const wakeups = new OwnerWakeups();
-  const wake = new WakeBus();
-  const bridge = new HostBridge({
-    transport: options.transport,
-    onWake: (owner) => {
-      wakeups.wake(owner);
-      wake.emit();
-      options.onWake?.(owner);
-    },
-    ...(options.onError === undefined ? {} : { onError: options.onError }),
-  });
-  const wasi = options.wasi ?? createMinimalWasi();
-  const router = new PromptRouter(options.onUserPrompt);
-  const imports = {
-    ...wasi,
-    [HOST_INTERFACE]: {
-      startFetch: bridge.startFetch,
-      cancelFetch: bridge.cancelFetch,
-      userPrompt: (
-        frame: bigint,
-        kind: PromptKind,
-        message: string,
-        defaultValue: string | undefined,
-      ): PromptOutcome => router.handle(frame, kind, message, defaultValue),
-    },
-  };
+export class BrowserExtension {
+  readonly id: string;
+  readonly name: string;
+  readonly version: string;
+  readonly lifetime: ExtensionLifetime;
+  readonly source: ExtensionSourceKind;
+  readonly #browser: TinyBrowser;
+  #uninstalled = false;
 
-  const root = await options.instantiate(options.module, imports);
-  bridge.bind(root.engine);
-  return new TinyBrowser(root, bridge, wakeups, router, wake, options);
+  constructor(browser: TinyBrowser, info: RawInstalledExtension) {
+    this.#browser = browser;
+    this.id = info.id;
+    this.name = info.name;
+    this.version = info.version;
+    this.lifetime = info.lifetime;
+    this.source = extensionSourceKind(info.source);
+  }
+
+  // https://developer.chrome.com/docs/extensions/reference/api/action
+  triggerAction(tab: BrowserTab): BrowserTab | null {
+    this.#assertLive();
+    const raw = this.#browser.raw.triggerExtensionAction(this.id, tab.owner());
+    return raw === undefined ? null : tab.context.adoptTab(raw);
+  }
+
+  // https://developer.chrome.com/docs/extensions/reference/api/action — the effective badge, title, popup and enabled state for a tab (or globally).
+  actionView(tab?: BrowserTab): RawExtensionAction {
+    this.#assertLive();
+    return this.#browser.raw.extensionActionView(
+      this.id,
+      tab === undefined ? undefined : tab.owner(),
+    );
+  }
+
+  // https://w3c.github.io/webdriver-bidi/#command-webExtension-uninstall
+  uninstall(): void {
+    if (this.#uninstalled) return;
+    this.#browser.uninstallExtension(this.id);
+    this.#uninstalled = true;
+  }
+
+  isUninstalled(): boolean {
+    return this.#uninstalled;
+  }
+
+  /** @internal */
+  markUninstalled(): void {
+    this.#uninstalled = true;
+  }
+
+  #assertLive(): void {
+    if (this.#uninstalled) {
+      throw new BrowserDisposedError("BrowserExtension");
+    }
+  }
 }
+
+export class TinyBrowserService extends Context.Service<
+  TinyBrowserService,
+  TinyBrowser
+>()("@tinybrowser/wasm/TinyBrowser") {
+  static layer(
+    options: TinyBrowserOptions,
+  ): Layer.Layer<
+    TinyBrowserService,
+    TinyBrowserError,
+    WasmModule | Network | Wasi | WebSocketFactory | FileSystem.FileSystem
+  > {
+    return Layer.effect(
+      TinyBrowserService,
+      Effect.gen(function* () {
+        const rawOptions = yield* Effect.try({
+          try: () => browserOptionsFrom(options),
+          catch: (cause) =>
+            new TinyBrowserError({ message: String(cause) }),
+        });
+        const moduleService = yield* WasmModule;
+        const networkService = yield* Network;
+        const webSocket = yield* WebSocketFactory;
+        const wasiService = yield* Wasi;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const moduleContext = yield* Effect.context<WasmModule>();
+
+        const loadModule = (
+          name: string,
+        ): Promise<WebAssembly.Module> =>
+          Effect.runPromiseWith(moduleContext)(moduleService.load(name));
+
+        const wakeups = new OwnerWakeups();
+        const wake = new WakeBus();
+        const loopWake = yield* Queue.unbounded<void>();
+        const active = { count: 0 };
+        let engine: RawBrowser | undefined;
+        let lastDeadline: bigint | null = null;
+
+        yield* Effect.forkScoped(
+          stepLoop({
+            source: {
+              step: () => {
+                lastDeadline = engine?.step() ?? null;
+                return lastDeadline;
+              },
+              nextDeadline: () => {
+                if (engine === undefined) return null;
+                const next = engine.nextDeadline?.();
+                return next === undefined ? lastDeadline : (next ?? null);
+              },
+            },
+            wake: loopWake,
+            active: Effect.sync(() => active.count > 0),
+            ready: () => wake.emit(),
+          }),
+        );
+
+        const fetches = yield* FiberMap.make<bigint, FetchOutcome>();
+        const runFetch = yield* FiberMap.runtimePromise(fetches)<Network>();
+        const fileReads = yield* FiberMap.make<bigint, FileReadOutcome>();
+        const runFileRead =
+          yield* FiberMap.runtimePromise(fileReads)<FileSystem.FileSystem>();
+        const directoryReads = yield* FiberMap.make<bigint, ExtensionReadOutcome>();
+        const runDirectoryRead =
+          yield* FiberMap.runtimePromise(directoryReads)<FileSystem.FileSystem>();
+        const bridgeErrors = yield* FiberSet.make<void>();
+        const runBridgeError = yield* FiberSet.runtime(bridgeErrors)();
+
+        const bridge = new HostBridge({
+          exchange: (request) =>
+            runFetch(request.id, networkService.exchange(request)),
+          cancelExchange: (requestId) => {
+            const fiber = FiberMap.getUnsafe(fetches, requestId);
+            if (Option.isSome(fiber)) fiber.value.interruptUnsafe();
+          },
+          webSocket,
+          readFiles: (id, paths) => runFileRead(id, readFiles(paths)),
+          readExtension: (id, path) =>
+            runDirectoryRead(id, readExtensionDirectory(path)),
+          onLoopWake: () => {
+            Queue.offerUnsafe(loopWake, undefined);
+          },
+          onWake: (owner) => {
+            wakeups.wake(owner);
+            options.onWake?.(owner);
+          },
+          onError:
+            options.onError ??
+            ((error) => {
+              runBridgeError(Effect.logError(error));
+            }),
+        });
+        const router = new PromptRouter(options.onUserPrompt);
+        const imports = {
+          ...wasiService.imports,
+          [HOST_INTERFACE]: {
+            startFetch: bridge.startFetch,
+            cancelFetch: bridge.cancelFetch,
+            startWebsocket: bridge.startWebsocket,
+            sendWebsocket: bridge.sendWebsocket,
+            closeWebsocket: bridge.closeWebsocket,
+            readFiles: bridge.readFiles,
+            readExtensionDirectory: bridge.readExtensionDirectory,
+            userPrompt: (
+              frame: bigint,
+              kind: PromptKind,
+              message: string,
+              defaultValue: string | undefined,
+            ): PromptOutcome =>
+              router.handle(frame, kind, message, defaultValue),
+          },
+        };
+
+        const root = yield* Effect.tryPromise({
+          try: () => Promise.resolve(options.instantiate(loadModule, imports)),
+          catch: (cause) =>
+            new TinyBrowserError({
+              message: `failed to instantiate the engine: ${String(cause)}`,
+            }),
+        });
+        const raw = new root.engine.Browser(rawOptions);
+        engine = raw;
+        bridge.bind(raw);
+
+        const retain = (): (() => void) => {
+          active.count += 1;
+          Queue.offerUnsafe(loopWake, undefined);
+          let released = false;
+          return () => {
+            if (released) return;
+            released = true;
+            active.count = Math.max(0, active.count - 1);
+          };
+        };
+
+        const host = new EngineHost(
+          root,
+          raw,
+          bridge,
+          wakeups,
+          router,
+          wake,
+          options,
+          retain,
+        );
+        yield* Effect.addFinalizer(() => Effect.sync(() => host.dispose()));
+        return host;
+      }),
+    );
+  }
+}
+
+export const TinyBrowser = TinyBrowserService;

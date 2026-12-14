@@ -13,10 +13,14 @@ use url::Url;
 
 use crate::actor::{NavigationInitiator, TabId};
 use crate::intercept::{
-    AuthCredentials, AuthOutcome, AuthPromptEligibility, BeforeRequestAction, NetworkBroker,
-    RequestMeta, ResponseAction, ResponseMeta,
+    AuthCredentials, AuthOutcome, AuthPromptEligibility, BeforeRequestAction,
+    MAX_CACHED_BODY_BYTES, NetworkBroker, NetworkRequestId, RequestMeta, ResponseAction,
+    ResponseMeta,
 };
 use crate::wire::RendererAssignmentId;
+
+// https://source.chromium.org/chromium/chromium/src/+/main:net/url_request/url_request.cc — net follows at most 20 redirects for one request
+const DNR_MAX_REDIRECTS: usize = 20;
 
 // https://fetch.spec.whatwg.org/#keepalive-flag
 const KEEPALIVE_QUOTA: usize = 65_536;
@@ -34,7 +38,7 @@ impl KeepaliveReservation {
         if !request.keepalive {
             return Ok(None);
         }
-        let Ok(length) = usize::try_from(request.body_len) else {
+        let Ok(length) = usize::try_from(request.body_len.unwrap_or(0)) else {
             return Err(DialFailure::Limit);
         };
         if length > KEEPALIVE_QUOTA {
@@ -96,6 +100,17 @@ impl Admission for TabAdmission<'_> {
 struct TabBodySink<'a> {
     handle: &'a TabNetworkHandle,
     owner: RendererAssignmentId,
+    request_id: Option<NetworkRequestId>,
+}
+
+struct StreamStart<'a> {
+    request: &'a DialRequest,
+    sent: &'a [(String, String)],
+    initiator: &'a url::Origin,
+    owner: RendererAssignmentId,
+    response: net::Response,
+    permits: DialPermits,
+    request_id: Option<NetworkRequestId>,
 }
 
 fn dial_delivery<'a>(
@@ -110,14 +125,15 @@ fn dial_delivery<'a>(
 
 impl BodyStream<DialPermits> for TabBodySink<'_> {
     fn start(&self, input: StreamInput<'_, DialPermits>) -> DialOutcome {
-        self.handle.start_stream(
-            input.request,
-            input.sent,
-            input.initiator,
-            self.owner,
-            *input.response,
-            input.permit,
-        )
+        self.handle.start_stream(StreamStart {
+            request: input.request,
+            sent: input.sent,
+            initiator: input.initiator,
+            owner: self.owner,
+            response: *input.response,
+            permits: input.permit,
+            request_id: self.request_id,
+        })
     }
 }
 
@@ -164,7 +180,13 @@ pub(crate) struct NavOutcome {
     pub final_url: Url,
     pub headers: Vec<(String, String)>,
     pub request_meta: Option<RequestMeta>,
+    pub dnr: Option<Box<DnrDocument>>,
     _permit: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+pub(crate) struct DnrDocument {
+    pub request: dnr::Request,
+    pub headers: Vec<(String, String)>,
 }
 
 pub type TransportFactory = Arc<dyn Fn() -> Arc<dyn Transport> + Send + Sync>;
@@ -188,23 +210,10 @@ impl TransportConfig {
 
 impl TransportConfig {
     // https://w3c.github.io/webdriver-bidi/#command-browser-createUserContext
-    #[cfg(not(target_family = "wasm"))]
-    pub(crate) fn for_user_context(
-        &self,
-        accept_insecure_certs: Option<bool>,
-        proxy: Option<net::ProxyRules>,
-    ) -> Self {
+    pub(crate) fn for_user_context(&self) -> Self {
         match self {
-            Self::Native(native) => {
-                let mut native = native.clone();
-                if let Some(accept) = accept_insecure_certs {
-                    native.accept_invalid_certs = accept;
-                }
-                if let Some(proxy) = proxy {
-                    native.proxy = net::ProxyConfig::Rules(Box::new(proxy));
-                }
-                Self::Native(native)
-            }
+            #[cfg(not(target_family = "wasm"))]
+            Self::Native(native) => Self::Native(native.clone()),
             Self::Custom(factory) => Self::Custom(Arc::clone(factory)),
         }
     }
@@ -219,6 +228,8 @@ pub(crate) struct NetworkContext {
     broker: Arc<NetworkBroker>,
     user_context: crate::context::UserContextId,
     emulation: Arc<crate::context::ContextEmulation>,
+    extensions: Arc<crate::extension::ExtensionRegistry>,
+    dnr_frames: Arc<Mutex<HashMap<TabId, dnr::FrameState>>>,
 }
 
 impl NetworkContext {
@@ -228,6 +239,7 @@ impl NetworkContext {
         broker: Arc<NetworkBroker>,
         user_context: crate::context::UserContextId,
         emulation: Arc<crate::context::ContextEmulation>,
+        extensions: Arc<crate::extension::ExtensionRegistry>,
     ) -> Self {
         if options.timeout_per_call.is_none() {
             options.timeout_per_call = Some(dial::PAGE_FETCH_TIMEOUT);
@@ -242,6 +254,8 @@ impl NetworkContext {
             broker,
             user_context,
             emulation,
+            extensions,
+            dnr_frames: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -259,7 +273,16 @@ impl NetworkContext {
             tab_id: None,
             overrides: Arc::new(Mutex::new(net::RequestOverrides::default())),
             emulation: Arc::clone(&self.emulation),
+            extensions: Arc::clone(&self.extensions),
+            dnr_frames: Arc::clone(&self.dnr_frames),
         }
+    }
+
+    pub(crate) fn dnr_forget_tab(&self, tab: TabId) {
+        self.dnr_frames
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&tab);
     }
 
     pub(crate) fn identity(&self) -> net::ValidIdentity {
@@ -294,6 +317,28 @@ const MAX_GLOBAL_DIALS: usize = 32;
 const MAX_NAVIGATION_DIALS: usize = 8;
 const MAX_TAB_DIALS: usize = 8;
 
+// https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/extension_protocols.cc — a served package file becomes the response a renderer sees
+fn extension_outcome(
+    request: &DialRequest,
+    served: crate::extension::ServedExtension,
+) -> DialOutcome {
+    DialOutcome {
+        status: 200,
+        status_text: "OK".to_owned(),
+        final_url: request.url.clone(),
+        final_method: request.method.clone(),
+        content_type: Some(served.content_type),
+        headers: served.headers,
+        body: ResponseBody::Bytes(served.body),
+        response_type: net::cors::ResponseType::Basic,
+        crossed_origin: served.crossed_origin,
+        redirect_count: 0,
+        cookies_stored: false,
+        referrer: None,
+        address_space: net::AddressSpace::Local,
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct TabNetworkHandle {
     dialer: Dialer,
@@ -307,6 +352,8 @@ pub(crate) struct TabNetworkHandle {
     tab_id: Option<TabId>,
     overrides: Arc<Mutex<net::RequestOverrides>>,
     emulation: Arc<crate::context::ContextEmulation>,
+    extensions: Arc<crate::extension::ExtensionRegistry>,
+    dnr_frames: Arc<Mutex<HashMap<TabId, dnr::FrameState>>>,
 }
 
 impl TabNetworkHandle {
@@ -324,6 +371,366 @@ impl TabNetworkHandle {
 
     fn tab_id(&self) -> Option<TabId> {
         self.tab_id
+    }
+
+    fn dnr_engine(&self) -> Result<Arc<dnr::Engine>, crate::extension::DnrApiError> {
+        self.extensions.dnr_engine()
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#type-Request
+    pub(crate) fn dnr_request(
+        &self,
+        url: Url,
+        method: &Method,
+        resource_type: dnr::ResourceType,
+        initiator: Option<&Url>,
+        top_frame: Option<&Url>,
+        frame: Option<renderer::FrameId>,
+    ) -> dnr::Request {
+        let mut request = dnr::Request::new(url, dnr_method(method), resource_type);
+        if let Some(initiator) = initiator {
+            request = request.initiator(initiator.clone());
+        }
+        if let Some(top_frame) = top_frame {
+            request = request.top_frame(top_frame.clone());
+        }
+        if let Some(tab) = self.tab_id()
+            && let Ok(tab) = i64::try_from(tab.get())
+        {
+            request = request.tab_id(tab);
+        }
+        if let Some(frame) = frame {
+            request = request.frame(dnr::FrameId::new(frame.get()));
+        }
+        request
+    }
+
+    fn dnr_evaluate(
+        &self,
+        engine: &dnr::Engine,
+        request: &dnr::Request,
+        state: &mut dnr::RequestState,
+    ) -> dnr::Evaluation {
+        let Some(tab) = self.tab_id() else {
+            return engine.evaluate(request, &dnr::FrameState::new(), state);
+        };
+        let mut frames = self
+            .dnr_frames
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        engine.evaluate(request, frames.entry(tab).or_default(), state)
+    }
+
+    fn dnr_evaluate_response(
+        &self,
+        engine: &dnr::Engine,
+        request: &dnr::Request,
+        state: &mut dnr::RequestState,
+        headers: &[(String, String)],
+    ) -> dnr::Evaluation {
+        let response = dnr::ResponseHeaders::from_pairs(headers.iter().cloned());
+        let Some(tab) = self.tab_id() else {
+            return engine.evaluate_response(request, &response, &dnr::FrameState::new(), state);
+        };
+        let mut frames = self
+            .dnr_frames
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state_for_frames = frames.entry(tab).or_default();
+        engine.evaluate_response(request, &response, state_for_frames, state)
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/api/declarative_net_request/ruleset_manager.cc;l=285 — allowAllRequests state is recorded when a frame navigation commits
+    pub(crate) fn dnr_record_document(
+        &self,
+        frame: renderer::FrameId,
+        parent: Option<renderer::FrameId>,
+        document: dnr::DocumentKind,
+        request: &dnr::Request,
+        headers: &[(String, String)],
+    ) {
+        let Some(tab) = self.tab_id() else {
+            return;
+        };
+        let Ok(engine) = self.dnr_engine() else {
+            return;
+        };
+        let response = dnr::ResponseHeaders::from_pairs(headers.iter().cloned());
+        let mut frames = self
+            .dnr_frames
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = frames.entry(tab).or_default();
+        if frame == renderer::FrameId::MAIN {
+            *state = dnr::FrameState::new();
+        }
+        engine.record_navigation(
+            state,
+            dnr::FrameId::new(frame.get()),
+            parent.map(|parent| dnr::FrameId::new(parent.get())),
+            document,
+            request,
+            Some(&response),
+        );
+    }
+
+    pub(crate) fn dnr_forget_frame(&self, frame: renderer::FrameId) {
+        let Some(tab) = self.tab_id() else {
+            return;
+        };
+        let Ok(engine) = self.dnr_engine() else {
+            return;
+        };
+        let mut frames = self
+            .dnr_frames
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        engine.remove_frame(
+            frames.entry(tab).or_default(),
+            dnr::FrameId::new(frame.get()),
+        );
+    }
+
+    pub(crate) fn dnr_reset_tab(&self) {
+        let Some(tab) = self.tab_id() else {
+            return;
+        };
+        self.dnr_frames
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&tab);
+    }
+
+    pub(crate) fn dnr_take_tab_state(&self) -> Option<dnr::FrameState> {
+        let tab = self.tab_id()?;
+        self.dnr_frames
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&tab)
+    }
+
+    pub(crate) fn dnr_restore_tab_state(&self, state: Option<dnr::FrameState>) {
+        let Some(tab) = self.tab_id() else {
+            return;
+        };
+        let mut frames = self
+            .dnr_frames
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match state {
+            Some(state) => {
+                frames.insert(tab, state);
+            }
+            None => {
+                frames.remove(&tab);
+            }
+        }
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/api/declarative_net_request/ruleset_manager.cc;l=524 — devtools interception runs inside the webRequest proxy, so DNR sees the request first
+    fn dnr_before_request(
+        &self,
+        engine: &dnr::Engine,
+        input: &mut DnrBeforeRequestInput<'_>,
+        state: &mut dnr::RequestState,
+    ) -> DnrBeforeRequest {
+        let request = self.dnr_request(
+            input.url.clone(),
+            input.method,
+            input.resource_type,
+            input.initiator,
+            input.top_frame,
+            input.frame,
+        );
+        let evaluation = self.dnr_evaluate(engine, &request, state);
+        let Some(action) = evaluation.action else {
+            return DnrBeforeRequest::Proceed(Box::new(request), evaluation.header_operations);
+        };
+        match action.action {
+            dnr::ActionKind::Block => DnrBeforeRequest::Block,
+            dnr::ActionKind::Allow | dnr::ActionKind::AllowAllRequests => {
+                DnrBeforeRequest::Proceed(Box::new(request), evaluation.header_operations)
+            }
+            dnr::ActionKind::Redirect { url } | dnr::ActionKind::UpgradeScheme { url } => {
+                DnrBeforeRequest::Redirect(url)
+            }
+        }
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/api/web_request/web_request_proxying_url_loader_factory.cc;l=279 — a redirect derives a new request, so the allow-rule cache starts empty at every hop
+    fn dnr_hop(
+        &self,
+        engine: &dnr::Engine,
+        input: &mut DnrBeforeRequestInput<'_>,
+        state: &mut dnr::RequestState,
+    ) -> DnrBeforeRequest {
+        *state = dnr::RequestState::new();
+        self.dnr_before_request(engine, input, state)
+    }
+
+    fn dnr_stop(&self, request_meta: Option<&RequestMeta>, url: &Url, net_error: &str) {
+        if let Some(meta) = request_meta {
+            self.broker.emit_before_request_unblocked(meta);
+            self.broker.fetch_error(meta, url, net_error);
+        }
+    }
+
+    fn dnr_engine_or_fail(
+        &self,
+        request_meta: Option<&RequestMeta>,
+        url: &Url,
+    ) -> Result<Arc<dnr::Engine>, DialFailure> {
+        match self.dnr_engine() {
+            Ok(engine) => Ok(engine),
+            Err(error) => {
+                logging::error!(
+                    target: "browser::dnr",
+                    "cannot build the declarative net request engine: {error}"
+                );
+                self.dnr_stop(request_meta, url, "net::ERR_FAILED");
+                Err(DialFailure::Connect)
+            }
+        }
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/api/declarative_net_request/ruleset_manager.cc;l=536 — an allow rule still lets the request through; a redirect restarts evaluation at the target
+    fn dnr_navigation_preflight(
+        &self,
+        mut url: Url,
+        initiator: Option<&Url>,
+        request_meta: Option<&RequestMeta>,
+    ) -> Result<NavPreflight, DialFailure> {
+        let engine = self.dnr_engine_or_fail(request_meta, &url)?;
+        let mut cookie_header = None;
+        let mut state = dnr::RequestState::new();
+        let mut redirects = 0;
+        loop {
+            let mut input = DnrBeforeRequestInput {
+                url: &url,
+                method: &Method::GET,
+                resource_type: dnr::ResourceType::MainFrame,
+                initiator,
+                top_frame: None,
+                frame: None,
+            };
+            match self.dnr_hop(&engine, &mut input, &mut state) {
+                DnrBeforeRequest::Proceed(request, operations) => {
+                    let header_modifications = request_header_modifications(&operations);
+                    apply_cookie_operations(&mut cookie_header, &operations);
+                    break Ok(NavPreflight {
+                        dnr: DnrPreflight {
+                            engine,
+                            request,
+                            state,
+                        },
+                        url,
+                        header_modifications,
+                        cookie_header,
+                    });
+                }
+                DnrBeforeRequest::Redirect(next) => {
+                    redirects += 1;
+                    if redirects > DNR_MAX_REDIRECTS {
+                        self.dnr_stop(request_meta, &url, "net::ERR_TOO_MANY_REDIRECTS");
+                        break Err(DialFailure::Limit);
+                    }
+                    url = next;
+                }
+                DnrBeforeRequest::Block => {
+                    self.dnr_stop(request_meta, &url, "net::ERR_BLOCKED_BY_CLIENT");
+                    break Err(DialFailure::Cancelled);
+                }
+            }
+        }
+    }
+
+    fn dnr_dial_preflight(
+        &self,
+        request: &DialRequest,
+        resource_type: dnr::ResourceType,
+        initiator: Option<&Url>,
+        top_frame: Option<&Url>,
+        request_meta: Option<&RequestMeta>,
+    ) -> Result<DnrDialPreflight, DialFailure> {
+        let engine = self.dnr_engine_or_fail(request_meta, &request.url)?;
+        let mut current = request.clone();
+        let mut state = dnr::RequestState::new();
+        let mut tainted = false;
+        let mut redirects = 0;
+        loop {
+            let mut input = DnrBeforeRequestInput {
+                url: &current.url,
+                method: &current.method,
+                resource_type,
+                initiator,
+                top_frame,
+                frame: request.frame,
+            };
+            match self.dnr_hop(&engine, &mut input, &mut state) {
+                DnrBeforeRequest::Proceed(request, operations) => {
+                    current.origin_tainted = tainted;
+                    current.header_modifications = request_header_modifications(&operations);
+                    apply_cookie_operations(&mut current.cookie_header, &operations);
+                    break Ok(DnrDialPreflight::Proceed(
+                        Box::new(DnrPreflight {
+                            engine,
+                            request,
+                            state,
+                        }),
+                        Box::new(current),
+                    ));
+                }
+                DnrBeforeRequest::Redirect(next) => {
+                    // https://source.chromium.org/chromium/chromium/src/+/main:services/network/cors/cors_url_loader.cc;l=1130 — a manual redirect becomes an opaque-redirect response; "error" aborts the request
+                    match request.policy.cors().redirect {
+                        net::cors::RedirectMode::Error => {
+                            self.dnr_stop(request_meta, &current.url, "net::ERR_FAILED");
+                            break Err(DialFailure::Connect);
+                        }
+                        net::cors::RedirectMode::Manual => {
+                            break Ok(DnrDialPreflight::OpaqueRedirect(next));
+                        }
+                        net::cors::RedirectMode::Follow => {}
+                    }
+                    tainted |= dnr_redirect_taints(&current.url, &next, initiator);
+                    redirects += 1;
+                    if redirects > DNR_MAX_REDIRECTS {
+                        self.dnr_stop(request_meta, &current.url, "net::ERR_TOO_MANY_REDIRECTS");
+                        break Err(DialFailure::Limit);
+                    }
+                    current.url = next;
+                }
+                DnrBeforeRequest::Block => {
+                    self.dnr_stop(request_meta, &current.url, "net::ERR_BLOCKED_BY_CLIENT");
+                    break Err(DialFailure::Cancelled);
+                }
+            }
+        }
+    }
+
+    fn dnr_after_response(
+        &self,
+        engine: &dnr::Engine,
+        request: &dnr::Request,
+        state: &mut dnr::RequestState,
+        headers: &mut Vec<(String, String)>,
+    ) {
+        let evaluation = self.dnr_evaluate_response(engine, request, state, headers);
+        let mut list = dnr::HeaderList::from_pairs(headers.iter().cloned());
+        let operations: Vec<dnr::HeaderOperationRecord> = evaluation
+            .header_operations
+            .into_iter()
+            .filter(|operation| operation.target == dnr::HeaderTarget::Response)
+            .collect();
+        list.apply(&operations);
+        if !operations.is_empty() {
+            *headers = list.into_entries();
+        }
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-network-is-offline
+    fn offline(&self) -> bool {
+        self.emulation.offline(self.tab_id)
     }
 
     fn current_overrides(&self) -> net::RequestOverrides {
@@ -415,21 +822,28 @@ impl TabNetworkHandle {
             headers: Vec::new(),
             cookies: Vec::new(),
             resource_type: "Document".to_owned(),
+            initiator_type: None,
+            body_size: None,
         })?;
-        let probe = self.build_nav_request(
+        let Ok(probe) = self.build_nav_request(
             PreparedNavRequest {
                 url: url.clone(),
                 method: Method::GET,
                 headers: None,
+                header_modifications: Vec::new(),
                 body: None,
                 credentials: None,
                 cookie_header: None,
             },
             source,
             deadline,
-        );
-        if let Some((cookie, records)) = self.dialer.agent().outbound_cookies(&probe) {
-            set_cookie_header(&mut meta.headers, &cookie);
+        ) else {
+            return None;
+        };
+        if let Some(headers) = self.dialer.agent().preview_request_headers(&probe) {
+            meta.headers = headers;
+        }
+        if let Some((_, records)) = self.dialer.agent().outbound_cookies(&probe) {
             meta.cookies = records;
         }
         Some(meta)
@@ -456,8 +870,26 @@ impl TabNetworkHandle {
             }
             return Err(DialFailure::Cancelled);
         }
-        let mut prepared = match self
-            .intercept_before_nav(request_meta.as_mut(), url, source, deadline)
+        if url.scheme() == crate::extension::EXTENSION_SCHEME {
+            return self.extension_navigation(url, source, request_meta);
+        }
+        let dnr_initiator = source.and_then(|source| origin_url(&source.origin));
+        let preflight = self.dnr_navigation_preflight(
+            url.clone(),
+            dnr_initiator.as_ref(),
+            request_meta.as_ref(),
+        )?;
+        let prepared = PreparedNavRequest {
+            url: preflight.url,
+            method: Method::GET,
+            headers: None,
+            header_modifications: preflight.header_modifications,
+            body: None,
+            credentials: None,
+            cookie_header: preflight.cookie_header,
+        };
+        let prepared = match self
+            .intercept_before_nav(request_meta.as_mut(), prepared, source, deadline)
             .await?
         {
             NavIntercept::Synthetic(outcome) => return Ok(*outcome),
@@ -466,49 +898,79 @@ impl TabNetworkHandle {
         let target_url = prepared.url.clone();
         let request_origin =
             source.map_or_else(url::Origin::new_opaque, |source| source.origin.clone());
-        let mut permits = permits;
+        self.drive_navigation(NavAttempt {
+            prepared,
+            source,
+            deadline,
+            request_meta,
+            permits,
+            request_origin,
+            dnr: preflight.dnr,
+            target_url,
+            redacted,
+            started,
+        })
+        .await
+    }
+
+    async fn drive_navigation(
+        &self,
+        mut attempt: NavAttempt<'_>,
+    ) -> Result<NavOutcome, DialFailure> {
         loop {
-            let request = self.build_nav_request(prepared.clone(), source, deadline);
+            let request =
+                self.build_nav_request(attempt.prepared.clone(), attempt.source, attempt.deadline)?;
             let probe = request.clone();
             let response = match self.dialer.agent().send(request).await {
                 Ok(response) => response,
                 Err(error) => {
                     logging::trace!(
                         target: "browser::net",
-                        "nav failed {redacted} in {:?}: {error:?}",
-                        started.elapsed()
+                        "nav failed {} in {:?}: {error:?}",
+                        attempt.redacted,
+                        attempt.started.elapsed()
                     );
                     let failure = dial_failure(&error);
-                    if let Some(ref meta) = request_meta {
+                    if let Some(meta) = attempt.request_meta.as_ref() {
                         self.broker
-                            .fetch_error(meta, &target_url, &format!("{failure:?}"));
+                            .fetch_error(meta, &attempt.target_url, &format!("{failure:?}"));
                     }
                     return Err(failure);
                 }
             };
             logging::trace!(
                 target: "browser::net",
-                "nav head {redacted} -> {} {} in {:?}",
+                "nav head {} -> {} {} in {:?}",
+                attempt.redacted,
                 response.status(),
                 crate::actor::log_url(response.final_url()),
-                started.elapsed()
+                attempt.started.elapsed()
             );
             match self
-                .finish_nav_response(response, &probe, request_meta, permits, &request_origin)
+                .finish_nav_response(
+                    response,
+                    &probe,
+                    attempt.request_meta.take(),
+                    attempt.permits,
+                    &attempt.request_origin,
+                    &mut attempt.dnr,
+                )
                 .await?
             {
                 NavStep::Done(outcome) => return Ok(*outcome),
                 NavStep::RetryWithCredentials(retry) => {
                     let NavRetry {
                         credentials,
-                        request_meta: meta,
-                        permits: held,
+                        request_meta,
+                        permits,
                         url,
                         method,
                     } = *retry;
-                    prepared.retry_with_credentials(url, method, credentials);
-                    request_meta = meta;
-                    permits = held;
+                    attempt
+                        .prepared
+                        .retry_with_credentials(url, method, credentials);
+                    attempt.request_meta = request_meta;
+                    attempt.permits = permits;
                 }
             }
         }
@@ -517,23 +979,20 @@ impl TabNetworkHandle {
     async fn intercept_before_nav(
         &self,
         request_meta: Option<&mut RequestMeta>,
-        url: &Url,
+        mut prepared: PreparedNavRequest,
         source: Option<&NavigationInitiator>,
         deadline: Instant,
     ) -> Result<NavIntercept, DialFailure> {
-        let mut prepared = PreparedNavRequest {
-            url: url.clone(),
-            method: Method::GET,
-            headers: None,
-            body: None,
-            credentials: None,
-            cookie_header: None,
-        };
         let Some(meta) = request_meta else {
-            return Ok(NavIntercept::Request(Box::new(prepared)));
+            // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-network-is-offline
+            return if self.offline() {
+                Err(DialFailure::Connect)
+            } else {
+                Ok(NavIntercept::Request(Box::new(prepared)))
+            };
         };
-        match self.broker.before_request_sent(meta).await {
-            BeforeRequestAction::Proceed => Ok(NavIntercept::Request(Box::new(prepared))),
+        let intercept = match self.broker.before_request_sent(meta).await {
+            BeforeRequestAction::Proceed => NavIntercept::Request(Box::new(prepared)),
             BeforeRequestAction::Continue {
                 url: next_url,
                 method: next_method,
@@ -555,15 +1014,15 @@ impl TabNetworkHandle {
                 }
                 if let Some(ref hdrs) = headers {
                     meta.headers.clone_from(hdrs);
+                    prepared.headers = Some(hdrs.clone());
                 }
-                prepared.headers = headers;
                 prepared.body = body;
                 if let Some(ref cookie) = cookie_header {
                     set_cookie_header(&mut meta.headers, cookie);
                     filter_request_cookies(&mut meta.cookies, cookie);
                 }
                 prepared.cookie_header = cookie_header;
-                Ok(NavIntercept::Request(Box::new(prepared)))
+                NavIntercept::Request(Box::new(prepared))
             }
             BeforeRequestAction::ProvideResponse {
                 status,
@@ -571,28 +1030,35 @@ impl TabNetworkHandle {
                 headers,
                 body,
             } => {
-                let probe = self.build_nav_request(prepared.clone(), source, deadline);
-                Ok(NavIntercept::Synthetic(Box::new(
-                    self.synthetic_nav_outcome(
-                        &probe,
-                        meta.clone(),
-                        SyntheticResponse {
-                            url: prepared.url,
-                            status,
-                            reason_phrase,
-                            headers,
-                            body,
-                            emit_started: true,
-                        },
-                    ),
+                let probe = self
+                    .build_nav_request(prepared.clone(), source, deadline)
+                    .ok();
+                NavIntercept::Synthetic(Box::new(self.synthetic_nav_outcome(
+                    probe.as_ref(),
+                    meta.clone(),
+                    SyntheticResponse {
+                        url: prepared.url,
+                        status,
+                        reason_phrase,
+                        headers,
+                        body,
+                        emit_started: true,
+                    },
                 )))
             }
             BeforeRequestAction::Fail => {
                 self.broker
                     .fetch_error(meta, &prepared.url, "net::ERR_FAILED");
-                Err(DialFailure::Connect)
+                return Err(DialFailure::Connect);
             }
+        };
+        // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-network-is-offline
+        if matches!(&intercept, NavIntercept::Request(_)) && self.offline() {
+            self.broker
+                .fetch_error(meta, &meta.url, "net::ERR_INTERNET_DISCONNECTED");
+            return Err(DialFailure::Connect);
         }
+        Ok(intercept)
     }
 
     fn build_nav_request(
@@ -600,7 +1066,7 @@ impl TabNetworkHandle {
         prepared: PreparedNavRequest,
         source: Option<&NavigationInitiator>,
         deadline: Instant,
-    ) -> Request {
+    ) -> Result<Request, DialFailure> {
         let navigation =
             net::Navigation::document(source.is_none_or(|source| source.user_activated));
         let mut request = dial::navigation_request(
@@ -638,7 +1104,12 @@ impl TabNetworkHandle {
             };
             request.referrer_policy = source.referrer_policy;
         }
+        // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#type-ModifyHeaderInfo — extension header changes sit below the fetch header guard, so a navigation may carry a header the page cannot set
         request
+            .headers
+            .apply_modifications(&prepared.header_modifications)
+            .map_err(|_| DialFailure::Connect)?;
+        Ok(request)
     }
 
     async fn finish_nav_response(
@@ -648,6 +1119,7 @@ impl TabNetworkHandle {
         request_meta: Option<RequestMeta>,
         permits: tokio::sync::OwnedSemaphorePermit,
         request_origin: &url::Origin,
+        dnr: &mut DnrPreflight,
     ) -> Result<NavStep, DialFailure> {
         // https://fetch.spec.whatwg.org/#concept-request-response-tainting
         let tainting = response.response_type();
@@ -674,7 +1146,7 @@ impl TabNetworkHandle {
                     body,
                 } => {
                     return Ok(NavStep::Done(Box::new(self.synthetic_nav_outcome(
-                        request,
+                        Some(request),
                         meta.clone(),
                         SyntheticResponse {
                             url: nav.final_url,
@@ -719,6 +1191,19 @@ impl TabNetworkHandle {
                 });
             }
         }
+        self.dnr_after_response(&dnr.engine, &dnr.request, &mut dnr.state, &mut nav.headers);
+        nav.apply(None, None, None);
+        let document = DnrDocument {
+            request: self.dnr_request(
+                nav.final_url.clone(),
+                &final_method,
+                dnr::ResourceType::MainFrame,
+                dnr.request.initiator_url(),
+                None,
+                Some(renderer::FrameId::MAIN),
+            ),
+            headers: nav.headers.clone(),
+        };
         let body = response.into_body().await;
         Ok(NavStep::Done(Box::new(NavOutcome {
             head: nav.head,
@@ -728,6 +1213,7 @@ impl TabNetworkHandle {
             final_url: nav.final_url,
             headers: nav.headers,
             request_meta,
+            dnr: Some(Box::new(document)),
             _permit: Some(permits),
         })))
     }
@@ -748,7 +1234,7 @@ impl TabNetworkHandle {
                 headers,
                 body,
             } => Ok(Some(NavAuth::Done(Box::new(self.synthetic_nav_outcome(
-                request,
+                Some(request),
                 meta.clone(),
                 SyntheticResponse {
                     url: resp.url.clone(),
@@ -762,13 +1248,139 @@ impl TabNetworkHandle {
         }
     }
 
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/extension_protocols.cc — the browser answers a chrome-extension navigation from the installed package
+    fn extension_navigation(
+        &self,
+        url: &Url,
+        source: Option<&NavigationInitiator>,
+        request_meta: Option<RequestMeta>,
+    ) -> Result<NavOutcome, DialFailure> {
+        let requester = crate::extension::ExtensionRequester::from_initiator(
+            source.map(|source| &source.origin),
+        );
+        let served = match self.extensions.serve(url, &requester) {
+            Ok(served) => served,
+            Err(error) => {
+                if let Some(ref meta) = request_meta {
+                    self.broker.emit_before_request_unblocked(meta);
+                    self.broker.fetch_error(meta, url, error.net_error());
+                }
+                logging::debug!(
+                    target: "browser::net",
+                    "extension navigation failed for {}: {error}",
+                    crate::actor::log_url(url)
+                );
+                return Err(DialFailure::Cancelled);
+            }
+        };
+        if let Some(ref meta) = request_meta {
+            self.emit_extension_response(meta, url, &served.headers, &served.body);
+        }
+        let head = renderer::ResponseHead::http(
+            200,
+            url.clone(),
+            Some(served.content_type),
+            &served.headers,
+            net::AddressSpace::Local,
+        );
+        let dnr = DnrDocument {
+            request: self.dnr_request(
+                url.clone(),
+                &Method::GET,
+                dnr::ResourceType::MainFrame,
+                None,
+                None,
+                Some(renderer::FrameId::MAIN),
+            ),
+            headers: served.headers.clone(),
+        };
+        Ok(NavOutcome {
+            head,
+            body: NavBody::Bytes(served.body),
+            status: 200,
+            status_text: "OK".to_owned(),
+            final_url: url.clone(),
+            headers: served.headers,
+            request_meta,
+            dnr: Some(Box::new(dnr)),
+            _permit: None,
+        })
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/extension_protocols.cc — the browser answers a chrome-extension subresource from the installed package
+    fn extension_dial(
+        &self,
+        request: &DialRequest,
+        initiator: &url::Origin,
+        request_meta: Option<&RequestMeta>,
+    ) -> Result<DialOutcome, DialFailure> {
+        let requester = crate::extension::ExtensionRequester::from_initiator(Some(initiator));
+        let served = match self.extensions.serve(&request.url, &requester) {
+            Ok(served) => served,
+            Err(error) => {
+                if let Some(meta) = request_meta {
+                    self.broker.emit_before_request_unblocked(meta);
+                    self.broker
+                        .fetch_error(meta, &request.url, error.net_error());
+                }
+                logging::debug!(
+                    target: "browser::net",
+                    "extension request failed for {}: {error}",
+                    crate::actor::log_url(&request.url)
+                );
+                return Err(DialFailure::Cancelled);
+            }
+        };
+        if let Some(meta) = request_meta {
+            self.emit_extension_response(meta, &request.url, &served.headers, &served.body);
+        }
+        Ok(extension_outcome(request, served))
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/extension_protocols.cc — a synchronous extension import reads the same installed package with the same checks, without a network round trip.
+    pub(crate) fn extension_dial_sync(
+        &self,
+        request: &DialRequest,
+        initiator: &url::Origin,
+    ) -> Result<DialOutcome, DialFailure> {
+        let requester = crate::extension::ExtensionRequester::from_initiator(Some(initiator));
+        let served = self
+            .extensions
+            .serve(&request.url, &requester)
+            .map_err(|_| DialFailure::Cancelled)?;
+        Ok(extension_outcome(request, served))
+    }
+
+    fn emit_extension_response(
+        &self,
+        meta: &RequestMeta,
+        url: &Url,
+        headers: &[(String, String)],
+        body: &[u8],
+    ) {
+        let response = ResponseMeta {
+            url: url.clone(),
+            status: 200,
+            status_text: "OK".to_owned(),
+            headers: headers.to_vec(),
+            mime_type: mime_from_headers(headers),
+            from_cache: false,
+        };
+        self.broker.emit_before_request_unblocked(meta);
+        self.broker.emit_response_started_unblocked(meta, &response);
+        self.broker.record_body(meta.request_id, meta.tab, body);
+        self.broker.response_completed(meta, &response, body.len());
+    }
+
     fn synthetic_nav_outcome(
         &self,
-        request: &net::Request,
+        request: Option<&net::Request>,
         meta: RequestMeta,
         resp: SyntheticResponse,
     ) -> NavOutcome {
-        self.store_intercepted_cookies(request, &resp.url, &[], &resp.headers);
+        if let Some(request) = request {
+            self.store_intercepted_cookies(request, &resp.url, &[], &resp.headers);
+        }
         let ct = net::combined_header_in(&resp.headers, "content-type");
         let mime = mime_from_headers(&resp.headers);
         let head = renderer::ResponseHead::http(
@@ -794,6 +1406,18 @@ impl TabNetworkHandle {
             .record_body(meta.request_id, meta.tab, &resp.body);
         self.broker
             .response_completed(&meta, &resp_meta, resp.body.len());
+        let method = request.map_or(Method::GET, |request| request.method.clone());
+        let dnr = DnrDocument {
+            request: self.dnr_request(
+                resp.url.clone(),
+                &method,
+                dnr::ResourceType::MainFrame,
+                None,
+                None,
+                Some(renderer::FrameId::MAIN),
+            ),
+            headers: resp.headers.clone(),
+        };
         NavOutcome {
             head,
             body: NavBody::Bytes(resp.body),
@@ -802,8 +1426,23 @@ impl TabNetworkHandle {
             final_url: resp.url,
             headers: resp.headers,
             request_meta: Some(meta),
+            dnr: Some(Box::new(dnr)),
             _permit: None,
         }
+    }
+
+    // https://developer.chrome.com/docs/extensions/develop/concepts/network-requests — an extension whose manifest grants the host reaches it without a CORS check, the way Chrome exempts every extension request that has host permission
+    fn extension_cors_exempt(&self, url: &Url, initiator: &url::Origin) -> bool {
+        let Some(id) = crate::extension::extension_id_of_origin(initiator) else {
+            return false;
+        };
+        self.extensions.stored(id).is_some_and(|stored| {
+            stored
+                .granted
+                .hosts()
+                .iter()
+                .any(|pattern| pattern.matches(url))
+        })
     }
 
     fn begin_dial(
@@ -825,7 +1464,16 @@ impl TabNetworkHandle {
             headers: request.headers.clone(),
             cookies: Vec::new(),
             resource_type: resource_type_for(request.policy.kind()).to_owned(),
+            initiator_type: request.initiator_type,
+            body_size: request
+                .has_body()
+                .then(|| u64::try_from(request.body.len()).unwrap_or(u64::MAX)),
         });
+        if let Some(ref meta) = request_meta {
+            // https://w3c.github.io/webdriver-bidi/#clone-network-request-body
+            self.broker
+                .record_request_body(meta.request_id, meta.tab, request);
+        }
         if self.broker.is_blocked_url(tab, request.url.as_str()) {
             if let Some(ref meta) = request_meta {
                 self.broker.emit_before_request_unblocked(meta);
@@ -837,6 +1485,55 @@ impl TabNetworkHandle {
         Ok((request_meta, keepalive))
     }
 
+    // https://websockets.spec.whatwg.org/#websocket-opening-handshake
+    pub(crate) async fn websocket(
+        &self,
+        mut request: net::WebSocketRequest,
+        frame: Option<renderer::FrameId>,
+    ) -> Result<net::WireWebSocket, DialFailure> {
+        // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#type-ResourceType — the opening handshake is a `websocket` request
+        let engine = self.dnr_engine_or_fail(None, &request.url)?;
+        let initiator_url = origin_url(&request.origin);
+        let mut state = dnr::RequestState::new();
+        let mut input = DnrBeforeRequestInput {
+            url: &request.url,
+            method: &Method::GET,
+            resource_type: dnr::ResourceType::WebSocket,
+            initiator: initiator_url.as_ref(),
+            top_frame: None,
+            frame,
+        };
+        match self.dnr_hop(&engine, &mut input, &mut state) {
+            DnrBeforeRequest::Proceed(_, operations) => {
+                request.header_modifications = request_header_modifications(&operations);
+                let mut cookie = request.cookie_header.take();
+                apply_cookie_operations(&mut cookie, &operations);
+                request.cookie_header = cookie;
+            }
+            // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/api/declarative_net_request/ruleset_matcher_base.cc;l=418 — redirecting a WebSocket handshake is prohibited, so only block can reach here
+            DnrBeforeRequest::Redirect(_) | DnrBeforeRequest::Block => {
+                return Err(DialFailure::Cancelled);
+            }
+        }
+        let deadline = Instant::now() + dial::PAGE_FETCH_TIMEOUT;
+        let admission = TabAdmission {
+            global: &self.permits.global,
+            tab: &self.tab,
+        };
+        let _permit = admission.acquire(deadline).await?;
+        // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-network-is-offline
+        if self.offline() {
+            return Err(DialFailure::Connect);
+        }
+        // https://fetch.spec.whatwg.org/#http-network-or-cache-fetch — the opening handshake shares the page's fetch budget
+        request.deadline = Some(deadline);
+        self.dialer
+            .agent()
+            .websocket(request)
+            .await
+            .map_err(|error| dial_failure(&error))
+    }
+
     pub(crate) async fn dial_request(
         &self,
         request: &DialRequest,
@@ -844,31 +1541,77 @@ impl TabNetworkHandle {
         initiator_space: net::AddressSpace,
         owner: RendererAssignmentId,
         redirect: Option<&net::RequestRedirectGate>,
+        top_frame: Option<&Url>,
     ) -> Result<DialOutcome, DialFailure> {
         let started = Instant::now();
         let (mut request_meta, _keepalive) = self.begin_dial(request)?;
+        if request.url.scheme() == crate::extension::EXTENSION_SCHEME {
+            return self.extension_dial(request, initiator, request_meta.as_ref());
+        }
+        let resource_type = dnr_resource_type(request.policy, request.frame);
+        let initiator_url = origin_url(initiator);
+        let (dnr, current) = match self.dnr_dial_preflight(
+            request,
+            resource_type,
+            initiator_url.as_ref(),
+            top_frame,
+            request_meta.as_ref(),
+        )? {
+            DnrDialPreflight::Proceed(dnr, current) => (dnr, current),
+            // https://fetch.spec.whatwg.org/#concept-filtered-response-opaque-redirect
+            DnrDialPreflight::OpaqueRedirect(url) => {
+                return Ok(DialOutcome::opaque_redirect(url, request.method.clone()));
+            }
+        };
         let dial_initiator = dial::Initiator {
             origin: initiator,
             space: initiator_space,
             redirect,
         };
         if let Some(meta) = request_meta.as_mut() {
-            self.record_request_cookies(meta, request, dial_initiator, started);
+            self.record_request_cookies(meta, &current, dial_initiator, started);
         }
         logging::trace!(
             target: "browser::net",
             "request start {:?} {}",
             request.policy.kind(),
-            crate::actor::log_url(&request.url)
+            crate::actor::log_url(&current.url)
         );
         let modified_request = match self
-            .intercept_before_dial(request_meta.as_mut(), request, dial_initiator)
+            .intercept_before_dial(request_meta.as_mut(), &current, dial_initiator)
             .await?
         {
             DialIntercept::Synthetic(outcome) => return Ok(outcome),
             DialIntercept::Continue(modified) => modified,
         };
-        let effective = modified_request.as_ref().unwrap_or(request);
+        let effective = modified_request.unwrap_or(*current);
+        if let Some(meta) = request_meta.as_mut() {
+            meta.body_size = effective
+                .has_body()
+                .then(|| u64::try_from(effective.body.len()).unwrap_or(u64::MAX));
+            self.broker
+                .record_request_body(meta.request_id, meta.tab, &effective);
+        }
+        self.exchange(DialExchange {
+            request: &effective,
+            initiator: dial_initiator,
+            owner,
+            started,
+            request_meta,
+            dnr: *dnr,
+        })
+        .await
+    }
+
+    async fn exchange(&self, exchange: DialExchange<'_>) -> Result<DialOutcome, DialFailure> {
+        let DialExchange {
+            request,
+            initiator,
+            owner,
+            started,
+            request_meta,
+            mut dnr,
+        } = exchange;
         let admission = TabAdmission {
             global: &self.permits.global,
             tab: &self.tab,
@@ -876,11 +1619,12 @@ impl TabNetworkHandle {
         let sink = TabBodySink {
             handle: self,
             owner,
+            request_id: request_meta.as_ref().map(|meta| meta.request_id),
         };
         let mut retry: Option<DialRequest> = None;
         let mut credentials: Option<AuthCredentials> = None;
         loop {
-            let current = retry.as_ref().unwrap_or(effective);
+            let current = retry.as_ref().unwrap_or(request);
             let basic = credentials
                 .as_ref()
                 .map(|credentials| net::BasicCredentials {
@@ -890,13 +1634,14 @@ impl TabNetworkHandle {
             let options = dial::DialOptions {
                 overrides: self.current_overrides(),
                 credentials: basic,
+                cors_exempt: self.extension_cors_exempt(&current.url, initiator.origin),
             };
             let delivery = dial_delivery(current.delivery, &sink);
             let result = self
                 .dialer
                 .dial(
                     current,
-                    dial_initiator,
+                    initiator,
                     owner.get(),
                     options,
                     &admission,
@@ -912,12 +1657,22 @@ impl TabNetworkHandle {
                             outcome,
                             InterceptedDial {
                                 request: current,
-                                initiator: dial_initiator,
+                                initiator,
                             },
                         )
                         .await
                     {
-                        Ok(DialStep::Done(outcome)) => Ok(*outcome),
+                        Ok(DialStep::Done(mut done)) => {
+                            self.dnr_after_response(
+                                &dnr.engine,
+                                &dnr.request,
+                                &mut dnr.state,
+                                &mut done.headers,
+                            );
+                            done.content_type =
+                                net::combined_header_in(&done.headers, "content-type");
+                            Ok(*done)
+                        }
                         Ok(DialStep::RetryWithCredentials(retry_step)) => {
                             let mut next = current.clone();
                             retry_dial_request(&mut next, &retry_step);
@@ -929,7 +1684,7 @@ impl TabNetworkHandle {
                     }
                 }
                 Err(failure) => {
-                    if let Some(ref meta) = request_meta {
+                    if let Some(meta) = request_meta.as_ref() {
                         self.broker
                             .fetch_error(meta, &current.url, &format!("{failure:?}"));
                     }
@@ -949,14 +1704,18 @@ impl TabNetworkHandle {
         initiator: dial::Initiator<'_>,
         started: Instant,
     ) {
-        if let Ok(probe) = dial::outbound_request(
+        let Ok(probe) = dial::outbound_request(
             request,
             initiator,
             started + dial::PAGE_FETCH_TIMEOUT,
             &HashMap::new(),
-        ) && let Some((cookie, records)) = self.dialer.agent().outbound_cookies(&probe)
-        {
-            set_cookie_header(&mut meta.headers, &cookie);
+        ) else {
+            return;
+        };
+        if let Some(headers) = self.dialer.agent().preview_request_headers(&probe) {
+            meta.headers = headers;
+        }
+        if let Some((_, records)) = self.dialer.agent().outbound_cookies(&probe) {
             meta.cookies = records;
         }
     }
@@ -968,10 +1727,15 @@ impl TabNetworkHandle {
         initiator: dial::Initiator<'_>,
     ) -> Result<DialIntercept, DialFailure> {
         let Some(meta) = request_meta else {
-            return Ok(DialIntercept::Continue(None));
+            // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-network-is-offline
+            return if self.offline() {
+                Err(DialFailure::Connect)
+            } else {
+                Ok(DialIntercept::Continue(None))
+            };
         };
-        match self.broker.before_request_sent(meta).await {
-            BeforeRequestAction::Proceed => Ok(DialIntercept::Continue(None)),
+        let intercept = match self.broker.before_request_sent(meta).await {
+            BeforeRequestAction::Proceed => DialIntercept::Continue(None),
             BeforeRequestAction::Continue {
                 url,
                 method,
@@ -1004,7 +1768,7 @@ impl TabNetworkHandle {
                     filter_request_cookies(&mut meta.cookies, cookie);
                 }
                 next.cookie_header = cookie_header;
-                Ok(DialIntercept::Continue(Some(next)))
+                DialIntercept::Continue(Some(next))
             }
             BeforeRequestAction::ProvideResponse {
                 status,
@@ -1013,7 +1777,7 @@ impl TabNetworkHandle {
                 body,
             } => {
                 let probe = self.outbound_probe(request, initiator);
-                Ok(DialIntercept::Synthetic(self.synthetic_dial_outcome(
+                DialIntercept::Synthetic(self.synthetic_dial_outcome(
                     probe.as_ref(),
                     meta,
                     SyntheticResponse {
@@ -1024,14 +1788,21 @@ impl TabNetworkHandle {
                         body,
                         emit_started: true,
                     },
-                )))
+                ))
             }
             BeforeRequestAction::Fail => {
                 self.broker
                     .fetch_error(meta, &request.url, "net::ERR_FAILED");
-                Err(DialFailure::Connect)
+                return Err(DialFailure::Connect);
             }
+        };
+        // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-network-is-offline
+        if matches!(&intercept, DialIntercept::Continue(_)) && self.offline() {
+            self.broker
+                .fetch_error(meta, &meta.url, "net::ERR_INTERNET_DISCONNECTED");
+            return Err(DialFailure::Connect);
         }
+        Ok(intercept)
     }
 
     async fn intercept_dial_response(
@@ -1309,15 +2080,16 @@ impl TabNetworkHandle {
                 .store_response_cookies(request, url, &added)
     }
 
-    fn start_stream(
-        &self,
-        request: &DialRequest,
-        sent: &[(String, String)],
-        initiator: &url::Origin,
-        owner: RendererAssignmentId,
-        response: net::Response,
-        permits: DialPermits,
-    ) -> DialOutcome {
+    fn start_stream(&self, start: StreamStart<'_>) -> DialOutcome {
+        let StreamStart {
+            request,
+            sent,
+            initiator,
+            owner,
+            response,
+            permits,
+            request_id,
+        } = start;
         let cache = self.dialer.cache();
         let head = DialHead::for_policy(request.policy, &response);
         let opaque = head.null_body();
@@ -1347,6 +2119,10 @@ impl TabNetworkHandle {
             kind: request.policy.kind(),
             url: crate::actor::log_url(&request.url),
             tx,
+            broker: Arc::clone(&self.broker),
+            record: request_id
+                .filter(|_| self.broker.is_active())
+                .map(|request_id| (request_id, self.tab_id)),
         });
         let id = StreamId::mint(self.next_stream.fetch_add(1, Ordering::Relaxed));
         self.streams
@@ -1459,6 +2235,8 @@ struct StreamJob {
     kind: DialKind,
     url: String,
     tx: tokio::sync::mpsc::Sender<StreamMessage>,
+    broker: Arc<NetworkBroker>,
+    record: Option<(NetworkRequestId, Option<TabId>)>,
 }
 
 fn spawn_stream_body(job: StreamJob) -> rt::JoinHandle<()> {
@@ -1470,6 +2248,8 @@ fn spawn_stream_body(job: StreamJob) -> rt::JoinHandle<()> {
         kind,
         url,
         tx,
+        broker,
+        record,
     } = job;
     rt::spawn(async move {
         let _permits = permits;
@@ -1479,15 +2259,26 @@ fn spawn_stream_body(job: StreamJob) -> rt::JoinHandle<()> {
         } else {
             BodyMode::Stream
         };
+        let mut recorded = record.map(|_| Vec::new());
         let mut reader = BodyReader::new(response, mode).await;
         loop {
             match reader.next().await {
                 BodyEvent::Chunk(chunk) => {
+                    if let Some(bytes) = recorded.as_mut() {
+                        if bytes.len().saturating_add(chunk.len()) <= MAX_CACHED_BODY_BYTES {
+                            bytes.extend_from_slice(&chunk);
+                        } else {
+                            recorded = None;
+                        }
+                    }
                     if tx.send(StreamMessage::Chunk(chunk)).await.is_err() {
                         return;
                     }
                 }
                 BodyEvent::Done(body) => {
+                    if let (Some(bytes), Some((request_id, tab))) = (recorded, record) {
+                        broker.record_body(request_id, tab, &bytes);
+                    }
                     if let Some(mut store) = store {
                         store.outcome.body = ResponseBody::Bytes(body);
                         store.cache.remember(
@@ -1579,6 +2370,7 @@ struct PreparedNavRequest {
     url: Url,
     method: Method,
     headers: Option<Vec<(String, String)>>,
+    header_modifications: Vec<net::HeaderModification>,
     body: Option<Vec<u8>>,
     credentials: Option<AuthCredentials>,
     cookie_header: Option<String>,
@@ -1594,7 +2386,7 @@ impl PreparedNavRequest {
                 headers.retain(|(name, _)| !is_body_header(name));
             }
         }
-        if url.origin() != self.url.origin()
+        if web_origin::from_url(&url) != web_origin::from_url(&self.url)
             && let Some(headers) = self.headers.as_mut()
         {
             headers.retain(|(name, _)| !is_origin_bound_header(name));
@@ -1630,14 +2422,14 @@ fn is_origin_bound_header(name: &str) -> bool {
 fn retry_dial_request(request: &mut DialRequest, retry: &DialRetry) {
     if retry.method != request.method {
         request.body.clear();
-        request.body_len = 0;
+        request.body_len = None;
         request.content_type = None;
         request.headers.retain(|(name, _)| !is_body_header(name));
     }
     request
         .headers
         .retain(|(name, _)| !name.eq_ignore_ascii_case("authorization"));
-    if retry.url.origin() != request.url.origin() {
+    if web_origin::from_url(&retry.url) != web_origin::from_url(&request.url) {
         request
             .headers
             .retain(|(name, _)| !is_origin_bound_header(name));
@@ -1735,11 +2527,213 @@ impl NavResponse {
     }
 }
 
+// https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/api/declarative_net_request/ruleset_manager.cc;l=536
+enum DnrBeforeRequest {
+    Proceed(Box<dnr::Request>, Vec<dnr::HeaderOperationRecord>),
+    Redirect(Url),
+    Block,
+}
+
+struct DnrBeforeRequestInput<'a> {
+    url: &'a Url,
+    method: &'a Method,
+    resource_type: dnr::ResourceType,
+    initiator: Option<&'a Url>,
+    top_frame: Option<&'a Url>,
+    frame: Option<renderer::FrameId>,
+}
+
+struct DnrPreflight {
+    engine: Arc<dnr::Engine>,
+    request: Box<dnr::Request>,
+    state: dnr::RequestState,
+}
+
+enum DnrDialPreflight {
+    Proceed(Box<DnrPreflight>, Box<DialRequest>),
+    OpaqueRedirect(Url),
+}
+
+struct NavPreflight {
+    dnr: DnrPreflight,
+    url: Url,
+    header_modifications: Vec<net::HeaderModification>,
+    cookie_header: Option<String>,
+}
+
+struct NavAttempt<'a> {
+    prepared: PreparedNavRequest,
+    source: Option<&'a NavigationInitiator>,
+    deadline: Instant,
+    request_meta: Option<RequestMeta>,
+    permits: tokio::sync::OwnedSemaphorePermit,
+    request_origin: url::Origin,
+    dnr: DnrPreflight,
+    target_url: Url,
+    redacted: String,
+    started: Instant,
+}
+
+struct DialExchange<'a> {
+    request: &'a DialRequest,
+    initiator: dial::Initiator<'a>,
+    owner: RendererAssignmentId,
+    started: Instant,
+    request_meta: Option<RequestMeta>,
+    dnr: DnrPreflight,
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#rule-evaluation — run the operations against a sentinel per touched header so `set`, `append` and `remove` keep their cross-extension precedence, then hand the net layer a plan it applies after the fetch header guard
+fn request_header_modifications(
+    operations: &[dnr::HeaderOperationRecord],
+) -> Vec<net::HeaderModification> {
+    const SENTINEL: &str = "\u{1}dnr";
+    let request: Vec<dnr::HeaderOperationRecord> = operations
+        .iter()
+        .filter(|operation| {
+            operation.target == dnr::HeaderTarget::Request
+                && !operation.header.eq_ignore_ascii_case("cookie")
+        })
+        .cloned()
+        .collect();
+    if request.is_empty() {
+        return Vec::new();
+    }
+    let mut names: Vec<&str> = Vec::new();
+    let mut list = dnr::HeaderList::new();
+    for operation in &request {
+        if !header_name_seen(&names, &operation.header) {
+            names.push(&operation.header);
+            list.push(&operation.header, SENTINEL);
+        }
+    }
+    list.apply(&request);
+    let entries = list.into_entries();
+    let mut modifications = Vec::new();
+    for name in names {
+        let values: Vec<&str> = entries
+            .iter()
+            .filter(|(header, _)| header.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+            .collect();
+        if values.contains(&SENTINEL) {
+            for value in values.iter().filter(|value| **value != SENTINEL) {
+                modifications.push(net::HeaderModification {
+                    name: name.to_owned(),
+                    operation: net::HeaderModificationOperation::Append,
+                    value: Some((*value).to_owned()),
+                });
+            }
+        } else if let Some(value) = values.first() {
+            modifications.push(net::HeaderModification {
+                name: name.to_owned(),
+                operation: net::HeaderModificationOperation::Set,
+                value: Some((*value).to_owned()),
+            });
+        } else {
+            modifications.push(net::HeaderModification {
+                name: name.to_owned(),
+                operation: net::HeaderModificationOperation::Remove,
+                value: None,
+            });
+        }
+    }
+    modifications
+}
+
+fn header_name_seen(names: &[&str], name: &str) -> bool {
+    names.iter().any(|seen| seen.eq_ignore_ascii_case(name))
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#rule-evaluation — a cookie operation becomes the explicit cookie override because the jar fills that header later
+fn apply_cookie_operations(cookie: &mut Option<String>, operations: &[dnr::HeaderOperationRecord]) {
+    let mut appended: Option<String> = None;
+    for operation in operations.iter().filter(|operation| {
+        operation.target == dnr::HeaderTarget::Request
+            && operation.header.eq_ignore_ascii_case("cookie")
+    }) {
+        match operation.operation {
+            dnr::HeaderOperation::Remove if appended.is_none() => {
+                *cookie = Some(String::new());
+                return;
+            }
+            dnr::HeaderOperation::Set if appended.is_none() => {
+                *cookie = Some(operation.value.clone().unwrap_or_default());
+                return;
+            }
+            dnr::HeaderOperation::Append => {
+                let value = appended.get_or_insert_with(|| cookie.clone().unwrap_or_default());
+                if !value.is_empty() {
+                    value.push_str("; ");
+                }
+                value.push_str(operation.value.as_deref().unwrap_or_default());
+            }
+            dnr::HeaderOperation::Remove | dnr::HeaderOperation::Set => {}
+        }
+    }
+    if let Some(value) = appended {
+        *cookie = Some(value);
+    }
+}
+
+// https://fetch.spec.whatwg.org/#http-redirect-fetch — an internal redirect to a cross-origin URL taints the request origin unless the initiator shares the current URL's origin
+fn dnr_redirect_taints(current: &Url, next: &Url, initiator: Option<&Url>) -> bool {
+    web_origin::from_url(current) != web_origin::from_url(next)
+        && initiator.is_some_and(|initiator| {
+            web_origin::from_url(initiator) != web_origin::from_url(current)
+        })
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#type-ResourceType
+fn dnr_resource_type(
+    policy: renderer::RequestPolicy,
+    frame: Option<renderer::FrameId>,
+) -> dnr::ResourceType {
+    match policy.kind() {
+        DialKind::JsFetch => dnr::ResourceType::XmlHttpRequest,
+        DialKind::Ping => dnr::ResourceType::Ping,
+        DialKind::ClassicScript | DialKind::ModuleScript => dnr::ResourceType::Script,
+        DialKind::Stylesheet => dnr::ResourceType::Stylesheet,
+        DialKind::Image => dnr::ResourceType::Image,
+        DialKind::Font => dnr::ResourceType::Font,
+        DialKind::CspReport => dnr::ResourceType::CspReport,
+        DialKind::FrameLoad => {
+            if frame == Some(renderer::FrameId::MAIN) {
+                dnr::ResourceType::MainFrame
+            } else {
+                dnr::ResourceType::SubFrame
+            }
+        }
+    }
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#type-RequestMethod
+fn dnr_method(method: &Method) -> dnr::Method {
+    match method.as_str() {
+        "CONNECT" => dnr::Method::Connect,
+        "DELETE" => dnr::Method::Delete,
+        "GET" => dnr::Method::Get,
+        "HEAD" => dnr::Method::Head,
+        "OPTIONS" => dnr::Method::Options,
+        "PATCH" => dnr::Method::Patch,
+        "POST" => dnr::Method::Post,
+        "PUT" => dnr::Method::Put,
+        _ => dnr::Method::Other,
+    }
+}
+
+// https://url.spec.whatwg.org/#serialize-an-origin
+pub(crate) fn origin_url(origin: &url::Origin) -> Option<Url> {
+    if matches!(origin, url::Origin::Opaque(_)) {
+        return None;
+    }
+    Url::parse(&web_origin::serialize(origin)).ok()
+}
+
 enum NavIntercept {
     Request(Box<PreparedNavRequest>),
     Synthetic(Box<NavOutcome>),
 }
-
 enum DialStep {
     Done(Box<DialOutcome>),
     RetryWithCredentials(Box<DialRetry>),
@@ -1789,13 +2783,16 @@ fn resource_type_for(kind: DialKind) -> &'static str {
         DialKind::Image => "Image",
         DialKind::Font => "Font",
         DialKind::JsFetch => "Fetch",
+        DialKind::Ping => "Ping",
         DialKind::CspReport => "Other",
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
+    use std::collections::{HashSet, VecDeque};
+
+    use crate::extension::{GrantedPermissions, InstallLifetime};
 
     use dial::dialer::orb_filter;
     use dial::outbound_request;
@@ -1815,12 +2812,20 @@ mod tests {
     fn context() -> NetworkContext {
         let options = AgentOptions::default();
         let transport = net::native_transport(&net::NativeOptions::default());
+        let extensions = Arc::new(
+            crate::extension::ExtensionRegistry::open(
+                Arc::new(crate::profile::store::MemoryProfileStorage),
+                net::Agent::with_transport(options.clone(), Arc::clone(&transport)),
+            )
+            .expect("extension registry"),
+        );
         NetworkContext::new(
             options,
             transport,
             Arc::new(NetworkBroker::new()),
             crate::context::UserContextId::default_context(),
             Arc::new(crate::context::ContextEmulation::default()),
+            extensions,
         )
     }
 
@@ -2229,6 +3234,7 @@ mod tests {
                 net::AddressSpace::Local,
                 owner,
                 None,
+                None,
             )
             .await
             .expect("stream head");
@@ -2262,6 +3268,7 @@ mod tests {
                 net::AddressSpace::Local,
                 owner,
                 None,
+                None,
             )),
         )
         .await
@@ -2271,6 +3278,76 @@ mod tests {
             matches!(&next.body, ResponseBody::Bytes(body) if body == b"ok"),
             "the next dial reads its body"
         );
+        server.abort();
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-network-addDataCollector
+    #[tokio::test]
+    async fn a_streamed_response_body_is_recorded_for_network_data() {
+        let context = context();
+        let handle = context.tab_handle();
+        let mut events = handle.broker().subscribe();
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("address");
+        let origin = format!("http://{address}");
+        let server = rt::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut buffer = [0u8; 1024];
+            let _ = socket.read(&mut buffer).await;
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: 11\r\n\r\n{\"ok\":true}",
+                )
+                .await
+                .expect("response");
+        });
+        let initiator = Url::parse(&format!("{origin}/page")).expect("page URL");
+        let owner = RendererAssignmentId::new(1);
+        let mut request = js_fetch(
+            renderer::CorsMode::SameOrigin,
+            &format!("{origin}/data.json"),
+        );
+        request.initiator = renderer::SerializedOrigin::from(&initiator.origin());
+        request.referrer = renderer::ReferrerRequest::Client {
+            url: initiator.clone(),
+        };
+        request.delivery = BodyDelivery::Stream;
+        let outcome = handle
+            .dial_request(
+                &request,
+                &initiator.origin(),
+                net::AddressSpace::Local,
+                owner,
+                None,
+                None,
+            )
+            .await
+            .expect("stream head");
+        let ResponseBody::Streamed(stream) = outcome.body else {
+            panic!("the outcome is a stream");
+        };
+        let mut body = Vec::new();
+        while let Some(chunk) = handle
+            .read_stream(owner, stream)
+            .await
+            .expect("stream chunk")
+        {
+            body.extend_from_slice(&chunk);
+        }
+        assert_eq!(body, b"{\"ok\":true}");
+        let request_id = loop {
+            if let NetworkEvent::BeforeRequestSent { request_id, .. } =
+                events.try_recv().expect("network event")
+            {
+                break request_id;
+            }
+        };
+        let (tab, recorded) = handle
+            .broker()
+            .response_body_with_tab(request_id)
+            .expect("the streamed body is recorded");
+        assert_eq!(recorded, b"{\"ok\":true}");
+        assert_eq!(tab, handle.tab_id());
         server.abort();
     }
 
@@ -2312,7 +3389,14 @@ mod tests {
             &format!("http://{address}/doc"),
         );
         let outcome = handle
-            .dial_request(&image, &initiator, net::AddressSpace::Local, owner, None)
+            .dial_request(
+                &image,
+                &initiator,
+                net::AddressSpace::Local,
+                owner,
+                None,
+                None,
+            )
             .await
             .expect("image dial");
         assert!(
@@ -2361,7 +3445,14 @@ mod tests {
 
         let image = dial(RequestPolicy::Image { crossorigin: None }, &url);
         let outcome = handle
-            .dial_request(&image, &initiator, net::AddressSpace::Local, owner, None)
+            .dial_request(
+                &image,
+                &initiator,
+                net::AddressSpace::Local,
+                owner,
+                None,
+                None,
+            )
             .await
             .expect("image dial");
         assert_eq!(
@@ -2389,7 +3480,14 @@ mod tests {
 
         let page = js_fetch(renderer::CorsMode::NoCors, &url);
         let outcome = handle
-            .dial_request(&page, &initiator, net::AddressSpace::Local, owner, None)
+            .dial_request(
+                &page,
+                &initiator,
+                net::AddressSpace::Local,
+                owner,
+                None,
+                None,
+            )
             .await
             .expect("page dial");
         assert_eq!(
@@ -2432,6 +3530,8 @@ mod tests {
                         )
                         .await
                         .expect("first response");
+                    // https://www.rfc-editor.org/rfc/rfc9112.html#section-9.3.1 — an idle keep-alive connection closes after a moment, so the revalidation must survive a request that the close beats.
+                    rt::sleep(std::time::Duration::from_millis(50)).await;
                 } else {
                     let _ = replayed_tx
                         .take()
@@ -2460,6 +3560,7 @@ mod tests {
                 net::AddressSpace::Local,
                 owner,
                 None,
+                None,
             )
             .await
             .expect("first dial");
@@ -2478,6 +3579,7 @@ mod tests {
                 &initiator.origin(),
                 net::AddressSpace::Local,
                 owner,
+                None,
                 None,
             )
             .await
@@ -2621,6 +3723,653 @@ mod tests {
         .into_bytes()
     }
 
+    #[derive(Debug, PartialEq, Eq)]
+    struct SeenRequest {
+        method: String,
+        url: String,
+        headers: Vec<(String, String)>,
+    }
+
+    type ScriptedResponse = (u16, Vec<(String, String)>);
+
+    #[derive(Default)]
+    struct ScriptedTransport {
+        script: Mutex<VecDeque<ScriptedResponse>>,
+        seen: Mutex<Vec<SeenRequest>>,
+        websocket_seen: Mutex<Vec<net::WireWebSocketRequest>>,
+    }
+
+    impl net::Transport for ScriptedTransport {
+        fn exchange(
+            &self,
+            request: net::WireRequest,
+            _budget: net::HopBudget,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<net::WireResponse, net::NetError>>
+                    + Send
+                    + '_,
+            >,
+        > {
+            self.seen
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(SeenRequest {
+                    method: request.method.as_str().to_owned(),
+                    url: request.url.to_string(),
+                    headers: request
+                        .headers
+                        .iter()
+                        .map(|(name, value)| {
+                            (name.to_owned(), String::from_utf8_lossy(value).into_owned())
+                        })
+                        .collect(),
+                });
+            let (status, headers) = self
+                .script
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .pop_front()
+                .expect("one scripted response per exchange");
+            Box::pin(async move {
+                let mut map = net::HeaderMap::new();
+                for (name, value) in headers {
+                    map.append(&name, value).expect("a static header value");
+                }
+                Ok(net::WireResponse {
+                    status,
+                    headers: map,
+                    body: net::buffered_body(bytes::Bytes::from_static(b"body")),
+                    http2: false,
+                    address_space: net::AddressSpace::Public,
+                })
+            })
+        }
+
+        fn websocket(
+            &self,
+            request: net::WireWebSocketRequest,
+            _budget: net::HopBudget,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<net::WireWebSocket, net::NetError>>
+                    + Send
+                    + '_,
+            >,
+        > {
+            self.websocket_seen
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(request);
+            Box::pin(async { Err(net::NetError::RejectedRequest) })
+        }
+    }
+
+    struct DnrHarness {
+        context: NetworkContext,
+        registry: Arc<crate::extension::ExtensionRegistry>,
+        transport: Arc<ScriptedTransport>,
+    }
+
+    async fn dnr_harness() -> (DnrHarness, ::extensions::ExtensionId) {
+        let transport = Arc::new(ScriptedTransport::default());
+        let options = AgentOptions::default();
+        let registry = Arc::new(
+            crate::extension::ExtensionRegistry::open(
+                Arc::new(crate::profile::store::MemoryProfileStorage),
+                net::Agent::with_transport(options.clone(), transport.clone()),
+            )
+            .expect("extension registry"),
+        );
+        let (id, _) = registry
+            .install(
+                crate::extension::test_support::dnr_install_source(),
+                GrantedPermissions::new(
+                    [::extensions::Permission::DeclarativeNetRequest],
+                    [::extensions::MatchPattern::parse("<all_urls>").expect("pattern")],
+                ),
+                InstallLifetime::Session,
+            )
+            .await
+            .expect("install the DNR fixture");
+        assert_eq!(id, crate::extension::test_support::dnr_id());
+        let context = NetworkContext::new(
+            options,
+            transport.clone(),
+            Arc::new(NetworkBroker::new()),
+            crate::context::UserContextId::default_context(),
+            Arc::new(crate::context::ContextEmulation::default()),
+            Arc::clone(&registry),
+        );
+        (
+            DnrHarness {
+                context,
+                registry,
+                transport,
+            },
+            id,
+        )
+    }
+
+    fn install_rules(
+        harness: &DnrHarness,
+        id: ::extensions::ExtensionId,
+        rules: &[serde_json::Value],
+    ) {
+        let base = Url::parse("chrome-extension://abcdefghijklmnopqrstuvwxyzabcdef/")
+            .expect("extension base");
+        let rules = dnr::parse_rule_values(dnr::RulesetKind::Dynamic, &base, rules)
+            .expect("valid dynamic rules");
+        harness
+            .registry
+            .update_dynamic_rules(id, &[], rules)
+            .expect("dynamic rules");
+    }
+
+    async fn dial_script(
+        harness: &DnrHarness,
+        url: &str,
+        frame: renderer::FrameId,
+    ) -> Result<DialOutcome, DialFailure> {
+        let initiator = Url::parse("http://a.test/page").expect("page URL").origin();
+        let mut request = dial(RequestPolicy::ClassicScript { crossorigin: None }, url);
+        request.frame = Some(frame);
+        harness
+            .context
+            .tab_handle()
+            .with_tab(TabId::new(1))
+            .dial_request(
+                &request,
+                &initiator,
+                net::AddressSpace::Local,
+                RendererAssignmentId::new(1),
+                None,
+                None,
+            )
+            .await
+    }
+
+    #[test]
+    fn a_dial_kind_maps_to_its_declarative_rule_resource_type() {
+        let script = RequestPolicy::ClassicScript { crossorigin: None };
+        let module = RequestPolicy::ModuleScript {
+            credentials: net::cors::CredentialsMode::SameOrigin,
+        };
+        let cases = [
+            (
+                RequestPolicy::Fetch(net::CorsRequest {
+                    mode: net::CorsMode::Cors,
+                    credentials: net::cors::CredentialsMode::SameOrigin,
+                    redirect: net::cors::RedirectMode::Follow,
+                }),
+                None,
+                dnr::ResourceType::XmlHttpRequest,
+            ),
+            (script, None, dnr::ResourceType::Script),
+            (module, None, dnr::ResourceType::Script),
+            (
+                RequestPolicy::Ping(net::CorsRequest {
+                    mode: net::CorsMode::NoCors,
+                    credentials: net::cors::CredentialsMode::Include,
+                    redirect: net::cors::RedirectMode::Follow,
+                }),
+                None,
+                // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#type-ResourceType
+                dnr::ResourceType::Ping,
+            ),
+            (
+                RequestPolicy::Stylesheet { crossorigin: None },
+                None,
+                dnr::ResourceType::Stylesheet,
+            ),
+            (
+                RequestPolicy::Image { crossorigin: None },
+                None,
+                dnr::ResourceType::Image,
+            ),
+            (RequestPolicy::Font, None, dnr::ResourceType::Font),
+            (
+                RequestPolicy::CspReportTo,
+                None,
+                dnr::ResourceType::CspReport,
+            ),
+            (
+                RequestPolicy::FrameLoad,
+                Some(renderer::FrameId::MAIN),
+                dnr::ResourceType::MainFrame,
+            ),
+            (
+                RequestPolicy::FrameLoad,
+                Some(renderer::FrameId::new(2)),
+                dnr::ResourceType::SubFrame,
+            ),
+        ];
+        for (policy, frame, expected) in cases {
+            assert_eq!(dnr_resource_type(policy, frame), expected, "{policy:?}");
+        }
+    }
+
+    #[test]
+    fn a_cross_origin_declarative_redirect_taints_the_request_origin() {
+        let current = Url::parse("http://a.test/page").expect("url");
+        let next = Url::parse("http://b.test/other").expect("url");
+        let same_origin_initiator = Url::parse("http://a.test/page").expect("url");
+        assert!(
+            !dnr_redirect_taints(&current, &next, Some(&same_origin_initiator)),
+            "a same-origin initiator keeps its origin through a cross-origin redirect"
+        );
+        let same_origin_next = Url::parse("http://a.test/other").expect("url");
+        assert!(!dnr_redirect_taints(
+            &current,
+            &same_origin_next,
+            Some(&same_origin_initiator)
+        ));
+        let cross_origin_initiator = Url::parse("http://c.test/page").expect("url");
+        assert!(
+            dnr_redirect_taints(&current, &next, Some(&cross_origin_initiator)),
+            "a cross-origin initiator becomes opaque on a cross-origin redirect"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_blocked_subresource_never_reaches_the_transport() {
+        let (harness, id) = dnr_harness().await;
+        install_rules(
+            &harness,
+            id,
+            &[serde_json::json!({
+                "id": 1,
+                "priority": 1,
+                "action": {"type": "block"},
+                "condition": {"urlFilter": "||a.test/blocked.js"}
+            })],
+        );
+        let blocked = dial_script(
+            &harness,
+            "http://a.test/blocked.js",
+            renderer::FrameId::MAIN,
+        )
+        .await
+        .expect_err("the rule blocks the script");
+        assert_eq!(blocked, DialFailure::Cancelled);
+        assert!(
+            harness
+                .transport
+                .seen
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty(),
+            "a blocked request never reaches the transport"
+        );
+
+        harness
+            .transport
+            .script
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push_back((200, Vec::new()));
+        let allowed = dial_script(
+            &harness,
+            "http://a.test/allowed.js",
+            renderer::FrameId::MAIN,
+        )
+        .await
+        .expect("an unmatched script still loads");
+        assert_eq!(allowed.status, 200);
+        assert_eq!(
+            harness
+                .transport
+                .seen
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len(),
+            1,
+            "only the unblocked request opens a connection"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_redirect_rule_retargets_the_request_before_it_is_sent() {
+        let (harness, id) = dnr_harness().await;
+        install_rules(
+            &harness,
+            id,
+            &[serde_json::json!({
+                "id": 1,
+                "priority": 1,
+                "action": {"type": "redirect", "redirect": {"url": "http://a.test/final.js"}},
+                "condition": {"urlFilter": "||a.test/start.js"}
+            })],
+        );
+        harness
+            .transport
+            .script
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push_back((200, Vec::new()));
+        let outcome = dial_script(&harness, "http://a.test/start.js", renderer::FrameId::MAIN)
+            .await
+            .expect("the redirect target loads");
+        assert_eq!(outcome.final_url.as_str(), "http://a.test/final.js");
+        let seen = harness
+            .transport
+            .seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(seen.len(), 1, "the redirect is internal");
+        assert_eq!(seen[0].url, "http://a.test/final.js");
+    }
+
+    #[tokio::test]
+    async fn a_redirect_rule_under_manual_redirect_mode_reports_an_opaque_redirect() {
+        let (harness, id) = dnr_harness().await;
+        install_rules(
+            &harness,
+            id,
+            &[serde_json::json!({
+                "id": 1,
+                "priority": 1,
+                "action": {"type": "redirect", "redirect": {"url": "http://b.test/away.json"}},
+                "condition": {"urlFilter": "||a.test/start.json"}
+            })],
+        );
+        let initiator = Url::parse("http://a.test/page").expect("page URL").origin();
+        let mut request = dial(
+            RequestPolicy::Fetch(net::CorsRequest {
+                mode: net::CorsMode::Cors,
+                credentials: net::cors::CredentialsMode::SameOrigin,
+                redirect: net::cors::RedirectMode::Manual,
+            }),
+            "http://a.test/start.json",
+        );
+        request.frame = Some(renderer::FrameId::MAIN);
+        let outcome = harness
+            .context
+            .tab_handle()
+            .with_tab(TabId::new(1))
+            .dial_request(
+                &request,
+                &initiator,
+                net::AddressSpace::Local,
+                RendererAssignmentId::new(1),
+                None,
+                None,
+            )
+            .await
+            .expect("a manual redirect is a response, not a failure");
+        assert_eq!(
+            outcome.response_type,
+            net::cors::ResponseType::OpaqueRedirect
+        );
+        assert_eq!(outcome.status, 0);
+        assert_eq!(outcome.headers, Vec::new());
+        assert!(matches!(
+            outcome.body,
+            net::ResponseBody::Bytes(ref bytes) if bytes.is_empty()
+        ));
+        assert_eq!(outcome.final_url.as_str(), "http://b.test/away.json");
+        assert!(
+            harness
+                .transport
+                .seen
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty(),
+            "the synthetic opaque redirect never opens a connection"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_websocket_block_rule_never_opens_the_handshake() {
+        let (harness, id) = dnr_harness().await;
+        install_rules(
+            &harness,
+            id,
+            &[serde_json::json!({
+                "id": 1,
+                "priority": 1,
+                "action": {"type": "block"},
+                "condition": {"urlFilter": "||a.test/socket", "resourceTypes": ["websocket"]}
+            })],
+        );
+        let failure = harness
+            .context
+            .tab_handle()
+            .with_tab(TabId::new(1))
+            .websocket(
+                websocket_request("ws://a.test/socket"),
+                Some(renderer::FrameId::MAIN),
+            )
+            .await
+            .err()
+            .expect("the rule blocks the handshake");
+        assert_eq!(failure, DialFailure::Cancelled);
+        assert!(
+            harness
+                .transport
+                .websocket_seen
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty(),
+            "a blocked handshake never reaches the transport"
+        );
+    }
+
+    #[tokio::test]
+    async fn websocket_header_rules_reach_the_wire() {
+        let (harness, id) = dnr_harness().await;
+        install_rules(
+            &harness,
+            id,
+            &[serde_json::json!({
+                "id": 1,
+                "priority": 1,
+                "action": {
+                    "type": "modifyHeaders",
+                    "requestHeaders": [{"header": "x-dnr-socket", "operation": "set", "value": "yes"}]
+                },
+                "condition": {"urlFilter": "||a.test/socket", "resourceTypes": ["websocket"]}
+            })],
+        );
+        harness
+            .context
+            .tab_handle()
+            .with_tab(TabId::new(1))
+            .websocket(
+                websocket_request("ws://a.test/socket"),
+                Some(renderer::FrameId::MAIN),
+            )
+            .await
+            .err()
+            .expect("the scripted transport refuses the handshake");
+        let seen = harness
+            .transport
+            .websocket_seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(seen.len(), 1);
+        assert_eq!(
+            seen[0].header_modifications,
+            vec![net::HeaderModification {
+                name: "x-dnr-socket".to_owned(),
+                operation: net::HeaderModificationOperation::Set,
+                value: Some("yes".to_owned()),
+            }]
+        );
+    }
+
+    fn websocket_request(url: &str) -> net::WebSocketRequest {
+        net::WebSocketRequest {
+            url: Url::parse(url).expect("socket URL"),
+            origin: Url::parse("http://a.test/page").expect("page URL").origin(),
+            protocols: Vec::new(),
+            initiator_space: net::AddressSpace::Local,
+            destination: net::Destination::Subresource,
+            partition_key: None,
+            owner: None,
+            header_modifications: Vec::new(),
+            cookie_header: None,
+            deadline: None,
+            max_message_bytes: 1 << 20,
+        }
+    }
+
+    #[tokio::test]
+    async fn header_rules_apply_to_the_outgoing_request_and_the_response() {
+        let (harness, id) = dnr_harness().await;
+        install_rules(
+            &harness,
+            id,
+            &[
+                serde_json::json!({
+                    "id": 1,
+                    "priority": 1,
+                    "action": {
+                        "type": "modifyHeaders",
+                        "requestHeaders": [{"header": "x-dnr-request", "operation": "set", "value": "yes"}]
+                    },
+                    "condition": {"urlFilter": "||a.test/header.js"}
+                }),
+                serde_json::json!({
+                    "id": 2,
+                    "priority": 1,
+                    "action": {
+                        "type": "modifyHeaders",
+                        "responseHeaders": [{"header": "x-dnr-response", "operation": "set", "value": "yes"}]
+                    },
+                    "condition": {"urlFilter": "||a.test/header.js"}
+                }),
+            ],
+        );
+        harness
+            .transport
+            .script
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push_back((
+                200,
+                vec![("x-dnr-response".to_owned(), "original".to_owned())],
+            ));
+        let outcome = dial_script(&harness, "http://a.test/header.js", renderer::FrameId::MAIN)
+            .await
+            .expect("the script loads");
+        let seen = harness
+            .transport
+            .seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(
+            seen[0]
+                .headers
+                .iter()
+                .any(|(name, value)| name == "x-dnr-request" && value == "yes"),
+            "the request header reaches the wire: {:?}",
+            seen[0].headers
+        );
+        assert_eq!(
+            outcome
+                .headers
+                .iter()
+                .find(|(name, _)| name == "x-dnr-response")
+                .map(|(_, value)| value.as_str()),
+            Some("yes"),
+            "the response header reaches the renderer"
+        );
+    }
+
+    #[tokio::test]
+    async fn allow_all_requests_extends_from_a_frame_to_its_children() {
+        let (harness, id) = dnr_harness().await;
+        install_rules(
+            &harness,
+            id,
+            &[
+                serde_json::json!({
+                    "id": 1,
+                    "priority": 10,
+                    "action": {"type": "allowAllRequests"},
+                    "condition": {"urlFilter": "||a.test/page", "resourceTypes": ["main_frame"]}
+                }),
+                serde_json::json!({
+                    "id": 2,
+                    "priority": 1,
+                    "action": {"type": "block"},
+                    "condition": {"urlFilter": "||a.test/blocked.js"}
+                }),
+            ],
+        );
+        let handle = harness.context.tab_handle().with_tab(TabId::new(1));
+        let initiator = Url::parse("http://a.test/page").expect("page URL").origin();
+        let page = Url::parse("http://a.test/page").expect("page URL");
+        let initiator_url = origin_url(&initiator);
+        let page_request = handle.dnr_request(
+            page.clone(),
+            &Method::GET,
+            dnr::ResourceType::MainFrame,
+            initiator_url.as_ref(),
+            Some(&page),
+            Some(renderer::FrameId::MAIN),
+        );
+        handle.dnr_record_document(
+            renderer::FrameId::MAIN,
+            None,
+            dnr::DocumentKind::Committed,
+            &page_request,
+            &[],
+        );
+
+        harness
+            .transport
+            .script
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push_back((200, Vec::new()));
+        dial_script(
+            &harness,
+            "http://a.test/blocked.js",
+            renderer::FrameId::MAIN,
+        )
+        .await
+        .expect("the main frame is allowlisted");
+
+        let child = renderer::FrameId::new(2);
+        let child_url = Url::parse("http://a.test/frame").expect("frame URL");
+        let child_request = handle.dnr_request(
+            child_url.clone(),
+            &Method::GET,
+            dnr::ResourceType::SubFrame,
+            initiator_url.as_ref(),
+            Some(&page),
+            Some(child),
+        );
+        handle.dnr_record_document(
+            child,
+            Some(renderer::FrameId::MAIN),
+            dnr::DocumentKind::Committed,
+            &child_request,
+            &[],
+        );
+        harness
+            .transport
+            .script
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push_back((200, Vec::new()));
+        dial_script(&harness, "http://a.test/blocked.js", child)
+            .await
+            .expect("the child frame inherits the allowlist");
+        assert_eq!(
+            harness
+                .transport
+                .seen
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len(),
+            2,
+            "both the frame and its child reach the transport"
+        );
+    }
+
     // https://fetch.spec.whatwg.org/#http-network-or-cache-fetch
     #[tokio::test]
     async fn a_redirected_challenge_retries_only_the_hop_that_challenged() {
@@ -2662,10 +4411,13 @@ mod tests {
 
         let handle = context.tab_handle();
         let url = Url::parse(&format!("{}/start", start.url)).expect("start URL");
-        let outcome = rt::timeout(Duration::from_secs(5), handle.navigate(&url, None))
-            .await
-            .expect("the retry finishes")
-            .expect("navigation");
+        let outcome = rt::timeout(
+            Duration::from_secs(5),
+            Box::pin(handle.navigate(&url, None)),
+        )
+        .await
+        .expect("the retry finishes")
+        .expect("navigation");
         assert_eq!(outcome.status, 200);
         resolver.await.expect("resolver");
         start.task.await.expect("start server");
@@ -2730,6 +4482,7 @@ mod tests {
                 &origin,
                 net::AddressSpace::Local,
                 RendererAssignmentId::new(1),
+                None,
                 None,
             )),
         )

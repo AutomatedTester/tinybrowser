@@ -77,7 +77,7 @@ jobs:
           while IFS= read -r f; do
             [[ -z "$f" ]] && continue
             case "$f" in
-              crates/*|src/*|tests/*|Cargo.toml|Cargo.lock|build.rs|.cargo/*|rust-toolchain.toml|third_party/*|tools/check|tools/asan-cc|tools/lsan.supp|tools/playwright/*|tools/wpt/*|tools/wpt-fast/*|tools/wpt-harness/*|tools/wpt-report/*|tools/binary-path|.github/actions/*|.github/workflows/ci.yml)
+              crates/*|src/*|tests/*|Cargo.toml|Cargo.lock|build.rs|.cargo/*|rust-toolchain.toml|third_party/*|tools/check|tools/asan-cc|tools/lsan.supp|tools/playwright/*|tools/wpt/*|tools/wpt-fast/*|tools/wpt-harness/*|tools/wpt-report/*|tools/binary-path|clippy.toml|deny.toml|.github/actions/*|.github/workflows/ci.yml)
                 engine=true
                 ;;
             esac
@@ -121,13 +121,14 @@ jobs:
           ' Cargo.toml)"
           cli_version="$(node -p "require('./packages/cli/package.json').version")"
           wasm_version="$(node -p "require('./packages/wasm/package.json').version")"
+          sdk_version="$(node -p "require('./packages/sdk/package.json').version")"
           executor_wasm="$(node -p "require('./apps/executor/package.json').dependencies['@tinybrowser/wasm'] || ''")"
           if [[ -z "$cargo_version" ]]; then
             echo "::error::Cargo.toml has no [workspace.package] version"
             exit 1
           fi
-          if [[ "$cli_version" != "$cargo_version" || "$wasm_version" != "$cargo_version" || "$executor_wasm" != "^$cargo_version" ]]; then
-            echo "::error::version mismatch: Cargo.toml $cargo_version, packages/cli $cli_version, packages/wasm $wasm_version, apps/executor @tinybrowser/wasm=$executor_wasm; bump all four together"
+          if [[ "$cli_version" != "$cargo_version" || "$wasm_version" != "$cargo_version" || "$sdk_version" != "$cargo_version" || "$executor_wasm" != "^$cargo_version" ]]; then
+            echo "::error::version mismatch: Cargo.toml $cargo_version, packages/cli $cli_version, packages/wasm $wasm_version, packages/sdk $sdk_version, apps/executor @tinybrowser/wasm=$executor_wasm; bump all of them together"
             exit 1
           fi
       - name: CLI tests
@@ -135,27 +136,84 @@ jobs:
       - name: Wasm package check
         working-directory: packages/wasm
         run: bun run check:ci
+      - name: Wasm tear models
+        working-directory: packages/wasm
+        run: |
+          set -euo pipefail
+          if ! bun run test:tear; then
+            echo "::error::a tear model failed; reproduce it from packages/wasm with 'bunx tear test <file> --test <id> --replay <token>' using the replay line tear printed"
+            exit 1
+          fi
+      - name: SDK generated protocol check
+        working-directory: packages/sdk
+        run: bun run check:generated
+      - name: SDK package check
+        working-directory: packages/sdk
+        run: bun run check:ci
+      - name: Wasm package declarations
+        working-directory: packages/wasm
+        run: bunx tsc -p tsconfig.build.json
+      - name: SDK typecheck against the wasm package
+        working-directory: packages/sdk
+        run: bun run typecheck
+      - name: Package shape
+        run: |
+          set -euo pipefail
+          workdir="$(mktemp -d)"
+          ( cd packages/sdk && bun run build && npm pack --pack-destination "$workdir" >/dev/null )
+          ( cd packages/cli && npm pack --pack-destination "$workdir" >/dev/null )
+          for tarball in "$workdir"/*.tgz; do
+            node_modules/.bin/attw --profile esm-only "$tarball"
+            node_modules/.bin/publint "$tarball"
+          done
+      - name: Executor typecheck
+        working-directory: apps/executor
+        run: bun run typecheck
       - name: Executor tests
         working-directory: apps/executor
-        run: bun test
+        run: bun run test
       - name: Website check
         working-directory: apps/website
         run: bun run check:ci
 
   lint:
-    name: lint (idl, comments, js, python)
+    name: lint (idl, comments, js, python, deps)
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
+      - uses: ./.github/actions/build-env
+        with:
+          submodules: build
+          sccache: "false"
+          cache: lint
       - name: WPT submodule (shallow)
         run: git submodule update --init --depth 1 third_party/wpt
       - uses: astral-sh/setup-uv@v10.3.3
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
+      - name: Cargo tool cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/tinybrowser/cargo-tools
+          key: cargo-tools-${{ runner.os }}-${{ hashFiles('tools/check') }}
+          restore-keys: cargo-tools-${{ runner.os }}-
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - name: Bun cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-
+      - name: Install the TypeScript check tools
+        run: bun install --frozen-lockfile
       - name: Lint gate
         run: tools/check lint
+      - name: Dependency policy
+        run: tools/check deny
 
   check-build:
     name: rust clippy & fmt
@@ -234,11 +292,15 @@ jobs:
           cargo check -p browser --features vendored-tls --target aarch64-linux-android
 
   asan:
-    name: rust tests (asan & lsan)
+    name: rust tests (asan & lsan, ${{ matrix.part }})
     needs: [changes]
     if: ${{ needs.changes.outputs.engine == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [units, browser-1, browser-2]
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/build-env
@@ -246,11 +308,17 @@ jobs:
           apt: libssl-dev pkg-config
           submodules: wpt
           cache: asan
+      # https://clang.llvm.org/docs/AddressSanitizer.html#symbolizing-the-reports
+      - name: Symbolizer
+        run: test -x "$ASAN_SYMBOLIZER_PATH"
+        env:
+          ASAN_SYMBOLIZER_PATH: /usr/lib/llvm-18/bin/llvm-symbolizer
       - name: AddressSanitizer and LeakSanitizer
         env:
           SCCACHE_GHA_ENABLED: "true"
           RUSTC_WRAPPER: "sccache"
-        run: tools/check asan
+          ASAN_SYMBOLIZER_PATH: /usr/lib/llvm-18/bin/llvm-symbolizer
+        run: tools/check asan-${{ matrix.part }}
 
   blitz-fork-tests:
     name: third_party/blitz tests
@@ -276,8 +344,8 @@ jobs:
           -p blitz-dom -p blitz-html -p blitz-traits -p blitz-paint
           -p blitz-tests -p blitz-test-harness
 
-  build-browser-wpt:
-    name: "build: tinybrowser (playwright)"
+  playwright:
+    name: "playwright: build, bridge isolation and upstream suite"
     needs: [changes]
     if: ${{ needs.changes.outputs.engine == 'true' }}
     runs-on: ubuntu-24.04
@@ -287,58 +355,32 @@ jobs:
       - uses: ./.github/actions/build-env
         with:
           apt: libfontconfig1-dev libssl-dev pkg-config
-      - name: Build
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - name: Build, and set up upstream Playwright alongside
         env:
           SCCACHE_GHA_ENABLED: "true"
           RUSTC_WRAPPER: "sccache"
         run: |
+          set -euo pipefail
+          node tools/playwright/upstream-setup.mjs > pw-setup.log 2>&1 &
+          upstream=$!
+          (cd tools/playwright && npm ci --no-audit --no-fund) > pw-bridge-setup.log 2>&1 &
+          bridge=$!
           cargo build --profile wpt --locked -p tinybrowser
           cp "$(./tools/binary-path --profile wpt tinybrowser)" tinybrowser-wpt
           ls -l tinybrowser-wpt
-      - uses: actions/upload-artifact@v7
-        with:
-          name: tinybrowser-wpt
-          path: tinybrowser-wpt
-          retention-days: 7
-
-  check-playwright-bridge:
-    name: "playwright: bridge isolation"
-    needs: [changes, build-browser-wpt]
-    if: ${{ needs.changes.outputs.engine == 'true' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
-        with:
-          name: tinybrowser-wpt
-      - name: Make the binary executable
-        run: chmod +x tinybrowser-wpt
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: npm
-          cache-dependency-path: tools/playwright/package-lock.json
+          status=0
+          wait "$upstream" || status=$?
+          cat pw-setup.log
+          wait "$bridge" || status=$?
+          cat pw-bridge-setup.log
+          exit "$status"
       - name: Playwright internal bridge
         run: TINYBROWSER_BINARY="$PWD/tinybrowser-wpt" tools/playwright/run internal-bridge.spec.js
-
-  playwright:
-    name: "playwright: upstream suite"
-    needs: [changes, build-browser-wpt]
-    if: ${{ needs.changes.outputs.engine == 'true' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
-        with:
-          name: tinybrowser-wpt
-      - name: Make the binary executable
-        run: chmod +x tinybrowser-wpt
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "24"
-      - name: Setup upstream Playwright
-        run: node tools/playwright/upstream-setup.mjs
       - name: Run upstream Playwright gate
         run: TINYBROWSER_BINARY="$PWD/tinybrowser-wpt" node tools/playwright/upstream-run.mjs

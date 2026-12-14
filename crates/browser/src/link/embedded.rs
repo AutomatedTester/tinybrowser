@@ -21,6 +21,13 @@ use crate::wire::{
 // https://html.spec.whatwg.org/multipage/webappapis.html#integration-with-the-javascript-agent-cluster-construct — UA-defined: each embedded renderer is one OS thread with its own event loop and stack, so the cap bounds the stack and event-loop state the embedded carrier reserves.
 const EMBEDDED_RENDERER_LIMIT: usize = 8;
 
+// https://html.spec.whatwg.org/multipage/workers.html#worker-processing-model
+// https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model
+#[cfg(target_family = "wasm")]
+const RENDERER_WORKER_HOSTING: renderer::WorkerHosting = renderer::WorkerHosting::Cooperative;
+#[cfg(not(target_family = "wasm"))]
+const RENDERER_WORKER_HOSTING: renderer::WorkerHosting = renderer::WorkerHosting::Threads;
+
 // https://html.spec.whatwg.org/multipage/browsers.html#top-level-browsing-context — a page runs the same Rust DOM and layout code on an embedded renderer thread as in the renderer process, whose main thread gets the platform default stack, so this thread reserves the same amount: deep document walks and serializations recurse past a smaller one.
 #[cfg(not(target_family = "wasm"))]
 const EMBEDDED_RENDERER_STACK_BYTES: usize = 8 * 1024 * 1024;
@@ -208,6 +215,13 @@ impl ClientInner {
 
 impl HostClient for EmbeddedClient {
     fn call(&self, assignment: RendererAssignmentId, call: ServiceCall) -> Option<ServiceReply> {
+        // https://websockets.spec.whatwg.org/#concept-websocket-establish — the dial spawns on the runtime that owns the network stack, so a worker's synchronous host call must take the renderer's asynchronous service path instead of running the dial on the worker thread.
+        if matches!(call, ServiceCall::WebSocket(_)) {
+            return self
+                .inner
+                .send_with(assignment, call, Box::new(|_| {}))
+                .map(|_| ServiceReply::Unit);
+        }
         self.inner.services.call(assignment, call)
     }
 
@@ -241,14 +255,24 @@ impl HostClient for EmbeddedClient {
         })
     }
 
-    // https://fetch.spec.whatwg.org/#synchronous-flag — the renderer session and the host share this thread, so a blocking dial can never be settled by the same thread; fail it now instead of waiting out the deadline.
+    // https://fetch.spec.whatwg.org/#synchronous-flag — the renderer session and the host share this thread, so a network blocking dial can never be settled by the same thread; fail it now instead of waiting out the deadline.
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/extension_protocols.cc — an extension package is already in memory, so a module worker's blocking import is served from it without a network round trip.
     fn dial_blocking(
         &self,
-        _assignment: RendererAssignmentId,
-        _request: DialRequest,
+        assignment: RendererAssignmentId,
+        request: DialRequest,
         _timeout: std::time::Duration,
     ) -> Result<renderer::DialOutcome, DialFailure> {
-        Err(DialFailure::Connect)
+        if request.url.scheme() != crate::extension::EXTENSION_SCHEME {
+            return Err(DialFailure::Connect);
+        }
+        match self.inner.services.call(
+            assignment,
+            ServiceCall::Network(NetworkCall::Dial(Box::new(request))),
+        ) {
+            Some(ServiceReply::Dial(outcome)) => *outcome,
+            Some(_) | None => Err(DialFailure::Connect),
+        }
     }
 }
 
@@ -292,6 +316,7 @@ impl Drive {
             Arc::clone(&stop),
             Arc::clone(&wake),
             Arc::clone(&client) as Arc<dyn HostClient>,
+            RENDERER_WORKER_HOSTING,
         )
         .with_turn_budget(turn_budget);
         let mut out = |message| from_renderer.try_send(message, Queue::Data).is_ok();
@@ -307,10 +332,13 @@ impl Drive {
             let mut alive = true;
             while alive {
                 match poll_frame(&mut inbox, &mut kill).await {
-                    Polled::Frame(Some(frame)) => {
-                        alive = route(frame, &mut session, &client, &mut out);
-                    }
-                    Polled::Frame(None) | Polled::Killed => alive = false,
+                    Polled::Frame(frame) => match *frame {
+                        Some(frame) => {
+                            alive = route(frame, &mut session, &client, &mut out);
+                        }
+                        None => alive = false,
+                    },
+                    Polled::Killed => alive = false,
                     Polled::Empty => break,
                 }
             }
@@ -370,7 +398,7 @@ fn route(
 }
 
 enum Polled {
-    Frame(Option<ToRenderer>),
+    Frame(Box<Option<ToRenderer>>),
     Empty,
     Killed,
 }
@@ -382,7 +410,7 @@ async fn poll_frame(
     tokio::select! {
         biased;
         () = wait_signal(kill) => Polled::Killed,
-        received = inbox.recv() => Polled::Frame(received),
+        received = inbox.recv() => Polled::Frame(Box::new(received)),
         () = std::future::ready(()) => Polled::Empty,
     }
 }
@@ -417,14 +445,15 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use renderer::{FrameId, RemoteValue, ScriptSource};
+    use renderer::{FrameId, RemoteValue, ScriptSource, TabError};
     use tokio::sync::watch;
     use tokio::task::LocalSet;
 
-    use super::EmbeddedCarrier;
+    use super::{EMBEDDED_RENDERER_LIMIT, EmbeddedCarrier};
     use crate::actor::{ExecuteScriptOptions, GotoOutcome, RunUntilJsTrueOptions, TabEvent};
     use crate::browser::{Browser, BrowserOptions};
     use crate::carrier::{RendererCarrier, RendererLink};
+    use crate::config::{BrowserConfig, ServiceWorkerIdleTimeout};
     use crate::context::UserContextId;
     use crate::exchange::{Frame, Queue, RequestId};
     use crate::link::RendererCallPolicy;
@@ -449,12 +478,17 @@ mod tests {
 
     fn open(carrier: Arc<dyn RendererCarrier>) -> Browser {
         Browser::new(BrowserOptions {
-            profile: Profile::default(),
+            config: BrowserConfig {
+                profile: Profile::default(),
+                network: net::AgentOptions::default(),
+                renderer_call_policy: RendererCallPolicy::default(),
+                ..BrowserConfig::default()
+            },
             persistence: ProfilePersistence::Memory,
-            network: net::AgentOptions::default(),
             transport: transport(),
             carrier,
-            renderer_call_policy: RendererCallPolicy::default(),
+            permission_request: None,
+            extension_test: false,
         })
         .expect("browser opens")
     }
@@ -485,6 +519,19 @@ mod tests {
                     http2: false,
                     address_space: net::AddressSpace::Public,
                 })
+            })
+        }
+
+        fn websocket(
+            &self,
+            _request: net::WireWebSocketRequest,
+            _budget: net::HopBudget,
+        ) -> Pin<Box<dyn Future<Output = Result<net::WireWebSocket, net::NetError>> + Send + '_>>
+        {
+            Box::pin(async {
+                Err(net::NetError::Transport(net::TransportError::Connect(
+                    "the test transport has no sockets".into(),
+                )))
             })
         }
     }
@@ -531,12 +578,17 @@ mod tests {
                         || Arc::new(TestTransport) as Arc<dyn net::Transport>,
                     ));
                     let browser = Browser::new(BrowserOptions {
-                        profile: Profile::default(),
+                        config: BrowserConfig {
+                            profile: Profile::default(),
+                            network: net::AgentOptions::default(),
+                            renderer_call_policy: RendererCallPolicy::default(),
+                            ..BrowserConfig::default()
+                        },
                         persistence: ProfilePersistence::Memory,
-                        network: net::AgentOptions::default(),
                         transport,
                         carrier: Arc::new(EmbeddedCarrier::new()),
-                        renderer_call_policy: RendererCallPolicy::default(),
+                        permission_request: None,
+                        extension_test: false,
                     })
                     .expect("browser opens");
                     let handle = browser.handle();
@@ -609,6 +661,66 @@ mod tests {
         assert!(
             completed.is_ok(),
             "the embedded carrier deadlocked a synchronous service call"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_worker_websocket_open_runs_on_the_browser_runtime() {
+        let local = LocalSet::new();
+        let _entered = local.enter();
+        let completed = rt::timeout(
+            Duration::from_secs(30),
+            local.run_until(async {
+                let browser = open(Arc::new(EmbeddedCarrier::new()));
+                let tab = browser
+                    .handle()
+                    .create_tab(&UserContextId::default_context())
+                    .await
+                    .expect("tab");
+                tab.goto("https://example.test/a").await.expect("page");
+
+                tab.execute_script(page(
+                    r"
+                    window.workerMessage = null;
+                    const source = `
+                        const socket = new WebSocket('wss://example.test/socket');
+                        socket.onerror = () => postMessage('error');
+                        socket.onclose = () => postMessage('close');
+                        socket.onopen = () => postMessage('open');
+                    `;
+                    const worker = new Worker('data:text/javascript,' + encodeURIComponent(source));
+                    worker.onmessage = (event) => { window.workerMessage = event.data; };
+                    ",
+                ))
+                .await
+                .expect("the worker starts");
+
+                let answered = tab
+                    .run_until_js_true(RunUntilJsTrueOptions {
+                        frame: FrameId::MAIN,
+                        source: ScriptSource::Page("window.workerMessage !== null"),
+                        timeout: Some(Duration::from_secs(10)),
+                    })
+                    .await
+                    .expect("the worker's socket reports an outcome");
+                assert!(answered, "the worker's socket never reported an outcome");
+                let message = string(
+                    tab.execute_script(page("window.workerMessage"))
+                        .await
+                        .expect("the worker's message"),
+                );
+                assert!(
+                    message == "error" || message == "close",
+                    "a failed dial reports an error or close event, got {message}"
+                );
+
+                browser.close().await.expect("browser closes");
+            }),
+        )
+        .await;
+        assert!(
+            completed.is_ok(),
+            "a worker's WebSocket open panicked or never reached the browser runtime"
         );
     }
 
@@ -1024,5 +1136,431 @@ mod tests {
         )
         .await;
         assert!(completed.is_ok(), "the reload hung");
+    }
+
+    // https://w3c.github.io/ServiceWorker/#dom-serviceworker-postmessage — the worker answers the client that posted.
+    struct ServiceWorkerTransport {
+        script_fetches: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl net::Transport for ServiceWorkerTransport {
+        fn exchange(
+            &self,
+            request: net::WireRequest,
+            _budget: net::HopBudget,
+        ) -> Pin<Box<dyn Future<Output = Result<net::WireResponse, net::NetError>> + Send + '_>>
+        {
+            if request.url.path() == "/sw.js" {
+                self.script_fetches
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            Box::pin(async move {
+                let (body, content_type) = match request.url.path() {
+                    "/sw.js" => (
+                        "self.addEventListener('message', (event) => { event.source.postMessage('reply:' + event.data); });",
+                        "text/javascript; charset=utf-8",
+                    ),
+                    _ => (
+                        "<!doctype html><title>page</title>",
+                        "text/html; charset=utf-8",
+                    ),
+                };
+                let mut headers = net::HeaderMap::new();
+                headers
+                    .append("content-type", content_type)
+                    .expect("a valid content type");
+                Ok(net::WireResponse {
+                    status: 200,
+                    headers,
+                    body: net::buffered_body(bytes::Bytes::from_static(body.as_bytes())),
+                    http2: false,
+                    address_space: net::AddressSpace::Public,
+                })
+            })
+        }
+
+        fn websocket(
+            &self,
+            _request: net::WireWebSocketRequest,
+            _budget: net::HopBudget,
+        ) -> Pin<Box<dyn Future<Output = Result<net::WireWebSocket, net::NetError>> + Send + '_>>
+        {
+            Box::pin(async {
+                Err(net::NetError::Transport(net::TransportError::Connect(
+                    "the test transport has no sockets".into(),
+                )))
+            })
+        }
+    }
+
+    fn open_service_workers() -> (Browser, Arc<std::sync::atomic::AtomicUsize>) {
+        open_service_workers_with(
+            ServiceWorkerIdleTimeout::with_millis(100).expect("100 milliseconds is positive"),
+        )
+    }
+
+    fn open_service_workers_with(
+        idle_timeout: ServiceWorkerIdleTimeout,
+    ) -> (Browser, Arc<std::sync::atomic::AtomicUsize>) {
+        let script_fetches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&script_fetches);
+        let browser = Browser::new(BrowserOptions {
+            config: BrowserConfig {
+                profile: Profile::default(),
+                network: net::AgentOptions::default(),
+                renderer_call_policy: RendererCallPolicy::default(),
+                service_worker_idle_timeout: idle_timeout,
+                ..BrowserConfig::default()
+            },
+            persistence: ProfilePersistence::Memory,
+            transport: TransportConfig::Custom(Arc::new(move || {
+                Arc::new(ServiceWorkerTransport {
+                    script_fetches: Arc::clone(&script_fetches),
+                }) as Arc<dyn net::Transport>
+            })),
+            carrier: Arc::new(EmbeddedCarrier::new()),
+            permission_request: None,
+            extension_test: false,
+        })
+        .expect("browser opens");
+        (browser, counter)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_service_worker_answers_a_message_after_its_page_closes() {
+        let local = LocalSet::new();
+        let _entered = local.enter();
+        let completed = rt::timeout(
+            Duration::from_secs(60),
+            local.run_until(async {
+                let (browser, script_fetches) = open_service_workers();
+                let handle = browser.handle();
+                let first = handle
+                    .create_tab(&UserContextId::default_context())
+                    .await
+                    .expect("first tab");
+                first
+                    .goto("https://example.test/page")
+                    .await
+                    .expect("first page");
+                first
+                    .execute_script(page(
+                        "window.ready = false; navigator.serviceWorker.register('/sw.js').then(() => navigator.serviceWorker.ready).then(() => { window.ready = true; });",
+                    ))
+                    .await
+                    .expect("registration starts");
+                assert!(
+                    first
+                        .run_until_js_true(RunUntilJsTrueOptions {
+                            frame: FrameId::MAIN,
+                            source: ScriptSource::Page("window.ready === true"),
+                            timeout: Some(Duration::from_secs(30)),
+                        })
+                        .await
+                        .expect("the worker activates"),
+                    "the registration reaches an active worker"
+                );
+                first
+                    .execute_script(page(
+                        "window.reply = null; navigator.serviceWorker.addEventListener('message', (event) => { window.reply = event.data; }); navigator.serviceWorker.getRegistration().then((registration) => registration.active.postMessage('before'));",
+                    ))
+                    .await
+                    .expect("first message posts");
+                assert!(
+                    first
+                        .run_until_js_true(RunUntilJsTrueOptions {
+                            frame: FrameId::MAIN,
+                            source: ScriptSource::Page("window.reply === 'reply:before'"),
+                            timeout: Some(Duration::from_secs(10)),
+                        })
+                        .await
+                        .expect("first worker answers"),
+                    "an open page receives the worker reply"
+                );
+                handle.close_tab(first.id()).await.expect("first tab closes");
+                rt::sleep(Duration::from_millis(500)).await;
+
+                let second = handle
+                    .create_tab(&UserContextId::default_context())
+                    .await
+                    .expect("second tab");
+                second
+                    .goto("https://example.test/page")
+                    .await
+                    .expect("second page");
+                second
+                    .execute_script(page(
+                        "window.reply = null; navigator.serviceWorker.addEventListener('message', (event) => { window.reply = event.data; }); navigator.serviceWorker.getRegistration().then((registration) => registration.active.postMessage('ping'));",
+                    ))
+                    .await
+                    .expect("the message posts");
+                assert!(
+                    second
+                        .run_until_js_true(RunUntilJsTrueOptions {
+                            frame: FrameId::MAIN,
+                            source: ScriptSource::Page("window.reply === 'reply:ping'"),
+                            timeout: Some(Duration::from_secs(30)),
+                        })
+                        .await
+                        .expect("the worker answers"),
+                    "a worker registered by a closed page answers a new page"
+                );
+                assert_eq!(
+                    script_fetches.load(std::sync::atomic::Ordering::SeqCst),
+                    2,
+                    "the idle worker restarted from its script for the new message"
+                );
+                browser.close().await.expect("browser closes");
+            }),
+        )
+        .await;
+        assert!(completed.is_ok(), "the service worker message hung");
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/service_worker/service_worker_context_wrapper.cc — destroying a user context stops its service workers, so each worker's renderer assignment dies with the partition instead of spending the browser's renderer budget for the rest of the session. A worker kept alive by its idle timer would otherwise hold its renderer until that timer fires.
+    #[tokio::test(flavor = "current_thread")]
+    async fn removing_a_user_context_releases_the_renderers_of_its_service_workers() {
+        let local = LocalSet::new();
+        let _entered = local.enter();
+        let completed = rt::timeout(
+            Duration::from_secs(20),
+            local.run_until(async {
+                let (browser, _) = open_service_workers_with(
+                    ServiceWorkerIdleTimeout::with_millis(60_000)
+                        .expect("60 seconds is positive"),
+                );
+                let handle = browser.handle();
+                for round in 0..=EMBEDDED_RENDERER_LIMIT {
+                    let context = handle.create_user_context().await.expect("a user context");
+                    let tab = handle
+                        .create_tab(&context)
+                        .await
+                        .unwrap_or_else(|error| {
+                            panic!("round {round} still has a renderer to open a tab: {error}")
+                        });
+                    tab.goto("https://example.test/page")
+                        .await
+                        .expect("the page loads");
+                    tab.execute_script(page(
+                        "window.ready = false; navigator.serviceWorker.register('/sw.js').then(() => navigator.serviceWorker.ready).then(() => { window.ready = true; });",
+                    ))
+                    .await
+                    .expect("registration starts");
+                    assert!(
+                        tab.run_until_js_true(RunUntilJsTrueOptions {
+                            frame: FrameId::MAIN,
+                            source: ScriptSource::Page("window.ready === true"),
+                            timeout: Some(Duration::from_secs(30)),
+                        })
+                        .await
+                        .expect("the worker activates"),
+                        "round {round} reaches an active worker"
+                    );
+                    handle.close_tab(tab.id()).await.expect("the tab closes");
+                    handle
+                        .remove_user_context(&context)
+                        .await
+                        .expect("the context closes");
+                }
+                browser.close().await.expect("browser closes");
+            }),
+        )
+        .await;
+        assert!(
+            completed.is_ok(),
+            "removing a user context kept its service workers' renderers busy"
+        );
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/renderer_host/render_process_host_impl.cc — a navigation waits for a renderer process that is being torn down, because that teardown is bounded and the process is already gone.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_page_waits_for_a_renderer_slot_instead_of_failing_its_navigation() {
+        let local = LocalSet::new();
+        let _entered = local.enter();
+        let completed = rt::timeout(
+            Duration::from_secs(30),
+            local.run_until(async {
+                let browser = open(Arc::new(EmbeddedCarrier::new()));
+                let handle = browser.handle();
+                let mut tabs = Vec::new();
+                for _ in 0..EMBEDDED_RENDERER_LIMIT {
+                    let context = handle.create_user_context().await.expect("a user context");
+                    let tab = handle.create_tab(&context).await.expect("a tab");
+                    tab.goto("https://example.test/a").await.expect("a page");
+                    let loaded = tab
+                        .run_until_js_true(RunUntilJsTrueOptions {
+                            frame: FrameId::MAIN,
+                            source: ScriptSource::Page("document.URL === 'https://example.test/a'"),
+                            timeout: Some(Duration::from_secs(10)),
+                        })
+                        .await
+                        .expect("the first page loads");
+                    assert!(loaded, "the first page loads");
+                    tabs.push((context, tab));
+                }
+                let (busy_context, busy) = tabs.remove(0);
+                let script = rt::spawn({
+                    let busy = busy.clone();
+                    async move {
+                        busy.execute_script(ExecuteScriptOptions {
+                            frame: FrameId::MAIN,
+                            source: ScriptSource::Page("while (true) {}"),
+                            timeout: Some(Duration::from_millis(300)),
+                        })
+                        .await
+                    }
+                });
+                rt::sleep(Duration::from_millis(20)).await;
+                handle
+                    .close_tab(busy.id())
+                    .await
+                    .expect("the busy tab closes");
+                let context = handle.create_user_context().await.expect("a user context");
+                let waiting = handle.create_tab(&context).await.expect("a waiting tab");
+                let outcome = waiting.goto("https://example.test/b").await;
+                let loaded = waiting
+                    .run_until_js_true(RunUntilJsTrueOptions {
+                        frame: FrameId::MAIN,
+                        source: ScriptSource::Page("document.URL === 'https://example.test/b'"),
+                        timeout: Some(Duration::from_secs(5)),
+                    })
+                    .await;
+                assert!(
+                    matches!(outcome, Ok(GotoOutcome::CrossDocument)) && matches!(loaded, Ok(true)),
+                    "a page waits for the slot the busy tab releases: {outcome:?} {loaded:?}"
+                );
+                let interrupted = script.await.expect("the busy script task ran");
+                assert!(
+                    interrupted.is_err(),
+                    "the busy script is cut by its timeout"
+                );
+                handle
+                    .close_tab(waiting.id())
+                    .await
+                    .expect("the waiting tab closes");
+                handle
+                    .remove_user_context(&context)
+                    .await
+                    .expect("the context closes");
+                handle
+                    .remove_user_context(&busy_context)
+                    .await
+                    .expect("the busy context closes");
+                browser.close().await.expect("browser closes");
+            }),
+        )
+        .await;
+        assert!(
+            completed.is_ok(),
+            "a page failed its navigation while another renderer was being torn down"
+        );
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/renderer_host/render_process_host_impl.cc — a live renderer never gives its slot back, so a page that finds every slot held by one must fail its navigation at once instead of waiting for a release that never comes.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_page_fails_at_once_when_live_renderers_hold_every_slot() {
+        let local = LocalSet::new();
+        let _entered = local.enter();
+        let completed = rt::timeout(
+            Duration::from_secs(20),
+            Box::pin(local.run_until(async {
+                let browser = open(Arc::new(EmbeddedCarrier::new()));
+                let handle = browser.handle();
+                let mut tabs = Vec::new();
+                for _ in 0..EMBEDDED_RENDERER_LIMIT {
+                    let context = handle.create_user_context().await.expect("a user context");
+                    let tab = handle.create_tab(&context).await.expect("a tab");
+                    tab.goto("https://example.test/a").await.expect("a page");
+                    let loaded = tab
+                        .run_until_js_true(RunUntilJsTrueOptions {
+                            frame: FrameId::MAIN,
+                            source: ScriptSource::Page("document.URL === 'https://example.test/a'"),
+                            timeout: Some(Duration::from_secs(10)),
+                        })
+                        .await
+                        .expect("the page loads");
+                    assert!(loaded, "the page loads");
+                    tabs.push((context, tab));
+                }
+                let context = handle.create_user_context().await.expect("a user context");
+                let waiting = handle.create_tab(&context).await.expect("a waiting tab");
+                let outcome = rt::timeout(Duration::from_secs(2), async {
+                    let _ = waiting.goto("https://example.test/b").await;
+                    waiting
+                        .run_until_js_true(RunUntilJsTrueOptions {
+                            frame: FrameId::MAIN,
+                            source: ScriptSource::Page("document.URL === 'https://example.test/b'"),
+                            timeout: Some(Duration::from_secs(2)),
+                        })
+                        .await
+                })
+                .await;
+                assert!(
+                    matches!(outcome, Ok(Err(TabError::RendererUnavailable { .. }))),
+                    "a full budget of live renderers fails the page at once: {outcome:?}"
+                );
+                handle
+                    .close_tab(waiting.id())
+                    .await
+                    .expect("the waiting tab closes");
+                handle
+                    .remove_user_context(&context)
+                    .await
+                    .expect("the context closes");
+                for (context, tab) in tabs {
+                    handle.close_tab(tab.id()).await.expect("the tab closes");
+                    handle
+                        .remove_user_context(&context)
+                        .await
+                        .expect("the context closes");
+                }
+                browser.close().await.expect("browser closes");
+            })),
+        )
+        .await;
+        assert!(
+            completed.is_ok(),
+            "a full budget of live renderers hung the page"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_browser_registration_without_a_client_observes_activation() {
+        let local = LocalSet::new();
+        let _entered = local.enter();
+        let completed = rt::timeout(
+            Duration::from_secs(60),
+            local.run_until(async {
+                let (browser, script_fetches) = open_service_workers();
+                let registration = browser
+                    .handle()
+                    .register_service_worker(
+                        &UserContextId::default_context(),
+                        "https://example.test",
+                        service_workers::RegisterInput {
+                            script_url: url::Url::parse("https://example.test/sw.js")
+                                .expect("a valid script URL"),
+                            scope: None,
+                            worker_type: service_workers::WorkerType::Classic,
+                            update_via_cache: service_workers::UpdateViaCache::Imports,
+                            service_worker_allowed: None,
+                        },
+                    )
+                    .await
+                    .expect("the browser registers the worker");
+                assert!(
+                    registration.active.is_some(),
+                    "a browser-owned registration reaches an active worker"
+                );
+                assert_eq!(
+                    script_fetches.load(std::sync::atomic::Ordering::SeqCst),
+                    1,
+                    "the browser starts the worker once"
+                );
+                browser.close().await.expect("browser closes");
+            }),
+        )
+        .await;
+        assert!(completed.is_ok(), "the browser-owned registration hung");
     }
 }

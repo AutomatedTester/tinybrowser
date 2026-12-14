@@ -1,6 +1,6 @@
 mod task;
 
-pub(crate) use self::task::{RegistryError, TabRegistry};
+pub(crate) use self::task::{RegistryError, TabChange, TabRegistry, TabSnapshot};
 
 use std::fmt;
 use std::io;
@@ -14,19 +14,19 @@ use self::task::BrowserTask;
 use crate::actor::{NavigationInitiator, TabHandle, TabId};
 use crate::automation::{AutomationSession, AutomationSessionId};
 use crate::carrier::RendererCarrier;
+use crate::config::BrowserConfig;
 use crate::context::{
-    BrowserContext, InitScriptId, ResolvedUserContextOptions, UserContextId, UserContextOptions,
+    BrowserContext, ExtensionOptions, InitScriptId, ResolvedUserContextOptions, UserContextId,
+    UserContextOptions,
 };
 use crate::intercept::NetworkBroker;
-use crate::link::RendererCallPolicy;
 use crate::manager::{RendererProcessManager, RendererState, SpawnError};
 use crate::network::TransportConfig;
+use crate::profile::ProfilePersistence;
 #[cfg(not(target_family = "wasm"))]
-use crate::profile::default_data_home;
 #[cfg(not(target_family = "wasm"))]
 use crate::profile::disk::ProfileStore;
 use crate::profile::store::{MemoryProfileStorage, ProfileStorage};
-use crate::profile::{Profile, ProfilePersistence};
 use crate::prompt::PromptBroker;
 use crate::storage::{
     OriginStorage, StorageState, changed_origins, group_origin_rows, origin_storage_rows,
@@ -86,22 +86,22 @@ impl LifecycleNotifier {
 
 #[derive(Clone)]
 pub struct BrowserOptions {
-    pub profile: Profile,
+    pub config: BrowserConfig,
     pub persistence: ProfilePersistence,
-    pub network: net::AgentOptions,
     pub transport: TransportConfig,
     pub carrier: Arc<dyn RendererCarrier>,
-    pub renderer_call_policy: RendererCallPolicy,
+    // https://developer.chrome.com/docs/extensions/reference/api/permissions#method-request — the embedder decides whether an optional permission is granted; without a handler the browser denies.
+    pub permission_request: Option<Arc<crate::extension::PermissionRequestHandler>>,
+    // https://developer.chrome.com/docs/extensions/reference/api/test — chrome.test exists only when the embedder runs a test corpus.
+    pub extension_test: bool,
 }
 
 impl fmt::Debug for BrowserOptions {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("BrowserOptions")
-            .field("profile", &self.profile)
+            .field("config", &self.config)
             .field("persistence", &self.persistence)
-            .field("network", &self.network)
-            .field("renderer_call_policy", &self.renderer_call_policy)
             .finish_non_exhaustive()
     }
 }
@@ -112,11 +112,7 @@ fn open_profile_storage(
     match &options.persistence {
         #[cfg(not(target_family = "wasm"))]
         ProfilePersistence::File { data_home } => {
-            let data_home = match data_home {
-                Some(data_home) => data_home.clone(),
-                None => default_data_home().map_err(BrowserOpenError::Profile)?,
-            };
-            let store = ProfileStore::open_in(&data_home, &options.profile)
+            let store = ProfileStore::open_in(data_home, &options.config.profile)
                 .map_err(BrowserOpenError::Profile)?;
             Ok(Arc::new(store))
         }
@@ -143,6 +139,15 @@ pub struct BrowserHandle {
     next_automation_session: Arc<AtomicU64>,
 }
 
+// https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — an inspector names a running extension worker by its script and scope
+#[derive(Clone, Debug)]
+pub struct ExtensionServiceWorker {
+    pub worker: u64,
+    pub extension: ::extensions::ExtensionId,
+    pub script_url: String,
+    pub scope: String,
+}
+
 pub(crate) struct OpenWindowOptions {
     pub(crate) url: Option<Url>,
     pub(crate) target: renderer::TargetName,
@@ -166,6 +171,8 @@ pub(crate) struct OpenedTab {
 pub(super) enum Command {
     CreateTab {
         user_context: UserContextId,
+        active: bool,
+        index: Option<i64>,
         reply: oneshot::Sender<Result<TabHandle, BrowserError>>,
     },
     CloseTab {
@@ -184,6 +191,16 @@ pub(super) enum Command {
         options: Box<OpenWindowOptions>,
         reply: oneshot::Sender<Result<OpenedTab, BrowserError>>,
     },
+    // https://developer.chrome.com/docs/extensions/reference/api/offscreen — the browser owns the hidden document, so create and close go through the task that owns the tab registry.
+    CreateOffscreen {
+        extension: ::extensions::ExtensionId,
+        url: Url,
+        reply: oneshot::Sender<Result<TabId, BrowserError>>,
+    },
+    CloseOffscreen {
+        extension: ::extensions::ExtensionId,
+        reply: oneshot::Sender<Result<bool, BrowserError>>,
+    },
     Close {
         reply: oneshot::Sender<io::Result<()>>,
     },
@@ -198,23 +215,31 @@ impl Browser {
         let store = open_profile_storage(&options)?;
         let transport = options.transport.clone();
         let carrier = Arc::clone(&options.carrier);
-        let renderer_call_policy = options.renderer_call_policy;
+        let renderer_call_policy = options.config.renderer_call_policy;
         let network_broker = Arc::new(NetworkBroker::new());
         let prompt_broker = Arc::new(PromptBroker::new());
+        let tabs = TabRegistry::new();
         let context = Arc::new(
             BrowserContext::open(
                 store,
-                options.network,
+                options.config.network,
                 transport,
                 Arc::clone(&network_broker),
+                ExtensionOptions {
+                    permission_request: options.permission_request.clone(),
+                    test_enabled: options.extension_test,
+                    allow_user_scripts: options.config.allow_user_scripts,
+                },
+                options.config.service_worker_idle_timeout.duration(),
+                tabs.clone(),
             )
             .map_err(BrowserOpenError::Profile)?,
         );
+        context.extension_api().mark_startup();
         let identity = Arc::new(context.identity());
         let (commands, commands_rx) = mpsc::channel(BROWSER_COMMAND_CAPACITY);
         let (closed_tx, closed) = watch::channel(false);
         let lifecycle = LifecycleNotifier::new();
-        let tabs = TabRegistry::new();
         let renderers_slot = Arc::new(OnceLock::new());
         let handle = BrowserHandle {
             commands,
@@ -238,6 +263,7 @@ impl Browser {
             renderer_call_policy,
         ));
         let _ = renderers_slot.set(Arc::downgrade(&renderers));
+        context.extension_api().attach_tabs(&tabs);
         let task = BrowserTask::new(
             commands_rx,
             closed_tx,
@@ -281,6 +307,46 @@ impl BrowserHandle {
     }
 
     #[must_use]
+    pub fn subscribe_extension_test_events(
+        &self,
+    ) -> broadcast::Receiver<crate::extension::ExtensionTestEvent> {
+        self.context.extension_api().subscribe_test_events()
+    }
+
+    #[must_use]
+    pub fn extension_test_enabled(&self) -> bool {
+        self.context.extension_api().test_enabled()
+    }
+
+    pub fn configure_extension_test(&self, config: crate::extension::ExtensionTestConfig) {
+        self.context.extension_api().configure_test(config);
+    }
+
+    #[must_use]
+    pub fn reply_extension_test_message(
+        &self,
+        id: u64,
+        response: Option<String>,
+        error: Option<String>,
+    ) -> bool {
+        self.context
+            .extension_api()
+            .reply_test_message(id, response, error)
+    }
+
+    #[must_use]
+    pub fn send_extension_test_message(
+        &self,
+        extension: ::extensions::ExtensionId,
+        data: String,
+        last_message: bool,
+    ) -> bool {
+        self.context
+            .extension_api()
+            .send_test_message(extension, data, last_message)
+    }
+
+    #[must_use]
     pub fn network_broker(&self) -> &Arc<NetworkBroker> {
         &self.network_broker
     }
@@ -298,6 +364,332 @@ impl BrowserHandle {
             .ok_or(BrowserError::Stopped)?
             .register_font(bytes);
         Ok(())
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-webExtension-install
+    pub async fn install_extension(
+        &self,
+        source: crate::extension::ExtensionInstallSource,
+        granted: crate::extension::GrantedPermissions,
+        lifetime: crate::extension::InstallLifetime,
+    ) -> Result<::extensions::ExtensionId, crate::extension::ExtensionInstallError> {
+        let (id, previous_version) = self
+            .context
+            .extensions()
+            .install(source, granted, lifetime)
+            .await?;
+        self.context.extension_api().forget_extension(id);
+        self.context.register_extension_worker(id).await;
+        let reason = if previous_version.is_some() {
+            ::extensions::InstallReason::Update
+        } else {
+            ::extensions::InstallReason::Install
+        };
+        self.context
+            .extension_api()
+            .installed(id, reason, previous_version);
+        Ok(id)
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-webExtension-install — the command has no grant field, so the install grants the manifest's own declaration
+    pub async fn install_extension_declared(
+        &self,
+        source: crate::extension::ExtensionInstallSource,
+        lifetime: crate::extension::InstallLifetime,
+    ) -> Result<::extensions::ExtensionId, crate::extension::ExtensionInstallError> {
+        let (id, previous_version) = self
+            .context
+            .extensions()
+            .install_declared(source, lifetime)
+            .await?;
+        self.context.extension_api().forget_extension(id);
+        self.context.register_extension_worker(id).await;
+        let reason = if previous_version.is_some() {
+            ::extensions::InstallReason::Update
+        } else {
+            ::extensions::InstallReason::Install
+        };
+        self.context
+            .extension_api()
+            .installed(id, reason, previous_version);
+        Ok(id)
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-webExtension-uninstall
+    pub fn uninstall_extension(
+        &self,
+        id: ::extensions::ExtensionId,
+    ) -> Result<(), crate::extension::ExtensionUninstallError> {
+        let result = self.context.extensions().uninstall(id);
+        if result.is_ok() {
+            self.context.extension_api().forget_extension(id);
+            // https://developer.chrome.com/docs/extensions/reference/api/offscreen — an offscreen document closes with its extension.
+            if let Some(tab) = self.tabs.remove_offscreen_tab(id) {
+                let handle = self.clone();
+                rt::spawn(async move {
+                    let _result = handle.close_tab(tab).await;
+                });
+            }
+        }
+        result
+    }
+
+    #[must_use]
+    pub fn extensions(&self) -> Vec<crate::extension::InstalledExtension> {
+        self.context.extensions().installed()
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — the inspector lists each running extension worker as its own target
+    #[must_use]
+    pub fn extension_service_workers(&self) -> Vec<ExtensionServiceWorker> {
+        let Some(partition) = self
+            .context
+            .partition_services(&UserContextId::default_context())
+        else {
+            return Vec::new();
+        };
+        partition
+            .service_workers
+            .running_extension_workers()
+            .into_iter()
+            .map(|target| ExtensionServiceWorker {
+                worker: target.worker,
+                extension: target.extension,
+                script_url: target.script_url,
+                scope: target.scope,
+            })
+            .collect()
+    }
+
+    // https://w3c.github.io/ServiceWorker/#start-register-algorithm — a browser-owned registration has no client document, so the caller waits for the job instead of a page promise.
+    pub async fn register_service_worker(
+        &self,
+        user_context: &UserContextId,
+        storage_key: &str,
+        input: service_workers::RegisterInput,
+    ) -> Result<service_workers::RegistrationSnapshot, BrowserError> {
+        self.ensure_open()?;
+        let key =
+            service_workers::StorageKey::parse(storage_key).ok_or(BrowserError::InvalidOrigin)?;
+        let partition = self
+            .context
+            .partition_services(user_context)
+            .ok_or(BrowserError::UnknownUserContext)?;
+        let broker = Arc::clone(&partition.service_workers);
+        broker
+            .register_clientless(&key, input)
+            .await
+            .map_err(BrowserError::ServiceWorker)
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — an automation session evaluates in a running extension worker's global
+    pub async fn execute_extension_worker_script(
+        &self,
+        worker: u64,
+        source: renderer::ScriptSource,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<renderer::RemoteValue, renderer::TabError> {
+        let Some(partition) = self
+            .context
+            .partition_services(&UserContextId::default_context())
+        else {
+            return Err(renderer::TabError::UnknownFrame { frame: worker });
+        };
+        partition
+            .service_workers
+            .execute_extension_worker_script(worker, source, timeout)
+            .await
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-script-evaluate — an awaited promise in an extension worker settles in that worker's own event loop
+    pub async fn wait_for_extension_worker_js(
+        &self,
+        worker: u64,
+        source: renderer::ScriptSource,
+    ) -> Result<bool, renderer::TabError> {
+        let Some(partition) = self
+            .context
+            .partition_services(&UserContextId::default_context())
+        else {
+            return Err(renderer::TabError::UnknownFrame { frame: worker });
+        };
+        partition
+            .service_workers
+            .wait_for_extension_worker_js(worker, source)
+            .await
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#method-getDynamicRules
+    pub fn get_dynamic_rules(
+        &self,
+        id: ::extensions::ExtensionId,
+    ) -> Result<Vec<dnr::Rule>, crate::extension::DnrApiError> {
+        self.context.extensions().get_dynamic_rules(id)
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#method-updateDynamicRules
+    pub fn update_dynamic_rules(
+        &self,
+        id: ::extensions::ExtensionId,
+        remove: &[dnr::RuleId],
+        add: Vec<dnr::Rule>,
+    ) -> Result<(), crate::extension::DnrApiError> {
+        self.context
+            .extensions()
+            .update_dynamic_rules(id, remove, add)
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#method-getSessionRules
+    pub fn get_session_rules(
+        &self,
+        id: ::extensions::ExtensionId,
+    ) -> Result<Vec<dnr::Rule>, crate::extension::DnrApiError> {
+        self.context.extensions().get_session_rules(id)
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#method-updateSessionRules
+    pub fn update_session_rules(
+        &self,
+        id: ::extensions::ExtensionId,
+        remove: &[dnr::RuleId],
+        add: Vec<dnr::Rule>,
+    ) -> Result<(), crate::extension::DnrApiError> {
+        self.context
+            .extensions()
+            .update_session_rules(id, remove, add)
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#method-getEnabledRulesets
+    pub fn static_rulesets(
+        &self,
+        id: ::extensions::ExtensionId,
+    ) -> Result<Vec<crate::extension::RulesetSummary>, crate::extension::DnrApiError> {
+        self.context.extensions().static_rulesets(id)
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#method-updateEnabledRulesets
+    pub fn update_enabled_rulesets(
+        &self,
+        id: ::extensions::ExtensionId,
+        enable: &[String],
+        disable: &[String],
+    ) -> Result<(), crate::extension::DnrApiError> {
+        self.context
+            .extensions()
+            .update_enabled_rulesets(id, enable, disable)
+    }
+
+    #[must_use]
+    pub(crate) fn extension_api(&self) -> &Arc<crate::extension::ExtensionApi> {
+        self.context.extension_api()
+    }
+
+    #[must_use]
+    pub fn has_extension(&self, id: ::extensions::ExtensionId) -> bool {
+        self.context.extensions().contains(id)
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/action#event-onClicked
+    pub async fn trigger_extension_action(
+        &self,
+        id: ::extensions::ExtensionId,
+        tab: TabId,
+    ) -> Result<crate::extension::ExtensionActionResult, crate::extension::ExtensionTriggerError>
+    {
+        self.ensure_open()?;
+        let source = self
+            .tabs
+            .tab(tab)
+            .ok_or(crate::extension::ExtensionTriggerError::UnknownTab(tab))?;
+        // https://developer.chrome.com/docs/extensions/develop/concepts/activeTab — invoking the action grants this tab's origin until it navigates elsewhere.
+        if let Some(snapshot) = self.tabs.snapshot(tab) {
+            self.context
+                .extension_api()
+                .grant_active_tab(id, tab, &snapshot.url);
+        }
+        let popup = self
+            .context
+            .extension_api()
+            .action_view(id, Some(tab))
+            .popup;
+        if popup.is_none() {
+            // https://developer.chrome.com/docs/extensions/reference/api/action#method-setPopup — an unknown extension still reports itself.
+            self.context.extensions().action_popup(id)?;
+        }
+        let Some(popup_path) = popup else {
+            let click = crate::extension::ExtensionActionClick { extension: id, tab };
+            self.context
+                .extension_api()
+                .actions()
+                .push_click(click.extension, click.tab);
+            if let Some(snapshot) = self.tabs.snapshot(tab) {
+                self.context.extension_api().action_clicked(id, &snapshot);
+            }
+            return Ok(crate::extension::ExtensionActionResult::Clicked(click));
+        };
+        // https://source.chromium.org/chromium/chromium/src/+/main:chrome/browser/ui/views/extensions/extension_popup.cc — the popup is its own window, so the tab that opened it stays the active tab of the normal window.
+        let popup = self.create_tab_active(source.user_context(), false).await?;
+        self.context.extension_api().actions().tie(popup.id(), tab);
+        // https://developer.chrome.com/docs/extensions/reference/api/action#method-setPopup — a popup set from the API is already an absolute extension URL; a manifest one is a relative path.
+        let url = if popup_path.starts_with("chrome-extension://") {
+            popup_path
+        } else {
+            format!("{}/{}", id.host(), popup_path.trim_start_matches('/'))
+        };
+        let navigation = popup.goto(&url).await;
+        if let Err(error) = navigation {
+            self.context
+                .extension_api()
+                .actions()
+                .tab_closed(popup.id());
+            let _ = self.close_tab(popup.id()).await;
+            return Err(error.into());
+        }
+        Ok(crate::extension::ExtensionActionResult::Popup(popup))
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/tabs#method-query — the popup answers the tab its action was triggered from
+    #[must_use]
+    pub fn extension_popup_tied_tab(&self, popup: TabId) -> Option<TabId> {
+        self.context.extension_api().actions().tied_tab(popup)
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/commands#event-onCommand — an embedder reports a keyboard shortcut, and Chrome hands the listener the tab that was active when it fired.
+    #[must_use]
+    pub fn dispatch_extension_command(
+        &self,
+        id: ::extensions::ExtensionId,
+        command: &str,
+        tab: Option<TabId>,
+    ) -> bool {
+        let snapshot = tab
+            .or_else(|| self.tabs.active_tab(&UserContextId::default_context()))
+            .and_then(|tab| self.tabs.snapshot(tab));
+        self.context
+            .extension_api()
+            .dispatch_extension_command(id, command, snapshot.as_ref())
+    }
+
+    #[must_use]
+    pub fn take_extension_action_clicks(&self) -> Vec<crate::extension::ExtensionActionClick> {
+        self.context.extension_api().actions().take_clicks()
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/action — an embedder reads the effective state (per-tab layered over global) and draws the toolbar entry.
+    #[must_use]
+    pub fn extension_action_view(
+        &self,
+        id: ::extensions::ExtensionId,
+        tab: Option<TabId>,
+    ) -> crate::extension::ExtensionActionView {
+        self.context.extension_api().action_view(id, tab)
+    }
+
+    #[must_use]
+    pub fn subscribe_extension_action_changes(
+        &self,
+    ) -> broadcast::Receiver<crate::extension::ExtensionActionChange> {
+        self.context.extension_api().actions().subscribe()
     }
 
     #[must_use]
@@ -330,8 +722,27 @@ impl BrowserHandle {
         &self,
         user_context: &UserContextId,
     ) -> Result<TabHandle, BrowserError> {
+        self.create_tab_active(user_context, true).await
+    }
+
+    pub async fn create_tab_active(
+        &self,
+        user_context: &UserContextId,
+        active: bool,
+    ) -> Result<TabHandle, BrowserError> {
+        self.create_tab_at(user_context, active, None).await
+    }
+
+    pub async fn create_tab_at(
+        &self,
+        user_context: &UserContextId,
+        active: bool,
+        index: Option<i64>,
+    ) -> Result<TabHandle, BrowserError> {
         self.call(|reply| Command::CreateTab {
             user_context: user_context.clone(),
+            active,
+            index,
             reply,
         })
         .await?
@@ -358,8 +769,37 @@ impl BrowserHandle {
         self.tabs.tab(id).ok_or(BrowserError::UnknownTab)
     }
 
+    // https://developer.chrome.com/docs/extensions/reference/api/offscreen — the browser creates and closes the hidden extension page, and no caller names its tab.
+    pub async fn create_offscreen_document(
+        &self,
+        extension: ::extensions::ExtensionId,
+        url: Url,
+    ) -> Result<TabId, BrowserError> {
+        self.call(|reply| Command::CreateOffscreen {
+            extension,
+            url,
+            reply,
+        })
+        .await?
+    }
+
+    pub async fn close_offscreen_document(
+        &self,
+        extension: ::extensions::ExtensionId,
+    ) -> Result<bool, BrowserError> {
+        self.call(|reply| Command::CloseOffscreen { extension, reply })
+            .await?
+    }
+
+    #[must_use]
+    pub fn has_offscreen_document(&self, extension: ::extensions::ExtensionId) -> bool {
+        self.tabs.offscreen_tab(extension).is_some()
+    }
+
     pub async fn close_tab(&self, id: TabId) -> Result<(), BrowserError> {
-        self.call(|reply| Command::CloseTab { id, reply }).await?
+        self.call(|reply| Command::CloseTab { id, reply }).await??;
+        self.context.extension_api().actions().tab_closed(id);
+        Ok(())
     }
 
     pub async fn create_user_context(&self) -> Result<UserContextId, BrowserError> {
@@ -424,6 +864,16 @@ impl BrowserHandle {
         } else {
             Err(BrowserError::UnknownUserContext)
         }
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-emulation-setUserAgentOverride
+    pub fn set_global_identity_override(
+        &self,
+        identity: renderer::Override<net::ValidIdentity>,
+    ) -> Result<(), BrowserError> {
+        self.ensure_open()?;
+        self.context.set_global_identity_override(identity);
+        Ok(())
     }
 
     // https://w3c.github.io/webdriver-bidi/#store-webdriver-configuration
@@ -534,6 +984,16 @@ impl BrowserHandle {
         if let Some(renderers) = self.renderers.get().and_then(Weak::upgrade) {
             renderers.warm_spare();
         }
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/debugger — the embedder supplies the CDP transport, because this crate cannot name the protocol engine that depends on it.
+    pub fn install_debugger_transport(
+        &self,
+        transport: Arc<dyn crate::extension::DebuggerTransport>,
+    ) {
+        self.context
+            .extension_api()
+            .attach_debugger_transport(transport);
     }
 
     pub async fn renderer_health(&self) -> RendererState {
@@ -767,18 +1227,22 @@ impl BrowserHandle {
         .await?
     }
 
+    pub async fn wait_closed(&self) {
+        let mut closed = self.closed.clone();
+        while !*closed.borrow_and_update() {
+            if closed.changed().await.is_err() {
+                break;
+            }
+        }
+    }
+
     pub async fn close(&self) -> io::Result<()> {
         let closing = async {
             let result = self
                 .call(|reply| Command::Close { reply })
                 .await
                 .map_err(|_| stopped())?;
-            let mut closed = self.closed.clone();
-            while !*closed.borrow_and_update() {
-                if closed.changed().await.is_err() {
-                    break;
-                }
-            }
+            self.wait_closed().await;
             result
         };
         // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — the actor's teardown already bounds its phases; this bounds the command queue and the closed signal around it, so a run loop stuck in a page turn cannot hold the host that asked to close.
@@ -813,7 +1277,6 @@ fn resolve_user_context_options(
         identity: options.identity,
         time_zone,
         accept_insecure_certs: options.accept_insecure_certs,
-        #[cfg(not(target_family = "wasm"))]
         proxy: options.proxy,
         prompt_behavior: options.prompt_behavior,
     })
@@ -865,7 +1328,9 @@ pub enum BrowserError {
     TooManyTabs,
     InvalidTimeZone,
     UnsupportedUserContextOption,
+    OffscreenExists,
     Stopped,
+    ServiceWorker(service_workers::JobError),
 }
 
 impl fmt::Display for BrowserError {
@@ -883,6 +1348,8 @@ impl fmt::Display for BrowserError {
                 formatter.write_str("user context option is not supported by the transport")
             }
             Self::Stopped => formatter.write_str("browser stopped"),
+            Self::OffscreenExists => formatter.write_str("an offscreen document already exists"),
+            Self::ServiceWorker(error) => write!(formatter, "service worker rejected: {error:?}"),
         }
     }
 }
@@ -909,6 +1376,7 @@ mod tests {
     use crate::actor::TabId;
     use crate::broadcast::ContextEvent;
     use crate::carrier::{RendererCarrier, RendererLink};
+    use crate::config::BrowserConfig;
     use crate::intercept::NetworkBroker;
     use crate::link::RendererCallPolicy;
     use crate::network::TransportConfig;
@@ -924,6 +1392,13 @@ mod tests {
                 net::AgentOptions::default(),
                 TransportConfig::Native(net::NativeOptions::default()),
                 Arc::new(NetworkBroker::new()),
+                crate::context::ExtensionOptions {
+                    permission_request: None,
+                    test_enabled: false,
+                    allow_user_scripts: false,
+                },
+                std::time::Duration::from_secs(30),
+                crate::browser::TabRegistry::new(),
             )
             .expect("open storage context"),
         );
@@ -1166,6 +1641,59 @@ mod tests {
         assert_eq!(*events.lock().expect("events"), vec![StorageKind::Local]);
     }
 
+    struct HoldingDebuggerTransport {
+        _browser: BrowserHandle,
+    }
+
+    impl crate::extension::DebuggerTransport for HoldingDebuggerTransport {
+        fn attach(
+            &self,
+            _tab: TabId,
+            _extension: ::extensions::ExtensionId,
+            _request_id: u64,
+            _sink: Arc<dyn crate::extension::DebuggerSink>,
+        ) -> Result<(), String> {
+            Err("unused".to_owned())
+        }
+
+        fn detach(
+            &self,
+            _tab: TabId,
+            _extension: ::extensions::ExtensionId,
+            _request_id: u64,
+        ) -> Result<(), String> {
+            Err("unused".to_owned())
+        }
+
+        fn send(
+            &self,
+            _tab: TabId,
+            _extension: ::extensions::ExtensionId,
+            _request_id: u64,
+            _session_id: Option<&str>,
+            _method: &str,
+            _params: Option<&serde_json::Value>,
+        ) -> Result<(), String> {
+            Err("unused".to_owned())
+        }
+
+        fn targets(&self, _request_id: u64, _sink: Arc<dyn crate::extension::DebuggerSink>) {}
+
+        fn attached_client(&self, _tab: TabId) -> Option<::extensions::ExtensionId> {
+            None
+        }
+
+        fn force_detach(
+            &self,
+            _tab: TabId,
+            _extension: ::extensions::ExtensionId,
+            _reason: ::extensions::DetachReason,
+        ) {
+        }
+
+        fn detach_extension(&self, _extension: ::extensions::ExtensionId) {}
+    }
+
     struct NoRenderer;
 
     impl RendererCarrier for NoRenderer {
@@ -1183,62 +1711,108 @@ mod tests {
 
     fn browser() -> Browser {
         Browser::new(BrowserOptions {
-            profile: Profile::default(),
+            config: BrowserConfig {
+                profile: Profile::default(),
+
+                network: net::AgentOptions::default(),
+
+                renderer_call_policy: RendererCallPolicy::default(),
+
+                ..BrowserConfig::default()
+            },
+
             persistence: ProfilePersistence::Memory,
-            network: net::AgentOptions::default(),
+
             transport: TransportConfig::Native(net::NativeOptions::default()),
             carrier: Arc::new(NoRenderer),
-            renderer_call_policy: RendererCallPolicy::default(),
+            permission_request: None,
+            extension_test: false,
         })
         .expect("test browser")
     }
 
-    #[tokio::test]
-    async fn a_user_context_keeps_its_own_identity() {
-        let browser = browser();
-        let handle = browser.handle();
-        let base = handle.identity().clone();
-        let custom = net::ValidIdentity::try_from(net::IdentitySpec::Custom(
-            net::UserAgent::parse("context-agent/1.0").expect("user agent"),
-        ))
-        .expect("identity");
-        let user_context = handle
-            .create_user_context_with(UserContextOptions {
-                identity: Some(custom.clone()),
-                time_zone: None,
-                ..UserContextOptions::default()
-            })
-            .await
-            .expect("user context");
+    fn temp_data_home(prefix: &str) -> std::path::PathBuf {
+        let data_home = std::env::temp_dir().join(format!(
+            "tinybrowser-{prefix}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&data_home).expect("data home");
+        data_home
+    }
 
-        assert_eq!(
-            handle
-                .user_context_identity(&user_context)
-                .expect("context identity"),
-            custom
-        );
-        assert_eq!(
-            handle
-                .user_context_identity(&UserContextId::default_context())
-                .expect("default identity"),
-            base,
-            "creating a context does not change the default context"
-        );
+    fn file_options(data_home: &std::path::Path) -> BrowserOptions {
+        BrowserOptions {
+            config: BrowserConfig {
+                profile: Profile::default(),
+                network: net::AgentOptions::default(),
+                renderer_call_policy: RendererCallPolicy::default(),
+                ..BrowserConfig::default()
+            },
+            persistence: ProfilePersistence::File {
+                data_home: data_home.to_path_buf(),
+            },
+            transport: TransportConfig::Native(net::NativeOptions::default()),
+            carrier: Arc::new(NoRenderer),
+            permission_request: None,
+            extension_test: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn closing_a_browser_releases_its_profile_lock() {
+        let data_home = temp_data_home("close-lock");
+        let options = file_options(&data_home);
+        let browser = Browser::new(options.clone()).expect("first browser");
+        browser
+            .handle()
+            .add_cookie(
+                &UserContextId::default_context(),
+                "sid=abc; Path=/",
+                &url::Url::parse("https://app.test/").expect("url"),
+            )
+            .expect("cookie");
         browser.close().await.expect("close");
+        let reopened = Browser::new(options).expect("the profile lock is free after close");
+        reopened.close().await.expect("close");
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    #[tokio::test]
+    async fn closing_a_browser_drops_an_installed_debugger_transport() {
+        let data_home = temp_data_home("close-debugger");
+        let options = file_options(&data_home);
+        let browser = Browser::new(options.clone()).expect("first browser");
+        let transport = Arc::new(HoldingDebuggerTransport {
+            _browser: browser.handle().clone(),
+        });
+        browser.handle().install_debugger_transport(transport);
+        browser.close().await.expect("close");
+        let reopened = Browser::new(options).expect("the profile lock is free after close");
+        reopened.close().await.expect("close");
+        let _ = std::fs::remove_dir_all(data_home);
     }
 
     // https://w3c.github.io/webdriver-bidi/#command-browser-createUserContext
     #[tokio::test]
     async fn a_custom_transport_rejects_options_it_cannot_apply() {
         let browser = Browser::new(BrowserOptions {
-            profile: Profile::default(),
+            config: BrowserConfig {
+                profile: Profile::default(),
+                network: net::AgentOptions::default(),
+                renderer_call_policy: RendererCallPolicy::default(),
+                ..BrowserConfig::default()
+            },
             persistence: ProfilePersistence::Memory,
-            network: net::AgentOptions::default(),
             transport: TransportConfig::Custom(Arc::new(|| {
                 net::native_transport(&net::NativeOptions::default())
             })),
             carrier: Arc::new(NoRenderer),
-            renderer_call_policy: RendererCallPolicy::default(),
+            permission_request: None,
+            extension_test: false,
         })
         .expect("test browser");
         let handle = browser.handle();

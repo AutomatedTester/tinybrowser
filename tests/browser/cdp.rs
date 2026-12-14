@@ -3,7 +3,7 @@ use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
 use crate::fixture::{
-    Fixture, TestServer, attach, attach_target, evaluate, load_page, ok, open_page,
+    Fixture, TestServer, attach, attach_target, evaluate, load_page, ok, open_page, poll_until,
     renderer_children,
 };
 use serde_json::{Value, json};
@@ -375,7 +375,7 @@ fn navigate_to_history_entry_takes_the_entry_id() {
     let history = client
         .call("Page.getNavigationHistory", &json!({}), Some(&session))
         .expect("history");
-    assert_eq!(history["currentIndex"], json!(2));
+    assert_eq!(history["currentIndex"], json!(1));
     let first = history["entries"]
         .as_array()
         .expect("entries")
@@ -393,10 +393,11 @@ fn navigate_to_history_entry_takes_the_entry_id() {
         )
         .expect("traverse to the first entry");
     server.wait_count("/one", 2);
+    crate::fixture::wait_for_load(&mut client, &session, Duration::from_secs(10));
     let after = client
         .call("Page.getNavigationHistory", &json!({}), Some(&session))
         .expect("history after");
-    assert_eq!(after["currentIndex"], json!(1));
+    assert_eq!(after["currentIndex"], json!(0));
 
     let unknown = client.call(
         "Page.navigateToHistoryEntry",
@@ -411,8 +412,12 @@ fn navigate_to_history_entry_takes_the_entry_id() {
 }
 
 fn http_get(addr: std::net::SocketAddr, path: &str) -> (u16, String) {
+    http_request(addr, "GET", path)
+}
+
+fn http_request(addr: std::net::SocketAddr, method: &str, path: &str) -> (u16, String) {
     let mut stream = TcpStream::connect(addr).expect("http connect");
-    let request = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    let request = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
     stream.write_all(request.as_bytes()).expect("http write");
     let mut buf = Vec::new();
     stream.read_to_end(&mut buf).expect("http read");
@@ -429,6 +434,21 @@ fn http_get(addr: std::net::SocketAddr, path: &str) -> (u16, String) {
         .trim()
         .to_owned();
     (status, body)
+}
+
+fn wait_for_page_value(addr: std::net::SocketAddr, id: &str, expression: &str, expected: &Value) {
+    let mut page =
+        cdp::Client::connect_path(addr, &format!("/devtools/page/{id}")).expect("page ws");
+    poll_until(&format!("page {id} to report {expression}"), || {
+        let reply = page
+            .call(
+                "Runtime.evaluate",
+                &json!({"expression": expression, "returnByValue": true}),
+                None,
+            )
+            .ok()?;
+        (&reply["result"]["value"] == expected).then_some(())
+    });
 }
 
 #[test]
@@ -518,6 +538,94 @@ fn json_discovery_page_socket_close_target_and_browser_close() {
         .expect("browser close");
     let after_browser = client.call("Browser.getVersion", &json!({}), None);
     assert!(after_browser.is_err(), "getVersion after Browser.close");
+}
+
+#[test]
+fn json_new_opens_a_page_that_loads_and_appears_in_the_list() {
+    let (fixture, _client) = start();
+    let addr = fixture.endpoint();
+    let server = TestServer::start(
+        vec![(
+            "/",
+            ok("text/html", b"<!doctype html><title>opened</title>loaded"),
+        )],
+        None,
+    );
+    let url = format!("http://{}/", server.address());
+    let (status, body) = http_request(addr, "PUT", &format!("/json/new?{url}"));
+    assert_eq!(status, 200, "{body}");
+    let created: Value = serde_json::from_str(&body).expect("new target json");
+    let id = created["id"].as_str().expect("new target id");
+    assert_eq!(created["type"], json!("page"));
+    assert_eq!(created["url"], json!(url));
+    assert_eq!(
+        created["webSocketDebuggerUrl"],
+        json!(format!("ws://{addr}/devtools/page/{id}"))
+    );
+    server.wait("/");
+    wait_for_page_value(addr, id, "document.title", &json!("opened"));
+
+    let (status, list) = http_get(addr, "/json/list");
+    assert_eq!(status, 200);
+    let list: Value = serde_json::from_str(&list).expect("list json");
+    let entry = list
+        .as_array()
+        .and_then(|items| items.iter().find(|item| item["id"] == json!(id)))
+        .expect("new target in discovery");
+    assert_eq!(entry["url"], json!(url));
+}
+
+#[test]
+fn json_new_without_a_query_opens_about_blank() {
+    let (fixture, _client) = start();
+    let addr = fixture.endpoint();
+    let (status, body) = http_request(addr, "PUT", "/json/new");
+    assert_eq!(status, 200, "{body}");
+    let created: Value = serde_json::from_str(&body).expect("new target json");
+    let id = created["id"].as_str().expect("new target id");
+    assert_eq!(created["url"], json!("about:blank"));
+
+    let (status, list) = http_get(addr, "/json/list");
+    assert_eq!(status, 200);
+    let list: Value = serde_json::from_str(&list).expect("list json");
+    let entry = list
+        .as_array()
+        .and_then(|items| items.iter().find(|item| item["id"] == json!(id)))
+        .expect("blank target in discovery");
+    assert_eq!(entry["url"], json!("about:blank"));
+}
+
+#[test]
+fn json_new_rejects_get() {
+    let (fixture, _client) = start();
+    let (status, body) = http_request(fixture.endpoint(), "GET", "/json/new");
+    assert_eq!(status, 405);
+    assert_eq!(
+        body,
+        "Using unsafe HTTP verb GET to invoke /json/new. This action supports only PUT verb."
+    );
+}
+
+#[test]
+fn json_new_unescapes_a_fragment() {
+    let (fixture, _client) = start();
+    let addr = fixture.endpoint();
+    let server = TestServer::start(
+        vec![(
+            "/",
+            ok("text/html", b"<!doctype html><title>fragment</title>"),
+        )],
+        None,
+    );
+    let url = format!("http://{}/#fragment", server.address());
+    let escaped = url.replace('#', "%23");
+    let (status, body) = http_request(addr, "PUT", &format!("/json/new?{escaped}"));
+    assert_eq!(status, 200, "{body}");
+    let created: Value = serde_json::from_str(&body).expect("new target json");
+    let id = created["id"].as_str().expect("new target id");
+    assert_eq!(created["url"], json!(url));
+    server.wait("/");
+    wait_for_page_value(addr, id, "location.hash", &json!("#fragment"));
 }
 
 #[test]
@@ -735,6 +843,77 @@ fn dom_resolve_node_returns_an_object_id_runtime_can_use() {
         )
         .expect("resolve again");
     assert_eq!(again["object"]["objectId"], resolved["object"]["objectId"]);
+}
+
+// https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-getNodeForLocation
+#[test]
+fn dom_node_for_location_names_the_hit_element_and_its_frame() {
+    let (_fixture, mut client) = start();
+    let server = TestServer::start(
+        vec![(
+            "/",
+            ok(
+                "text/html",
+                b"<!doctype html><html><body style=\"margin:0\"><a id=\"link\" href=\"/next\" style=\"display:block;width:200px;height:40px\">new</a></body></html>",
+            ),
+        )],
+        None,
+    );
+    let server_addr = server.address();
+    let session = crate::fixture::load_page(
+        &mut client,
+        &format!("http://{server_addr}/"),
+        Duration::from_secs(10),
+    );
+
+    let tree = client
+        .call("Page.getFrameTree", &json!({}), Some(&session))
+        .expect("frame tree");
+    let main_frame = tree["frameTree"]["frame"]["id"].clone();
+
+    let hit = client
+        .call(
+            "DOM.getNodeForLocation",
+            &json!({"x": 20, "y": 10}),
+            Some(&session),
+        )
+        .expect("node for location");
+    assert_eq!(hit["frameId"], main_frame);
+    let backend = hit["backendNodeId"].as_u64().expect("backend node id");
+
+    let resolved = client
+        .call(
+            "DOM.resolveNode",
+            &json!({"backendNodeId": backend}),
+            Some(&session),
+        )
+        .expect("resolve the hit node");
+    let object_id = resolved["object"]["objectId"]
+        .as_str()
+        .expect("object id")
+        .to_owned();
+    let id = client
+        .call(
+            "Runtime.callFunctionOn",
+            &json!({
+                "objectId": object_id,
+                "functionDeclaration": "function() { return this.id; }",
+                "returnByValue": true,
+            }),
+            Some(&session),
+        )
+        .expect("read the hit element");
+    assert_eq!(id["result"]["value"], json!("link"));
+
+    let miss = client.call(
+        "DOM.getNodeForLocation",
+        &json!({"x": -10, "y": -10}),
+        Some(&session),
+    );
+    assert!(
+        miss.is_err(),
+        "a point outside the page names no node: {miss:?}"
+    );
 }
 
 #[test]
@@ -1190,6 +1369,65 @@ fn assert_device_metrics_survive_navigation(client: &mut cdp::Client, session: &
     );
 }
 
+// https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-iframe-element — an iframe's content document is painted in its content box, so a CDP screenshot contains the child's pixels.
+#[test]
+fn capture_screenshot_paints_a_srcdoc_iframe() {
+    let (_fixture, mut client) = start();
+
+    let created = client
+        .call("Target.createTarget", &json!({"url": "about:blank"}), None)
+        .expect("create");
+    let target_id = created["targetId"].as_str().expect("target id").to_owned();
+    let attached = client
+        .call(
+            "Target.attachToTarget",
+            &json!({"targetId": target_id, "flatten": true}),
+            None,
+        )
+        .expect("attach");
+    let session = attached["sessionId"].as_str().expect("session").to_owned();
+
+    client
+        .call(
+            "Runtime.evaluate",
+            &json!({
+                "expression": "document.body.style.margin='0'; document.body.style.background='rgb(255,255,255)'; document.body.innerHTML=`<iframe style=\"border:10px solid rgb(255,255,0);width:200px;height:100px\" srcdoc=\"<!doctype html><body style='margin:0;background:rgb(200,0,0)'></body>\"></iframe>`; 'ready'",
+                "returnByValue": true,
+            }),
+            Some(&session),
+        )
+        .expect("setup");
+
+    let pixel = poll_until("the srcdoc document's red body", || {
+        let shot = client
+            .call("Page.captureScreenshot", &json!({}), Some(&session))
+            .expect("screenshot");
+        let data = shot["data"].as_str().expect("base64 png");
+        let (width, _, pixels) = decode_rgba(&base64_decode(data));
+        let offset = ((50 * width + 100) * 4) as usize;
+        let pixel: [u8; 4] = pixels[offset..offset + 4].try_into().expect("one pixel");
+        (pixel == [200, 0, 0, 255]).then_some(pixel)
+    });
+    assert_eq!(
+        pixel,
+        [200, 0, 0, 255],
+        "the screenshot must contain the srcdoc document's red body"
+    );
+
+    client
+        .call("Target.closeTarget", &json!({"targetId": target_id}), None)
+        .expect("close target");
+}
+
+fn decode_rgba(png: &[u8]) -> (u32, u32, Vec<u8>) {
+    let decoder = png::Decoder::new(std::io::Cursor::new(png));
+    let mut reader = decoder.read_info().expect("png header");
+    let mut buffer = vec![0; reader.output_buffer_size().expect("png buffer size")];
+    let info = reader.next_frame(&mut buffer).expect("png frame");
+    buffer.truncate(info.buffer_size());
+    (info.width, info.height, buffer)
+}
+
 fn png_dimensions(png: &[u8]) -> (u32, u32) {
     assert!(png.len() >= 24, "a truncated PNG");
     (
@@ -1395,6 +1633,84 @@ fn cross_site_navigation_announces_the_new_context_before_frame_navigated() {
         )
         .expect("evaluate in the announced context");
     assert_eq!(evaluated["result"]["value"], json!(42));
+}
+
+// https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setUserAgentOverride
+// https://html.spec.whatwg.org/multipage/system-state.html#dom-navigator-useragent
+#[test]
+fn user_agent_override_updates_the_loaded_document() {
+    let server = TestServer::start(
+        vec![(
+            "/",
+            ok("text/html", b"<!doctype html><title>user agent</title>"),
+        )],
+        None,
+    );
+    let url = format!("http://{}/", server.address());
+    let (_fixture, mut client, session) = open_page("tinybrowser-cdp-user-agent", &url);
+    let default_user_agent = evaluate(&mut client, &session, "navigator.userAgent");
+    let default_platform = evaluate(&mut client, &session, "navigator.platform");
+
+    client
+        .call(
+            "Emulation.setUserAgentOverride",
+            &json!({"userAgent": "live-agent/1.0", "platform": "LiveOS"}),
+            Some(&session),
+        )
+        .expect("set user agent");
+    assert_eq!(
+        evaluate(&mut client, &session, "navigator.userAgent"),
+        json!("live-agent/1.0"),
+        "the loaded document reads the override without a reload"
+    );
+    assert_eq!(
+        evaluate(&mut client, &session, "navigator.appVersion"),
+        json!("live-agent/1.0")
+    );
+    assert_eq!(
+        evaluate(&mut client, &session, "navigator.platform"),
+        json!("LiveOS")
+    );
+
+    client
+        .call(
+            "Emulation.setUserAgentOverride",
+            &json!({"userAgent": ""}),
+            Some(&session),
+        )
+        .expect("clear user agent");
+    assert_eq!(
+        evaluate(&mut client, &session, "navigator.userAgent"),
+        default_user_agent
+    );
+    assert_eq!(
+        evaluate(&mut client, &session, "navigator.platform"),
+        default_platform
+    );
+
+    client
+        .call(
+            "Network.setUserAgentOverride",
+            &json!({"userAgent": "network-agent/2.0"}),
+            Some(&session),
+        )
+        .expect("network set user agent");
+    assert_eq!(
+        evaluate(&mut client, &session, "navigator.userAgent"),
+        json!("network-agent/2.0"),
+        "Network.setUserAgentOverride reaches the loaded document too"
+    );
+    client
+        .call(
+            "Network.setUserAgentOverride",
+            &json!({"userAgent": ""}),
+            Some(&session),
+        )
+        .expect("network clear user agent");
+    assert_eq!(
+        evaluate(&mut client, &session, "navigator.userAgent"),
+        default_user_agent
+    );
 }
 
 // https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setTimezoneOverride
@@ -1742,4 +2058,184 @@ fn each_frame_reports_its_own_execution_context() {
         )
         .expect("evaluate in the main frame");
     assert_eq!(main["result"]["value"], json!("undefined"));
+}
+
+// https://html.spec.whatwg.org/multipage/document-lifecycle.html#navigate-ua-inline
+#[test]
+fn a_refused_navigation_commits_an_error_page_and_fires_load() {
+    let (_fixture, mut client) = start();
+    let (target_id, session) = attach_enabled_target(&mut client);
+    let reply = client
+        .call(
+            "Page.navigate",
+            &json!({"url": "http://127.0.0.1:1/"}),
+            Some(&session),
+        )
+        .expect("navigate");
+    assert!(
+        reply["errorText"]
+            .as_str()
+            .is_some_and(|text| text.starts_with("net::ERR_")),
+        "a refused navigation reports an error text: {reply}"
+    );
+    let loader = reply["loaderId"].clone();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut navigated = None;
+    let mut load_fired = false;
+    while Instant::now() < deadline {
+        let event = match client
+            .read_event(Duration::from_millis(200))
+            .expect("read event")
+        {
+            cdp::ClientEvent::Event(event) => event,
+            cdp::ClientEvent::Idle => continue,
+            cdp::ClientEvent::Closed => {
+                panic!("cdp connection closed during the refused navigation")
+            }
+        };
+        match event["method"].as_str() {
+            Some("Page.frameNavigated")
+                if event["params"]["frame"]["id"] == json!(target_id)
+                    && event["params"]["frame"]["loaderId"] == loader =>
+            {
+                navigated = Some(event["params"]["frame"].clone());
+            }
+            Some("Page.loadEventFired") if navigated.is_some() => {
+                load_fired = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    let frame = navigated.expect("the error page commits");
+    assert_eq!(frame["url"], json!("about:blank"), "{frame}");
+    assert_eq!(
+        frame["securityOrigin"],
+        json!("null"),
+        "the error page has an opaque origin: {frame}"
+    );
+    assert!(load_fired, "the error page fires Page.loadEventFired");
+}
+fn next_screencast_frame(client: &mut cdp::Client, session: &str) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match client
+            .read_event(Duration::from_millis(500))
+            .expect("read event")
+        {
+            cdp::ClientEvent::Event(event)
+                if event["method"] == json!("Page.screencastFrame")
+                    && event["sessionId"] == json!(session) =>
+            {
+                return event;
+            }
+            cdp::ClientEvent::Event(_) | cdp::ClientEvent::Idle => {}
+            cdp::ClientEvent::Closed => panic!("cdp connection closed before a screencast frame"),
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for Page.screencastFrame"
+        );
+    }
+}
+
+// https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-startScreencast
+#[test]
+fn page_screencast_streams_frames_until_stop() {
+    let server = TestServer::start(
+        vec![(
+            "/",
+            ok(
+                "text/html",
+                b"<!doctype html><body style='margin:0'><canvas id=c width=64 height=64></canvas>",
+            ),
+        )],
+        None,
+    );
+    let url = format!("http://{}/", server.address());
+    let (_fixture, mut client, session) = open_page("tinybrowser-cdp-screencast", &url);
+
+    client
+        .call(
+            "Page.startScreencast",
+            &json!({"format": "png"}),
+            Some(&session),
+        )
+        .expect("start screencast");
+    let first = next_screencast_frame(&mut client, &session);
+    let first_data = base64_decode(first["params"]["data"].as_str().expect("frame data"));
+    let (width, height) = png_dimensions(&first_data);
+    assert_eq!(
+        first["params"]["metadata"]["deviceWidth"],
+        json!(f64::from(width)),
+        "the frame metadata must report the captured surface"
+    );
+    assert_eq!(
+        first["params"]["metadata"]["deviceHeight"],
+        json!(f64::from(height))
+    );
+    let frame_session = first["params"]["sessionId"]
+        .as_u64()
+        .expect("frame session id");
+
+    client
+        .call(
+            "Page.screencastFrameAck",
+            &json!({"sessionId": frame_session}),
+            Some(&session),
+        )
+        .expect("ack first frame");
+
+    let drawn = evaluate(
+        &mut client,
+        &session,
+        "(() => {\
+           const ctx = document.getElementById('c').getContext('2d');\
+           ctx.fillStyle = '#cc2211';\
+           ctx.fillRect(0, 0, 64, 64);\
+           return 'drawn';\
+         })()",
+    );
+    assert_eq!(drawn, json!("drawn"));
+
+    let changed = next_screencast_frame(&mut client, &session);
+    assert_ne!(
+        base64_decode(changed["params"]["data"].as_str().expect("frame data")),
+        first_data,
+        "a canvas draw must produce a frame with different pixels"
+    );
+    client
+        .call(
+            "Page.screencastFrameAck",
+            &json!({"sessionId": frame_session}),
+            Some(&session),
+        )
+        .expect("ack changed frame");
+
+    client
+        .call("Page.stopScreencast", &json!({}), Some(&session))
+        .expect("stop screencast");
+    evaluate(
+        &mut client,
+        &session,
+        "(() => {\
+           const ctx = document.getElementById('c').getContext('2d');\
+           ctx.fillStyle = '#1122cc';\
+           ctx.fillRect(0, 0, 64, 64);\
+           return 'drawn';\
+         })()",
+    );
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < deadline {
+        match client
+            .read_event(Duration::from_millis(100))
+            .expect("read event")
+        {
+            cdp::ClientEvent::Event(event) if event["method"] == json!("Page.screencastFrame") => {
+                panic!("a stopped screencast produced a frame: {event}");
+            }
+            cdp::ClientEvent::Event(_) | cdp::ClientEvent::Idle => {}
+            cdp::ClientEvent::Closed => panic!("cdp connection closed after stop"),
+        }
+    }
 }

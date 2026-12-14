@@ -332,7 +332,8 @@ const __tbBodyStream = extracted => {
   return new ReadableStream({
     type: 'bytes',
     start(controller) {
-      controller.enqueue(extracted.bytes);
+      // https://streams.spec.whatwg.org/#readable-byte-stream-controller-enqueue — an empty body has no chunks to enqueue.
+      if (extracted.bytes.byteLength > 0) controller.enqueue(extracted.bytes);
       controller.close();
     },
   });
@@ -352,7 +353,7 @@ const __tbConsumeBody = data => {
   if (data.stream.locked || __tbBodyUsed(data)) return Promise.reject(new TypeError('Body already used'));
   data.bodyUsed = true;
   const stream = data.stream;
-  const markDisturbed = () => { __tbStreamBrand(stream).disturbed = true; };
+  const markDisturbed = () => { __tbReadableBrand(stream).disturbed = true; };
   // https://streams.spec.whatwg.org/#is-readable-stream-disturbed
   return __tbReadAllBytes(stream).then(
     result => { markDisturbed(); return result; },
@@ -749,8 +750,8 @@ const __tbReadAllBytes = async stream => {
 Object.defineProperty(globalThis.Response.prototype, Symbol.toStringTag, { value: 'Response', writable: false, enumerable: false, configurable: true });
 const __tbLookupObjectUrl = url => {
   const key = url.split('#')[0];
-  const contents = host.__tbObjectUrlContents(key);
-  if (contents === null || contents === undefined) return null;
+  const contents = host.__tbObjectUrlBytes(key);
+  if (contents === null) return null;
   const content_type = host.__tbObjectUrlType(key);
   return { contents, type: content_type === null || content_type === undefined ? '' : content_type };
 };
@@ -1089,6 +1090,9 @@ const __tbQueuePageRequest = (url, method, body, headers, cors, referrer, callba
       cache: cors.cache === undefined || cors.cache === '' ? null : String(cors.cache),
       delivery: cors.delivery,
       referrerPolicy: cors.referrerPolicy === undefined || cors.referrerPolicy === '' ? null : String(cors.referrerPolicy),
+      beacon: initiator === 'beacon',
+      initiator: queuedInitiator,
+      hasBody: body !== null && body !== undefined,
     });
   }).catch(() => {
     const done = host.__tb_fetchCbs[id];
@@ -1174,7 +1178,7 @@ globalThis.fetch = function(input, init) {
         finish(reject, new TypeError('Failed to fetch'));
         return;
       }
-      const contents = typeof entry.contents === 'string' ? __tbUtf8Encode(entry.contents) : entry.contents;
+      const contents = __tbBytesCopy(entry.contents);
       const range = __tbHeadersLookupRaw(headers, 'range');
       if (range === null) {
         const blobType = entry.type === null || entry.type === undefined ? '' : entry.type;
