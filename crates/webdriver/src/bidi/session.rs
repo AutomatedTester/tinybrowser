@@ -21,6 +21,11 @@ pub(crate) async fn status(state: &Arc<BidiState>) -> BidiResult {
 
 // https://w3c.github.io/webdriver-bidi/#command-session-new
 pub(crate) async fn new(state: &Arc<BidiState>, params: &Value) -> BidiResult {
+    if state.has_session().await {
+        return Err(BidiError::session_not_created(
+            "this connection already has a session",
+        ));
+    }
     let matched = match process_capabilities(params) {
         Ok(caps) => caps,
         Err(CapabilityError::InvalidArgument(msg)) => return Err(BidiError::invalid_argument(msg)),
@@ -28,10 +33,15 @@ pub(crate) async fn new(state: &Arc<BidiState>, params: &Value) -> BidiResult {
             return Err(BidiError::session_not_created(msg));
         }
     };
-    let (id, capabilities) = crate::session::create_session(&state.sessions, matched)
-        .await
-        .map_err(BidiError::session_not_created)?;
-    *state.session_id.lock().await = Some(id.clone());
+    let (id, capabilities) = crate::session::create_session(
+        &state.sessions,
+        matched,
+        crate::session::CapabilityFlavor::Bidi,
+        crate::session::SessionPolicy::PerConnection,
+    )
+    .await
+    .map_err(BidiError::session_not_created)?;
+    state.attach_session(id.clone()).await;
     state.attach_all_existing_tabs();
     Ok(json!({
         "sessionId": id,
@@ -42,7 +52,7 @@ pub(crate) async fn new(state: &Arc<BidiState>, params: &Value) -> BidiResult {
 // https://w3c.github.io/webdriver-bidi/#command-session-end
 pub(crate) async fn end(state: &Arc<BidiState>) -> BidiResult {
     state.automation.clear_intercepts();
-    let sid = state.session_id.lock().await.take();
+    let sid = state.take_session_id().await;
     if let Some(sid) = sid {
         let removed = {
             let mut guard = state.sessions.lock().await;

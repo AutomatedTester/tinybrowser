@@ -1,22 +1,12 @@
-import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { existsSync } from "node:fs";
+import { describe, test, expect, beforeAll, afterAll } from "vitest";
+
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 
 import type { BrowserTab, TinyBrowser } from "@tinybrowser/wasm";
+import type { TinyBrowserPromise } from "@tinybrowser/wasm/promise";
 
 import { executorFonts } from "../fonts.js";
-
-setDefaultTimeout(30_000);
-
-const WASM_DIST_DIR = fileURLToPath(
-  new URL("../../../packages/wasm/dist/", import.meta.url),
-);
-const WASM_DIRECTORY = join(WASM_DIST_DIR, "wasm");
-const HAS_WASM_DIST =
-  existsSync(join(WASM_DIST_DIR, "index.js")) &&
-  existsSync(join(WASM_DIRECTORY, "tinybrowser.js")) &&
-  existsSync(join(WASM_DIRECTORY, "tinybrowser.core.wasm"));
+import { HAS_WASM_DIST, WASM_DIRECTORY } from "./wasm-dist.js";
 
 const SCRIPT_SAMPLES = [
   ["latin", "\u00e9"],
@@ -29,23 +19,33 @@ const SCRIPT_SAMPLES = [
 
 const FONT_COUNT = 10;
 
-async function createBrowser(withFonts: boolean): Promise<TinyBrowser> {
-  const [{ createTinyBrowser }, nodeModule, { instantiate }] =
-    await Promise.all([
-      import("@tinybrowser/wasm"),
-      import("@tinybrowser/wasm/node"),
-      import("@tinybrowser/wasm/instantiate"),
-    ]);
-  const browser = await createTinyBrowser({
-    instantiate,
-    module: nodeModule.createNodeModuleLoader(
-      join(WASM_DIRECTORY, "tinybrowser.core.wasm"),
+async function createBrowser(withFonts: boolean): Promise<TinyBrowserPromise> {
+  const [{ createTinyBrowser, headerWebSocket }, { instantiate }] = await Promise.all([
+    import("@tinybrowser/wasm/promise"),
+    import("@tinybrowser/wasm/instantiate"),
+  ]);
+  const { readFile } = await import("node:fs/promises");
+  const names = [
+    "tinybrowser.core.wasm",
+    "tinybrowser.core2.wasm",
+    "tinybrowser.core3.wasm",
+  ];
+  const bytes = Object.fromEntries(
+    await Promise.all(
+      names.map(
+        async (name) =>
+          [name, new Uint8Array(await readFile(join(WASM_DIRECTORY, name)))] as const,
+      ),
     ),
-    wasi: nodeModule.createNodeWasi(),
-    transport: nodeModule.createNodeTransport(),
+  );
+  return createTinyBrowser({
+    instantiate,
+    module: { bytes },
+    fetch: globalThis.fetch,
+    webSocket: headerWebSocket,
+    files: {},
     ...(withFonts ? { fonts: executorFonts() } : {}),
   });
-  return browser;
 }
 
 function settle(tab: BrowserTab): void {
@@ -73,12 +73,13 @@ async function renderSample(
   browser: TinyBrowser,
   text: string,
 ): Promise<number> {
-  const context = browser.createContext();
-  const tab = context.openTab(
-    "http://tinybrowser.invalid/",
+  const context = browser.createUserContext();
+  const tab = context.createTab();
+  await tab.setContent(
     '<!doctype html><html><body style="margin:0;background:#ffffff;color:#000000;font-size:48px">' +
       text +
       "</body></html>",
+    "http://tinybrowser.invalid/",
   );
   try {
     settle(tab);
@@ -98,9 +99,9 @@ test("bundles WOFF2 data for every required script", async () => {
   }
 });
 
-describe.if(HAS_WASM_DIST)("bundled font coverage", () => {
-  let withFonts: TinyBrowser;
-  let withoutFonts: TinyBrowser;
+describe.runIf(HAS_WASM_DIST)("bundled font coverage", () => {
+  let withFonts: TinyBrowserPromise;
+  let withoutFonts: TinyBrowserPromise;
 
   beforeAll(async () => {
     [withFonts, withoutFonts] = await Promise.all([
@@ -109,9 +110,9 @@ describe.if(HAS_WASM_DIST)("bundled font coverage", () => {
     ]);
   });
 
-  afterAll(() => {
-    withFonts.dispose();
-    withoutFonts.dispose();
+  afterAll(async () => {
+    await withFonts.close();
+    await withoutFonts.close();
   });
 
   test("renders every required script and the fallback font does not", async () => {

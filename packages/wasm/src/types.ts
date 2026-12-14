@@ -1,3 +1,5 @@
+import * as Data from "effect/Data";
+
 export interface FetchHeader {
   name: string;
   value: string;
@@ -39,6 +41,79 @@ export type PromptKind = "alert" | "confirm" | "prompt";
 export type PromptOutcome =
   | { tag: "accepted"; val: string | undefined }
   | { tag: "dismissed" };
+
+// https://websockets.spec.whatwg.org/#websocket-opening-handshake
+export interface WebsocketRequest {
+  id: bigint;
+  owner: bigint;
+  url: string;
+  origin: string;
+  protocols: string[];
+  cookie?: string;
+}
+
+// https://websockets.spec.whatwg.org/#websocket-opening-handshake
+export interface WebSocketHandshake {
+  readonly protocols: readonly string[];
+  readonly origin: string;
+  readonly cookie: string | undefined;
+}
+
+// https://websockets.spec.whatwg.org/#the-websocket-interface
+export interface WebSocketLike {
+  binaryType: BinaryType;
+  readonly readyState: number;
+  readonly protocol: string;
+  readonly extensions: string;
+  addEventListener(
+    type: string,
+    listener: EventListenerOrEventListenerObject | null,
+    options?: boolean | AddEventListenerOptions,
+  ): void;
+  send(data: string | ArrayBuffer | ArrayBufferView<ArrayBuffer>): void;
+  close(code?: number, reason?: string): void;
+}
+
+// https://websockets.spec.whatwg.org/#websocket-opening-handshake
+export type WebSocketConnect = (
+  url: string,
+  handshake: WebSocketHandshake,
+) => WebSocketLike;
+
+// https://websockets.spec.whatwg.org/#data-frames
+export type WebsocketMessage =
+  | { tag: "text"; val: string }
+  | { tag: "binary"; val: Uint8Array };
+
+// https://websockets.spec.whatwg.org/#websocket-opening-handshake
+interface WebsocketOpen {
+  protocol?: string;
+  extensions: string;
+  setCookie: string[];
+}
+
+export type WebsocketOutcome =
+  | { tag: "ok"; val: WebsocketOpen }
+  | { tag: "err"; val: FetchError };
+
+// https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-setFileInputFiles
+export type FileReadError =
+  | { tag: "not-found"; val: string }
+  | { tag: "failed"; val: string };
+
+export type FileReadOutcome =
+  | { tag: "ok"; val: Array<[string, Uint8Array]> }
+  | { tag: "err"; val: FileReadError };
+
+// https://w3c.github.io/webdriver-bidi/#command-webExtension-install
+export interface ExtensionFiles {
+  files: Array<[string, Uint8Array]>;
+  rootPathForId: string;
+}
+
+export type ExtensionReadOutcome =
+  | { tag: "ok"; val: ExtensionFiles }
+  | { tag: "err"; val: FileReadError };
 
 export interface PromptRequest {
   frame: bigint;
@@ -213,22 +288,21 @@ export type DomError =
   | { tag: "missing" }
   | { tag: "failed"; val: string };
 
-export class DomNodeError extends Error {
+export class DomNodeError extends Data.TaggedError("DomNodeError")<{
   readonly code: "stale" | "missing" | "failed";
   readonly reason: string | undefined;
-
+}> {
   constructor(payload: DomError) {
-    const reason = payload.tag === "failed" ? payload.val : undefined;
-    super(
+    super({
+      code: payload.tag,
+      reason: payload.tag === "failed" ? payload.val : undefined,
+    });
+    this.message =
       payload.tag === "stale"
         ? "node handle is stale"
         : payload.tag === "missing"
           ? "node is missing"
-          : `node lookup failed: ${payload.val}`,
-    );
-    this.name = "DomNodeError";
-    this.code = payload.tag;
-    this.reason = reason;
+          : `node lookup failed: ${payload.val}`;
   }
 }
 
@@ -386,47 +460,52 @@ export interface RawOpenedTab {
   tab: RawTab;
 }
 
-export interface RawContext extends Partial<Disposable> {
+export interface RawUserContext extends Partial<Disposable> {
+  createTab(): RawTab;
   userAgent(): string;
-  openTab(url: string, html: string): RawTab;
-  cookies(): WitCookie[];
+  getCookies(): WitCookie[];
   setCookie(url: string, header: string): boolean;
-  clearCookies(): void;
+  deleteCookies(): void;
   localStorage(origin: string): WitStorageEntry[];
   clearLocalStorage(origin: string): void;
   exportStorageState(): WitStorageState;
   importStorageState(state: WitStorageState): void;
-  addInitScript(script: string): bigint;
-  removeInitScript(id: bigint): void;
+  addPreloadScript(script: string): bigint;
+  removePreloadScript(id: bigint): void;
   clearCache(): void;
   setCacheDisabled(disabled: boolean): void;
   takeOpenedTabs(): RawOpenedTab[];
   takeClosedTabs(): BigUint64Array;
 }
 
+export interface RawUserContextOptions {
+  identity?: RawIdentitySpec;
+  timeZone?: string;
+}
+
 export interface RawTab extends Partial<Disposable> {
-  mount(url: string, html: string): void;
-  goto(url: string): RawGotoOutcome;
-  back(): boolean;
-  forward(): boolean;
+  setContent(html: string, url: string): void;
+  navigate(url: string): RawGotoOutcome;
+  traverseHistory(delta: number): boolean;
   reload(): void;
   canGoBack(): boolean;
   canGoForward(): boolean;
   owner(): bigint;
   url(): string;
   lastResponse(): NavigationResponse | undefined;
-  addInitScript(script: string): bigint;
-  removeInitScript(id: bigint): void;
+  addPreloadScript(script: string): bigint;
+  removePreloadScript(id: bigint): void;
   addBinding(name: string): void;
-  eval(source: string): string;
-  evalBounded(source: string, timeoutMs: bigint): string;
-  evalIn(frame: bigint, source: string): string;
-  evalBoundedIn(frame: bigint, source: string, timeoutMs: bigint): string;
+  evaluate(
+    expression: string,
+    frame: bigint | undefined,
+    timeoutMs: bigint | undefined,
+  ): string;
   frames(): FrameInfo[];
   contentSize(frame: bigint): ContentSize;
   documentGeneration(frame: bigint): bigint;
-  axTree(options: AxTreeOptions | undefined): AxTree;
-  axNode(node: NodeHandle): AxNode;
+  getFullAxTree(options: AxTreeOptions | undefined): AxTree;
+  getPartialAxTree(node: NodeHandle): AxNode;
   nodeBox(node: NodeHandle): DomRect | undefined;
   nodeQuads(node: NodeHandle): DomRect[];
   nodeState(node: NodeHandle): NodeState;
@@ -436,13 +515,13 @@ export interface RawTab extends Partial<Disposable> {
   hitTest(x: number, y: number): NodeHandle | undefined;
   querySelector(root: NodeHandle | undefined, selector: string): NodeHandle | undefined;
   querySelectorAll(root: NodeHandle | undefined, selector: string): NodeHandle[];
-  setFileInput(selector: string, files: UploadFile[], append: boolean): void;
-  setExtraHeaders(headers: FetchHeader[]): void;
+  setFileInputFiles(selector: string, files: UploadFile[], append: boolean): void;
+  setExtraHttpHeaders(headers: FetchHeader[]): void;
   setBlockedUrls(patterns: string[]): void;
   stopLoading(): void;
-  screenshot(request: RawScreenshotRequest): Uint8Array;
+  captureScreenshot(request: RawScreenshotRequest): Uint8Array;
   dispatchInput(event: RawInputEvent): void;
-  setIdentity(value?: RawIdentitySpec): void;
+  setUserAgentOverride(value?: RawIdentitySpec): void;
   userAgent(): string;
   setViewport(width: number, height: number): void;
   setDeviceScaleFactor(value: number): void;
@@ -461,23 +540,105 @@ export interface RawTab extends Partial<Disposable> {
   isClosed(): boolean;
 }
 
-export interface RawContextConstructor {
-  new (identity?: RawIdentitySpec, timeZone?: string): RawContext;
+export interface RawBrowserOptions {
+  profile: string;
+  identity?: RawIdentitySpec;
+  userAgent?: string;
+  proxy?: string;
+  resolve: string[];
+  tlsCa: string[];
+  logLevel: string;
+  rendererRequestTimeoutMs?: bigint;
+  serviceWorkerIdleTimeoutMs?: bigint;
+  extensionTestApi: boolean;
+  allowUserScripts: boolean;
 }
 
-export interface RawTabConstructor {
-  new (url: string, html: string): RawTab;
+interface RawExtensionFiles {
+  files: Array<[string, Uint8Array]>;
+  rootPathForId: string;
 }
 
-export interface RawCdpSession extends Partial<Disposable> {
+export type RawExtensionSource =
+  | { tag: "archive"; val: Uint8Array }
+  | { tag: "files"; val: RawExtensionFiles };
+
+export type RawExtensionGrant =
+  | { tag: "declared" }
+  | { tag: "listed"; val: RawExtensionGrantLists };
+
+interface RawExtensionGrantLists {
+  permissions: string[];
+  hostPermissions: string[];
+}
+
+export interface RawExtensionMissingPermissions {
+  permissions: string[];
+  hosts: string[];
+}
+
+export type RawExtensionInstallError =
+  | { tag: "missing-permissions"; val: RawExtensionMissingPermissions }
+  | { tag: "invalid-package"; val: string }
+  | { tag: "persist"; val: string };
+
+export type RawInstallLifetime = "persistent" | "session";
+
+
+export interface RawInstalledExtension {
+  id: string;
+  name: string;
+  version: string;
+  lifetime: RawInstallLifetime;
+  source: string;
+}
+
+export interface RawExtensionAction {
+  extension: string;
+  tab?: bigint;
+  badgeText: string;
+  badgeBackgroundColor?: Uint8Array;
+  badgeTextColor?: Uint8Array;
+  title?: string;
+  popup?: string;
+  enabled: boolean;
+}
+
+export interface RawBrowser extends Partial<Disposable> {
+  createUserContext(options: RawUserContextOptions): RawUserContext;
+  createCdpSession(targetTab?: bigint): RawCdpSession;
+  createWebdriverCore(wsBaseUrl?: string): RawWebDriverCore;
+  installExtension(source: RawExtensionSource, grant: RawExtensionGrant): string;
+  uninstallExtension(id: string): void;
+  extensions(): RawInstalledExtension[];
+  triggerExtensionAction(id: string, tab: bigint): RawTab | undefined;
+  extensionActionView(id: string, tab?: bigint): RawExtensionAction;
+  registerFont(data: Uint8Array): number;
+  completeFetch(id: bigint, outcome: FetchOutcome): boolean;
+  completeFileRead(id: bigint, outcome: FileReadOutcome): boolean;
+  completeExtensionRead(id: bigint, outcome: ExtensionReadOutcome): boolean;
+  completeWebsocket(id: bigint, outcome: WebsocketOutcome): boolean;
+  receiveWebsocket(id: bigint, message: WebsocketMessage): boolean;
+  closedWebsocket(
+    id: bigint,
+    clean: boolean,
+    code: number,
+    reason: string,
+  ): boolean;
+  step(): bigint | undefined;
+  nextDeadline?(): bigint | undefined;
+  cdpJsonVersion(wsHost: string): string;
+  cdpJsonList(wsHost: string): string;
+  cdpJsonProtocol(): string;
+}
+
+export interface RawBrowserConstructor {
+  new (options: RawBrowserOptions): RawBrowser;
+}export interface RawCdpSession extends Partial<Disposable> {
   handleMessage(text: string): void;
   takeOutbound(): string[];
   nextDeadline(): bigint | undefined;
   step(): bigint | undefined;
-}
-
-export interface RawCdpSessionConstructor {
-  new (targetTab?: bigint): RawCdpSession;
 }
 
 export interface RawWebDriverHttpReply {
@@ -510,10 +671,6 @@ export interface RawWebDriverCore extends Partial<Disposable> {
   step(): bigint | undefined;
 }
 
-export interface RawWebDriverCoreConstructor {
-  new (wsBaseUrl?: string): RawWebDriverCore;
-}
-
 export interface WebDriverClassicReply {
   tag: "immediate";
   status: number;
@@ -530,12 +687,11 @@ export type WebDriverClassicResult =
   | WebDriverClassicPending;
 
 export interface EngineProtocol {
-  CdpSession: RawCdpSessionConstructor;
-  WebdriverCore: RawWebDriverCoreConstructor;
+  createCdpSession(targetTab?: bigint): RawCdpSession;
   step(): bigint | undefined;
-  cdpVersion(wsHost: string): string;
-  cdpList(wsHost: string): string;
-  cdpProtocol(): string;
+  cdpJsonVersion(wsHost: string): string;
+  cdpJsonList(wsHost: string): string;
+  cdpJsonProtocol(): string;
 }
 
 export type WebDriverCoreOutbound =
@@ -544,16 +700,7 @@ export type WebDriverCoreOutbound =
   | { tag: "bidi-close"; connectionId: bigint };
 
 export interface RawEngine {
-  Context: RawContextConstructor;
-  Tab?: RawTabConstructor;
-  CdpSession?: RawCdpSessionConstructor;
-  WebdriverCore?: RawWebDriverCoreConstructor;
-  registerFont(data: Uint8Array): number;
-  completeFetch(id: bigint, outcome: FetchOutcome): boolean;
-  step?: () => bigint | undefined;
-  cdpVersion?: (wsHost: string) => string;
-  cdpList?: (wsHost: string) => string;
-  cdpProtocol?: () => string;
+  Browser: RawBrowserConstructor;
 }
 
 export interface EngineExports {
@@ -567,11 +714,6 @@ export interface EngineExports {
 export type CoreModuleLoader = (
   path: string,
 ) => WebAssembly.Module | Promise<WebAssembly.Module>;
-
-export type Instantiate = (
-  getCoreModule: CoreModuleLoader,
-  imports: any,
-) => EngineExports | Promise<EngineExports>;
 
 export type SameSitePolicy = "Strict" | "Lax" | "None";
 
@@ -687,10 +829,12 @@ export class StateConversionError extends TypeError {
   }
 }
 
-export class BrowserDisposedError extends Error {
+export class BrowserDisposedError extends Data.TaggedError("BrowserDisposedError")<{
+  readonly what: string;
+}> {
   constructor(what: string) {
-    super(`${what} is disposed`);
-    this.name = "BrowserDisposedError";
+    super({ what });
+    this.message = `${what} is disposed`;
   }
 }
 

@@ -1,15 +1,28 @@
-import assert from "node:assert/strict";
+import { describe, test, expect, beforeAll, afterAll } from "vitest";
+
 import { existsSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { after, before, describe, test } from "node:test";
 
 const PACKAGE_DIR = fileURLToPath(new URL("..", import.meta.url));
 const REPO_DIR = fileURLToPath(new URL("../../..", import.meta.url));
 const WASM_DIRECTORY = join(PACKAGE_DIR, "dist/wasm");
 const CORE_PATH = join(WASM_DIRECTORY, "tinybrowser.core.wasm");
 const HAS_WASM = existsSync(CORE_PATH);
+
+async function loadCoreModules() {
+  const names = [
+    "tinybrowser.core.wasm",
+    "tinybrowser.core2.wasm",
+    "tinybrowser.core3.wasm",
+  ];
+  const entries = await Promise.all(
+    names.map(async (name) => [name, await readFile(join(WASM_DIRECTORY, name))]),
+  );
+  return Object.fromEntries(entries);
+}
 const PNG_SIGNATURE = [137, 80, 78, 71, 13, 10, 26, 10];
 
 const PLAYWRIGHT_CANDIDATES = [
@@ -31,6 +44,18 @@ async function loadChromium() {
 }
 
 const chromium = HAS_WASM ? await loadChromium() : undefined;
+
+const REQUIRE_LIVE = process.env.TINYBROWSER_REQUIRE_WASM_DIST === "1";
+if (REQUIRE_LIVE && !HAS_WASM) {
+  throw new Error(
+    "TINYBROWSER_REQUIRE_WASM_DIST=1 but dist/wasm/tinybrowser.core.wasm is not built",
+  );
+}
+if (REQUIRE_LIVE && chromium === undefined) {
+  throw new Error(
+    "TINYBROWSER_REQUIRE_WASM_DIST=1 but playwright-core is not installed",
+  );
+}
 
 const PAGE_HTML = `<!doctype html>
 <html>
@@ -127,128 +152,122 @@ function openBidiSocket(url) {
   });
 }
 
-const skip = HAS_WASM ? false : "dist/wasm/tinybrowser.core.wasm is not built";
-const skipPlaywright =
-  chromium === undefined ? "playwright-core is not installed" : skip;
-
-describe("live protocol end to end", () => {
+describe.skipIf(!HAS_WASM)("live protocol end to end", () => {
   let live;
   let browser;
   let serveCdp;
   let serveWebDriver;
   let createTinyBrowser;
-  let createNodeModuleLoader;
-  let createNodeTransport;
-  let createNodeWasi;
+  let headerWebSocket;
   let instantiate;
 
-  before(async () => {
-    if (HAS_WASM) {
-      const index = await import("../dist/index.js");
-      const node = await import("../dist/node.js");
-      const wasm = await import("../dist/wasm/tinybrowser.js");
-      ({ serveCdp } = node);
-      ({ serveWebDriver } = node);
-      ({ createTinyBrowser } = index);
-      ({ createNodeModuleLoader, createNodeTransport, createNodeWasi } = node);
-      ({ instantiate } = wasm);
-      live = await startPageServer();
-      browser = await createTinyBrowser({
-        instantiate,
-        module: createNodeModuleLoader(CORE_PATH),
-        wasi: createNodeWasi(),
-        transport: createNodeTransport(),
-      });
-    }
+  beforeAll(async () => {
+    const promise = await import("../dist/promise/index.js");
+    const wasm = await import("../dist/wasm/tinybrowser.js");
+    ({ serveCdp, serveWebDriver } = promise);
+    ({ createTinyBrowser, headerWebSocket } = promise);
+    ({ instantiate } = wasm);
+    live = await startPageServer();
+    browser = await createTinyBrowser({
+      instantiate,
+      module: { bytes: await loadCoreModules() },
+      fetch: globalThis.fetch,
+      webSocket: headerWebSocket,
+      files: {},
+    });
   });
 
-  after(async () => {
-    if (browser !== undefined) browser.dispose();
+  afterAll(async () => {
+    if (browser !== undefined) await browser.close();
     if (live !== undefined) await live.close();
   });
 
-  test("real Playwright drives the Wasm component over CDP", { skip: skipPlaywright }, async () => {
-    const cdp = await serveCdp(browser);
-    let remote;
-    try {
-      remote = await chromium.connectOverCDP(cdp.url);
-      const contexts = remote.contexts();
-      assert.equal(contexts.length > 0, true, "a default context exists");
-      const context = contexts[0];
-      const page = await context.newPage();
+  test(
+    "real Playwright drives the Wasm component over CDP",
+    { skip: chromium === undefined },
+    async () => {
+      const cdp = await serveCdp(browser);
+      let remote;
+      try {
+        remote = await chromium.connectOverCDP(cdp.url);
+        const contexts = remote.contexts();
+        expect(contexts.length > 0, "a default context exists").toBe(true);
+        const context = contexts[0];
+        const page = await context.newPage();
 
-      const response = await page.goto(live.url, { waitUntil: "load" });
-      assert.equal(response?.status?.(), 200);
-      assert.equal(await page.title(), "Protocol E2E");
+        const response = await page.goto(live.url, { waitUntil: "load" });
+        expect(response?.status?.()).toBe(200);
+        expect(await page.title()).toBe("Protocol E2E");
 
-      await page.fill("#field", "hello wasm");
-      await page.click("#go");
-      const state = await page.evaluate(() => ({
-        text: document.getElementById("out").textContent,
-        input: document.getElementById("field").value,
-        storage: localStorage.getItem("seed"),
-        cookie: document.cookie,
-      }));
-      assert.deepEqual(state, {
-        text: "clicked:hello wasm",
-        input: "hello wasm",
-        storage: "wasm",
-        cookie: "session=cookie-value",
-      });
+        await page.fill("#field", "hello wasm");
+        await page.click("#go");
+        const state = await page.evaluate(() => ({
+          text: document.getElementById("out").textContent,
+          input: document.getElementById("field").value,
+          storage: localStorage.getItem("seed"),
+          cookie: document.cookie,
+        }));
+        expect(state).toEqual({
+          text: "clicked:hello wasm",
+          input: "hello wasm",
+          storage: "wasm",
+          cookie: "session=cookie-value",
+        });
 
-      const image = await page.screenshot();
-      assert.deepEqual(Array.from(image.subarray(0, 8)), PNG_SIGNATURE);
-      assert.equal(image.readUInt32BE(16) > 0, true);
-      assert.equal(image.readUInt32BE(20) > 0, true);
+        const image = await page.screenshot();
+        expect(Array.from(image.subarray(0, 8))).toEqual(PNG_SIGNATURE);
+        expect(image.readUInt32BE(16) > 0).toBe(true);
+        expect(image.readUInt32BE(20) > 0).toBe(true);
 
-      await page.close();
-      await remote.close();
-      remote = undefined;
-    } finally {
-      if (remote !== undefined) await remote.close();
-      await cdp.close();
-    }
-  });
+        await page.close();
+        await remote.close();
+        remote = undefined;
+      } finally {
+        if (remote !== undefined) await remote.close();
+        await cdp.close();
+      }
+    },
+  );
 
-  test("WebDriver Classic and BiDi answer on one server", { skip }, async () => {
+  test("WebDriver Classic and BiDi answer on one server", async () => {
     const driver = await serveWebDriver(browser);
     try {
       const initial = await httpJson(`${driver.url}/status`);
-      assert.equal(initial.status, 200);
-      assert.equal(initial.body.value.ready, true);
+      expect(initial.status).toBe(200);
+      expect(initial.body.value.ready).toBe(true);
 
       const created = await postJson(`${driver.url}/session`, {
         capabilities: { alwaysMatch: { browserName: "tinybrowser" } },
       });
-      assert.equal(created.status, 200);
+      expect(created.status).toBe(200);
       const sessionId = created.body.value.sessionId;
-      assert.equal(typeof sessionId, "string");
+      expect(typeof sessionId).toBe("string");
 
       const session = `${driver.url}/session/${sessionId}`;
       const navigated = await postJson(`${session}/url`, { url: live.url });
-      assert.equal(navigated.status, 200);
+      expect(navigated.status).toBe(200);
 
       const title = await httpJson(`${session}/title`);
-      assert.equal(title.status, 200);
-      assert.equal(title.body.value, "Protocol E2E");
+      expect(title.status).toBe(200);
+      expect(title.body.value).toBe("Protocol E2E");
 
       const bidi = await openBidiSocket(
         `ws://127.0.0.1:${driver.port}/session/${sessionId}`,
       );
       try {
         const status = await bidi.send("session.status");
-        assert.equal(status.result.ready, false);
+        expect(status.result.ready).toBe(true);
         const tree = await bidi.send("browsingContext.getTree");
-        assert.equal(tree.result.contexts.length >= 1, true);
+        expect(tree.result.contexts.length >= 1).toBe(true);
       } finally {
         bidi.close();
       }
 
       const deleted = await httpJson(session, "DELETE");
-      assert.equal(deleted.status, 200);
+      expect(deleted.status).toBe(200);
 
       const afterDelete = await httpJson(`${driver.url}/status`);
-      assert.equal(afterDelete.body.value.ready, true);
+      expect(afterDelete.body.value.ready).toBe(true);
     } finally {
       await driver.close();
     }

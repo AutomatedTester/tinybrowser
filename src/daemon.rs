@@ -1,7 +1,7 @@
 use std::ffi::OsString;
 use std::fs::{self, File, TryLockError};
-use std::io::{self, BufRead as _, Read as _, Write};
-use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
+use std::io::{self, BufRead as _, Write};
+use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::Arc;
@@ -9,23 +9,20 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use browser::{
-    AgentOptions, Browser, BrowserError, BrowserHandle, BrowserOpenError, BrowserOptions,
-    NativeOptions, ProcessCarrier, Profile, ProfileName, ProfilePersistence, RendererCallPolicy,
-    RendererSandbox, RendererState, TabError, TransportConfig, UserContextId, private_fs,
+    Browser, BrowserError, BrowserHandle, BrowserOpenError, BrowserOptions, ProcessCarrier,
+    ProcessCarrierOptions, Profile, ProfileName, ProfilePersistence, TabError, UserContextId,
+    private_fs,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use server::{Method, Request, Response, Shutdown, StatusCode};
+use server::{Request, Response, Shutdown};
 
 const START_TIMEOUT: Duration = Duration::from_secs(15);
 const START_LOCK_TIMEOUT: Duration = Duration::from_secs(16);
 const STOP_GRACE: Duration = Duration::from_secs(2);
 const STOP_KILL_TIMEOUT: Duration = Duration::from_secs(2);
 const ENDPOINT_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
-const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const HANDSHAKE_ENV: &str = "TINYBROWSER_START_HANDSHAKE";
-const CONTROL_STATUS_PATH: &str = "/_tinybrowser/status";
-const CONTROL_STOP_PATH: &str = "/_tinybrowser/stop";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(try_from = "DaemonEndpointWire", into = "DaemonEndpointWire")]
@@ -233,6 +230,8 @@ pub(crate) enum DaemonError {
     ChildExited(ExitStatus),
     #[error("{message}")]
     Startup { message: String },
+    #[error(transparent)]
+    Extension(#[from] crate::extension::ExtensionError),
 }
 
 #[derive(Debug)]
@@ -320,24 +319,10 @@ impl DaemonEndpoint {
 }
 
 pub(crate) async fn serve(
-    profile: &Profile,
-    data_home: &Path,
-    port: Option<u16>,
-    network: AgentOptions,
-    native: NativeOptions,
-    sandbox: RendererSandbox,
+    config: crate::cli::ServeConfig,
     mut handshake: Option<HandshakeChannel>,
 ) -> Result<(), DaemonError> {
-    let result = serve_inner(
-        profile,
-        data_home,
-        port,
-        network,
-        native,
-        sandbox,
-        &mut handshake,
-    )
-    .await;
+    let result = serve_inner(config, &mut handshake).await;
     if let Err(ref error) = result
         && let Some(channel) = handshake.take()
     {
@@ -347,15 +332,24 @@ pub(crate) async fn serve(
 }
 
 async fn serve_inner(
-    profile: &Profile,
-    data_home: &Path,
-    port: Option<u16>,
-    network: AgentOptions,
-    native: NativeOptions,
-    sandbox: RendererSandbox,
+    config: crate::cli::ServeConfig,
     handshake: &mut Option<HandshakeChannel>,
 ) -> Result<(), DaemonError> {
-    let runtime = profile_runtime_dir(profile.name(), data_home);
+    let crate::cli::ServeConfig {
+        config,
+        data_home,
+        port,
+        sandbox,
+        process_limit,
+        fonts,
+        renderer_env,
+        extensions,
+        extension_grant,
+        extension_test,
+        ..
+    } = config;
+    let profile = config.profile.clone();
+    let runtime = profile_runtime_dir(profile.name(), &data_home);
     private_fs::create_dir(&runtime)?;
     let Some(_lock) = acquire_lock(&runtime)? else {
         let existing = wait_for_endpoint(&runtime, ENDPOINT_WAIT_TIMEOUT)?;
@@ -381,18 +375,31 @@ async fn serve_inner(
         addr.port()
     );
     let signals = ShutdownSignals::register()?;
+    let log_level = config.log_level;
+    let transport = config.native_transport();
     let browser = Browser::new(BrowserOptions {
         persistence: ProfilePersistence::File {
-            data_home: Some(data_home.to_path_buf()),
+            data_home: data_home.clone(),
         },
-        profile: profile.clone(),
-        network,
-        transport: TransportConfig::Native(native),
-        carrier: Arc::new(ProcessCarrier::new(sandbox)),
-        renderer_call_policy: RendererCallPolicy::from_env(),
+        config,
+        transport,
+        carrier: Arc::new(ProcessCarrier::new(ProcessCarrierOptions {
+            sandbox,
+            process_limit,
+            fonts,
+            env: renderer_env,
+            log_level,
+        })),
+        permission_request: None,
+        extension_test,
     })?;
     browser.handle().warm_spare_renderer();
-    let result = start_serving(&browser, &runtime, &listener, profile, handshake, signals).await;
+    browser
+        .handle()
+        .install_debugger_transport(cdp::debugger_transport(browser.handle().clone()));
+    crate::extension::install_startup(browser.handle(), &extensions, extension_grant.as_ref())
+        .await?;
+    let result = start_serving(&browser, &runtime, &listener, &profile, handshake, signals).await;
     remove_endpoint(&runtime);
     let close = browser.close().await.map_err(DaemonError::from);
     result.and(close)
@@ -450,14 +457,14 @@ pub(crate) fn start(
     match daemon_state(&runtime, data_home, profile.name())? {
         DaemonState::Running(existing) => {
             check_port_conflict(profile.name(), port, &existing)?;
-            probe_control_status(&existing)?;
+            probe_bidi_status(&existing)?;
             emit_serialized(&existing.to_ready(profile.name()));
             return Ok(());
         }
         DaemonState::Starting => {
             let existing = wait_for_endpoint(&runtime, START_TIMEOUT)?;
             check_port_conflict(profile.name(), port, &existing)?;
-            probe_control_status(&existing)?;
+            probe_bidi_status(&existing)?;
             emit_serialized(&existing.to_ready(profile.name()));
             return Ok(());
         }
@@ -610,6 +617,14 @@ fn decode_handshake_line(trimmed: &str, child: &mut ChildGuard) -> Result<(), Da
     }
 }
 
+pub(crate) fn running_endpoint(profile: &Profile, data_home: &Path) -> Option<SocketAddr> {
+    let runtime = profile_runtime_dir(profile.name(), data_home);
+    match daemon_state(&runtime, data_home, profile.name()).ok()? {
+        DaemonState::Running(endpoint) => Some(endpoint.addr),
+        DaemonState::Stopped | DaemonState::Starting | DaemonState::Crashed { .. } => None,
+    }
+}
+
 pub(crate) fn status(profile: &Profile, data_home: &Path) -> Result<DaemonStatus, DaemonError> {
     let runtime = profile_runtime_dir(profile.name(), data_home);
     Ok(match daemon_state(&runtime, data_home, profile.name())? {
@@ -623,7 +638,7 @@ pub(crate) fn status(profile: &Profile, data_home: &Path) -> Result<DaemonStatus
         },
         DaemonState::Starting => DaemonStatus::Starting,
         DaemonState::Running(endpoint) => {
-            let readiness = probe_control_status(&endpoint)
+            let readiness = probe_bidi_status(&endpoint)
                 .unwrap_or_else(|error| Readiness::Unavailable(crate::error_chain(&error)));
             DaemonStatus::Running {
                 endpoint,
@@ -688,7 +703,7 @@ pub(crate) fn stop(profile: &Profile, data_home: &Path) -> Result<(), DaemonErro
 }
 
 fn stop_live(runtime: &Path, profile: &ProfileName, endpoint: &DaemonEndpoint) -> io::Result<()> {
-    let _ = request_control_stop(endpoint);
+    let _ = request_bidi_close(endpoint);
     if wait_for_lock_release(runtime, STOP_GRACE)? {
         finish_stop(runtime, profile, endpoint);
         return Ok(());
@@ -849,41 +864,24 @@ fn check_port_conflict(
     Ok(())
 }
 
-fn control_http_request(
-    endpoint: &DaemonEndpoint,
-    method: &str,
-    path: &str,
-) -> io::Result<Vec<u8>> {
-    let mut stream = TcpStream::connect_timeout(&endpoint.addr, PROBE_TIMEOUT)?;
-    stream.set_read_timeout(Some(PROBE_TIMEOUT))?;
-    stream.set_write_timeout(Some(PROBE_TIMEOUT))?;
-    write!(
-        stream,
-        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-    )?;
-    let mut response = Vec::new();
-    stream.read_to_end(&mut response)?;
-    let split = response
-        .windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid control response"))?;
-    Ok(response[split + 4..].to_vec())
+fn probe_bidi_status(endpoint: &DaemonEndpoint) -> io::Result<Readiness> {
+    let mut client = webdriver::BidiClient::connect(endpoint.addr).map_err(bidi_io)?;
+    let status = client.call("session.status", &json!({})).map_err(bidi_io)?;
+    serde_json::from_value(status)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
-fn probe_control_status(endpoint: &DaemonEndpoint) -> io::Result<Readiness> {
-    let body = control_http_request(endpoint, "GET", CONTROL_STATUS_PATH)?;
-    serde_json::from_slice(&body).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+fn request_bidi_close(endpoint: &DaemonEndpoint) -> io::Result<()> {
+    let mut client = webdriver::BidiClient::open_session(endpoint.addr).map_err(bidi_io)?;
+    client.send("browser.close", &json!({})).map_err(bidi_io)
 }
 
-fn request_control_stop(endpoint: &DaemonEndpoint) -> io::Result<()> {
-    let _ = control_http_request(endpoint, "POST", CONTROL_STOP_PATH)?;
-    Ok(())
+fn bidi_io(error: webdriver::BidiClientError) -> io::Error {
+    io::Error::other(error)
 }
 
 #[derive(Clone)]
 struct CombinedRouter {
-    browser: BrowserHandle,
-    shutdown: Shutdown,
     cdp: cdp::Router,
     webdriver: webdriver::Router,
 }
@@ -897,8 +895,6 @@ async fn serve_http(
     let shutdown = Shutdown::new();
     spawn_signal_watcher(shutdown.clone(), signals);
     let router = CombinedRouter {
-        browser: browser.clone(),
-        shutdown: shutdown.clone(),
         cdp: cdp::Router::new(browser.clone(), bound, shutdown.clone()),
         webdriver: webdriver::Router::with_endpoint(browser.clone(), bound, shutdown.clone()),
     };
@@ -961,66 +957,9 @@ fn spawn_signal_watcher(shutdown: Shutdown, mut signals: ShutdownSignals) {
 
 async fn serve_request(request: Request, router: CombinedRouter) -> Response {
     match request.uri().path() {
-        CONTROL_STATUS_PATH => serve_control_status(&request, &router.browser).await,
-        CONTROL_STOP_PATH => serve_control_stop(&request, &router.shutdown),
         path if is_webdriver_path(path) => router.webdriver.handle(request).await,
         _ => router.cdp.handle(request).await,
     }
-}
-
-fn check_control_guards(request: &Request) -> Option<Response> {
-    if !server::is_loopback_host(request) {
-        return Some(server::text(
-            StatusCode::FORBIDDEN,
-            "non-loopback Host header rejected",
-        ));
-    }
-    if server::has_origin(request) {
-        return Some(server::text(
-            StatusCode::FORBIDDEN,
-            "Origin header rejected",
-        ));
-    }
-    if server::has_browser_fetch_metadata(request) {
-        return Some(server::text(
-            StatusCode::FORBIDDEN,
-            "Sec-Fetch-* header rejected",
-        ));
-    }
-    None
-}
-
-async fn serve_control_status(request: &Request, browser: &BrowserHandle) -> Response {
-    if let Some(rejected) = check_control_guards(request) {
-        return rejected;
-    }
-    if request.method() != Method::GET && request.method() != Method::HEAD {
-        return server::method_not_allowed("GET,HEAD");
-    }
-    let status = control_status(browser.renderer_health().await);
-    match serde_json::to_value(&status) {
-        Ok(value) => server::json(StatusCode::OK, &value),
-        Err(_) => server::text(StatusCode::INTERNAL_SERVER_ERROR, "status encode failed"),
-    }
-}
-
-fn control_status(state: RendererState) -> Readiness {
-    match state {
-        RendererState::Live | RendererState::Starting => Readiness::Ready,
-        RendererState::NoneLive => Readiness::Unavailable("no live renderer".to_owned()),
-        RendererState::Failed(error) => Readiness::Unavailable(error.to_string()),
-    }
-}
-
-fn serve_control_stop(request: &Request, shutdown: &Shutdown) -> Response {
-    if let Some(rejected) = check_control_guards(request) {
-        return rejected;
-    }
-    if request.method() != Method::POST {
-        return server::method_not_allowed("POST");
-    }
-    shutdown.request();
-    server::json(StatusCode::OK, &json!({ "stopping": true }))
 }
 
 fn is_webdriver_path(path: &str) -> bool {
@@ -1257,14 +1196,6 @@ mod tests {
             other => panic!("expected starting, got {other:?}"),
         }
         drop(lock);
-    }
-
-    #[test]
-    fn no_live_renderer_is_not_ready() {
-        assert_eq!(
-            control_status(RendererState::NoneLive),
-            Readiness::Unavailable("no live renderer".to_owned())
-        );
     }
 
     #[cfg(unix)]

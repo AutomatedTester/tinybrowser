@@ -1,9 +1,27 @@
+import * as Clock from "effect/Clock";
+import * as Context from "effect/Context";
+import * as Data from "effect/Data";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Queue from "effect/Queue";
+import * as Stream from "effect/Stream";
+
 export type WasiImports = Record<string, Record<string, unknown>>;
 
+export interface WasiSinks {
+  stdout?: (text: string) => void;
+  stderr?: (text: string) => void;
+}
+
+export interface WasiService {
+  readonly imports: WasiImports;
+}
+
 export interface MinimalWasiOptions {
+  clock?: Clock.Clock;
   nowMs?: () => number;
   monotonicNs?: () => bigint;
-  getRandomValues?: (bytes: Uint8Array) => void;
+  getRandomValues?: (bytes: Uint8Array<ArrayBuffer>) => void;
   onStdout?: (text: string) => void;
   onStderr?: (text: string) => void;
   onExit?: (code: number) => void;
@@ -12,13 +30,12 @@ export interface MinimalWasiOptions {
   initialCwd?: string;
 }
 
-export class WasiExitError extends Error {
+export class WasiExitError extends Data.TaggedError("WasiExitError")<{
   readonly code: number;
-
+}> {
   constructor(code: number) {
-    super(`WASI process exited with code ${code}`);
-    this.name = "WasiExitError";
-    this.code = code;
+    super({ code });
+    this.message = `WASI process exited with code ${code}`;
   }
 }
 
@@ -97,10 +114,10 @@ class WasiOutputStream {
   }
 }
 
-class WasiError extends Error {
+class WasiError extends Data.TaggedError("WasiError")<{}> {
   constructor(message?: string) {
-    super(message);
-    this.name = "WasiError";
+    super();
+    if (message !== undefined) this.message = message;
   }
 
   toDebugString(): string {
@@ -145,21 +162,17 @@ function lengthToNumber(length: bigint): number {
   return Number(length);
 }
 
-function defaultMonotonicNs(): bigint {
-  const ms =
-    typeof performance === "undefined" ? Date.now() : performance.now();
-  return BigInt(Math.floor(ms * 1e6));
-}
-
-function defaultGetRandomValues(bytes: Uint8Array): void {
+function defaultGetRandomValues(bytes: Uint8Array<ArrayBuffer>): void {
   crypto.getRandomValues(bytes);
 }
 
 export function createMinimalWasi(
   options: MinimalWasiOptions = {},
 ): WasiImports {
-  const readNowMs = options.nowMs ?? Date.now;
-  const readMonotonicNs = options.monotonicNs ?? defaultMonotonicNs;
+  const clock = options.clock ?? Clock.Clock.defaultValue();
+  const readNowMs = options.nowMs ?? (() => clock.currentTimeMillisUnsafe());
+  const readMonotonicNs =
+    options.monotonicNs ?? (() => clock.monotonicTimeNanosUnsafe());
   const getRandomValues = options.getRandomValues ?? defaultGetRandomValues;
   const onStdout = options.onStdout ?? (() => {});
   const onStderr = options.onStderr ?? (() => {});
@@ -251,6 +264,58 @@ export function createMinimalWasi(
       getRandomU64,
     },
   };
+}
+
+export class Wasi extends Context.Service<Wasi, WasiService>()(
+  "@tinybrowser/wasm/Wasi",
+) {
+  static layer(options: WasiSinks = {}): Layer.Layer<Wasi> {
+    return Layer.effect(
+      Wasi,
+      Effect.map(Clock.Clock, (clock) => ({
+        imports: createMinimalWasi({
+          clock,
+          ...(options.stdout === undefined
+            ? {}
+            : { onStdout: options.stdout }),
+          ...(options.stderr === undefined
+            ? {}
+            : { onStderr: options.stderr }),
+        }),
+      })),
+    );
+  }
+
+  static readonly layerLogger: Layer.Layer<Wasi> = Layer.effect(
+    Wasi,
+    Effect.gen(function* () {
+      const clock = yield* Clock.Clock;
+      const messages = yield* Queue.unbounded<{
+        readonly level: "info" | "warning";
+        readonly text: string;
+      }>();
+      yield* Effect.forkScoped(
+        Stream.fromQueue(messages).pipe(
+          Stream.runForEach((message) =>
+            message.level === "info"
+              ? Effect.logInfo(message.text)
+              : Effect.logWarning(message.text),
+          ),
+        ),
+      );
+      return {
+        imports: createMinimalWasi({
+          clock,
+          onStdout: (text) => {
+            Queue.offerUnsafe(messages, { level: "info", text });
+          },
+          onStderr: (text) => {
+            Queue.offerUnsafe(messages, { level: "warning", text });
+          },
+        }),
+      };
+    }),
+  );
 }
 
 export const WASI_IMPORT_NAMES = [

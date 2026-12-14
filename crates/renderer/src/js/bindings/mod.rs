@@ -31,6 +31,7 @@ pub(crate) use node::document::prepare_classic_script;
 mod parsing;
 mod range;
 mod selection;
+mod service_worker;
 mod webidl;
 mod window;
 mod xpath;
@@ -711,6 +712,10 @@ fn install_worker_global_hosts(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Res
     let url = world.borrow().doc().document_url.to_string();
     host.set("__tbIsWorker", true)?;
     host.set("__tbIsSharedWorker", world.borrow().is_shared_worker())?;
+    host.set("__tbIsServiceWorker", world.borrow().is_service_worker())?;
+    if world.borrow().is_service_worker() {
+        service_worker::install_worker(ctx, world)?;
+    }
     host.set("__tbWorkerName", name)?;
     host.set("__tbWorkerURL", url)?;
     host.set("__tbWorkerModule", world.borrow().worker_is_module())?;
@@ -834,6 +839,7 @@ fn install_common(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Result<()> {
 fn install_document(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Result<()> {
     let globals = ctx.globals();
     install_webdriver_bridge(ctx)?;
+    service_worker::install(ctx, world)?;
     // https://drafts.csswg.org/cssom-view/#dom-window-innerwidth
     Class::<JsNode>::define(&globals)?;
     Class::<JsNodeList>::define(&globals)?;
@@ -930,6 +936,14 @@ fn install_host_functions(ctx: &Ctx<'_>) -> Result<()> {
     bridge.set(
         "__tbLanguages",
         crate::js::host_fn::function(ctx, 0, wrap_languages)?,
+    )?;
+    bridge.set(
+        "__tbUserAgent",
+        crate::js::host_fn::function(ctx, 0, wrap_user_agent)?,
+    )?;
+    bridge.set(
+        "__tbNavigatorPlatform",
+        crate::js::host_fn::function(ctx, 0, wrap_navigator_platform)?,
     )?;
     bridge.set(
         "__tbFullyActive",
@@ -1199,34 +1213,30 @@ fn max_touch_points(ctx: Ctx<'_>) -> f64 {
 
 // https://wicg.github.io/ua-client-hints/#http-ua-hints
 fn identity(ctx: Ctx<'_>) -> Result<Object<'_>> {
-    let identity = world(&ctx)?
-        .borrow()
-        .runtime
-        .identity
-        .borrow()
-        .as_identity()
-        .clone();
-    let object = Object::new(ctx.clone())?;
-    object.set("userAgent", identity.user_agent.as_str().to_owned())?;
-    object.set("platform", identity.platform.clone())?;
-    object.set("platformVersion", identity.platform_version.clone())?;
-    object.set("architecture", identity.architecture.clone())?;
-    object.set("model", identity.model.clone())?;
-    object.set("mobile", identity.mobile)?;
-    object.set("bitness", identity.bitness.clone())?;
-    object.set("wow64", identity.wow64)?;
-    object.set("formFactors", identity.form_factors.clone())?;
-    object.set("navigatorPlatform", identity.navigator_platform.clone())?;
-    object.set("languages", identity.languages.clone())?;
-    object.set("vendor", identity.vendor.clone())?;
-    object.set("productSub", identity.product_sub.clone())?;
-    object.set("geckoCompat", identity.is_gecko_compatibility_mode())?;
-    object.set("brands", brand_array(&ctx, &identity.brands)?)?;
-    object.set(
-        "fullVersionList",
-        brand_array(&ctx, &identity.full_version_list)?,
-    )?;
-    Ok(object)
+    world(&ctx)?.borrow().runtime.with_identity(|identity| {
+        let identity = identity.as_identity();
+        let object = Object::new(ctx.clone())?;
+        object.set("userAgent", identity.user_agent.as_str().to_owned())?;
+        object.set("platform", identity.platform.clone())?;
+        object.set("platformVersion", identity.platform_version.clone())?;
+        object.set("architecture", identity.architecture.clone())?;
+        object.set("model", identity.model.clone())?;
+        object.set("mobile", identity.mobile)?;
+        object.set("bitness", identity.bitness.clone())?;
+        object.set("wow64", identity.wow64)?;
+        object.set("formFactors", identity.form_factors.clone())?;
+        object.set("navigatorPlatform", identity.navigator_platform.clone())?;
+        object.set("languages", identity.languages.clone())?;
+        object.set("vendor", identity.vendor.clone())?;
+        object.set("productSub", identity.product_sub.clone())?;
+        object.set("geckoCompat", identity.is_gecko_compatibility_mode())?;
+        object.set("brands", brand_array(&ctx, &identity.brands)?)?;
+        object.set(
+            "fullVersionList",
+            brand_array(&ctx, &identity.full_version_list)?,
+        )?;
+        Ok(object)
+    })
 }
 
 // https://html.spec.whatwg.org/multipage/system-state.html#dom-navigator-languages
@@ -1235,11 +1245,23 @@ fn languages(ctx: Ctx<'_>) -> Result<Vec<String>> {
     Ok(world(&ctx)?
         .borrow()
         .runtime
-        .identity
+        .with_identity(|identity| identity.as_identity().languages.clone()))
+}
+
+// https://html.spec.whatwg.org/multipage/system-state.html#dom-navigator-useragent
+fn user_agent(ctx: Ctx<'_>) -> Result<String> {
+    Ok(world(&ctx)?
         .borrow()
-        .as_identity()
-        .languages
-        .clone())
+        .runtime
+        .with_identity(|identity| identity.as_identity().user_agent.as_str().to_owned()))
+}
+
+// https://html.spec.whatwg.org/multipage/system-state.html#dom-navigator-platform
+fn navigator_platform(ctx: Ctx<'_>) -> Result<String> {
+    Ok(world(&ctx)?
+        .borrow()
+        .runtime
+        .with_identity(|identity| identity.as_identity().navigator_platform.clone()))
 }
 
 // https://html.spec.whatwg.org/multipage/document-sequences.html#fully-active
@@ -2455,7 +2477,7 @@ mod realm_tests {
         let identity = net::ValidIdentity::default();
         let common = Arc::new(crate::js::SharedRuntime::new(
             Arc::clone(services),
-            identity.clone(),
+            identity,
             Arc::new(tokio::sync::Notify::new()),
             Arc::new(Stop::new()),
             crate::Fonts::system().into_font_context(),
@@ -2463,11 +2485,11 @@ mod realm_tests {
         let worker_dir = Arc::new(crate::worker::WorkerDirectory::new(
             Arc::clone(&common),
             js_runtime.time_zone(),
+            crate::worker::WorkerHosting::Threads,
         ));
         let runtime = crate::js::FrameRuntime {
             common,
             engine_id: 0,
-            identity: Rc::new(RefCell::new(identity)),
             emulation: Rc::default(),
             js_runtime: js_runtime.handle(),
             documents: Rc::clone(documents),
@@ -3065,8 +3087,11 @@ mod realm_tests {
         let services: Arc<dyn BrowserServices> = Arc::new(NullServices::default());
         let shared = SharedJsRuntime::default();
         for (url, expected) in [
-            ("https://a.test/", "true,function,true,true,function"),
-            ("http://a.test/", "false,undefined,false,false,undefined"),
+            ("https://a.test/", "true,function,true,true,function,object"),
+            (
+                "http://a.test/",
+                "false,undefined,false,false,undefined,undefined",
+            ),
         ] {
             let stop = Arc::new(Stop::new());
             let documents = Rc::new(RefCell::new(crate::documents::DocumentStore::default()));
@@ -3088,7 +3113,8 @@ mod realm_tests {
                       typeof crypto.randomUUID,
                       String('randomUUID' in Crypto.prototype),
                       String('userAgentData' in navigator),
-                      typeof NavigatorUAData
+                      typeof NavigatorUAData,
+                      typeof crypto.subtle
                     ].join(",");
                     "#,
                 )
@@ -3159,6 +3185,178 @@ mod realm_tests {
                 "QuotaExceededError: random byte quota exceeded,",
                 "true,true,true"
             )
+        );
+    }
+
+    // https://w3c.github.io/webcrypto/#SubtleCrypto-method-digest
+    // https://w3c.github.io/webcrypto/#SubtleCrypto-method-importKey
+    // https://w3c.github.io/webcrypto/#SubtleCrypto-method-verify
+    #[test]
+    fn subtle_crypto_digests_imports_and_verifies_ecdsa_p256() {
+        use std::fmt::Write as _;
+
+        use p256::ecdsa::signature::hazmat::PrehashSigner;
+        use p256::pkcs8::EncodePublicKey;
+        use sha2::{Digest, Sha256};
+        let signing_key = p256::ecdsa::SigningKey::from_slice(&[7; 32]).expect("signing key");
+        let spki = signing_key
+            .verifying_key()
+            .to_public_key_der()
+            .expect("public key DER");
+        let signature: p256::ecdsa::Signature = signing_key
+            .sign_prehash(&Sha256::digest(b"hello"))
+            .expect("signature");
+        let mut spki_hex = String::new();
+        for byte in spki.as_bytes() {
+            write!(spki_hex, "{byte:02x}").expect("write to String");
+        }
+        let mut signature_hex = String::new();
+        for byte in signature.to_bytes() {
+            write!(signature_hex, "{byte:02x}").expect("write to String");
+        }
+        let services: Arc<dyn BrowserServices> = Arc::new(NullServices::default());
+        let shared = SharedJsRuntime::default();
+        let stop = Arc::new(Stop::new());
+        let documents = Rc::new(RefCell::new(crate::documents::DocumentStore::default()));
+        let registry = Rc::new(RefCell::new(crate::js::RealmRegistry::default()));
+        let world = world_with_document(
+            &shared,
+            &services,
+            &documents,
+            &registry,
+            "https://a.test/",
+            "<!doctype html><p></p>",
+        );
+        let realm = JsRealm::new(&shared.handle(), world, stop).expect("realm");
+        realm
+            .eval(&format!(
+                "
+                (async () => {{
+                  const hex = buffer => Array.from(new Uint8Array(buffer), byte =>
+                    byte.toString(16).padStart(2, '0')).join('');
+                  const fromHex = text => new Uint8Array(text.match(/../g).map(pair =>
+                    parseInt(pair, 16)));
+                  const text = value => new TextEncoder().encode(value);
+                  const results = [];
+                  results.push(typeof crypto.subtle);
+                  results.push(typeof SubtleCrypto);
+                  results.push(typeof CryptoKey);
+                  results.push(await hex(await crypto.subtle.digest('SHA-256', text('abc'))));
+                  const key = await crypto.subtle.importKey(
+                    'spki', fromHex('{spki_hex}'),
+                    {{ name: 'ECDSA', namedCurve: 'P-256' }}, false, ['verify']);
+                  results.push([key.type, key.algorithm.name, key.algorithm.namedCurve,
+                    key.usages.join('|')].join(','));
+                  results.push(await crypto.subtle.verify(
+                    {{ name: 'ECDSA', hash: 'SHA-256' }}, key,
+                    fromHex('{signature_hex}'), text('hello')));
+                  results.push(await crypto.subtle.verify(
+                    {{ name: 'ECDSA', hash: 'SHA-256' }}, key,
+                    fromHex('{signature_hex}'), text('tampered')));
+                  try {{
+                    await crypto.subtle.verify({{ name: 'ECDSA', hash: 'MD5' }}, key,
+                      fromHex('{signature_hex}'), text('hello'));
+                    results.push('no throw');
+                  }} catch (error) {{ results.push(error.name); }}
+                  try {{
+                    await crypto.subtle.importKey('raw', new Uint8Array(1),
+                      {{ name: 'ECDSA', namedCurve: 'P-256' }}, false, ['verify']);
+                    results.push('no throw');
+                  }} catch (error) {{ results.push(error.name); }}
+                  return results.join(';');
+                }})().then(value => {{ globalThis.__cryptoResults = value; }},
+                  error => {{ globalThis.__cryptoResults = 'rejected:' + error; }});
+                "
+            ))
+            .expect("subtle crypto");
+        let outcome = realm
+            .eval("globalThis.__cryptoResults")
+            .expect("subtle crypto results");
+        assert_eq!(
+            outcome,
+            "object;function;function;ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad;public,ECDSA,P-256,verify;true;false;NotSupportedError;TypeError"
+        );
+    }
+
+    // https://w3c.github.io/webcrypto/#hmac
+    // https://w3c.github.io/webcrypto/#pbkdf2
+    // https://w3c.github.io/webcrypto/#ecdh
+    #[test]
+    fn subtle_crypto_signs_hmac_derives_pbkdf2_and_agrees_ecdh() {
+        let services: Arc<dyn BrowserServices> = Arc::new(NullServices::default());
+        let shared = SharedJsRuntime::default();
+        let stop = Arc::new(Stop::new());
+        let documents = Rc::new(RefCell::new(crate::documents::DocumentStore::default()));
+        let registry = Rc::new(RefCell::new(crate::js::RealmRegistry::default()));
+        let world = world_with_document(
+            &shared,
+            &services,
+            &documents,
+            &registry,
+            "https://a.test/",
+            "<!doctype html><p></p>",
+        );
+        let realm = JsRealm::new(&shared.handle(), world, stop).expect("realm");
+        realm
+            .eval(
+                r"
+                (async () => {
+                  const hex = buffer => Array.from(new Uint8Array(buffer), byte =>
+                    byte.toString(16).padStart(2, '0')).join('');
+                  const text = value => new TextEncoder().encode(value);
+                  const results = [];
+                  const hmacKey = await crypto.subtle.importKey(
+                    'raw', text('key'), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+                  results.push([hmacKey.type, hmacKey.algorithm.name, hmacKey.algorithm.hash.name,
+                    hmacKey.algorithm.length].join(','));
+                  results.push(hex(await crypto.subtle.sign(
+                    'HMAC', hmacKey, text('The quick brown fox jumps over the lazy dog'))));
+                  const pbkdf2Key = await crypto.subtle.importKey(
+                    'raw', text('password'), 'PBKDF2', false, ['deriveBits']);
+                  results.push([pbkdf2Key.algorithm.name,
+                    pbkdf2Key.algorithm.hash === undefined].join(','));
+                  results.push(hex(await crypto.subtle.deriveBits(
+                    { name: 'PBKDF2', hash: 'SHA-256', salt: text('salt'), iterations: 4096 },
+                    pbkdf2Key, 256)));
+                  const a = await crypto.subtle.generateKey(
+                    { name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveBits']);
+                  const b = await crypto.subtle.generateKey(
+                    { name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveBits']);
+                  const aPublic = new Uint8Array(await crypto.subtle.exportKey('raw', a.publicKey));
+                  const bPublic = new Uint8Array(await crypto.subtle.exportKey('raw', b.publicKey));
+                  results.push([aPublic.length, bPublic.length, a.publicKey.extractable,
+                    a.privateKey.extractable, a.publicKey.usages.length,
+                    a.privateKey.usages.join('|')].join(','));
+                  const bPeer = await crypto.subtle.importKey(
+                    'raw', bPublic, { name: 'ECDH', namedCurve: 'P-256' }, false, []);
+                  const aPeer = await crypto.subtle.importKey(
+                    'raw', aPublic, { name: 'ECDH', namedCurve: 'P-256' }, false, []);
+                  const secretA = await crypto.subtle.deriveBits(
+                    { name: 'ECDH', public: bPeer }, a.privateKey, 256);
+                  const secretB = await crypto.subtle.deriveBits(
+                    { name: 'ECDH', public: aPeer }, b.privateKey, 256);
+                  results.push([secretA.byteLength, hex(secretA) === hex(secretB)].join(','));
+                  try {
+                    await crypto.subtle.exportKey('raw', a.privateKey);
+                    results.push('no throw');
+                  } catch (error) { results.push(error.name); }
+                  try {
+                    await crypto.subtle.importKey(
+                      'raw', aPublic, { name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveBits']);
+                    results.push('no throw');
+                  } catch (error) { results.push(error.name); }
+                  return results.join(';');
+                })().then(value => { globalThis.__cryptoResults = value; },
+                  error => { globalThis.__cryptoResults = 'rejected:' + error; });
+                ",
+            )
+            .expect("subtle crypto agreement");
+        let outcome = realm
+            .eval("globalThis.__cryptoResults")
+            .expect("subtle crypto agreement results");
+        assert_eq!(
+            outcome,
+            "secret,HMAC,SHA-256,24;f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8;PBKDF2,true;c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a;65,65,true,false,0,deriveBits;32,true;InvalidAccessError;SyntaxError"
         );
     }
 
@@ -4180,6 +4378,40 @@ mod realm_tests {
         assert!(first.borrow().object_url_contents(&url).is_none());
     }
 
+    // https://w3c.github.io/FileAPI/#dfn-createObjectURL — a blob URL names the blob's bytes, and those bytes are arbitrary binary data such as a captured PNG.
+    #[test]
+    fn object_url_round_trips_binary_blob_bytes() {
+        let services: Arc<dyn BrowserServices> = Arc::new(NullServices::default());
+        let shared = SharedJsRuntime::default();
+        let documents = Rc::new(RefCell::new(crate::documents::DocumentStore::default()));
+        let registry = Rc::new(RefCell::new(crate::js::RealmRegistry::default()));
+        let main = world_with_document(
+            &shared,
+            &services,
+            &documents,
+            &registry,
+            "https://a.test/",
+            "<html></html>",
+        );
+        let realm = JsRealm::new(&shared.handle(), Rc::clone(&main), Arc::new(Stop::new()))
+            .expect("main realm");
+        let url = realm
+            .eval(
+                "URL.createObjectURL(new Blob([new Uint8Array([0, 255, 128, 1, 254])], \
+                 {type: 'image/png'}))",
+            )
+            .expect("object url");
+        assert!(url.starts_with("blob:"), "a blob URL: {url}");
+        assert_eq!(
+            main.borrow().object_url_bytes(&url).as_deref(),
+            Some(&[0, 255, 128, 1, 254][..])
+        );
+        assert_eq!(
+            main.borrow().object_url_type(&url).as_deref(),
+            Some("image/png")
+        );
+    }
+
     fn mount_html(engine: &mut crate::engine::Engine, html: &str) {
         engine
             .mount_frame(
@@ -4514,6 +4746,75 @@ mod realm_tests {
              <iframe src=\"data:text/html,<p>child</p>\"></iframe>",
         );
         assert_eq!(load_state(&mut engine), ("complete".into(), "true".into()));
+    }
+
+    // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element — a script-created parser in a new iframe meets an inline script before the iframe has a realm; the script, the rest of the input, and the parent's load still run.
+    #[test]
+    fn write_into_a_new_iframe_runs_its_scripts_and_finishes() {
+        let services: Arc<dyn BrowserServices> = Arc::new(NullServices::default());
+        let mut engine = crate::engine::Engine::new(
+            services,
+            Arc::new(Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+            &crate::Fonts::system(),
+        );
+        mount_html(
+            &mut engine,
+            "<body><script>globalThis.__loaded = false; \
+             addEventListener('load', () => { globalThis.__loaded = true; }); \
+             const frame = document.createElement('iframe'); \
+             document.body.appendChild(frame); \
+             const child = frame.contentDocument; \
+             child.open(); \
+             child.write('<!doctype html><html><head><script>var jscVersion = 1;<\\/script><script>globalThis.__second = 2;<\\/script></head><body><p>ad</p></body></html>'); \
+             child.close(); \
+             globalThis.__frame = frame;</script>",
+        );
+        let state = engine
+            .eval_in(
+                FrameId::MAIN,
+                "const doc = globalThis.__frame.contentDocument; \
+                 doc.readyState + ' ' + doc.scripts.length + ' ' + \
+                 String(globalThis.__frame.contentWindow.__second) + ' ' + \
+                 doc.documentElement.outerHTML",
+            )
+            .expect("child state");
+        assert_eq!(
+            state,
+            "complete 2 2 <html><head><script>var jscVersion = 1;</script><script>globalThis.__second = 2;</script></head><body><p>ad</p></body></html>"
+        );
+        assert_eq!(load_state(&mut engine), ("complete".into(), "true".into()));
+    }
+
+    // https://drafts.csswg.org/cssom/#remove-a-css-style-sheet
+    #[test]
+    fn a_held_style_sheet_keeps_its_rules_after_the_text_changes() {
+        let services: Arc<dyn BrowserServices> = Arc::new(NullServices::default());
+        let mut engine = crate::engine::Engine::new(
+            services,
+            Arc::new(Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+            &crate::Fonts::system(),
+        );
+        mount_html(
+            &mut engine,
+            "<head><style id=s>a { color: red }</style></head><body><script>\
+             const style = document.getElementById('s'); \
+             globalThis.__old = style.sheet; \
+             style.textContent = 'b { color: blue }';</script>",
+        );
+        let state = engine
+            .eval_in(
+                FrameId::MAIN,
+                "const owner = document.getElementById('s'); \
+                 const old = globalThis.__old; \
+                 [old.cssRules[0].selectorText, String(old.ownerNode), \
+                  owner.sheet.cssRules[0].selectorText, String(owner.sheet === old)].join(' ')",
+            )
+            .expect("sheet state");
+        assert_eq!(state, "a null b false");
     }
 
     #[test]
@@ -5679,6 +5980,8 @@ crate::js::host_fn::host_fn!(wrap_deliver_mutations = deliver_mutations(ctx) -> 
 crate::js::host_fn::host_fn!(wrap_is_proxy = is_proxy(value: Value<'js>) -> bool);
 crate::js::host_fn::host_fn!(wrap_identity = identity(ctx) -> try Object<'js>);
 crate::js::host_fn::host_fn!(wrap_languages = languages(ctx) -> try Vec<String>);
+crate::js::host_fn::host_fn!(wrap_user_agent = user_agent(ctx) -> try String);
+crate::js::host_fn::host_fn!(wrap_navigator_platform = navigator_platform(ctx) -> try String);
 crate::js::host_fn::host_fn!(wrap_emulation = emulation(ctx) -> try Object<'js>);
 crate::js::host_fn::host_fn!(wrap_fully_active = fully_active(ctx) -> try bool);
 crate::js::host_fn::host_fn!(wrap_match_media_feature = match_media_feature(ctx, name: String, value: String) -> try Value<'js>);

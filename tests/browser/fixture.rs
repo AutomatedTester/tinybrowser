@@ -8,9 +8,38 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use serde_json::json;
+use serde_json::{Value, json};
 
 const CLI_TIMEOUT: Duration = Duration::from_secs(60);
+
+pub(crate) type BidiSocket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+pub(crate) async fn bidi_call(
+    socket: &mut BidiSocket,
+    next_id: &mut u64,
+    method: &str,
+    params: Value,
+) -> Value {
+    use futures_util::{SinkExt as _, StreamExt as _};
+
+    let id = *next_id;
+    *next_id += 1;
+    let payload = json!({"id": id, "method": method, "params": params}).to_string();
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::text(payload))
+        .await
+        .expect("send");
+    loop {
+        let message = socket.next().await.expect("reply").expect("frame");
+        if let tokio_tungstenite::tungstenite::Message::Text(text) = message {
+            let reply: Value = serde_json::from_str(&text).expect("bidi reply json");
+            if reply["id"] == json!(id) {
+                return reply;
+            }
+        }
+    }
+}
 
 pub(crate) fn read_request_head(stream: &mut impl Read) -> Option<String> {
     let head = read_request_head_bytes(stream)?;
@@ -320,15 +349,8 @@ fn answer(
     let _ = stream.write_all(&response.render(&head, cors));
 }
 
-pub(crate) fn poll_until<T>(what: &str, mut probe: impl FnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        if let Some(answer) = probe() {
-            return answer;
-        }
-        assert!(Instant::now() < deadline, "timed out waiting for {what}");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+pub(crate) fn poll_until<T>(what: &str, probe: impl FnMut() -> Option<T>) -> T {
+    test_support::wait_until(what, Duration::from_secs(10), probe)
 }
 
 pub(crate) fn pid_alive(pid: u32) -> bool {
@@ -381,7 +403,7 @@ fn request_target(head: &str) -> Option<&str> {
     (!method.is_empty() && version.starts_with("HTTP/")).then_some(target)
 }
 
-fn request_header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+pub(crate) fn request_header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
     head.lines().skip(1).find_map(|line| {
         let (header, value) = line.split_once(':')?;
         header.eq_ignore_ascii_case(name).then(|| value.trim())
@@ -437,6 +459,33 @@ pub(crate) fn wait_for_load(client: &mut cdp::Client, session: &str, timeout: Du
             cdp::ClientEvent::Closed => panic!("cdp connection closed before the load event"),
         }
         assert!(Instant::now() < deadline, "no load event for {session}");
+    }
+}
+
+// https://w3c.github.io/webdriver-bidi/#event-browsingContext-load — a context's URL changes when its navigation commits, so a caller that needs the document reads the frame only after the load that carries that URL.
+pub(crate) fn wait_for_page_url(
+    client: &mut cdp::Client,
+    session: &str,
+    url: &str,
+    timeout: Duration,
+) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let tree = client
+            .call("Page.getFrameTree", &json!({}), Some(session))
+            .expect("frame tree");
+        if tree["frameTree"]["frame"]["url"] == json!(url) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no document at {url} in {session}: {tree}"
+        );
+        wait_for_load(
+            client,
+            session,
+            deadline.saturating_duration_since(Instant::now()),
+        );
     }
 }
 
@@ -543,8 +592,13 @@ impl Fixture {
     }
 
     pub fn spawn_daemon_with(&mut self, env: &[(&str, &str)]) -> u32 {
+        self.spawn_daemon_args(&[], env)
+    }
+
+    pub fn spawn_daemon_args(&mut self, extra: &[&str], env: &[(&str, &str)]) -> u32 {
         let child = Command::new(env!("CARGO_BIN_EXE_tinybrowser"))
             .args(["daemon", "serve", "--profile=default"])
+            .args(extra)
             .env("XDG_RUNTIME_DIR", &self.runtime)
             .env("XDG_DATA_HOME", &self.data)
             .envs(env.iter().copied())
@@ -560,16 +614,11 @@ impl Fixture {
 
     pub fn wait_json(&self) -> serde_json::Value {
         let path = self.runtime.join("tinybrowser/default/daemon.json");
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            if let Ok(text) = std::fs::read_to_string(&path)
-                && let Ok(value) = serde_json::from_str::<serde_json::Value>(&text)
-            {
-                return value;
-            }
-            assert!(Instant::now() < deadline, "daemon.json missing");
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        test_support::wait_until("daemon.json to appear", Duration::from_secs(5), || {
+            std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|text| serde_json::from_str(&text).ok())
+        })
     }
 
     pub fn endpoint(&self) -> std::net::SocketAddr {
@@ -604,4 +653,74 @@ impl Drop for Fixture {
             let _ = std::fs::remove_dir_all(root);
         }
     }
+}
+
+// https://pkware.cachefly.net/webdocs/casestudies/APPNOTE.TXT — a stored archive is the smallest thing the package reader accepts
+pub(crate) fn extension_archive(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut local = Vec::new();
+    let mut central = Vec::new();
+    for (name, data) in entries {
+        let offset = u32::try_from(local.len()).expect("offset");
+        let crc = crc32(data);
+        let size = u32::try_from(data.len()).expect("size");
+        let name_len = u16::try_from(name.len()).expect("name");
+        local.extend_from_slice(&0x0403_4b50_u32.to_le_bytes());
+        local.extend_from_slice(&20_u16.to_le_bytes());
+        local.extend_from_slice(&0_u16.to_le_bytes());
+        local.extend_from_slice(&0_u16.to_le_bytes());
+        local.extend_from_slice(&0_u16.to_le_bytes());
+        local.extend_from_slice(&0_u16.to_le_bytes());
+        local.extend_from_slice(&crc.to_le_bytes());
+        local.extend_from_slice(&size.to_le_bytes());
+        local.extend_from_slice(&size.to_le_bytes());
+        local.extend_from_slice(&name_len.to_le_bytes());
+        local.extend_from_slice(&0_u16.to_le_bytes());
+        local.extend_from_slice(name.as_bytes());
+        local.extend_from_slice(data);
+
+        central.extend_from_slice(&0x0201_4b50_u32.to_le_bytes());
+        central.extend_from_slice(&20_u16.to_le_bytes());
+        central.extend_from_slice(&20_u16.to_le_bytes());
+        central.extend_from_slice(&0_u16.to_le_bytes());
+        central.extend_from_slice(&0_u16.to_le_bytes());
+        central.extend_from_slice(&0_u16.to_le_bytes());
+        central.extend_from_slice(&0_u16.to_le_bytes());
+        central.extend_from_slice(&crc.to_le_bytes());
+        central.extend_from_slice(&size.to_le_bytes());
+        central.extend_from_slice(&size.to_le_bytes());
+        central.extend_from_slice(&name_len.to_le_bytes());
+        central.extend_from_slice(&0_u16.to_le_bytes());
+        central.extend_from_slice(&0_u16.to_le_bytes());
+        central.extend_from_slice(&0_u16.to_le_bytes());
+        central.extend_from_slice(&0_u16.to_le_bytes());
+        central.extend_from_slice(&0_u32.to_le_bytes());
+        central.extend_from_slice(&offset.to_le_bytes());
+        central.extend_from_slice(name.as_bytes());
+    }
+    let central_offset = u32::try_from(local.len()).expect("central offset");
+    let central_size = u32::try_from(central.len()).expect("central size");
+    let count = u16::try_from(entries.len()).expect("count");
+    let mut out = local;
+    out.extend_from_slice(&central);
+    out.extend_from_slice(&0x0605_4b50_u32.to_le_bytes());
+    out.extend_from_slice(&0_u16.to_le_bytes());
+    out.extend_from_slice(&0_u16.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&central_size.to_le_bytes());
+    out.extend_from_slice(&central_offset.to_le_bytes());
+    out.extend_from_slice(&0_u16.to_le_bytes());
+    out
+}
+
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = !0_u32;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
 }

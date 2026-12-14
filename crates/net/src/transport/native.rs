@@ -4,7 +4,6 @@ use std::fmt;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
-use std::str::FromStr;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
@@ -12,7 +11,6 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Empty, Full};
-use hyper::header::HeaderValue;
 use hyper_tls::HttpsConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::Connect;
@@ -20,15 +18,16 @@ use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::connect::dns::{GaiResolver, Name};
 use hyper_util::client::legacy::connect::proxy::{SocksV4, SocksV5, Tunnel};
 use hyper_util::rt::{TokioExecutor, TokioTimer};
-use percent_encoding::percent_decode_str;
 use tower_service::Service;
 use url::Url;
 
 use super::{HopBudget, Transport, WireBody, WireRequest, WireResponse};
 use crate::AddressSpace;
+use crate::config::{Proxy, ProxyRules, SocksProxy, SocksVersion, Target, TrustedCa};
 use crate::error::{NetError, TimeoutKind, TransportError};
-use crate::protocol::{HeaderMap, basic_authorization};
-use crate::resolve::{HostMap, ResolveFailure, Target};
+use crate::fetch::{classify_ip, unwrap_embedded_ipv4};
+use crate::protocol::HeaderMap;
+use crate::resolve::{HostMap, ResolveFailure};
 
 const MAX_DIAL_GATES: usize = 4096;
 
@@ -67,71 +66,12 @@ impl<V> BoundedHostMap<V> {
     }
 }
 
-fn unwrap_embedded_ipv4(ip: IpAddr) -> IpAddr {
-    let IpAddr::V6(v6) = ip else {
-        return ip;
-    };
-    if let Some(v4) = v6.to_ipv4_mapped() {
-        return IpAddr::V4(v4);
-    }
-    let s = v6.segments();
-    // https://www.rfc-editor.org/rfc/rfc6052#section-2.1
-    if s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0 {
-        return IpAddr::V4(Ipv4Addr::from((u32::from(s[6]) << 16) | u32::from(s[7])));
-    }
-    // https://www.rfc-editor.org/rfc/rfc3056#section-2
-    if s[0] == 0x2002 {
-        return IpAddr::V4(Ipv4Addr::from((u32::from(s[1]) << 16) | u32::from(s[2])));
-    }
-    // https://www.rfc-editor.org/rfc/rfc4380#section-4
-    if s[0] == 0x2001 && s[1] == 0x0000 {
-        let inverted = ((u32::from(s[6]) << 16) | u32::from(s[7])) ^ 0xffff_ffff;
-        return IpAddr::V4(Ipv4Addr::from(inverted));
-    }
-    IpAddr::V6(v6)
-}
-
 // https://url.spec.whatwg.org/#host-parsing
-fn literal_host(url: &Url) -> Option<IpAddr> {
+pub(crate) fn literal_host(url: &Url) -> Option<IpAddr> {
     match url.host()? {
         url::Host::Ipv4(v4) => Some(IpAddr::V4(v4)),
         url::Host::Ipv6(v6) => Some(IpAddr::V6(v6)),
         url::Host::Domain(_) => None,
-    }
-}
-
-// https://wicg.github.io/private-network-access/#ip-address-space
-pub(crate) fn classify_ip(ip: IpAddr) -> AddressSpace {
-    match unwrap_embedded_ipv4(ip) {
-        IpAddr::V4(v4) => {
-            let octets = v4.octets();
-            if v4.is_loopback() || octets[0] == 0 {
-                AddressSpace::Local
-            } else if v4.is_private()
-                || v4.is_link_local()
-                || (octets[0] == 100 && (octets[1] & 0xc0) == 64)
-                || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
-                || (octets[0] == 198 && (octets[1] & 0xfe) == 18)
-            {
-                AddressSpace::Private
-            } else {
-                AddressSpace::Public
-            }
-        }
-        IpAddr::V6(v6) => {
-            let s = v6.segments();
-            if v6.is_loopback() || v6.is_unspecified() {
-                AddressSpace::Local
-            } else if (s[0] & 0xfe00) == 0xfc00
-                || (s[0] & 0xffc0) == 0xfe80
-                || (s[0] == 0x2001 && s[1] == 0x0db8)
-                || (s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001)
-            {
-                AddressSpace::Private
-            } else {
-                AddressSpace::Public
-            }
-        }
     }
 }
 
@@ -149,13 +89,39 @@ pub(crate) fn is_cloud_metadata(ip: IpAddr) -> bool {
 
 // https://wicg.github.io/private-network-access/#integration-with-fetch
 #[derive(Clone)]
-pub(crate) struct HostResolver {
+pub(crate) struct HostResolver<R = GaiResolver> {
     host_map: HostMap,
-    system: GaiResolver,
+    system: R,
     initiator: AddressSpace,
 }
 
-impl Service<Name> for HostResolver {
+impl<R> HostResolver<R> {
+    pub(crate) fn new(host_map: HostMap, system: R, initiator: AddressSpace) -> Self {
+        Self {
+            host_map,
+            system,
+            initiator,
+        }
+    }
+}
+
+// https://www.rfc-editor.org/rfc/rfc6761#section-6.3
+// https://source.chromium.org/chromium/chromium/src/+/main:net/dns/host_resolver_manager.cc — ServeLocalhost answers a localhost name with ::1 before 127.0.0.1 and never asks DNS
+fn loopback_addresses(host: &str) -> Option<Vec<SocketAddr>> {
+    if !crate::is_local_hostname(host) {
+        return None;
+    }
+    let v6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0);
+    let v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    Some(vec![v6, v4])
+}
+
+impl<R> Service<Name> for HostResolver<R>
+where
+    R: Service<Name, Error = std::io::Error> + Clone + Send + 'static,
+    R::Response: Iterator<Item = SocketAddr> + Send + 'static,
+    R::Future: Send + 'static,
+{
     type Response = std::vec::IntoIter<SocketAddr>;
     type Error = ResolveFailure;
     type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
@@ -181,6 +147,18 @@ impl Service<Name> for HostResolver {
             }
             Some(Target::Fail) => Box::pin(async move { Err(ResolveFailure::Denied) }),
             None => {
+                if let Some(addrs) = loopback_addresses(name.as_str()) {
+                    let allowed = addrs
+                        .iter()
+                        .all(|addr| initiator.permits(classify_ip(addr.ip())));
+                    return Box::pin(async move {
+                        if allowed {
+                            Ok(addrs.into_iter())
+                        } else {
+                            Err(ResolveFailure::Denied)
+                        }
+                    });
+                }
                 let mut system = self.system.clone();
                 Box::pin(async move {
                     let addrs = Service::call(&mut system, name)
@@ -205,163 +183,6 @@ impl Service<Name> for HostResolver {
 }
 
 type RequestBody = BoxBody<Bytes, Infallible>;
-
-#[derive(Clone)]
-pub struct Proxy {
-    destination: hyper::Uri,
-    auth: Option<HeaderValue>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
-#[error("proxy URI must be an http:// HTTP CONNECT authority")]
-pub struct InvalidProxy;
-
-#[derive(Debug, thiserror::Error)]
-#[error("invalid certificate authority: {0}")]
-pub struct InvalidCa(#[source] native_tls::Error);
-
-impl FromStr for Proxy {
-    type Err = InvalidProxy;
-
-    fn from_str(proxy: &str) -> Result<Self, Self::Err> {
-        let url = Url::parse(proxy).map_err(|_| InvalidProxy)?;
-        if url.scheme() != "http" {
-            return Err(InvalidProxy);
-        }
-        if url.path() != "/" || url.query().is_some() || url.fragment().is_some() {
-            return Err(InvalidProxy);
-        }
-        let host = url.host_str().ok_or(InvalidProxy)?;
-        if url.password().is_some() && url.username().is_empty() {
-            return Err(InvalidProxy);
-        }
-        let port = url.port().unwrap_or(80);
-        let destination = hyper::Uri::builder()
-            .scheme("http")
-            .authority(format!("{host}:{port}"))
-            .path_and_query("/")
-            .build()
-            .map_err(|_| InvalidProxy)?;
-        let auth = if url.username().is_empty() {
-            None
-        } else {
-            let username = percent_decode_str(url.username())
-                .decode_utf8()
-                .map_err(|_| InvalidProxy)?;
-            let password = url
-                .password()
-                .map(|password| {
-                    percent_decode_str(password)
-                        .decode_utf8()
-                        .map_err(|_| InvalidProxy)
-                })
-                .transpose()?
-                .unwrap_or_default();
-            let mut value = HeaderValue::from_str(&basic_authorization(&username, &password))
-                .map_err(|_| InvalidProxy)?;
-            value.set_sensitive(true);
-            Some(value)
-        };
-        Ok(Self { destination, auth })
-    }
-}
-
-impl fmt::Debug for Proxy {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("Proxy")
-            .field("destination", &self.destination)
-            .field("has_auth", &self.auth.is_some())
-            .finish()
-    }
-}
-
-// https://www.rfc-editor.org/rfc/rfc1928
-// https://www.openssh.com/txt/socks4.protocol
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SocksVersion {
-    V4,
-    V5,
-}
-
-#[derive(Clone, Debug)]
-pub struct SocksProxy {
-    destination: hyper::Uri,
-    version: SocksVersion,
-}
-
-impl SocksProxy {
-    // https://w3c.github.io/webdriver/#dfn-socksproxy
-    pub fn new(authority: &str, version: SocksVersion) -> Result<Self, InvalidProxy> {
-        let url = Url::parse(&format!("http://{authority}")).map_err(|_| InvalidProxy)?;
-        if url.path() != "/" || url.query().is_some() || !url.username().is_empty() {
-            return Err(InvalidProxy);
-        }
-        let host = url.host_str().ok_or(InvalidProxy)?;
-        let port = url.port().unwrap_or(SOCKS_DEFAULT_PORT);
-        let destination = hyper::Uri::builder()
-            .scheme("http")
-            .authority(format!("{host}:{port}"))
-            .path_and_query("/")
-            .build()
-            .map_err(|_| InvalidProxy)?;
-        Ok(Self {
-            destination,
-            version,
-        })
-    }
-}
-
-const SOCKS_DEFAULT_PORT: u16 = 1080;
-
-// https://w3c.github.io/webdriver/#proxy
-#[derive(Clone, Debug, Default)]
-pub struct ProxyRules {
-    pub http: Option<Proxy>,
-    pub https: Option<Proxy>,
-    pub socks: Option<SocksProxy>,
-    pub bypass: Vec<String>,
-}
-
-impl ProxyRules {
-    #[must_use]
-    pub fn all(proxy: Proxy) -> Self {
-        Self {
-            http: Some(proxy.clone()),
-            https: Some(proxy),
-            socks: None,
-            bypass: Vec::new(),
-        }
-    }
-
-    fn is_empty(&self) -> bool {
-        self.http.is_none() && self.https.is_none() && self.socks.is_none()
-    }
-
-    // https://w3c.github.io/webdriver/#dfn-noproxy
-    fn bypasses(&self, host: &str) -> bool {
-        let host = host.trim_end_matches('.').to_ascii_lowercase();
-        let host = host
-            .strip_prefix('[')
-            .and_then(|rest| rest.strip_suffix(']'))
-            .unwrap_or(&host);
-        self.bypass.iter().any(|entry| {
-            let entry = entry.trim().to_ascii_lowercase();
-            let entry = entry
-                .strip_prefix('[')
-                .and_then(|rest| rest.strip_suffix(']'))
-                .unwrap_or(&entry);
-            if entry == "*" {
-                return true;
-            }
-            let suffix = entry.strip_prefix('*').unwrap_or(entry);
-            match suffix.strip_prefix('.') {
-                Some(domain) => host == domain || host.ends_with(suffix),
-                None => host == suffix,
-            }
-        })
-    }
-}
 
 #[derive(Clone)]
 struct DefaultPort<C>(C);
@@ -457,6 +278,11 @@ pub(crate) struct HttpEngine {
     clients: PnaClients,
     proxied: ProxyRoutes,
     dial_gates: Arc<Mutex<BoundedHostMap<Arc<DialGate>>>>,
+    // https://websockets.spec.whatwg.org/#websocket-opening-handshake — ws switches through the http proxy rules and wss through https, the same mapping the fetch path uses.
+    pub(crate) proxy: ProxyRules,
+    pub(crate) host_map: HostMap,
+    // https://www.rfc-editor.org/rfc/rfc8441#section-4 — a websocket dial speaks HTTP/1.1, so it uses a connector that never negotiates h2
+    pub(crate) websocket_tls: tokio_native_tls::TlsConnector,
 }
 
 #[derive(Clone)]
@@ -572,25 +398,28 @@ impl fmt::Debug for HttpEngine {
     }
 }
 
-#[derive(Clone)]
-pub struct TrustedCa(native_tls::Certificate);
-
-impl TrustedCa {
-    pub fn from_pem(pem: &[u8]) -> Result<Self, InvalidCa> {
-        native_tls::Certificate::from_pem(pem)
-            .map(Self)
-            .map_err(InvalidCa)
-    }
-}
-
 fn tls_connector(cas: &[TrustedCa], accept_invalid_certs: bool) -> tokio_native_tls::TlsConnector {
     static DEFAULT_TLS: OnceLock<tokio_native_tls::TlsConnector> = OnceLock::new();
     if cas.is_empty() && !accept_invalid_certs {
         return DEFAULT_TLS
-            .get_or_init(|| build_tls_connector(&[], false))
+            .get_or_init(|| build_tls_connector(&[], false, &["h2", "http/1.1"]))
             .clone();
     }
-    build_tls_connector(cas, accept_invalid_certs)
+    build_tls_connector(cas, accept_invalid_certs, &["h2", "http/1.1"])
+}
+
+// https://www.rfc-editor.org/rfc/rfc8441#section-4 — the opening handshake is HTTP/1.1 here, so ALPN must not select h2
+fn websocket_tls_connector(
+    cas: &[TrustedCa],
+    accept_invalid_certs: bool,
+) -> tokio_native_tls::TlsConnector {
+    static DEFAULT_TLS: OnceLock<tokio_native_tls::TlsConnector> = OnceLock::new();
+    if cas.is_empty() && !accept_invalid_certs {
+        return DEFAULT_TLS
+            .get_or_init(|| build_tls_connector(&[], false, &["http/1.1"]))
+            .clone();
+    }
+    build_tls_connector(cas, accept_invalid_certs, &["http/1.1"])
 }
 
 #[cfg(test)]
@@ -599,12 +428,13 @@ static TLS_BUILDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsi
 fn build_tls_connector(
     cas: &[TrustedCa],
     accept_invalid_certs: bool,
+    alpns: &[&str],
 ) -> tokio_native_tls::TlsConnector {
     #[cfg(test)]
     TLS_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut tls = native_tls::TlsConnector::builder();
     for ca in cas {
-        tls.add_root_certificate(ca.0.clone());
+        tls.add_root_certificate(ca.native());
     }
     // https://w3c.github.io/webdriver/#dfn-insecure-tls-certificates
     if accept_invalid_certs {
@@ -612,7 +442,7 @@ fn build_tls_connector(
             .danger_accept_invalid_hostnames(true);
     }
     let tls = tls
-        .request_alpns(&["h2", "http/1.1"])
+        .request_alpns(alpns)
         .build()
         .expect("openssl tls connector");
     tokio_native_tls::TlsConnector::from(tls)
@@ -667,13 +497,14 @@ impl HttpEngine {
     ) -> Self {
         let system = GaiResolver::new();
         let tls = tls_connector(tls_cas, accept_invalid_certs);
+        let websocket_tls = websocket_tls_connector(tls_cas, accept_invalid_certs);
         let clients = PnaClients {
             public: pna_client(AddressSpace::Public, &host_map, &system, &tls),
             private: pna_client(AddressSpace::Private, &host_map, &system, &tls),
             local: pna_client(AddressSpace::Local, &host_map, &system, &tls),
         };
         let proxy_resolver = HostResolver {
-            host_map,
+            host_map: host_map.clone(),
             system,
             initiator: AddressSpace::Local,
         };
@@ -681,28 +512,29 @@ impl HttpEngine {
         http.enforce_http(false);
         http.set_nodelay(true);
         let tunnel = |proxy: &Proxy| {
-            let mut tunnel = Tunnel::new(proxy.destination.clone(), http.clone());
-            if let Some(auth) = &proxy.auth {
+            let mut tunnel = Tunnel::new(proxy.destination().clone(), http.clone());
+            if let Some(auth) = proxy.authorization() {
                 tunnel = tunnel.with_auth(auth.clone());
             }
             ProxiedClient::Tunnel(http_client(HttpsConnector::from((tunnel, tls.clone()))))
         };
-        let socks = |proxy: &SocksProxy| match proxy.version {
+        let socks = |proxy: &SocksProxy| match proxy.version() {
             SocksVersion::V4 => {
-                let socks = SocksV4::new(proxy.destination.clone(), http.clone());
+                let socks = SocksV4::new(proxy.destination().clone(), http.clone());
                 ProxiedClient::Socks4(http_client(HttpsConnector::from((
                     DefaultPort(socks),
                     tls.clone(),
                 ))))
             }
             SocksVersion::V5 => {
-                let socks = SocksV5::new(proxy.destination.clone(), http.clone());
+                let socks = SocksV5::new(proxy.destination().clone(), http.clone());
                 ProxiedClient::Socks5(http_client(HttpsConnector::from((
                     DefaultPort(socks),
                     tls.clone(),
                 ))))
             }
         };
+        let websocket_proxy = proxy.clone();
         let proxied = if proxy.is_empty() {
             ProxyRoutes::default()
         } else {
@@ -717,6 +549,9 @@ impl HttpEngine {
             clients,
             proxied,
             dial_gates: Arc::new(Mutex::new(BoundedHostMap::new(MAX_DIAL_GATES))),
+            proxy: websocket_proxy,
+            host_map,
+            websocket_tls,
         }
     }
 
@@ -847,6 +682,16 @@ impl Transport for HttpEngine {
             })
         })
     }
+
+    // https://websockets.spec.whatwg.org/#websocket-opening-handshake
+    fn websocket(
+        &self,
+        request: crate::websocket::WireWebSocketRequest,
+        budget: HopBudget,
+    ) -> Pin<Box<dyn Future<Output = Result<crate::websocket::WireWebSocket, NetError>> + Send + '_>>
+    {
+        Box::pin(self.websocket_inner(request, budget))
+    }
 }
 
 // https://fetch.spec.whatwg.org/#concept-http-network-fetch
@@ -935,15 +780,46 @@ fn map_client_error(error: hyper_util::client::legacy::Error, host: &str) -> Net
         }
         return NetError::Transport(TransportError::Connect(error.to_string().into()));
     }
+    if closed_before_response(&error) {
+        return NetError::Transport(TransportError::Closed(error.to_string().into()));
+    }
     NetError::Transport(TransportError::Io(std::io::Error::other(error)))
+}
+
+// https://www.rfc-editor.org/rfc/rfc9112.html#section-9.3.1
+// https://source.chromium.org/chromium/chromium/src/+/main:net/http/http_network_transaction.cc — ShouldResendRequest retries on a reset, closed, aborted or empty connection.
+fn closed_before_response(error: &hyper_util::client::legacy::Error) -> bool {
+    let mut source = std::error::Error::source(error);
+    while let Some(cause) = source {
+        if let Some(hyper) = cause.downcast_ref::<hyper::Error>()
+            && (hyper.is_incomplete_message() || hyper.is_canceled())
+        {
+            return true;
+        }
+        if let Some(io) = cause.downcast_ref::<std::io::Error>()
+            && matches!(
+                io.kind(),
+                std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::UnexpectedEof
+            )
+        {
+            return true;
+        }
+        source = cause.source();
+    }
+    false
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        AddressSpace, GaiResolver, HostResolver, Name, Service, classify_ip, is_cloud_metadata,
+        AddressSpace, Context, GaiResolver, HostResolver, HttpConnector, Name, Poll, Service,
+        classify_ip, is_cloud_metadata,
     };
-    use crate::resolve::{HostMap, ResolveRule};
+    use crate::config::ResolveRule;
+    use crate::resolve::HostMap;
     #[test]
     fn no_proxy_entries_match_hosts_and_domains() {
         let rules = super::ProxyRules {
@@ -967,7 +843,7 @@ mod tests {
     #[test]
     fn socks_destinations_default_to_port_1080() {
         let proxy = super::SocksProxy::new("127.0.0.1", super::SocksVersion::V5).expect("socks");
-        assert_eq!(proxy.destination.port_u16(), Some(1080));
+        assert_eq!(proxy.destination().port_u16(), Some(1080));
         assert!(super::SocksProxy::new("user@host:1", super::SocksVersion::V5).is_err());
     }
 
@@ -981,7 +857,7 @@ mod tests {
         assert_eq!(super::with_default_port(explicit).port_u16(), Some(8443));
     }
 
-    use std::net::IpAddr;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use std::str::FromStr;
 
     #[test]
@@ -1052,6 +928,117 @@ mod tests {
         assert!(resolves_ok(AddressSpace::Local, "intranet.test", "127.0.0.1").await);
         assert!(resolves_ok(AddressSpace::Local, "public.test", "93.184.216.34").await);
         assert!(!resolves_ok(AddressSpace::Local, "metadata.test", "169.254.169.254").await);
+    }
+
+    #[derive(Clone)]
+    struct ScriptedResolver {
+        asked: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        addresses: std::sync::Arc<Vec<std::net::SocketAddr>>,
+    }
+
+    impl ScriptedResolver {
+        fn new(addresses: Vec<std::net::SocketAddr>) -> Self {
+            Self {
+                asked: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                addresses: std::sync::Arc::new(addresses),
+            }
+        }
+
+        fn asked(&self) -> Vec<String> {
+            self.asked.lock().expect("resolver log").clone()
+        }
+    }
+
+    impl Service<Name> for ScriptedResolver {
+        type Response = std::vec::IntoIter<std::net::SocketAddr>;
+        type Error = std::io::Error;
+        type Future = std::future::Ready<Result<Self::Response, Self::Error>>;
+
+        fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, name: Name) -> Self::Future {
+            self.asked
+                .lock()
+                .expect("resolver log")
+                .push(name.as_str().to_owned());
+            let addresses = (*self.addresses).clone();
+            std::future::ready(Ok(addresses.into_iter()))
+        }
+    }
+
+    // https://www.rfc-editor.org/rfc/rfc6761#section-6.3
+    #[tokio::test]
+    async fn a_localhost_name_resolves_to_loopback_without_asking_dns() {
+        let scripted = ScriptedResolver::new(vec![std::net::SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
+            0,
+        )]);
+        let mut resolver =
+            HostResolver::new(HostMap::default(), scripted.clone(), AddressSpace::Local);
+        for host in ["localhost", "LOCALHOST.", "app.localhost", "APP.LOCALHOST."] {
+            let addrs: Vec<std::net::SocketAddr> =
+                Service::call(&mut resolver, Name::from_str(host).expect("name"))
+                    .await
+                    .expect("loopback")
+                    .collect();
+            assert_eq!(
+                addrs,
+                vec![
+                    std::net::SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0),
+                    std::net::SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+                ],
+                "{host} is loopback"
+            );
+        }
+        assert!(
+            scripted.asked().is_empty(),
+            "a localhost name never reaches the system resolver: {:?}",
+            scripted.asked()
+        );
+
+        for host in ["notlocalhost", "localhost.evil.test", "localhost.example"] {
+            let _addrs: Vec<std::net::SocketAddr> =
+                Service::call(&mut resolver, Name::from_str(host).expect("name"))
+                    .await
+                    .expect("system")
+                    .collect();
+        }
+        assert_eq!(
+            scripted.asked(),
+            vec![
+                "notlocalhost".to_owned(),
+                "localhost.evil.test".to_owned(),
+                "localhost.example".to_owned(),
+            ],
+            "only localhost and *.localhost skip DNS"
+        );
+    }
+
+    // https://www.rfc-editor.org/rfc/rfc8305#section-3
+    #[tokio::test]
+    async fn a_connector_tries_the_next_address_after_the_first_refuses() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+        let port = listener.local_addr().expect("listener address").port();
+        let accepted = std::thread::spawn(move || listener.accept().map(|_| ()));
+        let scripted = ScriptedResolver::new(vec![
+            std::net::SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0),
+            std::net::SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        ]);
+        let resolver = HostResolver::new(HostMap::default(), scripted, AddressSpace::Local);
+        let mut connector = HttpConnector::new_with_resolver(resolver);
+        let uri: hyper::Uri = format!("http://dial.test:{port}/")
+            .parse()
+            .expect("dial URI");
+        let stream = Service::call(&mut connector, uri)
+            .await
+            .expect("the IPv4 address answers after IPv6 refuses");
+        drop(stream);
+        accepted
+            .join()
+            .expect("accept thread")
+            .expect("an address was reached");
     }
 
     #[test]

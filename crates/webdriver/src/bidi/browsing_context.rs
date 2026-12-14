@@ -246,7 +246,7 @@ pub(crate) async fn navigate(state: &Arc<BidiState>, params: &Value) -> BidiResu
             .navigations
             .lock()
             .await
-            .request(tab.id(), frame, resolved.as_str());
+            .request(tab.id(), frame, resolved.as_str(), wait == "none");
     let events = tab.subscribe().ok();
 
     let begun = async {
@@ -330,8 +330,13 @@ async fn wait_unless_aborted(
     events: Option<tokio::sync::mpsc::Receiver<TabEvent>>,
     mut ended: tokio::sync::oneshot::Receiver<NavigationEnd>,
 ) -> Result<Option<String>, BidiError> {
+    // https://w3c.github.io/webdriver-bidi/#await-a-navigation — `wait: none` waits for "committed", and a failed navigation ends the wait with an error.
     if wait == "none" {
-        return Ok(None);
+        return navigation_end(
+            ended
+                .await
+                .map_err(|_| BidiError::unknown_error("the navigation ended without a status"))?,
+        );
     }
     if let Ok(end) = ended.try_recv() {
         return navigation_end(end);
@@ -345,7 +350,7 @@ async fn wait_unless_aborted(
 
 fn navigation_end(end: NavigationEnd) -> Result<Option<String>, BidiError> {
     match end {
-        NavigationEnd::Aborted { url } => Ok(Some(url)),
+        NavigationEnd::Aborted { url } | NavigationEnd::Committed { url } => Ok(Some(url)),
         NavigationEnd::Failed => Err(BidiError::unknown_error("navigation failed")),
     }
 }
@@ -403,11 +408,12 @@ pub(crate) async fn reload(state: &Arc<BidiState>, params: &Value) -> BidiResult
         .document_url(frame)
         .await
         .map_err(|err| BidiError::unknown_error(err.to_string()))?;
-    let (nav_id, ended) = state
-        .navigations
-        .lock()
-        .await
-        .request(tab.id(), frame, &url);
+    let (nav_id, ended) =
+        state
+            .navigations
+            .lock()
+            .await
+            .request(tab.id(), frame, &url, wait == "none");
     let events = tab.subscribe().ok();
     let begun = async {
         if frame == FrameId::MAIN {
@@ -1185,7 +1191,9 @@ mod tests {
             id: FrameId::new(id),
             parent: parent.map(FrameId::new),
             url: url.to_owned(),
+            document_id: String::new(),
             name: None,
+            content_scripts: Vec::new(),
         }
     }
 

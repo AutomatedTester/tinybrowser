@@ -56,9 +56,10 @@ jobs:
           fi
           cli_version="$(node -p "require('./packages/cli/package.json').version")"
           wasm_version="$(node -p "require('./packages/wasm/package.json').version")"
+          sdk_version="$(node -p "require('./packages/sdk/package.json').version")"
           executor_wasm="$(node -p "require('./apps/executor/package.json').dependencies['@tinybrowser/wasm'] || ''")"
-          if [[ "$cli_version" != "$workspace_version" || "$wasm_version" != "$workspace_version" || "$executor_wasm" != "^$workspace_version" ]]; then
-            echo "::error::version mismatch: Cargo.toml $workspace_version, packages/cli $cli_version, packages/wasm $wasm_version, apps/executor @tinybrowser/wasm=$executor_wasm"
+          if [[ "$cli_version" != "$workspace_version" || "$wasm_version" != "$workspace_version" || "$sdk_version" != "$workspace_version" || "$executor_wasm" != "^$workspace_version" ]]; then
+            echo "::error::version mismatch: Cargo.toml $workspace_version, packages/cli $cli_version, packages/wasm $wasm_version, packages/sdk $sdk_version, apps/executor @tinybrowser/wasm=$executor_wasm"
             exit 1
           fi
           tag="${GITHUB_REF_NAME}"
@@ -153,8 +154,11 @@ jobs:
       - uses: actions/checkout@v7
       - name: System libraries
         if: ${{ matrix.apt != '' }}
-        run: >
-          sudo apt-get update -qq &&
+        run: |
+          set -euo pipefail
+          mapfile -t microsoft < <(grep -rl packages.microsoft.com /etc/apt/sources.list.d/ || true)
+          if [ "${#microsoft[@]}" -gt 0 ]; then sudo rm -f "${microsoft[@]}"; fi
+          sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends ${{ matrix.apt }}
       - name: Toolchain
         run: |
@@ -226,7 +230,7 @@ jobs:
           ls -lh "$binary"
           case "${{ matrix.target }}" in
             x86_64-unknown-linux-musl)
-              file "$binary" | grep -qE "static(-pie)? linked"
+              grep -qE "static(-pie)? linked" <<<"$(file "$binary")"
               ;;
             aarch64-linux-android)
               file "$binary"
@@ -259,6 +263,8 @@ jobs:
     needs: [verify, build]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      TINYBROWSER_REQUIRE_WASM_DIST: "1"
     steps:
       - uses: actions/checkout@v7
       - name: Download the release artifacts
@@ -326,6 +332,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
+          cache: npm
+          cache-dependency-path: tools/playwright/package-lock.json
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
@@ -337,6 +345,9 @@ jobs:
           restore-keys: bun-${{ runner.os }}-
       - name: Install the wasm toolchain
         run: bun install --frozen-lockfile
+      - name: Install the Playwright bridge
+        working-directory: tools/playwright
+        run: npm ci --no-audit --no-fund
       - name: Verify the pinned wasm optimizer
         working-directory: packages/wasm
         run: |
@@ -364,18 +375,25 @@ jobs:
       - name: Check @tinybrowser/wasm
         working-directory: packages/wasm
         run: bun run check
-      - name: Node live Playwright tests
-        working-directory: packages/wasm
-        run: bun run test:node
+      - name: Check @tinybrowser/sdk
+        working-directory: packages/sdk
+        run: bun run check
+      - name: Build @tinybrowser/sdk
+        working-directory: packages/sdk
+        run: bun run build
+      - name: SDK live tests
+        working-directory: packages/sdk
+        run: bun run test:live
+      - name: Executor tests
+        working-directory: apps/executor
+        run: bun run test
       - name: Verify the build output
         working-directory: packages/wasm
         run: |
           set -euo pipefail
           for file in \
             dist/index.js dist/index.d.ts \
-            dist/node.js dist/node.d.ts \
-            dist/workers.js dist/workers.d.ts \
-            dist/playwright.js dist/playwright.d.ts \
+            dist/promise/index.js dist/promise/index.d.ts \
             dist/wasm/tinybrowser.js \
             dist/wasm/tinybrowser.core.wasm \
             dist/wasm/tinybrowser.core2.wasm \
@@ -393,7 +411,28 @@ jobs:
           node packages/cli/scripts/pack-cli.mjs \
             --binaries-dir cli-binaries --out-dir npm-artifacts
           ( cd packages/wasm && npm pack --dry-run && npm pack --pack-destination "$GITHUB_WORKSPACE/npm-artifacts" )
+          ( cd packages/sdk && npm pack --dry-run && npm pack --pack-destination "$GITHUB_WORKSPACE/npm-artifacts" )
           ls -lh npm-artifacts
+      - name: Check the npm package shape
+        run: |
+          set -euo pipefail
+          wasm_tarball=(npm-artifacts/tinybrowser-wasm-*.tgz)
+          meta_tarball=(npm-artifacts/tinybrowser-0*.tgz)
+          sdk_tarball=(npm-artifacts/tinybrowser-sdk-*.tgz)
+          node_modules/.bin/attw "${wasm_tarball[0]}" --profile esm-only \
+            --exclude-entrypoints ./component.wasm
+          node_modules/.bin/attw "${meta_tarball[0]}" --profile esm-only
+          node_modules/.bin/attw "${sdk_tarball[0]}" --profile esm-only
+          node_modules/.bin/publint "${wasm_tarball[0]}"
+          node_modules/.bin/publint "${meta_tarball[0]}"
+          node_modules/.bin/publint "${sdk_tarball[0]}"
+          sdk_contents="$(tar -tzf "${sdk_tarball[0]}")"
+          for file in package/LICENSE package/NOTICE package/CREDITS.md package/dist/index.js package/dist/promise/index.js; do
+            if ! grep -qx "$file" <<<"$sdk_contents"; then
+              echo "::error::${sdk_tarball[0]} is missing $file"
+              exit 1
+            fi
+          done
       - name: Verify the platform and meta tarballs
         env:
           VERSION: ${{ needs.verify.outputs.version }}
@@ -510,8 +549,6 @@ jobs:
           tar -tzf "$tarball" > pack-contents.txt
           for file in \
             package/dist/index.js \
-            package/dist/playwright.js \
-            package/dist/playwright.d.ts \
             package/dist/wasm/tinybrowser.js \
             package/dist/wasm/tinybrowser.core.wasm \
             package/dist/wasm/tinybrowser.core2.wasm \
@@ -733,6 +770,7 @@ jobs:
           publish_tarball "npm-artifacts/tinybrowser-cli-win32-x64-${VERSION}.tgz"
           publish_tarball "npm-artifacts/tinybrowser-cli-android-arm64-${VERSION}.tgz"
           publish_tarball "npm-artifacts/tinybrowser-wasm-${VERSION}.tgz"
+          publish_tarball "npm-artifacts/tinybrowser-sdk-${VERSION}.tgz"
 
           # A fresh publish can be visible on one registry endpoint before
           # `npm view` resolves it everywhere, so wait for all four platform

@@ -1,6 +1,7 @@
 // https://fetch.spec.whatwg.org/
 
 mod client;
+mod config;
 pub mod cors;
 pub mod csp;
 mod error;
@@ -13,6 +14,7 @@ pub mod referrer;
 #[cfg(feature = "native")]
 mod resolve;
 mod transport;
+pub mod websocket;
 mod wildcard;
 pub mod wire_bytes;
 
@@ -22,7 +24,11 @@ pub use client::{
     redirect_to_bodyless_get,
 };
 #[cfg(feature = "native")]
-pub use client::{NativeOptions, ProxyConfig, native_transport};
+pub use client::{NativeOptions, native_transport};
+pub use config::{
+    InvalidCa, InvalidProxy, InvalidResolveRule, Proxy, ProxyConfig, ProxyRules, ResolveRule,
+    SocksProxy, SocksVersion, TrustedCa,
+};
 pub use cookies::{
     Cookie, CookieDomain, CookieFilter, CookieJar, CookieKey, CookieOp, CookieState, DirectCookie,
     InitiatorKind, MethodSafety, RedirectContext, RetrievalKind, SameSite, SameSiteCookiePolicy,
@@ -33,13 +39,14 @@ pub use csp::{CspHeaders, RedirectGate, RequestCheck, integrity_verifies};
 pub use error::{NetError, TimeoutKind, TransportError};
 pub use fetch::{
     AddressSpace, BodyDelivery, CorsMode, CorsRequest, Destination, DialFailure, DialKind,
-    DialOutcome, DialRequest, FrameId, MAX_RESPONSE_BODY_BYTES, Navigation, ReferrerRequest,
-    RequestCache, RequestPolicy, RequestTimeout, ResponseBody, SandboxFlag, SandboxFlags,
-    SerializedOrigin, StreamId, cross_origin_credentials,
+    DialOutcome, DialRequest, FrameId, HeaderModification, HeaderModificationOperation,
+    MAX_RESPONSE_BODY_BYTES, Navigation, ReferrerRequest, RequestCache, RequestInitiator,
+    RequestPolicy, RequestTimeout, ResponseBody, SandboxFlag, SandboxFlags, SerializedOrigin,
+    StreamId, classify_ip, cross_origin_credentials,
 };
 pub use identity::{
-    Brand, ClientHints, Identity, IdentitySpec, InvalidIdentity, LanguageTag, UserAgent,
-    ValidIdentity,
+    Brand, CHROME_FULL_VERSION, ClientHints, Identity, IdentitySpec, InvalidIdentity, LanguageTag,
+    UserAgent, ValidIdentity,
 };
 pub use protocol::{
     HeaderError, HeaderMap, InvalidMethod, Method, basic_authorization, combined_header,
@@ -47,23 +54,35 @@ pub use protocol::{
     isomorphic_encode, split_header_value,
 };
 pub use referrer::{Referrer, ReferrerClient, ReferrerPolicy, determine_referrer};
-#[cfg(feature = "native")]
-pub use resolve::{InvalidResolveRule, ResolveRule};
-#[cfg(feature = "native")]
-pub use transport::native::{
-    InvalidCa, InvalidProxy, Proxy, ProxyRules, SocksProxy, SocksVersion, TrustedCa,
-};
+
 pub use transport::{HopBudget, Transport, WireBody, WireRequest, WireResponse, buffered_body};
+pub use websocket::{
+    WebSocketRequest, WireWebSocket, WireWebSocketPayload, WireWebSocketReceived,
+    WireWebSocketRequest,
+};
 pub use wildcard::wildcard_matches;
+
+pub use web_origin::{
+    EXTENSION_SCHEME, from_url as origin_from_url, parse as parse_origin,
+    serialize as serialize_origin,
+};
 
 #[must_use]
 pub fn origin_url(origin: &url::Origin) -> Option<url::Url> {
     let url::Origin::Tuple(..) = origin else {
         return None;
     };
-    Some(
-        url::Url::parse(&origin.ascii_serialization()).expect("a tuple origin serializes as a URL"),
-    )
+    Some(url::Url::parse(&serialize_origin(origin)).expect("a tuple origin serializes as a URL"))
+}
+
+// https://www.rfc-editor.org/rfc/rfc6761#section-6.3
+#[must_use]
+pub fn is_local_hostname(host: &str) -> bool {
+    let host = host.strip_suffix('.').unwrap_or(host);
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .rsplit_once('.')
+            .is_some_and(|(_, label)| label.eq_ignore_ascii_case("localhost"))
 }
 
 #[must_use]

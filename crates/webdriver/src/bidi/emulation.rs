@@ -115,6 +115,8 @@ fn user_context_error(error: browser::BrowserError, user_context: &UserContextId
         | browser::BrowserError::TabIdExhausted
         | browser::BrowserError::TooManyTabs
         | browser::BrowserError::InvalidTimeZone
+        | browser::BrowserError::OffscreenExists
+        | browser::BrowserError::ServiceWorker(_)
         | browser::BrowserError::Stopped => BidiError::unknown_error(error.to_string()),
     }
 }
@@ -192,6 +194,7 @@ pub(crate) async fn store_configuration(
             configuration
                 .store(&state.browser, Target::Global)
                 .map_err(|error| BidiError::unknown_error(error.to_string()))?;
+            record_global_configuration(state, &configuration).await;
             affected = all_tabs(state);
         }
     }
@@ -202,8 +205,28 @@ pub(crate) async fn store_configuration(
     first_failure(results)
 }
 
+// https://w3c.github.io/webdriver-bidi/#webdriver-configuration-global — each connection owns its session, so a global value is cleared by the session that stored it
+async fn record_global_configuration(state: &Arc<BidiState>, configuration: &Configuration) {
+    let Some(sid) = state.session_id().await else {
+        return;
+    };
+    let mut guard = state.sessions.lock().await;
+    let Some(session) = guard.open.get_mut(&sid) else {
+        return;
+    };
+    match configuration {
+        Configuration::Locale(_) => session.global_overrides.locale = true,
+        Configuration::Emulation(update) => {
+            session
+                .global_emulation
+                .retain(|stored| std::mem::discriminant(stored) != std::mem::discriminant(update));
+            session.global_emulation.push(update.clone());
+        }
+    }
+}
+
 async fn record_emulated_user_contexts(state: &Arc<BidiState>, user_contexts: &[UserContextId]) {
-    let Some(sid) = state.session_id.lock().await.clone() else {
+    let Some(sid) = state.session_id().await else {
         return;
     };
     let mut guard = state.sessions.lock().await;
@@ -215,13 +238,34 @@ async fn record_emulated_user_contexts(state: &Arc<BidiState>, user_contexts: &[
 }
 
 async fn record_emulated_tabs(state: &Arc<BidiState>, tabs: &[TabHandle]) {
-    let Some(sid) = state.session_id.lock().await.clone() else {
+    let Some(sid) = state.session_id().await else {
         return;
     };
     let mut guard = state.sessions.lock().await;
     if let Some(session) = guard.open.get_mut(&sid) {
         session.emulated_tabs.extend(tabs.iter().map(TabHandle::id));
     }
+}
+
+// https://w3c.github.io/webdriver-bidi/#webdriver-configuration-global — each connection owns its session, so a global value is cleared by the session that stored it
+async fn record_global_user_agent(state: &Arc<BidiState>) {
+    let Some(sid) = state.session_id().await else {
+        return;
+    };
+    let mut guard = state.sessions.lock().await;
+    if let Some(session) = guard.open.get_mut(&sid) {
+        session.global_overrides.user_agent = true;
+    }
+}
+
+// https://w3c.github.io/webdriver-bidi/#command-emulation-setUserAgentOverride
+fn emulated_identity_from(
+    base: &ValidIdentity,
+    user_agent: &UserAgent,
+) -> Result<ValidIdentity, BidiError> {
+    let mut identity = base.as_identity().clone();
+    identity.user_agent = user_agent.clone();
+    ValidIdentity::try_from(identity).map_err(|err| BidiError::invalid_argument(err.to_string()))
 }
 
 // https://w3c.github.io/webdriver-bidi/#command-emulation-setUserAgentOverride
@@ -233,9 +277,7 @@ fn emulated_identity(
     let base = browser
         .user_context_identity(user_context)
         .map_err(|error| user_context_error(error, user_context))?;
-    let mut identity = base.as_identity().clone();
-    identity.user_agent = user_agent.clone();
-    ValidIdentity::try_from(identity).map_err(|err| BidiError::invalid_argument(err.to_string()))
+    emulated_identity_from(&base, user_agent)
 }
 
 // https://w3c.github.io/webdriver-bidi/#command-emulation-setUserAgentOverride
@@ -252,10 +294,10 @@ pub(crate) async fn set_user_agent_override(state: &Arc<BidiState>, params: &Val
             ));
         }
     };
-    match resolve_targets(state, map).await? {
-        Targets::Contexts(tabs) => {
+    match resolve_configuration_targets(state, map).await? {
+        Some(Targets::Contexts(tabs)) => {
             let mut overrides = Vec::with_capacity(tabs.len());
-            for tab in tabs {
+            for tab in &tabs {
                 let identity = user_agent
                     .as_ref()
                     .map(|user_agent| {
@@ -269,8 +311,9 @@ pub(crate) async fn set_user_agent_override(state: &Arc<BidiState>, params: &Val
                     .set_identity(identity.map_or(Override::Clear, Override::Set))
                     .await;
             }
+            record_emulated_tabs(state, &tabs).await;
         }
-        Targets::UserContexts(user_contexts) => {
+        Some(Targets::UserContexts(user_contexts)) => {
             record_emulated_user_contexts(state, &user_contexts).await;
             let mut overrides = Vec::with_capacity(user_contexts.len());
             for user_context in user_contexts {
@@ -293,6 +336,22 @@ pub(crate) async fn set_user_agent_override(state: &Arc<BidiState>, params: &Val
                 }
             }
         }
+        None => {
+            let identity = user_agent
+                .as_ref()
+                .map(|user_agent| emulated_identity_from(state.browser.identity(), user_agent))
+                .transpose()?;
+            state
+                .browser
+                .set_global_identity_override(identity.map_or(Override::Clear, Override::Set))
+                .map_err(|error| BidiError::unknown_error(error.to_string()))?;
+            record_global_user_agent(state).await;
+            let mut results = Vec::new();
+            for tab in all_tabs(state) {
+                results.push(tab.sync_identity().await);
+            }
+            return first_failure(results);
+        }
     }
     Ok(json!({}))
 }
@@ -314,6 +373,38 @@ pub(crate) async fn set_scripting_enabled(state: &Arc<BidiState>, params: &Value
         state,
         Some(targets),
         Configuration::Emulation(EmulationUpdate::ScriptingDisabled(disabled)),
+    )
+    .await
+}
+
+// https://w3c.github.io/webdriver-bidi/#command-emulation-setNetworkConditions
+fn parse_network_conditions(
+    map: &serde_json::Map<String, Value>,
+) -> Result<Option<bool>, BidiError> {
+    match map.get("networkConditions") {
+        None => Err(BidiError::invalid_argument("networkConditions is required")),
+        Some(Value::Null) => Ok(None),
+        Some(conditions) => {
+            let obj = require_object(conditions, "networkConditions")?;
+            match obj.get("type").and_then(Value::as_str) {
+                Some("offline") => Ok(Some(true)),
+                _ => Err(BidiError::invalid_argument(
+                    "networkConditions.type must be 'offline'",
+                )),
+            }
+        }
+    }
+}
+
+// https://w3c.github.io/webdriver-bidi/#command-emulation-setNetworkConditions
+pub(crate) async fn set_network_conditions(state: &Arc<BidiState>, params: &Value) -> BidiResult {
+    let map = require_object(params, "params")?;
+    let offline = parse_network_conditions(map)?;
+    let targets = resolve_configuration_targets(state, map).await?;
+    store_configuration(
+        state,
+        targets,
+        Configuration::Emulation(EmulationUpdate::Offline(offline)),
     )
     .await
 }
@@ -533,7 +624,7 @@ pub(crate) async fn set_permission(state: &Arc<BidiState>, params: &Value) -> Bi
             return Err(BidiError::no_such_user_context(raw));
         }
     }
-    let sid = state.session_id.lock().await.clone();
+    let sid = state.session_id().await;
     if let Some(sid) = sid {
         let mut guard = state.sessions.lock().await;
         if let Some(session) = guard.open.get_mut(&sid) {
@@ -705,9 +796,9 @@ mod tests {
     use std::pin::Pin;
 
     use browser::{
-        AgentOptions, Browser, BrowserOptions, IdentitySpec, MediaKeyword, NativeOptions, Profile,
-        ProfilePersistence, RendererCallPolicy, RendererCarrier, RendererLink, TransportConfig,
-        UserContextOptions,
+        AgentOptions, Browser, BrowserConfig, BrowserOptions, IdentitySpec, MediaKeyword,
+        NativeOptions, Profile, ProfilePersistence, RendererCallPolicy, RendererCarrier,
+        RendererLink, TransportConfig, UserContextOptions,
     };
     use tokio::sync::watch;
 
@@ -745,12 +836,17 @@ mod tests {
     #[tokio::test]
     async fn a_user_agent_override_keeps_the_user_context_identity() {
         let browser = Browser::new(BrowserOptions {
-            profile: Profile::default(),
+            config: BrowserConfig {
+                profile: Profile::default(),
+                network: AgentOptions::default(),
+                renderer_call_policy: RendererCallPolicy::default(),
+                ..BrowserConfig::default()
+            },
             persistence: ProfilePersistence::Memory,
-            network: AgentOptions::default(),
             transport: TransportConfig::Native(NativeOptions::default()),
             carrier: Arc::new(NoRenderer),
-            renderer_call_policy: RendererCallPolicy::default(),
+            permission_request: None,
+            extension_test: false,
         })
         .expect("test browser");
         let handle = browser.handle();
@@ -795,12 +891,17 @@ mod tests {
     #[tokio::test]
     async fn a_user_agent_override_for_an_unknown_user_context_fails() {
         let browser = Browser::new(BrowserOptions {
-            profile: Profile::default(),
+            config: BrowserConfig {
+                profile: Profile::default(),
+                network: AgentOptions::default(),
+                renderer_call_policy: RendererCallPolicy::default(),
+                ..BrowserConfig::default()
+            },
             persistence: ProfilePersistence::Memory,
-            network: AgentOptions::default(),
             transport: TransportConfig::Native(NativeOptions::default()),
             carrier: Arc::new(NoRenderer),
-            renderer_call_policy: RendererCallPolicy::default(),
+            permission_request: None,
+            extension_test: false,
         })
         .expect("test browser");
         let handle = browser.handle();
@@ -835,6 +936,35 @@ mod tests {
         );
         assert!(parse_media_feature(MediaFeature::Hover, &json!(1)).is_err());
         assert!(parse_media_feature(MediaFeature::Grid, &json!(2)).is_err());
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-emulation-setNetworkConditions
+    #[test]
+    fn network_conditions_only_accept_the_offline_type() {
+        let map = |value: Option<Value>| {
+            let mut map = serde_json::Map::new();
+            if let Some(value) = value {
+                map.insert("networkConditions".to_owned(), value);
+            }
+            map
+        };
+        assert_eq!(
+            parse_network_conditions(&map(Some(json!({ "type": "offline" })))).expect("offline"),
+            Some(true)
+        );
+        assert_eq!(
+            parse_network_conditions(&map(Some(Value::Null))).expect("clear"),
+            None
+        );
+        assert!(
+            parse_network_conditions(&map(None)).is_err(),
+            "networkConditions is required"
+        );
+        assert!(
+            parse_network_conditions(&map(Some(json!({ "type": "slow" })))).is_err(),
+            "only the offline type is defined"
+        );
+        assert!(parse_network_conditions(&map(Some(json!({})))).is_err());
     }
 
     // https://w3c.github.io/webdriver-bidi/#command-emulation-setTouchOverride

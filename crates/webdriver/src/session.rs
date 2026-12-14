@@ -14,7 +14,7 @@ use browser::{
 use serde_json::{Map, Value, json};
 
 use crate::actions::InputStates;
-use crate::core::{Endpoint, Uploads};
+use crate::core::{Endpoint, ExtensionSources, Uploads};
 
 pub(crate) const DEFAULT_SCRIPT_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const DEFAULT_PAGE_LOAD_TIMEOUT: Duration = Duration::from_secs(300);
@@ -89,12 +89,44 @@ impl Default for MatchedCapabilities {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CapabilityFlavor {
+    WebDriver,
+    Bidi,
+}
+
+// https://w3c.github.io/webdriver-bidi/#type-session-UserPromptHandler
+#[must_use]
+pub(crate) fn bidi_prompt_handler(behavior: PromptBehaviorMap) -> Value {
+    let mut map = Map::new();
+    for (name, handler) in [
+        ("alert", behavior.alert),
+        ("beforeUnload", behavior.before_unload),
+        ("confirm", behavior.confirm),
+        ("file", behavior.file),
+        ("prompt", behavior.prompt),
+        ("default", behavior.default.or(behavior.fallback_default)),
+    ] {
+        if let Some(handler) = handler {
+            map.insert(name.to_owned(), json!(handler.as_bidi_str()));
+        }
+    }
+    Value::Object(map)
+}
+
 impl MatchedCapabilities {
-    pub(crate) fn to_json(&self, session_id: &str, endpoint: &dyn Endpoint) -> Value {
+    pub(crate) fn to_json(
+        &self,
+        session_id: &str,
+        endpoint: &dyn Endpoint,
+        user_agent: &str,
+        flavor: CapabilityFlavor,
+    ) -> Value {
         let mut map = Map::new();
         map.insert("browserName".into(), json!("tinybrowser"));
         map.insert("browserVersion".into(), json!(env!("CARGO_PKG_VERSION")));
         map.insert("platformName".into(), json!(platform_name()));
+        map.insert("userAgent".into(), json!(user_agent));
         map.insert(
             "acceptInsecureCerts".into(),
             json!(self.accept_insecure_certs),
@@ -103,7 +135,9 @@ impl MatchedCapabilities {
             "pageLoadStrategy".into(),
             json!(self.page_load_strategy.as_str()),
         );
-        map.insert("proxy".into(), json!({}));
+        if flavor == CapabilityFlavor::WebDriver {
+            map.insert("proxy".into(), json!({}));
+        }
         map.insert("setWindowRect".into(), json!(true));
         map.insert(
             "strictFileInteractability".into(),
@@ -119,7 +153,10 @@ impl MatchedCapabilities {
         );
         map.insert(
             "unhandledPromptBehavior".into(),
-            self.prompt_behavior_json.clone(),
+            match flavor {
+                CapabilityFlavor::WebDriver => self.prompt_behavior_json.clone(),
+                CapabilityFlavor::Bidi => bidi_prompt_handler(self.prompt_behavior),
+            },
         );
         if self.web_socket_url
             && let Some(url) = endpoint.web_socket_url(session_id)
@@ -628,6 +665,13 @@ pub(crate) struct Window {
     pub(crate) order: u64,
 }
 
+// https://w3c.github.io/webdriver-bidi/#webdriver-configuration-global
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct GlobalOverrides {
+    pub(crate) locale: bool,
+    pub(crate) user_agent: bool,
+}
+
 pub(crate) struct Session {
     pub(crate) user_context: UserContextId,
     pub(crate) owns_user_context: bool,
@@ -647,6 +691,9 @@ pub(crate) struct Session {
     pub(crate) emulated_user_contexts: HashSet<UserContextId>,
     // https://w3c.github.io/webdriver-bidi/#webdriver-configuration-navigables
     pub(crate) emulated_tabs: HashSet<TabId>,
+    // https://w3c.github.io/webdriver-bidi/#webdriver-configuration-global — a connection owns its session, so ending it clears only the global values that session stored
+    pub(crate) global_overrides: GlobalOverrides,
+    pub(crate) global_emulation: Vec<browser::EmulationUpdate>,
     // https://w3c.github.io/webdriver-bidi/#command-script-addPreloadScript — insertion order is the order a user context created later runs them in.
     pub(crate) preload_scripts: Vec<(String, PreloadScriptEntry)>,
     pub(crate) strict_file_interactability: bool,
@@ -682,6 +729,7 @@ pub(crate) struct Sessions {
     pub(crate) browser: BrowserHandle,
     pub(crate) endpoint: Arc<dyn Endpoint>,
     pub(crate) uploads: Arc<dyn Uploads>,
+    pub(crate) extensions: Arc<dyn ExtensionSources>,
     pub(crate) next_window: u64,
     pub(crate) next_slot: u64,
     pub(crate) creating: bool,
@@ -698,11 +746,13 @@ impl Sessions {
         browser: BrowserHandle,
         endpoint: Arc<dyn Endpoint>,
         uploads: Arc<dyn Uploads>,
+        extensions: Arc<dyn ExtensionSources>,
     ) -> Self {
         Self {
             browser,
             endpoint,
             uploads,
+            extensions,
             next_window: 0,
             next_slot: 0,
             creating: false,
@@ -719,6 +769,10 @@ impl Sessions {
 
     pub(crate) fn uploads(&self) -> Arc<dyn Uploads> {
         Arc::clone(&self.uploads)
+    }
+
+    pub(crate) fn extensions(&self) -> Arc<dyn ExtensionSources> {
+        Arc::clone(&self.extensions)
     }
 
     #[must_use]
@@ -803,7 +857,6 @@ pub(crate) async fn blank_window(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Readiness {
     Ready,
-    SessionActive,
     NoRenderer,
     RendererFailed(browser::SpawnError),
 }
@@ -818,7 +871,6 @@ impl std::fmt::Display for Readiness {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Ready => formatter.write_str("ready"),
-            Self::SessionActive => formatter.write_str("session already started"),
             Self::NoRenderer => formatter.write_str("no live renderer"),
             Self::RendererFailed(error) => error.fmt(formatter),
         }
@@ -828,9 +880,6 @@ impl std::fmt::Display for Readiness {
 pub(crate) async fn status(sessions: &tokio::sync::Mutex<Sessions>) -> Readiness {
     let browser = {
         let guard = sessions.lock().await;
-        if !guard.open.is_empty() || guard.creating {
-            return Readiness::SessionActive;
-        }
         guard.browser.clone()
     };
     match browser.renderer_health().await {
@@ -840,14 +889,27 @@ pub(crate) async fn status(sessions: &tokio::sync::Mutex<Sessions>) -> Readiness
     }
 }
 
+// https://w3c.github.io/webdriver-bidi/#command-session-new — the daemon runs one session per connection instead of one globally, so a short CLI session can share the browser with an automation client
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SessionPolicy {
+    One,
+    PerConnection,
+}
+
 pub(crate) async fn create_session(
     sessions: &tokio::sync::Mutex<Sessions>,
     caps: MatchedCapabilities,
+    flavor: CapabilityFlavor,
+    policy: SessionPolicy,
 ) -> Result<(String, Value), String> {
     let (browser, endpoint) = {
         let mut guard = sessions.lock().await;
-        if !guard.open.is_empty() || guard.creating {
+        // https://w3c.github.io/webdriver/#new-session — a remote end that is already running a session rejects a second one
+        if policy == SessionPolicy::One && !guard.open.is_empty() {
             return Err("already have a session".into());
+        }
+        if guard.creating {
+            return Err("another session is being created".into());
         }
         guard.creating = true;
         (guard.browser.clone(), Arc::clone(&guard.endpoint))
@@ -883,7 +945,12 @@ pub(crate) async fn create_session(
         }
         return Err("failed to create initial window".into());
     };
-    let caps_json = caps.to_json(&id, endpoint.as_ref());
+    let caps_json = caps.to_json(
+        &id,
+        endpoint.as_ref(),
+        browser.identity().as_identity().user_agent.as_str(),
+        flavor,
+    );
     let automation = browser.open_automation_session();
     automation.set_default_prompt_behavior(Some(caps.prompt_behavior), !caps.web_socket_url);
     guard.open.insert(
@@ -905,6 +972,8 @@ pub(crate) async fn create_session(
             permissions: HashMap::new(),
             emulated_user_contexts: HashSet::new(),
             emulated_tabs: HashSet::new(),
+            global_overrides: GlobalOverrides::default(),
+            global_emulation: Vec::new(),
             preload_scripts: Vec::new(),
             strict_file_interactability: caps.strict_file_interactability,
         },
@@ -953,6 +1022,8 @@ pub(crate) async fn teardown_session(browser: &BrowserHandle, session: Session) 
         windows,
         emulated_user_contexts,
         emulated_tabs,
+        global_overrides,
+        global_emulation,
         ..
     } = session;
     drop(automation);
@@ -966,6 +1037,9 @@ pub(crate) async fn teardown_session(browser: &BrowserHandle, session: Session) 
     }
     // https://w3c.github.io/webdriver-bidi/#webdriver-configuration-navigables
     for tab in emulated_tabs {
+        if let Ok(tab) = browser.tab(tab) {
+            let _ = tab.set_identity(Override::Clear).await;
+        }
         clear_emulation(browser, &Target::Tab(tab));
     }
     for emulated in emulated_user_contexts {
@@ -977,7 +1051,15 @@ pub(crate) async fn teardown_session(browser: &BrowserHandle, session: Session) 
         clear_emulation(browser, &Target::UserContext(emulated));
     }
     // https://w3c.github.io/webdriver-bidi/#webdriver-configuration-global
-    clear_emulation(browser, &Target::Global);
+    if global_overrides.locale {
+        let _ = browser.store_locale(Target::Global, None);
+    }
+    if global_overrides.user_agent {
+        let _ = browser.set_global_identity_override(Override::Clear);
+    }
+    for update in global_emulation {
+        let _ = browser.store_emulation(Target::Global, update.cleared());
+    }
     for id in browser.all_tabs().unwrap_or_default() {
         if let Ok(tab) = browser.tab(id) {
             let _ = tab.sync_identity().await;
@@ -995,7 +1077,7 @@ fn clear_emulation(browser: &BrowserHandle, target: &Target) {
 }
 
 // https://w3c.github.io/webdriver-bidi/#module-emulation
-fn cleared_emulation() -> [browser::EmulationUpdate; 7] {
+fn cleared_emulation() -> [browser::EmulationUpdate; 8] {
     [
         browser::EmulationUpdate::ScriptingDisabled(None),
         browser::EmulationUpdate::Geolocation(None),
@@ -1004,6 +1086,7 @@ fn cleared_emulation() -> [browser::EmulationUpdate; 7] {
         browser::EmulationUpdate::BypassCsp(None),
         browser::EmulationUpdate::MediaFeatures(None),
         browser::EmulationUpdate::MaxTouchPoints(None),
+        browser::EmulationUpdate::Offline(None),
     ]
 }
 
@@ -1036,5 +1119,58 @@ pub(crate) fn format_context_id(tab: TabId, frame: FrameId) -> String {
         tab_handle_id(tab)
     } else {
         format!("{}:f{}", tab_handle_id(tab), frame.get())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct NoEndpoint;
+
+    impl Endpoint for NoEndpoint {
+        fn web_socket_url(&self, _session_id: &str) -> Option<String> {
+            None
+        }
+    }
+
+    // https://w3c.github.io/webdriver/#dfn-matched-capabilities
+    #[test]
+    fn capabilities_report_the_browser_version_every_session_reports() {
+        let capabilities = MatchedCapabilities::default().to_json(
+            "session",
+            &NoEndpoint,
+            "tinybrowser/test",
+            CapabilityFlavor::WebDriver,
+        );
+        assert_eq!(capabilities["browserName"], json!("tinybrowser"));
+        assert_eq!(
+            capabilities["browserVersion"],
+            json!(env!("CARGO_PKG_VERSION"))
+        );
+        assert_eq!(capabilities["platformName"], json!(platform_name()));
+        assert_eq!(capabilities["userAgent"], json!("tinybrowser/test"));
+        assert_eq!(
+            capabilities["unhandledPromptBehavior"],
+            json!("dismiss and notify")
+        );
+        assert_eq!(capabilities["proxy"], json!({}));
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#type-session-CapabilityResponse
+    #[test]
+    fn bidi_capabilities_match_the_capability_response_type() {
+        let capabilities = MatchedCapabilities::default().to_json(
+            "session",
+            &NoEndpoint,
+            "tinybrowser/test",
+            CapabilityFlavor::Bidi,
+        );
+        assert_eq!(capabilities["userAgent"], json!("tinybrowser/test"));
+        assert!(capabilities.get("proxy").is_none(), "{capabilities}");
+        assert!(
+            capabilities["unhandledPromptBehavior"].is_object(),
+            "{capabilities}"
+        );
     }
 }
