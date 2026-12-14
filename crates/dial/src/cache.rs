@@ -6,9 +6,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Instant, SystemTime};
 
+use net::cors::RequestMode;
 use net::{
-    CorsMode, DialFailure, DialOutcome, DialRequest, MAX_RESPONSE_BODY_BYTES, Method, Request,
-    RequestCache, RequestPolicy, Response, ResponseBody, isomorphic_decode, isomorphic_encode,
+    DialFailure, DialOutcome, DialRequest, MAX_RESPONSE_BODY_BYTES, Method, Request, RequestCache,
+    RequestPolicy, Response, ResponseBody, isomorphic_decode, isomorphic_encode,
 };
 use rt::Clock;
 use url::Url;
@@ -479,7 +480,7 @@ impl HttpCache {
         initiator: &url::Origin,
         partition: u64,
     ) -> Option<CachedResponse> {
-        if !request.policy.exposes_response() {
+        if !cacheable(request.policy) {
             return None;
         }
         let key = cache_key(request, initiator, partition);
@@ -810,7 +811,7 @@ fn storable(
 ) -> bool {
     request.method == Method::GET
         && !has_page_conditional(request)
-        && request.policy.exposes_response()
+        && cacheable(request.policy)
         && storable_outcome(outcome, control, mode)
 }
 
@@ -829,21 +830,34 @@ fn storable_outcome(outcome: &DialOutcome, control: &CacheControl, mode: Request
             || heuristically_cacheable(outcome.status))
 }
 
+// https://fetch.spec.whatwg.org/#http-cache
+fn cacheable(policy: RequestPolicy) -> bool {
+    policy.exposes_response()
+        || matches!(
+            policy,
+            RequestPolicy::ClassicScript { .. }
+                | RequestPolicy::ModuleScript { .. }
+                | RequestPolicy::Stylesheet { .. }
+                | RequestPolicy::Image { .. }
+                | RequestPolicy::Font
+        )
+}
+
 fn cache_usable(request: &DialRequest, initiator: &url::Origin, entry: &CachedResponse) -> bool {
-    if entry.outcome.response_type.is_opaque() {
+    if entry.outcome.response_type.is_opaque() || !cacheable(request.policy) {
         return false;
     }
     // https://fetch.spec.whatwg.org/#http-cache
-    let RequestPolicy::Fetch(cors) = request.policy else {
-        return false;
-    };
-    match cors.mode {
+    match request.policy.cors().mode {
         // https://fetch.spec.whatwg.org/#concept-request-mode
-        CorsMode::SameOrigin => {
+        RequestMode::SameOrigin => {
             request.url.origin() == *initiator && entry.outcome.final_url.origin() == *initiator
         }
-        CorsMode::NoCors => !matches!(entry.outcome.response_type, net::cors::ResponseType::Cors),
-        CorsMode::Cors => true,
+        RequestMode::NoCors => {
+            !matches!(entry.outcome.response_type, net::cors::ResponseType::Cors)
+        }
+        RequestMode::Cors => true,
+        RequestMode::Navigate => false,
     }
 }
 
@@ -1252,6 +1266,7 @@ fn is_conditional_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use net::CorsMode;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{Duration, Instant, SystemTime};
@@ -1397,6 +1412,39 @@ mod tests {
             hit(&cache, &first).is_none(),
             "an entry older than its lifetime is stale"
         );
+    }
+
+    // https://fetch.spec.whatwg.org/#http-cache
+    #[test]
+    fn a_subresource_is_stored_and_a_frame_load_is_not() {
+        let manual = ManualClock::new();
+        let cache = HttpCache::new(manual.clock());
+        for policy in [
+            RequestPolicy::Stylesheet { crossorigin: None },
+            RequestPolicy::ClassicScript { crossorigin: None },
+            RequestPolicy::Image { crossorigin: None },
+        ] {
+            let mut sheet = request(RequestCache::Default, "http://a.test/data");
+            sheet.policy = policy;
+            store(
+                &cache,
+                &sheet,
+                &outcome(&[("cache-control", "max-age=60")], b"sub"),
+            );
+            assert_eq!(
+                hit(&cache, &sheet).expect("subresource hit").body_bytes(),
+                b"sub"
+            );
+            cache.clear();
+        }
+        let mut frame = request(RequestCache::Default, "http://a.test/data");
+        frame.policy = RequestPolicy::FrameLoad;
+        store(
+            &cache,
+            &frame,
+            &outcome(&[("cache-control", "max-age=60")], b"doc"),
+        );
+        assert!(hit(&cache, &frame).is_none());
     }
 
     // https://www.rfc-editor.org/rfc/rfc9111#section-4

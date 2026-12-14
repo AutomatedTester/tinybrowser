@@ -1666,7 +1666,10 @@ impl TabNetworkHandle {
                 )
                 .await;
             let result = match result {
-                Ok(outcome) => {
+                Ok(dial::Dialed {
+                    outcome,
+                    from_cache,
+                }) => {
                     match self
                         .intercept_dial_response(
                             request_meta.as_ref(),
@@ -1675,6 +1678,7 @@ impl TabNetworkHandle {
                             InterceptedDial {
                                 request: current,
                                 initiator,
+                                from_cache,
                             },
                         )
                         .await
@@ -1846,7 +1850,7 @@ impl TabNetworkHandle {
             status_text: outcome.status_text.clone(),
             headers: outcome.headers.clone(),
             mime_type: mime,
-            from_cache: false,
+            from_cache: source.from_cache,
         };
         match self.broker.response_started(meta, &resp_meta).await {
             ResponseAction::Proceed => {
@@ -1884,7 +1888,7 @@ impl TabNetworkHandle {
                     status_text: outcome.status_text.clone(),
                     headers: outcome.headers.clone(),
                     mime_type: mime_from_headers(&outcome.headers),
-                    from_cache: false,
+                    from_cache: source.from_cache,
                 };
                 self.authenticate_dial_response(meta, owner, outcome, updated, eligibility, source)
                     .await
@@ -2770,6 +2774,8 @@ struct DialRetry {
 struct InterceptedDial<'a> {
     request: &'a DialRequest,
     initiator: dial::Initiator<'a>,
+    // https://w3c.github.io/webdriver-bidi/#type-network-ResponseData
+    from_cache: bool,
 }
 
 enum DialIntercept {

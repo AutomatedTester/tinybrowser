@@ -6,7 +6,7 @@ pub mod cache;
 pub mod dialer;
 
 pub use dialer::{
-    Admission, BodyStream, DialDelivery, DialOptions, Dialer, StreamInput, Unlimited,
+    Admission, BodyStream, DialDelivery, DialOptions, Dialed, Dialer, StreamInput, Unlimited,
 };
 
 fn document_url(origin: &url::Origin) -> Option<Url> {
