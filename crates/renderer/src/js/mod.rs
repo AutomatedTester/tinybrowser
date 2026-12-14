@@ -8,6 +8,7 @@ mod bindings;
 mod blob;
 mod bridge;
 mod canvas;
+mod code_cache;
 mod encoding;
 mod events;
 mod extension;
@@ -841,13 +842,19 @@ impl JsRealm {
         filename: &str,
         report_filename: &str,
     ) -> Result<(), JsError> {
+        let partition = code_cache_partition(&self.world.borrow());
         self.enter_script_url(filename, || {
             self.with_budget(None, MicrotaskCheckpoint::Perform, || {
                 self.context.with(|ctx| {
                     let mut options = EvalOptions::default();
                     options.strict = false;
                     options.filename = Some(filename.into());
-                    match ctx.eval_with_options::<Value, _>(source, options) {
+                    match code_cache::eval_script::<Value>(
+                        &ctx,
+                        partition.as_deref(),
+                        source,
+                        options,
+                    ) {
                         Ok(_) => Ok(()),
                         Err(error) => {
                             report_script_error(&ctx, &error, base_line, report_filename);
@@ -865,13 +872,19 @@ impl JsRealm {
         source: &str,
         filename: &str,
     ) -> Result<(), WorkerScriptError> {
+        let partition = code_cache_partition(&self.world.borrow());
         let outcome = self.enter_script_url(filename, || {
             self.with_budget(None, MicrotaskCheckpoint::Perform, || {
                 self.context.with(|ctx| {
                     let mut options = EvalOptions::default();
                     options.strict = false;
                     options.filename = Some(filename.into());
-                    match ctx.eval_with_options::<Value, _>(source, options) {
+                    match code_cache::eval_script::<Value>(
+                        &ctx,
+                        partition.as_deref(),
+                        source,
+                        options,
+                    ) {
                         Ok(_) => Ok(None),
                         Err(error) if !error.is_exception() => {
                             report_script_error(&ctx, &error, 0, filename);
@@ -2347,14 +2360,21 @@ impl JsRealm {
             ),
         )?;
         // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-classic-worker-imported-script
+        let eval_world = world.clone();
         bridge::object(ctx)?.set(
             "__tbEvalImportedScript",
             Func::from(
-                |ctx: Ctx<'_>, url: String, source: String| -> rquickjs::Result<()> {
+                move |ctx: Ctx<'_>, url: String, source: String| -> rquickjs::Result<()> {
+                    let partition = code_cache_partition(&eval_world.borrow());
                     let mut options = EvalOptions::default();
                     options.strict = false;
                     options.filename = Some(url);
-                    match ctx.eval_with_options::<Value, _>(source.as_str(), options) {
+                    match code_cache::eval_script::<Value>(
+                        &ctx,
+                        partition.as_deref(),
+                        &source,
+                        options,
+                    ) {
                         Ok(_) => Ok(()),
                         Err(error) => {
                             let caught = if error.is_exception() {
@@ -4534,6 +4554,12 @@ pub(crate) fn error_stack_top(ctx: &Ctx<'_>) -> Option<(String, u32, u32)> {
         }
         return Some((url, frame.line, frame.column));
     }
+}
+
+// https://html.spec.whatwg.org/multipage/browsers.html#concept-origin-opaque — an opaque origin has no partition, so its scripts are never cached.
+fn code_cache_partition(world: &World) -> Option<String> {
+    let origin = world.doc().origin.clone();
+    origin.is_tuple().then(|| origin.ascii_serialization())
 }
 
 fn eval_classic<'js, V: FromJs<'js>>(ctx: &rquickjs::Ctx<'js>, source: &str) -> Result<V, JsError> {
