@@ -361,6 +361,7 @@ enum Command {
         request: renderer::ScreenshotRequest,
         reply: ReplySender<Vec<u8>>,
     },
+    Print(PrintCommand),
     Screencast(ScreencastCommand),
     Render {
         frame: FrameId,
@@ -480,6 +481,28 @@ impl CssCommand {
                 answer(reply, remove_content_css(tab, frame, id).await);
             }
         }
+    }
+}
+
+// https://w3c.github.io/webdriver-bidi/#command-browsingContext-print
+struct PrintCommand {
+    frame: FrameId,
+    request: renderer::PrintRequest,
+    reply: ReplySender<Vec<u8>>,
+}
+
+impl PrintCommand {
+    async fn serve(self, tab: &mut Tab) {
+        let Self {
+            frame,
+            request,
+            reply,
+        } = self;
+        answer(
+            reply,
+            tab.renderer_request_bytes(RendererCommand::Print { frame, request })
+                .await,
+        );
     }
 }
 
@@ -1055,6 +1078,22 @@ impl TabHandle {
             frame,
             request,
             reply,
+        })
+        .await
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-browsingContext-print
+    pub async fn print(
+        &self,
+        frame: FrameId,
+        request: renderer::PrintRequest,
+    ) -> Result<Vec<u8>, TabError> {
+        self.ask(|reply| {
+            Command::Print(PrintCommand {
+                frame,
+                request,
+                reply,
+            })
         })
         .await
     }
@@ -4445,6 +4484,7 @@ impl Command {
                 Self::Inspect(inspect) => inspect.abandoned(),
                 Self::Emulate(emulate) => emulate.abandoned(),
                 Self::Screencast(screencast) => screencast.abandoned(),
+                Self::Print(print) => print.reply.is_closed(),
             },
             LoadHtml, LoadHtmlAt, ImportHistory, Goto, Execute, AddInitScript, MountInitScript,
             ReleaseHeldBindings, AddBinding, RemoveInitScript, SetViewport, Identity,
@@ -4502,10 +4542,7 @@ impl Command {
                 timing,
                 reply,
             } => answer(reply, add_binding(tab, name, timing).await),
-            Command::ReleaseHeldBindings { reply } => {
-                tab.release_held_bindings().await;
-                answer(reply, Ok(()));
-            }
+            Command::ReleaseHeldBindings { reply } => serve_release_held_bindings(tab, reply).await,
             Command::MountInitScript { id, source, reply } => {
                 answer(reply, mount_init_script(tab, id, source).await);
             }
@@ -4539,6 +4576,7 @@ impl Command {
                 request,
                 reply,
             } => answer(reply, screenshot_frame(tab, frame, request).await),
+            Command::Print(print) => print.serve(tab).await,
             Command::Screencast(screencast) => screencast.serve(tab).await,
             Command::Render { frame, reply } => answer(reply, render_frame(tab, frame).await),
             Command::DocumentGeneration { frame, reply } => {
@@ -4949,6 +4987,11 @@ async fn reseed_random(tab: &mut Tab, seed: u64) -> Result<(), TabError> {
     tab.renderer_request(RendererCommand::ReseedRandom { seed })
         .await
         .and_then(reply_unit)
+}
+
+async fn serve_release_held_bindings(tab: &mut Tab, reply: ReplySender<()>) {
+    tab.release_held_bindings().await;
+    answer(reply, Ok(()));
 }
 
 async fn serve_schedule_state(tab: &mut Tab, reply: ReplySender<renderer::ScheduleState>) {

@@ -10,8 +10,11 @@ use bidi_protocol::browsing_context::{
     CaptureScreenshotResult, ClipRectangle, CloseParameters, CreateParameters, CreateResult,
     CreateType, GetTreeParameters, GetTreeResult, HandleUserPromptParameters, ImageFormat, Info,
     LocateNodesParameters, LocateNodesResult, Locator, NavigateParameters, NavigateResult,
-    Navigation, ReloadParameters, SetBypassCspParameters, SetBypassCspParametersBypass,
-    SetViewportParameters, TraverseHistoryParameters,
+    Navigation, PrintMarginParametersBottom, PrintMarginParametersLeft, PrintMarginParametersRight,
+    PrintMarginParametersTop, PrintPageParametersHeight, PrintPageParametersWidth, PrintParameters,
+    PrintParametersOrientation, PrintParametersPageRangesItem, PrintParametersScale, PrintResult,
+    ReloadParameters, SetBypassCspParameters, SetBypassCspParametersBypass, SetViewportParameters,
+    TraverseHistoryParameters,
 };
 use bidi_protocol::script::NodeRemoteValue;
 use bidi_protocol::{EmptyResult, ErrorCode, NonEmpty, Nullable};
@@ -69,6 +72,9 @@ pub(crate) async fn dispatch(
         }
         bidi_protocol::browsing_context::Command::HandleUserPrompt(params) => {
             encode(handle_user_prompt(state, params).await)
+        }
+        bidi_protocol::browsing_context::Command::Print(params) => {
+            encode(print(state, params).await)
         }
         bidi_protocol::browsing_context::Command::SetBypassCsp(params) => {
             encode(set_bypass_csp(state, params).await)
@@ -702,6 +708,139 @@ pub(crate) async fn capture_screenshot(
     })
 }
 
+// https://www.w3.org/TR/css-values-4/#absolute-lengths — 1in is 2.54cm and 96px.
+const CSS_PX_PER_CM: f64 = 96.0 / 2.54;
+// https://w3c.github.io/webdriver/#dfn-parse-as-an-integer
+fn parse_page_number(input: &str) -> Result<u32, BidiError> {
+    let stripped = input.trim();
+    if stripped.is_empty() || !stripped.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(BidiError::invalid_argument(format!(
+            "invalid page number: {input:?}"
+        )));
+    }
+    Ok(stripped.parse::<u32>().unwrap_or(u32::MAX))
+}
+
+// https://w3c.github.io/webdriver/#dfn-parse-a-page-range — the steps that need the page count run in the renderer once the document is paginated.
+fn parse_page_ranges(
+    ranges: &[PrintParametersPageRangesItem],
+) -> Result<Vec<browser::PageRange>, BidiError> {
+    let mut parsed = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        match range {
+            PrintParametersPageRangesItem::JsUint(page) => {
+                let page = u32::try_from(page.get()).unwrap_or(u32::MAX);
+                parsed.push(browser::PageRange {
+                    first: page,
+                    last: Some(page),
+                });
+            }
+            PrintParametersPageRangesItem::Text(text) => {
+                let parts: Vec<&str> = text.split('-').collect();
+                match parts.as_slice() {
+                    [page] => {
+                        let page = parse_page_number(page)?;
+                        parsed.push(browser::PageRange {
+                            first: page,
+                            last: Some(page),
+                        });
+                    }
+                    [lower, upper] => {
+                        let first = if lower.trim().is_empty() {
+                            1
+                        } else {
+                            parse_page_number(lower)?
+                        };
+                        let last = if upper.trim().is_empty() {
+                            None
+                        } else {
+                            Some(parse_page_number(upper)?)
+                        };
+                        if let Some(last) = last
+                            && first > last
+                        {
+                            return Err(BidiError::invalid_argument(format!(
+                                "page range {text:?} starts after it ends"
+                            )));
+                        }
+                        parsed.push(browser::PageRange { first, last });
+                    }
+                    _ => {
+                        return Err(BidiError::invalid_argument(format!(
+                            "invalid page range: {text:?}"
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    Ok(parsed)
+}
+
+// https://w3c.github.io/webdriver-bidi/#command-browsingContext-print
+pub(crate) async fn print(
+    state: &Arc<BidiState>,
+    params: PrintParameters,
+) -> BidiResult<PrintResult> {
+    let background = params.background.unwrap_or(false);
+    let margin = params.margin.as_ref();
+    let top = margin
+        .and_then(|margin| margin.top)
+        .map_or(1.0, PrintMarginParametersTop::get);
+    let bottom = margin
+        .and_then(|margin| margin.bottom)
+        .map_or(1.0, PrintMarginParametersBottom::get);
+    let left = margin
+        .and_then(|margin| margin.left)
+        .map_or(1.0, PrintMarginParametersLeft::get);
+    let right = margin
+        .and_then(|margin| margin.right)
+        .map_or(1.0, PrintMarginParametersRight::get);
+    let landscape = params.orientation == Some(PrintParametersOrientation::Landscape);
+    let page = params.page.as_ref();
+    let page_width = page
+        .and_then(|page| page.width)
+        .map_or(21.59, PrintPageParametersWidth::get);
+    let page_height = page
+        .and_then(|page| page.height)
+        .map_or(27.94, PrintPageParametersHeight::get);
+    let page_ranges = parse_page_ranges(params.page_ranges.as_deref().unwrap_or_default())?;
+    let scale = params.scale.map_or(1.0, PrintParametersScale::get);
+    let shrink_to_fit = params.shrink_to_fit.unwrap_or(true);
+    let (tab, frame) = resolve_context(state, params.context.0.as_str()).await?;
+    let (page_width, page_height) = if landscape {
+        (page_height, page_width)
+    } else {
+        (page_width, page_height)
+    };
+    // https://github.com/w3c/webdriver-bidi/issues/473 — margins that leave no page area cannot be printed.
+    if page_width - left - right < 0.0 || page_height - top - bottom < 0.0 {
+        return Err(BidiError::unsupported_operation(
+            "the margins leave no page area to print into",
+        ));
+    }
+    let request = browser::PrintRequest {
+        page_width: page_width * CSS_PX_PER_CM,
+        page_height: page_height * CSS_PX_PER_CM,
+        margin_top: top * CSS_PX_PER_CM,
+        margin_right: right * CSS_PX_PER_CM,
+        margin_bottom: bottom * CSS_PX_PER_CM,
+        margin_left: left * CSS_PX_PER_CM,
+        scale,
+        shrink_to_fit,
+        background,
+        page_ranges,
+    };
+    let bytes = tab.print(frame, request).await.map_err(|err| match err {
+        TabError::InvalidPageRange { .. } => BidiError::invalid_argument(err.to_string()),
+        TabError::UnknownFrame { .. } => BidiError::no_such_frame(err.to_string()),
+        other => BidiError::unknown_error(other.to_string()),
+    })?;
+    Ok(PrintResult {
+        data: crate::session::encode_base64(&bytes),
+    })
+}
+
 fn build_locate_nodes_script(
     ctx: &str,
     locator: &Value,
@@ -920,6 +1059,28 @@ pub(crate) async fn set_bypass_csp(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // https://w3c.github.io/webdriver/#dfn-parse-a-page-range
+    #[test]
+    fn parses_page_ranges_before_pagination() {
+        let range = |first, last| browser::PageRange { first, last };
+        let text = |value: &str| PrintParametersPageRangesItem::Text(value.to_owned());
+        let page = |value: u32| PrintParametersPageRangesItem::JsUint(value.into());
+        assert_eq!(
+            parse_page_ranges(&[page(7), text("7"), text(" 2 - 4 "), text("-2"), text("9-")])
+                .expect("ranges"),
+            vec![
+                range(7, Some(7)),
+                range(7, Some(7)),
+                range(2, Some(4)),
+                range(1, Some(2)),
+                range(9, None),
+            ]
+        );
+        for invalid in ["4.2", "3-2", "a-2", "1:2", "1-2-3"] {
+            assert!(parse_page_ranges(&[text(invalid)]).is_err(), "{invalid}");
+        }
+    }
 
     fn frame(id: u64, parent: Option<u64>, url: &str) -> FrameInfo {
         FrameInfo {

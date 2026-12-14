@@ -67,6 +67,10 @@ pub enum Command {
         frame: FrameId,
         request: renderer::ScreenshotRequest,
     },
+    Print {
+        frame: FrameId,
+        request: renderer::PrintRequest,
+    },
     Screencast(ScreencastCommand),
     Render {
         frame: FrameId,

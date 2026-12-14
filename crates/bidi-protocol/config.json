@@ -15,6 +15,7 @@
     "browsingContext.handleUserPrompt",
     "browsingContext.locateNodes",
     "browsingContext.navigate",
+    "browsingContext.print",
     "browsingContext.reload",
     "browsingContext.setBypassCSP",
     "browsingContext.setViewport",

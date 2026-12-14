@@ -250,6 +250,8 @@ pub enum TabError {
     Dom { message: String },
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
     NavigationCanceled,
+    // https://w3c.github.io/webdriver/#dfn-parse-a-page-range — "If lowerBound is greater than upperBound, return error with error code invalid argument."
+    InvalidPageRange { first: u32, last: u32 },
 }
 
 impl fmt::Display for TabError {
@@ -276,6 +278,9 @@ impl fmt::Display for TabError {
             Self::Render { message } => write!(f, "render: {message}"),
             Self::Dom { message } => write!(f, "dom: {message}"),
             Self::NavigationCanceled => f.write_str("navigation canceled by beforeunload"),
+            Self::InvalidPageRange { first, last } => {
+                write!(f, "page range {first}-{last} starts after it ends")
+            }
         }
     }
 }
@@ -1193,6 +1198,28 @@ pub struct ScreenshotClip {
     pub y: f32,
     pub width: f32,
     pub height: f32,
+}
+
+// https://w3c.github.io/webdriver-bidi/#command-browsingContext-print — page box and margins in CSS pixels, already swapped for the orientation.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PrintRequest {
+    pub page_width: f64,
+    pub page_height: f64,
+    pub margin_top: f64,
+    pub margin_right: f64,
+    pub margin_bottom: f64,
+    pub margin_left: f64,
+    pub scale: f64,
+    pub shrink_to_fit: bool,
+    pub background: bool,
+    pub page_ranges: Vec<PageRange>,
+}
+
+// https://w3c.github.io/webdriver/#dfn-parse-a-page-range — one-based and inclusive; `last` is `None` for an open "N-" range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageRange {
+    pub first: u32,
+    pub last: Option<u32>,
 }
 
 // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-startScreencast

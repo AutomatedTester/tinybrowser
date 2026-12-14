@@ -1,5 +1,6 @@
 mod history;
 mod paint;
+mod print;
 mod rendering;
 mod screencast;
 

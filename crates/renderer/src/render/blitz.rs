@@ -98,6 +98,210 @@ impl ScenePainter {
             omit_background,
         ))
     }
+    // https://drafts.csswg.org/css-page-3/#page-model — one page box: the document is painted into the page area at `origin`, clipped to `page_area`, over the whole page.
+    pub(crate) fn paint_page(
+        &mut self,
+        base: &mut blitz_dom::BaseDocument,
+        page: PagePaint,
+        sub_documents: Option<&dyn blitz_paint::ExternalSubDocumentProvider>,
+    ) -> Result<RgbaImage, RenderError> {
+        check_dims(page.width, page.height)?;
+        self.painter.resize(page.width, page.height);
+        let mut scene = OffsetScene {
+            inner: &mut self.painter,
+            offset: Affine::translate(page.origin),
+        };
+        scene.push_clip_layer(Fill::NonZero, Affine::IDENTITY, &page.page_area);
+        let visual_zoom = page.scale / base.viewport().scale_f64();
+        blitz_paint::paint_scene_with_sub_documents(
+            &mut scene,
+            base,
+            visual_zoom,
+            page.area_width,
+            page.area_height,
+            0,
+            0,
+            sub_documents,
+        );
+        scene.pop_layer();
+        Ok(convert(
+            self.painter.pixmap(),
+            page.width,
+            page.height,
+            false,
+        ))
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct PagePaint {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) origin: Vec2,
+    pub(crate) page_area: Rect,
+    pub(crate) area_width: u32,
+    pub(crate) area_height: u32,
+    pub(crate) scale: f64,
+}
+
+// https://drafts.csswg.org/css-page-3/#page-model — moves the page area to its place inside the page box.
+struct OffsetScene<'a, P: PaintScene> {
+    inner: &'a mut P,
+    offset: Affine,
+}
+
+impl<P: PaintScene> RenderContext for OffsetScene<'_, P> {
+    fn try_register_custom_resource(
+        &mut self,
+        resource: Box<dyn Any>,
+    ) -> Result<ResourceId, RegisterResourceError> {
+        self.inner.try_register_custom_resource(resource)
+    }
+
+    fn unregister_resource(&mut self, resource_id: ResourceId) {
+        self.inner.unregister_resource(resource_id);
+    }
+
+    fn renderer_specific_context(&self) -> Option<Box<dyn Any>> {
+        self.inner.renderer_specific_context()
+    }
+}
+
+impl<P: PaintScene> PaintScene for OffsetScene<'_, P> {
+    fn reset(&mut self) {
+        self.inner.reset();
+    }
+
+    fn push_layer(
+        &mut self,
+        fill: Fill,
+        blend: impl Into<BlendMode>,
+        alpha: f32,
+        transform: Affine,
+        clip: &impl Shape,
+        filter: Option<Arc<Filter>>,
+        backdrop_filter: Option<Arc<Filter>>,
+    ) {
+        self.inner.push_layer(
+            fill,
+            blend,
+            alpha,
+            self.offset * transform,
+            clip,
+            filter,
+            backdrop_filter,
+        );
+    }
+
+    fn push_clip_layer(&mut self, fill: Fill, transform: Affine, clip: &impl Shape) {
+        self.inner
+            .push_clip_layer(fill, self.offset * transform, clip);
+    }
+
+    fn push_mask_layer(
+        &mut self,
+        fill: Fill,
+        mode: MaskMode,
+        transform: Affine,
+        clip: &impl Shape,
+    ) {
+        self.inner
+            .push_mask_layer(fill, mode, self.offset * transform, clip);
+    }
+
+    fn pop_layer(&mut self) {
+        self.inner.pop_layer();
+    }
+
+    fn stroke<'a>(
+        &mut self,
+        style: &Stroke,
+        transform: Affine,
+        brush: impl Into<PaintRef<'a>>,
+        brush_transform: Option<Affine>,
+        shape: &impl Shape,
+        anti_aliasing: AntiAliasing,
+    ) {
+        self.inner.stroke(
+            style,
+            self.offset * transform,
+            brush,
+            brush_transform,
+            shape,
+            anti_aliasing,
+        );
+    }
+
+    fn fill<'a>(
+        &mut self,
+        style: Fill,
+        transform: Affine,
+        brush: impl Into<PaintRef<'a>>,
+        brush_transform: Option<Affine>,
+        shape: &impl Shape,
+        anti_aliasing: AntiAliasing,
+    ) {
+        self.inner.fill(
+            style,
+            self.offset * transform,
+            brush,
+            brush_transform,
+            shape,
+            anti_aliasing,
+        );
+    }
+
+    fn draw_glyphs<'a, 's: 'a>(
+        &'s mut self,
+        font: &'a FontData,
+        font_size: f32,
+        hint: anyrender::GlyphPixelSnap,
+        normalized_coords: &'a [NormalizedCoord],
+        embolden: Vec2,
+        style: impl Into<StyleRef<'a>>,
+        brush: impl Into<PaintRef<'a>>,
+        brush_alpha: f32,
+        transform: Affine,
+        glyph_transform: Option<Affine>,
+        glyphs: impl Iterator<Item = Glyph> + Clone,
+        anti_aliasing: AntiAliasing,
+    ) {
+        self.inner.draw_glyphs(
+            font,
+            font_size,
+            hint,
+            normalized_coords,
+            embolden,
+            style,
+            brush,
+            brush_alpha,
+            self.offset * transform,
+            glyph_transform,
+            glyphs,
+            anti_aliasing,
+        );
+    }
+
+    fn draw_box_shadow(
+        &mut self,
+        transform: Affine,
+        box_shape: &NonUniformRoundedRect,
+        offset: Vec2,
+        spread: f64,
+        std_dev: f64,
+        color: Color,
+        kind: BoxShadowKind,
+    ) {
+        self.inner.draw_box_shadow(
+            self.offset * transform,
+            box_shape,
+            offset,
+            spread,
+            std_dev,
+            color,
+            kind,
+        );
+    }
 }
 
 // https://docs.rs/anyrender_tiny_skia/0.1.0/src/anyrender_tiny_skia/scene.rs.html — must flatten at its TOLERANCE so a deferred clip rasterizes identically.

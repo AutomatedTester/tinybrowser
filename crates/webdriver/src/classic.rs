@@ -1024,6 +1024,7 @@ fn script_error(err: &TabError) -> (u16, Value) {
         | TabError::ResourceLimit { .. }
         | TabError::Render { .. }
         | TabError::Dom { .. } => error(500, "javascript error", &err.to_string()),
+        TabError::InvalidPageRange { .. } => error(400, "invalid argument", &err.to_string()),
     }
 }
 

@@ -1975,6 +1975,337 @@ pub mod browsing_context {
     /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.NavigationInfo`
     pub type NavigationInfo = BaseNavigationInfo;
 
+    /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.PrintMarginParameters`
+    #[derive(Clone, Default)]
+    pub struct PrintMarginParameters {
+        pub bottom: Option<PrintMarginParametersBottom>,
+        pub left: Option<PrintMarginParametersLeft>,
+        pub right: Option<PrintMarginParametersRight>,
+        pub top: Option<PrintMarginParametersTop>,
+    }
+
+    impl crate::FromValue for PrintMarginParameters {
+        fn from_value(value: &serde_json::Value) -> core::result::Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                bottom: crate::opt_parse(map, "bottom")?,
+                left: crate::opt_parse(map, "left")?,
+                right: crate::opt_parse(map, "right")?,
+                top: crate::opt_parse(map, "top")?,
+            })
+        }
+    }
+
+    /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.PrintMarginParameters#Bottom`
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct PrintMarginParametersBottom(f64);
+
+    impl PrintMarginParametersBottom {
+        pub const MIN: f64 = 0.0;
+
+        #[must_use]
+        pub fn new(value: f64) -> Option<Self> {
+            if value >= Self::MIN {
+                Some(Self(value))
+            } else {
+                None
+            }
+        }
+
+        #[must_use]
+        pub fn get(self) -> f64 {
+            self.0
+        }
+    }
+
+    impl crate::FromValue for PrintMarginParametersBottom {
+        fn from_value(value: &serde_json::Value) -> core::result::Result<Self, crate::ParseError> {
+            let value = crate::parse_f64(value)?;
+            Self::new(value).ok_or_else(|| crate::err("PrintMarginParametersBottom out of range"))
+        }
+    }
+
+    /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.PrintMarginParameters#Left`
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct PrintMarginParametersLeft(f64);
+
+    impl PrintMarginParametersLeft {
+        pub const MIN: f64 = 0.0;
+
+        #[must_use]
+        pub fn new(value: f64) -> Option<Self> {
+            if value >= Self::MIN {
+                Some(Self(value))
+            } else {
+                None
+            }
+        }
+
+        #[must_use]
+        pub fn get(self) -> f64 {
+            self.0
+        }
+    }
+
+    impl crate::FromValue for PrintMarginParametersLeft {
+        fn from_value(value: &serde_json::Value) -> core::result::Result<Self, crate::ParseError> {
+            let value = crate::parse_f64(value)?;
+            Self::new(value).ok_or_else(|| crate::err("PrintMarginParametersLeft out of range"))
+        }
+    }
+
+    /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.PrintMarginParameters#Right`
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct PrintMarginParametersRight(f64);
+
+    impl PrintMarginParametersRight {
+        pub const MIN: f64 = 0.0;
+
+        #[must_use]
+        pub fn new(value: f64) -> Option<Self> {
+            if value >= Self::MIN {
+                Some(Self(value))
+            } else {
+                None
+            }
+        }
+
+        #[must_use]
+        pub fn get(self) -> f64 {
+            self.0
+        }
+    }
+
+    impl crate::FromValue for PrintMarginParametersRight {
+        fn from_value(value: &serde_json::Value) -> core::result::Result<Self, crate::ParseError> {
+            let value = crate::parse_f64(value)?;
+            Self::new(value).ok_or_else(|| crate::err("PrintMarginParametersRight out of range"))
+        }
+    }
+
+    /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.PrintMarginParameters#Top`
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct PrintMarginParametersTop(f64);
+
+    impl PrintMarginParametersTop {
+        pub const MIN: f64 = 0.0;
+
+        #[must_use]
+        pub fn new(value: f64) -> Option<Self> {
+            if value >= Self::MIN {
+                Some(Self(value))
+            } else {
+                None
+            }
+        }
+
+        #[must_use]
+        pub fn get(self) -> f64 {
+            self.0
+        }
+    }
+
+    impl crate::FromValue for PrintMarginParametersTop {
+        fn from_value(value: &serde_json::Value) -> core::result::Result<Self, crate::ParseError> {
+            let value = crate::parse_f64(value)?;
+            Self::new(value).ok_or_else(|| crate::err("PrintMarginParametersTop out of range"))
+        }
+    }
+
+    /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.PrintPageParameters`
+    #[derive(Clone, Default)]
+    pub struct PrintPageParameters {
+        pub height: Option<PrintPageParametersHeight>,
+        pub width: Option<PrintPageParametersWidth>,
+    }
+
+    impl crate::FromValue for PrintPageParameters {
+        fn from_value(value: &serde_json::Value) -> core::result::Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                height: crate::opt_parse(map, "height")?,
+                width: crate::opt_parse(map, "width")?,
+            })
+        }
+    }
+
+    /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.PrintPageParameters#Height`
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct PrintPageParametersHeight(f64);
+
+    impl PrintPageParametersHeight {
+        pub const MIN: f64 = 0.0352;
+
+        #[must_use]
+        pub fn new(value: f64) -> Option<Self> {
+            if value >= Self::MIN {
+                Some(Self(value))
+            } else {
+                None
+            }
+        }
+
+        #[must_use]
+        pub fn get(self) -> f64 {
+            self.0
+        }
+    }
+
+    impl crate::FromValue for PrintPageParametersHeight {
+        fn from_value(value: &serde_json::Value) -> core::result::Result<Self, crate::ParseError> {
+            let value = crate::parse_f64(value)?;
+            Self::new(value).ok_or_else(|| crate::err("PrintPageParametersHeight out of range"))
+        }
+    }
+
+    /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.PrintPageParameters#Width`
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct PrintPageParametersWidth(f64);
+
+    impl PrintPageParametersWidth {
+        pub const MIN: f64 = 0.0352;
+
+        #[must_use]
+        pub fn new(value: f64) -> Option<Self> {
+            if value >= Self::MIN {
+                Some(Self(value))
+            } else {
+                None
+            }
+        }
+
+        #[must_use]
+        pub fn get(self) -> f64 {
+            self.0
+        }
+    }
+
+    impl crate::FromValue for PrintPageParametersWidth {
+        fn from_value(value: &serde_json::Value) -> core::result::Result<Self, crate::ParseError> {
+            let value = crate::parse_f64(value)?;
+            Self::new(value).ok_or_else(|| crate::err("PrintPageParametersWidth out of range"))
+        }
+    }
+
+    /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.PrintParameters`
+    #[derive(Clone)]
+    pub struct PrintParameters {
+        pub context: BrowsingContext,
+        pub background: Option<bool>,
+        pub margin: Option<PrintMarginParameters>,
+        pub orientation: Option<PrintParametersOrientation>,
+        pub page: Option<PrintPageParameters>,
+        pub page_ranges: Option<Vec<PrintParametersPageRangesItem>>,
+        pub scale: Option<PrintParametersScale>,
+        pub shrink_to_fit: Option<bool>,
+    }
+
+    impl crate::FromValue for PrintParameters {
+        fn from_value(value: &serde_json::Value) -> core::result::Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                context: crate::req_parse(map, "context")?,
+                background: crate::opt_parse(map, "background")?,
+                margin: crate::opt_parse(map, "margin")?,
+                orientation: crate::opt_parse(map, "orientation")?,
+                page: crate::opt_parse(map, "page")?,
+                page_ranges: crate::opt_parse(map, "pageRanges")?,
+                scale: crate::opt_parse(map, "scale")?,
+                shrink_to_fit: crate::opt_parse(map, "shrinkToFit")?,
+            })
+        }
+    }
+
+    /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.PrintParameters#Orientation`
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+    pub enum PrintParametersOrientation {
+        Portrait,
+        Landscape,
+    }
+
+    impl PrintParametersOrientation {
+        #[must_use]
+        pub fn as_str(self) -> &'static str {
+            match self {
+                Self::Portrait => "portrait",
+                Self::Landscape => "landscape",
+            }
+        }
+    }
+
+    impl crate::FromValue for PrintParametersOrientation {
+        fn from_value(value: &serde_json::Value) -> core::result::Result<Self, crate::ParseError> {
+            match crate::as_str(value)? {
+                "portrait" => Ok(Self::Portrait),
+                "landscape" => Ok(Self::Landscape),
+                _ => Err(crate::err("invalid PrintParametersOrientation")),
+            }
+        }
+    }
+
+    /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.PrintParameters#PageRangesItem`
+    #[derive(Clone)]
+    pub enum PrintParametersPageRangesItem {
+        JsUint(crate::JsUint),
+        Text(String),
+    }
+
+    impl crate::FromValue for PrintParametersPageRangesItem {
+        fn from_value(value: &serde_json::Value) -> core::result::Result<Self, crate::ParseError> {
+            if let Ok(parsed) = crate::FromValue::from_value(value) {
+                return Ok(Self::JsUint(parsed));
+            }
+            if let Ok(parsed) = crate::FromValue::from_value(value) {
+                return Ok(Self::Text(parsed));
+            }
+            Err(crate::err("invalid PrintParametersPageRangesItem"))
+        }
+    }
+
+    /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.PrintParameters#Scale`
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct PrintParametersScale(f64);
+
+    impl PrintParametersScale {
+        pub const MIN: f64 = 0.1;
+        pub const MAX: f64 = 2.0;
+
+        #[must_use]
+        pub fn new(value: f64) -> Option<Self> {
+            if (Self::MIN..=Self::MAX).contains(&value) {
+                Some(Self(value))
+            } else {
+                None
+            }
+        }
+
+        #[must_use]
+        pub fn get(self) -> f64 {
+            self.0
+        }
+    }
+
+    impl crate::FromValue for PrintParametersScale {
+        fn from_value(value: &serde_json::Value) -> core::result::Result<Self, crate::ParseError> {
+            let value = crate::parse_f64(value)?;
+            Self::new(value).ok_or_else(|| crate::err("PrintParametersScale out of range"))
+        }
+    }
+
+    /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.PrintResult`
+    #[derive(Clone)]
+    pub struct PrintResult {
+        pub data: String,
+    }
+
+    impl crate::ToValue for PrintResult {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "data", &self.data);
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.ReadinessState`
     #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum ReadinessState {
@@ -2363,6 +2694,16 @@ pub mod browsing_context {
         type Result = NavigateResult;
     }
 
+    /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.print`
+    #[derive(Clone, Copy)]
+    pub struct Print;
+
+    impl crate::Method for Print {
+        const NAME: &'static str = "browsingContext.print";
+        type Params = PrintParameters;
+        type Result = PrintResult;
+    }
+
     /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.reload`
     #[derive(Clone, Copy)]
     pub struct Reload;
@@ -2547,6 +2888,8 @@ pub mod browsing_context {
         LocateNodes(LocateNodesParameters),
         /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.navigate`
         Navigate(NavigateParameters),
+        /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.print`
+        Print(PrintParameters),
         /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.reload`
         Reload(ReloadParameters),
         /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.setBypassCSP`
@@ -2568,6 +2911,7 @@ pub mod browsing_context {
                 "browsingContext.handleUserPrompt" => crate::FromValue::from_value(params).map(Self::HandleUserPrompt).map_err(crate::CommandError::InvalidParams),
                 "browsingContext.locateNodes" => crate::FromValue::from_value(params).map(Self::LocateNodes).map_err(crate::CommandError::InvalidParams),
                 "browsingContext.navigate" => crate::FromValue::from_value(params).map(Self::Navigate).map_err(crate::CommandError::InvalidParams),
+                "browsingContext.print" => crate::FromValue::from_value(params).map(Self::Print).map_err(crate::CommandError::InvalidParams),
                 "browsingContext.reload" => crate::FromValue::from_value(params).map(Self::Reload).map_err(crate::CommandError::InvalidParams),
                 "browsingContext.setBypassCSP" => crate::FromValue::from_value(params).map(Self::SetBypassCsp).map_err(crate::CommandError::InvalidParams),
                 "browsingContext.setViewport" => crate::FromValue::from_value(params).map(Self::SetViewport).map_err(crate::CommandError::InvalidParams),

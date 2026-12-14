@@ -1184,7 +1184,7 @@ impl Session {
                     Reply::UnloadCheck(Err(stream_error("unknown assignment")))
                 }
                 Command::Evaluate { .. } => Reply::Text(Err(stream_error("unknown assignment"))),
-                Command::Screenshot { .. } => Reply::Screenshot {
+                Command::Screenshot { .. } | Command::Print { .. } => Reply::Screenshot {
                     result: Err(stream_error("unknown assignment")),
                 },
                 Command::Render { .. } => Reply::Rgba {
@@ -1604,6 +1604,7 @@ fn handle_command(engine: &mut Engine, id: u64, command: Command) -> Handled {
         }
         Command::CancelWait { id } => applied(|| engine.cancel_js_waiter(id)),
         Command::Screenshot { frame, request } => screenshot(engine, frame, &request),
+        Command::Print { frame, request } => print(engine, frame, &request),
         Command::Render { frame, request } => render(engine, frame, &request),
         Command::Screencast(screencast) => screencast.handle(engine),
         Command::DocumentGeneration { frame } => {
@@ -1707,6 +1708,14 @@ fn screenshot(
 ) -> Handled {
     match engine.screenshot_frame(frame, request) {
         Ok(png) => Handled::Screenshot(png),
+        Err(error) => Handled::Reply(Reply::Screenshot { result: Err(error) }),
+    }
+}
+
+// https://w3c.github.io/webdriver-bidi/#command-browsingContext-print — the PDF streams back like a screenshot's encoded bytes.
+fn print(engine: &mut Engine, frame: FrameId, request: &renderer::PrintRequest) -> Handled {
+    match engine.print_frame(frame, request) {
+        Ok(pdf) => Handled::Screenshot(pdf),
         Err(error) => Handled::Reply(Reply::Screenshot { result: Err(error) }),
     }
 }
