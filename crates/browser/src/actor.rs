@@ -4920,6 +4920,11 @@ mod tests {
             None,
             "a url the browser cannot navigate to is dropped"
         );
+        assert_eq!(
+            claim(None, FrameId::MAIN, "mailto:person@a.test"),
+            None,
+            "an external protocol is not navigable, so a claim naming it is dropped"
+        );
         assert_eq!(claim(Some(&site), FrameId::MAIN, "not a url"), None);
         let opaque = Site::opaque(TabId::new(1));
         assert_eq!(
@@ -4931,7 +4936,7 @@ mod tests {
         assert_eq!(
             claim(None, FrameId::MAIN, "https://b.test/"),
             Some("https://b.test/".to_owned()),
-            "an unmounted tab has no site to check against, as at commit"
+            "a tab without a site skips the site check, matching commit_main_navigation"
         );
     }
 
