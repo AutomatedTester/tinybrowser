@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
-# Workspace checks: WebIDL freshness, comments, clippy, JS syntax + oxlint,
-# Python stack, AddressSanitizer, and optional Valgrind.
+# Workspace checks: WebIDL freshness, comments, clippy, unused dependencies, JS
+# syntax + oxlint, TypeScript diagnostics + oxlint + knip, Python stack,
+# cargo-deny policy, AddressSanitizer, and
+# optional Valgrind.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
 usage() {
-  echo "usage: tools/check [clippy|lint|build|asan [crate...]|valgrind [crate...]]" >&2
+  echo "usage: tools/check [clippy|lint|deny|build|asan [crate...]|asan-units|asan-browser|asan-browser-1|asan-browser-2|valgrind [crate...]]" >&2
   exit 2
 }
 
@@ -33,9 +35,34 @@ run_rust() {
   # Standalone check prevents workspace feature unification from hiding
   # `tokio::time` or other non-`sync` tokio features inside `renderer`.
   run_tool cargo check -p renderer
+  # The wasm component builds without the native features, so code used only
+  # by native modules (the CDP HTTP transport, sockets) shows up unused there.
+  run_tool cargo check -p tinybrowser-wasm --target wasm32-wasip2
 }
 
 OXLINT_PIN="oxlint@1.89.0"
+CARGO_SHEAR_PIN="1.14.1"
+CARGO_DENY_PIN="0.22.2"
+
+# Pinned cargo subcommands install into a per-version root under the user cache
+# so a local run and a CI run reuse the compile. cargo runs from a directory
+# outside the workspace because `.cargo/config.toml` enables `build-std`, which
+# would rebuild std for the tool.
+TOOLS_CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/tinybrowser/cargo-tools"
+TOOLS_WORKDIR="${TMPDIR:-/tmp}/tinybrowser-cargo-tools-build"
+
+pinned_cargo_tool() {
+  local name="$1" version="$2" root binary
+  root="$TOOLS_CACHE/$name-$version"
+  binary="$root/bin/$name"
+  if [[ ! -x "$binary" ]]; then
+    mkdir -p "$TOOLS_WORKDIR"
+    echo "$name: installing $version" >&2
+    run_tool bash -c 'cd "$1" || exit; shift; exec "$@"' _ "$TOOLS_WORKDIR" \
+      cargo install --root "$root" --version "$version" --locked "$name"
+  fi
+  printf '%s\n' "$binary"
+}
 
 run_js() {
   if ! command -v node >/dev/null 2>&1; then
@@ -67,6 +94,49 @@ run_js() {
     echo "oxlint or npx is required to lint the embedded JavaScript" >&2
     status=1
   fi
+  return "$status"
+}
+
+run_typescript() {
+  local bin="$ROOT/node_modules/.bin"
+  local package status=0
+  local wasm_tsc="$ROOT/packages/wasm/node_modules/.bin/tsc"
+  local jco="$ROOT/packages/wasm/node_modules/.bin/jco"
+  if [[ ! -x "$bin/effect-tsgo" || ! -x "$bin/knip" || ! -x "$jco" ]]; then
+    echo "the TypeScript checks need the pinned tools (bun install)" >&2
+    return 1
+  fi
+  for package in packages/wasm packages/sdk apps/executor; do
+    if [[ ! -x "$ROOT/$package/node_modules/.bin/tsc" ]]; then
+      echo "the TypeScript checks need $package/node_modules/.bin/tsc (bun install)" >&2
+      return 1
+    fi
+  done
+  echo "ts: emitting packages/wasm/dist declarations, which apps/executor type-checks against"
+  ( cd "$ROOT/packages/wasm" && "$wasm_tsc" -p tsconfig.build.json ) || return 1
+  echo "ts: generating packages/wasm/wit-types from crates/wasm/wit, which the live tests type-check against without a wasm build"
+  rm -rf "$ROOT/packages/wasm/wit-types"
+  ( cd "$ROOT" && "$jco" types crates/wasm/wit --name tinybrowser --instantiation async --quiet \
+    --out-dir packages/wasm/wit-types/dist/wasm ) || return 1
+  echo "ts: type-checking packages/wasm, live tests included"
+  ( cd "$ROOT/packages/wasm" && "$wasm_tsc" -p tsconfig.lint.json ) || status=1
+  for package in packages/sdk apps/executor; do
+    echo "ts: type-checking $package"
+    ( cd "$ROOT/$package" && node_modules/.bin/tsc --noEmit ) || status=1
+  done
+  for package in packages/wasm packages/sdk apps/executor; do
+    ( cd "$ROOT/$package" && "$bin/effect-tsgo" diagnostics \
+      --project tsconfig.json --strict --severity error,warning --format text ) \
+      || status=1
+  done
+  "$bin/effect-tsgo" oxlint --type-aware \
+    packages/wasm/src packages/wasm/test packages/wasm/scripts \
+    packages/sdk/src packages/sdk/test packages/sdk/scripts \
+    packages/cli/bin packages/cli/scripts packages/cli/test \
+    apps/executor || status=1
+  "$bin/knip" --no-progress \
+    --workspace packages/wasm --workspace packages/sdk \
+    --workspace packages/cli --workspace apps/executor || status=1
   return "$status"
 }
 
@@ -105,15 +175,39 @@ asan_test() {
     CC_x86_64_unknown_linux_gnu="$ROOT/tools/asan-cc" \
     ASAN_OPTIONS="detect_leaks=$leaks:detect_stack_use_after_return=1:check_initialization_order=1:strict_init_order=1:strict_string_checks=1:detect_invalid_pointer_pairs=1:abort_on_error=1:halt_on_error=1:allow_addr2line=1" \
     LSAN_OPTIONS="suppressions=$ROOT/tools/lsan.supp:print_suppressions=0:use_unaligned=1" \
-    cargo test --target x86_64-unknown-linux-gnu --no-fail-fast "$@"
+    cargo test --profile=asan --target x86_64-unknown-linux-gnu --no-fail-fast "$@"
 }
 
 # https://github.com/google/sanitizers/wiki/AddressSanitizerLeakSanitizer
-asan_workspace() {
+asan_units() {
   local status=0
   asan_test 1 --workspace --exclude tinybrowser --lib --bins --tests || status=1
   asan_test 1 -p tinybrowser --lib --bins || status=1
-  asan_test 0 -p tinybrowser --test browser -- --test-threads=2 || status=1
+  return "$status"
+}
+
+ASAN_BROWSER_FIRST_SHARD=(extensions:: webdriver:: images::)
+
+asan_browser() {
+  asan_test 0 -p tinybrowser --test browser -- --test-threads=2
+}
+
+asan_browser_first_shard() {
+  asan_test 0 -p tinybrowser --test browser -- --test-threads=2 "${ASAN_BROWSER_FIRST_SHARD[@]}"
+}
+
+asan_browser_second_shard() {
+  local skips=() module
+  for module in "${ASAN_BROWSER_FIRST_SHARD[@]}"; do
+    skips+=(--skip "$module")
+  done
+  asan_test 0 -p tinybrowser --test browser -- --test-threads=2 "${skips[@]}"
+}
+
+asan_workspace() {
+  local status=0
+  asan_units || status=1
+  asan_browser || status=1
   return "$status"
 }
 
@@ -130,7 +224,7 @@ run_crate_boundaries() {
     status=1
   fi
   if grep -qE '^\s*(renderer|rquickjs)\s*=' crates/dom/Cargo.toml; then
-    echo "boundaries: crates/dom must never depend on renderer or rquickjs (ADR 0002)" >&2
+    echo "boundaries: crates/dom must never depend on renderer or rquickjs" >&2
     status=1
   fi
   return "$status"
@@ -233,6 +327,16 @@ run_optional_argument_guard() {
   return "$status"
 }
 
+run_pipe_grep_guard() {
+  local status=0
+  if git -C "$ROOT" ls-files -z -- '.github/workflows/*.yml' '*.sh' 'tools/*' \
+    | xargs -0 grep -nE '\|[[:space:]]*grep[[:space:]]+(-[[:alnum:]]*q|--quiet)'; then
+    echo "pipe into grep -q: under pipefail the writer dies of SIGPIPE when grep exits early; match against a captured string or file instead" >&2
+    status=1
+  fi
+  return "$status"
+}
+
 run_driver_eval_guard() {
   local status=0 file
   while IFS= read -r -d '' file; do
@@ -257,10 +361,97 @@ run_driver_eval_guard() {
   return "$status"
 }
 
+run_env_guard() {
+  local status=0 file
+  while IFS= read -r -d '' file; do
+    case "$file" in
+      src/*|build.rs|*/build.rs|tests/*|*/tests/*|third_party/*)
+        continue
+        ;;
+    esac
+    if awk '
+      BEGIN { depth = 0; skip = -1; pending = 0; found = 0 }
+      {
+        if (skip >= 0) {
+          depth += gsub(/\{/, "{") - gsub(/\}/, "}")
+          if (depth <= skip) skip = -1
+          next
+        }
+        if ($0 ~ /^[[:space:]]*#!?\[cfg\((all\()?test[),]/) {
+          pending = 1
+          if ($0 ~ /;[[:space:]]*$/) pending = 0
+          next
+        }
+        if (pending) {
+          if ($0 ~ /\{/) {
+            skip = depth
+            depth += gsub(/\{/, "{") - gsub(/\}/, "}")
+            pending = 0
+          } else if ($0 ~ /;[[:space:]]*$/) {
+            pending = 0
+          }
+          next
+        }
+        if ($0 ~ /(^|[^A-Za-z0-9_])env::var(_os)?\(/) {
+          printf "%s:%d:%s\n", FILENAME, FNR, $0
+          found = 1
+        }
+        depth += gsub(/\{/, "{") - gsub(/\}/, "}")
+      }
+      END { exit found ? 1 : 0 }
+    ' "$file"; then
+      :
+    else
+      status=1
+    fi
+  done < <(find src crates tools apps packages tests -name '*.rs' -not -path '*/target/*' -not -path '*/node_modules/*' -print0 2>/dev/null)
+  if [[ "$status" -ne 0 ]]; then
+    echo "env: read environment variables only in src/, build scripts, and tests; pass resolved values to crates as explicit options" >&2
+  fi
+  return "$status"
+}
+
+run_unused_dependencies() {
+  local shear
+  shear="$(pinned_cargo_tool cargo-shear "$CARGO_SHEAR_PIN")"
+  if ! "$shear"; then
+    echo "unused dependencies: remove the dependency from Cargo.toml; a verified false positive goes in [workspace.metadata.cargo-shear] ignored with a comment naming why" >&2
+    return 1
+  fi
+  echo "unused dependencies: none"
+  return 0
+}
+
+run_deny() {
+  local deny
+  deny="$(pinned_cargo_tool cargo-deny "$CARGO_DENY_PIN")"
+  if ! "$deny" check; then
+    echo "deny: deny.toml rejected the dependency graph (advisories, licenses, bans, or sources)" >&2
+    return 1
+  fi
+  echo "deny: advisories, licenses, bans, and sources pass"
+  return 0
+}
+
 run_build() {
   run_rust
   run_tool python3 tools/wpt/cli.py selftest
 }
+
+# ast-grep project rules: recurring review findings as lint errors.
+# Rule files: tools/lint-rules, tests: tools/lint-rule-tests, config: sgconfig.yml.
+# (PR: lint: ast-grep project rules from review findings)
+AST_GREP_PIN="@ast-grep/cli@0.51.4"
+
+run_ast_grep() {
+  if ! command -v npx >/dev/null 2>&1; then
+    echo "npx is required to run ast-grep $AST_GREP_PIN" >&2
+    return 1
+  fi
+  npx --yes --package "$AST_GREP_PIN" ast-grep test --skip-snapshot-tests
+  npx --yes --package "$AST_GREP_PIN" ast-grep scan
+}
+# end ast-grep project rules
 
 run_lint() {
   tools/webidl/import --check
@@ -273,18 +464,28 @@ run_lint() {
   run_mime_guard
   run_optional_argument_guard
   run_driver_eval_guard
+  run_pipe_grep_guard
+  run_env_guard
+  run_unused_dependencies
   run_comments
   run_js
+  # ast-grep project rules
+  run_ast_grep
+  run_typescript
   run_py
 }
 
 case "${1:-clippy}" in
   clippy)
     run_lint
+    run_deny
     run_build
     ;;
   lint)
     run_lint
+    ;;
+  deny)
+    run_deny
     ;;
   build)
     run_build
@@ -297,6 +498,18 @@ case "${1:-clippy}" in
       mapfile -t args < <(crate_args "$@")
       asan_test 1 "${args[@]}" --lib --bins --tests
     fi
+    ;;
+  asan-units)
+    asan_units
+    ;;
+  asan-browser)
+    asan_browser
+    ;;
+  asan-browser-1)
+    asan_browser_first_shard
+    ;;
+  asan-browser-2)
+    asan_browser_second_shard
     ;;
   valgrind)
     shift

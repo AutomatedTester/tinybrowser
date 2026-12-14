@@ -85,11 +85,11 @@ applies it before work starts:
 
 | Field | Effect |
 | --- | --- |
-| `userAgent` | Passed to `createContext({ identity: { userAgent } })` |
+| `userAgent` | Passed to `createUserContext({ identity: { userAgent } })` |
 | `viewport` | `width`, `height`, and optional `deviceScaleFactor` (device pixels per CSS pixel, default 1); applied with `tab.setViewport` and `tab.setDeviceScaleFactor`; defaults to 1280x800 |
-| `extraHeaders` | Applied with `tab.setExtraHeaders` |
-| `blockedUrls` | Applied with `tab.setBlockedUrls` |
-| `initScripts` | Registered with `context.addInitScript` |
+| `extraHeaders` | Applied with `tab.setExtraHTTPHeaders` |
+| `blockedUrls` | Applied with `tab.setBlockedURLs` |
+| `initScripts` | Registered with `context.addPreloadScript` |
 | `dialogPolicy` | Answers dialogs as accepted (`defaultValue`) or dismissed |
 
 `sessions.list` and `sessions.get` return the profile with tab and cookie
@@ -118,7 +118,7 @@ executor apps framework
 ```
 
 `package.json` must use that exact `apps` version. The app also depends on
-`@tinybrowser/wasm@^0.0.20`. Install at the repository root:
+`@tinybrowser/wasm@^0.0.21`. Install at the repository root:
 
 ```sh
 bun install
@@ -129,20 +129,26 @@ CLI sends the directory minus `.git` and `node_modules`.
 
 ## Typecheck and test
 
-Build the Wasm package before typechecking if `packages/wasm/dist` is missing:
+`bun run typecheck` resolves `@tinybrowser/wasm` through its real `exports`
+map, so it needs the package's declarations. Emit them from the repository root,
+or run the full Wasm build once:
 
 ```sh
+cd packages/wasm && bunx tsc -p tsconfig.build.json
+# or, for the live tests too:
 bun run build:wasm
 ```
 
-Run the checks from this directory:
+The live act and font tests load the built engine, so they need
+`packages/wasm/dist/wasm/` as well. Run the checks from this directory:
 
 ```sh
 bun run typecheck
-bun test
+bun run test
 ```
 
-The tests use `bun:sqlite` for store tests and a real Wasm tab for act tests.
+The store tests use Node's in-memory SQLite (`node:sqlite`), and the act tests
+use a real Wasm tab.
 
 ## Deploy locally
 
@@ -192,8 +198,9 @@ executor apps deploy --app <app-id> --organization <org> --commit <new-commit>
 After a deploy, start a new `execute` session so the agent discovers the new
 tools.
 
-Do not deploy this app until `@tinybrowser/wasm@0.0.20` is on npm. The local
-proof for this milestone is `bun test` plus the TypeScript check above.
+`@tinybrowser/wasm` 0.0.21 is the first release with the Effect entry the app
+uses (`TinyBrowser.layer`, `makeNetwork`, `makeFetchHttpClient`). The local
+proof is `bun run test` plus the TypeScript check above.
 
 ## Packaged skill
 
@@ -222,14 +229,21 @@ every call lays out text with the same metrics. `browse.snapshot` boxes and
 `browse.act` coordinates match what `browse.screenshot` paints, whichever call
 an isolate serves first. Decoding runs once per isolate.
 
-Each call still has its own `ctx.fetch` and `ctx.signal`. A per-owner transport
-router maps each tab's `owner()` to a `createWorkersTransport` bound to that
-call's `ctx.fetch`. It removes the map entry when the tab and context are
-disposed. This keeps every network hop tied to the call that started it without
-`AsyncLocalStorage` and without re-instantiating the engine. Bodies are capped
-at 4 MiB.
+Each call still has its own `ctx.fetch` and `ctx.signal`. The browser host is a
+`TinyBrowser.layer` with `WasmModule.layerModules` over the imported core
+modules, `Wasi.layer`, and a `Network` service that routes by owner: every
+registered tab owner maps to an `HttpClient` from `makeFetchHttpClient` bound to
+that call's `ctx.fetch`, and `makeNetwork` adds the Workers defaults, including
+`stripCloudflareHeaders`. The host removes the map entry when the tab and
+context are disposed. This keeps every network hop tied to the call that started
+it without `AsyncLocalStorage` and without re-instantiating the engine. Bodies
+are capped at 4 MiB.
 
-`withSessionTab` hydrates a fresh `BrowserContext` and `BrowserTab`, applies the
+The app uses the Effect entry, not `/promise`, because only the Effect entry
+lets the host provide its own `Network`: the per-owner routing needs the
+`FetchRequest.owner` that `NetworkService.exchange` receives.
+
+`withSessionTab` hydrates a fresh `UserContext` and `BrowserTab`, applies the
 session profile, imports `storageState` and tab state, and optionally reloads the
 current entry. On exit it drains logs, exports storage and tab state, and persists
 both in one synchronous transaction. Nothing awaits inside `ctx.sql.transaction`.

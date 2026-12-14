@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, test, expect } from "vitest";
 
 import { screenshotOutput, screenshotResult } from "../screenshot.js";
 

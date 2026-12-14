@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use browser::{
-    Browser, BrowserOptions, EmbeddedCarrier, Profile, ProfilePersistence, RendererCallPolicy,
-    TabError, TabEvent, TabHandle, TransportFactory,
+    Browser, BrowserConfig, BrowserOptions, EmbeddedCarrier, Profile, ProfilePersistence,
+    RendererCallPolicy, TabError, TabEvent, TabHandle, TransportFactory,
 };
 use renderer::{FrameId, RemoteValue};
 use serde_json::Value;
@@ -161,7 +161,7 @@ impl Session {
                         Status::Pass => SubtestStatus::Pass,
                         Status::Fail => SubtestStatus::Fail,
                         Status::Timeout => SubtestStatus::Timeout,
-                        Status::Error => SubtestStatus::NotRun,
+                        Status::Error | Status::Infra => SubtestStatus::NotRun,
                         Status::Skip => SubtestStatus::Skip,
                     },
                     message: message.clone(),
@@ -206,15 +206,20 @@ impl Session {
             let _entered = local.enter();
             runtime.block_on(local.run_until(async {
                 Browser::new(BrowserOptions {
-                    profile: Profile::default(),
-                    persistence: ProfilePersistence::Memory,
-                    network: net::AgentOptions {
-                        clock,
-                        ..net::AgentOptions::default()
+                    config: BrowserConfig {
+                        profile: Profile::default(),
+                        network: net::AgentOptions {
+                            clock,
+                            ..net::AgentOptions::default()
+                        },
+                        renderer_call_policy: RendererCallPolicy::default(),
+                        ..BrowserConfig::default()
                     },
+                    persistence: ProfilePersistence::Memory,
                     transport: browser::TransportConfig::Custom(factory),
                     carrier: Arc::new(EmbeddedCarrier::new().with_turn_budget(turn_budget)),
-                    renderer_call_policy: RendererCallPolicy::default(),
+                    permission_request: None,
+                    extension_test: false,
                 })
                 .map_err(|error| Failure::Error(format!("browser: {error}")))
             }))?
@@ -227,23 +232,32 @@ impl Session {
         })
     }
 
-    pub fn close(self) {
-        let Some(engine) = self.engine else {
-            return;
-        };
-        let Engine {
-            runtime,
-            local,
-            browser,
-            manual: _,
-        } = engine;
-        let _entered = local.enter();
-        runtime.block_on(local.run_until(async {
-            let _ = tokio::time::timeout(CLOSE_TIMEOUT, browser.close()).await;
-        }));
-        // https://docs.rs/tokio/latest/tokio/runtime/struct.Runtime.html#method.shutdown_timeout — a wptserve handler or a body read that never returns only owns a blocking thread; teardown must not wait for the pool's own shutdown.
-        runtime.shutdown_timeout(CLOSE_TIMEOUT);
+    pub fn restart(&mut self) {
+        if let Some(engine) = self.engine.take() {
+            close_engine(engine);
+        }
     }
+
+    pub fn close(self) {
+        if let Some(engine) = self.engine {
+            close_engine(engine);
+        }
+    }
+}
+
+fn close_engine(engine: Engine) {
+    let Engine {
+        runtime,
+        local,
+        browser,
+        manual: _,
+    } = engine;
+    let _entered = local.enter();
+    runtime.block_on(local.run_until(async {
+        let _ = tokio::time::timeout(CLOSE_TIMEOUT, browser.close()).await;
+    }));
+    // https://docs.rs/tokio/latest/tokio/runtime/struct.Runtime.html#method.shutdown_timeout — a wptserve handler or a body read that never returns only owns a blocking thread; teardown must not wait for the pool's own shutdown.
+    runtime.shutdown_timeout(CLOSE_TIMEOUT);
 }
 
 impl Engine {
@@ -262,11 +276,11 @@ impl Engine {
             let context = handle
                 .create_user_context()
                 .await
-                .map_err(|error| Failure::Error(format!("browser context: {error}")))?;
+                .map_err(|error| Failure::Infra(format!("browser context: {error}")))?;
             let tab = handle
                 .create_tab(&context)
                 .await
-                .map_err(|error| Failure::Error(format!("browser tab: {error}")))?;
+                .map_err(|error| Failure::Infra(format!("browser tab: {error}")))?;
             let run = Run {
                 target,
                 clock: manual.clone(),
@@ -341,6 +355,7 @@ struct Completed {
 enum Failure {
     Tab(TabError),
     Timeout,
+    Infra(String),
     Error(String),
     Skip(String),
 }
@@ -348,8 +363,14 @@ enum Failure {
 impl Failure {
     fn into_parts(self) -> (Status, Option<String>) {
         match self {
-            Self::Tab(error) => (Status::Error, Some(error.to_string())),
+            Self::Tab(error) => match error {
+                TabError::RendererUnavailable { .. }
+                | TabError::RendererCrashed
+                | TabError::ActorStopped => (Status::Infra, Some(error.to_string())),
+                error => (Status::Error, Some(error.to_string())),
+            },
             Self::Timeout => (Status::Timeout, Some("harness budget elapsed".into())),
+            Self::Infra(message) => (Status::Infra, Some(message)),
             Self::Error(message) => (Status::Error, Some(message)),
             Self::Skip(message) => (Status::Skip, Some(message)),
         }
@@ -410,7 +431,7 @@ async fn open(tab: &TabHandle, run: &Run) -> Result<(), Failure> {
             match event {
                 TabEvent::Load => return Ok(()),
                 TabEvent::NavigationFailed(failure) => {
-                    return Err(Failure::Error(format!("navigation failed: {failure:?}")));
+                    return Err(Failure::Infra(format!("navigation failed: {failure:?}")));
                 }
                 TabEvent::Crashed => {
                     return Err(Failure::Error("the tab crashed during navigation".into()));
@@ -444,6 +465,8 @@ async fn open(tab: &TabHandle, run: &Run) -> Result<(), Failure> {
                 | TabEvent::WorkerStarted { .. }
                 | TabEvent::WorkerOwnerAdded { .. }
                 | TabEvent::WorkerStopped { .. }
+                | TabEvent::ContentScriptWorld { .. }
+                | TabEvent::ScreencastFrame(..)
                 | TabEvent::WindowOpened(..) => {}
             }
         }

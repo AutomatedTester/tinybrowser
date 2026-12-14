@@ -2,23 +2,43 @@
 // https://w3c.github.io/webappsec-csp/#sandbox
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
+use ::extensions::ExtensionId;
 use renderer::{ContextName, FrameId, FrameKind, SandboxFlags, SerializedOrigin};
 use url::Url;
 
 use crate::site::Site;
+use crate::wire::RendererAssignmentId;
+
+// https://developer.chrome.com/docs/extensions/reference/api/scripting#type-InjectionResult — a document id names one committed document, and a new commit gets a new id.
+static NEXT_DOCUMENT_ID: AtomicU64 = AtomicU64::new(1);
+
+fn new_document_id() -> String {
+    format!("{:032x}", NEXT_DOCUMENT_ID.fetch_add(1, Ordering::Relaxed))
+}
+
+// https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#work-in-isolated-worlds — one isolated world per extension per frame, named after the extension.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContentScriptWorld {
+    pub extension: ExtensionId,
+    pub name: String,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FrameInfo {
     pub id: FrameId,
     pub parent: Option<FrameId>,
     pub url: String,
+    pub document_id: String,
     pub name: Option<ContextName>,
+    pub content_scripts: Vec<ContentScriptWorld>,
 }
 
 #[derive(Clone, Debug)]
 struct FrameEntry {
     parent: FrameId,
+    document_id: String,
     creation: SandboxFlags,
     active: SandboxFlags,
     origin: Option<url::Origin>,
@@ -28,6 +48,10 @@ struct FrameEntry {
     order: u64,
     // https://wicg.github.io/private-network-access/#integration-with-html
     space: Option<net::AddressSpace>,
+    // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks — the renderer that created the frame is the only one that may speak for it.
+    host: Option<RendererAssignmentId>,
+    // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#work-in-isolated-worlds
+    content_scripts: Vec<ContentScriptWorld>,
 }
 
 // https://wicg.github.io/private-network-access/#integration-with-html
@@ -60,7 +84,8 @@ impl MainDocument {
             origin: if url.scheme() == "about" {
                 previous.origin.clone()
             } else {
-                Some(url.origin())
+                // https://url.spec.whatwg.org/#origin — a chrome-extension URL has the tuple origin this browser assigns it, not the opaque origin `Url::origin` returns for unknown schemes
+                Some(web_origin::from_url(url))
             },
             space: space.resolve(previous.space),
         }
@@ -76,9 +101,14 @@ pub(crate) struct FrameTree {
     popup_sandbox: SandboxFlags,
     main_csp: SandboxFlags,
     main_url: String,
+    main_document_id: String,
     main: MainDocument,
+    // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks — the renderer that committed the document is the only one that may speak for it.
+    main_host: Option<RendererAssignmentId>,
     next_order: u64,
     children: HashMap<FrameId, FrameEntry>,
+    // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#work-in-isolated-worlds
+    main_content_scripts: Vec<ContentScriptWorld>,
     // https://w3c.github.io/webdriver-bidi/#event-browsingContext-contextDestroyed
     detached: HashMap<FrameId, (u64, FrameInfo)>,
 }
@@ -88,10 +118,49 @@ impl FrameTree {
         self.main_url = url;
     }
 
+    #[must_use]
+    pub(crate) fn main_url(&self) -> String {
+        self.main_url.clone()
+    }
+
     // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-origin
     // https://wicg.github.io/private-network-access/#integration-with-html
-    pub(crate) fn commit_main_document(&mut self, url: &Url, space: MainSpace) {
+    pub(crate) fn commit_main_document(
+        &mut self,
+        url: &Url,
+        space: MainSpace,
+        host: Option<RendererAssignmentId>,
+    ) {
         self.main = MainDocument::new(url, space, &self.main);
+        // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#run-time — the browser matches this document against its own committed URL, never one the renderer names later.
+        self.main_url = url.to_string();
+        self.main_document_id = new_document_id();
+        self.main_host = host;
+        self.main_content_scripts.clear();
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation — advancing the URL of the document already mounted keeps that document, so its host and the worlds it hosts stay recorded.
+    pub(crate) fn advance_main_document(&mut self, url: &Url) {
+        self.main = MainDocument::new(url, MainSpace::Inherit, &self.main);
+        self.main_url = url.to_string();
+    }
+
+    // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks
+    pub(crate) fn set_main_host(&mut self, host: RendererAssignmentId) {
+        self.main_host = Some(host);
+    }
+
+    #[must_use]
+    pub(crate) fn hosts_frame(&self, host: RendererAssignmentId, frame: FrameId) -> bool {
+        self.frame_host(frame) == Some(host)
+    }
+
+    #[must_use]
+    pub(crate) fn frame_host(&self, frame: FrameId) -> Option<RendererAssignmentId> {
+        if frame == FrameId::MAIN {
+            return self.main_host;
+        }
+        self.children.get(&frame).and_then(|entry| entry.host)
     }
 
     pub(crate) fn main_document(&self) -> MainDocument {
@@ -170,7 +239,9 @@ impl FrameTree {
             } else {
                 self.main_url.clone()
             },
+            document_id: self.main_document_id.clone(),
             name: main_name,
+            content_scripts: self.main_content_scripts.clone(),
         });
         let mut ordered: Vec<(FrameId, &FrameEntry)> = self
             .children
@@ -183,10 +254,32 @@ impl FrameTree {
                 id,
                 parent: Some(entry.parent),
                 url: entry.url.clone(),
+                document_id: entry.document_id.clone(),
                 name: entry.name.clone(),
+                content_scripts: entry.content_scripts.clone(),
             });
         }
         out
+    }
+
+    // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#work-in-isolated-worlds
+    pub(crate) fn set_content_scripts(&mut self, frame: FrameId, worlds: Vec<ContentScriptWorld>) {
+        if frame == FrameId::MAIN {
+            self.main_content_scripts = worlds;
+        } else if let Some(entry) = self.children.get_mut(&frame) {
+            entry.content_scripts = worlds;
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn content_scripts(&self, frame: FrameId) -> Vec<ContentScriptWorld> {
+        if frame == FrameId::MAIN {
+            self.main_content_scripts.clone()
+        } else {
+            self.children
+                .get(&frame)
+                .map_or_else(Vec::new, |entry| entry.content_scripts.clone())
+        }
     }
 
     pub(crate) fn ancestor_origins(&self, frame: FrameId) -> Vec<url::Origin> {
@@ -238,6 +331,7 @@ impl FrameTree {
         parent: FrameId,
         kind: FrameKind,
         reported: SandboxFlags,
+        host: RendererAssignmentId,
     ) -> bool {
         if frame == FrameId::MAIN || self.children.contains_key(&frame) {
             return false;
@@ -257,6 +351,7 @@ impl FrameTree {
             frame,
             FrameEntry {
                 parent,
+                document_id: new_document_id(),
                 creation,
                 active: creation,
                 origin: None,
@@ -265,6 +360,8 @@ impl FrameTree {
                 name: None,
                 order,
                 space: None,
+                host: Some(host),
+                content_scripts: Vec::new(),
             },
         );
         true
@@ -289,13 +386,15 @@ impl FrameTree {
         }
         if let Some(entry) = self.children.get_mut(&frame) {
             entry.active = entry.creation.union(csp);
+            entry.document_id = new_document_id();
             entry.url = url.to_string();
             entry.space = Some(space);
+            entry.content_scripts.clear();
             if entry.active.origin_is_opaque() {
                 entry.origin = Some(url::Origin::new_opaque());
                 entry.site = None;
             } else {
-                entry.origin = Some(url.origin());
+                entry.origin = Some(web_origin::from_url(url));
                 entry.site = Site::for_url(url);
             }
         }
@@ -336,7 +435,9 @@ impl FrameTree {
                 id: frame,
                 parent: Some(entry.parent),
                 url: entry.url,
+                document_id: entry.document_id,
                 name: entry.name,
+                content_scripts: Vec::new(),
             };
             self.detached.insert(frame, (entry.order, info));
         }
@@ -411,6 +512,8 @@ impl FrameTree {
 #[cfg(test)]
 mod tests {
     use super::{FrameId, FrameTree, MainSpace};
+    use crate::wire::RendererAssignmentId;
+    use renderer::{FrameKind, SandboxFlags};
     use url::Url;
 
     // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-origin
@@ -419,14 +522,14 @@ mod tests {
     fn a_main_document_stamp_inherits_or_replaces_the_space() {
         let mut tree = FrameTree::default();
         let local = Url::parse("http://intranet.test/").expect("url");
-        tree.commit_main_document(&local, MainSpace::Set(net::AddressSpace::Local));
+        tree.commit_main_document(&local, MainSpace::Set(net::AddressSpace::Local), None);
         assert_eq!(
             tree.address_space(FrameId::MAIN),
             Some(net::AddressSpace::Local)
         );
 
         let about = Url::parse("about:blank").expect("url");
-        tree.commit_main_document(&about, MainSpace::Inherit);
+        tree.commit_main_document(&about, MainSpace::Inherit, None);
         assert_eq!(
             tree.address_space(FrameId::MAIN),
             Some(net::AddressSpace::Local),
@@ -439,7 +542,7 @@ mod tests {
         );
 
         let public = Url::parse("https://public.example/").expect("url");
-        tree.commit_main_document(&public, MainSpace::Set(net::AddressSpace::Public));
+        tree.commit_main_document(&public, MainSpace::Set(net::AddressSpace::Public), None);
         assert_eq!(
             tree.address_space(FrameId::MAIN),
             Some(net::AddressSpace::Public)
@@ -448,6 +551,78 @@ mod tests {
             tree.address_space_for(&public.origin()),
             net::AddressSpace::Public,
             "a new document replaces the origin and the space together"
+        );
+    }
+
+    // https://url.spec.whatwg.org/#origin
+    // https://wicg.github.io/private-network-access/#integration-with-html
+    #[test]
+    fn an_extension_document_keeps_its_tuple_origin_and_loopback_space() {
+        let page = Url::parse("chrome-extension://abcdefghijklmnopabcdefghijklmnop/page.html")
+            .expect("url");
+        let renderer_origin = url::Origin::Tuple(
+            "chrome-extension".to_owned(),
+            url::Host::Domain("abcdefghijklmnopabcdefghijklmnop".to_owned()),
+            0,
+        );
+        let mut tree = FrameTree::default();
+        tree.commit_main_document(&page, MainSpace::Set(net::AddressSpace::Local), None);
+        assert_eq!(
+            tree.address_space_for(&renderer_origin),
+            net::AddressSpace::Local,
+            "the renderer's extension origin names the committed document"
+        );
+    }
+
+    // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks
+    #[test]
+    fn only_the_renderer_that_committed_a_frame_may_speak_for_it() {
+        let mut tree = FrameTree::default();
+        let url = Url::parse("https://site.example/").expect("url");
+        let first = RendererAssignmentId::new(1);
+        let second = RendererAssignmentId::new(2);
+        tree.commit_main_document(&url, MainSpace::Inherit, Some(first));
+        assert!(tree.hosts_frame(first, FrameId::MAIN));
+        assert!(
+            !tree.hosts_frame(second, FrameId::MAIN),
+            "another renderer cannot speak for this tab's document"
+        );
+
+        let child = FrameId::new(4);
+        assert!(tree.register(
+            child,
+            FrameId::MAIN,
+            FrameKind::Child,
+            SandboxFlags::empty(),
+            first,
+        ));
+        assert!(tree.hosts_frame(first, child));
+        assert!(
+            !tree.hosts_frame(second, child),
+            "another renderer cannot speak for a frame it did not create"
+        );
+        assert!(
+            !tree.hosts_frame(first, FrameId::new(5)),
+            "a frame this tab never registered is not hosted"
+        );
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation
+    #[test]
+    fn advancing_the_document_keeps_its_host() {
+        let mut tree = FrameTree::default();
+        let host = RendererAssignmentId::new(1);
+        let start = Url::parse("https://site.example/start").expect("url");
+        tree.commit_main_document(&start, MainSpace::Inherit, Some(host));
+        let next = Url::parse("https://site.example/next").expect("url");
+        tree.advance_main_document(&next);
+        assert!(
+            tree.hosts_frame(host, FrameId::MAIN),
+            "a same-document URL change does not hand the document to another renderer"
+        );
+        assert_eq!(
+            tree.frame_url(FrameId::MAIN).as_deref(),
+            Some(next.as_str())
         );
     }
 }

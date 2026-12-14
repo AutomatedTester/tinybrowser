@@ -978,9 +978,11 @@ def run_wpt(
     binary: Path,
     final_args: list[str],
     manifest: Path,
-    record: int,
+    _record: int,
     options: Options,
     selection: str | None = None,
+    history: RetryHistory | None = None,
+    retry: bool = True,
 ) -> int:
     wpt_args = list(final_args)
     for flag, value in (
@@ -1005,7 +1007,6 @@ def run_wpt(
     if not has_option_exact("--no-manifest-update", final_args):
         lock_name = f"wpt-manifest-{sha16(str(manifest.resolve()))}.lock"
         manifest_lock = acquire_lock(lock_name, options, what=f"manifest {manifest}")
-    manifest_locked = manifest_lock is not None
     venv_lock = None
     if (
         has_option("--install-browser", final_args)
@@ -1026,14 +1027,6 @@ def run_wpt(
         if arg.startswith("--processes="):
             eprint(f"wpt: processes {arg.split('=', 1)[1]}")
             break
-
-    if record == 0 and not manifest_locked and venv_lock is None:
-        release_lock(manifest_lock)
-        try:
-            os.execv(str(exe), [str(exe), str(CLI), "_inner", *inner_argv])
-        except OSError as error:
-            return die("run webdriver", f"cannot exec {exe}: {error}")
-        raise AssertionError("unreachable")
 
     try:
         child = subprocess.Popen(
@@ -1062,6 +1055,19 @@ def run_wpt(
         signal.signal(signal.SIGINT, old_int)
     release_lock(venv_lock)
     release_lock(manifest_lock)
+    if retry and status == 0:
+        status = retry_webdriver(
+            wpt,
+            venv,
+            exe,
+            binary,
+            final_args,
+            manifest,
+            0,
+            options,
+            selection,
+            history or RetryHistory(),
+        )
     return status
 
 
@@ -1092,6 +1098,9 @@ def run_main(options: Options, argv: list[str]) -> int:
 
 
 def webdriver_main(options: Options, argv: list[str]) -> int:
+    argv, history, error = extract_retry_history(argv)
+    if error:
+        return die("run webdriver", error, 2)
     request = extract_shards(argv)
     if request.error:
         return die("run webdriver", request.error, 2)
@@ -1192,6 +1201,7 @@ def webdriver_main(options: Options, argv: list[str]) -> int:
                 record,
                 options,
                 selection,
+                history,
             )
         finally:
             include.unlink(missing_ok=True)
@@ -1205,6 +1215,7 @@ def webdriver_main(options: Options, argv: list[str]) -> int:
         record,
         options,
         selection,
+        history,
     )
 
 
@@ -1381,6 +1392,324 @@ def test262_main(options: Options, argv: list[str]) -> int:
         return die("run test262", f"cannot run {binary}: {error}")
 
 
+def read_report(path: Path) -> tuple[dict, list[dict]]:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    return data, list(data.get("results") or [])
+
+
+def write_report(path: Path, data: dict, results: list[dict]) -> None:
+    data["results"] = results
+    path.write_text(
+        json.dumps(data, separators=(",", ":"), sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+
+
+def merge_retry_results(results: list[dict], attempts: dict[str, list[dict]]) -> None:
+    for result in results:
+        test = result.get("test")
+        if test not in attempts:
+            continue
+        tries = attempts[test]
+        result["status"] = regression_issue.merged_retry_status(tries)
+        last = tries[-1]
+        result["subtests"] = last.get("subtests") or []
+        result["message"] = last.get("message", "")
+        result["retries"] = [
+            {
+                "status": attempt.get("status", "ERROR"),
+                "message": attempt.get("message", ""),
+                "subtests": attempt.get("subtests") or [],
+            }
+            for attempt in tries[1:]
+        ]
+
+
+@dataclass(frozen=True)
+class RetryHistory:
+    path: Path | None = None
+    sha: str | None = None
+    wpt_revision: str | None = None
+
+
+class RetryHistoryError(Exception):
+    """The published history exists but cannot be read."""
+
+
+def extract_retry_history(
+    argv: list[str],
+) -> tuple[list[str], RetryHistory, str | None]:
+    """Takes `--history`, `--sha`, and `--wpt-revision` out of a lane call."""
+    path: str | None = None
+    sha: str | None = None
+    revision: str | None = None
+    kept: list[str] = []
+    index = 0
+    while index < len(argv):
+        arg = argv[index]
+        if arg == "--":
+            kept.extend(argv[index:])
+            break
+        name, inline_sep, inline = arg.partition("=")
+        if name not in ("--history", "--sha", "--wpt-revision"):
+            kept.append(arg)
+            index += 1
+            continue
+        if inline_sep:
+            value = inline
+            step = 1
+        else:
+            if index + 1 >= len(argv) or argv[index + 1].startswith("-"):
+                return kept, RetryHistory(), f"{name} needs a value"
+            value = argv[index + 1]
+            step = 2
+        if not value:
+            return kept, RetryHistory(), f"{name} needs a value"
+        if name == "--history":
+            path = value
+        elif name == "--sha":
+            sha = value
+        else:
+            revision = value
+        index += step
+    return (
+        kept,
+        RetryHistory(
+            path=Path(path) if path is not None else None,
+            sha=sha,
+            wpt_revision=revision,
+        ),
+        None,
+    )
+
+
+def history_retry_files(report: Path, history: RetryHistory) -> list[str]:
+    """The reported files whose results are new against the published history."""
+    if history.path is None:
+        eprint("wpt: retry: no history path; skipping retries")
+        return []
+    if not history.path.is_file():
+        eprint(f"wpt: retry: no published history at {history.path}; skipping retries")
+        return []
+    with tempfile.TemporaryDirectory(prefix="wpt-retry-selection-") as scratch:
+        out = Path(scratch) / "selection.json"
+        command = [
+            str(wpt_report_binary()),
+            "retry-selection",
+            "--report",
+            str(report),
+            "--history",
+            str(history.path),
+            "--out",
+            str(out),
+        ]
+        if history.sha is not None:
+            command.extend(["--sha", history.sha])
+        if history.wpt_revision is not None:
+            command.extend(["--wpt-revision", history.wpt_revision])
+        result = subprocess.run(
+            command,
+            cwd=str(ROOT),
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        if result.returncode != 0:
+            message = result.stderr.strip() or f"wpt-report exited {result.returncode}"
+            raise RetryHistoryError(message)
+        selection = json.loads(out.read_text(encoding="utf-8"))
+    state = selection.get("state")
+    if state == "no-history":
+        eprint(f"wpt: retry: {history.path} holds no usable run; skipping retries")
+        return []
+    if state == "revision-mismatch":
+        eprint(
+            "wpt: retry: history has no run at WPT revision "
+            f"{selection.get('wpt_revision') or 'unknown'}; skipping retries"
+        )
+        return []
+    if state != "ok":
+        raise RetryHistoryError(f"unknown retry-selection state {state!r}")
+    new_results = selection.get("new_results") or []
+    files = sorted(selection.get("files") or [])
+    eprint(
+        f"wpt: retry: {len(new_results)} new results in {len(files)} files against "
+        f"{selection.get('comparable_runs', 0)} history runs"
+    )
+    return files
+
+
+def cap_retry_pending(pending: dict[str, dict]) -> dict[str, dict]:
+    if len(pending) <= regression_issue.RETRY_CAP:
+        eprint(f"wpt: retry: retrying {len(pending)} files")
+        return pending
+    ordered = dict(sorted(pending.items()))
+    eprint(
+        f"wpt: retry: {len(pending)} new files exceeds the cap "
+        f"{regression_issue.RETRY_CAP}; retrying the first {regression_issue.RETRY_CAP}"
+    )
+    return dict(list(ordered.items())[: regression_issue.RETRY_CAP])
+
+
+def retry_in_process(
+    binary: Path,
+    wpt: Path,
+    policy: list[str],
+    argv: list[str],
+    report: Path,
+    history: RetryHistory,
+) -> int:
+    data, results = read_report(report)
+    try:
+        files = history_retry_files(report, history)
+    except RetryHistoryError as error:
+        eprint(f"wpt: retry: {error}; skipping retries")
+        return 1
+    wanted = set(files)
+    pending = {
+        result["test"]: result for result in results if result.get("test") in wanted
+    }
+    if not pending:
+        return 0
+    pending = cap_retry_pending(pending)
+    attempts: dict[str, list[dict]] = {
+        test: [result] for test, result in pending.items()
+    }
+    flags = harness_flags_without_output(argv)
+    for attempt in range(1, regression_issue.RETRY_ATTEMPTS + 1):
+        if not pending:
+            break
+        paths = sorted({test.split("?", 1)[0].lstrip("/") for test in pending})
+        with tempfile.TemporaryDirectory(prefix="wpt-retry-") as scratch:
+            part = Path(scratch) / f"retry-{attempt}.json"
+            journal = Path(scratch) / f"retry-{attempt}.jsonl"
+            eprint(f"wpt: retry {attempt}: {len(paths)} files")
+            code = run_harness_windows(
+                binary,
+                wpt,
+                policy,
+                [*flags, *paths, "--report", str(part)],
+                journal,
+            )
+            if code != 0:
+                eprint(f"wpt: retry {attempt} exited {code}; keeping the first result")
+                break
+            _, retried = read_report(part)
+        found = 0
+        for result in retried:
+            test = result.get("test")
+            if not isinstance(test, str) or test not in pending:
+                continue
+            found += 1
+            attempts[test].append(result)
+            if not regression_issue.needs_retry(result):
+                pending.pop(test, None)
+        if found == 0:
+            break
+    merge_retry_results(results, attempts)
+    write_report(report, data, results)
+    return 0
+
+
+def without_option(args: list[str], option: str) -> list[str]:
+    kept: list[str] = []
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if arg == option:
+            index += 2
+            continue
+        if arg.startswith(f"{option}="):
+            index += 1
+            continue
+        kept.append(arg)
+        index += 1
+    return kept
+
+
+def retry_webdriver(
+    wpt: Path,
+    venv: Path,
+    exe: Path,
+    binary: Path,
+    final: list[str],
+    manifest: Path,
+    record: int,
+    options: Options,
+    selection: str | None,
+    history: RetryHistory,
+) -> int:
+    report_value = opt_value(final, "--log-wptreport")
+    if report_value is None:
+        return 0
+    report = Path(report_value)
+    data, results = read_report(report)
+    try:
+        files = history_retry_files(report, history)
+    except RetryHistoryError as error:
+        eprint(f"wpt: retry: {error}; skipping retries")
+        return 1
+    wanted = set(files)
+    pending = {
+        result["test"]: result for result in results if result.get("test") in wanted
+    }
+    if not pending:
+        return 0
+    pending = cap_retry_pending(pending)
+    attempts: dict[str, list[dict]] = {
+        test: [result] for test, result in pending.items()
+    }
+    base = without_option(
+        without_option(without_option(final, "--log-wptreport"), "--include-file"),
+        "--log-raw",
+    )
+    for attempt in range(1, regression_issue.RETRY_ATTEMPTS + 1):
+        if not pending:
+            break
+        with tempfile.TemporaryDirectory(prefix="wpt-retry-") as scratch:
+            include = Path(scratch) / f"retry-{attempt}.txt"
+            include.write_text("\n".join(sorted(pending)) + "\n", encoding="utf-8")
+            part = Path(scratch) / f"retry-{attempt}.json"
+            eprint(f"wpt: retry {attempt}: {len(pending)} files")
+            code = run_wpt(
+                wpt,
+                venv,
+                exe,
+                binary,
+                [
+                    *base,
+                    "--include-file",
+                    str(include),
+                    "--log-wptreport",
+                    str(part),
+                ],
+                manifest,
+                record,
+                options,
+                selection,
+                history,
+                retry=False,
+            )
+            if code != 0 or not part.is_file():
+                eprint(f"wpt: retry {attempt} exited {code}; keeping the first result")
+                break
+            _, retried = read_report(part)
+        found = 0
+        for result in retried:
+            test = result.get("test")
+            if not isinstance(test, str) or test not in pending:
+                continue
+            found += 1
+            attempts[test].append(result)
+            if not regression_issue.needs_retry(result):
+                pending.pop(test, None)
+        if found == 0:
+            break
+    merge_retry_results(results, attempts)
+    write_report(report, data, results)
+    return 0
+
+
 def in_process_main(options: Options, argv: list[str]) -> int:
     """`run in-process` — testharness, crashtest, and reftest in this process.
 
@@ -1397,6 +1726,9 @@ def in_process_main(options: Options, argv: list[str]) -> int:
     it until the selection is complete: a finished file is reported from the
     journal, an unfinished one becomes its own ERROR or TIMEOUT.
     """
+    argv, history, error = extract_retry_history(argv)
+    if error:
+        return die("run in-process", error, 2)
     argv = [arg for arg in argv if arg != "--exclude-testdriver"]
     if "--score" in argv:
         return die(
@@ -1437,13 +1769,24 @@ def in_process_main(options: Options, argv: list[str]) -> int:
             "--sidecar",
             sidecar.address,
         ]
+        report_value = opt_value(argv, "--report")
+        report = Path(report_value).resolve() if report_value else None
         if shards > 1:
-            return in_process_shards(
+            code = in_process_shards(
                 binary, wpt, policy, argv, shards, chosen, request.workers
             )
-        with tempfile.TemporaryDirectory(prefix="wpt-harness-journal-") as scratch:
-            journal = Path(scratch) / "journal.jsonl"
-            return run_harness_windows(binary, wpt, policy, argv, journal)
+        else:
+            with tempfile.TemporaryDirectory(prefix="wpt-harness-journal-") as scratch:
+                journal = Path(scratch) / "journal.jsonl"
+                code = run_harness_windows(binary, wpt, policy, argv, journal)
+        if (
+            code == 0
+            and report is not None
+            and report.is_file()
+            and "--baseline" not in argv
+        ):
+            code = retry_in_process(binary, wpt, policy, argv, report, history)
+        return code
     finally:
         sidecar.stop()
 
@@ -2687,6 +3030,24 @@ def _selftest() -> None:
     assert extract_options(["--lock-timeout", "soon"])[2] is not None
     assert extract_options(["--lock-timeout", "-1"])[2] is not None
     assert extract_options([])[0] == Options()
+    argv, history, error = extract_retry_history(
+        [
+            "dom/",
+            "--history",
+            "h.gz",
+            "--sha",
+            "s",
+            "--wpt-revision",
+            "r",
+            "--",
+            "--history",
+            "x",
+        ]
+    )
+    assert error is None
+    assert argv == ["dom/", "--", "--history", "x"]
+    assert history == RetryHistory(Path("h.gz"), "s", "r")
+    assert extract_retry_history(["--history"])[2] is not None
     chosen = Options(
         binary="/x",
         wpt_root="/w",
@@ -2832,6 +3193,7 @@ def _selftest() -> None:
     _selftest_corpus()
     _selftest_merge()
     _selftest_publish()
+    _selftest_retry()
     _selftest_summary()
     _selftest_shards()
     regression_issue.selftest()
@@ -3255,7 +3617,13 @@ def _selftest_merge() -> None:
         assert record["totals"]["subtest_fail"] == 1
         assert record["areas"]["dom"]["unexpected"] == 1
         assert record["failures"] == [
-            {"test": "/dom/x.html", "subtest": "s", "status": "FAIL"}
+            {
+                "test": "/dom/x.html",
+                "subtest": "s",
+                "status": "FAIL",
+                "chunk": "failing",
+                "message": "",
+            }
         ]
 
         stdout, stderr = io.StringIO(), io.StringIO()
@@ -3332,9 +3700,11 @@ def _selftest_publish() -> None:
         "time_end": 1_800_000_000,
         "totals": {"tests": 3, "subtests": 10},
         "areas": {},
+        "measured": ["/dom/a.html", "/dom/b.html", "/dom/c.html", "/dom/d.html"],
         "failures": [
             {"test": "/dom/a.html", "subtest": "", "status": "TIMEOUT"},
             {"test": "/dom/b.html", "subtest": "", "status": "FAIL"},
+            {"test": "/dom/c.html", "subtest": "s", "status": "TIMEOUT"},
             {"test": "/dom/d.html", "subtest": "", "status": "TIMEOUT"},
         ],
     }
@@ -3353,9 +3723,34 @@ def _selftest_publish() -> None:
         assert latest["product_revision"] == "aaa"
         assert "failures" not in latest
         assert _read_failures_gz(data / "failures.jsonl.gz") == [
-            {"status": "TIMEOUT", "test": "/dom/a.html", "subtest": ""},
-            {"status": "FAIL", "test": "/dom/b.html", "subtest": ""},
-            {"status": "TIMEOUT", "test": "/dom/d.html", "subtest": ""},
+            {
+                "status": "TIMEOUT",
+                "test": "/dom/a.html",
+                "subtest": "",
+                "chunk": "",
+                "message": "",
+            },
+            {
+                "status": "FAIL",
+                "test": "/dom/b.html",
+                "subtest": "",
+                "chunk": "",
+                "message": "",
+            },
+            {
+                "status": "TIMEOUT",
+                "test": "/dom/c.html",
+                "subtest": "s",
+                "chunk": "",
+                "message": "",
+            },
+            {
+                "status": "TIMEOUT",
+                "test": "/dom/d.html",
+                "subtest": "",
+                "chunk": "",
+                "message": "",
+            },
         ]
         assert not (data / "previous.json").exists()
         index = json.loads((data / "index.json").read_text())
@@ -3368,6 +3763,12 @@ def _selftest_publish() -> None:
         updated = json.loads(json.dumps(record))
         updated.update(product_revision="bbb", time_end=1_800_000_100)
         updated["totals"]["subtests"] = 20
+        updated["measured"] = [
+            "/dom/a.html",
+            "/dom/b.html",
+            "/dom/c.html",
+            "/dom/d.html",
+        ]
         updated["failures"] = [
             {"test": "/dom/b.html", "subtest": "", "status": "TIMEOUT"},
             {"test": "/dom/c.html", "subtest": "s", "status": "FAIL"},
@@ -3385,7 +3786,7 @@ def _selftest_publish() -> None:
         assert [(e["test"], e["status"]) for e in diff["regressions"]] == [
             ("/dom/c.html", "FAIL")
         ]
-        assert [e["test"] for e in diff["new_timeouts"]] == []
+        assert [e["test"] for e in diff["new_timeouts"]] == ["/dom/b.html"]
         assert [(e["test"], e.get("subtest")) for e in diff["newly_measured"]] == [
             ("/dom/d.html", "x"),
             ("/dom/d.html", "y"),
@@ -3437,6 +3838,119 @@ def _selftest_publish() -> None:
             assert _read_failures_gz(data / "failures.jsonl.gz") == []
 
 
+def _selftest_retry() -> None:
+    """Only results new against the published history are retried."""
+
+    def history_run(measured: list[str], failures: list[dict]) -> dict:
+        return {
+            "sha": "old",
+            "wpt_revision": "w1",
+            "date": "2026-12-01T00:00:00Z",
+            "measured": measured,
+            "failures": failures,
+        }
+
+    report = {
+        "run_info": {"revision": "w1"},
+        "results": [
+            {
+                "test": "/dom/same.html",
+                "status": "OK",
+                "subtests": [
+                    {"name": "a", "status": "FAIL", "expected": "PASS"},
+                ],
+            },
+            {
+                "test": "/dom/changed.html",
+                "status": "OK",
+                "subtests": [
+                    {"name": "a", "status": "TIMEOUT", "expected": "PASS"},
+                ],
+            },
+            {
+                "test": "/dom/new.html",
+                "status": "TIMEOUT",
+                "message": "harness budget elapsed",
+                "subtests": [],
+            },
+            {
+                "test": "/dom/expected.html",
+                "status": "TIMEOUT",
+                "subtests": [],
+            },
+        ],
+    }
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        report_path = tmp / "report.json"
+        report_path.write_text(json.dumps(report))
+        history_path = tmp / "history.jsonl.gz"
+        with gzip.open(history_path, "wt", encoding="utf-8") as handle:
+            handle.write(
+                json.dumps(
+                    history_run(
+                        ["/dom/same.html", "/dom/changed.html", "/dom/expected.html"],
+                        [
+                            {
+                                "test": "/dom/same.html",
+                                "subtest": "a",
+                                "status": "FAIL",
+                            },
+                            {
+                                "test": "/dom/changed.html",
+                                "subtest": "a",
+                                "status": "FAIL",
+                            },
+                            {
+                                "test": "/dom/expected.html",
+                                "subtest": "",
+                                "status": "TIMEOUT",
+                            },
+                        ],
+                    )
+                )
+                + "\n"
+            )
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            files = history_retry_files(
+                report_path,
+                RetryHistory(path=history_path, sha="new", wpt_revision="w1"),
+            )
+        assert files == ["/dom/changed.html", "/dom/new.html"]
+        assert "2 new results in 2 files against 1 history runs" in stderr.getvalue()
+
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            files = history_retry_files(
+                report_path,
+                RetryHistory(path=tmp / "absent.jsonl.gz", wpt_revision="w1"),
+            )
+        assert files == []
+        assert "no published history" in stderr.getvalue()
+
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            files = history_retry_files(
+                report_path,
+                RetryHistory(path=history_path, wpt_revision="w2"),
+            )
+        assert files == []
+        assert "no run at WPT revision w2" in stderr.getvalue()
+
+        unreadable = tmp / "unreadable.jsonl.gz"
+        unreadable.write_bytes(b"not gzip")
+        try:
+            history_retry_files(
+                report_path,
+                RetryHistory(path=unreadable, wpt_revision="w1"),
+            )
+        except RetryHistoryError as error:
+            assert "unreadable.jsonl.gz" in str(error)
+        else:
+            raise AssertionError("unreadable history must be reported")
+
+
 def _selftest_summary() -> None:
     """summary_main delegates to wpt-report and formats regressions.json."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -3462,7 +3976,7 @@ def _selftest_summary() -> None:
         assert summary_main([]) == 2
 
 
-TOP_HELP = """tinybrowser WPT harness: run | score | rerun | merge | corpus | publish | summary | regression-paths | regression-issue | profile | failures | baseline | manifest | overnight | selftest
+TOP_HELP = """tinybrowser WPT harness: run | score | rerun | merge | corpus | publish | summary | report-health | regression-issue | regression-state | profile | failures | baseline | manifest | overnight | selftest
 
 Lanes — `run <lane>`, required, one executor each:
   run in-process PATH... [--jobs N] [--report FILE] [--baseline FILE]
@@ -3529,17 +4043,22 @@ Reports and diffs:
     Print the regression summary the review pass reads from a published
     data directory: file-level regressions first, then a subtest sample,
     then the timeout/newly-measured/fix counts.
-  regression-paths --diff regressions.json --reports DIR
-    Print the harness-lane files of a published regression diff, one WPT path
-    per line, for a recheck run.
-  regression-issue --diff regressions.json --reports DIR --new REPORT... --old REPORT...
-                   --repo-url URL --run-url URL --date YYYY-MM-DD
-                   --summary-out FILE --out FILE --flaky-body FILE --flaky-out FILE
-    Classify each regressed file from the recheck reports at the new and the
-    previous commit. Writes the classification to --summary-out, the
-    regression issue body to --out when a file regressed or could not be
-    rerun, and the updated flaky tally (merged from --flaky-body) to
-    --flaky-out when a file was flaky.
+  report-health --report FILE --chunk NAME --max-infra N --summary-out FILE
+    Rewrite the report's infrastructure failures to INFRA and print the
+    per-cause counts. Exits 1 when the chunk has more than N INFRA results.
+  regression-issue --diff regressions.json --state FILE --history history.jsonl.gz
+                    --repo-url URL --run-url URL --results-url URL
+                    --out FILE --state-out FILE --flaky-out FILE
+                    --flaky-state-out FILE --date YYYY-MM-DD
+    Render both issue bodies from published data. The regression body lists the
+    open records in --state and writes open/close to --state-out. The flaky body
+    derives its rows from the history window and writes open/close to
+    --flaky-state-out. Both bodies cap their rows by rendered size and link the
+    full list in the results repo.
+  regression-state --diff regressions.json --previous-state FILE --out FILE
+    Merge the current diff into the open regression records in --previous-state
+    and write the result for the next run. The publish step commits this file
+    with the rest of the results repo, so the issue body is never the database.
   failures [LOG...]
     Print the canonical failure list of a `--score` log, one
     `STATUS PATH :: SUBTEST` line per failing result, sorted and deduplicated.
@@ -3628,10 +4147,12 @@ def main(argv: list[str] | None = None) -> int:
         return publish_main(args)
     if command == "summary":
         return summary_main(args)
-    if command == "regression-paths":
-        return regression_issue.paths_main(args)
+    if command == "report-health":
+        return regression_issue.report_health_main(args)
     if command == "regression-issue":
         return regression_issue.issue_main(args)
+    if command == "regression-state":
+        return regression_issue.state_main(args)
     if command == "corpus":
         return corpus_main(args)
     if command == "profile":
@@ -3656,7 +4177,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     return die(
         "wpt",
-        f"unknown command {command}; expected run | score | rerun | merge | publish | summary | regression-paths | regression-issue | profile | failures | baseline | manifest | overnight | selftest",
+        f"unknown command {command}; expected run | score | rerun | merge | publish | summary | report-health | regression-issue | regression-state | profile | failures | baseline | manifest | overnight | selftest",
         2,
     )
 

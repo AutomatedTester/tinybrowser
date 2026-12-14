@@ -10,6 +10,7 @@ use url::Url;
 use crate::actor::TabId;
 use crate::broadcast::RendererEventHub;
 use crate::emulation::{DownloadBehavior, EmulationConfig, EmulationUpdate, Target};
+use crate::extension::{ExtensionApi, ExtensionRegistry};
 use crate::intercept::NetworkBroker;
 use crate::network::{NetworkContext, TabNetworkHandle, TransportConfig};
 use crate::profile::store::ProfileStorage;
@@ -75,7 +76,6 @@ pub struct UserContextOptions {
     pub identity: Option<net::ValidIdentity>,
     pub time_zone: Option<String>,
     pub accept_insecure_certs: Option<bool>,
-    #[cfg(not(target_family = "wasm"))]
     pub proxy: Option<net::ProxyRules>,
     pub prompt_behavior: Option<crate::prompt::PromptBehaviorMap>,
 }
@@ -85,7 +85,6 @@ pub(crate) struct ResolvedUserContextOptions {
     pub(crate) identity: Option<net::ValidIdentity>,
     pub(crate) time_zone: Option<renderer::TimeZone>,
     pub(crate) accept_insecure_certs: Option<bool>,
-    #[cfg(not(target_family = "wasm"))]
     pub(crate) proxy: Option<net::ProxyRules>,
     pub(crate) prompt_behavior: Option<crate::prompt::PromptBehaviorMap>,
 }
@@ -97,11 +96,7 @@ impl ResolvedUserContextOptions {
             #[cfg(not(target_family = "wasm"))]
             TransportConfig::Native(_) => true,
             TransportConfig::Custom(_) => {
-                #[cfg(not(target_family = "wasm"))]
-                let proxy_requested = self.proxy.is_some();
-                #[cfg(target_family = "wasm")]
-                let proxy_requested = false;
-                self.accept_insecure_certs != Some(true) && !proxy_requested
+                self.accept_insecure_certs != Some(true) && self.proxy.is_none()
             }
         }
     }
@@ -210,8 +205,6 @@ pub(crate) struct ContextEmulation {
     default_time_zone: Option<renderer::TimeZone>,
     // https://w3c.github.io/webdriver-bidi/#timezone-overrides-map
     time_zone: RwLock<Option<renderer::TimeZone>>,
-    // https://w3c.github.io/webdriver-bidi/#emulated-user-agent-user-context-user-agent
-    identity: RwLock<Option<net::ValidIdentity>>,
     // https://w3c.github.io/webdriver-bidi/#webdriver-configuration
     config: Arc<RwLock<EmulationConfig>>,
 }
@@ -236,7 +229,6 @@ impl ContextEmulation {
             user_context,
             default_time_zone,
             time_zone: RwLock::new(None),
-            identity: RwLock::new(None),
             config,
         }
     }
@@ -257,6 +249,15 @@ impl ContextEmulation {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .locale(tab, &self.user_context)
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-network-is-offline
+    #[must_use]
+    pub(crate) fn offline(&self, tab: Option<TabId>) -> bool {
+        self.config
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .offline(tab, &self.user_context)
     }
 
     // https://w3c.github.io/webdriver-bidi/#get-download-behavior
@@ -288,17 +289,17 @@ impl ContextEmulation {
     // https://w3c.github.io/webdriver-bidi/#command-emulation-setUserAgentOverride
     #[must_use]
     pub(crate) fn identity(&self) -> Option<net::ValidIdentity> {
-        self.identity
+        self.config
             .read()
             .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+            .identity(&self.user_context)
     }
 
     fn set_identity(&self, identity: Option<net::ValidIdentity>) {
-        *self
-            .identity
+        self.config
             .write()
-            .unwrap_or_else(PoisonError::into_inner) = identity;
+            .unwrap_or_else(PoisonError::into_inner)
+            .store_identity(Target::UserContext(self.user_context.clone()), identity);
     }
 }
 
@@ -311,6 +312,9 @@ pub(crate) struct PartitionServices {
     pub(crate) events: Arc<RendererEventHub>,
     pub(crate) init_scripts: Arc<ContextInitScripts>,
     pub(crate) emulation: Arc<ContextEmulation>,
+    pub(crate) extensions: Arc<ExtensionApi>,
+    // https://w3c.github.io/ServiceWorker/#service-worker-registration-concept — registrations belong to a storage partition, not a renderer.
+    pub(crate) service_workers: Arc<crate::service_worker::ServiceWorkerBroker>,
 }
 
 struct StoragePartition {
@@ -319,17 +323,29 @@ struct StoragePartition {
     identity: net::ValidIdentity,
 }
 
+// https://developer.chrome.com/docs/extensions/reference/api/userScripts — these switches belong to the whole browser, so one value names all three.
+pub(crate) struct ExtensionOptions {
+    pub permission_request: Option<Arc<crate::extension::PermissionRequestHandler>>,
+    pub test_enabled: bool,
+    pub allow_user_scripts: bool,
+}
+
 pub(crate) struct BrowserContext {
     store: Arc<dyn ProfileStorage>,
     base_network: net::AgentOptions,
     transport: TransportConfig,
     broker: Arc<NetworkBroker>,
+    extensions: Arc<ExtensionRegistry>,
+    extension_api: Arc<ExtensionApi>,
     default_partition: Arc<StoragePartition>,
+    cookie_stores: Arc<crate::storage::CookieStores>,
     ephemeral: RwLock<HashMap<UserContextId, Arc<StoragePartition>>>,
     next_user_context: AtomicU64,
     sessions: Arc<SessionStorage>,
     // https://w3c.github.io/webdriver-bidi/#webdriver-configuration
     emulation: Arc<RwLock<EmulationConfig>>,
+    // https://developer.chrome.com/docs/extensions/develop/concepts/service-workers/lifecycle — every user context of this browser shares the configured idle limit
+    service_worker_idle_timeout: std::time::Duration,
 }
 
 impl BrowserContext {
@@ -338,12 +354,46 @@ impl BrowserContext {
         network_options: net::AgentOptions,
         transport: TransportConfig,
         broker: Arc<NetworkBroker>,
+        ExtensionOptions {
+            permission_request,
+            test_enabled,
+            allow_user_scripts,
+        }: ExtensionOptions,
+        service_worker_idle_timeout: std::time::Duration,
+        tabs: crate::browser::TabRegistry,
     ) -> io::Result<Self> {
         let cookies = Arc::new(CookieStore::new(network_options.clock.clone()));
         store.load_cookies(&cookies)?;
+        let cookie_stores = Arc::new(crate::storage::CookieStores::default());
+        cookie_stores.register(
+            UserContextId::default_context().as_str(),
+            Arc::clone(&cookies),
+        );
         let mut default_options = network_options.clone();
         default_options.cookie_jar = Some(cookies.jar());
         let default_transport = transport.build();
+        let extensions = Arc::new(ExtensionRegistry::open(
+            Arc::clone(&store),
+            net::Agent::with_transport(
+                {
+                    let mut options = network_options.clone();
+                    options.cookie_jar = None;
+                    options
+                },
+                transport.build(),
+            ),
+        )?);
+        let extension_api = ExtensionApi::open(
+            Arc::clone(&extensions),
+            Arc::clone(&store),
+            network_options.clock.clone(),
+            network_options.identity.as_identity().languages.clone(),
+            permission_request,
+            test_enabled,
+            allow_user_scripts,
+            tabs,
+            Arc::clone(&cookie_stores),
+        )?;
         let config = Arc::new(RwLock::new(EmulationConfig::default()));
         let emulation = Arc::new(ContextEmulation::new(
             UserContextId::default_context(),
@@ -356,17 +406,27 @@ impl BrowserContext {
             Arc::clone(&broker),
             UserContextId::default_context(),
             Arc::clone(&emulation),
+            Arc::clone(&extensions),
         );
         let identity = network.identity();
         let local_storage = Arc::new(StorageAreas::default());
         store.load_local_storage(&local_storage)?;
         let indexed_db = Arc::new(StorageAreas::default());
         store.load_indexed_db(&indexed_db)?;
+        let service_workers = Arc::new(
+            crate::service_worker::ServiceWorkerBroker::with_idle_timeout(
+                service_worker_idle_timeout,
+            ),
+        );
+        // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — the extension API hands an event to the profile's single worker broker
+        extension_api.attach_worker_broker(Arc::downgrade(&service_workers));
         Ok(Self {
             store,
             base_network: network_options,
             transport,
             broker,
+            extensions,
+            extension_api: Arc::clone(&extension_api),
             default_partition: Arc::new(StoragePartition {
                 network,
                 identity,
@@ -378,12 +438,16 @@ impl BrowserContext {
                     events: Arc::new(RendererEventHub::default()),
                     init_scripts: Arc::new(ContextInitScripts::default()),
                     emulation,
+                    extensions: extension_api,
+                    service_workers,
                 },
             }),
             ephemeral: RwLock::new(HashMap::new()),
+            cookie_stores,
             next_user_context: AtomicU64::new(1),
             sessions: Arc::new(SessionStorage::default()),
             emulation: config,
+            service_worker_idle_timeout,
         })
     }
 
@@ -418,12 +482,20 @@ impl BrowserContext {
         agent_options.identity = identity.clone();
         agent_options.cookie_jar = Some(cookies.jar());
         #[cfg(not(target_family = "wasm"))]
-        let transport = self
-            .transport
-            .for_user_context(options.accept_insecure_certs, options.proxy)
-            .build();
+        let transport = {
+            let mut transport = self.transport.for_user_context();
+            if let TransportConfig::Native(native) = &mut transport {
+                if let Some(accept) = options.accept_insecure_certs {
+                    native.accept_invalid_certs = accept;
+                }
+                if let Some(proxy) = options.proxy {
+                    native.proxy = net::ProxyConfig::Rules(Box::new(proxy));
+                }
+            }
+            transport.build()
+        };
         #[cfg(target_family = "wasm")]
-        let transport = self.transport.build();
+        let transport = self.transport.for_user_context().build();
         let emulation = Arc::new(ContextEmulation::new(
             id.clone(),
             options.time_zone,
@@ -435,7 +507,10 @@ impl BrowserContext {
             Arc::clone(&self.broker),
             id.clone(),
             Arc::clone(&emulation),
+            Arc::clone(&self.extensions),
         );
+        self.cookie_stores
+            .register(id.as_str(), Arc::clone(&cookies));
         self.ephemeral
             .write()
             .unwrap_or_else(PoisonError::into_inner)
@@ -452,6 +527,12 @@ impl BrowserContext {
                         events: Arc::new(RendererEventHub::default()),
                         init_scripts: Arc::new(ContextInitScripts::default()),
                         emulation,
+                        extensions: Arc::clone(&self.extension_api),
+                        service_workers: Arc::new(
+                            crate::service_worker::ServiceWorkerBroker::with_idle_timeout(
+                                self.service_worker_idle_timeout,
+                            ),
+                        ),
                     },
                 }),
             );
@@ -466,15 +547,33 @@ impl BrowserContext {
             .ephemeral
             .write()
             .unwrap_or_else(PoisonError::into_inner)
-            .remove(id)
-            .is_some();
-        if removed {
-            self.emulation
-                .write()
-                .unwrap_or_else(PoisonError::into_inner)
-                .forget_user_context(id);
+            .remove(id);
+        let Some(partition) = removed else {
+            return false;
+        };
+        // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/storage_partition_impl.cc — destroying a temporary profile destroys its storage partition, and that stops the partition's service workers before its services go away.
+        partition.services.service_workers.shutdown();
+        self.cookie_stores.unregister(id.as_str());
+        self.emulation
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .forget_user_context(id);
+        true
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/storage_partition_impl.cc — every storage partition of the context is destroyed at browser shutdown, so every one of their service workers stops here.
+    pub(crate) fn shutdown_service_workers(&self) {
+        self.default_partition.services.service_workers.shutdown();
+        let ephemeral: Vec<Arc<StoragePartition>> = self
+            .ephemeral
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect();
+        for partition in ephemeral {
+            partition.services.service_workers.shutdown();
         }
-        removed
     }
 
     #[must_use]
@@ -547,6 +646,21 @@ impl BrowserContext {
             .is_some()
     }
 
+    // https://w3c.github.io/webdriver-bidi/#command-emulation-setUserAgentOverride
+    pub(crate) fn set_global_identity_override(
+        &self,
+        identity: renderer::Override<net::ValidIdentity>,
+    ) {
+        let identity = match identity {
+            renderer::Override::Set(identity) => Some(identity),
+            renderer::Override::Clear => None,
+        };
+        self.emulation
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .store_identity(Target::Global, identity);
+    }
+
     // https://w3c.github.io/webdriver-bidi/#store-webdriver-configuration
     #[must_use]
     pub(crate) fn store_emulation(&self, target: Target, update: EmulationUpdate) -> bool {
@@ -613,6 +727,115 @@ impl BrowserContext {
             .map(|partition| partition.services.clone())
     }
 
+    // https://w3c.github.io/ServiceWorker/#run-service-worker-algorithm — a worker's renderer needs the partition's network and storage services, not a tab's.
+    pub(crate) fn service_worker_partition(
+        &self,
+        context: &UserContextId,
+    ) -> Option<(crate::network::TabNetworkHandle, PartitionServices)> {
+        self.partition(context)
+            .map(|partition| (partition.network.tab_handle(), partition.services.clone()))
+    }
+
+    // https://w3c.github.io/ServiceWorker/#run-service-worker-algorithm — the browser, not a client renderer, assigns the renderer that hosts a worker.
+    pub(crate) fn install_service_worker_hosts(
+        self: &Arc<Self>,
+        context: &UserContextId,
+        renderers: std::sync::Weak<crate::manager::RendererProcessManager>,
+    ) {
+        let Some(partition) = self.partition(context) else {
+            return;
+        };
+        partition.services.service_workers.attach_hosts(Arc::new(
+            crate::service_worker::BrowserRendererHosts::new(
+                Arc::downgrade(self),
+                renderers,
+                context.clone(),
+            ),
+        ));
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — ActivateExtension starts the manifest's background script as the extension's service worker
+    pub(crate) async fn register_extension_worker(
+        self: &Arc<Self>,
+        extension: ::extensions::ExtensionId,
+    ) {
+        let Some(package) = self.extensions.package(extension) else {
+            return;
+        };
+        let Some(background) = package.manifest().background.clone() else {
+            return;
+        };
+        let Some(partition) = self.partition(&UserContextId::default_context()) else {
+            return;
+        };
+        let Some(script_url) = Url::parse(&crate::extension::extension_url(
+            extension,
+            &background.service_worker,
+        ))
+        .ok() else {
+            logging::warn!(
+                target: "browser::extension",
+                "extension {extension} has an invalid background script"
+            );
+            return;
+        };
+        let Some(scope) = Url::parse(&crate::extension::extension_url(extension, "/")).ok() else {
+            return;
+        };
+        let worker_type = if background.module {
+            service_workers::WorkerType::Module
+        } else {
+            service_workers::WorkerType::Classic
+        };
+        if let Err(error) = partition
+            .services
+            .service_workers
+            .register_extension_worker(extension, script_url, scope, worker_type)
+            .await
+        {
+            logging::warn!(
+                target: "browser::extension",
+                "extension {extension} background worker failed to install: {error:?}"
+            );
+        }
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — a profile load verifies the stored registration instead of reinstalling it
+    pub(crate) fn restore_extension_workers(&self) {
+        let Some(partition) = self.partition(&UserContextId::default_context()) else {
+            return;
+        };
+        for installed in self.extensions.installed() {
+            let extension = installed.id;
+            let Some(stored) = self.extensions.stored(extension) else {
+                continue;
+            };
+            let Some(background) = stored.package.manifest().background.clone() else {
+                continue;
+            };
+            let Ok(script_url) = Url::parse(&crate::extension::extension_url(
+                extension,
+                &background.service_worker,
+            )) else {
+                continue;
+            };
+            let Ok(scope) = Url::parse(&crate::extension::extension_url(extension, "/")) else {
+                continue;
+            };
+            let worker_type = if background.module {
+                service_workers::WorkerType::Module
+            } else {
+                service_workers::WorkerType::Classic
+            };
+            partition.services.service_workers.restore_extension_worker(
+                extension,
+                script_url,
+                scope,
+                worker_type,
+            );
+        }
+    }
+
     #[must_use]
     pub(crate) fn session_storage(&self) -> Arc<SessionStorage> {
         Arc::clone(&self.sessions)
@@ -637,6 +860,15 @@ impl BrowserContext {
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .forget_tab(tab);
+        self.default_partition.network.dnr_forget_tab(tab);
+        for partition in self
+            .ephemeral
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+        {
+            partition.network.dnr_forget_tab(tab);
+        }
     }
 
     pub(crate) async fn persist(&self) -> io::Result<()> {
@@ -645,6 +877,16 @@ impl BrowserContext {
         let local_storage = Arc::clone(&self.default_partition.services.local_storage);
         let indexed_db = Arc::clone(&self.default_partition.services.indexed_db);
         crate::profile::save::persist(store, cookies, local_storage, indexed_db).await
+    }
+
+    #[must_use]
+    pub(crate) fn extensions(&self) -> &Arc<ExtensionRegistry> {
+        &self.extensions
+    }
+
+    #[must_use]
+    pub(crate) fn extension_api(&self) -> &Arc<ExtensionApi> {
+        &self.extension_api
     }
 
     #[must_use]
@@ -718,7 +960,7 @@ impl BrowserContext {
         name: Option<&str>,
     ) -> usize {
         self.partition(context).map_or(0, |partition| {
-            partition.services.cookies.delete_for_url(url, name)
+            partition.services.cookies.delete_for_url(url, name, None)
         })
     }
 
@@ -739,7 +981,10 @@ impl BrowserContext {
 mod tests {
     use std::sync::Arc;
 
-    use super::{BrowserContext, ContextInitScripts, ResolvedUserContextOptions, UserContextId};
+    use super::{
+        BrowserContext, ContextInitScripts, ExtensionOptions, ResolvedUserContextOptions,
+        UserContextId,
+    };
     use crate::actor::TabId;
     use crate::emulation::{EmulationUpdate, Target};
     use crate::intercept::NetworkBroker;
@@ -752,6 +997,13 @@ mod tests {
             net::AgentOptions::default(),
             TransportConfig::Native(net::NativeOptions::default()),
             Arc::new(NetworkBroker::new()),
+            ExtensionOptions {
+                permission_request: None,
+                test_enabled: false,
+                allow_user_scripts: false,
+            },
+            std::time::Duration::from_secs(30),
+            crate::browser::TabRegistry::new(),
         )
         .expect("context")
     }
@@ -1005,6 +1257,50 @@ mod tests {
             context.set_user_context_identity_override(&user_context, renderer::Override::Clear)
         );
         assert_eq!(after.identity(), base);
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-emulation-setUserAgentOverride
+    #[test]
+    fn an_identity_override_resolves_global_then_user_context_then_tab() {
+        let context = context();
+        let global = identity("global-agent/1.0");
+        let user_context = context.create_user_context(ResolvedUserContextOptions::default());
+        let handle = context.tab_network(&user_context).expect("network");
+        let base = context
+            .user_context_identity(&user_context)
+            .expect("user context identity");
+
+        context.set_global_identity_override(renderer::Override::Set(global.clone()));
+        assert_eq!(handle.identity(), global, "a tab reads the global override");
+        assert_eq!(
+            context
+                .tab_network(&UserContextId::default_context())
+                .expect("network")
+                .identity(),
+            global,
+            "the global override reaches every user context"
+        );
+
+        let scoped = identity("context-agent/2.0");
+        assert!(context.set_user_context_identity_override(
+            &user_context,
+            renderer::Override::Set(scoped.clone())
+        ));
+        assert_eq!(handle.identity(), scoped, "a user context beats global");
+
+        let own = identity("tab-agent/3.0");
+        handle.set_identity(Some(own.clone()));
+        assert_eq!(handle.identity(), own, "a tab beats its user context");
+        handle.set_identity(None);
+        assert_eq!(handle.identity(), scoped);
+
+        assert!(
+            context.set_user_context_identity_override(&user_context, renderer::Override::Clear)
+        );
+        assert_eq!(handle.identity(), global, "clearing falls back to global");
+
+        context.set_global_identity_override(renderer::Override::Clear);
+        assert_eq!(handle.identity(), base);
     }
 
     #[test]

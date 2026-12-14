@@ -4,9 +4,12 @@ use std::time::{Duration, Instant};
 
 use renderer::{
     BrowsingContextHost, DialCancellation, DialCompletion, DialRequest, Engine, EngineGroup,
-    EntryId, FrameId, MAX_RESPONSE_BODY_BYTES, MessagingHost, NetworkHost, Stop, StorageChange,
-    StorageError, StorageHost, StorageKind, TURN_SCRIPT_BUDGET, TabError,
+    EntryId, ExtensionApiCall, ExtensionApiEvent, ExtensionApiReply, ExtensionContext,
+    ExtensionHost, FrameId, MAX_RESPONSE_BODY_BYTES, MessagingHost, NetworkHost, ServiceWorkerHost,
+    ServiceWorkerOutcome, Stop, StorageChange, StorageError, StorageHost, StorageKind,
+    TURN_SCRIPT_BUDGET, TabError,
 };
+use service_workers::{JobError, RegistrationSnapshot, UpdateViaCache, WorkerType};
 use tokio::sync::Notify;
 use url::Url;
 
@@ -15,7 +18,8 @@ use crate::wire::MAX_BODY_CHUNK_BYTES;
 use crate::wire::{
     BodyChunk, BrowserCall, BrowsingContextCall, Command, FromRenderer, HostNotice, MessagingCall,
     NetworkCall, RendererAssignmentId, RendererCall, RendererNotice, RendererReply, Reply,
-    ResponseStart, ServiceCall, ServiceReply, StorageCall, ToRenderer,
+    ResponseStart, ScreencastCommand, ServiceCall, ServiceReply, ServiceWorkerCall,
+    ServiceWorkerReply, StorageCall, ToRenderer, WebSocketCall, WebSocketOpen,
 };
 use renderer::{OpenerPolicy, WindowId};
 
@@ -153,6 +157,48 @@ impl NetworkHost for HostServices {
             Some(ServiceReply::Dial(outcome)) => *outcome,
             _ => Err(renderer::DialFailure::Connect),
         }
+    }
+
+    // https://websockets.spec.whatwg.org/#concept-websocket-establish
+    fn websocket_open(&self, request: renderer::WebSocketOpenRequest) -> bool {
+        matches!(
+            self.call(ServiceCall::WebSocket(WebSocketCall::Open(Box::new(
+                WebSocketOpen {
+                    id: request.id,
+                    target: request.target,
+                    url: request.url,
+                    initiator: request.initiator,
+                    protocols: request.protocols,
+                },
+            )))),
+            Some(ServiceReply::Unit)
+        )
+    }
+
+    // https://websockets.spec.whatwg.org/#dom-websocket-send
+    fn websocket_send(
+        &self,
+        id: renderer::WebSocketId,
+        payload: renderer::WebSocketPayload,
+    ) -> bool {
+        matches!(
+            self.call(ServiceCall::WebSocket(WebSocketCall::Send { id, payload })),
+            Some(ServiceReply::Unit)
+        )
+    }
+
+    // https://websockets.spec.whatwg.org/#dom-websocket-close
+    fn websocket_close(&self, id: renderer::WebSocketId, code: u16, reason: &str) {
+        let _reply = self.call(ServiceCall::WebSocket(WebSocketCall::Close {
+            id,
+            code,
+            reason: reason.to_owned(),
+        }));
+    }
+
+    // https://websockets.spec.whatwg.org/#close-the-websocket
+    fn websocket_cancel(&self, id: renderer::WebSocketId) {
+        let _reply = self.call(ServiceCall::WebSocket(WebSocketCall::Cancel { id }));
     }
 }
 
@@ -311,7 +357,7 @@ impl StorageHost for HostServices {
         &self,
         scope: u64,
         origin: &renderer::SerializedOrigin,
-        contents: String,
+        contents: Vec<u8>,
         content_type: String,
     ) -> Option<String> {
         match self.call(ServiceCall::Storage(StorageCall::BlobCreate {
@@ -504,6 +550,205 @@ impl MessagingHost for HostServices {
     }
 }
 
+impl ExtensionHost for HostServices {
+    fn extension_call(
+        &self,
+        context: ExtensionContext,
+        frame: FrameId,
+        call: ExtensionApiCall,
+    ) -> ExtensionApiReply {
+        match self.call(ServiceCall::Extension {
+            context,
+            frame,
+            call,
+        }) {
+            Some(ServiceReply::Extension(reply)) => reply,
+            _ => ExtensionApiReply::Error {
+                message: "extension APIs are unavailable".to_owned(),
+            },
+        }
+    }
+
+    fn document_content_scripts(
+        &self,
+        frame: FrameId,
+        url: &url::Url,
+    ) -> Vec<::extensions::ContentScriptInjection> {
+        match self.call(ServiceCall::ContentScripts {
+            frame,
+            url: url.clone(),
+        }) {
+            Some(ServiceReply::ContentScripts(injections)) => injections,
+            _ => Vec::new(),
+        }
+    }
+}
+
+impl ServiceWorkerHost for HostServices {
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — the task reached the worker, so the browser can restart its idle timer
+    fn service_worker_extension_dispatched(&self, worker: u64) {
+        let _reply = self.call(ServiceCall::ServiceWorker(
+            ServiceWorkerCall::ExtensionEventDispatched { worker },
+        ));
+    }
+
+    fn register_service_worker(
+        &self,
+        frame: FrameId,
+        script_url: &str,
+        scope: Option<&str>,
+        worker_type: WorkerType,
+        update_via_cache: UpdateViaCache,
+        client_url: &str,
+    ) -> Result<ServiceWorkerOutcome, JobError> {
+        match self.call(ServiceCall::ServiceWorker(ServiceWorkerCall::Register {
+            frame,
+            script_url: script_url.to_owned(),
+            scope: scope.map(str::to_owned),
+            worker_type,
+            update_via_cache,
+            client_url: client_url.to_owned(),
+        })) {
+            Some(ServiceReply::ServiceWorker(ServiceWorkerReply::Resolved(registration))) => {
+                Ok(ServiceWorkerOutcome::Registration(registration))
+            }
+            Some(ServiceReply::ServiceWorker(ServiceWorkerReply::Queued { job })) => {
+                Ok(ServiceWorkerOutcome::Job(job))
+            }
+            Some(ServiceReply::ServiceWorker(ServiceWorkerReply::Error(error))) => Err(error),
+            _ => Err(JobError::NotFound),
+        }
+    }
+
+    fn service_worker_registration(
+        &self,
+        frame: FrameId,
+        client_url: &str,
+    ) -> Option<RegistrationSnapshot> {
+        match self.call(ServiceCall::ServiceWorker(
+            ServiceWorkerCall::GetRegistration {
+                frame,
+                client_url: client_url.to_owned(),
+            },
+        )) {
+            Some(ServiceReply::ServiceWorker(ServiceWorkerReply::Registration(registration))) => {
+                registration
+            }
+            _ => None,
+        }
+    }
+
+    fn service_worker_registrations(
+        &self,
+        frame: FrameId,
+        client_url: &str,
+    ) -> Vec<RegistrationSnapshot> {
+        match self.call(ServiceCall::ServiceWorker(
+            ServiceWorkerCall::GetRegistrations {
+                frame,
+                client_url: client_url.to_owned(),
+            },
+        )) {
+            Some(ServiceReply::ServiceWorker(ServiceWorkerReply::Registrations(registrations))) => {
+                registrations
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn update_service_worker(
+        &self,
+        frame: FrameId,
+        scope: &str,
+        client_url: &str,
+    ) -> Result<u64, JobError> {
+        match self.call(ServiceCall::ServiceWorker(ServiceWorkerCall::Update {
+            frame,
+            scope: scope.to_owned(),
+            client_url: client_url.to_owned(),
+        })) {
+            Some(ServiceReply::ServiceWorker(ServiceWorkerReply::Queued { job })) => Ok(job),
+            Some(ServiceReply::ServiceWorker(ServiceWorkerReply::Error(error))) => Err(error),
+            _ => Err(JobError::NotFound),
+        }
+    }
+
+    fn unregister_service_worker(
+        &self,
+        frame: FrameId,
+        scope: &str,
+        client_url: &str,
+    ) -> Result<u64, JobError> {
+        match self.call(ServiceCall::ServiceWorker(ServiceWorkerCall::Unregister {
+            frame,
+            scope: scope.to_owned(),
+            client_url: client_url.to_owned(),
+        })) {
+            Some(ServiceReply::ServiceWorker(ServiceWorkerReply::Queued { job })) => Ok(job),
+            Some(ServiceReply::ServiceWorker(ServiceWorkerReply::Error(error))) => Err(error),
+            _ => Err(JobError::NotFound),
+        }
+    }
+
+    fn post_service_worker_message(
+        &self,
+        frame: FrameId,
+        scope: &str,
+        data: &str,
+        client_url: &str,
+    ) -> bool {
+        matches!(
+            self.call(ServiceCall::ServiceWorker(ServiceWorkerCall::PostMessage {
+                frame,
+                scope: scope.to_owned(),
+                data: data.to_owned(),
+                client_url: client_url.to_owned(),
+            })),
+            Some(ServiceReply::ServiceWorker(ServiceWorkerReply::Posted))
+        )
+    }
+
+    fn skip_service_worker_waiting(&self, worker: u64) {
+        let _reply = self.call(ServiceCall::ServiceWorker(ServiceWorkerCall::SkipWaiting {
+            worker,
+        }));
+    }
+
+    fn post_client_message(&self, worker: u64, client: &service_workers::ClientId, data: &str) {
+        let _reply = self.call(ServiceCall::ServiceWorker(
+            ServiceWorkerCall::ClientMessage {
+                worker,
+                client: client.clone(),
+                data: data.to_owned(),
+            },
+        ));
+    }
+
+    fn service_worker_script_loaded(&self, worker: u64, loaded: bool) {
+        let _reply = self.call(ServiceCall::ServiceWorker(
+            ServiceWorkerCall::ScriptLoaded { worker, loaded },
+        ));
+    }
+
+    fn service_worker_install_finished(&self, worker: u64, success: bool) {
+        let _reply = self.call(ServiceCall::ServiceWorker(
+            ServiceWorkerCall::InstallFinished { worker, success },
+        ));
+    }
+
+    fn service_worker_activate_finished(&self, worker: u64) {
+        let _reply = self.call(ServiceCall::ServiceWorker(
+            ServiceWorkerCall::ActivateFinished { worker },
+        ));
+    }
+
+    fn service_worker_worker_stopped(&self, worker: u64) {
+        let _reply = self.call(ServiceCall::ServiceWorker(
+            ServiceWorkerCall::WorkerStopped { worker },
+        ));
+    }
+}
+
 pub(crate) struct Session {
     group: EngineGroup,
     fonts: renderer::Fonts,
@@ -519,10 +764,15 @@ pub(crate) struct Session {
 }
 
 impl Session {
-    pub(crate) fn new(stop: Arc<Stop>, wake: Arc<Notify>, client: Arc<dyn HostClient>) -> Self {
+    pub(crate) fn new(
+        stop: Arc<Stop>,
+        wake: Arc<Notify>,
+        client: Arc<dyn HostClient>,
+        worker_hosting: renderer::WorkerHosting,
+    ) -> Self {
         let fonts = renderer::Fonts::system();
         Self {
-            group: EngineGroup::new(&fonts),
+            group: EngineGroup::new(&fonts, worker_hosting),
             fonts,
             engines: HashMap::new(),
             responses: ResponseStreams::default(),
@@ -548,22 +798,11 @@ impl Session {
         // https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-browsing-context — a local popup's engine is queued from the opener's script, and the browser may address its first response before the next page turn.
         self.drain_pending_windows();
         match input {
-            Some(Frame::Notify(HostNotice::Hello { identity })) => {
-                self.identity = *identity;
-                true
-            }
-            Some(Frame::Notify(HostNotice::Assign { assignment })) => {
-                self.generations.insert(assignment, 0);
-                self.assign_engine(assignment)
-            }
-            Some(Frame::Notify(HostNotice::Release { assignment })) => {
-                self.responses.release(assignment, &mut self.engines);
-                self.generations.remove(&assignment);
-                if let Some(mut engine) = self.engines.remove(&assignment) {
-                    engine.release();
-                }
-                true
-            }
+            Some(Frame::Notify(notice)) => self.handle_notice(notice),
+            Some(Frame::Call {
+                id,
+                body: RendererCall::Assign { assignment },
+            }) => self.handle_assign(out, id, assignment),
             Some(Frame::Call {
                 id,
                 body:
@@ -585,7 +824,40 @@ impl Session {
             Some(Frame::RequestEnd { id, error }) => {
                 self.handle_request_end(out, id, error.as_deref())
             }
-            Some(Frame::Notify(HostNotice::StorageEvent {
+            Some(Frame::Cancel { id }) => {
+                self.responses.cancel(id, &mut self.engines);
+                true
+            }
+            Some(Frame::Reply { .. } | Frame::ResponseChunk { .. }) | None => false,
+        }
+    }
+
+    fn handle_assign(
+        &mut self,
+        out: &mut impl FnMut(FromRenderer) -> bool,
+        id: RequestId,
+        assignment: RendererAssignmentId,
+    ) -> bool {
+        self.generations.insert(assignment, 0);
+        self.assign_engine(assignment);
+        reply_result(out, id, (assignment, Ok(())))
+    }
+
+    fn handle_notice(&mut self, notice: HostNotice) -> bool {
+        match notice {
+            HostNotice::Hello { identity } => {
+                self.identity = *identity;
+                true
+            }
+            HostNotice::Release { assignment } => {
+                self.responses.release(assignment, &mut self.engines);
+                self.generations.remove(&assignment);
+                if let Some(mut engine) = self.engines.remove(&assignment) {
+                    engine.release();
+                }
+                true
+            }
+            HostNotice::StorageEvent {
                 origin,
                 kind,
                 key,
@@ -593,7 +865,7 @@ impl Session {
                 new_value,
                 url,
                 source,
-            })) => {
+            } => {
                 self.queue_storage_event(
                     &renderer::PendingStorageEvent::broadcast(
                         origin, kind, key, old_value, new_value, url,
@@ -602,29 +874,71 @@ impl Session {
                 );
                 true
             }
-            Some(Frame::Notify(HostNotice::BroadcastMessage {
+            HostNotice::BroadcastMessage {
                 origin,
                 name,
                 payload,
                 source,
-            })) => {
+            } => {
                 self.queue_broadcast_message(&origin, &name, &payload, source);
                 true
             }
-            Some(Frame::Notify(HostNotice::RegisterFont { bytes })) => {
+            HostNotice::ExtensionEvent {
+                extension,
+                target,
+                frame,
+                event,
+            } => {
+                self.queue_extension_event(&extension, target, frame, &event);
+                true
+            }
+            HostNotice::RegisterFont { bytes } => {
                 let _families = self.fonts.register_fallback_font(bytes);
                 true
             }
-            Some(Frame::Cancel { id }) => {
-                self.responses.cancel(id, &mut self.engines);
+            HostNotice::WebSocketEvent {
+                assignment,
+                target,
+                id,
+                event,
+            } => {
+                self.receive_websocket_event(assignment, target, id, event);
                 true
             }
-            Some(
-                Frame::Notify(HostNotice::Shutdown)
-                | Frame::Reply { .. }
-                | Frame::ResponseChunk { .. },
-            )
-            | None => false,
+            HostNotice::ServiceWorker(notice) => {
+                self.receive_service_worker_notice(notice);
+                true
+            }
+            HostNotice::Shutdown => false,
+        }
+    }
+
+    // https://websockets.spec.whatwg.org/#feedback-from-the-protocol — the event names the assignment that owns the socket.    // https://websockets.spec.whatwg.org/#feedback-from-the-protocol — the event names the assignment that owns the socket.
+    fn receive_websocket_event(
+        &mut self,
+        assignment: RendererAssignmentId,
+        target: renderer::WebSocketTarget,
+        id: renderer::WebSocketId,
+        event: renderer::WebSocketEvent,
+    ) {
+        if let Some(engine) = self.engines.get_mut(&assignment) {
+            engine.receive_websocket_event(target, id, event);
+        }
+    }
+
+    // https://w3c.github.io/ServiceWorker/#update-worker-state-algorithm — a worker event names its assignment; a registration event reaches every engine.
+    fn receive_service_worker_notice(&mut self, notice: crate::wire::ServiceWorkerNotice) {
+        match notice.target {
+            crate::wire::ServiceWorkerTarget::Worker { assignment, frame } => {
+                if let Some(engine) = self.engines.get_mut(&assignment) {
+                    engine.receive_service_worker(notice.event, frame);
+                }
+            }
+            crate::wire::ServiceWorkerTarget::Registration => {
+                for engine in self.engines.values_mut() {
+                    engine.receive_service_worker(notice.event.clone(), None);
+                }
+            }
         }
     }
 
@@ -762,7 +1076,7 @@ impl Session {
     ) -> bool {
         let Some(engine) = self.engines.get_mut(&assignment) else {
             let reply = match command {
-                Command::ExecuteScript { .. } => {
+                Command::ExecuteScript { .. } | Command::ExecuteServiceWorkerScript { .. } => {
                     Reply::Value(Err(stream_error("unknown assignment")))
                 }
                 Command::Evaluate { .. } => Reply::Text(Err(stream_error("unknown assignment"))),
@@ -784,7 +1098,10 @@ impl Session {
                 }
                 Command::AddInitScript { .. }
                 | Command::AddBinding { .. }
+                | Command::InsertContentCss { .. }
+                | Command::RemoveContentCss { .. }
                 | Command::RemoveInitScript { .. }
+                | Command::Screencast(..)
                 | Command::SetViewport { .. }
                 | Command::SetIdentity { .. }
                 | Command::SetTimeZone { .. }
@@ -825,9 +1142,9 @@ impl Session {
         }
     }
 
-    fn assign_engine(&mut self, assignment: RendererAssignmentId) -> bool {
+    fn assign_engine(&mut self, assignment: RendererAssignmentId) {
         if self.engines.contains_key(&assignment) {
-            return true;
+            return;
         }
         let assignment_services = Arc::new(HostServices::new(assignment, Arc::clone(&self.client)));
         self.engines.insert(
@@ -840,7 +1157,6 @@ impl Session {
                 self.identity.clone(),
             ),
         );
-        true
     }
 
     fn drain_pending_windows(&mut self) {
@@ -878,6 +1194,19 @@ impl Session {
             });
             engine.receive_storage_event(event);
         }
+    }
+
+    fn queue_extension_event(
+        &mut self,
+        extension: &::extensions::ExtensionId,
+        target: RendererAssignmentId,
+        frame: Option<FrameId>,
+        event: &ExtensionApiEvent,
+    ) {
+        let Some(engine) = self.engines.get_mut(&target) else {
+            return;
+        };
+        engine.receive_extension_event(extension, frame, event);
     }
 }
 
@@ -1101,6 +1430,28 @@ fn handle_command(engine: &mut Engine, id: u64, command: Command) -> Handled {
             source,
             timeout_ms,
         } => execute_script(engine, id, frame, &source, timeout_ms),
+        Command::InsertContentCss {
+            frame,
+            id,
+            css,
+            origin,
+        } => Handled::Reply(Reply::Unit(
+            engine.insert_content_css(frame, id, &css, origin),
+        )),
+        Command::RemoveContentCss { frame, id } => {
+            Handled::Reply(Reply::Unit(engine.remove_content_css(frame, id)))
+        }
+        Command::ExecuteServiceWorkerScript {
+            worker,
+            source,
+            timeout_ms,
+        } => {
+            let timeout = timeout_ms.map(Duration::from_millis);
+            match engine.start_service_worker_execute(id, worker, source.as_ref(), timeout) {
+                Ok(()) => Handled::Deferred,
+                Err(error) => Handled::Reply(Reply::Value(Err(error))),
+            }
+        }
         Command::Evaluate { frame, source } => {
             Handled::Reply(Reply::Text(engine.eval_in(frame, &source)))
         }
@@ -1136,6 +1487,7 @@ fn handle_command(engine: &mut Engine, id: u64, command: Command) -> Handled {
         Command::CancelWait { id } => applied(|| engine.cancel_js_waiter(id)),
         Command::Screenshot { frame, request } => screenshot(engine, frame, &request),
         Command::Render { frame, request } => render(engine, frame, &request),
+        Command::Screencast(screencast) => screencast.handle(engine),
         Command::DocumentGeneration { frame } => {
             Handled::Reply(Reply::Generation(engine.document_generation(frame)))
         }
@@ -1170,6 +1522,18 @@ fn handle_command(engine: &mut Engine, id: u64, command: Command) -> Handled {
         // https://html.spec.whatwg.org/multipage/input.html#common-input-element-apis:show-the-picker,-if-applicable
         Command::CancelFilePicker { frame, picker } => {
             Handled::Reply(Reply::Unit(engine.cancel_file_picker(frame, picker)))
+        }
+    }
+}
+
+impl ScreencastCommand {
+    fn handle(self, engine: &mut Engine) -> Handled {
+        match self {
+            Self::Start { options } => {
+                Handled::Reply(Reply::Unit(engine.start_screencast(&options)))
+            }
+            Self::Stop => applied(|| engine.stop_screencast()),
+            Self::FrameAck { session_id } => applied(|| engine.screencast_frame_ack(session_id)),
         }
     }
 }
@@ -1342,6 +1706,14 @@ fn publish(
                 return false;
             }
         }
+        for frame in engine.take_screencast_frames() {
+            if !out(Frame::Notify(RendererNotice::ScreencastFrame {
+                assignment,
+                frame,
+            })) {
+                return false;
+            }
+        }
     }
     for id in settled {
         if !out(Frame::Notify(RendererNotice::WaiterSettled {
@@ -1358,6 +1730,7 @@ fn publish(
 mod tests {
     use super::*;
     use renderer::{RemoteValue, ResponseHead, ScriptSource, TabState};
+    use test_support::wait_until;
     use url::Url;
 
     struct NullHost;
@@ -1387,12 +1760,20 @@ mod tests {
             Arc::new(Stop::new()),
             Arc::new(Notify::new()),
             Arc::new(NullHost),
+            renderer::WorkerHosting::Threads,
         )
     }
 
-    fn assign(session: &mut Session, id: u64, out: &mut impl FnMut(FromRenderer) -> bool) {
+    fn assign(session: &mut Session, id: u64) {
         let assignment = RendererAssignmentId::new(id);
-        assert!(session.handle(Some(Frame::Notify(HostNotice::Assign { assignment })), out));
+        let mut out = |_message| true;
+        assert!(session.handle(
+            Some(Frame::Call {
+                id: RequestId::new(0),
+                body: RendererCall::Assign { assignment },
+            }),
+            &mut out
+        ));
     }
 
     fn mount(
@@ -1496,7 +1877,7 @@ mod tests {
             out.push(message);
             true
         };
-        assign(&mut session, 1, &mut sink);
+        assign(&mut session, 1);
         mount(
             &mut session,
             1,
@@ -1537,7 +1918,7 @@ mod tests {
             out.push(message);
             true
         };
-        assign(&mut session, 1, &mut sink);
+        assign(&mut session, 1);
         mount(
             &mut session,
             1,
@@ -1555,15 +1936,10 @@ mod tests {
             &mut sink,
         );
         pump_until_idle(&mut session, &mut sink);
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let worker = loop {
+        let worker = wait_until("a started worker", Duration::from_secs(10), || {
             pump_until_idle(&mut session, &mut sink);
-            if let Some(worker) = started.get() {
-                break worker;
-            }
-            assert!(Instant::now() < deadline, "no worker started");
-            std::thread::sleep(Duration::from_millis(5));
-        };
+            started.get()
+        });
         assert!(session.handle(
             Some(Frame::Call {
                 id: RequestId::new(request),
@@ -1582,14 +1958,10 @@ mod tests {
             !answered.get(),
             "a worker script must not answer on the renderer thread"
         );
-        loop {
+        wait_until("the worker script reply", Duration::from_secs(10), || {
             pump_until_idle(&mut session, &mut sink);
-            if answered.get() {
-                break;
-            }
-            assert!(Instant::now() < deadline, "the worker reply never arrived");
-            std::thread::sleep(Duration::from_millis(5));
-        }
+            answered.get().then_some(())
+        });
         drop(sink);
         assert_string_reply(&out, request, "w42");
     }
@@ -1603,7 +1975,7 @@ mod tests {
             out.push(message);
             true
         };
-        assign(&mut session, 1, &mut sink);
+        assign(&mut session, 1);
         mount(
             &mut session,
             1,
@@ -1650,7 +2022,7 @@ mod tests {
             setup.push(message);
             true
         };
-        assign(&mut session, 1, &mut setup_sink);
+        assign(&mut session, 1);
         mount(
             &mut session,
             1,

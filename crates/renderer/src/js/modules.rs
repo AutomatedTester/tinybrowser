@@ -445,7 +445,7 @@ impl Resolver for WebModuleResolver {
             None => resolve_url_like_module_specifier(name, &base)
                 .ok_or(())
                 .and_then(|url| match url.scheme() {
-                    "http" | "https" | "blob" | "data" => Ok(url),
+                    "http" | "https" | "blob" | "data" | web_origin::EXTENSION_SCHEME => Ok(url),
                     _ => Err(()),
                 }),
         }
@@ -511,7 +511,7 @@ pub(crate) fn resolve_module_specifier(
     let resolved = world.doc_mut().import_map.resolve(specifier, base_url)?;
     match resolved.scheme() {
         // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-single-module-script
-        "http" | "https" | "blob" | "data" => Ok(resolved),
+        "http" | "https" | "blob" | "data" | web_origin::EXTENSION_SCHEME => Ok(resolved),
         _ => Err(()),
     }
 }
@@ -1064,6 +1064,7 @@ pub(crate) fn module_fetch_inputs(world: &crate::js::World, name: &str) -> Modul
         world.kind,
         crate::js::world::GlobalKind::DedicatedWorker { .. }
             | crate::js::world::GlobalKind::SharedWorker { .. }
+            | crate::js::world::GlobalKind::ServiceWorker { .. }
     );
     // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-single-module-script
     let referrer_url = if worker && !worker_root {
@@ -1176,6 +1177,7 @@ pub(super) fn load_module<'js>(ctx: &Ctx<'js>, name: &str) -> Result<Module<'js,
             world.kind,
             crate::js::world::GlobalKind::DedicatedWorker { .. }
                 | crate::js::world::GlobalKind::SharedWorker { .. }
+                | crate::js::world::GlobalKind::ServiceWorker { .. }
         )
     };
     if !worker {
@@ -1198,8 +1200,8 @@ fn load_module_dialing<'js>(ctx: &Ctx<'js>, key: &ModuleKey) -> Result<Module<'j
         let source = if url.scheme() == "blob" {
             world_rc
                 .borrow()
-                .object_url_contents(name.as_str())
-                .map(|contents| contents.to_string().into_bytes())
+                .object_url_text(name.as_str())
+                .map(String::into_bytes)
         } else {
             crate::engine::decode_data_url_bounded(name.as_str()).map(|(_, body)| body)
         };

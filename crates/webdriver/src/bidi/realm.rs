@@ -28,10 +28,16 @@ impl DocumentRealms {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct RealmTarget {
-    pub(crate) tab: TabId,
-    pub(crate) frame: FrameId,
-    pub(crate) sandbox: Option<String>,
+pub(crate) enum RealmTarget {
+    Document {
+        tab: TabId,
+        frame: FrameId,
+        sandbox: Option<String>,
+    },
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — an extension worker has no browsing context, so its realm names only the worker
+    ServiceWorker {
+        worker: u64,
+    },
 }
 
 // https://w3c.github.io/webdriver-bidi/#type-script-RealmType
@@ -57,6 +63,11 @@ struct WorkerRealm {
     owner: Option<String>,
     // https://html.spec.whatwg.org/multipage/workers.html#concept-workerglobalscope-owner-set
     documents: BTreeSet<FrameId>,
+}
+
+struct ServiceWorkerRealm {
+    id: String,
+    url: String,
 }
 
 impl WorkerRealm {
@@ -85,6 +96,7 @@ pub(crate) struct RealmRegistry {
     next: u64,
     documents: HashMap<(TabId, FrameId), DocumentRealms>,
     workers: HashMap<(TabId, u64), WorkerRealm>,
+    service_workers: HashMap<u64, ServiceWorkerRealm>,
     // https://w3c.github.io/webdriver-bidi/#command-script-evaluate
     // https://w3c.github.io/webdriver-bidi/#event-script-realmDestroyed
     awaiting: HashMap<String, Vec<(u64, oneshot::Sender<()>)>>,
@@ -146,11 +158,19 @@ impl RealmRegistry {
     }
 
     pub(crate) fn resolve(&self, realm: &str) -> Option<RealmTarget> {
+        if let Some((worker, _)) = self
+            .service_workers
+            .iter()
+            .find(|(_, service)| service.id == realm)
+        {
+            // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — a service worker realm resolves to the worker, not a browsing context
+            return Some(RealmTarget::ServiceWorker { worker: *worker });
+        }
         let worker = self
             .workers
             .iter()
             .find(|(_, w)| w.id == realm)
-            .map(|(&(tab, worker), _)| RealmTarget {
+            .map(|(&(tab, worker), _)| RealmTarget::Document {
                 tab,
                 frame: FrameId::worker(worker),
                 sandbox: None,
@@ -160,7 +180,7 @@ impl RealmRegistry {
         }
         self.documents.iter().find_map(|(&(tab, frame), doc)| {
             if doc.window == realm {
-                return Some(RealmTarget {
+                return Some(RealmTarget::Document {
                     tab,
                     frame,
                     sandbox: None,
@@ -169,7 +189,7 @@ impl RealmRegistry {
             doc.sandboxes
                 .iter()
                 .find(|(_, id)| id == realm)
-                .map(|(name, _)| RealmTarget {
+                .map(|(name, _)| RealmTarget::Document {
                     tab,
                     frame,
                     sandbox: Some(name.clone()),
@@ -318,6 +338,32 @@ impl RealmRegistry {
         found.into_iter().map(|(_, realm)| realm.info()).collect()
     }
 
+    // https://w3c.github.io/webdriver-bidi/#type-script-RealmType — an extension service worker is a realm of type service-worker with no browsing context
+    pub(crate) fn service_worker_infos(&mut self, workers: &[(u64, String)]) -> Vec<Value> {
+        let mut out = Vec::with_capacity(workers.len());
+        for (worker, url) in workers {
+            if !self.service_workers.contains_key(worker) {
+                let id = self.fresh_id();
+                self.service_workers.insert(
+                    *worker,
+                    ServiceWorkerRealm {
+                        id,
+                        url: url.clone(),
+                    },
+                );
+            }
+            let Some(realm) = self.service_workers.get(worker) else {
+                continue;
+            };
+            out.push(json!({
+                "realm": realm.id,
+                "origin": realm.url,
+                "type": "service-worker",
+            }));
+        }
+        out
+    }
+
     pub(crate) fn remove_frame(&mut self, tab: TabId, frame: FrameId) -> Vec<String> {
         let mut out = self.remove_dedicated_workers(tab, frame);
         self.release_shared_owners(tab, frame);
@@ -435,18 +481,19 @@ pub(crate) async fn on_tab_created(state: &Arc<BidiState>, tab_id: TabId) {
 
 // https://w3c.github.io/webdriver-bidi/#event-script-realmDestroyed
 pub(crate) async fn register_existing(state: &Arc<BidiState>, tab: &TabHandle) {
-    let mut frames = tab.frames().await.map_or_else(
-        |_| Vec::new(),
-        |frames| frames.into_iter().map(|f| f.id).collect::<Vec<_>>(),
-    );
+    let infos = tab.frames().await.unwrap_or_default();
+    let mut frames = infos.iter().map(|f| f.id).collect::<Vec<_>>();
     if !frames.contains(&FrameId::MAIN) {
         frames.insert(0, FrameId::MAIN);
     }
-    state
-        .realms
-        .lock()
-        .await
-        .register_documents(tab.id(), &frames);
+    let mut realms = state.realms.lock().await;
+    realms.register_documents(tab.id(), &frames);
+    // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#work-in-isolated-worlds
+    for info in infos {
+        for world in info.content_scripts {
+            let _ = realms.sandbox(tab.id(), info.id, &world.name);
+        }
+    }
 }
 
 pub(crate) async fn on_tab_closed(
@@ -456,6 +503,37 @@ pub(crate) async fn on_tab_closed(
 ) {
     let destroyed = state.realms.lock().await.remove_tab(tab_id);
     emit_destroyed(state, tab_id, user_context, destroyed).await;
+}
+
+// https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#work-in-isolated-worlds — the browser records which extension worlds a frame hosts at document commit, so a realm exists for each one.
+async fn document_worlds(tab: &TabHandle, frame: FrameId) -> Vec<String> {
+    tab.frames().await.map_or_else(
+        |_| Vec::new(),
+        |frames| {
+            frames
+                .into_iter()
+                .find(|info| info.id == frame)
+                .map_or_else(Vec::new, |info| {
+                    info.content_scripts
+                        .into_iter()
+                        .map(|world| world.name)
+                        .collect()
+                })
+        },
+    )
+}
+
+// https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#work-in-isolated-worlds — a content-script world is a named window realm, as Chrome reports it.
+pub(crate) async fn on_content_script_world(
+    state: &Arc<BidiState>,
+    tab: &TabHandle,
+    frame: FrameId,
+    name: &str,
+) {
+    let (realm, created) = state.realms.lock().await.sandbox(tab.id(), frame, name);
+    if created {
+        emit_created(state, tab, frame, &realm, Some(name)).await;
+    }
 }
 
 // https://html.spec.whatwg.org/multipage/document-lifecycle.html#unload-a-document
@@ -473,6 +551,9 @@ pub(crate) async fn on_document_committed(state: &Arc<BidiState>, tab: &TabHandl
     };
     emit_destroyed(state, tab_id, tab.user_context(), destroyed).await;
     emit_created(state, tab, frame, &realm, None).await;
+    for name in document_worlds(tab, frame).await {
+        on_content_script_world(state, tab, frame, &name).await;
+    }
 }
 
 pub(crate) async fn on_frame_attached(state: &Arc<BidiState>, tab: &TabHandle, frame: FrameId) {
@@ -624,7 +705,7 @@ mod tests {
         let (sandbox, _) = reg.sandbox(tab, frame, "box");
         assert_eq!(
             reg.resolve(&window),
-            Some(RealmTarget {
+            Some(RealmTarget::Document {
                 tab,
                 frame,
                 sandbox: None
@@ -632,7 +713,7 @@ mod tests {
         );
         assert_eq!(
             reg.resolve(&sandbox),
-            Some(RealmTarget {
+            Some(RealmTarget::Document {
                 tab,
                 frame,
                 sandbox: Some("box".to_owned())
@@ -782,7 +863,7 @@ mod tests {
         let realm = outer["realm"].as_str().expect("realm id");
         assert_eq!(
             reg.resolve(realm),
-            Some(RealmTarget {
+            Some(RealmTarget::Document {
                 tab,
                 frame: FrameId::worker(1),
                 sandbox: None,

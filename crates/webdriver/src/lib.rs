@@ -18,6 +18,11 @@ pub(crate) fn lock<T>(mutex: &SyncMutex<T>) -> MutexGuard<'_, T> {
 }
 
 pub use crate::bidi::Connection;
-pub use crate::core::{Core, Endpoint, Flow, UploadFuture, Uploads};
+pub use crate::core::{
+    Core, Endpoint, ExtensionSourceError, ExtensionSourceFuture, ExtensionSources, Flow,
+    UploadFuture, Uploads,
+};
+#[cfg(feature = "native")]
+pub use crate::native::{BidiClient, BidiClientError};
 #[cfg(feature = "native")]
 pub use crate::native::{Router, serve};

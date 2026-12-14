@@ -74,6 +74,8 @@ fn user_context_error(error: browser::BrowserError) -> BidiError {
         | browser::BrowserError::TabIdExhausted
         | browser::BrowserError::TooManyTabs
         | browser::BrowserError::InvalidTimeZone
+        | browser::BrowserError::OffscreenExists
+        | browser::BrowserError::ServiceWorker(_)
         | browser::BrowserError::Stopped => BidiError::unknown_error(error.to_string()),
     }
 }
@@ -303,7 +305,7 @@ pub(crate) async fn set_client_window_state(state: &Arc<BidiState>, params: &Val
 }
 
 // https://w3c.github.io/webdriver-bidi/#command-browser-setDownloadBehavior
-pub(crate) fn set_download_behavior(state: &Arc<BidiState>, params: &Value) -> BidiResult {
+pub(crate) async fn set_download_behavior(state: &Arc<BidiState>, params: &Value) -> BidiResult {
     let map = require_object(params, "params")?;
     let Some(behavior) = map.get("downloadBehavior") else {
         return Err(BidiError::invalid_argument("downloadBehavior is required"));
@@ -333,47 +335,14 @@ pub(crate) fn set_download_behavior(state: &Arc<BidiState>, params: &Value) -> B
             ));
         }
     };
-    let targets = match map.get("userContexts") {
-        None => vec![browser::Target::Global],
-        Some(ucs) => {
-            let Some(arr) = ucs.as_array() else {
-                return Err(BidiError::invalid_argument("userContexts must be an array"));
-            };
-            if arr.is_empty() {
-                return Err(BidiError::invalid_argument(
-                    "userContexts must not be empty",
-                ));
-            }
-            let known = state.browser.user_contexts().unwrap_or_default();
-            let mut targets = Vec::with_capacity(arr.len());
-            for item in arr {
-                let Some(raw) = item.as_str() else {
-                    return Err(BidiError::invalid_argument("userContext must be a string"));
-                };
-                let Some(uc) = UserContextId::parse(raw) else {
-                    return Err(BidiError::no_such_user_context(format!(
-                        "unknown user context: {raw}"
-                    )));
-                };
-                if !known.contains(&uc) {
-                    return Err(BidiError::no_such_user_context(format!(
-                        "unknown user context: {raw}"
-                    )));
-                }
-                targets.push(browser::Target::UserContext(uc));
-            }
-            targets
-        }
-    };
+    let targets = crate::bidi::emulation::resolve_configuration_targets(state, map).await?;
     // https://w3c.github.io/webdriver-bidi/#store-webdriver-configuration
-    for target in targets {
-        state
-            .browser
-            .store_emulation(
-                target,
-                browser::EmulationUpdate::DownloadBehavior(behavior.clone()),
-            )
-            .map_err(|error| BidiError::unknown_error(error.to_string()))?;
-    }
-    Ok(json!({}))
+    crate::bidi::emulation::store_configuration(
+        state,
+        targets,
+        crate::bidi::emulation::Configuration::Emulation(
+            browser::EmulationUpdate::DownloadBehavior(behavior),
+        ),
+    )
+    .await
 }

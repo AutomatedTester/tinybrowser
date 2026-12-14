@@ -4,7 +4,11 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::fixture::{Fixture, PIXEL, TestServer, ok, renderer_children};
+use crate::fixture::{
+    BidiSocket, Fixture, PIXEL, TestServer, bidi_call, ok, poll_until, renderer_children,
+};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use serde_json::{Value, json};
 
 fn start(extra_args: Vec<String>) -> (String, Fixture) {
@@ -39,50 +43,44 @@ struct HttpResponse {
 
 fn send(addr: &str, method: &str, path: &str, body: Option<&str>) -> HttpResponse {
     let payload = body.unwrap_or("");
-    let mut last_error = None;
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline {
-        match TcpStream::connect(addr) {
-            Ok(mut stream) => {
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(10)))
-                    .expect("read timeout is settable");
-                let req = format!(
-                    "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
-                    payload.len()
-                );
-                stream.write_all(req.as_bytes()).expect("write");
-                let mut buf = Vec::new();
-                stream.read_to_end(&mut buf).expect("read");
-                let split = buf
-                    .windows(4)
-                    .position(|window| window == b"\r\n\r\n")
-                    .expect("http header terminator");
-                let head = String::from_utf8_lossy(&buf[..split]);
-                let mut lines = head.split("\r\n");
-                let status = lines
-                    .next()
-                    .and_then(|line| line.split_whitespace().nth(1))
-                    .and_then(|code| code.parse().ok())
-                    .expect("status line");
-                let content_type = lines.find_map(|line| {
-                    let (name, value) = line.split_once(':')?;
-                    name.eq_ignore_ascii_case("content-type")
-                        .then(|| value.trim().to_owned())
-                });
-                return HttpResponse {
-                    status,
-                    content_type,
-                    body: buf[split + 4..].to_vec(),
-                };
-            }
-            Err(error) => {
-                last_error = Some(error);
-                thread::sleep(Duration::from_millis(10));
-            }
-        }
-    }
-    panic!("webdriver not reachable: {last_error:?}");
+    test_support::wait_until(
+        "the webdriver socket to accept",
+        Duration::from_secs(5),
+        || {
+            let mut stream = TcpStream::connect(addr).ok()?;
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .expect("read timeout is settable");
+            let req = format!(
+                "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                payload.len()
+            );
+            stream.write_all(req.as_bytes()).expect("write");
+            let mut buf = Vec::new();
+            stream.read_to_end(&mut buf).expect("read");
+            let split = buf
+                .windows(4)
+                .position(|window| window == b"\r\n\r\n")
+                .expect("http header terminator");
+            let head = String::from_utf8_lossy(&buf[..split]);
+            let mut lines = head.split("\r\n");
+            let status = lines
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .and_then(|code| code.parse().ok())
+                .expect("status line");
+            let content_type = lines.find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-type")
+                    .then(|| value.trim().to_owned())
+            });
+            Some(HttpResponse {
+                status,
+                content_type,
+                body: buf[split + 4..].to_vec(),
+            })
+        },
+    )
 }
 
 fn request(addr: &str, method: &str, path: &str, body: Option<&str>) -> Value {
@@ -184,23 +182,15 @@ fn an_https_child_of_an_insecure_parent_is_not_a_secure_context() {
         &format!("http://example.test:{}/", parent.address().port()),
     );
 
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
+    poll_until("the https child to report its bit", || {
         let reported = request(
             &addr,
             "POST",
             &format!("/session/{id}/execute/sync"),
             Some(r#"{"script":"return window.__child ?? 'pending'","args":[]}"#),
         );
-        if reported["value"] == json!("false") {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "the https child never reported its bit: {reported}"
-        );
-        thread::sleep(Duration::from_millis(20));
-    }
+        (reported["value"] == json!("false")).then_some(())
+    });
 }
 
 #[test]
@@ -692,40 +682,27 @@ fn a_script_popup_is_a_switchable_window_handle() {
 }
 
 fn wait_for_handles(addr: &str, id: &str, count: usize) -> Vec<String> {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let reply = request(addr, "GET", &format!("/session/{id}/window/handles"), None);
-        let handles: Vec<String> = reply["value"].as_array().map_or_default(|values| {
-            values
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect()
-        });
-        if handles.len() == count {
-            return handles;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "the session never had {count} window handles: {reply}"
-        );
-        thread::sleep(Duration::from_millis(20));
-    }
+    poll_until(
+        &format!("the session to have {count} window handles"),
+        || {
+            let reply = request(addr, "GET", &format!("/session/{id}/window/handles"), None);
+            let handles: Vec<String> = reply["value"].as_array().map_or_default(|values| {
+                values
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            });
+            (handles.len() == count).then_some(handles)
+        },
+    )
 }
 
 fn wait_for_url(addr: &str, id: &str, expected: &str) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
+    poll_until(&format!("the current window to reach {expected}"), || {
         let reply = request(addr, "GET", &format!("/session/{id}/url"), None);
-        if reply["value"] == json!(expected) {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "the current window never reached {expected}: {reply}"
-        );
-        thread::sleep(Duration::from_millis(20));
-    }
+        (reply["value"] == json!(expected)).then_some(())
+    });
 }
 
 const ELEMENT_KEY: &str = "element-6066-11e4-a52e-4f735466cecf";
@@ -1043,35 +1020,6 @@ fn unknown_element_click_and_perform_actions_validation() {
     assert_eq!(released["value"], Value::Null);
 }
 
-type BidiSocket =
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
-
-async fn bidi_call(
-    socket: &mut BidiSocket,
-    next_id: &mut u64,
-    method: &str,
-    params: Value,
-) -> Value {
-    use futures_util::{SinkExt as _, StreamExt as _};
-
-    let id = *next_id;
-    *next_id += 1;
-    let payload = json!({"id": id, "method": method, "params": params}).to_string();
-    socket
-        .send(tokio_tungstenite::tungstenite::Message::text(payload))
-        .await
-        .expect("send");
-    loop {
-        let message = socket.next().await.expect("reply").expect("frame");
-        if let tokio_tungstenite::tungstenite::Message::Text(text) = message {
-            let reply: Value = serde_json::from_str(&text).expect("bidi reply json");
-            if reply["id"] == json!(id) {
-                return reply;
-            }
-        }
-    }
-}
-
 #[test]
 fn bidi_session_roundtrip() {
     let (addr, _fixture) = start(Vec::new());
@@ -1101,8 +1049,8 @@ fn bidi_session_roundtrip() {
             .expect("bidi websocket");
         let mut next_id = 1_u64;
         let status = bidi_call(&mut socket, &mut next_id, "session.status", json!({})).await;
-        assert_eq!(status["result"]["ready"], json!(false), "{status}");
-        assert_eq!(status["result"]["message"], json!("session already started"));
+        assert_eq!(status["result"]["ready"], json!(true), "{status}");
+        assert_eq!(status["result"]["message"], json!("ready"));
 
         let tree = bidi_call(&mut socket, &mut next_id, "browsingContext.getTree", json!({})).await;
         let contexts = tree["result"]["contexts"]
@@ -1143,6 +1091,70 @@ fn bidi_session_roundtrip() {
             json!("bidi"),
             "{evaluated}"
         );
+    });
+}
+
+// https://w3c.github.io/webdriver-bidi/#handle-an-incoming-message
+// https://w3c.github.io/webdriver-bidi/#command-session-status
+// https://w3c.github.io/webdriver-bidi/#command-session-new
+#[test]
+fn bidi_sessionless_commands_are_static_or_rejected() {
+    let (addr, _fixture) = start(Vec::new());
+    let ready = request(&addr, "GET", "/status", None);
+    assert_eq!(ready["value"]["ready"], json!(true), "{ready}");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    runtime.block_on(async {
+        let (mut socket, _response) =
+            tokio_tungstenite::connect_async(format!("ws://{addr}/session"))
+                .await
+                .expect("bidi websocket");
+        let mut next_id = 1_u64;
+
+        let status = bidi_call(&mut socket, &mut next_id, "session.status", json!({})).await;
+        assert_eq!(status["result"]["ready"], json!(true), "{status}");
+
+        for method in [
+            "browser.close",
+            "browsingContext.getTree",
+            "tinybrowser:webExtension.getExtensions",
+        ] {
+            let reply = bidi_call(&mut socket, &mut next_id, method, json!({})).await;
+            assert_eq!(
+                reply["error"],
+                json!("invalid session id"),
+                "{method}: {reply}"
+            );
+        }
+
+        let created = bidi_call(
+            &mut socket,
+            &mut next_id,
+            "session.new",
+            json!({"capabilities": {}}),
+        )
+        .await;
+        assert!(created["result"]["sessionId"].is_string(), "{created}");
+
+        let again = bidi_call(
+            &mut socket,
+            &mut next_id,
+            "session.new",
+            json!({"capabilities": {}}),
+        )
+        .await;
+        assert_eq!(again["error"], json!("session not created"), "{again}");
+
+        let tree = bidi_call(
+            &mut socket,
+            &mut next_id,
+            "browsingContext.getTree",
+            json!({}),
+        )
+        .await;
+        assert!(tree["result"]["contexts"].is_array(), "{tree}");
     });
 }
 
@@ -1432,6 +1444,305 @@ fn bidi_a_navigation_aborted_after_commit_returns_the_aborted_url() {
     server.release();
 }
 
+// https://html.spec.whatwg.org/multipage/document-lifecycle.html#navigate-ua-inline
+#[test]
+fn bidi_a_network_error_fails_the_navigate_command_and_commits_an_error_page() {
+    let (addr, _fixture) = start(Vec::new());
+    bidi_runtime().block_on(async {
+        let mut bidi = Bidi::connect(&addr).await;
+        let main = bidi.context().await;
+        bidi.subscribe(&[
+            "browsingContext.navigationFailed",
+            "browsingContext.navigationCommitted",
+            "browsingContext.load",
+        ])
+        .await;
+        let request = json!({"context": main, "url": "http://127.0.0.1:1/", "wait": "none"});
+        let reply = tokio::time::timeout(
+            Duration::from_secs(10),
+            bidi.call("browsingContext.navigate", request),
+        )
+        .await
+        .expect("a failed navigation must end the command");
+        assert_eq!(reply["type"], json!("error"), "{reply}");
+        assert_eq!(reply["error"], json!("unknown error"), "{reply}");
+        let ended = bidi
+            .events(
+                &[
+                    "browsingContext.navigationFailed",
+                    "browsingContext.navigationCommitted",
+                    "browsingContext.load",
+                ],
+                Duration::from_secs(1),
+            )
+            .await;
+        let methods: Vec<&str> = ended.iter().map(|(method, _)| method.as_str()).collect();
+        assert_eq!(
+            methods,
+            [
+                "browsingContext.navigationFailed",
+                "browsingContext.navigationCommitted",
+                "browsingContext.load",
+            ],
+            "{ended:?}"
+        );
+        assert_eq!(ended[0].1["url"], json!("http://127.0.0.1:1/"), "{ended:?}");
+        let navigation = ended[0].1["navigation"].clone();
+        assert_eq!(ended[1].1["navigation"], navigation, "{ended:?}");
+        assert_eq!(ended[1].1["url"], json!("about:blank"), "{ended:?}");
+        assert_eq!(ended[2].1["navigation"], navigation, "{ended:?}");
+        let tree = bidi.ok("browsingContext.getTree", json!({})).await;
+        assert_eq!(tree["contexts"][0]["url"], json!("about:blank"), "{tree}");
+        let title = bidi
+            .ok(
+                "script.evaluate",
+                json!({
+                    "expression": "document.title",
+                    "target": {"context": main},
+                    "awaitPromise": false,
+                    "resultOwnership": "none",
+                }),
+            )
+            .await;
+        assert_eq!(
+            title["result"]["value"],
+            json!("This page could not be loaded"),
+            "{title}"
+        );
+    });
+}
+
+// https://w3c.github.io/webdriver-bidi/#type-network-request-data
+#[test]
+fn bidi_script_requests_name_their_initiator_and_destination() {
+    let server = TestServer::start(
+        vec![
+            (
+                "/",
+                ok("text/html", b"<!doctype html><title>initiator</title>"),
+            ),
+            ("/fetch.json", ok("application/json", b"{}")),
+            ("/xhr.json", ok("application/json", b"{}")),
+        ],
+        None,
+    );
+    let origin = format!("http://{}", server.address());
+    let (addr, _fixture) = start(Vec::new());
+    bidi_runtime().block_on(async {
+        let mut bidi = Bidi::connect(&addr).await;
+        let main = bidi.context().await;
+        bidi.subscribe(&["network.beforeRequestSent"]).await;
+        bidi.navigate(&main, &format!("{origin}/")).await;
+        bidi.ok(
+            "script.evaluate",
+            json!({
+                "expression": "Promise.all([fetch('/fetch.json').then(r => r.text()), \
+                 new Promise(resolve => { const x = new XMLHttpRequest(); \
+                 x.open('GET', '/xhr.json'); x.onloadend = () => resolve(x.status); \
+                 x.send(); })]).then(() => 'done')",
+                "target": {"context": main},
+                "awaitPromise": true,
+                "resultOwnership": "none",
+            }),
+        )
+        .await;
+        let events = bidi
+            .events(&["network.beforeRequestSent"], Duration::from_secs(1))
+            .await;
+        for (path, initiator) in [("/fetch.json", "fetch"), ("/xhr.json", "xmlhttprequest")] {
+            let request = events
+                .iter()
+                .find(|(_, params)| {
+                    params["request"]["url"]
+                        .as_str()
+                        .is_some_and(|url| url.ends_with(path))
+                })
+                .unwrap_or_else(|| panic!("the {path} request is reported: {events:?}"));
+            assert_eq!(
+                request.1["request"]["initiatorType"],
+                json!(initiator),
+                "{path}: {}",
+                request.1
+            );
+            assert_eq!(
+                request.1["request"]["destination"],
+                json!("empty"),
+                "{path}: a script request has the empty fetch destination: {}",
+                request.1
+            );
+        }
+    });
+}
+
+// https://w3c.github.io/webdriver-bidi/#command-network-getData
+#[test]
+fn bidi_request_bodies_are_recorded_for_get_data() {
+    let server = TestServer::start(
+        vec![
+            ("/", ok("text/html", b"<!doctype html><title>body</title>")),
+            ("/upload", ok("text/plain", b"ok")),
+        ],
+        None,
+    );
+    let origin = format!("http://{}", server.address());
+    let (addr, _fixture) = start(Vec::new());
+    bidi_runtime().block_on(async {
+        let mut bidi = Bidi::connect(&addr).await;
+        let main = bidi.context().await;
+        bidi.subscribe(&["network.beforeRequestSent"]).await;
+        let collector = bidi
+            .ok(
+                "network.addDataCollector",
+                json!({
+                    "dataTypes": ["request"],
+                    "maxEncodedDataSize": 1024,
+                }),
+            )
+            .await["collector"]
+            .clone();
+        bidi.navigate(&main, &format!("{origin}/")).await;
+        bidi.ok(
+            "script.evaluate",
+            json!({
+                "expression": "fetch('/upload', {method: 'POST', body: 'hello=world'}).then(r => r.text())",
+                "target": {"context": main},
+                "awaitPromise": true,
+                "resultOwnership": "none",
+            }),
+        )
+        .await;
+        let events = bidi
+            .events(&["network.beforeRequestSent"], Duration::from_secs(1))
+            .await;
+        let document = events
+            .iter()
+            .find(|(_, params)| params["request"]["url"] == json!(format!("{origin}/")))
+            .expect("the navigation request is reported");
+        assert_eq!(
+            document.1["request"]["bodySize"],
+            json!(null),
+            "a navigation without a body reports no body size: {}",
+            document.1
+        );
+        let upload = events
+            .iter()
+            .find(|(_, params)| params["request"]["url"] == json!(format!("{origin}/upload")))
+            .expect("the upload request is reported");
+        assert_eq!(
+            upload.1["request"]["bodySize"],
+            json!(11),
+            "the request reports the length of its body: {}",
+            upload.1
+        );
+        let request = upload.1["request"]["request"]
+            .as_str()
+            .expect("the request id is a string")
+            .to_owned();
+        let data = bidi
+            .ok(
+                "network.getData",
+                json!({
+                    "dataType": "request",
+                    "collector": collector,
+                    "request": request,
+                }),
+            )
+            .await;
+        assert_eq!(
+            data["bytes"],
+            json!({"type": "string", "value": "hello=world"}),
+            "getData returns the request body"
+        );
+    });
+}
+
+// https://w3c.github.io/webdriver-bidi/#event-network-beforeRequestSent
+#[test]
+fn bidi_request_events_carry_the_final_request_headers() {
+    let server = TestServer::start(
+        vec![
+            (
+                "/",
+                ok("text/html", b"<!doctype html><title>headers</title>"),
+            ),
+            ("/data.json", ok("application/json", b"{\"ok\":true}")),
+        ],
+        None,
+    );
+    let origin = format!("http://{}", server.address());
+    let (addr, _fixture) = start(Vec::new());
+    bidi_runtime().block_on(async {
+        let mut bidi = Bidi::connect(&addr).await;
+        let main = bidi.context().await;
+        bidi.subscribe(&["network.beforeRequestSent"]).await;
+        bidi.navigate(&main, &format!("{origin}/")).await;
+        bidi.ok(
+            "script.evaluate",
+            json!({
+                "expression": "document.cookie = 'sid=1'; fetch('/data.json').then(r => r.text())",
+                "target": {"context": main},
+                "awaitPromise": true,
+                "resultOwnership": "none",
+            }),
+        )
+        .await;
+        let events = bidi
+            .events(&["network.beforeRequestSent"], Duration::from_secs(1))
+            .await;
+        let document = events
+            .iter()
+            .find(|(_, params)| params["request"]["url"] == json!(format!("{origin}/")))
+            .expect("the navigation request is reported");
+        let fetch = events
+            .iter()
+            .find(|(_, params)| params["request"]["url"] == json!(format!("{origin}/data.json")))
+            .expect("the script request is reported");
+        for (what, params) in [("navigation", &document.1), ("fetch", &fetch.1)] {
+            assert!(
+                header(params, "user-agent").is_some_and(|value| value.contains("tinybrowser")),
+                "the {what} carries the user agent it sends: {params}"
+            );
+            assert!(
+                header(params, "accept").is_some(),
+                "the {what} carries an accept header: {params}"
+            );
+            assert!(
+                header(params, "accept-language").is_some(),
+                "the {what} carries an accept-language header: {params}"
+            );
+            assert!(
+                params["request"]["headersSize"].as_i64().unwrap_or(0) > 0,
+                "the {what} reports the header size: {params}"
+            );
+        }
+        assert_eq!(
+            header(&document.1, "sec-fetch-dest").as_deref(),
+            Some("document"),
+            "{}",
+            document.1
+        );
+        assert_eq!(
+            header(&fetch.1, "cookie").as_deref(),
+            Some("sid=1"),
+            "the fetch carries the cookie the page set: {}",
+            fetch.1
+        );
+    });
+}
+
+fn header(params: &Value, name: &str) -> Option<String> {
+    params["request"]["headers"]
+        .as_array()?
+        .iter()
+        .find(|entry| {
+            entry["name"]
+                .as_str()
+                .is_some_and(|header| header.eq_ignore_ascii_case(name))
+        })
+        .and_then(|entry| entry["value"]["value"].as_str())
+        .map(str::to_owned)
+}
+
 struct Bidi {
     socket: BidiSocket,
     next_id: u64,
@@ -1565,73 +1876,63 @@ impl Bidi {
     }
 
     async fn child_context(&mut self, root: &str) -> String {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            let tree = self
-                .ok(
-                    "browsingContext.getTree",
-                    json!({"root": root, "maxDepth": 1}),
-                )
-                .await;
-            if let Some(context) = tree["contexts"][0]["children"]
-                .as_array()
-                .and_then(|children| children.first())
-                .and_then(|child| child["context"].as_str())
-            {
-                return context.to_owned();
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "the iframe never appeared: {tree}"
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        test_support::wait_until_async(
+            "the iframe to appear",
+            Duration::from_secs(10),
+            async || {
+                let tree = self
+                    .ok(
+                        "browsingContext.getTree",
+                        json!({"root": root, "maxDepth": 1}),
+                    )
+                    .await;
+                tree["contexts"][0]["children"]
+                    .as_array()
+                    .and_then(|children| children.first())
+                    .and_then(|child| child["context"].as_str())
+                    .map(str::to_owned)
+            },
+        )
+        .await
     }
 
     async fn second_top_level_context(&mut self, root: &str) -> String {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        loop {
+        test_support::wait_until_async("the popup to appear", Duration::from_secs(10), async || {
             let tree = self.ok("browsingContext.getTree", json!({})).await;
-            if let Some(context) = tree["contexts"].as_array().and_then(|contexts| {
-                contexts
-                    .iter()
-                    .filter_map(|info| info["context"].as_str())
-                    .find(|context| *context != root)
-            }) {
-                return context.to_owned();
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "the popup never appeared: {tree}"
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+            tree["contexts"]
+                .as_array()
+                .and_then(|contexts| {
+                    contexts
+                        .iter()
+                        .filter_map(|info| info["context"].as_str())
+                        .find(|context| *context != root)
+                })
+                .map(str::to_owned)
+        })
+        .await
     }
 
     async fn wait_for_value(&mut self, context: &str, expression: &str, expected: &str) {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            let value = self
-                .ok(
-                    "script.evaluate",
-                    json!({
-                        "expression": expression,
-                        "target": {"context": context},
-                        "awaitPromise": false,
-                        "resultOwnership": "none",
-                    }),
-                )
-                .await["result"]["value"]
-                .clone();
-            if value == json!(expected) {
-                return;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "{context}: {expression} never became {expected}: last {value}"
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        test_support::wait_until_async(
+            &format!("{context}: {expression} to become {expected}"),
+            Duration::from_secs(10),
+            async || {
+                let value = self
+                    .ok(
+                        "script.evaluate",
+                        json!({
+                            "expression": expression,
+                            "target": {"context": context},
+                            "awaitPromise": false,
+                            "resultOwnership": "none",
+                        }),
+                    )
+                    .await["result"]["value"]
+                    .clone();
+                (value == json!(expected)).then_some(())
+            },
+        )
+        .await;
     }
 
     async fn open_tab(&mut self, user_context: &str, url: &str) -> String {
@@ -1706,6 +2007,89 @@ fn bidi_runtime() -> tokio::runtime::Runtime {
         .enable_all()
         .build()
         .expect("runtime")
+}
+
+// https://w3c.github.io/webdriver-bidi/#type-script-RealmType — an extension service worker is a service-worker realm, and script.evaluate reaches the worker global
+#[test]
+fn bidi_lists_and_evaluates_in_an_extension_service_worker_realm() {
+    let fixture = Fixture::new("tinybrowser-bidi-service-worker");
+    let root = fixture.data().join("worker-extension");
+    std::fs::create_dir_all(&root).expect("extension dir");
+    std::fs::write(
+        root.join("manifest.json"),
+        br#"{"manifest_version": 3, "name": "Worker Extension", "version": "1.0",
+            "permissions": ["storage"],
+            "background": {"service_worker": "worker.js"}}"#,
+    )
+    .expect("manifest");
+    std::fs::write(
+        root.join("worker.js"),
+        br"chrome.runtime.onInstalled.addListener(() => {
+  chrome.storage.local.set({installed: 1});
+});",
+    )
+    .expect("worker");
+    let (addr, _fixture) = start_in(
+        fixture,
+        vec![
+            "--extension".to_owned(),
+            root.to_str().expect("utf8 path").to_owned(),
+            "--extension-grant-declared".to_owned(),
+        ],
+    );
+    bidi_runtime().block_on(async {
+        let mut bidi = Bidi::connect(&addr).await;
+        let realm = test_support::wait_until_async(
+            "the extension service worker realm",
+            Duration::from_secs(10),
+            async || {
+                let realms = bidi
+                    .ok("script.getRealms", json!({"type": "service-worker"}))
+                    .await;
+                let realm = realms["realms"]
+                    .as_array()
+                    .and_then(|realms| realms.first())
+                    .and_then(|info| info["realm"].as_str());
+                realm.map(|realm| {
+                    assert_eq!(
+                        realms["realms"][0]["type"],
+                        json!("service-worker"),
+                        "{realms}"
+                    );
+                    realm.to_owned()
+                })
+            },
+        )
+        .await;
+        let evaluated = bidi
+            .ok(
+                "script.evaluate",
+                json!({
+                    "expression": "[typeof chrome.runtime.getURL, chrome.runtime.id !== undefined, typeof importScripts].join(':')",
+                    "target": {"realm": realm},
+                    "awaitPromise": false,
+                    "resultOwnership": "none",
+                }),
+            )
+            .await;
+        assert_eq!(
+            evaluated["result"]["value"],
+            json!("function:true:function"),
+            "{evaluated}"
+        );
+        let awaited = bidi
+            .ok(
+                "script.evaluate",
+                json!({
+                    "expression": "new Promise(resolve => setTimeout(() => chrome.storage.local.set({awaited: 42}).then(() => chrome.storage.local.get('awaited')).then(value => resolve(value.awaited)), 1000))",
+                    "target": {"realm": realm},
+                    "awaitPromise": true,
+                    "resultOwnership": "none",
+                }),
+            )
+            .await;
+        assert_eq!(awaited["result"], json!({"type": "number", "value": 42}), "{awaited}");
+    });
 }
 
 // https://w3c.github.io/webdriver-bidi/#serialize-as-a-remote-value
@@ -2133,18 +2517,19 @@ fn bidi_a_worker_awaiting_a_promise_settles_when_the_page_terminates_it() {
         bidi.subscribe(&["script.realmDestroyed"]).await;
         let context = bidi.context().await;
         bidi.navigate(&context, page).await;
-        let worker_info = loop {
-            let realms = bidi
-                .ok("script.getRealms", json!({"type": "dedicated-worker"}))
-                .await;
-            if let Some(info) = realms["realms"]
-                .as_array()
-                .and_then(|realms| realms.first().cloned())
-            {
-                break info;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        };
+        let worker_info = test_support::wait_until_async(
+            "the dedicated worker realm",
+            Duration::from_secs(10),
+            async || {
+                let realms = bidi
+                    .ok("script.getRealms", json!({"type": "dedicated-worker"}))
+                    .await;
+                realms["realms"]
+                    .as_array()
+                    .and_then(|realms| realms.first().cloned())
+            },
+        )
+        .await;
         let worker = worker_info["realm"].as_str().expect("realm").to_owned();
         assert_eq!(
             worker_info["type"],
@@ -2208,6 +2593,71 @@ fn bidi_a_worker_awaiting_a_promise_settles_when_the_page_terminates_it() {
                 .as_array()
                 .is_some_and(|realms| realms.iter().any(|info| info["realm"] == json!(worker))),
             "a stopped worker leaves its creating context: {after}"
+        );
+    });
+}
+
+// https://w3c.github.io/webdriver-bidi/#command-emulation-setUserAgentOverride
+// https://html.spec.whatwg.org/multipage/system-state.html#dom-navigator-useragent
+#[test]
+fn bidi_user_agent_override_reaches_the_loaded_document() {
+    let server = TestServer::start(
+        vec![("/", ok("text/html", b"<!doctype html><title>ua</title>"))],
+        None,
+    );
+    let url = format!("http://{}/", server.address());
+    let (addr, _fixture) = start(Vec::new());
+    bidi_runtime().block_on(async {
+        let mut bidi = Bidi::connect(&addr).await;
+        let context = bidi.open_tab("default", &url).await;
+        let default = bidi.evaluate(&context, "navigator.userAgent").await;
+        assert_eq!(
+            bidi.evaluate(&context, "navigator.appVersion").await,
+            default
+                .as_str()
+                .strip_prefix("Mozilla/")
+                .unwrap_or(default.as_str()),
+        );
+
+        bidi.user_agent(json!("context-agent/1.0"), "contexts", &context)
+            .await;
+        assert_eq!(
+            bidi.evaluate(&context, "navigator.userAgent").await,
+            "context-agent/1.0",
+            "the loaded document reads a context override without a reload"
+        );
+        assert_eq!(
+            bidi.evaluate(&context, "navigator.appVersion").await,
+            "context-agent/1.0"
+        );
+
+        bidi.user_agent(json!(null), "contexts", &context).await;
+        assert_eq!(
+            bidi.evaluate(&context, "navigator.userAgent").await,
+            default
+        );
+
+        bidi.ok(
+            "emulation.setUserAgentOverride",
+            json!({"userAgent": "global-agent/2.0"}),
+        )
+        .await;
+        assert_eq!(
+            bidi.evaluate(&context, "navigator.userAgent").await,
+            "global-agent/2.0",
+            "the loaded document reads a global override without a reload"
+        );
+        let later = bidi.open_tab("default", &url).await;
+        assert_eq!(
+            bidi.evaluate(&later, "navigator.userAgent").await,
+            "global-agent/2.0",
+            "a tab opened after the global override reads it"
+        );
+        bidi.ok("emulation.setUserAgentOverride", json!({"userAgent": null}))
+            .await;
+        assert_eq!(
+            bidi.evaluate(&context, "navigator.userAgent").await,
+            default
         );
     });
 }
@@ -2987,4 +3437,181 @@ fn classic_session_uses_isolated_user_context_without_touching_cdp_default_conte
         cdp_alive,
         "deleting a classic session must not close CDP default-context targets: {targets}"
     );
+}
+
+// https://w3c.github.io/webdriver-bidi/#module-webExtension
+#[test]
+fn bidi_web_extension_installs_a_base64_archive_and_uninstalls_it() {
+    let (addr, _fixture) = start(Vec::new());
+    let created = request(
+        &addr,
+        "POST",
+        "/session",
+        Some(r#"{"capabilities":{"alwaysMatch":{"webSocketUrl":true}}}"#),
+    );
+    let url = created["value"]["capabilities"]["webSocketUrl"]
+        .as_str()
+        .expect("webSocketUrl capability")
+        .to_owned();
+    let archive = BASE64_STANDARD.encode(extension_archive());
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    runtime.block_on(async {
+        let (mut socket, _response) = tokio_tungstenite::connect_async(&url)
+            .await
+            .expect("bidi websocket");
+        let mut next_id = 1_u64;
+        let installed = bidi_call(
+            &mut socket,
+            &mut next_id,
+            "webExtension.install",
+            json!({"extensionData": {"type": "base64", "value": archive}}),
+        )
+        .await;
+        let extension = installed["result"]["extension"]
+            .as_str()
+            .expect("extension id")
+            .to_owned();
+
+        let tree = bidi_call(
+            &mut socket,
+            &mut next_id,
+            "browsingContext.getTree",
+            json!({}),
+        )
+        .await;
+        let context = tree["result"]["contexts"][0]["context"]
+            .as_str()
+            .expect("context")
+            .to_owned();
+        let page = format!("chrome-extension://{extension}/page.html");
+        let navigated = bidi_call(
+            &mut socket,
+            &mut next_id,
+            "browsingContext.navigate",
+            json!({"context": context, "url": page, "wait": "complete"}),
+        )
+        .await;
+        assert_eq!(navigated["result"]["url"], json!(page), "{navigated}");
+        let evaluated = bidi_call(
+            &mut socket,
+            &mut next_id,
+            "script.evaluate",
+            json!({
+                "expression": "document.title",
+                "target": {"context": context},
+                "awaitPromise": false,
+                "resultOwnership": "none",
+            }),
+        )
+        .await;
+        assert_eq!(
+            evaluated["result"]["result"]["value"],
+            json!("Archive page"),
+            "{evaluated}"
+        );
+
+        let uninstalled = bidi_call(
+            &mut socket,
+            &mut next_id,
+            "webExtension.uninstall",
+            json!({"extension": extension}),
+        )
+        .await;
+        assert_eq!(uninstalled["type"], json!("success"), "{uninstalled}");
+        let again = bidi_call(
+            &mut socket,
+            &mut next_id,
+            "webExtension.uninstall",
+            json!({"extension": extension}),
+        )
+        .await;
+        assert_eq!(again["error"], json!("no such web extension"), "{again}");
+    });
+}
+
+// https://w3c.github.io/webdriver-bidi/#command-webExtension-install — a native remote end reads "path" from its filesystem
+#[test]
+fn bidi_web_extension_reads_a_path_and_rejects_bad_base64() {
+    let (addr, fixture) = start(Vec::new());
+    let directory = fixture.data().join("bidi-path-extension");
+    std::fs::create_dir_all(&directory).expect("extension dir");
+    std::fs::write(
+        directory.join("manifest.json"),
+        br#"{"manifest_version": 3, "name": "Path Extension", "version": "1.0"}"#,
+    )
+    .expect("manifest");
+    let created = request(
+        &addr,
+        "POST",
+        "/session",
+        Some(r#"{"capabilities":{"alwaysMatch":{"webSocketUrl":true}}}"#),
+    );
+    let url = created["value"]["capabilities"]["webSocketUrl"]
+        .as_str()
+        .expect("webSocketUrl capability")
+        .to_owned();
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    runtime.block_on(async {
+        let (mut socket, _response) = tokio_tungstenite::connect_async(&url)
+            .await
+            .expect("bidi websocket");
+        let mut next_id = 1_u64;
+
+        let invalid = bidi_call(
+            &mut socket,
+            &mut next_id,
+            "webExtension.install",
+            json!({"extensionData": {"type": "base64", "value": "not base64!"}}),
+        )
+        .await;
+        assert_eq!(
+            invalid["error"],
+            json!("invalid web extension"),
+            "{invalid}"
+        );
+
+        let from_path = bidi_call(
+            &mut socket,
+            &mut next_id,
+            "webExtension.install",
+            json!({
+                "extensionData": {
+                    "type": "path",
+                    "path": directory.to_str().expect("utf8 path"),
+                },
+            }),
+        )
+        .await;
+        let extension = from_path["result"]["extension"]
+            .as_str()
+            .unwrap_or_else(|| panic!("path install failed: {from_path}"))
+            .to_owned();
+        let removed = bidi_call(
+            &mut socket,
+            &mut next_id,
+            "webExtension.uninstall",
+            json!({"extension": extension}),
+        )
+        .await;
+        assert_eq!(removed["type"], json!("success"), "{removed}");
+    });
+}
+
+fn extension_archive() -> Vec<u8> {
+    let key = BASE64_STANDARD.encode(b"a development public key in DER");
+    let manifest = format!(
+        r#"{{"manifest_version": 3, "name": "Archive Extension", "version": "1.0", "key": "{key}"}}"#
+    );
+    crate::fixture::extension_archive(&[
+        ("manifest.json", manifest.as_bytes()),
+        ("page.html", b"<!doctype html><title>Archive page</title>"),
+    ])
 }

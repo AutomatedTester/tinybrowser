@@ -3,7 +3,8 @@ use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
-use tokio::sync::{mpsc, watch};
+use ::extensions::{TabChangeInfo, TabStatus};
+use tokio::sync::{broadcast, mpsc, watch};
 use url::Url;
 
 use crate::actor::{
@@ -33,9 +34,14 @@ impl TabNames {
     }
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "the browser record mirrors independent tab state flags"
+)]
 struct TabRecord {
     task: Option<TabTask>,
     user_context: UserContextId,
+    hidden: bool,
     opener: Option<TabId>,
     opener_frame: Option<renderer::FrameId>,
     // https://w3c.github.io/webdriver-bidi/#original-opener
@@ -45,13 +51,24 @@ struct TabRecord {
     script_created: bool,
     // https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setTimezoneOverride
     time_zone: Option<renderer::TimeZone>,
+    created: u64,
+    // https://developer.chrome.com/docs/extensions/reference/api/tabs#type-Tab — the position of the tab in its window.
+    index: i64,
+    title: String,
+    status: TabStatus,
+    pending_url: Option<String>,
+    pinned: bool,
+    muted: bool,
+    auto_discardable: bool,
+    group_id: i64,
 }
 
 impl TabRecord {
-    fn new(user_context: UserContextId) -> Self {
+    fn new(user_context: UserContextId, hidden: bool, created: u64, index: i64) -> Self {
         Self {
             task: None,
             user_context,
+            hidden,
             opener: None,
             opener_frame: None,
             original_opener: None,
@@ -59,6 +76,15 @@ impl TabRecord {
             frames: crate::frames::FrameTree::default(),
             script_created: false,
             time_zone: None,
+            created,
+            index,
+            title: String::new(),
+            status: TabStatus::Complete,
+            pending_url: None,
+            pinned: false,
+            muted: false,
+            auto_discardable: true,
+            group_id: -1,
         }
     }
 
@@ -66,6 +92,63 @@ impl TabRecord {
         self.task.is_some()
     }
 }
+
+// https://developer.chrome.com/docs/extensions/reference/api/tabs#type-Tab — the browser holds the unredacted tab; each extension sees only what it may read.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "the snapshot mirrors the Chrome Tab shape, whose state flags are independent booleans"
+)]
+#[derive(Clone, Debug)]
+pub(crate) struct TabSnapshot {
+    pub(crate) id: TabId,
+    pub(crate) index: i64,
+    pub(crate) window_id: i64,
+    pub(crate) opener_tab_id: Option<i64>,
+    pub(crate) active: bool,
+    pub(crate) highlighted: bool,
+    pub(crate) pinned: bool,
+    pub(crate) audible: bool,
+    pub(crate) muted: bool,
+    pub(crate) frozen: bool,
+    pub(crate) discarded: bool,
+    pub(crate) auto_discardable: bool,
+    pub(crate) group_id: i64,
+    pub(crate) status: TabStatus,
+    pub(crate) incognito: bool,
+    pub(crate) url: String,
+    pub(crate) pending_url: Option<String>,
+    pub(crate) title: String,
+    pub(crate) favicon_url: Option<String>,
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/tabs#events — the registry publishes what changed, and the extension layer redacts it per extension.
+#[derive(Clone, Debug)]
+pub(crate) enum TabChange {
+    Created {
+        tab: TabSnapshot,
+    },
+    Updated {
+        tab: TabSnapshot,
+        change: TabChangeInfo,
+    },
+    Removed {
+        tab_id: TabId,
+        window_id: i64,
+        is_window_closing: bool,
+    },
+    Activated {
+        tab: TabSnapshot,
+    },
+}
+
+#[derive(Default)]
+struct WindowMap {
+    ids: HashMap<UserContextId, i64>,
+    next: i64,
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/tabs#method-query — one window per user context, and the newest tab of a window is its active tab.
+const TAB_CHANGE_CAPACITY: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RegistryError {
@@ -103,6 +186,71 @@ fn record_mut(
     id: TabId,
 ) -> Result<&mut TabRecord, RegistryError> {
     records.get_mut(&id).ok_or(RegistryError::UnknownTab(id))
+}
+
+fn index_locked(records: &HashMap<TabId, TabRecord>, id: TabId) -> i64 {
+    records.get(&id).map_or(0, |record| record.index)
+}
+
+#[derive(Clone)]
+struct TabRecordView {
+    window_context: UserContextId,
+    opener: Option<TabId>,
+    title: String,
+    status: TabStatus,
+    pending_url: Option<String>,
+    pinned: bool,
+    muted: bool,
+    auto_discardable: bool,
+    group_id: i64,
+    url: String,
+}
+
+fn record_view(record: &TabRecord) -> TabRecordView {
+    TabRecordView {
+        window_context: record.user_context.clone(),
+        opener: record.opener,
+        title: record.title.clone(),
+        status: record.status,
+        pending_url: record.pending_url.clone(),
+        pinned: record.pinned,
+        muted: record.muted,
+        auto_discardable: record.auto_discardable,
+        group_id: record.group_id,
+        url: record.frames.main_url(),
+    }
+}
+
+fn record_snapshot(
+    id: TabId,
+    view: TabRecordView,
+    index: i64,
+    window_id: i64,
+    active: bool,
+) -> TabSnapshot {
+    TabSnapshot {
+        id,
+        index,
+        window_id,
+        opener_tab_id: view
+            .opener
+            .map(|opener| i64::try_from(opener.get()).unwrap_or(i64::MAX)),
+        active,
+        highlighted: active,
+        pinned: view.pinned,
+        audible: false,
+        muted: view.muted,
+        frozen: false,
+        discarded: false,
+        auto_discardable: view.auto_discardable,
+        group_id: view.group_id,
+        status: view.status,
+        incognito: !view.window_context.is_default(),
+        url: view.url,
+        pending_url: view.pending_url,
+        title: view.title,
+        favicon_url: None,
+    }
 }
 
 fn live_record_mut(
@@ -145,16 +293,506 @@ impl Drop for NameCommit {
     }
 }
 
+// https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks — the frame state a renderer may read, captured while its ownership of the frame is verified.
+pub(crate) struct HostedFrame {
+    pub(crate) url: Option<String>,
+    pub(crate) content_scripts: Vec<crate::frames::ContentScriptWorld>,
+}
+
 #[derive(Clone)]
 pub(crate) struct TabRegistry {
     records: Arc<Mutex<HashMap<TabId, TabRecord>>>,
+    windows: Arc<Mutex<WindowMap>>,
+    active: Arc<Mutex<HashMap<UserContextId, TabId>>>,
+    changes: broadcast::Sender<TabChange>,
+    next_created: Arc<std::sync::atomic::AtomicU64>,
+    // https://developer.chrome.com/docs/extensions/reference/api/offscreen — an extension owns at most one offscreen document, and it is a hidden tab.
+    offscreen: Arc<Mutex<std::collections::BTreeMap<::extensions::ExtensionId, TabId>>>,
 }
 
 impl TabRegistry {
     pub(crate) fn new() -> Self {
+        let mut windows = WindowMap {
+            ids: HashMap::new(),
+            next: 2,
+        };
+        windows.ids.insert(UserContextId::default_context(), 1);
+        let (changes, _) = broadcast::channel(TAB_CHANGE_CAPACITY);
         Self {
             records: Arc::new(Mutex::new(HashMap::new())),
+            windows: Arc::new(Mutex::new(windows)),
+            active: Arc::new(Mutex::new(HashMap::new())),
+            changes,
+            next_created: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            // https://developer.chrome.com/docs/extensions/reference/api/offscreen — an extension owns at most one offscreen document, and it is a hidden tab.
+            offscreen: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
         }
+    }
+
+    pub(crate) fn changes(&self) -> broadcast::Receiver<TabChange> {
+        self.changes.subscribe()
+    }
+
+    fn publish(&self, change: TabChange) {
+        let _ = self.changes.send(change);
+    }
+
+    pub(crate) fn window_id(&self, context: &UserContextId) -> i64 {
+        let mut windows = self.windows.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(id) = windows.ids.get(context) {
+            return *id;
+        }
+        let id = windows.next;
+        windows.next += 1;
+        windows.ids.insert(context.clone(), id);
+        id
+    }
+
+    pub(crate) fn window_context(&self, window_id: i64) -> Option<UserContextId> {
+        self.windows
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .ids
+            .iter()
+            .find(|(_, id)| **id == window_id)
+            .map(|(context, _)| context.clone())
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/windows#method-remove — a removed window is forgotten, and asking for its context again allocates a fresh id.
+    pub(crate) fn remove_window(&self, window_id: i64) -> Option<UserContextId> {
+        let mut windows = self.windows.lock().unwrap_or_else(PoisonError::into_inner);
+        let context = windows
+            .ids
+            .iter()
+            .find(|(_, id)| **id == window_id)
+            .map(|(context, _)| context.clone())?;
+        windows.ids.remove(&context);
+        Some(context)
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/windows#method-getAll — the window map is the single source of window ids, and a context keeps its id for its lifetime.
+    pub(crate) fn window_ids(&self) -> Vec<i64> {
+        let windows = self.windows.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut ids: Vec<i64> = windows.ids.values().copied().collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/tabs#method-group — group membership is a tab property, so the registry records it with the tab.
+    pub(crate) fn set_group(
+        &self,
+        ids: &[TabId],
+        group_id: i64,
+    ) -> Result<Vec<TabSnapshot>, RegistryError> {
+        let mut snapshots = Vec::with_capacity(ids.len());
+        for id in ids {
+            let (index, context, view) = {
+                let mut records = self.lock();
+                let record = live_record_mut(&mut records, *id)?;
+                record.group_id = group_id;
+                let view = record_view(record);
+                let context = record.user_context.clone();
+                (index_locked(&records, *id), context, view)
+            };
+            let window_id = self.window_id(&context);
+            let active = self.active_tab(&context) == Some(*id);
+            let snapshot = record_snapshot(*id, view, index, window_id, active);
+            self.publish(TabChange::Updated {
+                tab: snapshot.clone(),
+                change: TabChangeInfo {
+                    group_id: Some(group_id),
+                    ..TabChangeInfo::default()
+                },
+            });
+            snapshots.push(snapshot);
+        }
+        Ok(snapshots)
+    }
+
+    pub(crate) fn tabs_in_group(&self, group_id: i64) -> Vec<TabId> {
+        let records = self.lock();
+        records
+            .iter()
+            .filter(|(_, record)| record.is_live() && record.group_id == group_id)
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/tabs#method-move — this browser has one window per user context, so a move only ever reorders the tab strip.
+    pub(crate) fn move_tabs(
+        &self,
+        ids: &[TabId],
+        window_id: i64,
+        index: i64,
+    ) -> Result<Vec<TabSnapshot>, RegistryError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let context = self
+            .window_context(window_id)
+            .ok_or(RegistryError::UnknownTab(ids[0]))?;
+        let mut records = self.lock();
+        for id in ids {
+            let record = records.get(id).ok_or(RegistryError::UnknownTab(*id))?;
+            if record.user_context != context {
+                return Err(RegistryError::UnknownTab(*id));
+            }
+        }
+        let mut ordered: Vec<TabId> = records
+            .iter()
+            .filter(|(_, record)| record.is_live() && record.user_context == context)
+            .map(|(id, _)| *id)
+            .collect();
+        ordered.sort_by_key(|id| records.get(id).map_or(i64::MAX, |record| record.index));
+        ordered.retain(|id| !ids.contains(id));
+        // https://developer.chrome.com/docs/extensions/reference/api/tabs#method-move — a negative index means the end of the strip.
+        let position = if index < 0 {
+            ordered.len()
+        } else {
+            usize::try_from(index)
+                .unwrap_or(usize::MAX)
+                .min(ordered.len())
+        };
+        ordered.splice(position..position, ids.iter().copied());
+        for (position, id) in ordered.iter().enumerate() {
+            if let Some(record) = records.get_mut(id) {
+                record.index = i64::try_from(position).unwrap_or(i64::MAX);
+            }
+        }
+        drop(records);
+        Ok(ids
+            .iter()
+            .filter_map(|id| self.snapshot(*id))
+            .collect::<Vec<_>>())
+    }
+
+    pub(crate) fn active_tab(&self, context: &UserContextId) -> Option<TabId> {
+        self.active
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(context)
+            .copied()
+    }
+
+    pub(crate) fn set_active(&self, id: TabId) -> Result<(), RegistryError> {
+        let previous = self.mark_active(id)?;
+        if previous == Some(id) {
+            return Ok(());
+        }
+        if let Some(tab) = self.snapshot(id) {
+            self.publish(TabChange::Activated { tab });
+        }
+        Ok(())
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/tabs#event-onCreated — a tab created active is reported active before its onActivated event follows.
+    pub(crate) fn mark_active(&self, id: TabId) -> Result<Option<TabId>, RegistryError> {
+        let context = {
+            let records = self.lock();
+            records
+                .get(&id)
+                .filter(|record| record.is_live())
+                .map(|record| record.user_context.clone())
+                .ok_or(RegistryError::UnknownTab(id))?
+        };
+        Ok(self
+            .active
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(context, id))
+    }
+
+    pub(crate) fn announce_active(&self, id: TabId) {
+        if let Some(tab) = self.snapshot(id) {
+            self.publish(TabChange::Activated { tab });
+        }
+    }
+
+    pub(crate) fn snapshot(&self, id: TabId) -> Option<TabSnapshot> {
+        let (view, index, context) = {
+            let records = self.lock();
+            let record = records
+                .get(&id)
+                .filter(|record| record.is_live() && !record.hidden)?;
+            let view = record_view(record);
+            let context = record.user_context.clone();
+            (view, index_locked(&records, id), context)
+        };
+        let window_id = self.window_id(&context);
+        let active = self.active_tab(&context) == Some(id);
+        Some(record_snapshot(id, view, index, window_id, active))
+    }
+
+    pub(crate) fn snapshots(&self) -> Vec<TabSnapshot> {
+        let ids: Vec<TabId> = {
+            let records = self.lock();
+            records
+                .iter()
+                .filter(|(_, record)| record.is_live() && !record.hidden)
+                .map(|(id, _)| *id)
+                .collect()
+        };
+        let mut snapshots: Vec<TabSnapshot> =
+            ids.into_iter().filter_map(|id| self.snapshot(id)).collect();
+        snapshots.sort_by_key(|snapshot| (snapshot.window_id, snapshot.index));
+        snapshots
+    }
+
+    pub(crate) fn tab_created(&self, id: TabId) -> Option<TabSnapshot> {
+        let snapshot = self.snapshot(id)?;
+        self.publish(TabChange::Created {
+            tab: snapshot.clone(),
+        });
+        Some(snapshot)
+    }
+
+    pub(crate) fn tab_removed(&self, id: TabId, window_id: i64) {
+        self.publish(TabChange::Removed {
+            tab_id: id,
+            window_id,
+            is_window_closing: false,
+        });
+    }
+
+    pub(crate) fn activate_after_removal(&self, context: &UserContextId) {
+        if self.active_tab(context).is_some() {
+            return;
+        }
+        let next = {
+            let records = self.lock();
+            records
+                .iter()
+                .filter(|(_, record)| record.is_live() && record.user_context == *context)
+                .max_by_key(|(_, record)| record.created)
+                .map(|(id, _)| *id)
+        };
+        if let Some(id) = next {
+            let _ = self.set_active(id);
+        }
+    }
+
+    pub(crate) fn set_title(&self, id: TabId, title: String) -> Result<(), RegistryError> {
+        let (index, context, view) = {
+            let mut records = self.lock();
+            let record = live_record_mut(&mut records, id)?;
+            if record.title == title {
+                return Ok(());
+            }
+            record.title.clone_from(&title);
+            let view = record_view(record);
+            let context = record.user_context.clone();
+            (index_locked(&records, id), context, view)
+        };
+        let tab = self.snapshot_with(id, index, &context, view);
+        {
+            self.publish(TabChange::Updated {
+                tab,
+                change: TabChangeInfo {
+                    title: Some(title),
+                    ..TabChangeInfo::default()
+                },
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn begin_navigation(&self, id: TabId, url: &str) -> Result<(), RegistryError> {
+        let (index, context, view) = {
+            let mut records = self.lock();
+            let record = live_record_mut(&mut records, id)?;
+            record.status = TabStatus::Loading;
+            record.pending_url = Some(url.to_owned());
+            let view = record_view(record);
+            let context = record.user_context.clone();
+            (index_locked(&records, id), context, view)
+        };
+        let tab = self.snapshot_with(id, index, &context, view);
+        {
+            self.publish(TabChange::Updated {
+                tab,
+                change: TabChangeInfo {
+                    status: Some(TabStatus::Loading),
+                    ..TabChangeInfo::default()
+                },
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish_navigation(&self, id: TabId) -> Result<(), RegistryError> {
+        let (index, context, view, status_changed, url) = {
+            let mut records = self.lock();
+            let record = live_record_mut(&mut records, id)?;
+            let status_changed = record.status != TabStatus::Complete;
+            record.status = TabStatus::Complete;
+            record.pending_url = None;
+            let view = record_view(record);
+            let context = record.user_context.clone();
+            let url = record.frames.main_url();
+            (
+                index_locked(&records, id),
+                context,
+                view,
+                status_changed,
+                url,
+            )
+        };
+        if !status_changed {
+            return Ok(());
+        }
+        let tab = self.snapshot_with(id, index, &context, view);
+        {
+            self.publish(TabChange::Updated {
+                tab,
+                change: TabChangeInfo {
+                    status: Some(TabStatus::Complete),
+                    url: (!url.is_empty()).then_some(url),
+                    ..TabChangeInfo::default()
+                },
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_pinned(&self, id: TabId, pinned: bool) -> Result<(), RegistryError> {
+        let (index, context, view) = {
+            let mut records = self.lock();
+            let record = live_record_mut(&mut records, id)?;
+            if record.pinned == pinned {
+                return Ok(());
+            }
+            record.pinned = pinned;
+            let view = record_view(record);
+            let context = record.user_context.clone();
+            (index_locked(&records, id), context, view)
+        };
+        let tab = self.snapshot_with(id, index, &context, view);
+        {
+            self.publish(TabChange::Updated {
+                tab,
+                change: TabChangeInfo {
+                    pinned: Some(pinned),
+                    ..TabChangeInfo::default()
+                },
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_muted(&self, id: TabId, muted: bool) -> Result<(), RegistryError> {
+        let (index, context, view) = {
+            let mut records = self.lock();
+            let record = live_record_mut(&mut records, id)?;
+            if record.muted == muted {
+                return Ok(());
+            }
+            record.muted = muted;
+            let view = record_view(record);
+            let context = record.user_context.clone();
+            (index_locked(&records, id), context, view)
+        };
+        let tab = self.snapshot_with(id, index, &context, view);
+        {
+            self.publish(TabChange::Updated {
+                tab,
+                change: TabChangeInfo {
+                    muted: Some(muted),
+                    ..TabChangeInfo::default()
+                },
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_auto_discardable(
+        &self,
+        id: TabId,
+        auto_discardable: bool,
+    ) -> Result<(), RegistryError> {
+        let (index, context, view) = {
+            let mut records = self.lock();
+            let record = live_record_mut(&mut records, id)?;
+            if record.auto_discardable == auto_discardable {
+                return Ok(());
+            }
+            record.auto_discardable = auto_discardable;
+            let view = record_view(record);
+            let context = record.user_context.clone();
+            (index_locked(&records, id), context, view)
+        };
+        let tab = self.snapshot_with(id, index, &context, view);
+        {
+            self.publish(TabChange::Updated {
+                tab,
+                change: TabChangeInfo {
+                    auto_discardable: Some(auto_discardable),
+                    ..TabChangeInfo::default()
+                },
+            });
+        }
+        Ok(())
+    }
+
+    fn snapshot_with(
+        &self,
+        id: TabId,
+        index: i64,
+        context: &UserContextId,
+        view: TabRecordView,
+    ) -> TabSnapshot {
+        let window_id = self.window_id(context);
+        let active = self.active_tab(context) == Some(id);
+        record_snapshot(id, view, index, window_id, active)
+    }
+
+    fn publish_url_change(&self, id: TabId) {
+        let (index, context, view, url) = {
+            let records = self.lock();
+            let Some(record) = records.get(&id).filter(|record| record.is_live()) else {
+                return;
+            };
+            (
+                index_locked(&records, id),
+                record.user_context.clone(),
+                record_view(record),
+                record.frames.main_url(),
+            )
+        };
+        let tab = self.snapshot_with(id, index, &context, view);
+        {
+            self.publish(TabChange::Updated {
+                tab,
+                change: TabChangeInfo {
+                    url: Some(url),
+                    ..TabChangeInfo::default()
+                },
+            });
+        }
+    }
+
+    pub(crate) fn offscreen_tab(&self, extension: ::extensions::ExtensionId) -> Option<TabId> {
+        self.offscreen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&extension)
+            .copied()
+    }
+
+    pub(crate) fn set_offscreen_tab(&self, extension: ::extensions::ExtensionId, tab: TabId) {
+        self.offscreen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(extension, tab);
+    }
+
+    pub(crate) fn remove_offscreen_tab(
+        &self,
+        extension: ::extensions::ExtensionId,
+    ) -> Option<TabId> {
+        self.offscreen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&extension)
     }
 
     fn lock(&self) -> MutexGuard<'_, HashMap<TabId, TabRecord>> {
@@ -261,7 +899,7 @@ impl TabRegistry {
 
     #[cfg(test)]
     pub(crate) fn add_fixture(&self, id: TabId) {
-        self.create(id, UserContextId::default_context());
+        self.create(id, UserContextId::default_context(), None, false);
         self.attach(id, TabTask::fixture(id))
             .expect("a fixture tab is registered");
     }
@@ -318,10 +956,22 @@ impl TabRegistry {
         parent: renderer::FrameId,
         kind: renderer::FrameKind,
         reported: renderer::SandboxFlags,
+        host: crate::wire::RendererAssignmentId,
     ) -> Result<bool, RegistryError> {
         Ok(record_mut(&mut self.lock(), tab)?
             .frames
-            .register(frame, parent, kind, reported))
+            .register(frame, parent, kind, reported, host))
+    }
+
+    // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks — an adopted renderer inherits the host of the blank document it already runs.
+    pub(crate) fn set_main_host(
+        &self,
+        tab: TabId,
+        host: crate::wire::RendererAssignmentId,
+    ) -> Result<(), RegistryError> {
+        let mut records = self.lock();
+        record_mut(&mut records, tab)?.frames.set_main_host(host);
+        Ok(())
     }
 
     pub(crate) fn frame_sandbox(
@@ -338,8 +988,16 @@ impl TabRegistry {
     }
 
     pub(crate) fn set_main_url(&self, tab: TabId, url: String) -> Result<(), RegistryError> {
-        let mut records = self.lock();
-        record_mut(&mut records, tab)?.frames.set_main_url(url);
+        let changed = {
+            let mut records = self.lock();
+            let record = record_mut(&mut records, tab)?;
+            let changed = record.frames.main_url() != url;
+            record.frames.set_main_url(url);
+            changed
+        };
+        if changed {
+            self.publish_url_change(tab);
+        }
         Ok(())
     }
 
@@ -359,11 +1017,36 @@ impl TabRegistry {
         tab: TabId,
         url: &url::Url,
         space: crate::frames::MainSpace,
+        host: Option<crate::wire::RendererAssignmentId>,
     ) -> Result<(), RegistryError> {
-        let mut records = self.lock();
-        record_mut(&mut records, tab)?
-            .frames
-            .commit_main_document(url, space);
+        let changed = {
+            let mut records = self.lock();
+            let record = record_mut(&mut records, tab)?;
+            let changed = record.frames.main_url() != url.as_str();
+            record.frames.commit_main_document(url, space, host);
+            changed
+        };
+        if changed {
+            self.publish_url_change(tab);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn advance_main_document(
+        &self,
+        tab: TabId,
+        url: &url::Url,
+    ) -> Result<(), RegistryError> {
+        let changed = {
+            let mut records = self.lock();
+            let record = record_mut(&mut records, tab)?;
+            let changed = record.frames.main_url() != url.as_str();
+            record.frames.advance_main_document(url);
+            changed
+        };
+        if changed {
+            self.publish_url_change(tab);
+        }
         Ok(())
     }
 
@@ -427,6 +1110,70 @@ impl TabRegistry {
             .and_then(|record| record.frames.frame_url(frame))
     }
 
+    #[must_use]
+    pub(crate) fn frame_host(
+        &self,
+        tab: TabId,
+        frame: renderer::FrameId,
+    ) -> Option<crate::wire::RendererAssignmentId> {
+        self.lock()
+            .get(&tab)
+            .and_then(|record| record.frames.frame_host(frame))
+    }
+
+    // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks — a frame's URL and worlds are trusted only while the asking renderer still owns it, read under one lock so a commit cannot slip between the check and the read.
+    pub(crate) fn hosted_frame(
+        &self,
+        tab: TabId,
+        host: crate::wire::RendererAssignmentId,
+        frame: renderer::FrameId,
+    ) -> Option<HostedFrame> {
+        let records = self.lock();
+        let record = records.get(&tab)?;
+        if !record.frames.hosts_frame(host, frame) {
+            return None;
+        }
+        Some(HostedFrame {
+            url: record.frames.frame_url(frame),
+            content_scripts: record.frames.content_scripts(frame),
+        })
+    }
+
+    // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#work-in-isolated-worlds
+    pub(crate) fn set_content_scripts(
+        &self,
+        tab: TabId,
+        frame: renderer::FrameId,
+        worlds: Vec<crate::frames::ContentScriptWorld>,
+    ) -> Result<(), RegistryError> {
+        let mut records = self.lock();
+        record_mut(&mut records, tab)?
+            .frames
+            .set_content_scripts(frame, worlds);
+        Ok(())
+    }
+
+    #[must_use]
+    pub(crate) fn content_scripts(
+        &self,
+        tab: TabId,
+        frame: renderer::FrameId,
+    ) -> Vec<crate::frames::ContentScriptWorld> {
+        self.lock()
+            .get(&tab)
+            .map_or_else(Vec::new, |record| record.frames.content_scripts(frame))
+    }
+
+    pub(crate) fn parent_of(
+        &self,
+        tab: TabId,
+        frame: renderer::FrameId,
+    ) -> Option<renderer::FrameId> {
+        self.lock()
+            .get(&tab)
+            .and_then(|record| record.frames.parent_of(frame))
+    }
+
     pub(crate) fn frame_snapshot(&self, tab: TabId) -> Vec<FrameInfo> {
         self.lock().get(&tab).map_or_else(Vec::new, |record| {
             record.frames.snapshot(record.names.live.clone())
@@ -441,8 +1188,32 @@ impl TabRegistry {
             })
     }
 
-    fn create(&self, tab: TabId, user_context: UserContextId) {
-        let previous = self.lock().insert(tab, TabRecord::new(user_context));
+    fn create(&self, tab: TabId, user_context: UserContextId, index: Option<i64>, hidden: bool) {
+        let created = self
+            .next_created
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut records = self.lock();
+        let mut order: Vec<(TabId, i64)> = records
+            .iter()
+            .filter(|(_, record)| {
+                record.is_live() && !record.hidden && record.user_context == user_context
+            })
+            .map(|(id, record)| (*id, record.index))
+            .collect();
+        order.sort_by_key(|(_, index)| *index);
+        let position = match index {
+            Some(index) if index >= 0 => usize::try_from(index)
+                .unwrap_or(usize::MAX)
+                .min(order.len()),
+            _ => order.len(),
+        };
+        for (id, index) in order.iter().skip(position) {
+            if let Some(record) = records.get_mut(id) {
+                record.index = index.saturating_add(1);
+            }
+        }
+        let position = i64::try_from(position).unwrap_or(i64::MAX);
+        let previous = records.insert(tab, TabRecord::new(user_context, hidden, created, position));
         debug_assert!(previous.is_none(), "tab {tab} is registered twice");
     }
 
@@ -463,11 +1234,13 @@ impl TabRegistry {
         Ok(())
     }
 
-    pub(super) fn ids_in(&self, user_context: &UserContextId) -> Vec<TabId> {
+    pub(crate) fn ids_in(&self, user_context: &UserContextId) -> Vec<TabId> {
         let mut ids: Vec<TabId> = self
             .lock()
             .iter()
-            .filter(|(_, record)| record.is_live() && &record.user_context == user_context)
+            .filter(|(_, record)| {
+                record.is_live() && !record.hidden && &record.user_context == user_context
+            })
             .map(|(id, _)| *id)
             .collect();
         ids.sort_unstable();
@@ -537,22 +1310,13 @@ impl TabRegistry {
         main: &crate::site::Site,
     ) -> HashSet<crate::site::Site> {
         let mut sites = HashSet::new();
-        if matches!(main, crate::site::Site::Tuple(_)) {
+        if !matches!(main, crate::site::Site::Opaque(_)) {
             sites.insert(main.clone());
         }
         if let Some(record) = self.lock().get(&tab) {
             sites.extend(record.frames.hosted_sites().cloned());
         }
         sites
-    }
-
-    pub(crate) fn storage_key(
-        &self,
-        tab: TabId,
-        main: &crate::site::Site,
-        claim: &renderer::SerializedOrigin,
-    ) -> Option<renderer::StorageKey> {
-        renderer::StorageKey::from_origin(&self.authorize_origin(tab, main, claim)?)
     }
 
     pub(crate) fn allows_message_origin(
@@ -629,11 +1393,25 @@ impl TabRegistry {
         }
     }
 
-    pub(super) fn ids(&self) -> Vec<TabId> {
+    // https://chromedevtools.github.io/devtools-protocol/tot/Target/#method-getTargets — target discovery reads the tab model, so a tab that is busy with a navigation or a hung renderer cannot stall it.
+    pub(crate) fn target_info(&self, id: TabId) -> Option<crate::actor::TabTargetInfo> {
+        let records = self.lock();
+        let record = records.get(&id).filter(|record| record.is_live())?;
+        Some(crate::actor::TabTargetInfo {
+            url: record
+                .frames
+                .frame_url(renderer::FrameId::MAIN)
+                .unwrap_or_else(|| "about:blank".to_owned()),
+            title: record.title.clone(),
+            opener: record.opener,
+        })
+    }
+
+    pub(crate) fn ids(&self) -> Vec<TabId> {
         let mut ids: Vec<TabId> = self
             .lock()
             .iter()
-            .filter(|(_, record)| record.is_live())
+            .filter(|(_, record)| record.is_live() && !record.hidden)
             .map(|(id, _)| *id)
             .collect();
         ids.sort_unstable();
@@ -647,7 +1425,22 @@ impl TabRegistry {
     }
 
     fn remove(&self, id: TabId) -> Option<TabTask> {
-        self.lock().remove(&id)?.task
+        let mut records = self.lock();
+        let record = records.remove(&id)?;
+        for other in records.values_mut() {
+            if other.is_live()
+                && other.user_context == record.user_context
+                && other.index > record.index
+            {
+                other.index -= 1;
+            }
+        }
+        drop(records);
+        let mut active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+        if active.get(&record.user_context) == Some(&id) {
+            active.remove(&record.user_context);
+        }
+        record.task
     }
 
     fn drain(&self) -> Vec<TabTask> {
@@ -657,7 +1450,7 @@ impl TabRegistry {
             .collect()
     }
 
-    fn set_opener(
+    pub(crate) fn set_opener(
         &self,
         id: TabId,
         opener: TabId,
@@ -754,7 +1547,7 @@ impl BrowserTask {
         network_broker: Arc<NetworkBroker>,
         prompt_broker: Arc<PromptBroker>,
     ) -> Self {
-        Self {
+        let task = Self {
             commands,
             closed,
             context,
@@ -764,17 +1557,35 @@ impl BrowserTask {
             network_broker,
             prompt_broker,
             next_tab: Some(1),
-        }
+        };
+        task.install_service_worker_hosts(&UserContextId::default_context());
+        task
+    }
+
+    // https://w3c.github.io/ServiceWorker/#run-service-worker-algorithm
+    fn install_service_worker_hosts(&self, context: &UserContextId) {
+        self.context
+            .install_service_worker_hosts(context, Arc::downgrade(&self.renderers));
     }
 
     pub(super) async fn run(mut self) {
+        // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — the profile load restores each extension worker before it considers an event
+        self.context.restore_extension_workers();
+        // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/extension_registrar.cc — an install recorded while the browser was closed delivers onInstalled on the next load
+        self.context.extension_api().wake_pending_installs();
+        self.context.extension_api().wake_workers_for_startup();
         while let Some(command) = self.commands.recv().await {
             match command {
                 Command::CreateTab {
                     user_context,
+                    active,
+                    index,
                     reply,
                 } => {
-                    let _ = reply.send(self.create_tab(NewTab::browser_created(user_context)));
+                    let mut new_tab = NewTab::browser_created(user_context);
+                    new_tab.active = active;
+                    new_tab.index = index;
+                    let _ = reply.send(self.create_tab(new_tab));
                 }
                 Command::CloseTab { id, reply } => {
                     let _ = reply.send(self.close_tab(id));
@@ -782,6 +1593,7 @@ impl BrowserTask {
                 Command::CreateUserContext { options, reply } => {
                     let prompt_behavior = options.prompt_behavior;
                     let id = self.context.create_user_context(*options);
+                    self.install_service_worker_hosts(&id);
                     // https://w3c.github.io/webdriver-bidi/#unhandled-prompt-behavior-overrides-map
                     if prompt_behavior.is_some() {
                         self.prompt_broker
@@ -795,9 +1607,20 @@ impl BrowserTask {
                 Command::OpenWindow { options, reply } => {
                     let _ = reply.send(self.open_window(*options).await);
                 }
+                Command::CreateOffscreen {
+                    extension,
+                    url,
+                    reply,
+                } => {
+                    let _ = reply.send(self.create_offscreen(extension, url));
+                }
+                Command::CloseOffscreen { extension, reply } => {
+                    let _ = reply.send(self.close_offscreen(extension));
+                }
                 Command::Close { reply } => {
                     let result = self.shutdown().await;
-                    let _ = self.closed.send(true);
+                    let closed = self.release();
+                    let _ = closed.send(true);
                     let _ = reply.send(result);
                     return;
                 }
@@ -805,11 +1628,17 @@ impl BrowserTask {
             }
         }
         let _result = self.shutdown().await;
-        let _ = self.closed.send(true);
+        let _ = self.release().send(true);
+    }
+
+    fn release(self) -> watch::Sender<bool> {
+        let Self { closed, .. } = self;
+        closed
     }
 
     fn create_tab(&mut self, tab: NewTab) -> Result<TabHandle, BrowserError> {
         let user_context = tab.user_context.clone();
+        let active = tab.active;
         let network = self
             .context
             .tab_network(&user_context)
@@ -823,8 +1652,10 @@ impl BrowserTask {
         let id = TabId::new(raw);
         let opener = tab.opener;
         let original_opener = tab.original_opener;
+        let hidden = tab.hidden;
         self.context.create_tab(id);
-        self.tabs.create(id, user_context.clone());
+        self.tabs
+            .create(id, user_context.clone(), tab.index, tab.hidden);
         self.tabs.insert_name(id, tab.name.as_ref())?;
         self.tabs.set_sandbox(id, tab.popup_sandbox)?;
         self.tabs.set_time_zone(id, tab.time_zone.clone())?;
@@ -833,6 +1664,7 @@ impl BrowserTask {
             id,
             &net::about_blank(),
             crate::frames::MainSpace::Set(tab.initial_space),
+            None,
         )?;
         if let (Some(opener), Some(frame)) = (tab.opener, tab.opener_frame) {
             self.tabs.set_opener(id, opener, frame)?;
@@ -856,12 +1688,21 @@ impl BrowserTask {
         self.tabs
             .attach(id, task)
             .expect("the tab was registered before its task spawned");
-        self.lifecycle.notify(BrowserLifecycleEvent::TabCreated {
-            tab: id,
-            user_context,
-            opener,
-            original_opener,
-        });
+        if !hidden {
+            if active {
+                let _ = self.tabs.mark_active(id);
+            }
+            self.tabs.tab_created(id);
+            if active {
+                self.tabs.announce_active(id);
+            }
+            self.lifecycle.notify(BrowserLifecycleEvent::TabCreated {
+                tab: id,
+                user_context,
+                opener,
+                original_opener,
+            });
+        }
         Ok(handle)
     }
 
@@ -869,13 +1710,19 @@ impl BrowserTask {
         let user_context = self.tabs.user_context(id);
         let original_opener = self.tabs.original_opener(id);
         let frames = self.tabs.frame_snapshot(id);
+        let window_id = self.tabs.window_id(&user_context);
         let Some(mut task) = self.tabs.remove(id) else {
             return Err(BrowserError::UnknownTab);
         };
+        // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/renderer_host/render_process_host_impl.cc — the tab's renderer starts leaving the process budget here, so a page that needs that slot waits for this teardown instead of failing.
+        self.renderers.registry().begin_tab_teardown(id);
         self.prompt_broker.dismiss_tab(id);
         self.network_broker.clear_tab(id);
+        self.context.extension_api().forget_navigation(id);
         rt::spawn(async move { task.shutdown().await });
         self.context.close_tab(id);
+        self.tabs.tab_removed(id, window_id);
+        self.tabs.activate_after_removal(&user_context);
         self.lifecycle.notify(BrowserLifecycleEvent::TabClosed {
             tab: id,
             user_context,
@@ -927,6 +1774,8 @@ impl BrowserTask {
             self.tabs.address_space_for(tab, &initiator.origin)
         });
         let handle = self.create_tab(NewTab {
+            active: true,
+            index: None,
             user_context: user_context.clone(),
             name: target.new_context_name().cloned(),
             opener: opener_tab,
@@ -940,11 +1789,20 @@ impl BrowserTask {
             creator_secure_context: Some(initiator.secure_context),
             time_zone: source.and_then(|tab| self.tabs.time_zone(tab)),
             initial_space,
+            hidden: false,
         })?;
         let id = handle.id();
         self.tabs.mark_script_created(id)?;
         if let Some(opener_tab) = opener_tab {
             self.context.copy_session(opener_tab, id);
+        }
+        if let (Some(source_tab), Some(target_url)) = (source, url.as_ref()) {
+            self.context.extension_api().created_navigation_target(
+                source_tab,
+                source_frame,
+                id,
+                target_url,
+            );
         }
         // https://html.spec.whatwg.org/multipage/browsers.html#process-isolation
         let local = self
@@ -960,6 +1818,39 @@ impl BrowserTask {
             });
         }
         Ok(crate::browser::OpenedTab { handle, local })
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/offscreen — the document is a hidden tab that never takes a tab id a user or automation can see, and it owns no opener.
+    fn create_offscreen(
+        &mut self,
+        extension: ::extensions::ExtensionId,
+        url: Url,
+    ) -> Result<TabId, BrowserError> {
+        if self.tabs.offscreen_tab(extension).is_some() {
+            return Err(BrowserError::OffscreenExists);
+        }
+        let mut new_tab = NewTab::browser_created(UserContextId::default_context());
+        new_tab.hidden = true;
+        // https://developer.chrome.com/docs/extensions/reference/api/offscreen — the hidden page is an extension document, so its origin is the extension's, not an opaque one.
+        new_tab.document_origin = url.origin();
+        let handle = self.create_tab(new_tab)?;
+        let id = handle.id();
+        self.tabs.set_offscreen_tab(extension, id);
+        rt::spawn(async move {
+            let _result = handle.goto(url.as_str()).await;
+        });
+        Ok(id)
+    }
+
+    fn close_offscreen(
+        &mut self,
+        extension: ::extensions::ExtensionId,
+    ) -> Result<bool, BrowserError> {
+        let Some(id) = self.tabs.remove_offscreen_tab(extension) else {
+            return Ok(false);
+        };
+        self.close_tab(id)?;
+        Ok(true)
     }
 
     // https://html.spec.whatwg.org/multipage/browsers.html#process-isolation
@@ -993,7 +1884,7 @@ impl BrowserTask {
         let partition = self.context.partition_services(handle.user_context())?;
         let assignment = self.renderers.registry().reserve(
             Arc::clone(opener.process()),
-            id,
+            crate::assignment::AssignmentClient::Tab(id),
             opener.site.clone(),
             network,
             partition,
@@ -1030,6 +1921,9 @@ impl BrowserTask {
             }
             let _ = rt::timeout(remaining, task.shutdown()).await;
         }
+        self.context.extension_api().detach_debugger_transport();
+        // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/storage_partition_impl.cc — a running service worker holds its renderer assignment, so shutdown stops the workers before the renderers, whatever the tab deadline spent.
+        self.context.shutdown_service_workers();
         let remaining = deadline.saturating_duration_since(Instant::now());
         if !remaining.is_zero() {
             let _ = rt::timeout(remaining, self.renderers.shutdown()).await;
@@ -1049,6 +1943,11 @@ impl BrowserTask {
 mod tests {
     use super::TabRegistry;
     use crate::actor::TabId;
+    use crate::wire::RendererAssignmentId;
+
+    fn host() -> RendererAssignmentId {
+        RendererAssignmentId::new(1)
+    }
 
     fn name(raw: &str) -> renderer::ContextName {
         renderer::ContextName::parse(raw).expect("a test name is non-empty")
@@ -1062,7 +1961,7 @@ mod tests {
         kind: renderer::FrameKind,
         sandbox: renderer::SandboxFlags,
     ) -> bool {
-        tabs.register_frame(tab, frame, parent, kind, sandbox)
+        tabs.register_frame(tab, frame, parent, kind, sandbox, host())
             .expect("a fixture tab registers frames")
     }
 
@@ -1471,11 +2370,12 @@ mod tests {
             tab,
             &page,
             crate::frames::MainSpace::Set(net::AddressSpace::Public),
+            None,
         )
         .expect("a fixture tab commits a main document");
 
         assert_eq!(
-            crate::link::dial_initiator_space(&tabs, tab, &page.origin()),
+            tabs.address_space_for(tab, &page.origin()),
             net::AddressSpace::Public,
             "a public document cannot be dialed as local, whatever the request claims"
         );
@@ -1484,10 +2384,11 @@ mod tests {
             tab,
             &page,
             crate::frames::MainSpace::Set(net::AddressSpace::Local),
+            None,
         )
         .expect("a fixture tab commits a main document");
         assert_eq!(
-            crate::link::dial_initiator_space(&tabs, tab, &page.origin()),
+            tabs.address_space_for(tab, &page.origin()),
             net::AddressSpace::Local,
             "the space the browser committed is the one the dial is stamped with"
         );
@@ -1504,6 +2405,7 @@ mod tests {
             tab,
             &previous,
             crate::frames::MainSpace::Set(net::AddressSpace::Local),
+            None,
         )
         .expect("a fixture tab commits a main document");
         let committed = tabs.main_document(tab);
@@ -1513,10 +2415,11 @@ mod tests {
             tab,
             &rejected,
             crate::frames::MainSpace::Set(net::AddressSpace::Public),
+            None,
         )
         .expect("a fixture tab commits a main document");
         assert_eq!(
-            crate::link::dial_initiator_space(&tabs, tab, &rejected.origin()),
+            tabs.address_space_for(tab, &rejected.origin()),
             net::AddressSpace::Public
         );
 
@@ -1528,7 +2431,7 @@ mod tests {
             "an aborted commit restores the origin and the space together"
         );
         assert_eq!(
-            crate::link::dial_initiator_space(&tabs, tab, &previous.origin()),
+            tabs.address_space_for(tab, &previous.origin()),
             net::AddressSpace::Local,
             "the document that was never replaced keeps dialing as local"
         );
@@ -1545,6 +2448,7 @@ mod tests {
             tab,
             &local,
             crate::frames::MainSpace::Set(net::AddressSpace::Local),
+            None,
         )
         .expect("a fixture tab commits a main document");
 
@@ -1578,12 +2482,12 @@ mod tests {
             "a committed response replaces the inherited space"
         );
         assert_eq!(
-            crate::link::dial_initiator_space(&tabs, tab, &public.origin()),
+            tabs.address_space_for(tab, &public.origin()),
             net::AddressSpace::Public,
             "the public child dials as public"
         );
         assert_eq!(
-            crate::link::dial_initiator_space(&tabs, tab, &local.origin()),
+            tabs.address_space_for(tab, &local.origin()),
             net::AddressSpace::Local,
             "the document that loaded the child keeps its own space"
         );
@@ -1727,6 +2631,34 @@ mod tests {
         assert_eq!(detached.len(), 1);
         assert_eq!(detached[0].parent, Some(main));
         assert_eq!(detached[0].url, "https://child.example/");
+    }
+
+    // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks — both the content-script and extension service calls read a frame only while the asking renderer owns it.
+    #[tokio::test]
+    async fn a_frame_belongs_only_to_the_renderer_that_committed_it() {
+        let tabs = TabRegistry::new();
+        let tab = TabId::new(1);
+        tabs.add_fixture(tab);
+        let owner = RendererAssignmentId::new(1);
+        let intruder = RendererAssignmentId::new(2);
+        let page = url::Url::parse("https://site.example/page").expect("url");
+        tabs.commit_main_document(tab, &page, crate::frames::MainSpace::Inherit, Some(owner))
+            .expect("a fixture tab commits a main document");
+
+        let hosted = tabs
+            .hosted_frame(tab, owner, renderer::FrameId::MAIN)
+            .expect("the committing renderer owns the document");
+        assert_eq!(hosted.url.as_deref(), Some(page.as_str()));
+        assert!(
+            tabs.hosted_frame(tab, intruder, renderer::FrameId::MAIN)
+                .is_none(),
+            "another renderer cannot read the URL or worlds of this document"
+        );
+        assert!(
+            tabs.hosted_frame(tab, owner, renderer::FrameId::new(9))
+                .is_none(),
+            "a frame this tab never registered is not hosted"
+        );
     }
 
     #[tokio::test]

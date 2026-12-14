@@ -29,6 +29,7 @@ pub use engine::{
 };
 pub use locale::is_structurally_valid_language_tag;
 pub use render::RgbaImage;
+pub use worker::WorkerHosting;
 
 static BUILTIN_FALLBACK_FONT: &[u8] = include_bytes!("../assets/fallback-sans.woff2");
 
@@ -95,10 +96,39 @@ impl Fonts {
 static LINUX_SYSTEM_FONTS: std::sync::OnceLock<(Fonts, Vec<std::path::PathBuf>)> =
     std::sync::OnceLock::new();
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FontConfig {
+    pub config_file: Option<std::path::PathBuf>,
+    pub dirs: Option<Vec<std::path::PathBuf>>,
+    pub user_dirs: Vec<std::path::PathBuf>,
+}
+
 #[cfg(target_os = "linux")]
+static FONT_CONFIG: std::sync::OnceLock<FontConfig> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "linux")]
+pub fn install_font_config(config: FontConfig) {
+    let _ = FONT_CONFIG.set(config);
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn install_font_config(_config: FontConfig) {}
+
 #[must_use]
-pub fn linux_system_font_dirs() -> Vec<std::path::PathBuf> {
-    discover_linux_fonts().0
+pub fn font_config() -> &'static FontConfig {
+    static DEFAULT: FontConfig = FontConfig {
+        config_file: None,
+        dirs: None,
+        user_dirs: Vec::new(),
+    };
+    #[cfg(target_os = "linux")]
+    {
+        FONT_CONFIG.get().unwrap_or(&DEFAULT)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        &DEFAULT
+    }
 }
 
 #[must_use]
@@ -593,36 +623,24 @@ fn apply_linux_script_fallbacks(
 #[cfg(target_os = "linux")]
 fn discover_linux_fonts() -> (Vec<std::path::PathBuf>, Vec<fontconfig_parser::Alias>) {
     use std::collections::HashSet;
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
 
-    let mut config = fontconfig_parser::FontConfig::default();
-    if let Ok(path) = std::env::var("FONTCONFIG_FILE") {
-        let _ = config.merge_config(Path::new(&path));
-    } else {
-        let _ = config.merge_config(Path::new("/etc/fonts/fonts.conf"));
-    }
+    let config = font_config();
+    let mut fontconfig = fontconfig_parser::FontConfig::default();
+    let config_path = config
+        .config_file
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("/etc/fonts/fonts.conf"));
+    let _ = fontconfig.merge_config(&config_path);
 
     let mut dirs: Vec<PathBuf> = Vec::new();
-    if let Ok(provided) = std::env::var("TINYBROWSER_FONT_DIRS") {
-        for entry in std::env::split_paths(&provided) {
-            if !entry.as_os_str().is_empty() {
-                dirs.push(entry);
-            }
-        }
+    if let Some(provided) = &config.dirs {
+        dirs.extend(provided.iter().cloned());
     } else {
-        dirs.extend(config.dirs.into_iter().map(|dir| dir.path));
+        dirs.extend(fontconfig.dirs.into_iter().map(|dir| dir.path));
         dirs.push(PathBuf::from("/usr/share/fonts"));
         dirs.push(PathBuf::from("/usr/local/share/fonts"));
-        if let Ok(xdg_data) = std::env::var("XDG_DATA_HOME")
-            && !xdg_data.is_empty()
-        {
-            dirs.push(PathBuf::from(xdg_data).join("fonts"));
-        } else if let Ok(home) = std::env::var("HOME")
-            && !home.is_empty()
-        {
-            dirs.push(PathBuf::from(&home).join(".local/share/fonts"));
-            dirs.push(PathBuf::from(home).join(".fonts"));
-        }
+        dirs.extend(config.user_dirs.iter().cloned());
     }
 
     let mut seen_dirs = HashSet::new();
@@ -634,7 +652,7 @@ fn discover_linux_fonts() -> (Vec<std::path::PathBuf>, Vec<fontconfig_parser::Al
             unique_dirs.push(canonical);
         }
     }
-    (unique_dirs, config.aliases)
+    (unique_dirs, fontconfig.aliases)
 }
 
 #[cfg(target_os = "linux")]
@@ -725,24 +743,49 @@ impl Fonts {
     }
 }
 
+pub use extensions::{
+    ActionApiCall, ActionColor, ActionIcon, ActionIconPath, Alarm, AlarmCreateInfo, AlarmsApiCall,
+    AlarmsApiEvent, ApiResultEvent, CommandInfo, CommandsApiCall, CommandsApiEvent,
+    ContentScriptInjection, ContentScriptRequest, CookieGetAllDetails, CookieGetDetails,
+    CookiePartitionKey, CookieRemoveDetails, CookieSetDetails, CookiesApiCall, CssInjection,
+    Debuggee, DebuggerApiCall, DebuggerSession, DeclarativeNetRequestApiCall,
+    ExtensionActionOptions, ExtensionApiCall, ExtensionApiEvent, ExtensionApiReply,
+    ExtensionContext, ExtensionNamespaceApiCall, GetFrameDetails, I18nApiCall, ImageFormat,
+    InjectionTarget, InstallReason, InstalledDetails, MessageSender, Method, NotificationOptions,
+    NotificationsApiCall, OffscreenApiCall, PermissionsApiCall, PermissionsApiEvent,
+    PermissionsSet, RegexOptions, RegisteredContentScript, RegisteredUserScript, ResourceType,
+    RunAt, RuntimeApiCall, RuntimeApiEvent, ScriptInjection, ScriptingApiCall, StorageAccessLevel,
+    StorageApiCall, StorageApiEvent, StorageAreaName, StorageQuery, StorageValueChange,
+    StructuredValue, StyleOrigin, Tab, TabActionCountUpdate, TabChangeInfo, TabCreateProperties,
+    TabGroupColor, TabGroupCreateProperties, TabGroupMove, TabGroupOptions, TabGroupQuery,
+    TabGroupUpdate, TabGroupsApiCall, TabMessageOptions, TabMoveProperties, TabQuery, TabStatus,
+    TabUpdateProperties, TabsApiCall, TabsApiEvent, TestApiCall, TestApiEvent, TestMatchRequest,
+    UpdateRuleOptions, UpdateRulesetOptions, UpdateStaticRulesOptions, UserScriptInjection,
+    UserScriptSource, UserScriptWorld, UserScriptsApiCall, WakeableEvent, WebNavigationApiCall,
+    Window, WindowCreateData, WindowState, WindowType, WindowUpdateInfo, WindowsApiCall, World,
+    WorldProperties,
+};
 pub use js::{Stop, TURN_SCRIPT_BUDGET};
 pub use protocol::{
     AxNode, AxProperty, AxPropertyValue, AxTreeOptions, BlobRecord, BodyDelivery, BrowserEvent,
     BrowserServices, BrowsingContextHost, ConsoleLevel, ContextName, CorsMode, CorsRequest,
     DeviceScaleFactor, DialCancellation, DialCompletion, DialFailure, DialKind, DialOutcome,
     DialRequest, DomBoxModel, DomNode, DomNodeState, DomRect, DomRemoteNode, DomReply, DomRequest,
-    DomStyleSheet, DownloadRequest, Emulation, EntryId, FiniteF64, ForcedColorsTheme, FrameId,
-    FrameKind, GeolocationCoordinates, GeolocationEmulation, HistoryHandling, HistorySnapshot,
-    HistoryUpdateKind, HttpHead, LocalWindowInit, LocalWindowScripts, MAX_HISTORY_STATE_BYTES,
-    MAX_HISTORY_URL_BYTES, MAX_RESPONSE_BODY_BYTES, MediaFeature, MediaFeatureValue, MediaKeyword,
-    MediaMatch, MessagingHost, Mount, NameChange, NavigationSource, NetworkHost, OpenedWindow,
-    OpenerPolicy, OrientationType, PolicyContainer, PostedMessage, PromptKind, PromptOutcome,
-    ReferrerRequest, RendererEvent, RequestCache, RequestPolicy, ResourceLimit, ResponseBody,
-    ResponseHead, ResponseSource, STORAGE_QUOTA_BYTES, SandboxFlags, ScreenOrientation,
-    ScreenshotClip, ScreenshotFormat, ScreenshotRequest, ScriptCookie, ScriptFailure, ScriptSource,
-    SerializedOrigin, StackFrame, StorageChange, StorageError, StorageHost, StorageKey,
-    StorageKind, StreamId, TabError, TabState, TargetName, TargetOrigin, TimeZone, TimerId,
-    Viewport, WindowId, WorkerStart,
+    DomStyleSheet, DownloadRequest, Emulation, EntryId, ExtensionHost, FiniteF64,
+    ForcedColorsTheme, FrameId, FrameKind, GeolocationCoordinates, GeolocationEmulation,
+    HistoryHandling, HistorySnapshot, HistoryUpdateKind, HttpHead, LocalWindowInit,
+    LocalWindowScripts, MAX_HISTORY_STATE_BYTES, MAX_HISTORY_URL_BYTES, MAX_RESPONSE_BODY_BYTES,
+    MediaFeature, MediaFeatureValue, MediaKeyword, MediaMatch, MessagingHost, Mount, NameChange,
+    NavigationSource, NetworkHost, NoExtensionHost, OpenedWindow, OpenerPolicy, OrientationType,
+    PolicyContainer, PostedMessage, PromptKind, PromptOutcome, ReferrerRequest, RendererEvent,
+    RequestCache, RequestInitiator, RequestPolicy, ResourceLimit, ResponseBody, ResponseHead,
+    ResponseSource, STORAGE_QUOTA_BYTES, SandboxFlags, ScreenOrientation, ScreencastFormat,
+    ScreencastFrame, ScreencastMetadata, ScreencastOptions, ScreenshotClip, ScreenshotFormat,
+    ScreenshotRequest, ScriptCookie, ScriptFailure, ScriptSource, SerializedOrigin,
+    ServiceWorkerClient, ServiceWorkerHost, ServiceWorkerOutcome, StackFrame, StorageChange,
+    StorageError, StorageHost, StorageKey, StorageKind, StreamId, TabError, TabState, TargetName,
+    TargetOrigin, TimeZone, TimerId, Viewport, WebSocketEvent, WebSocketId, WebSocketOpenRequest,
+    WebSocketPayload, WebSocketTarget, WindowId, WorkerStart,
 };
 pub use remote::RemoteValue;
 pub use storage::PendingStorageEvent;

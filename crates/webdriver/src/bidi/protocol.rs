@@ -22,12 +22,27 @@ impl BidiError {
         Self::new("invalid argument", message)
     }
 
+    // https://w3c.github.io/webdriver-bidi/#handle-an-incoming-message
+    pub(crate) fn invalid_session_id() -> Self {
+        Self::new("invalid session id", "no active session")
+    }
+
     pub(crate) fn no_such_frame(message: impl Into<String>) -> Self {
         Self::new("no such frame", message)
     }
 
     pub(crate) fn unsupported_operation(message: impl Into<String>) -> Self {
         Self::new("unsupported operation", message)
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-webExtension-install
+    pub(crate) fn invalid_web_extension(message: impl Into<String>) -> Self {
+        Self::new("invalid web extension", message)
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-webExtension-install
+    pub(crate) fn no_such_web_extension(message: impl Into<String>) -> Self {
+        Self::new("no such web extension", message)
     }
 
     pub(crate) fn no_such_node(message: impl Into<String>) -> Self {

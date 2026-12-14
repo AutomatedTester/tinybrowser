@@ -54,6 +54,7 @@ impl ScenePainter {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn paint(
         &mut self,
         base: &mut blitz_dom::BaseDocument,
@@ -62,9 +63,31 @@ impl ScenePainter {
         scale: f64,
         omit_background: bool,
     ) -> Result<RgbaImage, RenderError> {
+        self.paint_with_sub_documents(base, width, height, scale, omit_background, None)
+    }
+
+    // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-iframe-element
+    pub(crate) fn paint_with_sub_documents(
+        &mut self,
+        base: &mut blitz_dom::BaseDocument,
+        width: u32,
+        height: u32,
+        scale: f64,
+        omit_background: bool,
+        sub_documents: Option<&dyn blitz_paint::ExternalSubDocumentProvider>,
+    ) -> Result<RgbaImage, RenderError> {
         check_dims(width, height)?;
         self.painter.resize(width, height);
-        blitz_paint::paint_scene(&mut self.painter, base, scale, width, height, 0, 0);
+        blitz_paint::paint_scene_with_sub_documents(
+            &mut self.painter,
+            base,
+            scale,
+            width,
+            height,
+            0,
+            0,
+            sub_documents,
+        );
         Ok(convert(
             self.painter.pixmap(),
             width,
@@ -505,7 +528,8 @@ mod tests {
     use kurbo::RoundedRect;
     use std::io::{Read, Write};
     use std::sync::Arc;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
+    use test_support::wait_until;
 
     #[test]
     fn linear_gradient_paints_endpoints() {
@@ -564,35 +588,35 @@ mod tests {
         );
         let document = blitz_html::HtmlDocument::from_html(&html, config);
         let mut base: blitz_dom::BaseDocument = document.into();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            base.resolve(0.0);
-            base.handle_messages();
-            while let Ok((fetch, handler)) = rx.try_recv() {
-                let mut stream =
-                    std::net::TcpStream::connect(("127.0.0.1", port)).expect("css server");
-                let request = format!(
-                    "GET {} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
-                    fetch.request.url.path()
-                );
-                stream.write_all(request.as_bytes()).expect("css request");
-                let mut response = Vec::new();
-                stream.read_to_end(&mut response).expect("css body");
-                let body = response
-                    .windows(4)
-                    .position(|window| window == b"\r\n\r\n")
-                    .map_or_default(|index| response[index + 4..].to_vec());
-                handler.bytes(
-                    fetch.request.url.as_str().to_owned(),
-                    blitz_traits::net::Bytes::from(body),
-                );
-            }
-            base.handle_messages();
-            if resolve_frame(&mut base, &rx) || Instant::now() >= deadline {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        wait_until(
+            "the linked stylesheet frame",
+            Duration::from_secs(10),
+            || {
+                base.resolve(0.0);
+                base.handle_messages();
+                while let Ok((fetch, handler)) = rx.try_recv() {
+                    let mut stream =
+                        std::net::TcpStream::connect(("127.0.0.1", port)).expect("css server");
+                    let request = format!(
+                        "GET {} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+                        fetch.request.url.path()
+                    );
+                    stream.write_all(request.as_bytes()).expect("css request");
+                    let mut response = Vec::new();
+                    stream.read_to_end(&mut response).expect("css body");
+                    let body = response
+                        .windows(4)
+                        .position(|window| window == b"\r\n\r\n")
+                        .map_or_default(|index| response[index + 4..].to_vec());
+                    handler.bytes(
+                        fetch.request.url.as_str().to_owned(),
+                        blitz_traits::net::Bytes::from(body),
+                    );
+                }
+                base.handle_messages();
+                resolve_frame(&mut base, &rx).then_some(())
+            },
+        );
         let image = paint(&mut base, 200, 120, 1.0, false).expect("blitz render");
         let middle = &image.data[((60 * 200 + 100) * 4) as usize..][..4];
         assert!(
