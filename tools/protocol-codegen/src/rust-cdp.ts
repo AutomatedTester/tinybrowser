@@ -338,6 +338,9 @@ function structBody(model: Model, item: Struct, ownerKey: string, indent: string
       }
       if (property.optional === true) {
         attributes.push(`${indent}    #[serde(default, skip_serializing_if = "Option::is_none")]\n`)
+        if (inner === "serde_json::Value") {
+          attributes.push(`${indent}    #[serde(deserialize_with = "crate::present")]\n`)
+        }
         return `${attributes.join("")}${indent}    pub ${field}: Option<${inner}>,\n`
       }
       return `${attributes.join("")}${indent}    pub ${field}: ${inner},\n`
@@ -569,6 +572,13 @@ impl std::error::Error for CommandError {
             Self::InvalidParams(error) => Some(error),
         }
     }
+}
+
+// https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#type-CallArgument — a present null is a value, not a missing field
+fn present<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<serde_json::Value>, D::Error> {
+    <serde_json::Value as serde::Deserialize>::deserialize(deserializer).map(Some)
 }
 
 fn params_of<T: serde::de::DeserializeOwned>(

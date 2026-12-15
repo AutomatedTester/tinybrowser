@@ -207,6 +207,7 @@ pub mod accessibility {
     pub struct AxValue {
         pub r#type: AxValueType,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(deserialize_with = "crate::present")]
         pub value: Option<serde_json::Value>,
         #[serde(rename = "relatedNodes")]
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4481,6 +4482,7 @@ pub mod runtime {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub class_name: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(deserialize_with = "crate::present")]
         pub value: Option<serde_json::Value>,
         #[serde(rename = "unserializableValue")]
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4576,6 +4578,7 @@ pub mod runtime {
     pub struct DeepSerializedValue {
         pub r#type: DeepSerializedValueType,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(deserialize_with = "crate::present")]
         pub value: Option<serde_json::Value>,
         #[serde(rename = "objectId")]
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4877,6 +4880,7 @@ pub mod runtime {
     #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
     pub struct CallArgument {
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(deserialize_with = "crate::present")]
         pub value: Option<serde_json::Value>,
         #[serde(rename = "unserializableValue")]
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -6815,6 +6819,13 @@ impl std::error::Error for CommandError {
             Self::InvalidParams(error) => Some(error),
         }
     }
+}
+
+// https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#type-CallArgument — a present null is a value, not a missing field
+fn present<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<serde_json::Value>, D::Error> {
+    <serde_json::Value as serde::Deserialize>::deserialize(deserializer).map(Some)
 }
 
 fn params_of<T: serde::de::DeserializeOwned>(
