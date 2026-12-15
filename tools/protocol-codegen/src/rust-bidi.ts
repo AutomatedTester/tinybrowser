@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs"
 import { join } from "node:path"
 
 import type { BidiProtocol } from "./bidi.ts"
-import type { CddlDefinition, CddlEntry, CddlType, CddlVariant } from "./cddl.ts"
+import type { Bound, CddlDefinition, CddlEntry, CddlType, CddlVariant } from "./cddl.ts"
 import { NameScope, fieldName, rustString, snake, upperCamel } from "./rust.ts"
 
 export const BIDI_RUST_OUTPUT = "crates/bidi-protocol/generated/lib.rs"
@@ -89,7 +89,14 @@ interface AliasItem {
   readonly target: RType
 }
 
-type ItemBody = StructItem | LiteralsItem | UnionItem | NewtypeItem | AliasItem
+interface NumberItem {
+  readonly kind: "number"
+  readonly rust: "i64" | "u64" | "f64"
+  readonly minimum: Bound | undefined
+  readonly maximum: Bound | undefined
+}
+
+type ItemBody = StructItem | LiteralsItem | UnionItem | NewtypeItem | AliasItem | NumberItem
 
 interface Item {
   readonly module: string
@@ -203,21 +210,42 @@ class Model {
             return undefined
         }
         return undefined
-      case "range":
-        if (Number.isInteger(type.minimum) && Number.isInteger(type.maximum)) {
-          return { kind: "primitive", rust: type.minimum >= 0 ? "u64" : "i64" }
-        }
-        return { kind: "primitive", rust: "f64" }
-      case "bounded":
-        return this.#primitiveOf(type.base) ?? this.#baseOfReference(type.base)
       default:
         return undefined
     }
   }
 
-  #baseOfReference(type: CddlType): RType | undefined {
-    if (type.kind !== "reference") return undefined
-    return this.#primitiveOf(this.definition(type.name).type)
+  #numberBody(type: CddlType): NumberItem {
+    switch (type.kind) {
+      case "range": {
+        return {
+          kind: "number",
+          rust: type.float ? "f64" : type.minimum >= 0 ? "u64" : "i64",
+          minimum: { value: type.minimum, exclusive: false },
+          maximum: { value: type.maximum, exclusive: !type.inclusive },
+        }
+      }
+      case "bounded": {
+        const base = this.#numberBody(type.base)
+        return { kind: "number", rust: base.rust, minimum: type.minimum ?? base.minimum, maximum: type.maximum ?? base.maximum }
+      }
+      case "reference":
+        return this.#numberBody(this.definition(type.name).type)
+      case "native":
+        switch (type.name) {
+          case "int":
+            return { kind: "number", rust: "i64", minimum: undefined, maximum: undefined }
+          case "uint":
+            return { kind: "number", rust: "u64", minimum: undefined, maximum: undefined }
+          case "float":
+          case "number":
+            return { kind: "number", rust: "f64", minimum: undefined, maximum: undefined }
+          default:
+            throw new Error(`${type.name} is not numeric`)
+        }
+      default:
+        throw new Error(`${JSON.stringify(type)} is not numeric`)
+    }
   }
 
   #define(key: string, type: CddlType): void {
@@ -261,7 +289,7 @@ class Model {
         return { kind: "alias", target: this.#arrayType(owner, "item", type.variants) }
       case "range":
       case "bounded":
-        throw new Error(`${key}: a numeric definition is a primitive`)
+        return this.#numberBody(type)
     }
   }
 
@@ -386,7 +414,7 @@ class Model {
         throw new Error(`${owner.cddl}.${suffix}: null is only valid inside a choice`)
       case "range":
       case "bounded":
-        throw new Error("unreachable numeric type")
+        return this.#anonymous(owner, suffix, () => this.#numberBody(type))
     }
   }
 
@@ -635,6 +663,8 @@ function hashable(model: Model, type: RType, seen = new Set<string>()): { readon
         case "newtype":
         case "literals":
           return { eq: true, hash: true }
+        case "number":
+          return { eq: item.body.rust !== "f64", hash: item.body.rust !== "f64" }
         case "alias":
           return hashable(model, item.body.target, seen)
         case "struct":
@@ -715,7 +745,71 @@ function emitItem(model: Model, key: string, item: Item): string {
     }
     case "union":
       return emitUnion(model, key, item, item.body, docs)
+    case "number":
+      return emitNumber(model, key, item, item.body, docs)
   }
+}
+
+const FLOAT_CONSTANTS = new Map([
+  [Math.PI / 2, "core::f64::consts::FRAC_PI_2"],
+  [Math.PI, "core::f64::consts::PI"],
+  [Math.PI * 2, "core::f64::consts::TAU"],
+])
+
+function numberLiteral(rust: NumberItem["rust"], value: number): string {
+  if (rust !== "f64") return separated(String(value))
+  const constant = FLOAT_CONSTANTS.get(value)
+  if (constant !== undefined) return constant
+  const text = String(value)
+  return /[.e]/.test(text) ? text : `${separated(text)}.0`
+}
+
+function separated(digits: string): string {
+  const sign = digits.startsWith("-") ? "-" : ""
+  const body = sign === "" ? digits : digits.slice(1)
+  if (body.length <= 4) return digits
+  return `${sign}${body.replaceAll(/\B(?=(\d{3})+$)/g, "_")}`
+}
+
+function saturate(body: NumberItem): string {
+  const floor = body.minimum !== undefined && !(body.rust === "u64" && body.minimum.value === 0)
+  const ceiling = body.maximum !== undefined
+  if (floor && ceiling) return "value.clamp(Self::MIN, Self::MAX)"
+  if (floor) return "value.max(Self::MIN)"
+  if (ceiling) return "value.min(Self::MAX)"
+  return "value"
+}
+
+function emitNumber(model: Model, key: string, item: Item, body: NumberItem, docs: string): string {
+  const name = item.rustName
+  const checks: string[] = []
+  const consts: string[] = []
+  if (body.minimum !== undefined) {
+    consts.push(`    pub const MIN: ${body.rust} = ${numberLiteral(body.rust, body.minimum.value)};\n`)
+    if (!(body.rust === "u64" && body.minimum.value === 0)) checks.push(`value ${body.minimum.exclusive ? ">" : ">="} Self::MIN`)
+  }
+  if (body.maximum !== undefined) {
+    consts.push(`    pub const MAX: ${body.rust} = ${numberLiteral(body.rust, body.maximum.value)};\n`)
+    checks.push(`value ${body.maximum.exclusive ? "<" : "<="} Self::MAX`)
+  }
+  if (checks.length === 0) throw new Error(`${item.cddl}: a number item needs a bound`)
+  if (checks.length === 2 && body.minimum?.exclusive === false) {
+    checks.splice(0, 2, `(Self::MIN..${body.maximum?.exclusive === true ? "" : "="}Self::MAX).contains(&value)`)
+  }
+  const range = `${body.minimum === undefined ? "" : `${body.minimum.exclusive ? "(" : "["}${body.minimum.value}`}, ${body.maximum === undefined ? "" : `${body.maximum.value}${body.maximum.exclusive ? ")" : "]"}`}`
+  const integer = body.rust !== "f64"
+  const fromU32 = integer && (body.minimum?.value ?? 0) <= 0 && (body.maximum?.value ?? Infinity) >= 4294967295
+  const fromI32 = body.rust === "i64" && (body.minimum?.value ?? -Infinity) <= -2147483648 && (body.maximum?.value ?? Infinity) >= 2147483647
+  const lossless = [
+    ...(fromU32 ? ["u32"] : []),
+    ...(fromI32 ? ["i32"] : []),
+  ]
+    .map((small) => `\nimpl From<${small}> for ${name} {\n    fn from(value: ${small}) -> Self {\n        Self(${body.rust}::from(value))\n    }\n}\n`)
+    .join("")
+  const saturating = integer
+    ? `\n    #[must_use]\n    pub fn saturating(value: ${body.rust}) -> Self {\n        Self(${saturate(body)})\n    }\n`
+    : ""
+  return `${docs}${derives(model, key, ["Copy"], false)}pub struct ${name}(${body.rust});\n\nimpl ${name} {\n${consts.join("")}\n    #[must_use]\n    pub fn new(value: ${body.rust}) -> Option<Self> {\n        if ${checks.join(" && ")} {\n            Some(Self(value))\n        } else {\n            None\n        }\n    }\n${saturating}\n    #[must_use]\n    pub fn get(self) -> ${body.rust} {\n        self.0\n    }\n}\n${lossless}\nimpl serde::Serialize for ${name} {\n    fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {\n        serde::Serialize::serialize(&self.0, serializer)\n    }\n}\n\nimpl<'de> serde::Deserialize<'de> for ${name} {\n    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {\n        let value = <${body.rust} as serde::Deserialize>::deserialize(deserializer)?;\n        Self::new(value).ok_or_else(|| serde::de::Error::custom(format!(${rustString(`${name} must be in ${range}: {value}`)})))\n    }\n}\n`
 }
 
 function emitUnion(model: Model, key: string, item: Item, body: UnionItem, docs: string): string {
@@ -884,7 +978,7 @@ export function emitBidiRust(protocol: BidiProtocol, config: BidiRustConfig): st
 }
 
 function skipEach(text: string): string {
-  return `#[rustfmt::skip]\n${text.replaceAll(/^impl /gm, "#[rustfmt::skip]\nimpl ")}`
+  return `#[rustfmt::skip]\n${text.replaceAll(/^impl([ <])/gm, "#[rustfmt::skip]\nimpl$1")}`
 }
 
 function indent(text: string): string {

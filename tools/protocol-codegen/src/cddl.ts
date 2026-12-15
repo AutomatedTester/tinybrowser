@@ -8,7 +8,7 @@ interface Occurrence {
 
 export type NativeName = "any" | "bool" | "int" | "uint" | "float" | "number" | "text" | "null"
 
-interface Bound {
+export interface Bound {
   readonly value: number
   readonly exclusive: boolean
 }
@@ -17,7 +17,7 @@ export type CddlType =
   | { readonly kind: "reference"; readonly name: string }
   | { readonly kind: "literal"; readonly value: string | number | boolean | null }
   | { readonly kind: "native"; readonly name: NativeName }
-  | { readonly kind: "range"; readonly minimum: number; readonly maximum: number; readonly inclusive: boolean }
+  | { readonly kind: "range"; readonly minimum: number; readonly maximum: number; readonly inclusive: boolean; readonly float: boolean }
   | { readonly kind: "bounded"; readonly base: CddlType; readonly minimum: Bound | undefined; readonly maximum: Bound | undefined }
   | { readonly kind: "group"; readonly delimiter: "map" | "paren"; readonly variants: ReadonlyArray<CddlVariant> }
   | { readonly kind: "array"; readonly variants: ReadonlyArray<CddlVariant> }
@@ -39,7 +39,7 @@ export interface CddlDefinition {
 
 type Token =
   | { readonly kind: "identifier"; readonly value: string }
-  | { readonly kind: "number"; readonly value: number }
+  | { readonly kind: "number"; readonly value: number; readonly float: boolean }
   | { readonly kind: "string"; readonly value: string }
   | { readonly kind: "punctuation"; readonly value: string }
   | { readonly kind: "operator"; readonly value: string }
@@ -137,7 +137,7 @@ function tokenize(source: string): ReadonlyArray<Token> {
       const text = source.slice(index, end)
       const value = Number(text)
       if (!Number.isFinite(value)) throw new Error(`invalid number ${text}`)
-      tokens.push({ kind: "number", value })
+      tokens.push({ kind: "number", value, float: /[.eE]/.test(text) })
       index = end
       continue
     }
@@ -238,7 +238,7 @@ class Parser {
           this.#next()
           const maximum = this.#next()
           if (maximum.kind !== "number") throw new Error("a range needs a numeric maximum")
-          return { kind: "range", minimum: token.value, maximum: maximum.value, inclusive }
+          return { kind: "range", minimum: token.value, maximum: maximum.value, inclusive, float: token.float || maximum.float }
         }
         return { kind: "literal", value: token.value }
       }

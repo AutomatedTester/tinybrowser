@@ -293,7 +293,7 @@ class SchemaBuilder {
       case "native":
         return NATIVE_TYPES[type.name]
       case "range":
-        return this.range(type.minimum, type.maximum, type.inclusive)
+        return this.range(type.minimum, type.maximum, type.inclusive, type.float)
       case "bounded":
         return this.bounded(type.base, type.minimum, type.maximum)
       case "group":
@@ -309,21 +309,20 @@ class SchemaBuilder {
     if (type.kind === "native" && (type.name === "int" || type.name === "uint")) {
       return Schema.Number.check(Schema.isInt())
     }
-    if (type.kind === "range" && Number.isInteger(type.minimum) && Number.isInteger(type.maximum)) {
+    if (type.kind === "range" && !type.float) {
       return Schema.Number.check(Schema.isInt())
     }
     return Schema.Number
   }
 
-  range(minimum: number, maximum: number, inclusive: boolean): Schema.Top {
-    const base = Number.isInteger(minimum) && Number.isInteger(maximum)
-      ? Schema.Number.check(Schema.isInt())
-      : Schema.Number
+  // https://www.rfc-editor.org/rfc/rfc8610#section-2.2.2.1 — `..` includes both bounds, `...` excludes only the upper one
+  range(minimum: number, maximum: number, inclusive: boolean, float: boolean): Schema.Top {
+    const base = float ? Schema.Number : Schema.Number.check(Schema.isInt())
     return base.check(
       Schema.isBetween({
         minimum,
         maximum,
-        ...(inclusive ? {} : { exclusiveMinimum: true, exclusiveMaximum: true }),
+        ...(inclusive ? {} : { exclusiveMaximum: true }),
       }),
     )
   }

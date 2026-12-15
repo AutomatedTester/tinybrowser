@@ -122,6 +122,117 @@ pub struct Extensible {
 }
 
 #[rustfmt::skip]
+/// <https://w3c.github.io/webdriver-bidi/#protocol> — `js-int`
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct JsInt(i64);
+
+#[rustfmt::skip]
+impl JsInt {
+    pub const MIN: i64 = -9_007_199_254_740_991;
+    pub const MAX: i64 = 9_007_199_254_740_991;
+
+    #[must_use]
+    pub fn new(value: i64) -> Option<Self> {
+        if (Self::MIN..=Self::MAX).contains(&value) {
+            Some(Self(value))
+        } else {
+            None
+        }
+    }
+
+    #[must_use]
+    pub fn saturating(value: i64) -> Self {
+        Self(value.clamp(Self::MIN, Self::MAX))
+    }
+
+    #[must_use]
+    pub fn get(self) -> i64 {
+        self.0
+    }
+}
+
+#[rustfmt::skip]
+impl From<u32> for JsInt {
+    fn from(value: u32) -> Self {
+        Self(i64::from(value))
+    }
+}
+
+#[rustfmt::skip]
+impl From<i32> for JsInt {
+    fn from(value: i32) -> Self {
+        Self(i64::from(value))
+    }
+}
+
+#[rustfmt::skip]
+impl serde::Serialize for JsInt {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+        serde::Serialize::serialize(&self.0, serializer)
+    }
+}
+
+#[rustfmt::skip]
+impl<'de> serde::Deserialize<'de> for JsInt {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+        let value = <i64 as serde::Deserialize>::deserialize(deserializer)?;
+        Self::new(value).ok_or_else(|| serde::de::Error::custom(format!("JsInt must be in [-9007199254740991, 9007199254740991]: {value}")))
+    }
+}
+
+#[rustfmt::skip]
+/// <https://w3c.github.io/webdriver-bidi/#protocol> — `js-uint`
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct JsUint(u64);
+
+#[rustfmt::skip]
+impl JsUint {
+    pub const MIN: u64 = 0;
+    pub const MAX: u64 = 9_007_199_254_740_991;
+
+    #[must_use]
+    pub fn new(value: u64) -> Option<Self> {
+        if value <= Self::MAX {
+            Some(Self(value))
+        } else {
+            None
+        }
+    }
+
+    #[must_use]
+    pub fn saturating(value: u64) -> Self {
+        Self(value.min(Self::MAX))
+    }
+
+    #[must_use]
+    pub fn get(self) -> u64 {
+        self.0
+    }
+}
+
+#[rustfmt::skip]
+impl From<u32> for JsUint {
+    fn from(value: u32) -> Self {
+        Self(u64::from(value))
+    }
+}
+
+#[rustfmt::skip]
+impl serde::Serialize for JsUint {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+        serde::Serialize::serialize(&self.0, serializer)
+    }
+}
+
+#[rustfmt::skip]
+impl<'de> serde::Deserialize<'de> for JsUint {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+        let value = <u64 as serde::Deserialize>::deserialize(deserializer)?;
+        Self::new(value).ok_or_else(|| serde::de::Error::custom(format!("JsUint must be in [0, 9007199254740991]: {value}")))
+    }
+}
+
+#[rustfmt::skip]
 pub mod browser {
     /// <https://w3c.github.io/webdriver-bidi/#module-browser> — `browser.ClientWindow`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
@@ -134,11 +245,11 @@ pub mod browser {
         pub active: bool,
         #[serde(rename = "clientWindow")]
         pub client_window: ClientWindow,
-        pub height: u64,
+        pub height: crate::JsUint,
         pub state: ClientWindowInfoState,
-        pub width: u64,
-        pub x: i64,
-        pub y: i64,
+        pub width: crate::JsUint,
+        pub x: crate::JsInt,
+        pub y: crate::JsInt,
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browser> — `browser.ClientWindowInfo#State`
@@ -346,13 +457,13 @@ pub mod browser {
         pub client_window: ClientWindow,
         pub state: SetClientWindowStateParametersVariant2State,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub width: Option<u64>,
+        pub width: Option<crate::JsUint>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub height: Option<u64>,
+        pub height: Option<crate::JsUint>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub x: Option<i64>,
+        pub x: Option<crate::JsInt>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub y: Option<i64>,
+        pub y: Option<crate::JsInt>,
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browser> — `browser.SetClientWindowStateParameters#variant2State`
@@ -568,7 +679,7 @@ pub mod browsing_context {
     pub struct BaseNavigationInfo {
         pub context: BrowsingContext,
         pub navigation: crate::Nullable<Navigation>,
-        pub timestamp: u64,
+        pub timestamp: crate::JsUint,
         pub url: String,
         #[serde(rename = "userContext", default, skip_serializing_if = "Option::is_none")]
         pub user_context: Option<crate::browser::UserContext>,
@@ -805,7 +916,7 @@ pub mod browsing_context {
         pub download: Download,
         pub context: BrowsingContext,
         pub navigation: crate::Nullable<Navigation>,
-        pub timestamp: u64,
+        pub timestamp: crate::JsUint,
         pub url: String,
         #[serde(rename = "userContext", default, skip_serializing_if = "Option::is_none")]
         pub user_context: Option<crate::browser::UserContext>,
@@ -835,7 +946,7 @@ pub mod browsing_context {
         pub filepath: crate::Nullable<String>,
         pub context: BrowsingContext,
         pub navigation: crate::Nullable<Navigation>,
-        pub timestamp: u64,
+        pub timestamp: crate::JsUint,
         pub url: String,
         #[serde(rename = "userContext", default, skip_serializing_if = "Option::is_none")]
         pub user_context: Option<crate::browser::UserContext>,
@@ -894,7 +1005,7 @@ pub mod browsing_context {
         pub suggested_filename: String,
         pub context: BrowsingContext,
         pub navigation: crate::Nullable<Navigation>,
-        pub timestamp: u64,
+        pub timestamp: crate::JsUint,
         pub url: String,
         #[serde(rename = "userContext", default, skip_serializing_if = "Option::is_none")]
         pub user_context: Option<crate::browser::UserContext>,
@@ -927,7 +1038,7 @@ pub mod browsing_context {
     #[derive(Clone, Debug, Default, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
     pub struct GetTreeParameters {
         #[serde(rename = "maxDepth", default, skip_serializing_if = "Option::is_none")]
-        pub max_depth: Option<u64>,
+        pub max_depth: Option<crate::JsUint>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub root: Option<BrowsingContext>,
     }
@@ -955,27 +1066,145 @@ pub mod browsing_context {
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
     pub struct HistoryUpdatedParameters {
         pub context: BrowsingContext,
-        pub timestamp: u64,
+        pub timestamp: crate::JsUint,
         pub url: String,
         #[serde(rename = "userContext", default, skip_serializing_if = "Option::is_none")]
         pub user_context: Option<crate::browser::UserContext>,
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.ImageFormat`
-    #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
     pub struct ImageFormat {
         pub r#type: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub quality: Option<u64>,
+        pub quality: Option<ImageFormatQuality>,
+    }
+
+    /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.ImageFormat#Quality`
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct ImageFormatQuality(f64);
+
+    impl ImageFormatQuality {
+        pub const MIN: f64 = 0.0;
+        pub const MAX: f64 = 1.0;
+
+        #[must_use]
+        pub fn new(value: f64) -> Option<Self> {
+            if (Self::MIN..=Self::MAX).contains(&value) {
+                Some(Self(value))
+            } else {
+                None
+            }
+        }
+
+        #[must_use]
+        pub fn get(self) -> f64 {
+            self.0
+        }
+    }
+
+    impl serde::Serialize for ImageFormatQuality {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            serde::Serialize::serialize(&self.0, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for ImageFormatQuality {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            let value = <f64 as serde::Deserialize>::deserialize(deserializer)?;
+            Self::new(value).ok_or_else(|| serde::de::Error::custom(format!("ImageFormatQuality must be in [0, 1]: {value}")))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.ImageSize`
     #[derive(Clone, Debug, Default, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
     pub struct ImageSize {
         #[serde(rename = "maxWidth", default, skip_serializing_if = "Option::is_none")]
-        pub max_width: Option<u64>,
+        pub max_width: Option<ImageSizeMaxWidth>,
         #[serde(rename = "maxHeight", default, skip_serializing_if = "Option::is_none")]
-        pub max_height: Option<u64>,
+        pub max_height: Option<ImageSizeMaxHeight>,
+    }
+
+    /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.ImageSize#MaxHeight`
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+    pub struct ImageSizeMaxHeight(u64);
+
+    impl ImageSizeMaxHeight {
+        pub const MIN: u64 = 1;
+        pub const MAX: u64 = 9_007_199_254_740_991;
+
+        #[must_use]
+        pub fn new(value: u64) -> Option<Self> {
+            if (Self::MIN..=Self::MAX).contains(&value) {
+                Some(Self(value))
+            } else {
+                None
+            }
+        }
+
+        #[must_use]
+        pub fn saturating(value: u64) -> Self {
+            Self(value.clamp(Self::MIN, Self::MAX))
+        }
+
+        #[must_use]
+        pub fn get(self) -> u64 {
+            self.0
+        }
+    }
+
+    impl serde::Serialize for ImageSizeMaxHeight {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            serde::Serialize::serialize(&self.0, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for ImageSizeMaxHeight {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            let value = <u64 as serde::Deserialize>::deserialize(deserializer)?;
+            Self::new(value).ok_or_else(|| serde::de::Error::custom(format!("ImageSizeMaxHeight must be in [1, 9007199254740991]: {value}")))
+        }
+    }
+
+    /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.ImageSize#MaxWidth`
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+    pub struct ImageSizeMaxWidth(u64);
+
+    impl ImageSizeMaxWidth {
+        pub const MIN: u64 = 1;
+        pub const MAX: u64 = 9_007_199_254_740_991;
+
+        #[must_use]
+        pub fn new(value: u64) -> Option<Self> {
+            if (Self::MIN..=Self::MAX).contains(&value) {
+                Some(Self(value))
+            } else {
+                None
+            }
+        }
+
+        #[must_use]
+        pub fn saturating(value: u64) -> Self {
+            Self(value.clamp(Self::MIN, Self::MAX))
+        }
+
+        #[must_use]
+        pub fn get(self) -> u64 {
+            self.0
+        }
+    }
+
+    impl serde::Serialize for ImageSizeMaxWidth {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            serde::Serialize::serialize(&self.0, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for ImageSizeMaxWidth {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            let value = <u64 as serde::Deserialize>::deserialize(deserializer)?;
+            Self::new(value).ok_or_else(|| serde::de::Error::custom(format!("ImageSizeMaxWidth must be in [1, 9007199254740991]: {value}")))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.Info`
@@ -994,7 +1223,7 @@ pub mod browsing_context {
         #[serde(rename = "matchType", default, skip_serializing_if = "Option::is_none")]
         pub match_type: Option<InnerTextLocatorMatchType>,
         #[serde(rename = "maxDepth", default, skip_serializing_if = "Option::is_none")]
-        pub max_depth: Option<u64>,
+        pub max_depth: Option<crate::JsUint>,
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.InnerTextLocator#MatchType`
@@ -1038,11 +1267,52 @@ pub mod browsing_context {
         pub context: BrowsingContext,
         pub locator: Locator,
         #[serde(rename = "maxNodeCount", default, skip_serializing_if = "Option::is_none")]
-        pub max_node_count: Option<u64>,
+        pub max_node_count: Option<LocateNodesParametersMaxNodeCount>,
         #[serde(rename = "serializationOptions", default, skip_serializing_if = "Option::is_none")]
         pub serialization_options: Option<crate::script::SerializationOptions>,
         #[serde(rename = "startNodes", default, skip_serializing_if = "Option::is_none")]
         pub start_nodes: Option<crate::NonEmpty<crate::script::SharedReference>>,
+    }
+
+    /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.LocateNodesParameters#MaxNodeCount`
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+    pub struct LocateNodesParametersMaxNodeCount(u64);
+
+    impl LocateNodesParametersMaxNodeCount {
+        pub const MIN: u64 = 1;
+        pub const MAX: u64 = 9_007_199_254_740_991;
+
+        #[must_use]
+        pub fn new(value: u64) -> Option<Self> {
+            if (Self::MIN..=Self::MAX).contains(&value) {
+                Some(Self(value))
+            } else {
+                None
+            }
+        }
+
+        #[must_use]
+        pub fn saturating(value: u64) -> Self {
+            Self(value.clamp(Self::MIN, Self::MAX))
+        }
+
+        #[must_use]
+        pub fn get(self) -> u64 {
+            self.0
+        }
+    }
+
+    impl serde::Serialize for LocateNodesParametersMaxNodeCount {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            serde::Serialize::serialize(&self.0, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for LocateNodesParametersMaxNodeCount {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            let value = <u64 as serde::Deserialize>::deserialize(deserializer)?;
+            Self::new(value).ok_or_else(|| serde::de::Error::custom(format!("LocateNodesParametersMaxNodeCount must be in [1, 9007199254740991]: {value}")))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.LocateNodesResult`
@@ -1191,9 +1461,44 @@ pub mod browsing_context {
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub viewport: Option<crate::Nullable<Viewport>>,
         #[serde(rename = "devicePixelRatio", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
-        pub device_pixel_ratio: Option<crate::Nullable<f64>>,
+        pub device_pixel_ratio: Option<crate::Nullable<SetViewportParametersDevicePixelRatio>>,
         #[serde(rename = "userContexts", default, skip_serializing_if = "Option::is_none")]
         pub user_contexts: Option<crate::NonEmpty<crate::browser::UserContext>>,
+    }
+
+    /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.SetViewportParameters#DevicePixelRatio`
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct SetViewportParametersDevicePixelRatio(f64);
+
+    impl SetViewportParametersDevicePixelRatio {
+        pub const MIN: f64 = 0.0;
+
+        #[must_use]
+        pub fn new(value: f64) -> Option<Self> {
+            if value > Self::MIN {
+                Some(Self(value))
+            } else {
+                None
+            }
+        }
+
+        #[must_use]
+        pub fn get(self) -> f64 {
+            self.0
+        }
+    }
+
+    impl serde::Serialize for SetViewportParametersDevicePixelRatio {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            serde::Serialize::serialize(&self.0, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for SetViewportParametersDevicePixelRatio {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            let value = <f64 as serde::Deserialize>::deserialize(deserializer)?;
+            Self::new(value).ok_or_else(|| serde::de::Error::custom(format!("SetViewportParametersDevicePixelRatio must be in (0, : {value}")))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.SetViewportResult`
@@ -1203,7 +1508,7 @@ pub mod browsing_context {
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
     pub struct TraverseHistoryParameters {
         pub context: BrowsingContext,
-        pub delta: i64,
+        pub delta: crate::JsInt,
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.TraverseHistoryResult`
@@ -1262,8 +1567,8 @@ pub mod browsing_context {
     /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.Viewport`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
     pub struct Viewport {
-        pub width: u64,
-        pub height: u64,
+        pub width: crate::JsUint,
+        pub height: crate::JsUint,
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.XPathLocator`
@@ -1608,18 +1913,231 @@ pub mod emulation {
     /// <https://w3c.github.io/webdriver-bidi/#module-emulation> — `emulation.GeolocationCoordinates`
     #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
     pub struct GeolocationCoordinates {
-        pub latitude: i64,
-        pub longitude: i64,
+        pub latitude: GeolocationCoordinatesLatitude,
+        pub longitude: GeolocationCoordinatesLongitude,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub accuracy: Option<f64>,
+        pub accuracy: Option<GeolocationCoordinatesAccuracy>,
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub altitude: Option<crate::Nullable<f64>>,
         #[serde(rename = "altitudeAccuracy", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
-        pub altitude_accuracy: Option<crate::Nullable<f64>>,
+        pub altitude_accuracy: Option<crate::Nullable<GeolocationCoordinatesAltitudeAccuracy>>,
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
-        pub heading: Option<crate::Nullable<u64>>,
+        pub heading: Option<crate::Nullable<GeolocationCoordinatesHeading>>,
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
-        pub speed: Option<crate::Nullable<f64>>,
+        pub speed: Option<crate::Nullable<GeolocationCoordinatesSpeed>>,
+    }
+
+    /// <https://w3c.github.io/webdriver-bidi/#module-emulation> — `emulation.GeolocationCoordinates#Accuracy`
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct GeolocationCoordinatesAccuracy(f64);
+
+    impl GeolocationCoordinatesAccuracy {
+        pub const MIN: f64 = 0.0;
+
+        #[must_use]
+        pub fn new(value: f64) -> Option<Self> {
+            if value >= Self::MIN {
+                Some(Self(value))
+            } else {
+                None
+            }
+        }
+
+        #[must_use]
+        pub fn get(self) -> f64 {
+            self.0
+        }
+    }
+
+    impl serde::Serialize for GeolocationCoordinatesAccuracy {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            serde::Serialize::serialize(&self.0, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for GeolocationCoordinatesAccuracy {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            let value = <f64 as serde::Deserialize>::deserialize(deserializer)?;
+            Self::new(value).ok_or_else(|| serde::de::Error::custom(format!("GeolocationCoordinatesAccuracy must be in [0, : {value}")))
+        }
+    }
+
+    /// <https://w3c.github.io/webdriver-bidi/#module-emulation> — `emulation.GeolocationCoordinates#AltitudeAccuracy`
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct GeolocationCoordinatesAltitudeAccuracy(f64);
+
+    impl GeolocationCoordinatesAltitudeAccuracy {
+        pub const MIN: f64 = 0.0;
+
+        #[must_use]
+        pub fn new(value: f64) -> Option<Self> {
+            if value >= Self::MIN {
+                Some(Self(value))
+            } else {
+                None
+            }
+        }
+
+        #[must_use]
+        pub fn get(self) -> f64 {
+            self.0
+        }
+    }
+
+    impl serde::Serialize for GeolocationCoordinatesAltitudeAccuracy {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            serde::Serialize::serialize(&self.0, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for GeolocationCoordinatesAltitudeAccuracy {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            let value = <f64 as serde::Deserialize>::deserialize(deserializer)?;
+            Self::new(value).ok_or_else(|| serde::de::Error::custom(format!("GeolocationCoordinatesAltitudeAccuracy must be in [0, : {value}")))
+        }
+    }
+
+    /// <https://w3c.github.io/webdriver-bidi/#module-emulation> — `emulation.GeolocationCoordinates#Heading`
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct GeolocationCoordinatesHeading(f64);
+
+    impl GeolocationCoordinatesHeading {
+        pub const MIN: f64 = 0.0;
+        pub const MAX: f64 = 360.0;
+
+        #[must_use]
+        pub fn new(value: f64) -> Option<Self> {
+            if (Self::MIN..Self::MAX).contains(&value) {
+                Some(Self(value))
+            } else {
+                None
+            }
+        }
+
+        #[must_use]
+        pub fn get(self) -> f64 {
+            self.0
+        }
+    }
+
+    impl serde::Serialize for GeolocationCoordinatesHeading {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            serde::Serialize::serialize(&self.0, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for GeolocationCoordinatesHeading {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            let value = <f64 as serde::Deserialize>::deserialize(deserializer)?;
+            Self::new(value).ok_or_else(|| serde::de::Error::custom(format!("GeolocationCoordinatesHeading must be in [0, 360): {value}")))
+        }
+    }
+
+    /// <https://w3c.github.io/webdriver-bidi/#module-emulation> — `emulation.GeolocationCoordinates#Latitude`
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct GeolocationCoordinatesLatitude(f64);
+
+    impl GeolocationCoordinatesLatitude {
+        pub const MIN: f64 = -90.0;
+        pub const MAX: f64 = 90.0;
+
+        #[must_use]
+        pub fn new(value: f64) -> Option<Self> {
+            if (Self::MIN..=Self::MAX).contains(&value) {
+                Some(Self(value))
+            } else {
+                None
+            }
+        }
+
+        #[must_use]
+        pub fn get(self) -> f64 {
+            self.0
+        }
+    }
+
+    impl serde::Serialize for GeolocationCoordinatesLatitude {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            serde::Serialize::serialize(&self.0, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for GeolocationCoordinatesLatitude {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            let value = <f64 as serde::Deserialize>::deserialize(deserializer)?;
+            Self::new(value).ok_or_else(|| serde::de::Error::custom(format!("GeolocationCoordinatesLatitude must be in [-90, 90]: {value}")))
+        }
+    }
+
+    /// <https://w3c.github.io/webdriver-bidi/#module-emulation> — `emulation.GeolocationCoordinates#Longitude`
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct GeolocationCoordinatesLongitude(f64);
+
+    impl GeolocationCoordinatesLongitude {
+        pub const MIN: f64 = -180.0;
+        pub const MAX: f64 = 180.0;
+
+        #[must_use]
+        pub fn new(value: f64) -> Option<Self> {
+            if (Self::MIN..=Self::MAX).contains(&value) {
+                Some(Self(value))
+            } else {
+                None
+            }
+        }
+
+        #[must_use]
+        pub fn get(self) -> f64 {
+            self.0
+        }
+    }
+
+    impl serde::Serialize for GeolocationCoordinatesLongitude {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            serde::Serialize::serialize(&self.0, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for GeolocationCoordinatesLongitude {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            let value = <f64 as serde::Deserialize>::deserialize(deserializer)?;
+            Self::new(value).ok_or_else(|| serde::de::Error::custom(format!("GeolocationCoordinatesLongitude must be in [-180, 180]: {value}")))
+        }
+    }
+
+    /// <https://w3c.github.io/webdriver-bidi/#module-emulation> — `emulation.GeolocationCoordinates#Speed`
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct GeolocationCoordinatesSpeed(f64);
+
+    impl GeolocationCoordinatesSpeed {
+        pub const MIN: f64 = 0.0;
+
+        #[must_use]
+        pub fn new(value: f64) -> Option<Self> {
+            if value >= Self::MIN {
+                Some(Self(value))
+            } else {
+                None
+            }
+        }
+
+        #[must_use]
+        pub fn get(self) -> f64 {
+            self.0
+        }
+    }
+
+    impl serde::Serialize for GeolocationCoordinatesSpeed {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            serde::Serialize::serialize(&self.0, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for GeolocationCoordinatesSpeed {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            let value = <f64 as serde::Deserialize>::deserialize(deserializer)?;
+            Self::new(value).ok_or_else(|| serde::de::Error::custom(format!("GeolocationCoordinatesSpeed must be in [0, : {value}")))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-emulation> — `emulation.GeolocationPositionError`
@@ -1652,11 +2170,11 @@ pub mod emulation {
         #[serde(rename = "any-pointer", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub any_pointer: Option<crate::Nullable<MediaFeaturesAnyPointer>>,
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
-        pub color: Option<crate::Nullable<u64>>,
+        pub color: Option<crate::Nullable<crate::JsUint>>,
         #[serde(rename = "color-gamut", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub color_gamut: Option<crate::Nullable<MediaFeaturesColorGamut>>,
         #[serde(rename = "color-index", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
-        pub color_index: Option<crate::Nullable<u64>>,
+        pub color_index: Option<crate::Nullable<crate::JsUint>>,
         #[serde(rename = "display-mode", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub display_mode: Option<crate::Nullable<MediaFeaturesDisplayMode>>,
         #[serde(rename = "dynamic-range", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
@@ -1668,13 +2186,13 @@ pub mod emulation {
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub grid: Option<crate::Nullable<MediaFeaturesGrid>>,
         #[serde(rename = "horizontal-viewport-segments", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
-        pub horizontal_viewport_segments: Option<crate::Nullable<u64>>,
+        pub horizontal_viewport_segments: Option<crate::Nullable<crate::JsUint>>,
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub hover: Option<crate::Nullable<MediaFeaturesHover>>,
         #[serde(rename = "inverted-colors", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub inverted_colors: Option<crate::Nullable<MediaFeaturesInvertedColors>>,
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
-        pub monochrome: Option<crate::Nullable<u64>>,
+        pub monochrome: Option<crate::Nullable<crate::JsUint>>,
         #[serde(rename = "nav-controls", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub nav_controls: Option<crate::Nullable<MediaFeaturesNavControls>>,
         #[serde(rename = "overflow-block", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
@@ -1700,7 +2218,7 @@ pub mod emulation {
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub update: Option<crate::Nullable<MediaFeaturesUpdate>>,
         #[serde(rename = "vertical-viewport-segments", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
-        pub vertical_viewport_segments: Option<crate::Nullable<u64>>,
+        pub vertical_viewport_segments: Option<crate::Nullable<crate::JsUint>>,
         #[serde(rename = "video-color-gamut", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub video_color_gamut: Option<crate::Nullable<MediaFeaturesVideoColorGamut>>,
         #[serde(rename = "video-dynamic-range", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
@@ -2464,11 +2982,52 @@ pub mod emulation {
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
     pub struct SetTouchOverrideParameters {
         #[serde(rename = "maxTouchPoints")]
-        pub max_touch_points: crate::Nullable<u64>,
+        pub max_touch_points: crate::Nullable<SetTouchOverrideParametersMaxTouchPoints>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub contexts: Option<crate::NonEmpty<crate::browsing_context::BrowsingContext>>,
         #[serde(rename = "userContexts", default, skip_serializing_if = "Option::is_none")]
         pub user_contexts: Option<crate::NonEmpty<crate::browser::UserContext>>,
+    }
+
+    /// <https://w3c.github.io/webdriver-bidi/#module-emulation> — `emulation.SetTouchOverrideParameters#MaxTouchPoints`
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+    pub struct SetTouchOverrideParametersMaxTouchPoints(u64);
+
+    impl SetTouchOverrideParametersMaxTouchPoints {
+        pub const MIN: u64 = 1;
+        pub const MAX: u64 = 9_007_199_254_740_991;
+
+        #[must_use]
+        pub fn new(value: u64) -> Option<Self> {
+            if (Self::MIN..=Self::MAX).contains(&value) {
+                Some(Self(value))
+            } else {
+                None
+            }
+        }
+
+        #[must_use]
+        pub fn saturating(value: u64) -> Self {
+            Self(value.clamp(Self::MIN, Self::MAX))
+        }
+
+        #[must_use]
+        pub fn get(self) -> u64 {
+            self.0
+        }
+    }
+
+    impl serde::Serialize for SetTouchOverrideParametersMaxTouchPoints {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            serde::Serialize::serialize(&self.0, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for SetTouchOverrideParametersMaxTouchPoints {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            let value = <u64 as serde::Deserialize>::deserialize(deserializer)?;
+            Self::new(value).ok_or_else(|| serde::de::Error::custom(format!("SetTouchOverrideParametersMaxTouchPoints must be in [1, 9007199254740991]: {value}")))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-emulation> — `emulation.SetTouchOverrideResult`
@@ -2833,7 +3392,7 @@ pub mod input {
     pub struct PauseAction {
         pub r#type: PauseActionType,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub duration: Option<u64>,
+        pub duration: Option<crate::JsUint>,
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-input> — `input.PauseAction#Type`
@@ -2866,21 +3425,206 @@ pub mod input {
     #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
     pub struct PointerDownAction {
         pub r#type: PointerDownActionType,
-        pub button: u64,
+        pub button: crate::JsUint,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub width: Option<u64>,
+        pub width: Option<crate::JsUint>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub height: Option<u64>,
+        pub height: Option<crate::JsUint>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub pressure: Option<u64>,
+        pub pressure: Option<PointerDownActionPressure>,
         #[serde(rename = "tangentialPressure", default, skip_serializing_if = "Option::is_none")]
-        pub tangential_pressure: Option<i64>,
+        pub tangential_pressure: Option<PointerDownActionTangentialPressure>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub twist: Option<u64>,
+        pub twist: Option<PointerDownActionTwist>,
         #[serde(rename = "altitudeAngle", default, skip_serializing_if = "Option::is_none")]
-        pub altitude_angle: Option<f64>,
+        pub altitude_angle: Option<PointerDownActionAltitudeAngle>,
         #[serde(rename = "azimuthAngle", default, skip_serializing_if = "Option::is_none")]
-        pub azimuth_angle: Option<f64>,
+        pub azimuth_angle: Option<PointerDownActionAzimuthAngle>,
+    }
+
+    /// <https://w3c.github.io/webdriver-bidi/#module-input> — `input.PointerDownAction#AltitudeAngle`
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct PointerDownActionAltitudeAngle(f64);
+
+    impl PointerDownActionAltitudeAngle {
+        pub const MIN: f64 = 0.0;
+        pub const MAX: f64 = core::f64::consts::FRAC_PI_2;
+
+        #[must_use]
+        pub fn new(value: f64) -> Option<Self> {
+            if (Self::MIN..=Self::MAX).contains(&value) {
+                Some(Self(value))
+            } else {
+                None
+            }
+        }
+
+        #[must_use]
+        pub fn get(self) -> f64 {
+            self.0
+        }
+    }
+
+    impl serde::Serialize for PointerDownActionAltitudeAngle {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            serde::Serialize::serialize(&self.0, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for PointerDownActionAltitudeAngle {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            let value = <f64 as serde::Deserialize>::deserialize(deserializer)?;
+            Self::new(value).ok_or_else(|| serde::de::Error::custom(format!("PointerDownActionAltitudeAngle must be in [0, 1.5707963267948966]: {value}")))
+        }
+    }
+
+    /// <https://w3c.github.io/webdriver-bidi/#module-input> — `input.PointerDownAction#AzimuthAngle`
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct PointerDownActionAzimuthAngle(f64);
+
+    impl PointerDownActionAzimuthAngle {
+        pub const MIN: f64 = 0.0;
+        pub const MAX: f64 = core::f64::consts::TAU;
+
+        #[must_use]
+        pub fn new(value: f64) -> Option<Self> {
+            if (Self::MIN..=Self::MAX).contains(&value) {
+                Some(Self(value))
+            } else {
+                None
+            }
+        }
+
+        #[must_use]
+        pub fn get(self) -> f64 {
+            self.0
+        }
+    }
+
+    impl serde::Serialize for PointerDownActionAzimuthAngle {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            serde::Serialize::serialize(&self.0, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for PointerDownActionAzimuthAngle {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            let value = <f64 as serde::Deserialize>::deserialize(deserializer)?;
+            Self::new(value).ok_or_else(|| serde::de::Error::custom(format!("PointerDownActionAzimuthAngle must be in [0, 6.283185307179586]: {value}")))
+        }
+    }
+
+    /// <https://w3c.github.io/webdriver-bidi/#module-input> — `input.PointerDownAction#Pressure`
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct PointerDownActionPressure(f64);
+
+    impl PointerDownActionPressure {
+        pub const MIN: f64 = 0.0;
+        pub const MAX: f64 = 1.0;
+
+        #[must_use]
+        pub fn new(value: f64) -> Option<Self> {
+            if (Self::MIN..=Self::MAX).contains(&value) {
+                Some(Self(value))
+            } else {
+                None
+            }
+        }
+
+        #[must_use]
+        pub fn get(self) -> f64 {
+            self.0
+        }
+    }
+
+    impl serde::Serialize for PointerDownActionPressure {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            serde::Serialize::serialize(&self.0, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for PointerDownActionPressure {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            let value = <f64 as serde::Deserialize>::deserialize(deserializer)?;
+            Self::new(value).ok_or_else(|| serde::de::Error::custom(format!("PointerDownActionPressure must be in [0, 1]: {value}")))
+        }
+    }
+
+    /// <https://w3c.github.io/webdriver-bidi/#module-input> — `input.PointerDownAction#TangentialPressure`
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct PointerDownActionTangentialPressure(f64);
+
+    impl PointerDownActionTangentialPressure {
+        pub const MIN: f64 = -1.0;
+        pub const MAX: f64 = 1.0;
+
+        #[must_use]
+        pub fn new(value: f64) -> Option<Self> {
+            if (Self::MIN..=Self::MAX).contains(&value) {
+                Some(Self(value))
+            } else {
+                None
+            }
+        }
+
+        #[must_use]
+        pub fn get(self) -> f64 {
+            self.0
+        }
+    }
+
+    impl serde::Serialize for PointerDownActionTangentialPressure {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            serde::Serialize::serialize(&self.0, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for PointerDownActionTangentialPressure {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            let value = <f64 as serde::Deserialize>::deserialize(deserializer)?;
+            Self::new(value).ok_or_else(|| serde::de::Error::custom(format!("PointerDownActionTangentialPressure must be in [-1, 1]: {value}")))
+        }
+    }
+
+    /// <https://w3c.github.io/webdriver-bidi/#module-input> — `input.PointerDownAction#Twist`
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+    pub struct PointerDownActionTwist(u64);
+
+    impl PointerDownActionTwist {
+        pub const MIN: u64 = 0;
+        pub const MAX: u64 = 359;
+
+        #[must_use]
+        pub fn new(value: u64) -> Option<Self> {
+            if value <= Self::MAX {
+                Some(Self(value))
+            } else {
+                None
+            }
+        }
+
+        #[must_use]
+        pub fn saturating(value: u64) -> Self {
+            Self(value.min(Self::MAX))
+        }
+
+        #[must_use]
+        pub fn get(self) -> u64 {
+            self.0
+        }
+    }
+
+    impl serde::Serialize for PointerDownActionTwist {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            serde::Serialize::serialize(&self.0, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for PointerDownActionTwist {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            let value = <u64 as serde::Deserialize>::deserialize(deserializer)?;
+            Self::new(value).ok_or_else(|| serde::de::Error::custom(format!("PointerDownActionTwist must be in [0, 359]: {value}")))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-input> — `input.PointerDownAction#Type`
@@ -2906,23 +3650,208 @@ pub mod input {
         pub x: f64,
         pub y: f64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub duration: Option<u64>,
+        pub duration: Option<crate::JsUint>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub origin: Option<Origin>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub width: Option<u64>,
+        pub width: Option<crate::JsUint>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub height: Option<u64>,
+        pub height: Option<crate::JsUint>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub pressure: Option<u64>,
+        pub pressure: Option<PointerMoveActionPressure>,
         #[serde(rename = "tangentialPressure", default, skip_serializing_if = "Option::is_none")]
-        pub tangential_pressure: Option<i64>,
+        pub tangential_pressure: Option<PointerMoveActionTangentialPressure>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub twist: Option<u64>,
+        pub twist: Option<PointerMoveActionTwist>,
         #[serde(rename = "altitudeAngle", default, skip_serializing_if = "Option::is_none")]
-        pub altitude_angle: Option<f64>,
+        pub altitude_angle: Option<PointerMoveActionAltitudeAngle>,
         #[serde(rename = "azimuthAngle", default, skip_serializing_if = "Option::is_none")]
-        pub azimuth_angle: Option<f64>,
+        pub azimuth_angle: Option<PointerMoveActionAzimuthAngle>,
+    }
+
+    /// <https://w3c.github.io/webdriver-bidi/#module-input> — `input.PointerMoveAction#AltitudeAngle`
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct PointerMoveActionAltitudeAngle(f64);
+
+    impl PointerMoveActionAltitudeAngle {
+        pub const MIN: f64 = 0.0;
+        pub const MAX: f64 = core::f64::consts::FRAC_PI_2;
+
+        #[must_use]
+        pub fn new(value: f64) -> Option<Self> {
+            if (Self::MIN..=Self::MAX).contains(&value) {
+                Some(Self(value))
+            } else {
+                None
+            }
+        }
+
+        #[must_use]
+        pub fn get(self) -> f64 {
+            self.0
+        }
+    }
+
+    impl serde::Serialize for PointerMoveActionAltitudeAngle {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            serde::Serialize::serialize(&self.0, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for PointerMoveActionAltitudeAngle {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            let value = <f64 as serde::Deserialize>::deserialize(deserializer)?;
+            Self::new(value).ok_or_else(|| serde::de::Error::custom(format!("PointerMoveActionAltitudeAngle must be in [0, 1.5707963267948966]: {value}")))
+        }
+    }
+
+    /// <https://w3c.github.io/webdriver-bidi/#module-input> — `input.PointerMoveAction#AzimuthAngle`
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct PointerMoveActionAzimuthAngle(f64);
+
+    impl PointerMoveActionAzimuthAngle {
+        pub const MIN: f64 = 0.0;
+        pub const MAX: f64 = core::f64::consts::TAU;
+
+        #[must_use]
+        pub fn new(value: f64) -> Option<Self> {
+            if (Self::MIN..=Self::MAX).contains(&value) {
+                Some(Self(value))
+            } else {
+                None
+            }
+        }
+
+        #[must_use]
+        pub fn get(self) -> f64 {
+            self.0
+        }
+    }
+
+    impl serde::Serialize for PointerMoveActionAzimuthAngle {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            serde::Serialize::serialize(&self.0, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for PointerMoveActionAzimuthAngle {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            let value = <f64 as serde::Deserialize>::deserialize(deserializer)?;
+            Self::new(value).ok_or_else(|| serde::de::Error::custom(format!("PointerMoveActionAzimuthAngle must be in [0, 6.283185307179586]: {value}")))
+        }
+    }
+
+    /// <https://w3c.github.io/webdriver-bidi/#module-input> — `input.PointerMoveAction#Pressure`
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct PointerMoveActionPressure(f64);
+
+    impl PointerMoveActionPressure {
+        pub const MIN: f64 = 0.0;
+        pub const MAX: f64 = 1.0;
+
+        #[must_use]
+        pub fn new(value: f64) -> Option<Self> {
+            if (Self::MIN..=Self::MAX).contains(&value) {
+                Some(Self(value))
+            } else {
+                None
+            }
+        }
+
+        #[must_use]
+        pub fn get(self) -> f64 {
+            self.0
+        }
+    }
+
+    impl serde::Serialize for PointerMoveActionPressure {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            serde::Serialize::serialize(&self.0, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for PointerMoveActionPressure {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            let value = <f64 as serde::Deserialize>::deserialize(deserializer)?;
+            Self::new(value).ok_or_else(|| serde::de::Error::custom(format!("PointerMoveActionPressure must be in [0, 1]: {value}")))
+        }
+    }
+
+    /// <https://w3c.github.io/webdriver-bidi/#module-input> — `input.PointerMoveAction#TangentialPressure`
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct PointerMoveActionTangentialPressure(f64);
+
+    impl PointerMoveActionTangentialPressure {
+        pub const MIN: f64 = -1.0;
+        pub const MAX: f64 = 1.0;
+
+        #[must_use]
+        pub fn new(value: f64) -> Option<Self> {
+            if (Self::MIN..=Self::MAX).contains(&value) {
+                Some(Self(value))
+            } else {
+                None
+            }
+        }
+
+        #[must_use]
+        pub fn get(self) -> f64 {
+            self.0
+        }
+    }
+
+    impl serde::Serialize for PointerMoveActionTangentialPressure {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            serde::Serialize::serialize(&self.0, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for PointerMoveActionTangentialPressure {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            let value = <f64 as serde::Deserialize>::deserialize(deserializer)?;
+            Self::new(value).ok_or_else(|| serde::de::Error::custom(format!("PointerMoveActionTangentialPressure must be in [-1, 1]: {value}")))
+        }
+    }
+
+    /// <https://w3c.github.io/webdriver-bidi/#module-input> — `input.PointerMoveAction#Twist`
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+    pub struct PointerMoveActionTwist(u64);
+
+    impl PointerMoveActionTwist {
+        pub const MIN: u64 = 0;
+        pub const MAX: u64 = 359;
+
+        #[must_use]
+        pub fn new(value: u64) -> Option<Self> {
+            if value <= Self::MAX {
+                Some(Self(value))
+            } else {
+                None
+            }
+        }
+
+        #[must_use]
+        pub fn saturating(value: u64) -> Self {
+            Self(value.min(Self::MAX))
+        }
+
+        #[must_use]
+        pub fn get(self) -> u64 {
+            self.0
+        }
+    }
+
+    impl serde::Serialize for PointerMoveActionTwist {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            serde::Serialize::serialize(&self.0, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for PointerMoveActionTwist {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            let value = <u64 as serde::Deserialize>::deserialize(deserializer)?;
+            Self::new(value).ok_or_else(|| serde::de::Error::custom(format!("PointerMoveActionTwist must be in [0, 359]: {value}")))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-input> — `input.PointerMoveAction#Type`
@@ -3033,7 +3962,7 @@ pub mod input {
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
     pub struct PointerUpAction {
         pub r#type: PointerUpActionType,
-        pub button: u64,
+        pub button: crate::JsUint,
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-input> — `input.PointerUpAction#Type`
@@ -3109,14 +4038,14 @@ pub mod input {
     #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
     pub struct WheelScrollAction {
         pub r#type: WheelScrollActionType,
-        pub x: i64,
-        pub y: i64,
+        pub x: crate::JsInt,
+        pub y: crate::JsInt,
         #[serde(rename = "deltaX")]
-        pub delta_x: i64,
+        pub delta_x: crate::JsInt,
         #[serde(rename = "deltaY")]
-        pub delta_y: i64,
+        pub delta_y: crate::JsInt,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub duration: Option<u64>,
+        pub duration: Option<crate::JsUint>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub origin: Option<Origin>,
     }
@@ -3257,7 +4186,7 @@ pub mod log {
         pub level: Level,
         pub source: crate::script::Source,
         pub text: crate::Nullable<String>,
-        pub timestamp: u64,
+        pub timestamp: crate::JsUint,
         #[serde(rename = "stackTrace", default, skip_serializing_if = "Option::is_none")]
         pub stack_trace: Option<crate::script::StackTrace>,
         pub r#type: ConsoleLogEntryType,
@@ -3321,7 +4250,7 @@ pub mod log {
         pub level: Level,
         pub source: crate::script::Source,
         pub text: crate::Nullable<String>,
-        pub timestamp: u64,
+        pub timestamp: crate::JsUint,
         #[serde(rename = "stackTrace", default, skip_serializing_if = "Option::is_none")]
         pub stack_trace: Option<crate::script::StackTrace>,
         pub r#type: String,
@@ -3333,7 +4262,7 @@ pub mod log {
         pub level: Level,
         pub source: crate::script::Source,
         pub text: crate::Nullable<String>,
-        pub timestamp: u64,
+        pub timestamp: crate::JsUint,
         #[serde(rename = "stackTrace", default, skip_serializing_if = "Option::is_none")]
         pub stack_trace: Option<crate::script::StackTrace>,
         pub r#type: JavascriptLogEntryType,
@@ -3398,7 +4327,7 @@ pub mod network {
         #[serde(rename = "dataTypes")]
         pub data_types: crate::NonEmpty<DataType>,
         #[serde(rename = "maxEncodedDataSize")]
-        pub max_encoded_data_size: u64,
+        pub max_encoded_data_size: crate::JsUint,
         #[serde(rename = "collectorType", default, skip_serializing_if = "Option::is_none")]
         pub collector_type: Option<CollectorType>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3468,9 +4397,9 @@ pub mod network {
         pub is_blocked: bool,
         pub navigation: crate::Nullable<crate::browsing_context::Navigation>,
         #[serde(rename = "redirectCount")]
-        pub redirect_count: u64,
+        pub redirect_count: crate::JsUint,
         pub request: RequestData,
-        pub timestamp: u64,
+        pub timestamp: crate::JsUint,
         #[serde(rename = "userContext", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub user_context: Option<crate::Nullable<crate::browser::UserContext>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3509,9 +4438,9 @@ pub mod network {
         pub is_blocked: bool,
         pub navigation: crate::Nullable<crate::browsing_context::Navigation>,
         #[serde(rename = "redirectCount")]
-        pub redirect_count: u64,
+        pub redirect_count: crate::JsUint,
         pub request: RequestData,
-        pub timestamp: u64,
+        pub timestamp: crate::JsUint,
         #[serde(rename = "userContext", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub user_context: Option<crate::Nullable<crate::browser::UserContext>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3600,7 +4529,7 @@ pub mod network {
         #[serde(rename = "reasonPhrase", default, skip_serializing_if = "Option::is_none")]
         pub reason_phrase: Option<String>,
         #[serde(rename = "statusCode", default, skip_serializing_if = "Option::is_none")]
-        pub status_code: Option<u64>,
+        pub status_code: Option<crate::JsUint>,
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-network> — `network.ContinueResponseResult`
@@ -3695,14 +4624,14 @@ pub mod network {
         pub value: BytesValue,
         pub domain: String,
         pub path: String,
-        pub size: u64,
+        pub size: crate::JsUint,
         #[serde(rename = "httpOnly")]
         pub http_only: bool,
         pub secure: bool,
         #[serde(rename = "sameSite")]
         pub same_site: SameSite,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub expiry: Option<u64>,
+        pub expiry: Option<crate::JsUint>,
         #[serde(flatten)]
         pub extensible: serde_json::Map<String, serde_json::Value>,
     }
@@ -3762,9 +4691,9 @@ pub mod network {
         pub is_blocked: bool,
         pub navigation: crate::Nullable<crate::browsing_context::Navigation>,
         #[serde(rename = "redirectCount")]
-        pub redirect_count: u64,
+        pub redirect_count: crate::JsUint,
         pub request: RequestData,
-        pub timestamp: u64,
+        pub timestamp: crate::JsUint,
         #[serde(rename = "userContext", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub user_context: Option<crate::Nullable<crate::browser::UserContext>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3833,9 +4762,9 @@ pub mod network {
     #[derive(Clone, Debug, Default, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
     pub struct Initiator {
         #[serde(rename = "columnNumber", default, skip_serializing_if = "Option::is_none")]
-        pub column_number: Option<u64>,
+        pub column_number: Option<crate::JsUint>,
         #[serde(rename = "lineNumber", default, skip_serializing_if = "Option::is_none")]
-        pub line_number: Option<u64>,
+        pub line_number: Option<crate::JsUint>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub request: Option<Request>,
         #[serde(rename = "stackTrace", default, skip_serializing_if = "Option::is_none")]
@@ -3909,7 +4838,7 @@ pub mod network {
         #[serde(rename = "reasonPhrase", default, skip_serializing_if = "Option::is_none")]
         pub reason_phrase: Option<String>,
         #[serde(rename = "statusCode", default, skip_serializing_if = "Option::is_none")]
-        pub status_code: Option<u64>,
+        pub status_code: Option<crate::JsUint>,
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-network> — `network.ProvideResponseResult`
@@ -3947,9 +4876,9 @@ pub mod network {
         pub headers: Vec<Header>,
         pub cookies: Vec<Cookie>,
         #[serde(rename = "headersSize")]
-        pub headers_size: u64,
+        pub headers_size: crate::JsUint,
         #[serde(rename = "bodySize")]
-        pub body_size: crate::Nullable<u64>,
+        pub body_size: crate::Nullable<crate::JsUint>,
         pub destination: String,
         #[serde(rename = "initiatorType")]
         pub initiator_type: crate::Nullable<String>,
@@ -3964,9 +4893,9 @@ pub mod network {
         pub is_blocked: bool,
         pub navigation: crate::Nullable<crate::browsing_context::Navigation>,
         #[serde(rename = "redirectCount")]
-        pub redirect_count: u64,
+        pub redirect_count: crate::JsUint,
         pub request: RequestData,
-        pub timestamp: u64,
+        pub timestamp: crate::JsUint,
         #[serde(rename = "userContext", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub user_context: Option<crate::Nullable<crate::browser::UserContext>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3977,7 +4906,7 @@ pub mod network {
     /// <https://w3c.github.io/webdriver-bidi/#module-network> — `network.ResponseContent`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
     pub struct ResponseContent {
-        pub size: u64,
+        pub size: crate::JsUint,
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-network> — `network.ResponseData`
@@ -3985,7 +4914,7 @@ pub mod network {
     pub struct ResponseData {
         pub url: String,
         pub protocol: String,
-        pub status: u64,
+        pub status: crate::JsUint,
         #[serde(rename = "statusText")]
         pub status_text: String,
         #[serde(rename = "fromCache")]
@@ -3994,11 +4923,11 @@ pub mod network {
         #[serde(rename = "mimeType")]
         pub mime_type: String,
         #[serde(rename = "bytesReceived")]
-        pub bytes_received: u64,
+        pub bytes_received: crate::JsUint,
         #[serde(rename = "headersSize")]
-        pub headers_size: crate::Nullable<u64>,
+        pub headers_size: crate::Nullable<crate::JsUint>,
         #[serde(rename = "bodySize")]
-        pub body_size: crate::Nullable<u64>,
+        pub body_size: crate::Nullable<crate::JsUint>,
         pub content: ResponseContent,
         #[serde(rename = "authChallenges", default, skip_serializing_if = "Option::is_none")]
         pub auth_challenges: Option<Vec<AuthChallenge>>,
@@ -4012,9 +4941,9 @@ pub mod network {
         pub is_blocked: bool,
         pub navigation: crate::Nullable<crate::browsing_context::Navigation>,
         #[serde(rename = "redirectCount")]
-        pub redirect_count: u64,
+        pub redirect_count: crate::JsUint,
         pub request: RequestData,
-        pub timestamp: u64,
+        pub timestamp: crate::JsUint,
         #[serde(rename = "userContext", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub user_context: Option<crate::Nullable<crate::browser::UserContext>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4090,7 +5019,7 @@ pub mod network {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub expiry: Option<String>,
         #[serde(rename = "maxAge", default, skip_serializing_if = "Option::is_none")]
-        pub max_age: Option<i64>,
+        pub max_age: Option<crate::JsInt>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub path: Option<String>,
         #[serde(rename = "sameSite", default, skip_serializing_if = "Option::is_none")]
@@ -4960,10 +5889,10 @@ pub mod script {
     #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
     pub struct ExceptionDetails {
         #[serde(rename = "columnNumber")]
-        pub column_number: u64,
+        pub column_number: crate::JsUint,
         pub exception: RemoteValue,
         #[serde(rename = "lineNumber")]
-        pub line_number: u64,
+        pub line_number: crate::JsUint,
         #[serde(rename = "stackTrace")]
         pub stack_trace: StackTrace,
         pub text: String,
@@ -5299,9 +6228,9 @@ pub mod script {
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
     pub struct NodeProperties {
         #[serde(rename = "nodeType")]
-        pub node_type: u64,
+        pub node_type: crate::JsUint,
         #[serde(rename = "childNodeCount")]
-        pub child_node_count: u64,
+        pub child_node_count: crate::JsUint,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub attributes: Option<NodePropertiesAttributes>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -5931,9 +6860,9 @@ pub mod script {
     #[derive(Clone, Debug, Default, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
     pub struct SerializationOptions {
         #[serde(rename = "maxDomDepth", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
-        pub max_dom_depth: Option<crate::Nullable<u64>>,
+        pub max_dom_depth: Option<crate::Nullable<crate::JsUint>>,
         #[serde(rename = "maxObjectDepth", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
-        pub max_object_depth: Option<crate::Nullable<u64>>,
+        pub max_object_depth: Option<crate::Nullable<crate::JsUint>>,
         #[serde(rename = "includeShadowTree", default, skip_serializing_if = "Option::is_none")]
         pub include_shadow_tree: Option<SerializationOptionsIncludeShadowTree>,
     }
@@ -6114,11 +7043,11 @@ pub mod script {
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
     pub struct StackFrame {
         #[serde(rename = "columnNumber")]
-        pub column_number: u64,
+        pub column_number: crate::JsUint,
         #[serde(rename = "functionName")]
         pub function_name: String,
         #[serde(rename = "lineNumber")]
-        pub line_number: u64,
+        pub line_number: crate::JsUint,
         pub url: String,
     }
 
@@ -6655,7 +7584,7 @@ pub mod session {
         #[serde(rename = "socksProxy", default, skip_serializing_if = "Option::is_none")]
         pub socks_proxy: Option<String>,
         #[serde(rename = "socksVersion", default, skip_serializing_if = "Option::is_none")]
-        pub socks_version: Option<u64>,
+        pub socks_version: Option<ManualProxyConfigurationSocksVersion>,
         #[serde(rename = "noProxy", default, skip_serializing_if = "Option::is_none")]
         pub no_proxy: Option<Vec<String>>,
         #[serde(flatten)]
@@ -6675,6 +7604,47 @@ pub mod session {
             match self {
                 Self::Manual => "manual",
             }
+        }
+    }
+
+    /// <https://w3c.github.io/webdriver-bidi/#module-session> — `session.ManualProxyConfiguration#SocksVersion`
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+    pub struct ManualProxyConfigurationSocksVersion(u64);
+
+    impl ManualProxyConfigurationSocksVersion {
+        pub const MIN: u64 = 0;
+        pub const MAX: u64 = 255;
+
+        #[must_use]
+        pub fn new(value: u64) -> Option<Self> {
+            if value <= Self::MAX {
+                Some(Self(value))
+            } else {
+                None
+            }
+        }
+
+        #[must_use]
+        pub fn saturating(value: u64) -> Self {
+            Self(value.min(Self::MAX))
+        }
+
+        #[must_use]
+        pub fn get(self) -> u64 {
+            self.0
+        }
+    }
+
+    impl serde::Serialize for ManualProxyConfigurationSocksVersion {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            serde::Serialize::serialize(&self.0, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for ManualProxyConfigurationSocksVersion {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            let value = <u64 as serde::Deserialize>::deserialize(deserializer)?;
+            Self::new(value).ok_or_else(|| serde::de::Error::custom(format!("ManualProxyConfigurationSocksVersion must be in [0, 255]: {value}")))
         }
     }
 
@@ -7014,7 +7984,7 @@ pub mod storage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub path: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub size: Option<u64>,
+        pub size: Option<crate::JsUint>,
         #[serde(rename = "httpOnly", default, skip_serializing_if = "Option::is_none")]
         pub http_only: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -7022,7 +7992,7 @@ pub mod storage {
         #[serde(rename = "sameSite", default, skip_serializing_if = "Option::is_none")]
         pub same_site: Option<crate::network::SameSite>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub expiry: Option<u64>,
+        pub expiry: Option<crate::JsUint>,
         #[serde(flatten)]
         pub extensible: serde_json::Map<String, serde_json::Value>,
     }
@@ -7075,7 +8045,7 @@ pub mod storage {
         #[serde(rename = "sameSite", default, skip_serializing_if = "Option::is_none")]
         pub same_site: Option<crate::network::SameSite>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub expiry: Option<u64>,
+        pub expiry: Option<crate::JsUint>,
         #[serde(flatten)]
         pub extensible: serde_json::Map<String, serde_json::Value>,
     }
@@ -7221,7 +8191,7 @@ pub mod tinybrowser_extension_test {
         #[serde(rename = "customArg", default, skip_serializing_if = "Option::is_none")]
         pub custom_arg: Option<String>,
         #[serde(rename = "testServerPort", default, skip_serializing_if = "Option::is_none")]
-        pub test_server_port: Option<u64>,
+        pub test_server_port: Option<crate::JsUint>,
         #[serde(rename = "testDataDirectory", default, skip_serializing_if = "Option::is_none")]
         pub test_data_directory: Option<String>,
     }
@@ -7236,7 +8206,7 @@ pub mod tinybrowser_extension_test {
         pub test_name: String,
         pub passed: bool,
         #[serde(rename = "remainingTests")]
-        pub remaining_tests: u64,
+        pub remaining_tests: crate::JsUint,
         #[serde(rename = "assertionDescription")]
         pub assertion_description: String,
         pub message: crate::Nullable<String>,
@@ -7251,14 +8221,14 @@ pub mod tinybrowser_extension_test {
     /// <https://github.com/tinybrowser-dev/tinybrowser/blob/main/packages/sdk/vendor/webdriver-bidi/tinybrowser.cddl> — `tinybrowser.extensionTest.MessageParameters`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
     pub struct MessageParameters {
-        pub id: u64,
+        pub id: crate::JsUint,
         pub message: String,
     }
 
     /// <https://github.com/tinybrowser-dev/tinybrowser/blob/main/packages/sdk/vendor/webdriver-bidi/tinybrowser.cddl> — `tinybrowser.extensionTest.ReplyMessageParameters`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
     pub struct ReplyMessageParameters {
-        pub id: u64,
+        pub id: crate::JsUint,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub response: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -7413,20 +8383,20 @@ pub mod tinybrowser_web_extension {
     pub struct ActionStateParameters {
         pub extension: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub tab: Option<u64>,
+        pub tab: Option<crate::JsUint>,
     }
 
     /// <https://github.com/tinybrowser-dev/tinybrowser/blob/main/packages/sdk/vendor/webdriver-bidi/tinybrowser.cddl> — `tinybrowser.webExtension.ActionStateResult`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
     pub struct ActionStateResult {
         pub extension: String,
-        pub tab: crate::Nullable<u64>,
+        pub tab: crate::Nullable<crate::JsUint>,
         #[serde(rename = "badgeText")]
         pub badge_text: String,
         #[serde(rename = "badgeBackgroundColor")]
-        pub badge_background_color: crate::Nullable<(u64, u64, u64, u64)>,
+        pub badge_background_color: crate::Nullable<(crate::JsUint, crate::JsUint, crate::JsUint, crate::JsUint)>,
         #[serde(rename = "badgeTextColor")]
-        pub badge_text_color: crate::Nullable<(u64, u64, u64, u64)>,
+        pub badge_text_color: crate::Nullable<(crate::JsUint, crate::JsUint, crate::JsUint, crate::JsUint)>,
         pub title: crate::Nullable<String>,
         pub popup: crate::Nullable<String>,
         pub enabled: bool,
