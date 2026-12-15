@@ -1230,6 +1230,8 @@ pub(crate) struct World {
     window_object: Option<Persistent<Object<'static>>>,
     standalone_targets: HashMap<u64, Persistent<Object<'static>>>,
     standalone_listeners: HashMap<u64, Vec<Rc<Listener>>>,
+    // https://html.spec.whatwg.org/multipage/webappapis.html#activate-an-event-handler
+    standalone_managed_handlers: HashSet<(u64, String)>,
     next_standalone_target: u64,
     // https://html.spec.whatwg.org/multipage/window-object.html#windowproxy-set
     proxy_replay: ProxyReplay,
@@ -1769,6 +1771,7 @@ macro_rules! build_world {
             window_object: None,
             standalone_targets: HashMap::new(),
             standalone_listeners: HashMap::new(),
+            standalone_managed_handlers: HashSet::new(),
             next_standalone_target: 0,
             proxy_replay: $proxy_replay,
             caches: RealmCaches::default(),
@@ -3971,6 +3974,17 @@ impl World {
         self.standalone_targets.get(&id).cloned()
     }
 
+    // https://html.spec.whatwg.org/multipage/webappapis.html#activate-an-event-handler
+    pub(crate) fn mark_managed_handler(&mut self, id: u64, typ: String) {
+        self.standalone_managed_handlers.insert((id, typ));
+    }
+
+    pub(crate) fn is_managed_handler(&self, id: u64, typ: &str) -> bool {
+        self.standalone_managed_handlers
+            .iter()
+            .any(|(target, name)| *target == id && name == typ)
+    }
+
     pub(crate) fn set_window(&mut self, window: Persistent<Object<'static>>) {
         self.window_object = Some(window);
     }
@@ -4034,6 +4048,7 @@ impl World {
         self.window_object = None;
         self.standalone_targets.clear();
         self.standalone_listeners.clear();
+        self.standalone_managed_handlers.clear();
         self.next_standalone_target = 0;
         self.isolated_wrappers.borrow_mut().clear();
         self.caches.clear();
