@@ -10,7 +10,8 @@ use cdp_protocol::runtime as cdp;
 use serde_json::{Value, json};
 
 use crate::core::dispatch::{
-    DispatchError, DispatchResult, Request, Target, isolated_world_of_handle, json_string, reply,
+    DispatchError, DispatchResult, Request, Target, evaluation_reply, isolated_world_of_handle,
+    json_string, reply,
 };
 use crate::core::session::{Session, next_tab_event};
 
@@ -248,9 +249,11 @@ impl Session {
             allow_unsafe_eval: options.allow_unsafe_eval,
         };
         if !options.return_by_value && !options.await_promise {
-            return reply::<M>(M::result(
-                runtime_handle(&target, &script, &options.object_group).await?,
-            ));
+            return evaluation_reply::<M>(
+                tab.id(),
+                frame,
+                M::result(runtime_handle(&target, &script, &options.object_group).await?),
+            );
         }
         let evaluation = NEXT_EVALUATION.fetch_add(1, Ordering::Relaxed);
         let eval_id = json_string(&evaluation.to_string());
@@ -268,13 +271,17 @@ impl Session {
             Ok(RuntimeSchedule::MissingHandle) => {
                 return Err(DispatchError::Failed(MISSING_HANDLE.to_owned()));
             }
-            Err(thrown) => return reply::<M>(M::result(thrown.into())),
+            Err(thrown) => return evaluation_reply::<M>(tab.id(), frame, M::result(thrown.into())),
         }
         match try_read_runtime_slot(tab, frame, &eval_id).await {
             Ok(Some(settled)) => {
-                return reply::<M>(M::result(settled_evaluation(settled, return_by_value)?));
+                return evaluation_reply::<M>(
+                    tab.id(),
+                    frame,
+                    M::result(settled_evaluation(settled, return_by_value)?),
+                );
             }
-            Err(thrown) => return reply::<M>(M::result(thrown.into())),
+            Err(thrown) => return evaluation_reply::<M>(tab.id(), frame, M::result(thrown.into())),
             Ok(None) => {}
         }
         let tab_id = tab.id();

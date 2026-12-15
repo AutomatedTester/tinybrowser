@@ -77,6 +77,11 @@ impl OwnedRequest {
 
 pub(crate) enum DispatchResult {
     Immediate(Value),
+    Evaluation {
+        tab: TabId,
+        frame: FrameId,
+        result: Value,
+    },
     Deferred,
 }
 
@@ -85,6 +90,16 @@ pub(crate) fn reply<M: protocol::Method>(
 ) -> Result<DispatchResult, DispatchError> {
     serde_json::to_value(result)
         .map(DispatchResult::Immediate)
+        .map_err(DispatchError::Serialize)
+}
+
+pub(crate) fn evaluation_reply<M: protocol::Method>(
+    tab: TabId,
+    frame: FrameId,
+    result: M::Result,
+) -> Result<DispatchResult, DispatchError> {
+    serde_json::to_value(result)
+        .map(|result| DispatchResult::Evaluation { tab, frame, result })
         .map_err(DispatchError::Serialize)
 }
 

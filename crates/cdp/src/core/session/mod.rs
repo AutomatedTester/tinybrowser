@@ -337,6 +337,26 @@ struct Outcome {
     reply: Value,
     close: bool,
     deferred: bool,
+    evaluation: Option<(TabId, FrameId)>,
+}
+
+// https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-executionContextsCleared — main-frame navigation clears every context on the tab; child-frame navigation destroys only that frame's contexts.
+fn destroys_evaluation_context(job: &EventJob, tab_id: TabId, frame: FrameId) -> bool {
+    match job {
+        EventJob::Tab {
+            tab,
+            event: TabEvent::Navigated,
+            ..
+        } => tab.id() == tab_id,
+        EventJob::Tab {
+            tab,
+            event: TabEvent::FrameNavigated {
+                frame: navigated, ..
+            },
+            ..
+        } => tab.id() == tab_id && *navigated == frame,
+        _ => false,
+    }
 }
 
 impl Session {
@@ -396,10 +416,12 @@ impl Session {
         self.finish_pending().await;
         let outcome = self.dispatch_text(text).await;
         if !outcome.deferred {
-            if !outcome.close {
-                self.drain_ready_events().await;
+            if outcome.close {
+                self.events.push(outcome.reply);
+            } else {
+                self.push_reply_with_ready_events(outcome.evaluation, outcome.reply)
+                    .await;
             }
-            self.events.push(outcome.reply);
         }
         let flow = if outcome.close {
             Flow::CloseBrowser
@@ -551,18 +573,46 @@ impl Session {
                 Wake::Work(work) => self.apply_work(work),
                 Wake::Idle => {}
                 Wake::Deferred(index, reply) => {
-                    drop(self.deferred.remove(index));
-                    self.drain_ready_events().await;
-                    self.events.push(reply);
+                    let deferred = self.deferred.remove(index);
+                    self.push_reply_with_ready_events(deferred.evaluation, reply)
+                        .await;
                 }
             }
         }
     }
 
-    // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-consoleAPICalled — flush queued tab and browser events before a command reply leaves the session.
-    async fn drain_ready_events(&mut self) {
+    // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-consoleAPICalled — flush queued tab and browser events before a command reply leaves the session, while keeping an evaluation reply ahead of any navigation that destroys its context.
+    async fn push_reply_with_ready_events(
+        &mut self,
+        evaluation: Option<(TabId, FrameId)>,
+        reply: Value,
+    ) {
         self.drain_ready_channels();
-        self.finish_pending().await;
+        let Some((tab, frame)) = evaluation else {
+            self.finish_pending().await;
+            self.events.push(reply);
+            return;
+        };
+        let mut reply = Some(reply);
+        loop {
+            if self.pending.is_some() {
+                let work = next_work(&mut self.pending).await;
+                self.apply_work(work);
+                continue;
+            }
+            let Some(job) = self.jobs.pop_front() else {
+                break;
+            };
+            if destroys_evaluation_context(&job, tab, frame)
+                && let Some(reply) = reply.take()
+            {
+                self.events.push(reply);
+            }
+            self.start_job(job);
+        }
+        if let Some(reply) = reply {
+            self.events.push(reply);
+        }
     }
 
     fn drain_ready_channels(&mut self) {
@@ -1936,6 +1986,7 @@ impl Session {
                     }),
                     close: false,
                     deferred: false,
+                    evaluation: None,
                 };
             }
         };
@@ -1948,6 +1999,7 @@ impl Session {
                 }),
                 close: false,
                 deferred: false,
+                evaluation: None,
             };
         };
         let params = parsed.get("params").filter(|params| !params.is_null());
@@ -1959,16 +2011,25 @@ impl Session {
                 reply: reply_message(&id, session, method, Ok(result)),
                 close,
                 deferred: false,
+                evaluation: None,
+            },
+            Ok(DispatchResult::Evaluation { tab, frame, result }) => Outcome {
+                reply: reply_message(&id, session, method, Ok(result)),
+                close,
+                deferred: false,
+                evaluation: Some((tab, frame)),
             },
             Ok(DispatchResult::Deferred) => Outcome {
                 reply: Value::Null,
                 close: false,
                 deferred: true,
+                evaluation: None,
             },
             Err(error) => Outcome {
                 reply: reply_message(&id, session, method, Err(error)),
                 close: false,
                 deferred: false,
+                evaluation: None,
             },
         }
     }
@@ -3415,6 +3476,82 @@ mod tests {
             messages[reply_index]["result"]["result"]["value"],
             json!(7),
             "a result that settled before the navigation is still the reply: {:?}",
+            messages[reply_index]
+        );
+
+        browser.close().await.expect("close");
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-evaluate — a synchronous evaluation that triggers reload must deliver its reply before Runtime.executionContextsCleared.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_synchronous_evaluation_reply_precedes_the_reload_it_triggers() {
+        let (browser, data_home) = test_browser();
+        let mut session = test_session(&browser);
+        let tab = browser
+            .handle()
+            .create_tab(&UserContextId::default_context())
+            .await
+            .expect("tab");
+        tab.load_html("<!doctype html><p>initial</p>")
+            .await
+            .expect("initial load");
+        let session_id = session.mint(Target::Page(tab));
+
+        let enable = json!({
+            "id": 0,
+            "method": "Runtime.enable",
+            "params": {},
+            "sessionId": session_id,
+        });
+        drop(session.handle(&enable.to_string()).await);
+
+        let evaluate = json!({
+            "id": 1,
+            "method": "Runtime.evaluate",
+            "params": {
+                "expression": "(() => { window.location.reload(); return { a: 42 }; })()",
+                "returnByValue": true,
+                "awaitPromise": true,
+            },
+            "sessionId": session_id,
+        });
+        let mut messages = parsed(session.handle(&evaluate.to_string()).await.messages);
+        let seen = |messages: &[Value], reply: bool| {
+            messages.iter().any(|msg| {
+                if reply {
+                    msg.get("id") == Some(&json!(1))
+                } else {
+                    msg.get("method").and_then(Value::as_str)
+                        == Some("Runtime.executionContextsCleared")
+                }
+            })
+        };
+        while !seen(&messages, true) || !seen(&messages, false) {
+            let batch = rt::timeout(Duration::from_secs(10), session.wait())
+                .await
+                .unwrap_or_else(|_| panic!("waiting for reply and reload reset: {messages:?}"));
+            messages.extend(parsed(batch));
+        }
+        let reply_index = messages
+            .iter()
+            .position(|msg| msg.get("id") == Some(&json!(1)))
+            .expect("Runtime.evaluate reply");
+        let cleared_index = messages
+            .iter()
+            .position(|msg| {
+                msg.get("method").and_then(Value::as_str)
+                    == Some("Runtime.executionContextsCleared")
+            })
+            .expect("reload clears execution contexts");
+        assert!(
+            reply_index < cleared_index,
+            "synchronous evaluation reply must precede reload context clear: {messages:?}"
+        );
+        assert_eq!(
+            messages[reply_index]["result"]["result"]["value"],
+            json!({"a": 42}),
+            "unexpected reply: {:?}",
             messages[reply_index]
         );
 
