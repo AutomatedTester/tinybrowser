@@ -4656,6 +4656,7 @@ name = "webdriver"
 version = "0.0.24"
 dependencies = [
  "base64",
+ "bidi-protocol",
  "browser",
  "futures-util",
  "getrandom",

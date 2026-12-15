@@ -26,21 +26,12 @@ pub(crate) fn is_safe_i64(n: i64) -> bool {
     n.unsigned_abs() <= MAX_SAFE_INT
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum IntegralFloat {
-    Accept,
-    Reject,
-}
-
 pub(crate) enum SafeIntegerError {
     NotInteger,
     OutOfRange { negative: bool },
 }
 
-pub(crate) fn parse_safe_integer(
-    value: &Value,
-    integral_float: IntegralFloat,
-) -> Result<i64, SafeIntegerError> {
+pub(crate) fn parse_safe_integer(value: &Value) -> Result<i64, SafeIntegerError> {
     if let Some(number) = value.as_i64() {
         return if is_safe_i64(number) {
             Ok(number)
@@ -56,9 +47,7 @@ pub(crate) fn parse_safe_integer(
             .filter(|number| is_safe_i64(*number))
             .ok_or(SafeIntegerError::OutOfRange { negative: false });
     }
-    if matches!(integral_float, IntegralFloat::Accept)
-        && let Some(float) = value.as_f64()
-    {
+    if let Some(float) = value.as_f64() {
         #[expect(
             clippy::cast_precision_loss,
             clippy::cast_possible_truncation,
@@ -451,7 +440,7 @@ pub(crate) fn validate_proxy_object(value: &Value) -> Result<(), CapabilityError
     }
 }
 
-fn is_valid_proxy_host(raw: &str) -> bool {
+pub(crate) fn is_valid_proxy_host(raw: &str) -> bool {
     if raw.is_empty()
         || raw.contains("://")
         || raw.contains('/')
@@ -579,7 +568,7 @@ pub(crate) fn parse_timeouts_object(value: &Value) -> Result<ParsedTimeouts, Cap
 }
 
 fn parse_timeout_ms(value: &Value) -> Result<u64, CapabilityError> {
-    match parse_safe_integer(value, IntegralFloat::Accept) {
+    match parse_safe_integer(value) {
         Ok(number) if number >= 0 => Ok(number.unsigned_abs()),
         Ok(_)
         | Err(SafeIntegerError::NotInteger | SafeIntegerError::OutOfRange { negative: true }) => {
@@ -591,19 +580,6 @@ fn parse_timeout_ms(value: &Value) -> Result<u64, CapabilityError> {
             CapabilityError::InvalidArgument("timeout exceeds max safe integer".into()),
         ),
     }
-}
-
-// https://w3c.github.io/webdriver-bidi/#type-session-UserPromptHandler
-pub(crate) fn parse_bidi_prompt_handler(
-    value: &Value,
-) -> Result<PromptBehaviorMap, CapabilityError> {
-    if !value.is_object() {
-        return Err(CapabilityError::InvalidArgument(
-            "unhandledPromptBehavior must be an object".into(),
-        ));
-    }
-    let (map, _) = parse_prompt_behavior(value)?;
-    Ok(map)
 }
 
 // https://w3c.github.io/webdriver/#dfn-unhandled-prompt-behavior

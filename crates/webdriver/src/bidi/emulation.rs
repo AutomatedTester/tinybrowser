@@ -1,17 +1,81 @@
 // https://w3c.github.io/webdriver-bidi/#module-emulation
 
+use crate::bidi::protocol::encode;
+use serde_json::Value;
 use std::future::Future;
 use std::sync::Arc;
 
-use browser::{
-    BrowserHandle, EmulationUpdate, FrameId, LanguageTag, MediaFeature, MediaFeatureValue,
-    Override, TabHandle, Target, UserAgent, UserContextId, ValidIdentity,
+use bidi_protocol::browser::UserContext;
+use bidi_protocol::browsing_context::BrowsingContext;
+use bidi_protocol::emulation::{
+    ForcedColorsModeTheme, ScreenOrientationNatural, ScreenOrientationType,
+    SetForcedColorsModeThemeOverrideParameters, SetGeolocationOverrideParameters,
+    SetLocaleOverrideParameters, SetMediaFeaturesOverrideParameters,
+    SetNetworkConditionsParameters, SetScreenOrientationOverrideParameters,
+    SetScriptingEnabledParameters, SetScriptingEnabledParametersEnabled,
+    SetTimezoneOverrideParameters, SetTouchOverrideParameters, SetUserAgentOverrideParameters,
 };
-use serde_json::{Value, json};
+use bidi_protocol::permissions::SetPermissionParameters;
+use bidi_protocol::{EmptyResult, JsUint, NonEmpty, Nullable};
+use browser::{
+    BrowserHandle, EmulationUpdate, FrameId, LanguageTag, MediaFeature, Override, TabHandle,
+    Target, UserAgent, UserContextId, ValidIdentity,
+};
 
 use crate::bidi::BidiState;
-use crate::bidi::browsing_context::resolve_context;
-use crate::bidi::protocol::{BidiError, BidiResult, require_object};
+use crate::bidi::browsing_context::{resolve_context, resolve_user_contexts};
+use crate::bidi::protocol::{BidiError, BidiResult};
+
+// https://w3c.github.io/permissions/#webdriver-bidi
+pub(crate) async fn dispatch_permissions(
+    state: &Arc<BidiState>,
+    command: bidi_protocol::permissions::Command,
+) -> BidiResult<Value> {
+    match command {
+        bidi_protocol::permissions::Command::SetPermission(params) => {
+            encode(set_permission(state, params).await)
+        }
+    }
+}
+
+// https://w3c.github.io/webdriver-bidi/#module-emulation
+pub(crate) async fn dispatch(
+    state: &Arc<BidiState>,
+    command: bidi_protocol::emulation::Command,
+) -> BidiResult<Value> {
+    match command {
+        bidi_protocol::emulation::Command::SetUserAgentOverride(params) => {
+            encode(set_user_agent_override(state, params).await)
+        }
+        bidi_protocol::emulation::Command::SetScriptingEnabled(params) => {
+            encode(set_scripting_enabled(state, params).await)
+        }
+        bidi_protocol::emulation::Command::SetNetworkConditions(params) => {
+            encode(set_network_conditions(state, params).await)
+        }
+        bidi_protocol::emulation::Command::SetTimezoneOverride(params) => {
+            encode(set_timezone_override(state, params).await)
+        }
+        bidi_protocol::emulation::Command::SetLocaleOverride(params) => {
+            encode(set_locale_override(state, params).await)
+        }
+        bidi_protocol::emulation::Command::SetGeolocationOverride(params) => {
+            encode(set_geolocation_override(state, params).await)
+        }
+        bidi_protocol::emulation::Command::SetForcedColorsModeThemeOverride(params) => {
+            encode(set_forced_colors_mode_theme_override(state, params).await)
+        }
+        bidi_protocol::emulation::Command::SetScreenOrientationOverride(params) => {
+            encode(set_screen_orientation_override(state, params).await)
+        }
+        bidi_protocol::emulation::Command::SetMediaFeaturesOverride(params) => {
+            encode(set_media_features_override(state, params).await)
+        }
+        bidi_protocol::emulation::Command::SetTouchOverride(params) => {
+            encode(set_touch_override(state, params).await)
+        }
+    }
+}
 
 pub(crate) enum Targets {
     Contexts(Vec<TabHandle>),
@@ -21,9 +85,10 @@ pub(crate) enum Targets {
 // https://w3c.github.io/webdriver-bidi/#store-webdriver-configuration
 async fn resolve_targets(
     state: &Arc<BidiState>,
-    map: &serde_json::Map<String, Value>,
+    contexts: Option<&NonEmpty<BrowsingContext>>,
+    user_contexts: Option<&NonEmpty<UserContext>>,
 ) -> Result<Targets, BidiError> {
-    resolve_configuration_targets(state, map)
+    resolve_configuration_targets(state, contexts, user_contexts)
         .await?
         .ok_or_else(|| BidiError::invalid_argument("contexts or userContexts is required"))
 }
@@ -31,64 +96,33 @@ async fn resolve_targets(
 // https://w3c.github.io/webdriver-bidi/#store-webdriver-configuration
 pub(crate) async fn resolve_configuration_targets(
     state: &Arc<BidiState>,
-    map: &serde_json::Map<String, Value>,
+    contexts: Option<&NonEmpty<BrowsingContext>>,
+    user_contexts: Option<&NonEmpty<UserContext>>,
 ) -> Result<Option<Targets>, BidiError> {
-    let has_ctx = map.contains_key("contexts");
-    let has_uc = map.contains_key("userContexts");
-    if has_ctx && has_uc {
-        return Err(BidiError::invalid_argument(
+    match (contexts, user_contexts) {
+        (Some(_), Some(_)) => Err(BidiError::invalid_argument(
             "cannot specify both contexts and userContexts",
-        ));
-    }
-    if let Some(val) = map.get("contexts") {
-        let Some(arr) = val.as_array() else {
-            return Err(BidiError::invalid_argument("contexts must be an array"));
-        };
-        if arr.is_empty() {
-            return Err(BidiError::invalid_argument("contexts must not be empty"));
-        }
-        let mut tabs = Vec::with_capacity(arr.len());
-        for item in arr {
-            let Some(raw) = item.as_str() else {
-                return Err(BidiError::invalid_argument("context must be a string"));
-            };
-            let (tab, frame) = resolve_context(state, raw).await?;
-            if frame != FrameId::MAIN {
-                return Err(BidiError::invalid_argument(
-                    "emulation context must be top-level",
-                ));
+        )),
+        (Some(contexts), None) => {
+            let mut tabs = Vec::with_capacity(contexts.as_slice().len());
+            for context in contexts.as_slice() {
+                let (tab, frame) = resolve_context(state, &context.0).await?;
+                if frame != FrameId::MAIN {
+                    return Err(BidiError::invalid_argument(
+                        "emulation context must be top-level",
+                    ));
+                }
+                tabs.push(tab);
             }
-            tabs.push(tab);
+            Ok(Some(Targets::Contexts(tabs)))
         }
-        return Ok(Some(Targets::Contexts(tabs)));
-    }
-    let Some(val) = map.get("userContexts") else {
+        (None, Some(user_contexts)) => Ok(Some(Targets::UserContexts(resolve_user_contexts(
+            state,
+            user_contexts,
+        )?))),
         // https://w3c.github.io/webdriver-bidi/#webdriver-configuration-global
-        return Ok(None);
-    };
-    let Some(arr) = val.as_array() else {
-        return Err(BidiError::invalid_argument("userContexts must be an array"));
-    };
-    if arr.is_empty() {
-        return Err(BidiError::invalid_argument(
-            "userContexts must not be empty",
-        ));
+        (None, None) => Ok(None),
     }
-    let known = state.browser.user_contexts().unwrap_or_default();
-    let mut user_contexts = Vec::with_capacity(arr.len());
-    for item in arr {
-        let Some(raw) = item.as_str() else {
-            return Err(BidiError::invalid_argument("userContext must be a string"));
-        };
-        let Some(uc) = UserContextId::parse(raw) else {
-            return Err(BidiError::no_such_user_context(raw));
-        };
-        if !known.contains(&uc) {
-            return Err(BidiError::no_such_user_context(raw));
-        }
-        user_contexts.push(uc);
-    }
-    Ok(Some(Targets::UserContexts(user_contexts)))
 }
 
 fn tabs_in(state: &Arc<BidiState>, user_context: &UserContextId) -> Vec<TabHandle> {
@@ -132,7 +166,10 @@ fn all_tabs(state: &Arc<BidiState>) -> Vec<TabHandle> {
         .collect()
 }
 
-async fn apply_tabs<F, Fut>(tabs: impl IntoIterator<Item = TabHandle>, mut apply: F) -> BidiResult
+async fn apply_tabs<F, Fut>(
+    tabs: impl IntoIterator<Item = TabHandle>,
+    mut apply: F,
+) -> BidiResult<EmptyResult>
 where
     F: FnMut(TabHandle) -> Fut,
     Fut: Future<Output = Result<(), browser::TabError>>,
@@ -145,7 +182,7 @@ where
     }
     match failure {
         Some(error) => Err(BidiError::unknown_error(error.to_string())),
-        None => Ok(json!({})),
+        None => Ok(EmptyResult::default()),
     }
 }
 
@@ -180,7 +217,7 @@ pub(crate) async fn store_configuration(
     state: &Arc<BidiState>,
     targets: Option<Targets>,
     configuration: Configuration,
-) -> BidiResult {
+) -> BidiResult<EmptyResult> {
     let mut affected = Vec::new();
     match targets {
         Some(Targets::Contexts(tabs)) => {
@@ -292,20 +329,24 @@ fn emulated_identity(
 }
 
 // https://w3c.github.io/webdriver-bidi/#command-emulation-setUserAgentOverride
-pub(crate) async fn set_user_agent_override(state: &Arc<BidiState>, params: &Value) -> BidiResult {
-    let map = require_object(params, "params")?;
-    let user_agent = match map.get("userAgent") {
-        Some(Value::Null) => None,
-        Some(Value::String(s)) => {
-            Some(UserAgent::parse(s).map_err(|err| BidiError::invalid_argument(err.to_string()))?)
-        }
-        _ => {
-            return Err(BidiError::invalid_argument(
-                "userAgent must be a string or null",
-            ));
-        }
+pub(crate) async fn set_user_agent_override(
+    state: &Arc<BidiState>,
+    params: SetUserAgentOverrideParameters,
+) -> BidiResult<EmptyResult> {
+    let user_agent = match params.user_agent {
+        Nullable::Null => None,
+        Nullable::Value(user_agent) => Some(
+            UserAgent::parse(&user_agent)
+                .map_err(|err| BidiError::invalid_argument(err.to_string()))?,
+        ),
     };
-    match resolve_configuration_targets(state, map).await? {
+    match resolve_configuration_targets(
+        state,
+        params.contexts.as_ref(),
+        params.user_contexts.as_ref(),
+    )
+    .await?
+    {
         Some(Targets::Contexts(tabs)) => {
             let mut overrides = Vec::with_capacity(tabs.len());
             for tab in &tabs {
@@ -364,22 +405,24 @@ pub(crate) async fn set_user_agent_override(state: &Arc<BidiState>, params: &Val
             .await;
         }
     }
-    Ok(json!({}))
+    Ok(EmptyResult::default())
 }
 
 // https://w3c.github.io/webdriver-bidi/#command-emulation-setScriptingEnabled
-pub(crate) async fn set_scripting_enabled(state: &Arc<BidiState>, params: &Value) -> BidiResult {
-    let map = require_object(params, "params")?;
-    let disabled = match map.get("enabled") {
-        Some(Value::Bool(enabled)) => Some(!enabled),
-        Some(Value::Null) => None,
-        _ => {
-            return Err(BidiError::invalid_argument(
-                "enabled must be a boolean or null",
-            ));
-        }
+pub(crate) async fn set_scripting_enabled(
+    state: &Arc<BidiState>,
+    params: SetScriptingEnabledParameters,
+) -> BidiResult<EmptyResult> {
+    let disabled = match params.enabled {
+        Nullable::Null => None,
+        Nullable::Value(SetScriptingEnabledParametersEnabled::False) => Some(true),
     };
-    let targets = resolve_targets(state, map).await?;
+    let targets = resolve_targets(
+        state,
+        params.contexts.as_ref(),
+        params.user_contexts.as_ref(),
+    )
+    .await?;
     store_configuration(
         state,
         Some(targets),
@@ -389,29 +432,20 @@ pub(crate) async fn set_scripting_enabled(state: &Arc<BidiState>, params: &Value
 }
 
 // https://w3c.github.io/webdriver-bidi/#command-emulation-setNetworkConditions
-fn parse_network_conditions(
-    map: &serde_json::Map<String, Value>,
-) -> Result<Option<bool>, BidiError> {
-    match map.get("networkConditions") {
-        None => Err(BidiError::invalid_argument("networkConditions is required")),
-        Some(Value::Null) => Ok(None),
-        Some(conditions) => {
-            let obj = require_object(conditions, "networkConditions")?;
-            match obj.get("type").and_then(Value::as_str) {
-                Some("offline") => Ok(Some(true)),
-                _ => Err(BidiError::invalid_argument(
-                    "networkConditions.type must be 'offline'",
-                )),
-            }
-        }
-    }
-}
-
-// https://w3c.github.io/webdriver-bidi/#command-emulation-setNetworkConditions
-pub(crate) async fn set_network_conditions(state: &Arc<BidiState>, params: &Value) -> BidiResult {
-    let map = require_object(params, "params")?;
-    let offline = parse_network_conditions(map)?;
-    let targets = resolve_configuration_targets(state, map).await?;
+pub(crate) async fn set_network_conditions(
+    state: &Arc<BidiState>,
+    params: SetNetworkConditionsParameters,
+) -> BidiResult<EmptyResult> {
+    let offline = match params.network_conditions {
+        Nullable::Null => None,
+        Nullable::Value(_) => Some(true),
+    };
+    let targets = resolve_configuration_targets(
+        state,
+        params.contexts.as_ref(),
+        params.user_contexts.as_ref(),
+    )
+    .await?;
     store_configuration(
         state,
         targets,
@@ -421,21 +455,29 @@ pub(crate) async fn set_network_conditions(state: &Arc<BidiState>, params: &Valu
 }
 
 // https://w3c.github.io/webdriver-bidi/#command-emulation-setTimezoneOverride
-pub(crate) async fn set_timezone_override(state: &Arc<BidiState>, params: &Value) -> BidiResult {
-    let map = require_object(params, "params")?;
-    let time_zone = match map.get("timezone") {
-        Some(Value::Null) => None,
-        Some(Value::String(identifier)) if !identifier.is_empty() => Some(
-            browser::TimeZone::parse(identifier)
-                .map_err(|error| BidiError::invalid_argument(error.to_string()))?,
-        ),
-        _ => {
+pub(crate) async fn set_timezone_override(
+    state: &Arc<BidiState>,
+    params: SetTimezoneOverrideParameters,
+) -> BidiResult<EmptyResult> {
+    let time_zone = match params.timezone {
+        Nullable::Null => None,
+        Nullable::Value(identifier) if identifier.is_empty() => {
             return Err(BidiError::invalid_argument(
                 "timezone must be a non-empty string or null",
             ));
         }
+        Nullable::Value(identifier) => Some(
+            browser::TimeZone::parse(&identifier)
+                .map_err(|error| BidiError::invalid_argument(error.to_string()))?,
+        ),
     };
-    let tabs = match resolve_targets(state, map).await? {
+    let tabs = match resolve_targets(
+        state,
+        params.contexts.as_ref(),
+        params.user_contexts.as_ref(),
+    )
+    .await?
+    {
         Targets::Contexts(tabs) => tabs,
         Targets::UserContexts(user_contexts) => {
             record_emulated_user_contexts(state, &user_contexts).await;
@@ -461,84 +503,81 @@ pub(crate) async fn set_timezone_override(state: &Arc<BidiState>, params: &Value
 }
 
 // https://w3c.github.io/webdriver-bidi/#command-emulation-setLocaleOverride
-pub(crate) async fn set_locale_override(state: &Arc<BidiState>, params: &Value) -> BidiResult {
-    let map = require_object(params, "params")?;
-    // https://w3c.github.io/webdriver-bidi/#command-emulation-setLocaleOverride
-    let locale = match map.get("locale") {
-        Some(Value::Null) => None,
-        Some(Value::String(tag)) if browser::is_structurally_valid_language_tag(tag) => {
-            Some(LanguageTag::parse(tag).map_err(|error| {
+pub(crate) async fn set_locale_override(
+    state: &Arc<BidiState>,
+    params: SetLocaleOverrideParameters,
+) -> BidiResult<EmptyResult> {
+    let locale = match params.locale {
+        Nullable::Null => None,
+        Nullable::Value(tag) if browser::is_structurally_valid_language_tag(&tag) => {
+            Some(LanguageTag::parse(&tag).map_err(|error| {
                 BidiError::invalid_argument(format!(
                     "locale is not an Accept-Language tag: {error}"
                 ))
             })?)
         }
-        _ => {
+        Nullable::Value(_) => {
             return Err(BidiError::invalid_argument(
                 "locale must be a structurally valid language tag or null",
             ));
         }
     };
-    let targets = resolve_targets(state, map).await?;
+    let targets = resolve_targets(
+        state,
+        params.contexts.as_ref(),
+        params.user_contexts.as_ref(),
+    )
+    .await?;
     store_configuration(state, Some(targets), Configuration::Locale(locale)).await
 }
 
+fn nullable<T>(value: Option<Nullable<T>>) -> Option<T> {
+    match value {
+        Some(Nullable::Value(value)) => Some(value),
+        Some(Nullable::Null) | None => None,
+    }
+}
+
 // https://w3c.github.io/webdriver-bidi/#command-emulation-setGeolocationOverride
-fn validate_geolocation_coordinates(
-    coords: &Value,
+fn geolocation_coordinates(
+    coords: bidi_protocol::emulation::GeolocationCoordinates,
 ) -> Result<browser::GeolocationCoordinates, BidiError> {
-    let obj = require_object(coords, "coordinates")?;
-    let number = |name: &str| -> Result<browser::FiniteF64, BidiError> {
-        obj.get(name)
-            .and_then(Value::as_f64)
-            .and_then(browser::FiniteF64::new)
+    let finite = |name: &str, value: f64| {
+        browser::FiniteF64::new(value)
             .ok_or_else(|| BidiError::invalid_argument(format!("{name} must be a finite number")))
     };
-    let optional = |name: &str| -> Result<Option<browser::FiniteF64>, BidiError> {
-        match obj.get(name) {
-            None | Some(Value::Null) => Ok(None),
-            Some(_) => number(name).map(Some),
-        }
+    let finite_option = |name: &str, value: Option<f64>| match value {
+        Some(value) => finite(name, value).map(Some),
+        None => Ok(None),
     };
-    let latitude = number("latitude")?;
-    if !(-90.0..=90.0).contains(&latitude.get()) {
-        return Err(BidiError::invalid_argument("latitude must be in [-90, 90]"));
-    }
-    let longitude = number("longitude")?;
-    if !(-180.0..=180.0).contains(&longitude.get()) {
+    let latitude = finite("latitude", coords.latitude.get())?;
+    let longitude = finite("longitude", coords.longitude.get())?;
+    let accuracy = finite_option(
+        "accuracy",
+        coords
+            .accuracy
+            .map(bidi_protocol::emulation::GeolocationCoordinatesAccuracy::get),
+    )?
+    .unwrap_or_else(|| browser::FiniteF64::new(1.0).expect("one is finite"));
+    let altitude = finite_option("altitude", nullable(coords.altitude))?;
+    let altitude_accuracy = finite_option(
+        "altitudeAccuracy",
+        nullable(coords.altitude_accuracy)
+            .map(bidi_protocol::emulation::GeolocationCoordinatesAltitudeAccuracy::get),
+    )?;
+    if altitude_accuracy.is_some() && altitude.is_none() {
         return Err(BidiError::invalid_argument(
-            "longitude must be in [-180, 180]",
+            "altitudeAccuracy requires altitude",
         ));
     }
-    let accuracy = match optional("accuracy")? {
-        Some(accuracy) if accuracy.get() < 0.0 => {
-            return Err(BidiError::invalid_argument("accuracy must be non-negative"));
-        }
-        Some(accuracy) => accuracy,
-        None => browser::FiniteF64::new(1.0).expect("one is finite"),
-    };
-    let altitude = optional("altitude")?;
-    let altitude_accuracy = optional("altitudeAccuracy")?;
-    if let Some(altitude_accuracy) = altitude_accuracy {
-        if altitude.is_none() {
-            return Err(BidiError::invalid_argument(
-                "altitudeAccuracy requires altitude",
-            ));
-        }
-        if altitude_accuracy.get() < 0.0 {
-            return Err(BidiError::invalid_argument(
-                "altitudeAccuracy must be non-negative",
-            ));
-        }
-    }
-    let heading = optional("heading")?;
-    if heading.is_some_and(|heading| !(0.0..360.0).contains(&heading.get())) {
-        return Err(BidiError::invalid_argument("heading must be in [0, 360)"));
-    }
-    let speed = optional("speed")?;
-    if speed.is_some_and(|speed| speed.get() < 0.0) {
-        return Err(BidiError::invalid_argument("speed must be non-negative"));
-    }
+    let heading = finite_option(
+        "heading",
+        nullable(coords.heading).map(bidi_protocol::emulation::GeolocationCoordinatesHeading::get),
+    )?;
+    let speed = finite_option(
+        "speed",
+        nullable(coords.speed).map(bidi_protocol::emulation::GeolocationCoordinatesSpeed::get),
+    )?;
     Ok(browser::GeolocationCoordinates {
         latitude,
         longitude,
@@ -551,37 +590,28 @@ fn validate_geolocation_coordinates(
 }
 
 // https://w3c.github.io/webdriver-bidi/#command-emulation-setGeolocationOverride
-pub(crate) async fn set_geolocation_override(state: &Arc<BidiState>, params: &Value) -> BidiResult {
-    let map = require_object(params, "params")?;
-    let has_coords = map.contains_key("coordinates");
-    let has_error = map.contains_key("error");
-    if has_coords == has_error {
-        return Err(BidiError::invalid_argument(
-            "exactly one of coordinates or error must be provided",
-        ));
-    }
-    let mut emulated = None;
-    if let Some(coords) = map.get("coordinates")
-        && !coords.is_null()
-    {
-        emulated = Some(browser::GeolocationEmulation::Position(Box::new(
-            validate_geolocation_coordinates(coords)?,
-        )));
-    }
-    if let Some(err_val) = map.get("error") {
-        let obj = require_object(err_val, "error")?;
-        let typ = obj
-            .get("type")
-            .and_then(Value::as_str)
-            .ok_or_else(|| BidiError::invalid_argument("error.type must be a string"))?;
-        if typ != "positionUnavailable" {
-            return Err(BidiError::invalid_argument(format!(
-                "invalid geolocation error type: {typ}"
-            )));
+pub(crate) async fn set_geolocation_override(
+    state: &Arc<BidiState>,
+    params: SetGeolocationOverrideParameters,
+) -> BidiResult<EmptyResult> {
+    let (emulated, contexts, user_contexts) = match params {
+        SetGeolocationOverrideParameters::Coordinates(params) => {
+            let emulated = match params.coordinates {
+                Nullable::Null => None,
+                Nullable::Value(coordinates) => Some(browser::GeolocationEmulation::Position(
+                    Box::new(geolocation_coordinates(coordinates)?),
+                )),
+            };
+            (emulated, params.contexts, params.user_contexts)
         }
-        emulated = Some(browser::GeolocationEmulation::PositionUnavailable);
-    }
-    let targets = resolve_configuration_targets(state, map).await?;
+        SetGeolocationOverrideParameters::Error(params) => (
+            Some(browser::GeolocationEmulation::PositionUnavailable),
+            params.contexts,
+            params.user_contexts,
+        ),
+    };
+    let targets =
+        resolve_configuration_targets(state, contexts.as_ref(), user_contexts.as_ref()).await?;
     store_configuration(
         state,
         targets,
@@ -591,40 +621,22 @@ pub(crate) async fn set_geolocation_override(state: &Arc<BidiState>, params: &Va
 }
 
 // https://w3c.github.io/permissions/#webdriver-bidi
-pub(crate) async fn set_permission(state: &Arc<BidiState>, params: &Value) -> BidiResult {
-    let map = require_object(params, "params")?;
-    let desc = map
-        .get("descriptor")
-        .ok_or_else(|| BidiError::invalid_argument("descriptor is required"))?;
-    let desc_obj = require_object(desc, "descriptor")?;
-    let name = desc_obj
-        .get("name")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| BidiError::invalid_argument("descriptor.name must be a non-empty string"))?;
-    let perm_state = map
-        .get("state")
-        .and_then(Value::as_str)
-        .ok_or_else(|| BidiError::invalid_argument("state must be a string"))?;
-    if !matches!(perm_state, "granted" | "denied" | "prompt") {
-        return Err(BidiError::invalid_argument(format!(
-            "invalid permission state: {perm_state}"
-        )));
+pub(crate) async fn set_permission(
+    state: &Arc<BidiState>,
+    params: SetPermissionParameters,
+) -> BidiResult<EmptyResult> {
+    if params.descriptor.name.is_empty() {
+        return Err(BidiError::invalid_argument(
+            "descriptor.name must be a non-empty string",
+        ));
     }
-    let _origin = map
-        .get("origin")
-        .and_then(Value::as_str)
-        .ok_or_else(|| BidiError::invalid_argument("origin must be a string"))?;
-    if let Some(uc_val) = map.get("userContext") {
-        let Some(raw) = uc_val.as_str() else {
-            return Err(BidiError::invalid_argument("userContext must be a string"));
-        };
-        let Some(uc) = UserContextId::parse(raw) else {
-            return Err(BidiError::no_such_user_context(raw));
+    if let Some(raw) = &params.user_context {
+        let Some(user_context) = UserContextId::parse(raw) else {
+            return Err(BidiError::no_such_user_context(raw.clone()));
         };
         let known = state.browser.user_contexts().unwrap_or_default();
-        if !known.contains(&uc) {
-            return Err(BidiError::no_such_user_context(raw));
+        if !known.contains(&user_context) {
+            return Err(BidiError::no_such_user_context(raw.clone()));
         }
     }
     let sid = state.session_id().await;
@@ -633,29 +645,28 @@ pub(crate) async fn set_permission(state: &Arc<BidiState>, params: &Value) -> Bi
         if let Some(session) = guard.open.get_mut(&sid) {
             session
                 .permissions
-                .insert(name.to_owned(), perm_state.to_owned());
+                .insert(params.descriptor.name, params.state.as_str().to_owned());
         }
     }
-    Ok(json!({}))
+    Ok(EmptyResult::default())
 }
 
 // https://w3c.github.io/webdriver-bidi/#command-emulation-setForcedColorsModeThemeOverride
 pub(crate) async fn set_forced_colors_mode_theme_override(
     state: &Arc<BidiState>,
-    params: &Value,
-) -> BidiResult {
-    let map = require_object(params, "params")?;
-    let theme = match map.get("theme") {
-        Some(Value::Null) => None,
-        Some(Value::String(s)) if s == "light" => Some(browser::ForcedColorsTheme::Light),
-        Some(Value::String(s)) if s == "dark" => Some(browser::ForcedColorsTheme::Dark),
-        _ => {
-            return Err(BidiError::invalid_argument(
-                "theme must be 'light', 'dark', or null",
-            ));
-        }
+    params: SetForcedColorsModeThemeOverrideParameters,
+) -> BidiResult<EmptyResult> {
+    let theme = match params.theme {
+        Nullable::Null => None,
+        Nullable::Value(ForcedColorsModeTheme::Light) => Some(browser::ForcedColorsTheme::Light),
+        Nullable::Value(ForcedColorsModeTheme::Dark) => Some(browser::ForcedColorsTheme::Dark),
     };
-    let targets = resolve_configuration_targets(state, map).await?;
+    let targets = resolve_configuration_targets(
+        state,
+        params.contexts.as_ref(),
+        params.user_contexts.as_ref(),
+    )
+    .await?;
     store_configuration(
         state,
         targets,
@@ -667,33 +678,36 @@ pub(crate) async fn set_forced_colors_mode_theme_override(
 // https://w3c.github.io/webdriver-bidi/#command-emulation-setScreenOrientationOverride
 pub(crate) async fn set_screen_orientation_override(
     state: &Arc<BidiState>,
-    params: &Value,
-) -> BidiResult {
-    let map = require_object(params, "params")?;
-    let Some(orient) = map.get("screenOrientation") else {
-        return Err(BidiError::invalid_argument("screenOrientation is required"));
+    params: SetScreenOrientationOverrideParameters,
+) -> BidiResult<EmptyResult> {
+    let orientation = match params.screen_orientation {
+        Nullable::Null => None,
+        Nullable::Value(orientation) => {
+            let natural_portrait = match orientation.natural {
+                ScreenOrientationNatural::Portrait => true,
+                ScreenOrientationNatural::Landscape => false,
+            };
+            let kind = match orientation.r#type {
+                ScreenOrientationType::PortraitPrimary => browser::OrientationType::PortraitPrimary,
+                ScreenOrientationType::PortraitSecondary => {
+                    browser::OrientationType::PortraitSecondary
+                }
+                ScreenOrientationType::LandscapePrimary => {
+                    browser::OrientationType::LandscapePrimary
+                }
+                ScreenOrientationType::LandscapeSecondary => {
+                    browser::OrientationType::LandscapeSecondary
+                }
+            };
+            Some(browser::ScreenOrientation::new(kind, natural_portrait))
+        }
     };
-    let mut orientation = None;
-    if !orient.is_null() {
-        let obj = require_object(orient, "screenOrientation")?;
-        let natural = obj
-            .get("natural")
-            .and_then(Value::as_str)
-            .ok_or_else(|| BidiError::invalid_argument("natural must be a string"))?;
-        let natural_portrait = match natural {
-            "portrait" => true,
-            "landscape" => false,
-            _ => return Err(BidiError::invalid_argument("invalid natural orientation")),
-        };
-        let typ = obj
-            .get("type")
-            .and_then(Value::as_str)
-            .ok_or_else(|| BidiError::invalid_argument("type must be a string"))?;
-        let kind = browser::OrientationType::parse(typ)
-            .ok_or_else(|| BidiError::invalid_argument("invalid orientation type"))?;
-        orientation = Some(browser::ScreenOrientation::new(kind, natural_portrait));
-    }
-    let targets = resolve_targets(state, map).await?;
+    let targets = resolve_targets(
+        state,
+        params.contexts.as_ref(),
+        params.user_contexts.as_ref(),
+    )
+    .await?;
     store_configuration(
         state,
         Some(targets),
@@ -702,75 +716,228 @@ pub(crate) async fn set_screen_orientation_override(
     .await
 }
 
-// https://w3c.github.io/webdriver-bidi/#cddl-type-js-uint
-fn js_uint(value: &Value) -> Option<u64> {
-    value
-        .as_u64()
-        .filter(|number| *number <= crate::session::MAX_SAFE_INT)
+// https://w3c.github.io/webdriver-bidi/#command-emulation-setMediaFeaturesOverride
+fn insert_integer(
+    features: &mut browser::MediaFeatures,
+    feature: MediaFeature,
+    value: Option<&Nullable<JsUint>>,
+) {
+    if let Some(Nullable::Value(value)) = value
+        && let Some(value) = feature.integer_value(value.get())
+    {
+        features.insert(feature, value);
+    }
 }
 
 // https://w3c.github.io/webdriver-bidi/#command-emulation-setMediaFeaturesOverride
-fn parse_media_feature(
+fn insert_keyword<T>(
+    features: &mut browser::MediaFeatures,
     feature: MediaFeature,
-    value: &Value,
-) -> Result<Option<MediaFeatureValue>, BidiError> {
-    if value.is_null() {
-        return Ok(None);
+    value: Option<Nullable<T>>,
+    keyword: fn(T) -> &'static str,
+) {
+    if let Some(Nullable::Value(value)) = value
+        && let Some(value) = feature.keyword_value(keyword(value))
+    {
+        features.insert(feature, value);
     }
-    let parsed = match value {
-        Value::String(keyword) => feature.keyword_value(keyword),
-        _ => js_uint(value).and_then(|number| feature.integer_value(number)),
-    };
-    parsed.map(Some).ok_or_else(|| {
-        BidiError::invalid_argument(format!(
-            "invalid value for media feature {}",
-            feature.as_str()
-        ))
-    })
 }
 
-// https://w3c.github.io/webdriver-bidi/#command-emulation-setTouchOverride
-fn parse_max_touch_points(map: &serde_json::Map<String, Value>) -> Result<Option<u32>, BidiError> {
-    match map.get("maxTouchPoints") {
-        Some(Value::Null) => Ok(None),
-        Some(value) => js_uint(value)
-            .filter(|number| *number >= 1)
-            .map(|number| u32::try_from(number).unwrap_or(u32::MAX))
-            .map(Some)
-            .ok_or_else(|| {
-                BidiError::invalid_argument("maxTouchPoints must be an integer of at least 1")
-            }),
-        None => Err(BidiError::invalid_argument("maxTouchPoints is required")),
+// https://w3c.github.io/webdriver-bidi/#command-emulation-setMediaFeaturesOverride
+#[expect(
+    clippy::too_many_lines,
+    reason = "one conversion per media feature field keeps the generated table auditable"
+)]
+fn browser_media_features(
+    features: bidi_protocol::emulation::MediaFeatures,
+) -> browser::MediaFeatures {
+    let mut converted = browser::MediaFeatures::new();
+    insert_keyword(
+        &mut converted,
+        MediaFeature::AnyHover,
+        features.any_hover,
+        bidi_protocol::emulation::MediaFeaturesAnyHover::as_str,
+    );
+    insert_keyword(
+        &mut converted,
+        MediaFeature::AnyPointer,
+        features.any_pointer,
+        bidi_protocol::emulation::MediaFeaturesAnyPointer::as_str,
+    );
+    insert_integer(&mut converted, MediaFeature::Color, features.color.as_ref());
+    insert_keyword(
+        &mut converted,
+        MediaFeature::ColorGamut,
+        features.color_gamut,
+        bidi_protocol::emulation::MediaFeaturesColorGamut::as_str,
+    );
+    insert_integer(
+        &mut converted,
+        MediaFeature::ColorIndex,
+        features.color_index.as_ref(),
+    );
+    insert_keyword(
+        &mut converted,
+        MediaFeature::DisplayMode,
+        features.display_mode,
+        bidi_protocol::emulation::MediaFeaturesDisplayMode::as_str,
+    );
+    insert_keyword(
+        &mut converted,
+        MediaFeature::DynamicRange,
+        features.dynamic_range,
+        bidi_protocol::emulation::MediaFeaturesDynamicRange::as_str,
+    );
+    insert_keyword(
+        &mut converted,
+        MediaFeature::EnvironmentBlending,
+        features.environment_blending,
+        bidi_protocol::emulation::MediaFeaturesEnvironmentBlending::as_str,
+    );
+    insert_keyword(
+        &mut converted,
+        MediaFeature::ForcedColors,
+        features.forced_colors,
+        bidi_protocol::emulation::MediaFeaturesForcedColors::as_str,
+    );
+    if let Some(Nullable::Value(grid)) = features.grid {
+        let value = match grid {
+            bidi_protocol::emulation::MediaFeaturesGrid::V0 => 0,
+            bidi_protocol::emulation::MediaFeaturesGrid::V1 => 1,
+        };
+        if let Some(value) = MediaFeature::Grid.integer_value(value) {
+            converted.insert(MediaFeature::Grid, value);
+        }
     }
+    insert_integer(
+        &mut converted,
+        MediaFeature::HorizontalViewportSegments,
+        features.horizontal_viewport_segments.as_ref(),
+    );
+    insert_keyword(
+        &mut converted,
+        MediaFeature::Hover,
+        features.hover,
+        bidi_protocol::emulation::MediaFeaturesHover::as_str,
+    );
+    insert_keyword(
+        &mut converted,
+        MediaFeature::InvertedColors,
+        features.inverted_colors,
+        bidi_protocol::emulation::MediaFeaturesInvertedColors::as_str,
+    );
+    insert_integer(
+        &mut converted,
+        MediaFeature::Monochrome,
+        features.monochrome.as_ref(),
+    );
+    insert_keyword(
+        &mut converted,
+        MediaFeature::NavControls,
+        features.nav_controls,
+        bidi_protocol::emulation::MediaFeaturesNavControls::as_str,
+    );
+    insert_keyword(
+        &mut converted,
+        MediaFeature::OverflowBlock,
+        features.overflow_block,
+        bidi_protocol::emulation::MediaFeaturesOverflowBlock::as_str,
+    );
+    insert_keyword(
+        &mut converted,
+        MediaFeature::OverflowInline,
+        features.overflow_inline,
+        bidi_protocol::emulation::MediaFeaturesOverflowInline::as_str,
+    );
+    insert_keyword(
+        &mut converted,
+        MediaFeature::Pointer,
+        features.pointer,
+        bidi_protocol::emulation::MediaFeaturesPointer::as_str,
+    );
+    insert_keyword(
+        &mut converted,
+        MediaFeature::PrefersColorScheme,
+        features.prefers_color_scheme,
+        bidi_protocol::emulation::MediaFeaturesPrefersColorScheme::as_str,
+    );
+    insert_keyword(
+        &mut converted,
+        MediaFeature::PrefersContrast,
+        features.prefers_contrast,
+        bidi_protocol::emulation::MediaFeaturesPrefersContrast::as_str,
+    );
+    insert_keyword(
+        &mut converted,
+        MediaFeature::PrefersReducedData,
+        features.prefers_reduced_data,
+        bidi_protocol::emulation::MediaFeaturesPrefersReducedData::as_str,
+    );
+    insert_keyword(
+        &mut converted,
+        MediaFeature::PrefersReducedMotion,
+        features.prefers_reduced_motion,
+        bidi_protocol::emulation::MediaFeaturesPrefersReducedMotion::as_str,
+    );
+    insert_keyword(
+        &mut converted,
+        MediaFeature::PrefersReducedTransparency,
+        features.prefers_reduced_transparency,
+        bidi_protocol::emulation::MediaFeaturesPrefersReducedTransparency::as_str,
+    );
+    insert_keyword(
+        &mut converted,
+        MediaFeature::Scan,
+        features.scan,
+        bidi_protocol::emulation::MediaFeaturesScan::as_str,
+    );
+    insert_keyword(
+        &mut converted,
+        MediaFeature::Scripting,
+        features.scripting,
+        bidi_protocol::emulation::MediaFeaturesScripting::as_str,
+    );
+    insert_keyword(
+        &mut converted,
+        MediaFeature::Update,
+        features.update,
+        bidi_protocol::emulation::MediaFeaturesUpdate::as_str,
+    );
+    insert_integer(
+        &mut converted,
+        MediaFeature::VerticalViewportSegments,
+        features.vertical_viewport_segments.as_ref(),
+    );
+    insert_keyword(
+        &mut converted,
+        MediaFeature::VideoColorGamut,
+        features.video_color_gamut,
+        bidi_protocol::emulation::MediaFeaturesVideoColorGamut::as_str,
+    );
+    insert_keyword(
+        &mut converted,
+        MediaFeature::VideoDynamicRange,
+        features.video_dynamic_range,
+        bidi_protocol::emulation::MediaFeaturesVideoDynamicRange::as_str,
+    );
+    converted
 }
 
 // https://w3c.github.io/webdriver-bidi/#command-emulation-setMediaFeaturesOverride
 pub(crate) async fn set_media_features_override(
     state: &Arc<BidiState>,
-    params: &Value,
-) -> BidiResult {
-    let map = require_object(params, "params")?;
-    let features = match map.get("features") {
-        Some(Value::Null) => None,
-        Some(Value::Object(entries)) => {
-            let mut features = browser::MediaFeatures::new();
-            for (name, value) in entries {
-                let feature = MediaFeature::parse(name).ok_or_else(|| {
-                    BidiError::invalid_argument(format!("unknown media feature: {name}"))
-                })?;
-                if let Some(value) = parse_media_feature(feature, value)? {
-                    features.insert(feature, value);
-                }
-            }
-            Some(features)
-        }
-        _ => {
-            return Err(BidiError::invalid_argument(
-                "features must be an object or null",
-            ));
-        }
+    params: SetMediaFeaturesOverrideParameters,
+) -> BidiResult<EmptyResult> {
+    let features = match params.features {
+        Nullable::Null => None,
+        Nullable::Value(features) => Some(browser_media_features(features)),
     };
-    let targets = resolve_configuration_targets(state, map).await?;
+    let targets = resolve_configuration_targets(
+        state,
+        params.contexts.as_ref(),
+        params.user_contexts.as_ref(),
+    )
+    .await?;
     store_configuration(
         state,
         targets,
@@ -780,10 +947,22 @@ pub(crate) async fn set_media_features_override(
 }
 
 // https://w3c.github.io/webdriver-bidi/#command-emulation-setTouchOverride
-pub(crate) async fn set_touch_override(state: &Arc<BidiState>, params: &Value) -> BidiResult {
-    let map = require_object(params, "params")?;
-    let max_touch_points = parse_max_touch_points(map)?;
-    let targets = resolve_configuration_targets(state, map).await?;
+pub(crate) async fn set_touch_override(
+    state: &Arc<BidiState>,
+    params: SetTouchOverrideParameters,
+) -> BidiResult<EmptyResult> {
+    let max_touch_points = match params.max_touch_points {
+        Nullable::Null => None,
+        Nullable::Value(max_touch_points) => {
+            Some(u32::try_from(max_touch_points.get()).unwrap_or(u32::MAX))
+        }
+    };
+    let targets = resolve_configuration_targets(
+        state,
+        params.contexts.as_ref(),
+        params.user_contexts.as_ref(),
+    )
+    .await?;
     store_configuration(
         state,
         targets,
@@ -799,9 +978,9 @@ mod tests {
     use std::pin::Pin;
 
     use browser::{
-        AgentOptions, Browser, BrowserConfig, BrowserOptions, IdentitySpec, MediaKeyword,
-        NativeOptions, Profile, ProfilePersistence, RendererCallPolicy, RendererCarrier,
-        RendererLink, TransportConfig, UserContextOptions,
+        AgentOptions, Browser, BrowserConfig, BrowserOptions, IdentitySpec, MediaFeatureValue,
+        MediaKeyword, NativeOptions, Profile, ProfilePersistence, RendererCallPolicy,
+        RendererCarrier, RendererLink, TransportConfig, UserContextOptions,
     };
     use tokio::sync::watch;
 
@@ -917,83 +1096,74 @@ mod tests {
 
         let error = emulated_identity(handle, &user_context, &user_agent)
             .expect_err("removed user context");
-        assert_eq!(error.code, "no such user context");
+        assert_eq!(error.code.as_str(), "no such user context");
         browser.close().await.expect("close");
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-emulation-setGeolocationOverride
+    #[test]
+    fn geolocation_altitude_accuracy_requires_altitude() {
+        let coordinates =
+            |altitude: Option<Nullable<f64>>| bidi_protocol::emulation::GeolocationCoordinates {
+                latitude: bidi_protocol::emulation::GeolocationCoordinatesLatitude::new(1.0)
+                    .expect("latitude"),
+                longitude: bidi_protocol::emulation::GeolocationCoordinatesLongitude::new(2.0)
+                    .expect("longitude"),
+                accuracy: None,
+                altitude,
+                altitude_accuracy: Some(Nullable::Value(
+                    bidi_protocol::emulation::GeolocationCoordinatesAltitudeAccuracy::new(2.0)
+                        .expect("accuracy"),
+                )),
+                heading: Some(Nullable::Value(
+                    bidi_protocol::emulation::GeolocationCoordinatesHeading::new(10.0)
+                        .expect("heading"),
+                )),
+                speed: None,
+            };
+        let error = geolocation_coordinates(coordinates(None))
+            .expect_err("altitudeAccuracy without altitude");
+        assert_eq!(error.message, "altitudeAccuracy requires altitude");
+        let converted = geolocation_coordinates(coordinates(Some(Nullable::Value(3.0))))
+            .expect("altitudeAccuracy with altitude");
+        assert_eq!(
+            converted.accuracy,
+            browser::FiniteF64::new(1.0).expect("one")
+        );
+        assert_eq!(
+            converted.altitude_accuracy,
+            Some(browser::FiniteF64::new(2.0).expect("two"))
+        );
+        assert_eq!(
+            converted.heading,
+            Some(browser::FiniteF64::new(10.0).expect("heading"))
+        );
     }
 
     // https://w3c.github.io/webdriver-bidi/#command-emulation-setMediaFeaturesOverride
     #[test]
-    fn media_features_are_parsed_into_the_typed_table() {
-        assert_eq!(
-            parse_media_feature(MediaFeature::Color, &json!(8)).expect("integer"),
-            Some(MediaFeatureValue::Integer(8))
-        );
-        assert_eq!(
-            parse_media_feature(MediaFeature::Color, &json!(null)).expect("null"),
-            None
-        );
-        assert!(parse_media_feature(MediaFeature::Color, &json!("dark")).is_err());
-        assert_eq!(
-            parse_media_feature(MediaFeature::Hover, &json!("hover")).expect("keyword"),
-            Some(MediaFeatureValue::Keyword(MediaKeyword::Hover))
-        );
-        assert!(parse_media_feature(MediaFeature::Hover, &json!(1)).is_err());
-        assert!(parse_media_feature(MediaFeature::Grid, &json!(2)).is_err());
-    }
-
-    // https://w3c.github.io/webdriver-bidi/#command-emulation-setNetworkConditions
-    #[test]
-    fn network_conditions_only_accept_the_offline_type() {
-        let map = |value: Option<Value>| {
-            let mut map = serde_json::Map::new();
-            if let Some(value) = value {
-                map.insert("networkConditions".to_owned(), value);
-            }
-            map
+    fn media_features_are_converted_into_the_typed_table() {
+        let features = bidi_protocol::emulation::MediaFeatures {
+            color: Some(Nullable::Value(JsUint::new(8).expect("eight"))),
+            grid: Some(Nullable::Value(
+                bidi_protocol::emulation::MediaFeaturesGrid::V1,
+            )),
+            hover: Some(Nullable::Value(
+                bidi_protocol::emulation::MediaFeaturesHover::Hover,
+            )),
+            prefers_color_scheme: Some(Nullable::Null),
+            ..Default::default()
         };
         assert_eq!(
-            parse_network_conditions(&map(Some(json!({ "type": "offline" })))).expect("offline"),
-            Some(true)
+            browser_media_features(features),
+            browser::MediaFeatures::from([
+                (MediaFeature::Color, MediaFeatureValue::Integer(8)),
+                (MediaFeature::Grid, MediaFeatureValue::Integer(1)),
+                (
+                    MediaFeature::Hover,
+                    MediaFeatureValue::Keyword(MediaKeyword::Hover)
+                ),
+            ])
         );
-        assert_eq!(
-            parse_network_conditions(&map(Some(Value::Null))).expect("clear"),
-            None
-        );
-        assert!(
-            parse_network_conditions(&map(None)).is_err(),
-            "networkConditions is required"
-        );
-        assert!(
-            parse_network_conditions(&map(Some(json!({ "type": "slow" })))).is_err(),
-            "only the offline type is defined"
-        );
-        assert!(parse_network_conditions(&map(Some(json!({})))).is_err());
-    }
-
-    // https://w3c.github.io/webdriver-bidi/#command-emulation-setTouchOverride
-    #[test]
-    fn max_touch_points_are_validated_and_clamped_to_u32() {
-        let map = |value: Value| serde_json::Map::from_iter([("maxTouchPoints".to_owned(), value)]);
-        assert_eq!(
-            parse_max_touch_points(&map(json!(null))).expect("null"),
-            None
-        );
-        assert!(parse_max_touch_points(&map(json!(0))).is_err());
-        assert_eq!(
-            parse_max_touch_points(&map(json!(5))).expect("five"),
-            Some(5)
-        );
-        assert_eq!(
-            parse_max_touch_points(&map(json!(u64::from(u32::MAX) + 1))).expect("clamp"),
-            Some(u32::MAX)
-        );
-        assert_eq!(
-            parse_max_touch_points(&map(json!(crate::session::MAX_SAFE_INT))).expect("safe max"),
-            Some(u32::MAX)
-        );
-        assert!(parse_max_touch_points(&map(json!(-1))).is_err());
-        assert!(parse_max_touch_points(&map(json!(1.5))).is_err());
-        assert!(parse_max_touch_points(&map(json!(crate::session::MAX_SAFE_INT + 1))).is_err());
-        assert!(parse_max_touch_points(&serde_json::Map::new()).is_err());
     }
 }

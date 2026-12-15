@@ -1,17 +1,46 @@
 // https://w3c.github.io/webdriver-bidi/#module-script
 
+use crate::bidi::protocol::encode;
 use std::sync::Arc;
 use std::time::Duration;
 
+use bidi_protocol::script::{
+    AddPreloadScriptParameters, AddPreloadScriptResult, CallFunctionParameters, ChannelValue,
+    DisownParameters, EvaluateParameters, EvaluationResult, GetRealmsParameters, GetRealmsResult,
+    PreloadScript, RemovePreloadScriptParameters, ResultOwnership, SerializationOptions,
+    SerializationOptionsIncludeShadowTree, Target,
+};
+use bidi_protocol::{EmptyResult, Nullable};
 use browser::{FrameId, RemoteValue, ScriptInstallTiming, TabHandle, TabId, UserContextId};
 use serde_json::{Value, json};
 
-use crate::bidi::browsing_context::resolve_context;
-use crate::bidi::protocol::{
-    BidiError, BidiResult, optional_bool, optional_str, require_object, require_str, runtime_js,
-};
+use crate::bidi::browsing_context::{resolve_context, resolve_user_contexts};
+use crate::bidi::protocol::{BidiError, BidiResult, runtime_js};
 use crate::bidi::{BIDI_CHANNEL_BINDING, BidiState, realm};
 use crate::session::{PreloadScriptEntry, format_context_id, random_id};
+
+// https://w3c.github.io/webdriver-bidi/#module-script
+pub(crate) async fn dispatch(
+    state: &Arc<BidiState>,
+    command: bidi_protocol::script::Command,
+) -> BidiResult<Value> {
+    match command {
+        bidi_protocol::script::Command::Evaluate(params) => encode(evaluate(state, params).await),
+        bidi_protocol::script::Command::CallFunction(params) => {
+            encode(call_function(state, params).await)
+        }
+        bidi_protocol::script::Command::AddPreloadScript(params) => {
+            encode(add_preload_script(state, params).await)
+        }
+        bidi_protocol::script::Command::RemovePreloadScript(params) => {
+            encode(remove_preload_script(state, params).await)
+        }
+        bidi_protocol::script::Command::Disown(params) => encode(disown(state, params).await),
+        bidi_protocol::script::Command::GetRealms(params) => {
+            encode(get_realms(state, params).await)
+        }
+    }
+}
 
 struct ResolvedTarget {
     tab: Option<TabHandle>,
@@ -60,34 +89,14 @@ impl ResolvedTarget {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum Target<'a> {
-    Context {
-        context: &'a str,
-        sandbox: Option<&'a str>,
-    },
-    Realm(&'a str),
-}
-
-// https://w3c.github.io/webdriver-bidi/#type-script-Target
-fn parse_target(target: &Value) -> Result<Target<'_>, BidiError> {
-    let obj = require_object(target, "target")?;
-    if obj.contains_key("context") {
-        return Ok(Target::Context {
-            context: require_str(obj, "context")?,
-            sandbox: optional_str(obj, "sandbox")?.filter(|name| !name.is_empty()),
-        });
-    }
-    Ok(Target::Realm(require_str(obj, "realm")?))
-}
-
 // https://w3c.github.io/webdriver-bidi/#get-a-realm-from-a-target
 async fn resolve_target(
     state: &Arc<BidiState>,
-    target: &Value,
+    target: &Target,
 ) -> Result<ResolvedTarget, BidiError> {
-    match parse_target(target)? {
-        Target::Realm(realm) => {
+    match target {
+        Target::RealmTarget(target) => {
+            let realm = target.realm.0.as_str();
             let found = state.realms.lock().await.resolve(realm);
             let Some(found) = found else {
                 return Err(BidiError::no_such_frame(format!("unknown realm: {realm}")));
@@ -122,7 +131,9 @@ async fn resolve_target(
                 }),
             }
         }
-        Target::Context { context, sandbox } => {
+        Target::ContextTarget(target) => {
+            let context = target.context.0.as_str();
+            let sandbox = target.sandbox.as_deref().filter(|name| !name.is_empty());
             let (tab, frame) = resolve_context(state, context).await?;
             // https://w3c.github.io/webdriver-bidi/#get-or-create-a-sandbox-realm
             let (realm, created) = {
@@ -147,72 +158,60 @@ async fn resolve_target(
     }
 }
 
-fn validate_ownership(map: &serde_json::Map<String, Value>) -> Result<&'static str, BidiError> {
-    match optional_str(map, "resultOwnership")? {
-        None | Some("none") => Ok("none"),
-        Some("root") => Ok("root"),
-        Some(other) => Err(BidiError::invalid_argument(format!(
-            "invalid resultOwnership: {other}"
-        ))),
+// https://w3c.github.io/webdriver-bidi/#type-script-ResultOwnership
+fn ownership(ownership: Option<ResultOwnership>) -> &'static str {
+    ownership.unwrap_or(ResultOwnership::None).as_str()
+}
+
+// https://w3c.github.io/webdriver-bidi/#type-script-SerializationOptions
+pub(crate) struct SerializationDefaults {
+    pub(crate) max_object_depth: Value,
+    pub(crate) max_dom_depth: Value,
+    pub(crate) include_shadow_tree: &'static str,
+}
+
+// https://w3c.github.io/webdriver-bidi/#type-script-SerializationOptions
+pub(crate) fn serialization_options(
+    options: Option<&SerializationOptions>,
+) -> SerializationDefaults {
+    let depth = |depth: Option<&Nullable<bidi_protocol::JsUint>>, default: Value| match depth {
+        None => default,
+        Some(Nullable::Null) => Value::Null,
+        Some(Nullable::Value(depth)) => json!(depth.get()),
+    };
+    SerializationDefaults {
+        max_object_depth: depth(
+            options.and_then(|options| options.max_object_depth.as_ref()),
+            Value::Null,
+        ),
+        max_dom_depth: depth(
+            options.and_then(|options| options.max_dom_depth.as_ref()),
+            json!(0),
+        ),
+        include_shadow_tree: options
+            .and_then(|options| options.include_shadow_tree)
+            .unwrap_or(SerializationOptionsIncludeShadowTree::None)
+            .as_str(),
     }
 }
 
-pub(crate) fn validate_serialization_options(
-    map: &serde_json::Map<String, Value>,
-) -> Result<(Value, Value, &'static str), BidiError> {
-    let Some(val) = map.get("serializationOptions") else {
-        return Ok((Value::Null, json!(0), "none"));
-    };
-    let obj = require_object(val, "serializationOptions")?;
-    let max_obj = match obj.get("maxObjectDepth") {
-        None | Some(Value::Null) => Value::Null,
-        Some(v) => {
-            if v.as_u64().is_none_or(|n| n > crate::session::MAX_SAFE_INT) {
-                return Err(BidiError::invalid_argument(
-                    "maxObjectDepth must be a non-negative integer or null",
-                ));
-            }
-            v.clone()
-        }
-    };
-    let max_dom = match obj.get("maxDomDepth") {
-        None => json!(0),
-        Some(Value::Null) => Value::Null,
-        Some(v) => {
-            if v.as_u64().is_none_or(|n| n > crate::session::MAX_SAFE_INT) {
-                return Err(BidiError::invalid_argument(
-                    "maxDomDepth must be a non-negative integer or null",
-                ));
-            }
-            v.clone()
-        }
-    };
-    let include_shadow = match optional_str(obj, "includeShadowTree")? {
-        None | Some("none") => "none",
-        Some("open") => "open",
-        Some("all") => "all",
-        Some(other) => {
-            return Err(BidiError::invalid_argument(format!(
-                "invalid includeShadowTree: {other}"
-            )));
-        }
-    };
-    Ok((max_obj, max_dom, include_shadow))
+fn local_values_json<T: serde::Serialize>(values: &T) -> Result<Value, BidiError> {
+    serde_json::to_value(values).map_err(|error| BidiError::unknown_error(error.to_string()))
 }
 
 // https://w3c.github.io/webdriver-bidi/#command-script-evaluate
-pub(crate) async fn evaluate(state: &Arc<BidiState>, params: &Value) -> BidiResult {
-    let map = require_object(params, "params")?;
-    let expression = require_str(map, "expression")?;
-    let target = map
-        .get("target")
-        .ok_or_else(|| BidiError::invalid_argument("target is required"))?;
-    let await_promise = optional_bool(map, "awaitPromise")?
-        .ok_or_else(|| BidiError::invalid_argument("awaitPromise is required"))?;
-    let ownership = validate_ownership(map)?;
-    let (max_obj_depth, max_dom_depth, include_shadow) = validate_serialization_options(map)?;
-    let user_activation = optional_bool(map, "userActivation")?.unwrap_or(false);
-    let resolved = resolve_target(state, target).await?;
+pub(crate) async fn evaluate(
+    state: &Arc<BidiState>,
+    params: EvaluateParameters,
+) -> BidiResult<EvaluationResult> {
+    let ownership = ownership(params.result_ownership);
+    let SerializationDefaults {
+        max_object_depth,
+        max_dom_depth,
+        include_shadow_tree,
+    } = serialization_options(params.serialization_options.as_ref());
+    let user_activation = params.user_activation.unwrap_or(false);
+    let resolved = resolve_target(state, &params.target).await?;
     // https://w3c.github.io/webdriver-bidi/#command-script-evaluate — the Bidi channel binding is a document channel; a worker uses the bridge host directly.
     if let Some(tab) = &resolved.tab {
         let _ = tab
@@ -278,29 +277,33 @@ pub(crate) async fn evaluate(state: &Arc<BidiState>, params: &Value) -> BidiResu
         json!(resolved.context()),
         json!(resolved.realm()),
         json!(ownership),
-        max_obj_depth,
+        max_object_depth,
         max_dom_depth,
-        json!(include_shadow),
-        json!(await_promise),
-        json!(expression)
+        json!(include_shadow_tree),
+        json!(params.await_promise),
+        json!(params.expression)
     );
     execute_and_collect(state, &resolved, &run_script, slot_id).await
 }
 
 // https://w3c.github.io/webdriver-bidi/#command-script-callFunction
-pub(crate) async fn call_function(state: &Arc<BidiState>, params: &Value) -> BidiResult {
-    let map = require_object(params, "params")?;
-    let fn_decl = require_str(map, "functionDeclaration")?;
-    let target = map
-        .get("target")
-        .ok_or_else(|| BidiError::invalid_argument("target is required"))?;
-    let await_promise = optional_bool(map, "awaitPromise")?
-        .ok_or_else(|| BidiError::invalid_argument("awaitPromise is required"))?;
-    let ownership = validate_ownership(map)?;
-    let (max_obj_depth, max_dom_depth, include_shadow) = validate_serialization_options(map)?;
-    let user_activation = optional_bool(map, "userActivation")?.unwrap_or(false);
-    let (arguments, this_arg) = parse_call_arguments(map)?;
-    let resolved = resolve_target(state, target).await?;
+pub(crate) async fn call_function(
+    state: &Arc<BidiState>,
+    params: CallFunctionParameters,
+) -> BidiResult<EvaluationResult> {
+    let ownership = ownership(params.result_ownership);
+    let SerializationDefaults {
+        max_object_depth,
+        max_dom_depth,
+        include_shadow_tree,
+    } = serialization_options(params.serialization_options.as_ref());
+    let user_activation = params.user_activation.unwrap_or(false);
+    let arguments = local_values_json(&params.arguments.unwrap_or_default())?;
+    let this_arg = match &params.this {
+        Some(this) => local_values_json(this)?,
+        None => Value::Null,
+    };
+    let resolved = resolve_target(state, &params.target).await?;
     // https://w3c.github.io/webdriver-bidi/#command-script-evaluate — the Bidi channel binding is a document channel; a worker uses the bridge host directly.
     if let Some(tab) = &resolved.tab {
         let _ = tab
@@ -315,7 +318,7 @@ pub(crate) async fn call_function(state: &Arc<BidiState>, params: &Value) -> Bid
         let mut guard = state.sessions.lock().await;
         guard.next_call_slot()
     };
-    let wrapped_fn = format!("({fn_decl})");
+    let wrapped_fn = format!("({})", params.function_declaration);
     let runtime = runtime_js();
     let run_script = format!(
         "(() => {{ {runtime}\n\
@@ -379,10 +382,10 @@ pub(crate) async fn call_function(state: &Arc<BidiState>, params: &Value) -> Bid
         json!(resolved.context()),
         json!(resolved.realm()),
         json!(ownership),
-        max_obj_depth,
+        max_object_depth,
         max_dom_depth,
-        json!(include_shadow),
-        json!(await_promise),
+        json!(include_shadow_tree),
+        json!(params.await_promise),
         arguments,
         this_arg,
         json!(wrapped_fn)
@@ -462,7 +465,7 @@ async fn execute_and_collect(
     target: &ResolvedTarget,
     script: &str,
     slot_id: u64,
-) -> BidiResult {
+) -> BidiResult<EvaluationResult> {
     let sandbox = target.sandbox.clone();
     let realm = &target.realm;
     let source = evaluation_source(sandbox.as_deref(), script);
@@ -540,176 +543,45 @@ async fn execute_and_collect(
             .unwrap_or(err_str);
         return Err(BidiError::invalid_argument(msg));
     }
-    Ok(parsed)
+    serde_json::from_value(parsed).map_err(|error| {
+        BidiError::unknown_error(format!(
+            "the script result is not an EvaluationResult: {error}"
+        ))
+    })
 }
 
-fn validate_preload_arguments(map: &serde_json::Map<String, Value>) -> Result<(), BidiError> {
-    let Some(args_val) = map.get("arguments") else {
-        return Ok(());
-    };
-    let Some(args) = args_val.as_array() else {
-        return Err(BidiError::invalid_argument("arguments must be an array"));
-    };
-    for item in args {
-        let arg_obj = require_object(item, "preload argument")?;
-        let typ = require_str(arg_obj, "type")?;
-        if typ != "channel" {
+// https://w3c.github.io/webdriver-bidi/#command-script-addPreloadScript
+async fn preload_contexts(
+    state: &Arc<BidiState>,
+    contexts: &bidi_protocol::NonEmpty<bidi_protocol::browsing_context::BrowsingContext>,
+) -> Result<Vec<TabId>, BidiError> {
+    let mut list = Vec::with_capacity(contexts.as_slice().len());
+    for context in contexts.as_slice() {
+        let (tab, frame) = resolve_context(state, &context.0).await?;
+        if frame != FrameId::MAIN {
             return Err(BidiError::invalid_argument(
-                "preload script arguments must be channel values",
+                "preload script context must be top-level",
             ));
         }
-        validate_channel_value(arg_obj)?;
-    }
-    Ok(())
-}
-
-// https://w3c.github.io/webdriver-bidi/#command-script-callFunction
-fn parse_call_arguments(map: &serde_json::Map<String, Value>) -> Result<(Value, Value), BidiError> {
-    let arguments = match map.get("arguments") {
-        None => Value::Array(Vec::new()),
-        Some(Value::Array(arr)) => {
-            for arg in arr {
-                validate_local_value_channels(arg)?;
-            }
-            Value::Array(arr.clone())
+        if !list.contains(&tab.id()) {
+            list.push(tab.id());
         }
-        Some(_) => return Err(BidiError::invalid_argument("arguments must be an array")),
-    };
-    let this_arg = map.get("this").cloned().unwrap_or(Value::Null);
-    validate_local_value_channels(&this_arg)?;
-    Ok((arguments, this_arg))
-}
-
-// https://w3c.github.io/webdriver-bidi/#type-script-ChannelValue
-fn validate_channel_value(channel: &serde_json::Map<String, Value>) -> Result<(), BidiError> {
-    let val = channel
-        .get("value")
-        .ok_or_else(|| BidiError::invalid_argument("channel value is required"))?;
-    let val_obj = require_object(val, "channel.value")?;
-    let _channel = require_str(val_obj, "channel")?;
-    let _ = validate_serialization_options(val_obj)?;
-    if let Some(own) = optional_str(val_obj, "ownership")?
-        && !matches!(own, "none" | "root")
-    {
-        return Err(BidiError::invalid_argument(format!(
-            "invalid ownership: {own}"
-        )));
     }
-    Ok(())
-}
-
-// https://w3c.github.io/webdriver-bidi/#type-script-LocalValue
-fn validate_local_value_channels(local: &Value) -> Result<(), BidiError> {
-    let Some(obj) = local.as_object() else {
-        return Ok(());
-    };
-    match obj.get("type").and_then(Value::as_str) {
-        Some("channel") => validate_channel_value(obj),
-        Some("array" | "set") => {
-            for item in obj
-                .get("value")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-            {
-                validate_local_value_channels(item)?;
-            }
-            Ok(())
-        }
-        Some("map" | "object") => {
-            for pair in obj
-                .get("value")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-            {
-                for part in pair.as_array().into_iter().flatten() {
-                    validate_local_value_channels(part)?;
-                }
-            }
-            Ok(())
-        }
-        _ => Ok(()),
-    }
-}
-
-async fn parse_preload_contexts(
-    state: &Arc<BidiState>,
-    map: &serde_json::Map<String, Value>,
-) -> Result<Option<Vec<TabId>>, BidiError> {
-    match map.get("contexts") {
-        None => Ok(None),
-        Some(Value::Array(arr)) if !arr.is_empty() => {
-            let mut list = Vec::with_capacity(arr.len());
-            for item in arr {
-                let Some(raw) = item.as_str() else {
-                    return Err(BidiError::invalid_argument("context must be a string"));
-                };
-                let (tab, frame) = resolve_context(state, raw).await?;
-                if frame != FrameId::MAIN {
-                    return Err(BidiError::invalid_argument(
-                        "preload script context must be top-level",
-                    ));
-                }
-                if !list.contains(&tab.id()) {
-                    list.push(tab.id());
-                }
-            }
-            Ok(Some(list))
-        }
-        Some(_) => Err(BidiError::invalid_argument(
-            "contexts must be a non-empty array",
-        )),
-    }
-}
-
-fn parse_preload_user_contexts(
-    state: &Arc<BidiState>,
-    map: &serde_json::Map<String, Value>,
-) -> Result<Option<Vec<UserContextId>>, BidiError> {
-    match map.get("userContexts") {
-        None => Ok(None),
-        Some(Value::Array(arr)) if !arr.is_empty() => {
-            let known = state.browser.user_contexts().unwrap_or_default();
-            let mut list = Vec::with_capacity(arr.len());
-            for item in arr {
-                let Some(raw) = item.as_str() else {
-                    return Err(BidiError::invalid_argument("userContext must be a string"));
-                };
-                let Some(uc) = UserContextId::parse(raw) else {
-                    return Err(BidiError::no_such_user_context(raw));
-                };
-                if !known.contains(&uc) {
-                    return Err(BidiError::no_such_user_context(raw));
-                }
-                if !list.contains(&uc) {
-                    list.push(uc);
-                }
-            }
-            Ok(Some(list))
-        }
-        Some(_) => Err(BidiError::invalid_argument(
-            "userContexts must be a non-empty array",
-        )),
-    }
+    Ok(list)
 }
 
 // https://w3c.github.io/webdriver-bidi/#run-webdriver-bidi-preload-scripts
 fn preload_script_source(
     fn_decl: &str,
-    arguments: &[Value],
+    arguments: &[ChannelValue],
     sandbox: Option<&str>,
-) -> browser::ScriptSource {
-    let arguments: Vec<Value> = arguments
-        .iter()
-        .map(|arg| {
-            let mut arg = arg.clone();
-            if let Some(value) = arg.get_mut("value").and_then(Value::as_object_mut) {
-                value.insert(PRELOAD_SANDBOX_KEY.to_owned(), json!(sandbox));
-            }
-            arg
-        })
-        .collect();
+) -> Result<browser::ScriptSource, BidiError> {
+    let mut arguments = local_values_json(&arguments)?;
+    for argument in arguments.as_array_mut().into_iter().flatten() {
+        if let Some(value) = argument.get_mut("value").and_then(Value::as_object_mut) {
+            value.insert(PRELOAD_SANDBOX_KEY.to_owned(), json!(sandbox));
+        }
+    }
     let runtime = runtime_js();
     let script = format!(
         "(() => {{ {runtime}\n\
@@ -723,21 +595,21 @@ fn preload_script_source(
          }}\n\
          return undefined;\n\
          }})()",
-        Value::Array(arguments),
+        arguments,
         json!(format!("({fn_decl}\n)")),
     );
-    match sandbox {
+    Ok(match sandbox {
         Some(world) => browser::ScriptSource::Isolated {
             world: world.to_owned(),
             source: script,
         },
         None => browser::ScriptSource::Browser(script),
-    }
+    })
 }
 
 // https://w3c.github.io/webdriver-bidi/#command-script-addPreloadScript — an empty sandbox names the default realm, as in `resolve_target`.
-fn preload_sandbox(map: &serde_json::Map<String, Value>) -> Result<Option<&str>, BidiError> {
-    Ok(optional_str(map, "sandbox")?.filter(|sandbox| !sandbox.is_empty()))
+fn preload_sandbox(sandbox: Option<&str>) -> Option<&str> {
+    sandbox.filter(|sandbox| !sandbox.is_empty())
 }
 
 pub(crate) const PRELOAD_SANDBOX_KEY: &str = "__tbPreloadSandbox";
@@ -778,26 +650,36 @@ fn global_preload_scripts(
 }
 
 // https://w3c.github.io/webdriver-bidi/#command-script-addPreloadScript
-pub(crate) async fn add_preload_script(state: &Arc<BidiState>, params: &Value) -> BidiResult {
-    let map = require_object(params, "params")?;
-    let fn_decl = require_str(map, "functionDeclaration")?;
-    let sandbox = preload_sandbox(map)?;
-    validate_preload_arguments(map)?;
-    if map.contains_key("contexts") && map.contains_key("userContexts") {
+pub(crate) async fn add_preload_script(
+    state: &Arc<BidiState>,
+    params: AddPreloadScriptParameters,
+) -> BidiResult<AddPreloadScriptResult> {
+    let sandbox = preload_sandbox(params.sandbox.as_deref());
+    if params.contexts.is_some() && params.user_contexts.is_some() {
         return Err(BidiError::invalid_argument(
             "cannot specify both contexts and userContexts",
         ));
     }
-    let contexts = parse_preload_contexts(state, map).await?;
-    let user_contexts = parse_preload_user_contexts(state, map)?;
-    let arguments = map
-        .get("arguments")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+    let contexts = match &params.contexts {
+        Some(contexts) => Some(preload_contexts(state, contexts).await?),
+        None => None,
+    };
+    let user_contexts = match &params.user_contexts {
+        Some(user_contexts) => {
+            let mut list: Vec<UserContextId> = Vec::new();
+            for user_context in resolve_user_contexts(state, user_contexts)? {
+                if !list.contains(&user_context) {
+                    list.push(user_context);
+                }
+            }
+            Some(list)
+        }
+        None => None,
+    };
+    let arguments = params.arguments.unwrap_or_default();
 
     let script_id = random_id().unwrap_or_else(|_| "preload-1".to_owned());
-    let source = preload_script_source(fn_decl, &arguments, sandbox);
+    let source = preload_script_source(&params.function_declaration, &arguments, sandbox)?;
     let mut entry = PreloadScriptEntry {
         source,
         sandbox: sandbox.map(str::to_owned),
@@ -829,7 +711,9 @@ pub(crate) async fn add_preload_script(state: &Arc<BidiState>, params: &Value) -
             session.preload_scripts.push((script_id.clone(), entry));
         }
     }
-    Ok(json!({ "script": script_id }))
+    Ok(AddPreloadScriptResult {
+        script: PreloadScript(script_id),
+    })
 }
 
 // https://w3c.github.io/webdriver-bidi/#command-script-addPreloadScript — the user context carries the script into every tab it creates later, in the order scripts were added; with `only`, into one top-level traversable.
@@ -897,9 +781,11 @@ pub(crate) async fn apply_global_preload_scripts(
 }
 
 // https://w3c.github.io/webdriver-bidi/#command-script-removePreloadScript
-pub(crate) async fn remove_preload_script(state: &Arc<BidiState>, params: &Value) -> BidiResult {
-    let map = require_object(params, "params")?;
-    let script_id = require_str(map, "script")?;
+pub(crate) async fn remove_preload_script(
+    state: &Arc<BidiState>,
+    params: RemovePreloadScriptParameters,
+) -> BidiResult<EmptyResult> {
+    let script_id = params.script.0.as_str();
     let removed = {
         let sid = state.session_id().await;
         let mut guard = state.sessions.lock().await;
@@ -927,61 +813,36 @@ pub(crate) async fn remove_preload_script(state: &Arc<BidiState>, params: &Value
             }
         }
     }
-    Ok(json!({}))
+    Ok(EmptyResult::default())
 }
 
 // https://w3c.github.io/webdriver-bidi/#command-script-disown
-pub(crate) async fn disown(state: &Arc<BidiState>, params: &Value) -> BidiResult {
-    let map = require_object(params, "params")?;
-    let target = map
-        .get("target")
-        .ok_or_else(|| BidiError::invalid_argument("target is required"))?;
-    let Some(handles) = map.get("handles").and_then(Value::as_array) else {
-        return Err(BidiError::invalid_argument("handles must be an array"));
-    };
-    if !handles.iter().all(Value::is_string) {
-        return Err(BidiError::invalid_argument(
-            "handles must be an array of strings",
-        ));
-    }
-    let resolved = resolve_target(state, target).await?;
+pub(crate) async fn disown(
+    state: &Arc<BidiState>,
+    params: DisownParameters,
+) -> BidiResult<EmptyResult> {
+    let resolved = resolve_target(state, &params.target).await?;
     let script = format!(
         "(() => {{\n\
            if (host.__tbBidiState && host.__tbBidiState.handles) {{\n\
              for (const h of {}) delete host.__tbBidiState.handles[h];\n\
            }}\n\
          }})()",
-        Value::Array(handles.clone())
+        local_values_json(&params.handles)?
     );
     let source = internal_source(resolved.sandbox.as_deref(), script.as_str());
     let _ = resolved
         .execute(state, source, Duration::from_secs(10))
         .await;
-    Ok(json!({}))
+    Ok(EmptyResult::default())
 }
 
 // https://w3c.github.io/webdriver-bidi/#command-script-getRealms
-pub(crate) async fn get_realms(state: &Arc<BidiState>, params: &Value) -> BidiResult {
-    let map = require_object(params, "params")?;
-    let filter_ctx = optional_str(map, "context")?;
-    let filter_type = optional_str(map, "type")?;
-    if let Some(t) = filter_type
-        && !matches!(
-            t,
-            "window"
-                | "dedicated-worker"
-                | "shared-worker"
-                | "service-worker"
-                | "worker"
-                | "paint-worklet"
-                | "audio-worklet"
-                | "worklet"
-        )
-    {
-        return Err(BidiError::invalid_argument(format!(
-            "invalid realm type: {t}"
-        )));
-    }
+pub(crate) async fn get_realms(
+    state: &Arc<BidiState>,
+    params: GetRealmsParameters,
+) -> BidiResult<GetRealmsResult> {
+    let filter_ctx = params.context.as_ref().map(|context| context.0.as_str());
     let mut realms = Vec::new();
     if let Some(ctx) = filter_ctx {
         let (tab, frame) = resolve_context(state, ctx).await?;
@@ -1003,67 +864,34 @@ pub(crate) async fn get_realms(state: &Arc<BidiState>, params: &Value) -> BidiRe
             .collect();
         realms.extend(state.realms.lock().await.service_worker_infos(&workers));
     }
-    if let Some(t) = filter_type {
-        realms.retain(|info| info.get("type").and_then(Value::as_str) == Some(t));
+    if let Some(realm_type) = params.r#type {
+        realms.retain(|info| realm::realm_type(info) == realm_type);
     }
-    Ok(json!({ "realms": realms }))
+    Ok(GetRealmsResult { realms })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    // https://www.rfc-editor.org/rfc/rfc8610#section-3.5.1
+    // https://w3c.github.io/webdriver-bidi/#type-script-Target — WPT script/evaluate/target.py::test_target_context_and_realm takes the context and ignores the realm.
     #[test]
-    fn context_wins_over_realm() {
-        assert_eq!(
-            parse_target(&json!({"context": "ctx-1", "realm": "realm-1"})).expect("target"),
-            Target::Context {
-                context: "ctx-1",
-                sandbox: None
-            }
-        );
-    }
-
-    #[test]
-    fn malformed_realm_is_ignored_when_context_is_present() {
-        assert_eq!(
-            parse_target(&json!({"context": "ctx-1", "realm": 7})).expect("target"),
-            Target::Context {
-                context: "ctx-1",
-                sandbox: None
-            }
-        );
-    }
-
-    #[test]
-    fn non_string_context_does_not_fall_back_to_realm() {
-        let err = parse_target(&json!({"context": 123, "realm": "realm-1"})).expect_err("target");
-        assert_eq!(err.code, "invalid argument");
-    }
-
-    #[test]
-    fn realm_target_without_context_is_a_realm_target() {
-        assert_eq!(
-            parse_target(&json!({"realm": "realm-1"})).expect("target"),
-            Target::Realm("realm-1")
-        );
-    }
-
-    #[test]
-    fn empty_sandbox_is_a_window_realm() {
-        assert_eq!(
-            parse_target(&json!({"context": "ctx-1", "sandbox": ""})).expect("target"),
-            Target::Context {
-                context: "ctx-1",
-                sandbox: None
-            }
-        );
-    }
-
-    #[test]
-    fn missing_context_and_realm_is_invalid() {
-        let err = parse_target(&json!({})).expect_err("target");
-        assert_eq!(err.code, "invalid argument");
+    fn a_target_takes_the_context_before_the_realm() {
+        assert!(matches!(
+            serde_json::from_value::<Target>(json!({"context": "ctx-1", "realm": "realm-1"})),
+            Ok(Target::ContextTarget(_))
+        ));
+        assert!(matches!(
+            serde_json::from_value::<Target>(json!({"realm": "realm-1"})),
+            Ok(Target::RealmTarget(_))
+        ));
+        for raw in [json!({"context": 123, "realm": "realm-1"}), json!({})] {
+            assert!(
+                serde_json::from_value::<Target>(raw.clone()).is_err(),
+                "{raw} is not a script.Target"
+            );
+        }
     }
 
     fn entry(sandbox: Option<&str>) -> PreloadScriptEntry {
@@ -1079,25 +907,21 @@ mod tests {
     // https://w3c.github.io/webdriver-bidi/#command-script-addPreloadScript
     #[test]
     fn an_empty_preload_sandbox_names_the_default_realm() {
-        let params = json!({ "sandbox": "" });
-        let map = params.as_object().expect("object");
-        let sandbox = preload_sandbox(map).expect("sandbox");
+        let sandbox = preload_sandbox(Some(""));
         assert_eq!(sandbox, None, "an empty sandbox is the default realm");
         assert!(
             matches!(
                 preload_script_source("() => {}", &[], sandbox),
-                browser::ScriptSource::Browser(_)
+                Ok(browser::ScriptSource::Browser(_))
             ),
             "an empty sandbox runs with browser privileges"
         );
 
-        let params = json!({ "sandbox": "preload" });
-        let map = params.as_object().expect("object");
-        let sandbox = preload_sandbox(map).expect("sandbox");
+        let sandbox = preload_sandbox(Some("preload"));
         assert!(
             matches!(
                 preload_script_source("() => {}", &[], sandbox),
-                browser::ScriptSource::Isolated { ref world, .. } if world == "preload"
+                Ok(browser::ScriptSource::Isolated { ref world, .. }) if world == "preload"
             ),
             "a named sandbox runs in its own world"
         );
@@ -1107,7 +931,7 @@ mod tests {
     #[test]
     fn a_preload_channel_serializes_against_its_own_context() {
         let source = preload_script_source("() => {}", &[], None);
-        let browser::ScriptSource::Browser(source) = source else {
+        let Ok(browser::ScriptSource::Browser(source)) = source else {
             panic!("a preload without a sandbox runs with browser privileges");
         };
         assert!(

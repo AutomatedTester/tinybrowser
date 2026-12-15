@@ -1,9 +1,8 @@
 // https://w3c.github.io/webdriver/#dfn-wait-for-navigation-to-complete
-// https://w3c.github.io/webdriver-bidi/#command-browsingContext-navigate
 
 use std::time::{Duration, Instant};
 
-use browser::{FrameId, SameDocumentKind, TabError, TabEvent, TabHandle};
+use browser::{FrameId, TabError, TabEvent, TabHandle};
 use tokio::sync::mpsc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,33 +45,6 @@ pub(crate) async fn wait_interactive(
     }
 }
 
-// https://w3c.github.io/webdriver-bidi/#command-browsingContext-navigate
-// https://w3c.github.io/webdriver-bidi/#event-browsingContext-fragmentNavigated
-pub(crate) async fn wait_fragment(
-    frame: FrameId,
-    rx: &mut mpsc::Receiver<TabEvent>,
-    timeout: Duration,
-) -> Result<String, ReadinessError> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        match rt::timeout_at(deadline, rx.recv()).await {
-            Ok(Some(TabEvent::SameDocumentNavigation {
-                frame: ready,
-                url,
-                kind: SameDocumentKind::Fragment,
-            })) if ready == frame => {
-                return Ok(url);
-            }
-            Ok(Some(TabEvent::NavigationFailed(_))) if frame == FrameId::MAIN => {
-                return Err(ReadinessError::Failed);
-            }
-            Ok(Some(_)) => {}
-            Ok(None) => return Err(ReadinessError::Failed),
-            Err(_) => return Err(ReadinessError::TimedOut),
-        }
-    }
-}
-
 pub(crate) async fn wait_complete(
     tab: &TabHandle,
     timeout: Duration,
@@ -90,28 +62,10 @@ pub(crate) async fn wait_complete(
     })
 }
 
-pub(crate) async fn wait_frame_load(
-    frame: FrameId,
-    rx: &mut mpsc::Receiver<TabEvent>,
-    timeout: Duration,
-) -> Result<(), ReadinessError> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        match rt::timeout_at(deadline, rx.recv()).await {
-            Ok(Some(
-                TabEvent::FrameLoad { frame: ready, .. }
-                | TabEvent::SameDocumentNavigation { frame: ready, .. },
-            )) if ready == frame => return Ok(()),
-            Ok(Some(_)) => {}
-            Ok(None) => return Ok(()),
-            Err(_) => return Err(ReadinessError::TimedOut),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use browser::SameDocumentKind;
 
     fn fragment(frame: FrameId) -> TabEvent {
         TabEvent::SameDocumentNavigation {
@@ -145,14 +99,5 @@ mod tests {
         tx.send(fragment(FrameId::new(2))).await.expect("send");
         let result = wait_interactive(frame, &mut rx, Duration::from_millis(20)).await;
         assert_eq!(result, Err(ReadinessError::TimedOut));
-    }
-
-    #[tokio::test]
-    async fn complete_for_a_child_frame_completes_on_a_fragment_navigation() {
-        let frame = FrameId::new(1);
-        let (tx, mut rx) = mpsc::channel(1);
-        tx.send(fragment(frame)).await.expect("send");
-        let result = wait_frame_load(frame, &mut rx, Duration::from_secs(5)).await;
-        assert_eq!(result, Ok(()));
     }
 }

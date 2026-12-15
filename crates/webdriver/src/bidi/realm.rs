@@ -5,16 +5,17 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
+use bidi_protocol::script::{
+    DedicatedWorkerRealmInfo, DedicatedWorkerRealmInfoType, Realm, RealmCreated, RealmDestroyed,
+    RealmDestroyedParameters, RealmInfo, RealmType, ServiceWorkerRealmInfo,
+    ServiceWorkerRealmInfoType, SharedWorkerRealmInfo, SharedWorkerRealmInfoType, WindowRealmInfo,
+    WindowRealmInfoType,
+};
 use browser::{FrameId, SerializedOrigin, TabHandle, TabId, UserContextId, WorkerStart};
-use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
 use crate::bidi::BidiState;
-use crate::bidi::protocol::event_message;
-use crate::session::format_context_id;
-
-const REALM_CREATED: &str = "script.realmCreated";
-const REALM_DESTROYED: &str = "script.realmDestroyed";
+use crate::bidi::protocol::{browsing_context_id, user_context_id};
 
 struct DocumentRealms {
     window: String,
@@ -47,15 +48,6 @@ pub(crate) enum WorkerKind {
     Shared,
 }
 
-impl WorkerKind {
-    const fn realm_type(self) -> &'static str {
-        match self {
-            Self::Dedicated => "dedicated-worker",
-            Self::Shared => "shared-worker",
-        }
-    }
-}
-
 struct WorkerRealm {
     id: String,
     kind: WorkerKind,
@@ -72,23 +64,39 @@ struct ServiceWorkerRealm {
 
 impl WorkerRealm {
     // https://w3c.github.io/webdriver-bidi/#get-the-realm-info — Chrome and Firefox report the worker script URL as the origin; WPT expects that.
-    fn info(&self) -> Value {
-        let mut info = json!({
-            "realm": self.id,
-            "origin": self.url,
-            "type": self.kind.realm_type(),
-        });
-        if let (WorkerKind::Dedicated, Some(owner)) = (self.kind, &self.owner) {
-            info["owners"] = json!([owner]);
+    fn info(&self) -> Option<RealmInfo> {
+        match (self.kind, &self.owner) {
+            (WorkerKind::Shared, _) => {
+                Some(RealmInfo::SharedWorkerRealmInfo(SharedWorkerRealmInfo {
+                    realm: Realm(self.id.clone()),
+                    origin: self.url.clone(),
+                    r#type: SharedWorkerRealmInfoType::SharedWorker,
+                }))
+            }
+            (WorkerKind::Dedicated, Some(owner)) => Some(RealmInfo::DedicatedWorkerRealmInfo(
+                DedicatedWorkerRealmInfo {
+                    realm: Realm(self.id.clone()),
+                    origin: self.url.clone(),
+                    r#type: DedicatedWorkerRealmInfoType::DedicatedWorker,
+                    owners: (Realm(owner.clone()),),
+                },
+            )),
+            (WorkerKind::Dedicated, None) => {
+                logging::warn!(
+                    target: "bidi",
+                    "dedicated worker realm {} has no known owner realm, so it has no realm info",
+                    self.id
+                );
+                None
+            }
         }
-        info
     }
 }
 
 pub(crate) struct WorkerAdded {
     // https://w3c.github.io/webdriver-bidi/#event-script-realmCreated
     pub(crate) owner_realm: Option<(FrameId, String)>,
-    pub(crate) info: Option<Value>,
+    pub(crate) info: Option<RealmInfo>,
 }
 
 #[derive(Default)]
@@ -255,7 +263,7 @@ impl RealmRegistry {
             self.workers.insert((tab, started.worker), realm);
             return WorkerAdded {
                 owner_realm: None,
-                info: Some(info),
+                info,
             };
         }
         // https://html.spec.whatwg.org/multipage/workers.html#concept-workerglobalscope-owner-set — a nested worker's document is the one that created its parent worker, which the engine reports as this event's document.
@@ -279,10 +287,7 @@ impl RealmRegistry {
         };
         let info = realm.info();
         self.workers.insert((tab, started.worker), realm);
-        WorkerAdded {
-            owner_realm,
-            info: Some(info),
-        }
+        WorkerAdded { owner_realm, info }
     }
 
     fn add_shared_owner(&mut self, tab: TabId, worker: u64, owner: FrameId) {
@@ -325,7 +330,7 @@ impl RealmRegistry {
         }
     }
 
-    fn worker_infos(&self, tab: TabId, only_frame: Option<FrameId>) -> Vec<Value> {
+    fn worker_infos(&self, tab: TabId, only_frame: Option<FrameId>) -> Vec<RealmInfo> {
         let mut found: Vec<(&u64, &WorkerRealm)> = self
             .workers
             .iter()
@@ -335,11 +340,14 @@ impl RealmRegistry {
             .map(|((_, worker), realm)| (worker, realm))
             .collect();
         found.sort_by_key(|(worker, _)| **worker);
-        found.into_iter().map(|(_, realm)| realm.info()).collect()
+        found
+            .into_iter()
+            .filter_map(|(_, realm)| realm.info())
+            .collect()
     }
 
     // https://w3c.github.io/webdriver-bidi/#type-script-RealmType — an extension service worker is a realm of type service-worker with no browsing context
-    pub(crate) fn service_worker_infos(&mut self, workers: &[(u64, String)]) -> Vec<Value> {
+    pub(crate) fn service_worker_infos(&mut self, workers: &[(u64, String)]) -> Vec<RealmInfo> {
         let mut out = Vec::with_capacity(workers.len());
         for (worker, url) in workers {
             if !self.service_workers.contains_key(worker) {
@@ -355,10 +363,10 @@ impl RealmRegistry {
             let Some(realm) = self.service_workers.get(worker) else {
                 continue;
             };
-            out.push(json!({
-                "realm": realm.id,
-                "origin": realm.url,
-                "type": "service-worker",
+            out.push(RealmInfo::ServiceWorkerRealmInfo(ServiceWorkerRealmInfo {
+                realm: Realm(realm.id.clone()),
+                origin: realm.url.clone(),
+                r#type: ServiceWorkerRealmInfoType::ServiceWorker,
             }));
         }
         out
@@ -411,18 +419,29 @@ pub(crate) fn window_realm_info(
     origin: &SerializedOrigin,
     realm: &str,
     sandbox: Option<&str>,
-) -> Value {
-    let mut info = json!({
-        "realm": realm,
-        "origin": origin.to_string(),
-        "type": "window",
-        "context": format_context_id(tab, frame),
-        "userContext": user_context.as_str(),
-    });
-    if let Some(sb) = sandbox {
-        info["sandbox"] = json!(sb);
+) -> RealmInfo {
+    RealmInfo::WindowRealmInfo(WindowRealmInfo {
+        realm: Realm(realm.to_owned()),
+        origin: origin.to_string(),
+        r#type: WindowRealmInfoType::Window,
+        context: browsing_context_id(tab, frame),
+        user_context: Some(user_context_id(user_context)),
+        sandbox: sandbox.map(str::to_owned),
+    })
+}
+
+// https://w3c.github.io/webdriver-bidi/#type-script-RealmType
+pub(crate) const fn realm_type(info: &RealmInfo) -> RealmType {
+    match info {
+        RealmInfo::WindowRealmInfo(_) => RealmType::Window,
+        RealmInfo::DedicatedWorkerRealmInfo(_) => RealmType::DedicatedWorker,
+        RealmInfo::SharedWorkerRealmInfo(_) => RealmType::SharedWorker,
+        RealmInfo::ServiceWorkerRealmInfo(_) => RealmType::ServiceWorker,
+        RealmInfo::WorkerRealmInfo(_) => RealmType::Worker,
+        RealmInfo::PaintWorkletRealmInfo(_) => RealmType::PaintWorklet,
+        RealmInfo::AudioWorkletRealmInfo(_) => RealmType::AudioWorklet,
+        RealmInfo::WorkletRealmInfo(_) => RealmType::Worklet,
     }
-    info
 }
 
 // https://w3c.github.io/webdriver-bidi/#get-the-realm-info
@@ -442,12 +461,7 @@ pub(crate) async fn emit_created(
     let origin = frame_origin(tab, frame).await;
     let info = window_realm_info(tab.id(), frame, tab.user_context(), &origin, realm, sandbox);
     state
-        .emit_with_context(
-            REALM_CREATED,
-            Some(tab.id()),
-            Some(tab.user_context()),
-            info,
-        )
+        .emit_with_context::<RealmCreated>(Some(tab.id()), Some(tab.user_context()), &info)
         .await;
 }
 
@@ -459,11 +473,12 @@ pub(crate) async fn emit_destroyed(
 ) {
     for realm in realms {
         state
-            .emit_with_context(
-                REALM_DESTROYED,
+            .emit_with_context::<RealmDestroyed>(
                 Some(tab),
                 Some(user_context),
-                json!({ "realm": realm }),
+                &RealmDestroyedParameters {
+                    realm: Realm(realm),
+                },
             )
             .await;
     }
@@ -572,7 +587,7 @@ pub(crate) async fn tab_realms(
     state: &Arc<BidiState>,
     tab: &TabHandle,
     only_frame: Option<FrameId>,
-) -> Vec<Value> {
+) -> Vec<RealmInfo> {
     let ids = match only_frame {
         Some(frame) => vec![frame],
         None => tab.frames().await.map_or_else(
@@ -628,12 +643,7 @@ pub(crate) async fn on_worker_started(
     }
     if let Some(info) = added.info {
         state
-            .emit_with_context(
-                REALM_CREATED,
-                Some(tab.id()),
-                Some(tab.user_context()),
-                info,
-            )
+            .emit_with_context::<RealmCreated>(Some(tab.id()), Some(tab.user_context()), &info)
             .await;
     }
 }
@@ -667,7 +677,7 @@ pub(crate) async fn emit_existing(state: &Arc<BidiState>, tabs: &[TabId]) {
             continue;
         };
         for info in tab_realms(state, &tab, None).await {
-            let _ = state.out_tx.send(event_message(REALM_CREATED, &info));
+            state.send_event::<RealmCreated>(&info);
         }
     }
 }
@@ -675,6 +685,26 @@ pub(crate) async fn emit_existing(state: &Arc<BidiState>, tabs: &[TabId]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn realm_id(info: &RealmInfo) -> &str {
+        match info {
+            RealmInfo::WindowRealmInfo(info) => &info.realm.0,
+            RealmInfo::DedicatedWorkerRealmInfo(info) => &info.realm.0,
+            RealmInfo::SharedWorkerRealmInfo(info) => &info.realm.0,
+            RealmInfo::ServiceWorkerRealmInfo(info) => &info.realm.0,
+            RealmInfo::WorkerRealmInfo(info) => &info.realm.0,
+            RealmInfo::PaintWorkletRealmInfo(info) => &info.realm.0,
+            RealmInfo::AudioWorkletRealmInfo(info) => &info.realm.0,
+            RealmInfo::WorkletRealmInfo(info) => &info.realm.0,
+        }
+    }
+
+    fn owner(info: &RealmInfo) -> Option<&str> {
+        match info {
+            RealmInfo::DedicatedWorkerRealmInfo(info) => Some(&info.owners.0.0),
+            _ => None,
+        }
+    }
 
     #[test]
     fn new_document_gets_fresh_realm_ids() {
@@ -735,6 +765,7 @@ mod tests {
             "realm-1",
             None,
         );
+        let info = serde_json::to_value(info).expect("realm info serializes");
         assert_eq!(info["origin"], "http://example.com");
         let info = window_realm_info(
             TabId::new(1),
@@ -744,6 +775,7 @@ mod tests {
             "realm-2",
             Some("box"),
         );
+        let info = serde_json::to_value(info).expect("realm info serializes");
         assert_eq!(info["origin"], "null");
         assert_eq!(info["sandbox"], "box");
     }
@@ -843,24 +875,24 @@ mod tests {
             .add_worker(tab, FrameId::MAIN, started(1, FrameId::MAIN, false))
             .info
             .expect("a dedicated worker realm");
-        assert_eq!(outer["type"], "dedicated-worker");
-        assert_eq!(outer["origin"], "https://example.test/w1.js");
-        assert_eq!(outer["owners"], json!([window]));
+        assert_eq!(realm_type(&outer), RealmType::DedicatedWorker);
+        let RealmInfo::DedicatedWorkerRealmInfo(dedicated) = &outer else {
+            panic!("a dedicated worker realm");
+        };
+        assert_eq!(dedicated.origin, "https://example.test/w1.js");
+        assert_eq!(owner(&outer), Some(window.as_str()));
         let nested = reg
             .add_worker(tab, FrameId::MAIN, started(2, FrameId::worker(1), false))
             .info
             .expect("a nested dedicated worker realm");
-        assert_eq!(nested["owners"], json!([outer["realm"]]));
+        assert_eq!(owner(&nested), Some(realm_id(&outer)));
         let shared = reg
             .add_worker(tab, FrameId::MAIN, started(3, FrameId::MAIN, true))
             .info
             .expect("a shared worker realm");
-        assert_eq!(shared["type"], "shared-worker");
-        assert!(
-            shared.get("owners").is_none(),
-            "a shared worker lists no owners"
-        );
-        let realm = outer["realm"].as_str().expect("realm id");
+        assert_eq!(realm_type(&shared), RealmType::SharedWorker);
+        assert_eq!(owner(&shared), None, "a shared worker lists no owners");
+        let realm = realm_id(&outer);
         assert_eq!(
             reg.resolve(realm),
             Some(RealmTarget::Document {
@@ -871,7 +903,7 @@ mod tests {
         );
         assert_eq!(
             reg.worker_infos(tab, Some(FrameId::new(5))),
-            Vec::<Value>::new()
+            [] as [bidi_protocol::script::RealmInfo; 0]
         );
         assert_eq!(reg.worker_infos(tab, Some(FrameId::MAIN)).len(), 3);
         assert_eq!(reg.remove_worker(tab, 1).as_deref(), Some(realm));
@@ -890,16 +922,13 @@ mod tests {
         assert_eq!(owner_frame, frame);
         assert_eq!(reg.window(tab, frame), (window.clone(), false));
         let info = added.info.expect("a dedicated worker realm");
-        assert_eq!(info["owners"], json!([window]));
-        let orphan = reg
-            .add_worker(tab, frame, started(2, FrameId::worker(99), false))
-            .info
-            .expect("a dedicated worker realm");
+        assert_eq!(owner(&info), Some(window.as_str()));
+        let orphan = reg.add_worker(tab, frame, started(2, FrameId::worker(99), false));
         assert!(
-            orphan.get("owners").is_none(),
-            "an unknown parent worker leaves no owner realm"
+            orphan.info.is_none(),
+            "a dedicated worker realm without an owner realm has no realm info"
         );
-        assert_eq!(reg.worker_infos(tab, Some(frame)).len(), 2);
+        assert_eq!(reg.worker_infos(tab, Some(frame)).len(), 1);
     }
 
     #[test]
@@ -909,7 +938,7 @@ mod tests {
         let mut reg = RealmRegistry::default();
         let (top, _) = reg.window(tab, FrameId::MAIN);
         let (inner, _) = reg.window(tab, child);
-        let realm_of = |info: Value| info["realm"].as_str().expect("realm id").to_owned();
+        let realm_of = |info: RealmInfo| realm_id(&info).to_owned();
         let in_child = realm_of(
             reg.add_worker(tab, child, started(1, child, false))
                 .info
@@ -937,7 +966,7 @@ mod tests {
             .add_worker(tab, creator, started(1, creator, true))
             .info
             .expect("a shared worker realm");
-        let realm = shared["realm"].as_str().expect("realm id").to_owned();
+        let realm = realm_id(&shared).to_owned();
         reg.add_shared_owner(tab, 1, user);
         assert_eq!(reg.worker_infos(tab, Some(creator)).len(), 1);
         assert_eq!(reg.worker_infos(tab, Some(user)).len(), 1);
@@ -959,7 +988,7 @@ mod tests {
             .add_worker(tab, FrameId::MAIN, started(1, FrameId::MAIN, false))
             .info
             .expect("a dedicated worker realm");
-        let realm = worker["realm"].as_str().expect("realm id");
+        let realm = realm_id(&worker);
         let mut awaited = reg.watch(realm, 1).expect("live worker realm");
         assert_eq!(reg.remove_worker(tab, 1).as_deref(), Some(realm));
         assert!(matches!(
