@@ -204,6 +204,7 @@ pub(super) enum Command {
         reply: oneshot::Sender<Result<bool, BrowserError>>,
     },
     Close {
+        accepted: oneshot::Sender<()>,
         reply: oneshot::Sender<io::Result<()>>,
     },
     RequestClose,
@@ -1223,22 +1224,29 @@ impl BrowserHandle {
     }
 
     pub async fn close(&self) -> io::Result<()> {
-        let closing = async {
-            let result = self
-                .call(|reply| Command::Close { reply })
+        let (accepted, accepted_rx) = oneshot::channel();
+        let (reply, reply_rx) = oneshot::channel();
+        // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — this bounds the command queue, so a run loop stuck in a page turn cannot hold the host that asked to close.
+        let queued = async {
+            self.commands
+                .send(Command::Close { accepted, reply })
                 .await
                 .map_err(|_| stopped())?;
-            self.wait_closed().await;
-            result
+            accepted_rx.await.map_err(|_| stopped())
         };
-        // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — the actor's teardown already bounds its phases; this bounds the command queue and the closed signal around it, so a run loop stuck in a page turn cannot hold the host that asked to close.
-        match rt::timeout(crate::SHUTDOWN_TIMEOUT * 4, closing).await {
-            Ok(result) => result,
-            Err(_) => Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "browser close timed out",
-            )),
+        match rt::timeout(crate::SHUTDOWN_TIMEOUT * 4, queued).await {
+            Ok(result) => result?,
+            Err(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "browser close timed out",
+                ));
+            }
         }
+        // https://source.chromium.org/chromium/chromium/src/+/main:services/network/network_context.cc — once the actor accepts, teardown bounds its own phases and the profile write blocks shutdown, as the BLOCK_SHUTDOWN cookie store does
+        let result = reply_rx.await.map_err(|_| stopped())?;
+        self.wait_closed().await;
+        result
     }
 
     fn request_close(&self) {

@@ -1562,7 +1562,8 @@ impl BrowserTask {
                 Command::CloseOffscreen { extension, reply } => {
                     let _ = reply.send(self.close_offscreen(extension));
                 }
-                Command::Close { reply } => {
+                Command::Close { accepted, reply } => {
+                    let _ = accepted.send(());
                     let result = self.shutdown().await;
                     let closed = self.release();
                     let _ = closed.send(true);
@@ -1874,14 +1875,8 @@ impl BrowserTask {
         if !remaining.is_zero() {
             let _ = rt::timeout(remaining, self.renderers.shutdown()).await;
         }
-        // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — persisting the profile keeps its own bound, so a tab that spent the shared deadline cannot silently drop what this session changed.
-        match rt::timeout(crate::SHUTDOWN_TIMEOUT, self.context.persist()).await {
-            Ok(result) => result,
-            Err(_) => Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "profile persist timed out",
-            )),
-        }
+        // https://source.chromium.org/chromium/chromium/src/+/main:services/network/network_context.cc — MakeSessionCleanupCookieStore runs the cookie store on a BLOCK_SHUTDOWN sequence, so a slow disk delays shutdown instead of dropping what this session changed
+        self.context.persist().await
     }
 }
 
