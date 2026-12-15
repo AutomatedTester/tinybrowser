@@ -17,7 +17,9 @@ pub use webstorage::{
 
 use net::cors::CrossOrigin;
 pub use service_workers::{ClientId, ServiceWorkerClient};
-use service_workers::{JobError, RegistrationSnapshot, UpdateViaCache, WorkerType};
+use service_workers::{
+    ClientInfo, JobError, RegisteredClient, RegistrationSnapshot, UpdateViaCache, WorkerType,
+};
 
 // https://websockets.spec.whatwg.org/#the-websocket-interface
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -2099,6 +2101,7 @@ pub trait ServiceWorkerHost: Send + Sync + 'static {
         scope: &str,
         data: &str,
         client_url: &str,
+        ports: &[String],
     ) -> bool;
 
     // https://w3c.github.io/ServiceWorker/#service-worker-global-scope-skipwaiting
@@ -2121,6 +2124,54 @@ pub trait ServiceWorkerHost: Send + Sync + 'static {
 
     // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — the renderer reports a queued extension task reached the worker
     fn service_worker_extension_dispatched(&self, worker: u64);
+
+    // https://w3c.github.io/ServiceWorker/#service-worker-client-concept — a new document is a client; creating it fixes its controller.
+    fn service_worker_client(
+        &self,
+        _frame: FrameId,
+        _client_url: &str,
+        _frame_type: &str,
+        _focused: bool,
+        _visibility_state: &str,
+    ) -> Option<RegisteredClient> {
+        None
+    }
+
+    // https://w3c.github.io/ServiceWorker/#clients-matchall
+    fn service_worker_clients(
+        &self,
+        _worker: u64,
+        _include_uncontrolled: bool,
+        _client_type: Option<&str>,
+    ) -> Vec<ClientInfo> {
+        Vec::new()
+    }
+
+    // https://w3c.github.io/ServiceWorker/#service-worker-client-concept — a dedicated or shared worker created by a client is itself a client.
+    fn service_worker_worker_client(
+        &self,
+        _frame: FrameId,
+        _client_url: &str,
+        _client_type: &str,
+    ) -> Option<RegisteredClient> {
+        None
+    }
+
+    // https://w3c.github.io/ServiceWorker/#clients-claim-algorithm
+    fn service_worker_claim(&self, _worker: u64) {}
+
+    // https://html.spec.whatwg.org/multipage/web-messaging.html#messageport — a transferred port is named by a browser token so its messages can relay across renderers.
+    fn service_worker_port_register(
+        &self,
+        _frame: FrameId,
+        _client_url: &str,
+        _endpoint: Option<u64>,
+    ) -> Option<String> {
+        None
+    }
+
+    // https://html.spec.whatwg.org/multipage/web-messaging.html#messageport
+    fn service_worker_port_post(&self, _token: &str, _data: &str) {}
 }
 
 // https://html.spec.whatwg.org/multipage/web-messaging.html#window-post-message-steps

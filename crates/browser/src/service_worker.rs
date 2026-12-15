@@ -11,8 +11,9 @@ use std::time::Duration;
 use ::extensions::{ExtensionApiEvent, ExtensionId};
 use renderer::{RemoteValue, ScriptSource, TabError};
 use service_workers::{
-    ClientId, JobError, JobId, RegisterError, RegisterInput, RegisterOutcome, RegistrationSnapshot,
-    Registry, ServiceWorkerClient, ServiceWorkerEvent, StorageKey, UpdateViaCache, WorkerType,
+    ClientId, ClientInfo, JobError, JobId, RegisterError, RegisterInput, RegisterOutcome,
+    RegisteredClient, RegistrationSnapshot, Registry, ServiceWorkerClient, ServiceWorkerEvent,
+    StorageKey, UpdateViaCache, WorkerType,
 };
 use url::Url;
 
@@ -149,9 +150,26 @@ pub(crate) struct ExtensionWorkerTarget {
     pub(crate) scope: String,
 }
 
+// https://w3c.github.io/ServiceWorker/#service-worker-client-concept — what a new client is: its kind, and the visibility and focus its creating realm reported.
+pub(crate) struct ClientShape<'a> {
+    pub(crate) frame_type: &'a str,
+    pub(crate) client_type: &'a str,
+    pub(crate) visibility_state: Option<String>,
+    pub(crate) focused: Option<bool>,
+}
+
 struct ClientEntry {
     reference: ClientRef,
     url: String,
+    storage: Option<StorageKey>,
+    // https://w3c.github.io/ServiceWorker/#service-worker-client-concept — a client's controller is fixed when the client is created, and changes only by claim.
+    controller: Option<u64>,
+    scope: Option<String>,
+    frame_type: String,
+    client_type: String,
+    visibility_state: Option<String>,
+    focused: Option<bool>,
+    seq: u64,
 }
 
 struct Host {
@@ -177,6 +195,7 @@ enum JobOutcome {
 struct PendingMessage {
     client: ClientId,
     data: String,
+    ports: Vec<String>,
 }
 
 #[derive(Default)]
@@ -194,6 +213,9 @@ struct State {
     // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — tasks sent to the renderer but not yet reported as dispatched keep the worker alive, because the idle timer must not race its own delivery
     inflight_extension: HashMap<u64, usize>,
     clients: HashMap<ClientId, ClientEntry>,
+    client_refs: HashMap<(u64, u64, u64), ClientId>,
+    port_tokens: HashMap<String, (ClientRef, Option<u64>)>,
+    next_port: u64,
     idle: HashMap<u64, Arc<AtomicU64>>,
     spaces: HashMap<u64, net::AddressSpace>,
     ports: HashMap<RendererId, Arc<dyn ServiceWorkerPort>>,
@@ -266,6 +288,7 @@ impl State {
                     worker,
                     data: message.data,
                     client,
+                    ports: message.ports,
                 },
             );
         }
@@ -350,18 +373,153 @@ impl State {
         }
     }
 
-    // https://w3c.github.io/ServiceWorker/#service-worker-client-concept
-    fn new_client(&mut self, reference: ClientRef, url: &str) -> ClientId {
+    fn client_key(reference: &ClientRef) -> (u64, u64, u64) {
+        (
+            reference.renderer.0,
+            reference.assignment.get(),
+            reference.frame.get(),
+        )
+    }
+
+    // https://w3c.github.io/ServiceWorker/#service-worker-client-concept — a navigation creates a new client for its settings object, replacing any client an earlier document of the same frame left behind.
+    fn create_client(
+        &mut self,
+        reference: ClientRef,
+        url: &str,
+        storage: Option<&StorageKey>,
+        shape: ClientShape<'_>,
+    ) -> ClientId {
+        let ClientShape {
+            frame_type,
+            client_type,
+            visibility_state,
+            focused,
+        } = shape;
+        if client_type == "window"
+            && let Some(old) = self.client_refs.remove(&Self::client_key(&reference))
+        {
+            self.clients.remove(&old);
+        }
         self.next_client = self.next_client.saturating_add(1);
         let id = ClientId::new(format!("service-worker-client-{}", self.next_client));
+        if client_type == "window" {
+            self.client_refs
+                .insert(Self::client_key(&reference), id.clone());
+        }
+        let frame_type = if frame_type.is_empty() {
+            if reference.frame == renderer::FrameId::MAIN {
+                "top-level"
+            } else {
+                "nested"
+            }
+        } else {
+            frame_type
+        };
+        let (controller, scope) = match storage {
+            Some(key) => Url::parse(url)
+                .ok()
+                .and_then(|parsed| self.registry.matching(key, &parsed))
+                .map_or((None, None), |snapshot| {
+                    (
+                        snapshot.active.as_ref().map(|worker| worker.id),
+                        Some(snapshot.scope),
+                    )
+                }),
+            None => (None, None),
+        };
         self.clients.insert(
             id.clone(),
             ClientEntry {
                 reference,
                 url: url.to_owned(),
+                storage: storage.cloned(),
+                controller,
+                scope,
+                frame_type: frame_type.to_owned(),
+                client_type: client_type.to_owned(),
+                visibility_state,
+                focused,
+                seq: self.next_client,
             },
         );
         id
+    }
+
+    // https://w3c.github.io/ServiceWorker/#service-worker-postmessage — the sending settings object is the client, so a second message from it reuses its client.
+    fn client_for(
+        &mut self,
+        reference: ClientRef,
+        url: &str,
+        storage: Option<&StorageKey>,
+    ) -> (ClientId, bool) {
+        if let Some(id) = self.client_refs.get(&Self::client_key(&reference)).cloned()
+            && self.clients.contains_key(&id)
+        {
+            if let Some(entry) = self.clients.get_mut(&id) {
+                // https://w3c.github.io/ServiceWorker/#service-worker-client-concept — a client's URL is the URL it was created with; a same-document navigation does not rewrite it.
+                if storage.is_some() {
+                    entry.storage = storage.cloned();
+                }
+            }
+            return (id, false);
+        }
+        (
+            self.create_client(
+                reference,
+                url,
+                storage,
+                ClientShape {
+                    frame_type: "",
+                    client_type: "window",
+                    visibility_state: None,
+                    focused: None,
+                },
+            ),
+            true,
+        )
+    }
+
+    fn remove_client(&mut self, id: &ClientId) {
+        self.clients.remove(id);
+        self.client_refs.retain(|_, client| client != id);
+    }
+
+    fn registered_client(&self, id: &ClientId) -> Option<RegisteredClient> {
+        let entry = self.clients.get(id)?;
+        let controller = entry
+            .controller
+            .and_then(|worker| self.registry.worker(worker));
+        Some(RegisteredClient {
+            info: ClientInfo {
+                id: id.clone(),
+                url: entry.url.clone(),
+                client_type: entry.client_type.clone(),
+                frame_type: entry.frame_type.clone(),
+                visibility_state: entry.visibility_state.clone(),
+                focused: entry.focused,
+            },
+            controller,
+            scope: entry.scope.clone(),
+        })
+    }
+
+    // https://w3c.github.io/ServiceWorker/#update-a-service-worker-registration-state — the registration a worker serves names its clients.
+    fn registration_for_worker(&self, worker: u64) -> Option<(StorageKey, RegistrationSnapshot)> {
+        let key = self.worker_storage_key(worker)?.clone();
+        self.registry
+            .registrations(&key)
+            .into_iter()
+            .find(|registration| {
+                [
+                    registration.installing.as_ref(),
+                    registration.waiting.as_ref(),
+                    registration.active.as_ref(),
+                ]
+                .into_iter()
+                .flatten()
+                .any(|snapshot| snapshot.id == worker)
+            })
+            .map(|registration| (key, registration))
     }
 
     // https://w3c.github.io/ServiceWorker/#run-service-worker-algorithm — the worker stays in the registry until it terminates; a redundant one never starts again.
@@ -430,6 +588,7 @@ impl State {
 
     // https://w3c.github.io/ServiceWorker/#update-algorithm — step 8.2
     fn script_unavailable(&mut self, worker: u64) {
+        self.starting_ids.remove(&worker);
         if let Some(job) = self
             .job_workers
             .iter()
@@ -518,13 +677,7 @@ impl State {
                 self.broadcast(&ServiceWorkerEvent::Changed { registration });
             }
             service_workers::Action::Gone { storage_key, scope } => {
-                // https://w3c.github.io/ServiceWorker/#clear-registration-algorithm — a registration that left the map never reaches an active worker.
-                if let Some(waiters) = self.activation.remove(&(storage_key, scope.clone())) {
-                    for waiter in waiters {
-                        let _sent = waiter.send(Err(JobError::NotFound));
-                    }
-                }
-                self.broadcast(&ServiceWorkerEvent::Gone { scope });
+                self.registration_gone(&storage_key, &scope);
             }
             service_workers::Action::Resolved { job, registration } => {
                 self.finish_job(job.get(), JobOutcome::Resolved(registration));
@@ -536,6 +689,49 @@ impl State {
                 self.finish_job(job.get(), JobOutcome::Unregistered(removed));
             }
         }
+    }
+
+    // https://w3c.github.io/ServiceWorker/#clear-registration-algorithm — a registration that left the map never reaches an active worker, and its clients lose their controller.
+    fn registration_gone(&mut self, storage_key: &StorageKey, scope: &str) {
+        if let Some(waiters) = self
+            .activation
+            .remove(&(storage_key.clone(), scope.to_owned()))
+        {
+            for waiter in waiters {
+                let _sent = waiter.send(Err(JobError::NotFound));
+            }
+        }
+        let mut deliveries = Vec::new();
+        for (id, entry) in &mut self.clients {
+            if entry.storage.as_ref() == Some(storage_key)
+                && entry.scope.as_deref() == Some(scope)
+                && entry.controller.is_some()
+            {
+                entry.controller = None;
+                entry.scope = None;
+                deliveries.push((
+                    entry.reference,
+                    ServiceWorkerClient {
+                        id: id.clone(),
+                        url: entry.url.clone(),
+                    },
+                ));
+            }
+        }
+        for (reference, client) in deliveries {
+            self.deliver_to(
+                reference.renderer,
+                reference.assignment,
+                Some(reference.frame),
+                ServiceWorkerEvent::ControllerChanged {
+                    client,
+                    worker: None,
+                },
+            );
+        }
+        self.broadcast(&ServiceWorkerEvent::Gone {
+            scope: scope.to_owned(),
+        });
     }
 
     fn finish_job(&mut self, job: u64, outcome: JobOutcome) {
@@ -681,6 +877,11 @@ impl ServiceWorkerBroker {
         state
             .clients
             .retain(|_, entry| entry.reference.renderer != renderer);
+        let live: HashSet<ClientId> = state.clients.keys().cloned().collect();
+        state.client_refs.retain(|_, id| live.contains(id));
+        state
+            .port_tokens
+            .retain(|_, (reference, _)| reference.renderer != renderer);
         state.jobs.retain(|_, client| client.renderer != renderer);
         let workers: Vec<u64> = state
             .hosts
@@ -713,6 +914,8 @@ impl ServiceWorkerBroker {
         state.inflight_extension.clear();
         state.ports.clear();
         state.clients.clear();
+        state.client_refs.clear();
+        state.port_tokens.clear();
         state.jobs.clear();
         state.job_workers.clear();
         state.idle.clear();
@@ -1143,7 +1346,6 @@ impl ServiceWorkerBroker {
 
     fn host_resolved(self: &Arc<Self>, start: PendingStart, result: io::Result<Arc<Assignment>>) {
         self.enter(|state| {
-            state.starting_ids.remove(&start.worker);
             if state.closed {
                 return;
             }
@@ -1166,7 +1368,9 @@ impl ServiceWorkerBroker {
                     );
                     state.flush_held(start.worker);
                 }
-                Ok(_) => {}
+                Ok(_) => {
+                    state.script_unavailable(start.worker);
+                }
                 Err(error) => {
                     logging::debug!(
                         target: "browser::service_worker",
@@ -1266,6 +1470,193 @@ impl ServiceWorkerBroker {
         self.lock().registry.registrations(storage_key)
     }
 
+    // https://w3c.github.io/ServiceWorker/#service-worker-client-concept
+    pub(crate) fn client_created(
+        &self,
+        storage_key: Option<&StorageKey>,
+        client: ClientRef,
+        client_url: &str,
+        shape: ClientShape<'_>,
+    ) -> RegisteredClient {
+        let mut state = self.lock();
+        let client_type = shape.client_type;
+        let frame_type = shape.frame_type;
+        let id = state.create_client(client, client_url, storage_key, shape);
+        state.registered_client(&id).unwrap_or(RegisteredClient {
+            info: ClientInfo {
+                id,
+                url: client_url.to_owned(),
+                client_type: client_type.to_owned(),
+                frame_type: frame_type.to_owned(),
+                visibility_state: None,
+                focused: None,
+            },
+            controller: None,
+            scope: None,
+        })
+    }
+
+    // https://w3c.github.io/ServiceWorker/#clients-matchall
+    pub(crate) fn clients_for_worker(
+        &self,
+        worker: u64,
+        caller: RendererId,
+        include_uncontrolled: bool,
+        client_type: Option<&str>,
+    ) -> Vec<ClientInfo> {
+        let state = self.lock();
+        if state
+            .hosts
+            .get(&worker)
+            .is_none_or(|host| host.assignment.renderer() != caller)
+        {
+            return Vec::new();
+        }
+        let Some((storage_key, _registration)) = state.registration_for_worker(worker) else {
+            return Vec::new();
+        };
+        let mut clients: Vec<(u64, ClientInfo)> = state
+            .clients
+            .iter()
+            .filter(|(_, entry)| {
+                client_type.is_none_or(|kind| entry.client_type == kind)
+                    && (entry.controller == Some(worker)
+                        || (include_uncontrolled && entry.storage.as_ref() == Some(&storage_key)))
+            })
+            .map(|(id, entry)| {
+                (
+                    entry.seq,
+                    ClientInfo {
+                        id: id.clone(),
+                        url: entry.url.clone(),
+                        client_type: entry.client_type.clone(),
+                        frame_type: entry.frame_type.clone(),
+                        visibility_state: entry.visibility_state.clone(),
+                        focused: entry.focused,
+                    },
+                )
+            })
+            .collect();
+        clients.sort_by_key(|(seq, _)| *seq);
+        clients.into_iter().map(|(_, info)| info).collect()
+    }
+
+    // https://w3c.github.io/ServiceWorker/#clients-claim-algorithm
+    pub(crate) fn claim(self: &Arc<Self>, worker: u64, caller: RendererId) {
+        self.enter(|state| {
+            if state
+                .hosts
+                .get(&worker)
+                .is_none_or(|host| host.assignment.renderer() != caller)
+            {
+                return;
+            }
+            let Some((storage_key, registration)) = state.registration_for_worker(worker) else {
+                return;
+            };
+            if registration
+                .active
+                .as_ref()
+                .is_none_or(|active| active.id != worker)
+            {
+                return;
+            }
+            let Some(snapshot) = state.registry.worker(worker) else {
+                return;
+            };
+            let mut deliveries = Vec::new();
+            let matching_ids: Vec<ClientId> = state
+                .clients
+                .iter()
+                .filter(|(_, entry)| {
+                    entry.storage.as_ref() == Some(&storage_key)
+                        && entry.controller != Some(worker)
+                        && Url::parse(&entry.url).is_ok_and(|parsed| {
+                            state
+                                .registry
+                                .matching(&storage_key, &parsed)
+                                .is_some_and(|matched| matched.scope == registration.scope)
+                        })
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in matching_ids {
+                if let Some(entry) = state.clients.get_mut(&id) {
+                    entry.controller = Some(worker);
+                    entry.scope = Some(registration.scope.clone());
+                    deliveries.push((
+                        entry.reference,
+                        ServiceWorkerClient {
+                            id,
+                            url: entry.url.clone(),
+                        },
+                    ));
+                }
+            }
+            for (reference, client) in deliveries {
+                state.deliver_to(
+                    reference.renderer,
+                    reference.assignment,
+                    Some(reference.frame),
+                    ServiceWorkerEvent::ControllerChanged {
+                        client,
+                        worker: Some(snapshot.clone()),
+                    },
+                );
+            }
+        });
+    }
+
+    // https://html.spec.whatwg.org/multipage/web-messaging.html#messageport — a client transferring a port names it by a token bound to its own client reference.
+    pub(crate) fn register_port(
+        &self,
+        storage_key: Option<&StorageKey>,
+        client: ClientRef,
+        client_url: &str,
+        endpoint: Option<u64>,
+    ) -> String {
+        let mut state = self.lock();
+        let _id = state.client_for(client, client_url, storage_key);
+        state.next_port = state.next_port.saturating_add(1);
+        let token = format!("sw-port-{}", state.next_port);
+        state.port_tokens.insert(token.clone(), (client, endpoint));
+        token
+    }
+
+    // https://html.spec.whatwg.org/multipage/web-messaging.html#messageport
+    pub(crate) fn post_port(&self, token: &str, data: String, caller: RendererId) {
+        let mut state = self.lock();
+        let hosted = state
+            .hosts
+            .values()
+            .any(|host| host.assignment.renderer() == caller);
+        if !hosted {
+            return;
+        }
+        let Some((reference, endpoint)) = state.port_tokens.get(token).copied() else {
+            return;
+        };
+        state.deliver_to(
+            reference.renderer,
+            reference.assignment,
+            Some(reference.frame),
+            ServiceWorkerEvent::PortMessage {
+                token: token.to_owned(),
+                data,
+                endpoint,
+            },
+        );
+    }
+
+    // https://w3c.github.io/ServiceWorker/#run-service-worker-algorithm — a worker still starting or a registration job still running is work a host driving a paused clock must not skip past.
+    pub(crate) fn has_pending_work(&self) -> bool {
+        let state = self.lock();
+        !state.starting_ids.is_empty()
+            || !state.starting.is_empty()
+            || !state.jobs.is_empty()
+            || !state.job_workers.is_empty()
+    }
+
     // https://w3c.github.io/ServiceWorker/#soft-update-algorithm
     pub(crate) fn update(
         self: &Arc<Self>,
@@ -1307,17 +1698,22 @@ impl ServiceWorkerBroker {
         scope: &Url,
         client_url: &str,
         data: String,
+        ports: Vec<String>,
         client: ClientRef,
     ) -> bool {
         let mut posted = false;
         self.enter(|state| {
-            let id = state.new_client(client, client_url);
+            let (id, created) = state.client_for(client, client_url, Some(storage_key));
             let Some(registration) = state.registry.registration(storage_key, scope) else {
-                state.clients.remove(&id);
+                if created {
+                    state.remove_client(&id);
+                }
                 return;
             };
             let Some(worker) = registration.active.as_ref() else {
-                state.clients.remove(&id);
+                if created {
+                    state.remove_client(&id);
+                }
                 return;
             };
             if state.registry.is_running(worker.id) {
@@ -1328,6 +1724,7 @@ impl ServiceWorkerBroker {
                         worker: worker.id,
                         data,
                         client,
+                        ports,
                     },
                 );
                 Self::touch(self, state, worker.id);
@@ -1336,7 +1733,11 @@ impl ServiceWorkerBroker {
                     .pending
                     .entry(worker.id)
                     .or_default()
-                    .push(PendingMessage { client: id, data });
+                    .push(PendingMessage {
+                        client: id,
+                        data,
+                        ports,
+                    });
                 if let Ok(script_url) = Url::parse(&registration.script_url) {
                     state.request_start(
                         worker.id,
@@ -1369,6 +1770,7 @@ impl ServiceWorkerBroker {
     // https://w3c.github.io/ServiceWorker/#update-algorithm — step 8
     pub(crate) fn script_loaded(self: &Arc<Self>, worker: u64, loaded: bool, caller: RendererId) {
         self.enter(|state| {
+            state.starting_ids.remove(&worker);
             if state
                 .hosts
                 .get(&worker)
@@ -1567,7 +1969,10 @@ fn extension_of_key(key: &StorageKey) -> Option<ExtensionId> {
 
 #[cfg(test)]
 mod tests {
-    use super::{State, StorageKey};
+    use super::{ClientRef, ClientShape, State, StorageKey};
+    use crate::manager::RendererId;
+    use crate::wire::RendererAssignmentId;
+    use url::Url;
 
     // https://w3c.github.io/ServiceWorker/#update-algorithm — step 8 — the renderer reports the script loaded after the top-level script runs, so an in-flight browser-owned job still names its worker's storage key
     #[test]
@@ -1578,5 +1983,79 @@ mod tests {
         state.job_storage.insert(7, key.clone());
         assert_eq!(state.worker_storage_key(3), Some(&key));
         assert_eq!(state.worker_storage_key(4), None);
+    }
+
+    fn client_reference(frame: renderer::FrameId) -> ClientRef {
+        ClientRef {
+            renderer: RendererId(1),
+            assignment: RendererAssignmentId::new(1),
+            frame,
+            space: net::AddressSpace::Public,
+        }
+    }
+
+    // https://w3c.github.io/ServiceWorker/#service-worker-client-concept — a client created after activation is controlled by the active worker; a client created before any registration is not, and the same settings object keeps one client across messages.
+    #[test]
+    fn a_client_created_under_an_active_worker_is_controlled_by_it() {
+        let mut state = State::default();
+        let key = StorageKey::new("https://example.test/");
+        let before = client_reference(renderer::FrameId::new(1));
+        let early = state.create_client(
+            before,
+            "https://example.test/page",
+            Some(&key),
+            ClientShape {
+                frame_type: "nested",
+                client_type: "window",
+                visibility_state: None,
+                focused: None,
+            },
+        );
+        assert_eq!(
+            state.registered_client(&early).expect("client").controller,
+            None
+        );
+        let snapshot = state.registry.restore_active(
+            &key,
+            Url::parse("https://example.test/sw.js").expect("script"),
+            Url::parse("https://example.test/").expect("scope"),
+            service_workers::WorkerType::Classic,
+        );
+        let worker = snapshot.active.expect("active worker");
+        let after = client_reference(renderer::FrameId::new(2));
+        let controlled = state.create_client(
+            after,
+            "https://example.test/page#2",
+            Some(&key),
+            ClientShape {
+                frame_type: "nested",
+                client_type: "window",
+                visibility_state: Some("visible".to_owned()),
+                focused: Some(true),
+            },
+        );
+        let registered = state
+            .registered_client(&controlled)
+            .expect("controlled client");
+        assert_eq!(registered.controller, Some(worker));
+        assert_eq!(registered.scope.as_deref(), Some("https://example.test/"));
+        assert_eq!(registered.info.frame_type, "nested");
+        assert_eq!(registered.info.visibility_state.as_deref(), Some("visible"));
+        assert_eq!(registered.info.focused, Some(true));
+        let (reused, created) = state.client_for(after, "https://example.test/page#2", Some(&key));
+        assert_eq!((reused, created), (controlled.clone(), false));
+        let replaced = state.create_client(
+            after,
+            "https://example.test/page#3",
+            Some(&key),
+            ClientShape {
+                frame_type: "nested",
+                client_type: "window",
+                visibility_state: None,
+                focused: None,
+            },
+        );
+        assert_ne!(replaced, controlled);
+        assert!(state.registered_client(&controlled).is_none());
     }
 }

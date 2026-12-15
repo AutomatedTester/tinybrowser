@@ -18,6 +18,7 @@
     const registrations = new Map();
     const workers = new Map();
     const jobs = new Map();
+    const portTokens = new Map();
 
     const state = (value) => {
       let slot = slots.get(value);
@@ -141,7 +142,48 @@
         if (slot.state === 'redundant') {
           return;
         }
-        host.__tbServiceWorkerPostMessage(slot.scope, JSON.stringify(message));
+        // https://html.spec.whatwg.org/multipage/web-messaging.html#messageport — a transferred port crosses renderers by a browser token bound to this client; the port itself stays here.
+        const tokens = new Map();
+        const tokenFor = (port) => {
+          let token = tokens.get(port);
+          if (token === undefined) {
+            const data = portData.get(port);
+            token = host.__tbServiceWorkerPortRegister(
+              data === undefined ? null : String(data.id),
+            );
+            tokens.set(port, token);
+            portTokens.set(token, port);
+          }
+          return token;
+        };
+        const portData = host.slots('tinybrowser.messageport.data');
+        const encode = (value) => {
+          if (value === null || typeof value !== 'object') {
+            return value;
+          }
+          if (portData.get(value) !== undefined) {
+            return { '__tinybrowser_sw_port__': tokenFor(value) };
+          }
+          if (Array.isArray(value)) {
+            return value.map(encode);
+          }
+          const out = {};
+          for (const key of Object.keys(value)) {
+            out[key] = encode(value[key]);
+          }
+          return out;
+        };
+        const ports = [];
+        const transfer =
+          arguments.length > 1 && arguments[1] !== undefined && arguments[1] !== null
+            ? arguments[1]
+            : [];
+        for (const item of transfer) {
+          if (portData.get(item) !== undefined) {
+            ports.push(tokenFor(item));
+          }
+        }
+        host.__tbServiceWorkerPostMessage(slot.scope, JSON.stringify(encode(message)), ports);
       }
     }
     Object.defineProperty(ServiceWorker.prototype, Symbol.toStringTag, {
@@ -196,8 +238,9 @@
       constructor() {
         throw new TypeError('Illegal constructor');
       }
+      // https://w3c.github.io/ServiceWorker/#service-worker-container-controller
       get controller() {
-        return null;
+        return state(container).controllerWorker || null;
       }
       get ready() {
         return container.readyPromise();
@@ -296,7 +339,23 @@
       readyResolve: null,
       onmessage: null,
       onmessageerror: null,
+      controllerWorker: null,
     });
+    // https://w3c.github.io/ServiceWorker/#service-worker-client-concept — this document is a client from its first script, and its controller is the active worker whose scope matched at creation.
+    if (typeof host.__tbServiceWorkerClient === 'function') {
+      try {
+        const created = JSON.parse(
+          host.__tbServiceWorkerClient(document.hasFocus(), document.visibilityState) || 'null',
+        );
+        if (created !== null && created.controller !== null && created.controller !== undefined) {
+          const worker = workerFor(created.controller);
+          if (created.scope) {
+            state(worker).scope = created.scope;
+          }
+          state(container).controllerWorker = worker;
+        }
+      } catch (error) {}
+    }
     // https://w3c.github.io/ServiceWorker/#navigator-service-worker-ready — `ready` resolves with the registration whose scope most specifically matches the client.
     const readyMatches = (registration) => {
       const slot = state(registration);
@@ -339,6 +398,13 @@
             }
           }
         }
+        const containerSlot = state(container);
+        if (
+          containerSlot.controllerWorker !== null &&
+          state(containerSlot.controllerWorker).scope === payload.scope
+        ) {
+          containerSlot.controllerWorker = null;
+        }
         return;
       }
       if (kind === 'Resolved') {
@@ -364,6 +430,23 @@
           jobs.delete(payload.job);
           job.resolve(payload.removed);
         }
+        return;
+      }
+      if (kind === 'PortMessage') {
+        const port = portTokens.get(payload.token);
+        if (port !== undefined) {
+          host.__tbDispatchTargetTrusted(
+            port,
+            new MessageEvent('message', { data: JSON.parse(payload.data) }),
+          );
+        }
+        return;
+      }
+      if (kind === 'ControllerChanged') {
+        state(container).controllerWorker =
+          payload.worker === null || payload.worker === undefined
+            ? null
+            : workerFor(payload.worker);
         return;
       }
       if (kind === 'ClientMessage') {
@@ -578,31 +661,123 @@
         host.__tbServiceWorkerPostClientMessage(this.id, JSON.stringify(message));
       }
     }
-    const client = (data) => {
+    const clientOf = (data) => {
       let value = clientObjects.get(data.id);
       if (value === undefined) {
         value = Object.create(Client.prototype);
-        value.id = data.id;
-        value.url = data.url;
-        value.type = 'window';
-        value.frameType = 'top-level';
         clientObjects.set(data.id, value);
       }
+      value.id = data.id;
+      value.url = data.url;
+      value.type = data.type || 'window';
+      value.frameType = data.frameType || 'top-level';
+      value.visibilityState =
+        data.visibilityState === null || data.visibilityState === undefined
+          ? undefined
+          : data.visibilityState;
+      value.focused =
+        data.focused === null || data.focused === undefined ? undefined : data.focused;
       return value;
+    };
+
+    const client = (data) => clientOf(data);
+
+    // https://html.spec.whatwg.org/multipage/web-messaging.html#messageport — a port transferred from a client is a facade whose posts relay through the browser to that client's port.
+    const portFacades = new Map();
+    const portFacade = (token) => {
+      let facade = portFacades.get(token);
+      if (facade === undefined) {
+        facade = Object.create(globalThis.MessagePort.prototype);
+        Object.defineProperty(facade, 'onmessage', {
+          value: null,
+          writable: true,
+          configurable: true,
+        });
+        Object.defineProperty(facade, 'onmessageerror', {
+          value: null,
+          writable: true,
+          configurable: true,
+        });
+        Object.defineProperty(facade, 'postMessage', {
+          value: (value) => {
+            if (typeof host.__tbEncodeMessage === 'function') {
+              host.__tbServiceWorkerPortPost(token, host.__tbEncodeMessage(value).payload);
+            } else {
+              host.__tbServiceWorkerPortPost(token, JSON.stringify(value));
+            }
+          },
+        });
+        Object.defineProperty(facade, 'start', { value: () => {} });
+        Object.defineProperty(facade, 'close', { value: () => {} });
+        portFacades.set(token, facade);
+      }
+      return facade;
+    };
+
+    const revivePorts = (value) => {
+      if (value === null || typeof value !== 'object') {
+        return value;
+      }
+      if (
+        typeof value.__tinybrowser_sw_port__ === 'string' &&
+        Object.keys(value).length === 1
+      ) {
+        return portFacade(value.__tinybrowser_sw_port__);
+      }
+      if (Array.isArray(value)) {
+        return value.map(revivePorts);
+      }
+      const out = {};
+      for (const key of Object.keys(value)) {
+        out[key] = revivePorts(value[key]);
+      }
+      return out;
     };
 
     class Clients {
       constructor() {
         throw new TypeError('Illegal constructor');
       }
-      matchAll() {
-        return Promise.resolve(Array.from(clientObjects.values()));
+      // https://w3c.github.io/ServiceWorker/#clients-matchall
+      matchAll(options) {
+        const opts = options === undefined || options === null ? {} : Object(options);
+        const type = opts.type === undefined ? 'window' : String(opts.type);
+        if (
+          type !== 'window' &&
+          type !== 'all' &&
+          type !== 'worker' &&
+          type !== 'sharedworker'
+        ) {
+          return Promise.reject(
+            new TypeError(`Failed to execute 'matchAll' on 'Clients': invalid client type '${type}'`),
+          );
+        }
+        const includeUncontrolled = Boolean(opts.includeUncontrolled);
+        if (typeof host.__tbServiceWorkerClients !== 'function') {
+          return Promise.resolve(Array.from(clientObjects.values()));
+        }
+        return Promise.resolve(
+          host
+            .__tbServiceWorkerClients(includeUncontrolled, type === 'all' ? null : type)
+            .map((json) => clientOf(JSON.parse(json))),
+        );
       }
+      // https://w3c.github.io/ServiceWorker/#clients-claim-algorithm
       claim() {
+        if (typeof host.__tbServiceWorkerClaim === 'function') {
+          host.__tbServiceWorkerClaim();
+        }
         return Promise.resolve();
       }
-      get() {
-        return Promise.resolve(undefined);
+      get(id) {
+        if (typeof host.__tbServiceWorkerClients !== 'function') {
+          return Promise.resolve(clientObjects.get(String(id)));
+        }
+        const found = host
+          .__tbServiceWorkerClients(true, null)
+          .map((json) => clientOf(JSON.parse(json)))
+          .find((candidate) => candidate.id === String(id));
+        return Promise.resolve(found);
       }
       openWindow(_url) {
         return Promise.reject(new TypeError('openWindow is not supported'));
@@ -698,10 +873,10 @@
       if (kind === 'Message') {
         const source = client(payload.client);
         const event = new ExtendableMessageEvent('message', {
-          data: JSON.parse(payload.data),
+          data: revivePorts(JSON.parse(payload.data)),
           origin: new URL(payload.client.url).origin,
           source,
-          ports: Object.freeze([]),
+          ports: Object.freeze((payload.ports || []).map(portFacade)),
         });
         try {
           target.dispatchEvent(event);
@@ -711,5 +886,17 @@
         finish(event, 'message');
       }
     };
+  }
+
+  // https://w3c.github.io/ServiceWorker/#service-worker-client-concept — a dedicated or shared worker is a client from its first script.
+  if (isWorker && !isServiceWorker && typeof host.__tbServiceWorkerWorkerClient === 'function') {
+    try {
+      host.__tbServiceWorkerWorkerClient(
+        host.__tbIsSharedWorker === true ? 'sharedworker' : 'worker',
+        globalThis.location && globalThis.location.href
+          ? globalThis.location.href
+          : host.__tbWorkerURL,
+      );
+    } catch (error) {}
   }
 })();

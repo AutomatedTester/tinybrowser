@@ -638,6 +638,7 @@ impl ServiceWorkerHost for NullServices {
         _scope: &str,
         _data: &str,
         _client_url: &str,
+        _ports: &[String],
     ) -> bool {
         false
     }

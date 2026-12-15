@@ -2242,8 +2242,38 @@ impl Engine {
             | ServiceWorkerEvent::Gone { .. } => {
                 self.queue_service_worker_notice(&event);
             }
-            ServiceWorkerEvent::ClientMessage { .. } => {
+            ServiceWorkerEvent::ClientMessage { .. }
+            | ServiceWorkerEvent::ControllerChanged { .. } => {
                 self.queue_service_worker_notice_to(&event, frame);
+            }
+            // https://html.spec.whatwg.org/multipage/web-messaging.html#messageport — a relayed port message posts from the transferred endpoint in this renderer, so its peer receives it in its own realm.
+            ServiceWorkerEvent::PortMessage { .. } => {
+                let endpoint = match &event {
+                    ServiceWorkerEvent::PortMessage { endpoint, .. } => *endpoint,
+                    _ => None,
+                };
+                match endpoint {
+                    Some(endpoint) => {
+                        let ServiceWorkerEvent::PortMessage { data, .. } = event else {
+                            return;
+                        };
+                        let message = crate::messaging::SerializedMessage::new(data, Vec::new());
+                        let mut shared = self.runtime.shared.lock();
+                        let before = shared.deliveries.len();
+                        let crate::messaging::Shared {
+                            ports: table,
+                            deliveries,
+                            ..
+                        } = &mut *shared;
+                        table.post(endpoint, message, deliveries);
+                        let woke = deliveries.len() > before;
+                        drop(shared);
+                        if woke {
+                            self.runtime.wake.notify_one();
+                        }
+                    }
+                    None => self.queue_service_worker_notice_to(&event, frame),
+                }
             }
         }
     }
@@ -6793,6 +6823,7 @@ mod messaging_tests {
                     id: service_workers::ClientId::new("live-client"),
                     url: scope.to_owned(),
                 },
+                ports: Vec::new(),
             },
             None,
         );

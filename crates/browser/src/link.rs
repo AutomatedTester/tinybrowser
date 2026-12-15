@@ -4184,11 +4184,81 @@ fn route_service_worker_call(
             scope,
             data,
             client_url,
+            ports,
         } => {
             let door = ServiceWorkerDoor::open(context, assignment, &broker, frame, &client_url)?;
-            door.post_message(&scope, data)
+            door.post_message(&scope, data, ports)
+        }
+        other => route_service_worker_worker_call(context, assignment, &broker, other),
+    }
+}
+
+fn route_service_worker_worker_call(
+    context: &ServiceContext,
+    assignment: &Assignment,
+    broker: &Arc<crate::service_worker::ServiceWorkerBroker>,
+    call: ServiceWorkerCall,
+) -> Result<ServiceWorkerReply, RendererViolation> {
+    match call {
+        ServiceWorkerCall::PortRegister {
+            frame,
+            client_url,
+            endpoint,
+        } => {
+            let door = ServiceWorkerDoor::open(context, assignment, broker, frame, &client_url)?;
+            Ok(ServiceWorkerReply::PortRegistered(Some(
+                door.register_port(endpoint),
+            )))
+        }
+        ServiceWorkerCall::PortPost { token, data } => {
+            broker.post_port(&token, data, context.renderer);
+            Ok(ServiceWorkerReply::Unit)
         }
         // https://w3c.github.io/ServiceWorker/#service-workerglobalscope-interface
+        ServiceWorkerCall::ClientCreated {
+            frame,
+            client_url,
+            frame_type,
+            focused,
+            visibility_state,
+        } => {
+            let Some(door) =
+                ServiceWorkerDoor::open_client(context, assignment, broker, frame, &client_url)
+            else {
+                return Ok(ServiceWorkerReply::ClientCreated(None));
+            };
+            Ok(ServiceWorkerReply::ClientCreated(Some(
+                door.client_created(&frame_type, focused, &visibility_state),
+            )))
+        }
+        ServiceWorkerCall::Clients {
+            worker,
+            include_uncontrolled,
+            client_type,
+        } => Ok(ServiceWorkerReply::Clients(broker.clients_for_worker(
+            worker,
+            context.renderer,
+            include_uncontrolled,
+            client_type.as_deref(),
+        ))),
+        ServiceWorkerCall::WorkerClientCreated {
+            frame,
+            client_url,
+            client_type,
+        } => {
+            let Some(door) =
+                ServiceWorkerDoor::open_client(context, assignment, broker, frame, &client_url)
+            else {
+                return Ok(ServiceWorkerReply::ClientCreated(None));
+            };
+            Ok(ServiceWorkerReply::ClientCreated(Some(
+                door.worker_client_created(&client_type),
+            )))
+        }
+        ServiceWorkerCall::Claim { worker } => {
+            broker.claim(worker, context.renderer);
+            Ok(ServiceWorkerReply::Unit)
+        }
         ServiceWorkerCall::SkipWaiting { worker } => {
             broker.skip_waiting(worker, context.renderer);
             Ok(ServiceWorkerReply::Unit)
@@ -4222,6 +4292,12 @@ fn route_service_worker_call(
             broker.extension_event_dispatched(worker, context.renderer);
             Ok(ServiceWorkerReply::Unit)
         }
+        ServiceWorkerCall::Register { .. }
+        | ServiceWorkerCall::GetRegistration { .. }
+        | ServiceWorkerCall::GetRegistrations { .. }
+        | ServiceWorkerCall::Update { .. }
+        | ServiceWorkerCall::Unregister { .. }
+        | ServiceWorkerCall::PostMessage { .. } => Err(RendererViolation),
     }
 }
 
@@ -4244,7 +4320,10 @@ impl ServiceWorkerDoor {
         let Some(tab) = assignment.tab() else {
             return Err(RendererViolation);
         };
-        if frame != FrameId::MAIN && context.tabs.frame_parent(tab, frame).is_none() {
+        if frame != FrameId::MAIN
+            && frame.as_worker().is_none()
+            && context.tabs.frame_parent(tab, frame).is_none()
+        {
             return Err(RendererViolation);
         }
         let url = Url::parse(client_url).map_err(|_| RendererViolation)?;
@@ -4259,6 +4338,31 @@ impl ServiceWorkerDoor {
                 space,
             },
             storage: service_worker_storage(&context.tabs, assignment, client_url)?,
+            client_url: client_url.to_owned(),
+        })
+    }
+
+    // https://w3c.github.io/ServiceWorker/#service-worker-client-concept — realm bootstrap registers its client before the async FrameAttached notice reaches TabRegistry, so an unattached child frame must not be treated as a renderer violation.
+    fn open_client(
+        context: &ServiceContext,
+        assignment: &Assignment,
+        broker: &Arc<crate::service_worker::ServiceWorkerBroker>,
+        frame: FrameId,
+        client_url: &str,
+    ) -> Option<Self> {
+        assignment.tab()?;
+        let url = Url::parse(client_url).ok()?;
+        let space = assignment.address_space(&context.tabs, &web_origin::from_url(&url));
+        let storage = service_worker_storage(&context.tabs, assignment, client_url).ok()?;
+        Some(Self {
+            broker: Arc::clone(broker),
+            client: crate::service_worker::ClientRef {
+                renderer: context.renderer,
+                assignment: assignment.id(),
+                frame,
+                space,
+            },
+            storage,
             client_url: client_url.to_owned(),
         })
     }
@@ -4340,11 +4444,57 @@ impl ServiceWorkerDoor {
         })
     }
 
+    // https://w3c.github.io/ServiceWorker/#service-worker-client-concept
+    fn client_created(
+        self,
+        frame_type: &str,
+        focused: bool,
+        visibility_state: &str,
+    ) -> service_workers::RegisteredClient {
+        self.broker.client_created(
+            self.storage.as_ref(),
+            self.client,
+            &self.client_url,
+            crate::service_worker::ClientShape {
+                frame_type,
+                client_type: "window",
+                visibility_state: Some(visibility_state.to_owned()),
+                focused: Some(focused),
+            },
+        )
+    }
+
+    // https://w3c.github.io/ServiceWorker/#service-worker-client-concept
+    fn worker_client_created(self, client_type: &str) -> service_workers::RegisteredClient {
+        self.broker.client_created(
+            self.storage.as_ref(),
+            self.client,
+            &self.client_url,
+            crate::service_worker::ClientShape {
+                frame_type: "none",
+                client_type,
+                visibility_state: None,
+                focused: None,
+            },
+        )
+    }
+
+    // https://html.spec.whatwg.org/multipage/web-messaging.html#messageport
+    fn register_port(self, endpoint: Option<u64>) -> String {
+        self.broker.register_port(
+            self.storage.as_ref(),
+            self.client,
+            &self.client_url,
+            endpoint,
+        )
+    }
+
     // https://w3c.github.io/ServiceWorker/#service-worker-postmessage
     fn post_message(
         self,
         scope: &str,
         data: String,
+        ports: Vec<String>,
     ) -> Result<ServiceWorkerReply, RendererViolation> {
         let Some(storage_key) = self.storage else {
             return Ok(ServiceWorkerReply::Error(
@@ -4353,10 +4503,14 @@ impl ServiceWorkerDoor {
         };
         let scope = parse_service_worker_url(scope)?;
         Ok(
-            if self
-                .broker
-                .post_message(&storage_key, &scope, &self.client_url, data, self.client)
-            {
+            if self.broker.post_message(
+                &storage_key,
+                &scope,
+                &self.client_url,
+                data,
+                ports,
+                self.client,
+            ) {
                 ServiceWorkerReply::Posted
             } else {
                 ServiceWorkerReply::Error(service_workers::JobError::NotFound)

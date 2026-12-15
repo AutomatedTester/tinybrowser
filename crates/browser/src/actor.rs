@@ -4784,12 +4784,17 @@ async fn serve_document_generation(tab: &mut Tab, frame: FrameId, reply: ReplySe
 }
 
 async fn serve_schedule_state(tab: &mut Tab, reply: ReplySender<renderer::ScheduleState>) {
-    answer(
-        reply,
-        tab.renderer_request(RendererCommand::ScheduleState)
-            .await
-            .and_then(reply_schedule_state),
-    );
+    // https://w3c.github.io/ServiceWorker/#run-service-worker-algorithm — a worker starting in another renderer is work this tab's paused-clock host must not skip past, so it reports as worker activity.
+    let pending = tab.partition.service_workers.has_pending_work();
+    let schedule = tab
+        .renderer_request(RendererCommand::ScheduleState)
+        .await
+        .and_then(reply_schedule_state)
+        .map(|mut schedule| {
+            schedule.active_workers |= pending;
+            schedule
+        });
+    answer(reply, schedule);
 }
 
 async fn serve_dom(

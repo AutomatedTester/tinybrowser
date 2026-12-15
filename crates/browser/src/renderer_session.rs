@@ -543,6 +543,72 @@ impl ServiceWorkerHost for HostServices {
         ));
     }
 
+    // https://w3c.github.io/ServiceWorker/#service-worker-client-concept
+    fn service_worker_client(
+        &self,
+        frame: FrameId,
+        client_url: &str,
+        frame_type: &str,
+        focused: bool,
+        visibility_state: &str,
+    ) -> Option<service_workers::RegisteredClient> {
+        match self.call(ServiceCall::ServiceWorker(
+            ServiceWorkerCall::ClientCreated {
+                frame,
+                client_url: client_url.to_owned(),
+                frame_type: frame_type.to_owned(),
+                focused,
+                visibility_state: visibility_state.to_owned(),
+            },
+        )) {
+            Some(ServiceReply::ServiceWorker(ServiceWorkerReply::ClientCreated(client))) => client,
+            _ => None,
+        }
+    }
+
+    // https://w3c.github.io/ServiceWorker/#clients-matchall
+    fn service_worker_clients(
+        &self,
+        worker: u64,
+        include_uncontrolled: bool,
+        client_type: Option<&str>,
+    ) -> Vec<service_workers::ClientInfo> {
+        match self.call(ServiceCall::ServiceWorker(ServiceWorkerCall::Clients {
+            worker,
+            include_uncontrolled,
+            client_type: client_type.map(str::to_owned),
+        })) {
+            Some(ServiceReply::ServiceWorker(ServiceWorkerReply::Clients(clients))) => clients,
+            _ => Vec::new(),
+        }
+    }
+
+    // https://w3c.github.io/ServiceWorker/#service-worker-client-concept
+    fn service_worker_worker_client(
+        &self,
+        frame: FrameId,
+        client_url: &str,
+        client_type: &str,
+    ) -> Option<service_workers::RegisteredClient> {
+        match self.call(ServiceCall::ServiceWorker(
+            ServiceWorkerCall::WorkerClientCreated {
+                frame,
+                client_url: client_url.to_owned(),
+                client_type: client_type.to_owned(),
+            },
+        )) {
+            Some(ServiceReply::ServiceWorker(ServiceWorkerReply::ClientCreated(client))) => client,
+            _ => None,
+        }
+    }
+
+    // https://w3c.github.io/ServiceWorker/#clients-claim-algorithm
+    fn service_worker_claim(&self, worker: u64) {
+        let _reply = self.call(ServiceCall::ServiceWorker(ServiceWorkerCall::Claim {
+            worker,
+        }));
+    }
+
     fn register_service_worker(
         &self,
         frame: FrameId,
@@ -647,6 +713,7 @@ impl ServiceWorkerHost for HostServices {
         scope: &str,
         data: &str,
         client_url: &str,
+        ports: &[String],
     ) -> bool {
         matches!(
             self.call(ServiceCall::ServiceWorker(ServiceWorkerCall::PostMessage {
@@ -654,9 +721,37 @@ impl ServiceWorkerHost for HostServices {
                 scope: scope.to_owned(),
                 data: data.to_owned(),
                 client_url: client_url.to_owned(),
+                ports: ports.to_vec(),
             })),
             Some(ServiceReply::ServiceWorker(ServiceWorkerReply::Posted))
         )
+    }
+
+    // https://html.spec.whatwg.org/multipage/web-messaging.html#messageport
+    fn service_worker_port_register(
+        &self,
+        frame: FrameId,
+        client_url: &str,
+        endpoint: Option<u64>,
+    ) -> Option<String> {
+        match self.call(ServiceCall::ServiceWorker(
+            ServiceWorkerCall::PortRegister {
+                frame,
+                client_url: client_url.to_owned(),
+                endpoint,
+            },
+        )) {
+            Some(ServiceReply::ServiceWorker(ServiceWorkerReply::PortRegistered(token))) => token,
+            _ => None,
+        }
+    }
+
+    // https://html.spec.whatwg.org/multipage/web-messaging.html#messageport
+    fn service_worker_port_post(&self, token: &str, data: &str) {
+        let _reply = self.call(ServiceCall::ServiceWorker(ServiceWorkerCall::PortPost {
+            token: token.to_owned(),
+            data: data.to_owned(),
+        }));
     }
 
     fn skip_service_worker_waiting(&self, worker: u64) {
