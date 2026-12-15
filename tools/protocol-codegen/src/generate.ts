@@ -3,6 +3,7 @@ import { dirname, join, resolve } from "node:path"
 
 import { emitBidiEffectModule, emitBidiErrorModule, emitBidiPromiseModule, loadBidiProtocol } from "./bidi.ts"
 import { PACKAGE_DIR, allocateNames, loadProtocol } from "./protocol.ts"
+import { CDP_RUST_OUTPUT, emitCdpRust, readCdpRustConfig } from "./rust-cdp.ts"
 import { emitEffectModule, emitPromiseModule } from "./schemas.ts"
 
 const CDP_HEADER =
@@ -18,6 +19,7 @@ export const OUTPUTS = [
   "packages/sdk/src/generated/bidi.ts",
   "packages/sdk/src/generated/bidi-errors.ts",
   "packages/sdk/src/promise/generated/bidi.ts",
+  CDP_RUST_OUTPUT,
 ] as const
 
 export function generate(root = REPOSITORY_DIR): void {
@@ -30,6 +32,7 @@ export function generate(root = REPOSITORY_DIR): void {
     "packages/sdk/src/generated/bidi.ts": BIDI_HEADER + emitBidiEffectModule(bidi),
     "packages/sdk/src/generated/bidi-errors.ts": BIDI_HEADER + emitBidiErrorModule(bidi),
     "packages/sdk/src/promise/generated/bidi.ts": BIDI_HEADER + emitBidiPromiseModule(bidi),
+    [CDP_RUST_OUTPUT]: emitCdpRust(domains, readCdpRustConfig(REPOSITORY_DIR)),
   }
   for (const [path, source] of Object.entries(files)) {
     const target = join(root, path)
@@ -43,10 +46,12 @@ if (import.meta.main) {
   const domains = loadProtocol()
   const names = allocateNames(domains)
   const bidi = loadBidiProtocol()
+  const rust = readCdpRustConfig(REPOSITORY_DIR)
   console.log(
     `generated ${domains.length} CDP domains, ${names.type.size} types, ${names.commandParams.size} commands, ${names.eventParams.size} events`,
   )
   console.log(
     `generated ${new Set(bidi.commands.map((command) => command.module)).size} BiDi modules, ${bidi.definitions.length} definitions, ${bidi.commands.length} commands, ${bidi.events.length} events, ${bidi.errorCodes.length} error codes`,
   )
+  console.log(`generated Rust CDP for ${rust.commands.length} commands and ${rust.events.length} events`)
 }

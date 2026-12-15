@@ -2,7 +2,8 @@
 
 Generates the Chrome DevTools Protocol and WebDriver BiDi types from the
 vendored specs in `vendor/`, for `@tinybrowser/sdk` (`packages/sdk/src/generated`,
-`packages/sdk/src/promise/generated`). The generated
+`packages/sdk/src/promise/generated`)
+and the engine's Rust protocol crates (`crates/cdp-protocol/generated/lib.rs`). The generated
 files are committed. Do not edit them by hand.
 
 ```sh

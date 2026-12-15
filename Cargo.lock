@@ -429,6 +429,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "cdp-protocol"
+version = "0.0.24"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
