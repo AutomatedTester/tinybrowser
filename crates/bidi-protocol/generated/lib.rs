@@ -410,13 +410,11 @@ pub mod browser {
     impl<'de> serde::Deserialize<'de> for SetClientWindowStateParameters {
         fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
             let value = <serde_json::Value as serde::Deserialize>::deserialize(deserializer)?;
-            if let Ok(parsed) = serde_json::from_value(value.clone()) {
-                return Ok(Self::Variant1(parsed));
+            match value.get("state").and_then(serde_json::Value::as_str) {
+                Some("fullscreen" | "maximized" | "minimized") => serde_json::from_value(value).map(Self::Variant1).map_err(serde::de::Error::custom),
+                Some("normal") => serde_json::from_value(value).map(Self::Variant2).map_err(serde::de::Error::custom),
+                _ => Err(serde::de::Error::custom(format!("SetClientWindowStateParameters has no variant for {}: {value}", "state"))),
             }
-            if let Ok(parsed) = serde_json::from_value(value.clone()) {
-                return Ok(Self::Variant2(parsed));
-            }
-            Err(serde::de::Error::custom(format!("SetClientWindowStateParameters matches none of its variants: {value}")))
         }
     }
 
@@ -987,13 +985,11 @@ pub mod browsing_context {
     impl<'de> serde::Deserialize<'de> for DownloadEndParams {
         fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
             let value = <serde_json::Value as serde::Deserialize>::deserialize(deserializer)?;
-            if let Ok(parsed) = serde_json::from_value(value.clone()) {
-                return Ok(Self::DownloadCanceledParams(parsed));
+            match value.get("status").and_then(serde_json::Value::as_str) {
+                Some("canceled") => serde_json::from_value(value).map(Self::DownloadCanceledParams).map_err(serde::de::Error::custom),
+                Some("complete") => serde_json::from_value(value).map(Self::DownloadCompleteParams).map_err(serde::de::Error::custom),
+                _ => Err(serde::de::Error::custom(format!("DownloadEndParams has no variant for {}: {value}", "status"))),
             }
-            if let Ok(parsed) = serde_json::from_value(value.clone()) {
-                return Ok(Self::DownloadCompleteParams(parsed));
-            }
-            Err(serde::de::Error::custom(format!("DownloadEndParams matches none of its variants: {value}")))
         }
     }
 
@@ -2841,13 +2837,11 @@ pub mod emulation {
     impl<'de> serde::Deserialize<'de> for SetGeolocationOverrideParameters {
         fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
             let value = <serde_json::Value as serde::Deserialize>::deserialize(deserializer)?;
-            if let Ok(parsed) = serde_json::from_value(value.clone()) {
-                return Ok(Self::Coordinates(parsed));
+            match (value.get("coordinates").is_some(), value.get("error").is_some()) {
+                (true, false) => serde_json::from_value(value).map(Self::Coordinates).map_err(serde::de::Error::custom),
+                (false, true) => serde_json::from_value(value).map(Self::Error).map_err(serde::de::Error::custom),
+                _ => Err(serde::de::Error::custom(format!("SetGeolocationOverrideParameters needs exactly one of coordinates, error: {value}"))),
             }
-            if let Ok(parsed) = serde_json::from_value(value.clone()) {
-                return Ok(Self::Error(parsed));
-            }
-            Err(serde::de::Error::custom(format!("SetGeolocationOverrideParameters matches none of its variants: {value}")))
         }
     }
 
@@ -4554,13 +4548,11 @@ pub mod network {
     impl<'de> serde::Deserialize<'de> for ContinueWithAuthParameters {
         fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
             let value = <serde_json::Value as serde::Deserialize>::deserialize(deserializer)?;
-            if let Ok(parsed) = serde_json::from_value(value.clone()) {
-                return Ok(Self::Credentials(parsed));
+            match value.get("action").and_then(serde_json::Value::as_str) {
+                Some("provideCredentials") => serde_json::from_value(value).map(Self::Credentials).map_err(serde::de::Error::custom),
+                Some("default" | "cancel") => serde_json::from_value(value).map(Self::Variant2).map_err(serde::de::Error::custom),
+                _ => Err(serde::de::Error::custom(format!("ContinueWithAuthParameters has no variant for {}: {value}", "action"))),
             }
-            if let Ok(parsed) = serde_json::from_value(value.clone()) {
-                return Ok(Self::Variant2(parsed));
-            }
-            Err(serde::de::Error::custom(format!("ContinueWithAuthParameters matches none of its variants: {value}")))
         }
     }
 
@@ -7126,13 +7118,11 @@ pub mod script {
     impl<'de> serde::Deserialize<'de> for Target {
         fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
             let value = <serde_json::Value as serde::Deserialize>::deserialize(deserializer)?;
-            if let Ok(parsed) = serde_json::from_value(value.clone()) {
-                return Ok(Self::ContextTarget(parsed));
+            match (value.get("context").is_some(), value.get("realm").is_some()) {
+                (true, false) => serde_json::from_value(value).map(Self::ContextTarget).map_err(serde::de::Error::custom),
+                (false, true) => serde_json::from_value(value).map(Self::RealmTarget).map_err(serde::de::Error::custom),
+                _ => Err(serde::de::Error::custom(format!("Target needs exactly one of context, realm: {value}"))),
             }
-            if let Ok(parsed) = serde_json::from_value(value.clone()) {
-                return Ok(Self::RealmTarget(parsed));
-            }
-            Err(serde::de::Error::custom(format!("Target matches none of its variants: {value}")))
         }
     }
 
@@ -7714,22 +7704,14 @@ pub mod session {
     impl<'de> serde::Deserialize<'de> for ProxyConfiguration {
         fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
             let value = <serde_json::Value as serde::Deserialize>::deserialize(deserializer)?;
-            if let Ok(parsed) = serde_json::from_value(value.clone()) {
-                return Ok(Self::AutodetectProxyConfiguration(parsed));
+            match value.get("proxyType").and_then(serde_json::Value::as_str) {
+                Some("autodetect") => serde_json::from_value(value).map(Self::AutodetectProxyConfiguration).map_err(serde::de::Error::custom),
+                Some("direct") => serde_json::from_value(value).map(Self::DirectProxyConfiguration).map_err(serde::de::Error::custom),
+                Some("manual") => serde_json::from_value(value).map(Self::ManualProxyConfiguration).map_err(serde::de::Error::custom),
+                Some("pac") => serde_json::from_value(value).map(Self::PacProxyConfiguration).map_err(serde::de::Error::custom),
+                Some("system") => serde_json::from_value(value).map(Self::SystemProxyConfiguration).map_err(serde::de::Error::custom),
+                _ => Err(serde::de::Error::custom(format!("ProxyConfiguration has no variant for {}: {value}", "proxyType"))),
             }
-            if let Ok(parsed) = serde_json::from_value(value.clone()) {
-                return Ok(Self::DirectProxyConfiguration(parsed));
-            }
-            if let Ok(parsed) = serde_json::from_value(value.clone()) {
-                return Ok(Self::ManualProxyConfiguration(parsed));
-            }
-            if let Ok(parsed) = serde_json::from_value(value.clone()) {
-                return Ok(Self::PacProxyConfiguration(parsed));
-            }
-            if let Ok(parsed) = serde_json::from_value(value.clone()) {
-                return Ok(Self::SystemProxyConfiguration(parsed));
-            }
-            Err(serde::de::Error::custom(format!("ProxyConfiguration matches none of its variants: {value}")))
         }
     }
 
@@ -7817,13 +7799,11 @@ pub mod session {
     impl<'de> serde::Deserialize<'de> for UnsubscribeParameters {
         fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
             let value = <serde_json::Value as serde::Deserialize>::deserialize(deserializer)?;
-            if let Ok(parsed) = serde_json::from_value(value.clone()) {
-                return Ok(Self::UnsubscribeByAttributesRequest(parsed));
+            match (value.get("events").is_some(), value.get("subscriptions").is_some()) {
+                (true, false) => serde_json::from_value(value).map(Self::UnsubscribeByAttributesRequest).map_err(serde::de::Error::custom),
+                (false, true) => serde_json::from_value(value).map(Self::UnsubscribeByIdRequest).map_err(serde::de::Error::custom),
+                _ => Err(serde::de::Error::custom(format!("UnsubscribeParameters needs exactly one of events, subscriptions: {value}"))),
             }
-            if let Ok(parsed) = serde_json::from_value(value.clone()) {
-                return Ok(Self::UnsubscribeByIdRequest(parsed));
-            }
-            Err(serde::de::Error::custom(format!("UnsubscribeParameters matches none of its variants: {value}")))
         }
     }
 

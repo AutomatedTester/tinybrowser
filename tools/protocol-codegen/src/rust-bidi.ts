@@ -835,8 +835,18 @@ function emitUnion(model: Model, key: string, item: Item, body: UnionItem, docs:
     .join("")
   const typed = body.variants.filter((variant): variant is UnionVariant & { readonly type: RType } => variant.type !== undefined)
   const tag = typed.length === 0 ? undefined : tagField(model, typed)
+  const keys = typed.length < 2 || tag !== undefined ? undefined : distinguishingKeys(model, typed)
   let dispatch: string
-  if (typed.length === 0) {
+  if (keys !== undefined) {
+    const presence = keys.map((key) => `value.get(${rustString(key)}).is_some()`).join(", ")
+    const arms = typed
+      .map((variant, index) => {
+        const pattern = keys.map((_, other) => String(other === index)).join(", ")
+        return `            (${pattern}) => serde_json::from_value(value).map(Self::${variant.name}).map_err(serde::de::Error::custom),\n`
+      })
+      .join("")
+    dispatch = `        match (${presence}) {\n${arms}            _ => Err(serde::de::Error::custom(format!(${rustString(`${item.rustName} needs exactly one of ${keys.join(", ")}: {value}`)}))),\n        }\n`
+  } else if (typed.length === 0) {
     dispatch = `        Err(serde::de::Error::custom(format!(${rustString(`${item.rustName} is not one of its literals: {value}`)})))\n`
   } else if (tag !== undefined) {
     const arms = typed
@@ -856,8 +866,55 @@ function emitUnion(model: Model, key: string, item: Item, body: UnionItem, docs:
   return `${docs}${derives(model, key, [], false)}pub enum ${item.rustName} {\n${variants}}\n\nimpl serde::Serialize for ${item.rustName} {\n    fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {\n        match self {\n${serialize}        }\n    }\n}\n\nimpl<'de> serde::Deserialize<'de> for ${item.rustName} {\n    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {\n        let value = <serde_json::Value as serde::Deserialize>::deserialize(deserializer)?;\n${literalChecks}${dispatch}    }\n}\n`
 }
 
+interface StructKeys {
+  readonly required: ReadonlyArray<string>
+  readonly all: ReadonlySet<string>
+}
+
+function structKeys(model: Model, type: RType): StructKeys | undefined {
+  if (type.kind !== "item") return undefined
+  const body = model.item(type.key).body
+  if (body.kind === "alias") return structKeys(model, body.target)
+  if (body.kind !== "struct") return undefined
+  return {
+    required: body.fields.filter((field) => !field.optional).map((field) => field.json),
+    all: new Set(body.fields.map((field) => field.json)),
+  }
+}
+
+// https://www.rfc-editor.org/rfc/rfc8610#section-3.5.1 — a map matches one member only when it has that member's own key, so a union whose members each own a required key dispatches on which key is present
+function distinguishingKeys(model: Model, typed: ReadonlyArray<UnionVariant & { readonly type: RType }>): ReadonlyArray<string> | undefined {
+  const members = typed.map((variant) => structKeys(model, variant.type))
+  const keys: string[] = []
+  for (const [index, member] of members.entries()) {
+    if (member === undefined) return undefined
+    const own = member.required.find((key) => members.every((other, otherIndex) => otherIndex === index || other?.all.has(key) === false))
+    if (own === undefined) return undefined
+    keys.push(own)
+  }
+  return keys
+}
+
+function requiredFields(model: Model, type: RType): ReadonlyArray<string> {
+  if (type.kind !== "item") return []
+  const body = model.item(type.key).body
+  switch (body.kind) {
+    case "alias":
+      return requiredFields(model, body.target)
+    case "struct":
+      return body.fields.filter((field) => !field.optional).map((field) => field.json)
+    case "union":
+      return body.variants.flatMap((variant) => (variant.type === undefined ? [] : requiredFields(model, variant.type)))
+    default:
+      return []
+  }
+}
+
 function tagField(model: Model, typed: ReadonlyArray<UnionVariant & { readonly type: RType }>): string | undefined {
-  for (const candidate of ["type", "method"]) {
+  const first = typed[0]
+  const named = first === undefined ? [] : [...new Set(requiredFields(model, first.type))].sort()
+  const candidates = ["type", "method", ...named.filter((field) => field !== "type" && field !== "method")]
+  for (const candidate of candidates) {
     const seen = new Set<string>()
     let ok = true
     for (const variant of typed) {
