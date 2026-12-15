@@ -412,6 +412,7 @@ version = "0.0.24"
 dependencies = [
  "base64",
  "browser",
+ "cdp-protocol",
  "cookies",
  "futures-util",
  "http",

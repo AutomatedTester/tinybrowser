@@ -1,6 +1,5 @@
 pub(crate) mod dispatch;
 pub(crate) mod files;
-pub(crate) mod params;
 mod session;
 pub(crate) mod targets;
 

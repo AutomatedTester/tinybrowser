@@ -1148,18 +1148,26 @@ fn trigger_popup(client: &mut cdp::Client, extension: &str, tab: &str) -> (Strin
             None,
         )
         .expect("triggerAction");
-    let popup = triggered["targetId"]
-        .as_str()
-        .expect("popup target id")
-        .to_owned();
+    assert_eq!(triggered, json!({}));
+    let popup = popup_target(client, extension);
     let session = attach(client, &popup);
-    wait_for_page_url(
-        client,
-        &session,
-        &format!("chrome-extension://{extension}/popup.html"),
-        Duration::from_secs(10),
-    );
     (popup, session)
+}
+
+// https://chromedevtools.github.io/devtools-protocol/tot/Extensions/#method-triggerAction — the reply names no target, so the popup is found among the page targets by its URL
+fn popup_target(client: &mut cdp::Client, extension: &str) -> String {
+    let url = format!("chrome-extension://{extension}/popup.html");
+    poll_until(&format!("the {url} page target"), || {
+        let targets = client
+            .call("Target.getTargets", &json!({}), None)
+            .expect("targets");
+        targets["targetInfos"].as_array().and_then(|targets| {
+            targets
+                .iter()
+                .find(|target| target["type"] == json!("page") && target["url"] == json!(url))
+                .and_then(|target| target["targetId"].as_str().map(str::to_owned))
+        })
+    })
 }
 
 // https://developer.chrome.com/docs/extensions/reference/api/windows — uBOL reads every window, and its popup asks tabs.query for the tab that opened it.
@@ -1730,26 +1738,8 @@ fn daemon_startup_extension_opens_its_popup_for_the_triggering_tab() {
         .expect("create");
     let tab = created["targetId"].as_str().expect("target id").to_owned();
 
-    let triggered = client
-        .call(
-            "Extensions.triggerAction",
-            &json!({"id": extension, "targetId": tab}),
-            None,
-        )
-        .expect("triggerAction");
-    let popup = triggered["targetId"]
-        .as_str()
-        .expect("popup target id")
-        .to_owned();
+    let (popup, session) = trigger_popup(&mut client, &extension, &tab);
     assert_ne!(popup, tab);
-
-    let session = attach(&mut client, &popup);
-    wait_for_page_url(
-        &mut client,
-        &session,
-        &format!("chrome-extension://{extension}/popup.html"),
-        Duration::from_secs(10),
-    );
     assert_eq!(
         evaluate(&mut client, &session, "document.title"),
         json!("Popup page")
@@ -1764,7 +1754,7 @@ fn daemon_startup_extension_opens_its_popup_for_the_triggering_tab() {
     );
 }
 
-// https://chromedevtools.github.io/devtools-protocol/tot/Extensions/#method-triggerAction — Chrome replies with no target when the action has no popup
+// https://chromedevtools.github.io/devtools-protocol/tot/Extensions/#method-triggerAction
 #[test]
 fn trigger_action_without_a_popup_replies_with_an_empty_object() {
     let mut fixture = Fixture::new("tinybrowser-extension-no-popup");

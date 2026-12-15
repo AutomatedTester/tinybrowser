@@ -45,6 +45,7 @@ authors = ["Erick Christian <erickchristian48@gmail.com>"]
 [workspace.dependencies]
 browser = { path = "crates/browser" }
 cdp = { path = "crates/cdp" }
+cdp-protocol = { path = "crates/cdp-protocol" }
 cookies = { path = "crates/cookies" }
 dial = { path = "crates/dial" }
 dnr = { path = "crates/dnr" }

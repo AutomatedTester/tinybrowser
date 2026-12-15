@@ -149,10 +149,26 @@ fn popup_restores_the_site(run: &mut Run) {
             None,
         )
         .expect("triggerAction");
-    let popup = triggered["targetId"]
-        .as_str()
-        .expect("the Dark Reader popup target")
-        .to_owned();
+    assert_eq!(triggered, json!({}));
+    // https://chromedevtools.github.io/devtools-protocol/tot/Extensions/#method-triggerAction — the reply names no target, so the popup is found among the page targets by its extension origin
+    let prefix = format!("chrome-extension://{DARK_READER}/");
+    let popup = poll_until("the Dark Reader popup target", || {
+        let targets = run
+            .client
+            .call("Target.getTargets", &json!({}), None)
+            .expect("targets");
+        targets["targetInfos"].as_array().and_then(|targets| {
+            targets
+                .iter()
+                .find(|target| {
+                    target["type"] == json!("page")
+                        && target["url"]
+                            .as_str()
+                            .is_some_and(|url| url.starts_with(&prefix))
+                })
+                .and_then(|target| target["targetId"].as_str().map(str::to_owned))
+        })
+    });
     let popup_session = attach(&mut run.client, &popup);
     poll_until("Dark Reader's popup to show the site", || {
         let value = evaluate(
