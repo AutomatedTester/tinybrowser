@@ -1,0 +1,5 @@
+# https://github.com/github-linguist/linguist/blob/main/docs/overrides.md#generated-code
+crates/cdp-protocol/generated/** linguist-generated=true
+crates/bidi-protocol/generated/** linguist-generated=true
+packages/sdk/src/generated/** linguist-generated=true
+packages/sdk/src/promise/generated/** linguist-generated=true
