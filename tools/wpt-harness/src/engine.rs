@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use browser::{
-    Browser, BrowserConfig, BrowserOptions, EmbeddedCarrier, Profile, ProfilePersistence,
-    RendererCallPolicy, TabError, TabEvent, TabHandle, TransportFactory,
+    Browser, BrowserConfig, BrowserError, BrowserOptions, EmbeddedCarrier, Profile,
+    ProfilePersistence, RendererCallPolicy, TabError, TabEvent, TabHandle, TransportFactory,
 };
 use renderer::{FrameId, RemoteValue};
 use serde_json::Value;
@@ -286,7 +286,7 @@ impl Engine {
                 clock: manual.clone(),
                 deadline,
             };
-            let mut result = match case.kind {
+            let result = match case.kind {
                 Kind::Testharness => run_testharness(&tab, &run).await,
                 Kind::Crashtest => run_crashtest(&tab, &run).await,
                 Kind::Reftest => run_reftest(&tab, &run, case).await,
@@ -296,13 +296,20 @@ impl Engine {
             };
             let tab_id = tab.id();
             drop(tab);
-            if let Err(error) = handle.close_tab(tab_id).await {
-                result = result.and(Err(Failure::Error(format!("close tab: {error}"))));
+            // https://html.spec.whatwg.org/multipage/webappapis.html#dom-window-close — a page that closed its own tab leaves nothing to close; any other cleanup failure leaves this reused browser holding the tab's renderer, so the worker must restart the session rather than carry that leak into the next file's renderer budget.
+            let mut cleanup = None;
+            if let Err(error) = handle.close_tab(tab_id).await
+                && error != BrowserError::UnknownTab
+            {
+                cleanup = Some(Failure::Infra(format!("close tab: {error}")));
             }
-            if let Err(error) = handle.remove_user_context(&context).await {
-                result = result.and(Err(Failure::Error(format!("remove user context: {error}"))));
+            if let Err(error) = handle.remove_user_context(&context).await
+                && error != BrowserError::UnknownUserContext
+            {
+                cleanup
+                    .get_or_insert_with(|| Failure::Infra(format!("remove user context: {error}")));
             }
-            result
+            cleanup.map_or(result, Err)
         }))
     }
 }
