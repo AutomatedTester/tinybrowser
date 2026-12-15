@@ -55,7 +55,7 @@ interface Newtype {
   readonly domain: string
   readonly rustName: string
   readonly anchor: string
-  readonly inner: string
+  readonly inner: "String" | "i64" | "f64"
 }
 
 interface Alias {
@@ -316,11 +316,22 @@ function emitItem(model: Model, key: string, item: Item): string {
       return `${link}${deriveLine(indent, ["Copy", "Eq", "Hash"])}${indent}pub enum ${item.rustName} {\n${variants}${indent}}\n`
     }
     case "newtype":
-      return `${link}${deriveLine(indent, item.inner === "f64" ? [] : ["Eq", "Hash"])}${indent}#[serde(transparent)]\n${indent}pub struct ${item.rustName}(pub ${item.inner});\n`
+      return `${link}${deriveLine(indent, newtypeDerives(item.inner))}${indent}#[serde(transparent)]\n${indent}pub struct ${item.rustName}(pub ${item.inner});\n`
     case "alias":
       return `${link}${indent}pub type ${item.rustName} = ${rustType(model, item.node.type === "array" ? item.node : { type: "object" }, item.domain, undefined, false)};\n`
     case "struct":
       return `${link}${deriveLine(indent, [])}${structBody(model, item, key, indent)}`
+  }
+}
+
+function newtypeDerives(inner: Newtype["inner"]): ReadonlyArray<string> {
+  switch (inner) {
+    case "String":
+      return ["Eq", "Hash"]
+    case "i64":
+      return ["Copy", "Eq", "Hash"]
+    case "f64":
+      return ["Copy"]
   }
 }
 

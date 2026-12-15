@@ -586,12 +586,12 @@ pub mod css {
 
 pub mod dom {
     /// <https://chromedevtools.github.io/devtools-protocol/tot/DOM/#type-BackendNodeId>
-    #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
     #[serde(transparent)]
     pub struct BackendNodeId(pub i64);
 
     /// <https://chromedevtools.github.io/devtools-protocol/tot/DOM/#type-NodeId>
-    #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
     #[serde(transparent)]
     pub struct NodeId(pub i64);
 
@@ -2042,7 +2042,7 @@ pub mod input {
     }
 
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Input/#type-TimeSinceEpoch>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
     #[serde(transparent)]
     pub struct TimeSinceEpoch(pub f64);
 
@@ -2753,7 +2753,7 @@ pub mod network {
     }
 
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#type-TimeSinceEpoch>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
     #[serde(transparent)]
     pub struct TimeSinceEpoch(pub f64);
 
@@ -2977,7 +2977,7 @@ pub mod network {
     }
 
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#type-MonotonicTime>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
     #[serde(transparent)]
     pub struct MonotonicTime(pub f64);
 
@@ -4468,7 +4468,7 @@ pub mod runtime {
     pub struct UniqueDebuggerId(pub String);
 
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#type-ExecutionContextId>
-    #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
     #[serde(transparent)]
     pub struct ExecutionContextId(pub i64);
 
@@ -5076,7 +5076,7 @@ pub mod runtime {
     }
 
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#type-TimeDelta>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
     #[serde(transparent)]
     pub struct TimeDelta(pub f64);
 
@@ -5298,7 +5298,7 @@ pub mod runtime {
     }
 
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#type-Timestamp>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
     #[serde(transparent)]
     pub struct Timestamp(pub f64);
 
@@ -5423,7 +5423,7 @@ pub mod security {
     }
 
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Security/#type-CertificateId>
-    #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
     #[serde(transparent)]
     pub struct CertificateId(pub i64);
 }
