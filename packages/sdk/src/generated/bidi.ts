@@ -2478,6 +2478,32 @@ export type BidiInputPointerCommonProperties = { readonly "width"?: BidiJsUint, 
 
 export const BidiInputPointerCommonProperties = Schema.Struct({ "width": Schema.optionalKey(Schema.suspend((): Schema.Codec<BidiJsUint> => BidiJsUint)), "height": Schema.optionalKey(Schema.suspend((): Schema.Codec<BidiJsUint> => BidiJsUint)), "pressure": Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 1, exclusiveMinimum: undefined, exclusiveMaximum: undefined }).annotate({ "expected": "a value between 0 and 1" }))), "tangentialPressure": Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: -1, maximum: 1, exclusiveMinimum: undefined, exclusiveMaximum: undefined }).annotate({ "expected": "a value between -1 and 1" }))), "twist": Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 359, exclusiveMinimum: undefined, exclusiveMaximum: undefined }).annotate({ "expected": "a value between 0 and 359" }))), "altitudeAngle": Schema.optionalKey(Schema.Number.check(Schema.isBetween({ minimum: 0, maximum: 1.5707963267948966, exclusiveMinimum: undefined, exclusiveMaximum: undefined }).annotate({ "expected": "a value between 0 and 1.5707963267948966" }))), "azimuthAngle": Schema.optionalKey(Schema.Number.check(Schema.isBetween({ minimum: 0, maximum: 6.283185307179586, exclusiveMinimum: undefined, exclusiveMaximum: undefined }).annotate({ "expected": "a value between 0 and 6.283185307179586" }))) }).annotate({ "identifier": "BidiInputPointerCommonProperties", "title": "BidiInputPointerCommonProperties" })
 
+export type BidiPermissionsPermissionDescriptor = { readonly "name": string }
+
+export const BidiPermissionsPermissionDescriptor = Schema.Struct({ "name": Schema.String }).annotate({ "identifier": "BidiPermissionsPermissionDescriptor", "title": "BidiPermissionsPermissionDescriptor" })
+
+export type BidiPermissionsPermissionState = "granted" | "denied" | "prompt"
+
+export const BidiPermissionsPermissionState = Schema.Literals(["granted", "denied", "prompt"]).annotate({ "identifier": "BidiPermissionsPermissionState", "title": "BidiPermissionsPermissionState" })
+
+export type BidiPermissionsSetPermissionParameters = { readonly "descriptor": BidiPermissionsPermissionDescriptor, readonly "state": BidiPermissionsPermissionState, readonly "origin": string, readonly "embeddedOrigin"?: string, readonly "userContext"?: string }
+
+export const BidiPermissionsSetPermissionParameters = Schema.Struct({ "descriptor": Schema.suspend((): Schema.Codec<BidiPermissionsPermissionDescriptor> => BidiPermissionsPermissionDescriptor), "state": Schema.suspend((): Schema.Codec<BidiPermissionsPermissionState> => BidiPermissionsPermissionState), "origin": Schema.String, "embeddedOrigin": Schema.optionalKey(Schema.String), "userContext": Schema.optionalKey(Schema.String) }).annotate({ "identifier": "BidiPermissionsSetPermissionParameters", "title": "BidiPermissionsSetPermissionParameters" })
+
+/**
+ * permissions.setPermission
+ */
+export type BidiPermissionsSetPermission = { readonly "method": "permissions.setPermission", readonly "params": BidiPermissionsSetPermissionParameters }
+
+/**
+ * permissions.setPermission
+ */
+export const BidiPermissionsSetPermission = Schema.Struct({ "method": Schema.Literal("permissions.setPermission"), "params": Schema.suspend((): Schema.Codec<BidiPermissionsSetPermissionParameters> => BidiPermissionsSetPermissionParameters) }).annotate({ "identifier": "BidiPermissionsSetPermission", "title": "BidiPermissionsSetPermission" })
+
+export type BidiPermissionsCommand = BidiPermissionsSetPermission
+
+export const BidiPermissionsCommand = Schema.suspend((): Schema.Codec<BidiPermissionsSetPermission> => BidiPermissionsSetPermission).annotate({ "identifier": "BidiPermissionsCommand", "title": "BidiPermissionsCommand" })
+
 export type BidiTinyBrowserWebExtensionExtensionPath = { readonly "type": "path", readonly "path": string }
 
 export const BidiTinyBrowserWebExtensionExtensionPath = Schema.Struct({ "type": Schema.Literal("path"), "path": Schema.String }).annotate({ "identifier": "BidiTinyBrowserWebExtensionExtensionPath", "title": "BidiTinyBrowserWebExtensionExtensionPath" })
@@ -2946,6 +2972,10 @@ export interface BidiWebExtensionClient {
   uninstall(params: BidiWebExtensionUninstallParameters): Effect.Effect<BidiWebExtensionUninstallResult, BidiError>
 }
 
+export interface BidiPermissionsClient {
+  setPermission(params: BidiPermissionsSetPermissionParameters): Effect.Effect<BidiEmptyResult, BidiError>
+}
+
 export interface BidiTinyBrowserWebExtensionClient {
   install(params: BidiTinyBrowserWebExtensionInstallParameters): Effect.Effect<BidiTinyBrowserWebExtensionInstallResult, BidiError>
 
@@ -2974,6 +3004,7 @@ export interface BidiInterface {
   readonly session: BidiSessionClient
   readonly storage: BidiStorageClient
   readonly webExtension: BidiWebExtensionClient
+  readonly permissions: BidiPermissionsClient
   readonly "tinybrowser:webExtension": BidiTinyBrowserWebExtensionClient
   readonly "tinybrowser:extensionTest": BidiTinyBrowserExtensionTestClient
   events<Name extends BidiEventName>(name: Name): Stream.Stream<BidiEventMap[Name], BidiError>
@@ -3433,6 +3464,17 @@ const makeBidiWebExtensionClient = (
   }),
 })
 
+const makeBidiPermissionsClient = (
+  runtime: BidiRuntimeService,
+): BidiPermissionsClient => ({
+  setPermission: Effect.fnUntraced(function*(params: BidiPermissionsSetPermissionParameters) {
+    return yield* Effect.flatMap(
+      runtime.call("permissions.setPermission", params, undefined),
+      decodeBidiResult(BidiEmptyResult, "permissions.setPermission"),
+    )
+  }),
+})
+
 const makeBidiTinyBrowserWebExtensionClient = (
   runtime: BidiRuntimeService,
 ): BidiTinyBrowserWebExtensionClient => ({
@@ -3495,6 +3537,7 @@ export const makeBidiClient = (runtime: BidiRuntimeService): BidiInterface => ({
   session: makeBidiSessionClient(runtime),
   storage: makeBidiStorageClient(runtime),
   webExtension: makeBidiWebExtensionClient(runtime),
+  permissions: makeBidiPermissionsClient(runtime),
   "tinybrowser:webExtension": makeBidiTinyBrowserWebExtensionClient(runtime),
   "tinybrowser:extensionTest": makeBidiTinyBrowserExtensionTestClient(runtime),
   events: <Name extends BidiEventName>(name: Name) =>

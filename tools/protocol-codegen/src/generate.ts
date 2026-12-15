@@ -3,6 +3,7 @@ import { dirname, join, resolve } from "node:path"
 
 import { emitBidiEffectModule, emitBidiErrorModule, emitBidiPromiseModule, loadBidiProtocol } from "./bidi.ts"
 import { PACKAGE_DIR, allocateNames, loadProtocol } from "./protocol.ts"
+import { BIDI_RUST_OUTPUT, emitBidiRust, readBidiRustConfig } from "./rust-bidi.ts"
 import { CDP_RUST_OUTPUT, emitCdpRust, readCdpRustConfig } from "./rust-cdp.ts"
 import { emitEffectModule, emitPromiseModule } from "./schemas.ts"
 
@@ -20,6 +21,7 @@ export const OUTPUTS = [
   "packages/sdk/src/generated/bidi-errors.ts",
   "packages/sdk/src/promise/generated/bidi.ts",
   CDP_RUST_OUTPUT,
+  BIDI_RUST_OUTPUT,
 ] as const
 
 export function generate(root = REPOSITORY_DIR): void {
@@ -33,6 +35,7 @@ export function generate(root = REPOSITORY_DIR): void {
     "packages/sdk/src/generated/bidi-errors.ts": BIDI_HEADER + emitBidiErrorModule(bidi),
     "packages/sdk/src/promise/generated/bidi.ts": BIDI_HEADER + emitBidiPromiseModule(bidi),
     [CDP_RUST_OUTPUT]: emitCdpRust(domains, readCdpRustConfig(REPOSITORY_DIR)),
+    [BIDI_RUST_OUTPUT]: emitBidiRust(bidi, readBidiRustConfig(REPOSITORY_DIR)),
   }
   for (const [path, source] of Object.entries(files)) {
     const target = join(root, path)
@@ -54,4 +57,6 @@ if (import.meta.main) {
     `generated ${new Set(bidi.commands.map((command) => command.module)).size} BiDi modules, ${bidi.definitions.length} definitions, ${bidi.commands.length} commands, ${bidi.events.length} events, ${bidi.errorCodes.length} error codes`,
   )
   console.log(`generated Rust CDP for ${rust.commands.length} commands and ${rust.events.length} events`)
+  const bidiRust = readBidiRustConfig(REPOSITORY_DIR)
+  console.log(`generated Rust BiDi for ${bidiRust.commands.length} commands and ${bidiRust.events.length} events`)
 }

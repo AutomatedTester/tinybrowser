@@ -12,7 +12,11 @@ const VENDOR_DIR = join(PACKAGE_DIR, "vendor/webdriver-bidi")
 
 const SPEC_ROOT_COMMANDS = "CommandData"
 const SPEC_ROOT_EVENTS = "EventData"
+const PERMISSIONS_ROOT_COMMANDS = "PermissionsCommand"
 const VENDOR_ROOT_COMMANDS = "tinybrowser.CommandData"
+
+// https://w3c.github.io/permissions/#webdriver-bidi-command-permissions-setPermission — the result type is given in prose
+const PROSE_RESULTS: ReadonlyMap<string, string> = new Map([["permissions.setPermission", "EmptyResult"]])
 const VENDOR_ROOT_EVENTS = "tinybrowser.EventData"
 
 const NATIVE_TYPES: Readonly<Record<NativeName, Schema.Top>> = {
@@ -70,8 +74,9 @@ type StructField = Field | Rest
 
 function readDefinitions(): ReadonlyArray<CddlDefinition> {
   const spec = parseCddlFile(join(VENDOR_DIR, "all.cddl"))
+  const permissions = parseCddlFile(join(VENDOR_DIR, "permissions.cddl"))
   const vendor = parseCddlFile(join(VENDOR_DIR, "tinybrowser.cddl"))
-  const definitions = [...spec, ...vendor]
+  const definitions = [...spec, ...permissions, ...vendor]
   const seen = new Set<string>()
   for (const definition of definitions) {
     if (seen.has(definition.name)) throw new Error(`duplicate CDDL definition ${definition.name}`)
@@ -204,6 +209,7 @@ export function loadBidiProtocol(): BidiProtocol {
   const names = allocateNames(definitions)
   const commandDefinitions = [
     ...collectMethods(SPEC_ROOT_COMMANDS, byName),
+    ...collectMethods(PERMISSIONS_ROOT_COMMANDS, byName),
     ...collectMethods(VENDOR_ROOT_COMMANDS, byName),
   ]
   const eventDefinitions = [
@@ -221,7 +227,7 @@ export function loadBidiProtocol(): BidiProtocol {
       module: method.slice(0, separator),
       name: commandName,
       params: paramsReference(fieldType(definitionBody, "params")),
-      result: `${definition}Result`,
+      result: PROSE_RESULTS.get(method) ?? `${definition}Result`,
     }
   })
   for (const command of commands) {

@@ -164,6 +164,10 @@ export interface BidiWebExtensionClient {
   uninstall(params: Generated.BidiWebExtensionUninstallParameters): Promise<Generated.BidiWebExtensionUninstallResult>
 }
 
+export interface BidiPermissionsClient {
+  setPermission(params: Generated.BidiPermissionsSetPermissionParameters): Promise<Generated.BidiEmptyResult>
+}
+
 export interface BidiTinyBrowserWebExtensionClient {
   install(params: Generated.BidiTinyBrowserWebExtensionInstallParameters): Promise<Generated.BidiTinyBrowserWebExtensionInstallResult>
 
@@ -304,6 +308,13 @@ const makeBidiWebExtensionClient = (
   uninstall: (params: Generated.BidiWebExtensionUninstallParameters) => call(state, "webExtension.uninstall", () => state.runtime.runPromise(client.uninstall(params))),
 })
 
+const makeBidiPermissionsClient = (
+  client: Generated.BidiPermissionsClient,
+  state: State<Bidi, BidiError>,
+): BidiPermissionsClient => ({
+  setPermission: (params: Generated.BidiPermissionsSetPermissionParameters) => call(state, "permissions.setPermission", () => state.runtime.runPromise(client.setPermission(params))),
+})
+
 const makeBidiTinyBrowserWebExtensionClient = (
   client: Generated.BidiTinyBrowserWebExtensionClient,
   state: State<Bidi, BidiError>,
@@ -333,6 +344,7 @@ export interface BidiInterface {
   readonly session: BidiSessionClient
   readonly storage: BidiStorageClient
   readonly webExtension: BidiWebExtensionClient
+  readonly permissions: BidiPermissionsClient
   readonly "tinybrowser:webExtension": BidiTinyBrowserWebExtensionClient
   readonly "tinybrowser:extensionTest": BidiTinyBrowserExtensionTestClient
   events<Name extends Generated.BidiEventName>(name: Name): AsyncIterable<Generated.BidiEventMap[Name]>
@@ -353,6 +365,7 @@ const makeClientWithState = (
   session: makeBidiSessionClient(client.session, state),
   storage: makeBidiStorageClient(client.storage, state),
   webExtension: makeBidiWebExtensionClient(client.webExtension, state),
+  permissions: makeBidiPermissionsClient(client.permissions, state),
   "tinybrowser:webExtension": makeBidiTinyBrowserWebExtensionClient(client["tinybrowser:webExtension"], state),
   "tinybrowser:extensionTest": makeBidiTinyBrowserExtensionTestClient(client["tinybrowser:extensionTest"], state),
   events: (name) => Stream.toAsyncIterable(client.events(name)),

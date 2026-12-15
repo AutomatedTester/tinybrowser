@@ -9,6 +9,7 @@ exclude = ["third_party/rquickjs", "third_party/weedle4", "third_party/fontconfi
 members = [
     "crates/browser",
     "crates/cdp",
+    "crates/bidi-protocol",
     "crates/cdp-protocol",
     "crates/cookies",
     "crates/dial",
