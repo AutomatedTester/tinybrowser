@@ -3768,6 +3768,12 @@ impl Tab {
                     name: self.history.name(entry),
                     ..self.current_tab_state()
                 };
+                // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationStarted
+                self.record_event(TabEvent::NavigationBegan {
+                    frame: FrameId::MAIN,
+                    url: url.to_string(),
+                })
+                .await;
                 return self.mount_local(None, url, html, tab).await;
             }
             self.begin_navigation(url, None, renderer::NavigationPayload::get());
@@ -3784,6 +3790,12 @@ impl Tab {
             return Ok(());
         };
         self.history.discard_pending(frame);
+        // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationStarted
+        self.record_event(TabEvent::NavigationBegan {
+            frame,
+            url: url.to_string(),
+        })
+        .await;
         let _result = self
             .renderer_request(RendererCommand::HistoryTraverseFrame {
                 frame,
