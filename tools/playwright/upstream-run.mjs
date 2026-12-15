@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { spawn, spawnSync } from "node:child_process";
 import http from "node:http";
 import { cpus, tmpdir } from "node:os";
@@ -13,12 +13,43 @@ const TESTS_PATH = resolve(__dirname, "pw-tests.json");
 const EXPECTATIONS_PATH = resolve(__dirname, "pw-expectations.json");
 
 function parseArgs(argv) {
-  const opts = { specs: [], update: false, jobs: Math.min(8, cpus().length || 4), timeout: null };
+  const opts = {
+    specs: [],
+    update: false,
+    jobs: Math.min(8, cpus().length || 4),
+    timeout: null,
+    report: null,
+    binary: null,
+  };
+  const valueFor = (name, index) => {
+    const argument = argv[index];
+    if (argument.startsWith(`${name}=`)) {
+      const value = argument.slice(name.length + 1);
+      if (!value) {
+        console.error(`usage: ${name} needs a value`);
+        process.exit(2);
+      }
+      return { value, index };
+    }
+    if (!argv[index + 1]) {
+      console.error(`usage: ${name} needs a value`);
+      process.exit(2);
+    }
+    return { value: argv[index + 1], index: index + 1 };
+  };
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === "--update-expectations") {
       opts.update = true;
     } else if (argv[i] === "--spec" && argv[i + 1]) {
       opts.specs.push(argv[++i]);
+    } else if (argv[i] === "--report" || argv[i].startsWith("--report=")) {
+      const parsed = valueFor("--report", i);
+      opts.report = parsed.value;
+      i = parsed.index;
+    } else if (argv[i] === "--binary" || argv[i].startsWith("--binary=")) {
+      const parsed = valueFor("--binary", i);
+      opts.binary = parsed.value;
+      i = parsed.index;
     } else if ((argv[i] === "--jobs" || argv[i] === "-j") && argv[i + 1]) {
       opts.jobs = Math.max(1, Number(argv[++i]) || 1);
     } else if (argv[i] === "--timeout" && argv[i + 1]) {
@@ -27,7 +58,7 @@ function parseArgs(argv) {
       opts.specs.push(argv[i]);
     } else {
       console.error(
-        "usage: upstream-run.mjs [--spec <file>]... [--jobs <n>] [--timeout <ms>] [--update-expectations]",
+        "usage: upstream-run.mjs [--spec <file>]... [--jobs <n>] [--timeout <ms>] [--report <path>] [--binary <path>] [--update-expectations]",
       );
       process.exit(2);
     }
@@ -35,7 +66,10 @@ function parseArgs(argv) {
   return opts;
 }
 
-function resolveBinary() {
+function resolveBinary(override = null) {
+  if (override) {
+    return resolve(override);
+  }
   if (process.env.TINYBROWSER_BINARY) {
     return resolve(process.env.TINYBROWSER_BINARY);
   }
@@ -151,9 +185,21 @@ function grepPattern(title) {
   return escapeRegExp(title.split(" › ").join(" "));
 }
 
+const DETAILED_STATUSES = {
+  passed: "PASS",
+  expected: "PASS",
+  skipped: "SKIP",
+  timedOut: "TIMEOUT",
+  interrupted: "ERROR",
+  failed: "FAIL",
+  unexpected: "FAIL",
+  flaky: "FLAKY",
+};
+
 function collectResults(report) {
   const results = {};
   const reasons = {};
+  const statuses = {};
   function walk(suite, parents) {
     const file = suite.file || parents[0] || "";
     const nextParents =
@@ -161,7 +207,8 @@ function collectResults(report) {
     for (const spec of suite.specs ?? []) {
       const id = `${spec.file || file}::${[...nextParents, spec.title].join(" › ")}`;
       const test = spec.tests?.[0];
-      const last = test?.results?.[test.results.length - 1];
+      const attempts = test?.results ?? [];
+      const last = attempts[attempts.length - 1];
       const status = last?.status ?? test?.status ?? "skipped";
       if (status === "passed") {
         results[id] = "PASS";
@@ -173,6 +220,28 @@ function collectResults(report) {
         const msg = last?.error?.message || last?.errors?.[0]?.message || status;
         reasons[id] = stripAnsi(msg).split("\n")[0].slice(0, 160);
       }
+      const attemptStatuses = attempts.map(
+        (attempt) => DETAILED_STATUSES[attempt?.status] ?? "FAIL",
+      );
+      const distinct = new Set(attemptStatuses.filter((value) => value !== "INFRA"));
+      const detailed = {
+        status:
+          distinct.size > 1
+            ? "FLAKY"
+            : (DETAILED_STATUSES[status] ?? results[id] ?? "ERROR"),
+        message: reasons[id] ?? "",
+        ...(typeof last?.duration === "number" ? { duration: last.duration } : {}),
+        ...(distinct.size > 1
+          ? {
+              retries: attemptStatuses.map((attemptStatus) => ({
+                status: attemptStatus,
+                message: "",
+                subtests: [],
+              })),
+            }
+          : {}),
+      };
+      statuses[id] = detailed;
     }
     for (const child of suite.suites ?? []) {
       walk(child, suite.file ? [] : nextParents);
@@ -181,7 +250,7 @@ function collectResults(report) {
   for (const suite of report.suites ?? []) {
     walk(suite, []);
   }
-  return { results, reasons };
+  return { results, reasons, statuses };
 }
 
 async function runOneSpec(binary, spec, timeout, traceRoot, portBase, skipped) {
@@ -220,17 +289,29 @@ async function runOneSpec(binary, spec, timeout, traceRoot, portBase, skipped) {
   }
 
   if (!existsSync(reportFile)) {
-    return { spec, results: {}, reasons: {}, missingReport: true };
+    const missingId = `${spec}::(missing report)`;
+    return {
+      spec,
+      results: {},
+      reasons: {},
+      statuses: {
+        [missingId]: {
+          status: "ERROR",
+          message: `missing Playwright JSON report for ${spec}`,
+        },
+      },
+      missingReport: true,
+    };
   }
   const report = JSON.parse(readFileSync(reportFile, "utf8"));
   rmSync(reportFile, { force: true });
-  const { results, reasons } = collectResults(report);
+  const { results, reasons, statuses } = collectResults(report);
   const total = Object.keys(results).length;
   const pass = Object.values(results).filter((v) => v === "PASS").length;
   const fail = Object.values(results).filter((v) => v === "FAIL").length;
   const skip = Object.values(results).filter((v) => v === "SKIP").length;
   console.log(`  ${spec}: ${pass}/${total} passed (${fail} fail, ${skip} skip)`);
-  return { spec, results, reasons, missingReport: false };
+  return { spec, results, reasons, statuses, missingReport: false };
 }
 
 function aggregateCdpTrace(traceRoot) {
@@ -314,7 +395,7 @@ async function main() {  const opts = parseArgs(process.argv.slice(2));
     console.error("[pw-run] .playwright/ not found; run: node tools/playwright/upstream-setup.mjs");
     process.exit(1);
   }
-  const binary = resolveBinary();
+  const binary = resolveBinary(opts.binary);
   if (!existsSync(binary)) {
     console.error(`[pw-run] tinybrowser binary not found at ${binary}`);
     console.error("[pw-run] build it with: cargo build --profile wpt -p tinybrowser");
@@ -326,6 +407,7 @@ async function main() {  const opts = parseArgs(process.argv.slice(2));
 
   const results = {};
   const reasons = {};
+  const statuses = {};
   const traceRoot = mkdtempSync(join(tmpdir(), "tb-pw-cdp-"));
   const existing = existsSync(EXPECTATIONS_PATH)
     ? JSON.parse(readFileSync(EXPECTATIONS_PATH, "utf8"))
@@ -348,6 +430,7 @@ async function main() {  const opts = parseArgs(process.argv.slice(2));
         );
         Object.assign(results, outcome.results);
         Object.assign(reasons, outcome.reasons);
+        Object.assign(statuses, outcome.statuses ?? {});
         for (const title of skipped) {
           const id = `${spec}::${title}`;
           if (!(id in results)) {
@@ -407,6 +490,41 @@ async function main() {  const opts = parseArgs(process.argv.slice(2));
     console.error(
       `  UNEXPECTED PASS ${u.id}: expected ${u.expected}, got PASS (run --update-expectations)`,
     );
+  }
+  if (opts.report) {
+    const reportResults = Object.keys(results)
+      .sort()
+      .map((id) => {
+        const detail = statuses[id] ?? {};
+        return {
+          test: id,
+          status: detail.status ?? results[id],
+          expected: expectations[id]?.expected ?? "PASS",
+          message: detail.message ?? reasons[id] ?? "",
+          ...(typeof detail.duration === "number" ? { duration: detail.duration } : {}),
+          ...(detail.retries ? { retries: detail.retries } : {}),
+          subtests: [],
+        };
+      });
+    for (const id of Object.keys(statuses).sort()) {
+      if (!(id in results)) {
+        const detail = statuses[id];
+        reportResults.push({
+          test: id,
+          status: detail.status ?? "ERROR",
+          expected: expectations[id]?.expected ?? "PASS",
+          message: detail.message ?? "",
+          subtests: [],
+        });
+      }
+    }
+    reportResults.sort((left, right) => left.test.localeCompare(right.test));
+    const payload = {
+      run_info: { product: "tinybrowser", suite: "playwright" },
+      results: reportResults,
+    };
+    mkdirSync(dirname(resolve(opts.report)), { recursive: true });
+    writeFileSync(opts.report, `${JSON.stringify(payload, null, 2)}\n`);
   }
   if (!opts.update && (regressions.length > 0 || unexpectedPasses.length > 0)) {
     process.exit(1);

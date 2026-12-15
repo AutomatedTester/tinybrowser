@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { dirname, join, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -129,6 +130,23 @@ test("raw strings keep their comment markers and semicolons", () => {
   assert.equal(cases.length, 1);
   assert.match(cases[0].offending, /^constexpr char kScript/);
   assert.match(cases[0].unsupported, /cannot honour/);
+});
+
+test("the runner accepts --binary and --out flags", async () => {
+  const runner = join(import.meta.dirname, "runner.mjs");
+  const child = spawn(
+    process.execPath,
+    [runner, "--all", "--list", "--binary", "/flag-binary", "--out", "/tmp/unused-extension-out.json"],
+    { stdio: ["ignore", "pipe", "pipe"] },
+  );
+  let output = "";
+  child.stdout.on("data", (chunk) => { output += chunk; });
+  child.stderr.on("data", (chunk) => { output += chunk; });
+  const code = await new Promise((resolveClosed) => {
+    child.once("close", resolveClosed);
+  });
+  assert.equal(code, 0, output);
+  assert.match(output, /::/);
 });
 
 test("the vendored corpus yields cases", () => {

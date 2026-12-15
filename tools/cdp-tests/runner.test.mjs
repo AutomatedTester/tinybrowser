@@ -64,6 +64,43 @@ test("runner contains hangs and crashes", async () => {
   }
 });
 
+test("runner honours --binary and --out flags", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "tinybrowser-cdp-runner-flags-"));
+  try {
+    const resultsFile = join(directory, "nested", "flag-results.json");
+    const run = runRunner([
+      "--all",
+      "--jobs=1",
+      "--timeout=100",
+      "--binary",
+      "/flag-binary",
+      "--out",
+      resultsFile,
+      "plain/runtime/runtime-evaluate-side-effect-free-onerror.js",
+    ], {
+      TINYBROWSER_BINARY: "/env-binary-that-must-not-win",
+      TINYBROWSER_CDP_RESULTS: join(directory, "env-results.json"),
+      TINYBROWSER_CDP_WORKER: WORKER,
+    });
+    const { code } = await run.closed;
+    assert.equal(code, 0, run.output());
+    const results = JSON.parse(readFileSync(resultsFile, "utf8"));
+    assert.deepEqual(
+      results.map((result) => [result.id, result.status]),
+      [["plain/runtime/runtime-evaluate-side-effect-free-onerror.js", "PASS"]],
+    );
+    const missing = runRunner(["--all", "--out"], {
+      TINYBROWSER_BINARY: "/unused",
+      TINYBROWSER_CDP_WORKER: WORKER,
+    });
+    const missingClosed = await missing.closed;
+    assert.notEqual(missingClosed.code, 0, missing.output());
+    assert.match(missing.output(), /--out needs a value/);
+  } finally {
+    rmSync(directory, { force: true, recursive: true });
+  }
+});
+
 test("runner kills workers on termination", async () => {
   const directory = mkdtempSync(join(tmpdir(), "tinybrowser-cdp-signal-test-"));
   try {

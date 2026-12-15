@@ -5,12 +5,13 @@ use std::process::ExitCode;
 
 use serde_json::Value;
 use wpt_report::record::{
-    Regression, build_record, emit_typescript, fold_reports, format_regression_summary,
-    format_results_table, load_report, publish, read_corpus, retry_selection,
+    Regression, build_record, check_gate, emit_typescript, fold_reports, format_gate_report,
+    format_regression_summary, format_results_table, load_report, publish, read_corpus,
+    retry_selection,
 };
 
 fn usage() -> &'static str {
-    "usage: wpt-report <summarize|merge|publish|summary|retry-selection|emit-ts> [args...]"
+    "usage: wpt-report <summarize|merge|publish|summary|retry-selection|check-gate|emit-ts> [args...]"
 }
 
 fn die(scope: &str, message: &str, code: u8) -> ExitCode {
@@ -100,6 +101,7 @@ struct MergeOptions {
     product_revision: Option<String>,
     corpus_path: Option<PathBuf>,
     corpus_dir: Option<PathBuf>,
+    suite: Option<String>,
     strict: bool,
 }
 
@@ -111,6 +113,7 @@ fn parse_merge_args(args: &[String]) -> Result<MergeOptions, String> {
         product_revision: None,
         corpus_path: None,
         corpus_dir: None,
+        suite: None,
         strict: false,
     };
     parse_options(args, |arg, name, i| match name {
@@ -125,6 +128,7 @@ fn parse_merge_args(args: &[String]) -> Result<MergeOptions, String> {
             .map(|value| opts.corpus_path = Some(PathBuf::from(value))),
         "--corpus-dir" => option_value(args, i, arg, "--corpus-dir")
             .map(|value| opts.corpus_dir = Some(PathBuf::from(value))),
+        "--suite" => option_value(args, i, arg, "--suite").map(|value| opts.suite = Some(value)),
         "--strict-skips" => {
             opts.strict = true;
             Ok(())
@@ -181,6 +185,44 @@ fn resolve_pinned_corpus(
     })
 }
 
+fn load_reports(reports: &[PathBuf]) -> (Vec<(PathBuf, Value)>, usize) {
+    let mut loaded: Vec<(PathBuf, Value)> = Vec::new();
+    let mut skipped: usize = 0;
+    for report in reports {
+        match load_report(report) {
+            Ok(data) => loaded.push((report.clone(), data)),
+            Err(problem) => {
+                eprintln!("wpt: merge: skipping {problem}");
+                skipped += 1;
+            }
+        }
+    }
+    (loaded, skipped)
+}
+
+fn stamp_suite(merged: &mut Value, suite: Option<&str>) -> bool {
+    if let Some(suite) = suite {
+        if merged.get("run_info").is_none()
+            && let Some(object) = merged.as_object_mut()
+        {
+            object.insert(
+                String::from("run_info"),
+                Value::Object(serde_json::Map::new()),
+            );
+        }
+        if let Some(info) = merged.get_mut("run_info")
+            && let Some(object) = info.as_object_mut()
+        {
+            object.insert(String::from("suite"), Value::String(suite.to_owned()));
+        }
+    }
+    merged
+        .get("run_info")
+        .and_then(|info| info.get("suite"))
+        .and_then(Value::as_str)
+        .is_some_and(|value| !value.is_empty())
+}
+
 fn write_summary_record(
     summary_path: &Path,
     merged: &Value,
@@ -225,6 +267,7 @@ fn cmd_merge(args: &[String]) -> ExitCode {
         product_revision,
         corpus_path,
         corpus_dir,
+        suite,
         strict,
     } = opts;
 
@@ -240,17 +283,7 @@ fn cmd_merge(args: &[String]) -> ExitCode {
         None
     };
 
-    let mut loaded: Vec<(PathBuf, Value)> = Vec::new();
-    let mut skipped: usize = 0;
-    for report in &reports {
-        match load_report(report) {
-            Ok(data) => loaded.push((report.clone(), data)),
-            Err(problem) => {
-                eprintln!("wpt: merge: skipping {problem}");
-                skipped += 1;
-            }
-        }
-    }
+    let (loaded, skipped) = load_reports(&reports);
     if loaded.is_empty() {
         return die(
             "merge",
@@ -259,15 +292,16 @@ fn cmd_merge(args: &[String]) -> ExitCode {
         );
     }
 
-    let fold = match fold_reports(&loaded) {
+    let mut fold = match fold_reports(&loaded) {
         Ok(fold) => fold,
         Err(error) => return die("merge", &error, 2),
     };
     for warning in &fold.warnings {
         eprintln!("wpt: merge: {warning}");
     }
+    let has_suite = stamp_suite(&mut fold.merged, suite.as_deref());
 
-    if summary_out.is_some() && corpus.is_none() {
+    if summary_out.is_some() && corpus.is_none() && !has_suite {
         match resolve_pinned_corpus(&fold.merged, corpus_dir.as_deref()) {
             Ok(found) => corpus = found,
             Err(error) => return die("merge", &error, 2),
@@ -328,6 +362,7 @@ fn cmd_publish(args: &[String]) -> ExitCode {
     let mut record_path: Option<PathBuf> = None;
     let mut data_dir: Option<PathBuf> = None;
     let mut sha: Option<String> = None;
+    let mut suite: Option<String> = None;
 
     parse_or_die!("publish", args, |arg, name, i| match name {
         "--record" => option_value(args, i, arg, "--record")
@@ -340,6 +375,12 @@ fn cmd_publish(args: &[String]) -> ExitCode {
                 .filter(|value| !value.is_empty());
             Ok(())
         }
+        "--suite" => {
+            suite = take_value(args, i, arg)
+                .ok()
+                .filter(|value| !value.is_empty());
+            Ok(())
+        }
         _ => Err(format!("unexpected argument {arg}")),
     });
 
@@ -347,7 +388,7 @@ fn cmd_publish(args: &[String]) -> ExitCode {
         return die("publish", "need --record and --data", 2);
     };
 
-    match publish(&record_path, &data_dir, sha.as_deref()) {
+    match publish(&record_path, &data_dir, sha.as_deref(), suite.as_deref()) {
         Ok(summary) => {
             let short = &summary.sha[..summary.sha.len().min(8)];
             eprintln!(
@@ -407,6 +448,51 @@ fn cmd_retry_selection(args: &[String]) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(error) => die("retry-selection", &error, 2),
+    }
+}
+
+fn cmd_check_gate(args: &[String]) -> ExitCode {
+    let mut data_dir: Option<PathBuf> = None;
+    let mut suite: Option<String> = None;
+    let mut fail_on_regression = false;
+    let mut fail_on_flake = false;
+    let mut fail_on_infra = false;
+
+    parse_or_die!("check-gate", args, |arg, name, i| match name {
+        "--data" =>
+            option_value(args, i, arg, "--data").map(|value| data_dir = Some(PathBuf::from(value))),
+        "--suite" => option_value(args, i, arg, "--suite").map(|value| suite = Some(value)),
+        "--fail-on-regression" => {
+            fail_on_regression = true;
+            Ok(())
+        }
+        "--fail-on-flake" => {
+            fail_on_flake = true;
+            Ok(())
+        }
+        "--fail-on-infra" => {
+            fail_on_infra = true;
+            Ok(())
+        }
+        _ => Err(format!("unexpected argument {arg}")),
+    });
+
+    let (Some(data_dir), Some(suite)) = (data_dir, suite) else {
+        return die("check-gate", "need --data and --suite", 2);
+    };
+    match check_gate(&data_dir, &suite) {
+        Ok(report) => {
+            print!(
+                "{}",
+                format_gate_report(&report, fail_on_regression, fail_on_flake, fail_on_infra)
+            );
+            if report.failed(fail_on_regression, fail_on_flake, fail_on_infra) {
+                ExitCode::from(1)
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
+        Err(error) => die("check-gate", &error, 2),
     }
 }
 
@@ -503,6 +589,7 @@ fn main() -> ExitCode {
         "publish" => cmd_publish(rest),
         "summary" => cmd_summary(rest),
         "retry-selection" => cmd_retry_selection(rest),
+        "check-gate" => cmd_check_gate(rest),
         "emit-ts" => cmd_emit_ts(rest),
         "-h" | "--help" => {
             println!("{}", usage());

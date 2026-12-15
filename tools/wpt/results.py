@@ -35,11 +35,21 @@ when --revision is used, which is the file CI reads for the pinned submodule;
 the output is JSON, gzipped when FILE ends in .gz.
 """
 
-PUBLISH_USAGE = """publish --record FILE --data DIR [--sha SHA]
+PUBLISH_USAGE = """publish --record FILE --data DIR [--sha SHA] [--suite NAME]
 
 Add one compact run record (from `merge --summary-out`) to the data directory
 that the results repo publishes: latest.json, regressions.json, index.json, and
-failures.jsonl.gz."""
+failures.jsonl.gz. For a non-WPT suite, pass that suite's own data directory
+(for example suites/cdp) as --data; --suite stamps the suite name on the record
+and routes a results-root --data directory to its suites/NAME subdirectory."""
+
+CHECK_GATE_USAGE = """check-gate --data DIR --suite NAME [--fail-on-regression] [--fail-on-flake] [--fail-on-infra]
+
+Read DIR/regressions.json (or DIR/suites/NAME when DIR is a results root) and
+exit 1 listing every offending test when an enabled category is non-empty:
+regressions (comparable runs only), flakes, or infra results. A first run with
+no comparable history never fails the regression gate, but flakes and infra
+still fail theirs."""
 
 SUMMARY_USAGE = """summary --data DIR
 
@@ -153,6 +163,7 @@ def merge_main(argv: list[str]) -> int:
     parser.add_argument("--summary-out")
     parser.add_argument("--product-revision")
     parser.add_argument("--corpus")
+    parser.add_argument("--suite")
     parser.add_argument("--strict-skips", action="store_true")
     parser.add_argument("reports", nargs="*")
     try:
@@ -170,6 +181,8 @@ def merge_main(argv: list[str]) -> int:
         cmd.extend(["--product-revision", ns.product_revision])
     if ns.corpus:
         cmd.extend(["--corpus", ns.corpus])
+    if ns.suite:
+        cmd.extend(["--suite", ns.suite])
     if ns.strict_skips:
         cmd.append("--strict-skips")
     cmd.extend(ns.reports)
@@ -184,6 +197,7 @@ def publish_main(argv: list[str]) -> int:
     parser.add_argument("--record", required=True)
     parser.add_argument("--data", required=True)
     parser.add_argument("--sha", default=None)
+    parser.add_argument("--suite", default=None)
     try:
         ns = parser.parse_args(argv)
     except ValueError as error:
@@ -191,6 +205,32 @@ def publish_main(argv: list[str]) -> int:
     cmd = ["publish", "--record", ns.record, "--data", ns.data]
     if ns.sha:
         cmd.extend(["--sha", ns.sha])
+    if ns.suite:
+        cmd.extend(["--suite", ns.suite])
+    return run_wpt_report(cmd)
+
+
+def check_gate_main(argv: list[str]) -> int:
+    if any(arg in ("-h", "--help") for arg in argv):
+        print(CHECK_GATE_USAGE)
+        return 0
+    parser = _ArgParser(prog="wpt check-gate", add_help=False)
+    parser.add_argument("--data", required=True)
+    parser.add_argument("--suite", required=True)
+    parser.add_argument("--fail-on-regression", action="store_true")
+    parser.add_argument("--fail-on-flake", action="store_true")
+    parser.add_argument("--fail-on-infra", action="store_true")
+    try:
+        ns = parser.parse_args(argv)
+    except ValueError as error:
+        return die("check-gate", f"{error}\n{CHECK_GATE_USAGE}", 2)
+    cmd = ["check-gate", "--data", ns.data, "--suite", ns.suite]
+    if ns.fail_on_regression:
+        cmd.append("--fail-on-regression")
+    if ns.fail_on_flake:
+        cmd.append("--fail-on-flake")
+    if ns.fail_on_infra:
+        cmd.append("--fail-on-infra")
     return run_wpt_report(cmd)
 
 

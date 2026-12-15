@@ -6,10 +6,56 @@
 # nix dev shell (see flake.nix).
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+ORIG_PWD="$(pwd)"
 
 if ! command -v node >/dev/null 2>&1 || ! command -v npm >/dev/null 2>&1; then
   echo "node + npm are required to run the Playwright gate (nix develop)" >&2
   exit 1
+fi
+
+REPORT=""
+BINARY_OVERRIDE=""
+ARGS=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --report)
+      if [[ $# -lt 2 ]]; then
+        echo "--report needs a value" >&2
+        exit 2
+      fi
+      REPORT="$2"
+      shift 2
+      ;;
+    --report=*)
+      REPORT="${1#--report=}"
+      shift
+      ;;
+    --binary)
+      if [[ $# -lt 2 ]]; then
+        echo "--binary needs a value" >&2
+        exit 2
+      fi
+      BINARY_OVERRIDE="$2"
+      shift 2
+      ;;
+    --binary=*)
+      BINARY_OVERRIDE="${1#--binary=}"
+      shift
+      ;;
+    *)
+      ARGS+=("$1")
+      shift
+      ;;
+  esac
+done
+if [[ -n "$REPORT" && "$REPORT" != /* ]]; then
+  REPORT="$ORIG_PWD/$REPORT"
+fi
+if [[ -n "$BINARY_OVERRIDE" && "$BINARY_OVERRIDE" != /* ]]; then
+  BINARY_OVERRIDE="$ORIG_PWD/$BINARY_OVERRIDE"
+fi
+if [[ -n "$BINARY_OVERRIDE" ]]; then
+  TINYBROWSER_BINARY="$BINARY_OVERRIDE"
 fi
 
 cd "$ROOT"
@@ -27,4 +73,25 @@ cd "$ROOT/tools/playwright"
 if [ ! -d node_modules ]; then
   npm ci --no-audit --no-fund
 fi
-exec npx playwright test "$@"
+if [[ -n "$REPORT" ]]; then
+  mkdir -p "$(dirname "$REPORT")"
+  export PWTEST_JSON_OUTPUT="$REPORT"
+  TMP_OUT="$(mktemp)"
+  set +e
+  if [[ ${#ARGS[@]} -gt 0 ]]; then
+    npx playwright test --reporter=json "${ARGS[@]}" >"$TMP_OUT"
+  else
+    npx playwright test --reporter=json >"$TMP_OUT"
+  fi
+  status=$?
+  set -e
+  if [[ ! -s "$REPORT" && -s "$TMP_OUT" ]]; then
+    cp "$TMP_OUT" "$REPORT"
+  fi
+  rm -f "$TMP_OUT"
+  exit "$status"
+fi
+if [[ ${#ARGS[@]} -gt 0 ]]; then
+  exec npx playwright test "${ARGS[@]}"
+fi
+exec npx playwright test

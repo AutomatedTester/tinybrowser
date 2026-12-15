@@ -32,17 +32,40 @@ let temporaryRoot = null;
 function parseArguments(args) {
   const options = {
     all: false,
+    binary: null,
     jobs: null,
     list: false,
+    out: null,
     patterns: [],
     timeoutMs: 3_000,
     verbose: false,
   };
-  for (const argument of args) {
+  const valueFor = (argument, name, index) => {
+    if (argument.startsWith(`${name}=`)) {
+      const value = argument.slice(name.length + 1);
+      if (!value) throw new Error(`${name} needs a value`);
+      return { value, index };
+    }
+    const next = args[index + 1];
+    if (next === undefined || next.startsWith("-")) {
+      throw new Error(`${name} needs a value`);
+    }
+    return { value: next, index: index + 1 };
+  };
+  for (let index = 0; index < args.length; index += 1) {
+    const argument = args[index];
     if (argument === "--all") options.all = true;
     else if (argument === "--list") options.list = true;
     else if (argument === "--verbose") options.verbose = true;
-    else if (argument.startsWith("--jobs=")) {
+    else if (argument === "--out" || argument.startsWith("--out=")) {
+      const parsed = valueFor(argument, "--out", index);
+      options.out = parsed.value;
+      index = parsed.index;
+    } else if (argument === "--binary" || argument.startsWith("--binary=")) {
+      const parsed = valueFor(argument, "--binary", index);
+      options.binary = parsed.value;
+      index = parsed.index;
+    } else if (argument.startsWith("--jobs=")) {
       options.jobs = parsePositiveInteger(argument.slice("--jobs=".length), "--jobs");
     } else if (argument.startsWith("--timeout=")) {
       options.timeoutMs = parsePositiveInteger(argument.slice("--timeout=".length), "--timeout");
@@ -221,7 +244,7 @@ async function main() {
     return;
   }
 
-  const binary = process.env.TINYBROWSER_BINARY;
+  const binary = options.binary ?? process.env.TINYBROWSER_BINARY;
   if (!binary) throw new Error("TINYBROWSER_BINARY is not set; run ./tools/cdp-tests/run");
   console.log(`Running ${selected.length} of ${tests.length} Blink CDP tests using ${options.jobs} worker(s)`);
   temporaryRoot = join(ROOT, "target/cdp-tmp");
@@ -236,7 +259,9 @@ async function main() {
     };
     const results = await runWorkers(selected, options.jobs, (test) => runOne(test, input));
     printDetails(results, options.verbose);
-    const resultsFile = process.env.TINYBROWSER_CDP_RESULTS ?? join(ROOT, "target/cdp-results.json");
+    const resultsFile =
+      options.out ?? process.env.TINYBROWSER_CDP_RESULTS ?? join(ROOT, "target/cdp-results.json");
+    mkdirSync(dirname(resultsFile), { recursive: true });
     writeFileSync(resultsFile, `${JSON.stringify(results, null, 2)}\n`);
     if (results.some((result) => result.status !== "PASS")) process.exitCode = 1;
   } finally {

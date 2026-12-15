@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import gzip
 import json
+import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -344,6 +345,7 @@ def render_issue(
     repo_url: str,
     run_url: str,
     results_url: str,
+    extra_sections: tuple[BodySection, ...] = (),
 ) -> str:
     sha = diff["sha"]
     previous = diff.get("previous_sha")
@@ -421,6 +423,12 @@ def render_issue(
                 "",
                 "No infrastructure failures at this commit.",
             ]
+        )
+    sections.extend(extra_sections)
+    if extra_sections:
+        header.append(
+            f"- Other suites: {sum(len(section.rows) for section in extra_sections)} "
+            "tracked regressions."
         )
     footer = [
         "",
@@ -634,6 +642,7 @@ def render_flaky(
     repo_url: str,
     run_url: str,
     results_url: str,
+    extra_sections: tuple[BodySection, ...] = (),
 ) -> str:
     ranked = sorted(
         records.items(), key=lambda item: (-item[1].seen, -item[1].results, item[0])
@@ -687,12 +696,107 @@ def render_flaky(
         )
     else:
         header.extend(["", "No flaky test in the window."])
+    sections.extend(extra_sections)
+    if extra_sections:
+        header.append(
+            f"- Other suites: {sum(len(section.rows) for section in extra_sections)} "
+            "tracked flaky results."
+        )
     footer = [
         "",
         "CI re-renders this body from the published history after every scored `main` "
         "run and closes the issue when no flaky file remains in the window.",
     ]
     return render_body(header, sections, footer)
+
+
+def suite_diffs(suites_dir: Path) -> list[tuple[str, dict]]:
+    root = suites_dir
+    nested = suites_dir / "suites"
+    if suites_dir.name != "suites" and nested.is_dir():
+        root = nested
+    if not root.is_dir():
+        print(
+            f"regression-issue: no suites directory at {suites_dir}; skipping suites",
+            file=sys.stderr,
+            flush=True,
+        )
+        return []
+    suites: list[tuple[str, dict]] = []
+    for child in sorted(entry for entry in root.iterdir() if entry.is_dir()):
+        path = child / RESULTS_FILE
+        if not path.is_file():
+            continue
+        try:
+            diff = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as error:
+            print(
+                f"regression-issue: skipping unreadable {path}: {error}",
+                file=sys.stderr,
+                flush=True,
+            )
+            continue
+        if isinstance(diff, dict):
+            suites.append((child.name, diff))
+    return suites
+
+
+def suite_failure_rows(failures: list[dict]) -> tuple[str, ...]:
+    rows = []
+    for failure in failures:
+        test = failure.get("test")
+        if not test:
+            continue
+        label = str(test)
+        if failure.get("subtest"):
+            label = f"{label} :: {failure['subtest']}"
+        rows.append(f"- `{label}` ({failure.get('status', '')})")
+    return tuple(rows)
+
+
+def suite_regression_sections(
+    suites: list[tuple[str, dict]],
+) -> tuple[BodySection, ...]:
+    sections: list[BodySection] = []
+    for name, diff in suites:
+        rows = suite_failure_rows(
+            [
+                *list(diff.get("regressions") or []),
+                *list(diff.get("new_timeouts") or []),
+            ]
+        )
+        if rows:
+            sections.append(
+                BodySection(
+                    title=f"### {name} regressions ({len(rows)})",
+                    header=(),
+                    rows=rows,
+                    overflow=(
+                        "- and {remaining} more tracked regressions; the full list is "
+                        f"in suites/{name}/regressions.json in the results repo."
+                    ),
+                )
+            )
+    return tuple(sections)
+
+
+def suite_flaky_sections(suites: list[tuple[str, dict]]) -> tuple[BodySection, ...]:
+    sections: list[BodySection] = []
+    for name, diff in suites:
+        rows = suite_failure_rows(list(diff.get("flaky") or []))
+        if rows:
+            sections.append(
+                BodySection(
+                    title=f"### {name} flaky ({len(rows)})",
+                    header=(),
+                    rows=rows,
+                    overflow=(
+                        "- and {remaining} more tracked flaky results; the full list is "
+                        f"in suites/{name}/regressions.json in the results repo."
+                    ),
+                )
+            )
+    return tuple(sections)
 
 
 def report_health_main(argv: list[str]) -> int:
@@ -763,6 +867,7 @@ def issue_main(argv: list[str]) -> int:
     parser.add_argument("--flaky-out", required=True, type=Path)
     parser.add_argument("--flaky-state-out", required=True, type=Path)
     parser.add_argument("--date", required=True)
+    parser.add_argument("--suites-dir", type=Path)
     ns = parser.parse_args(argv)
     diff = json.loads(ns.diff.read_text(encoding="utf-8"))
     records = read_state(ns.state)
@@ -781,9 +886,21 @@ def issue_main(argv: list[str]) -> int:
             grouped.items(), key=lambda item: (-len(item[1]), item[0])
         )
     ]
-    body = render_issue(records, infra, diff, ns.repo_url, ns.run_url, ns.results_url)
+    suites = suite_diffs(ns.suites_dir) if ns.suites_dir is not None else []
+    regression_sections = suite_regression_sections(suites)
+    flaky_sections = suite_flaky_sections(suites)
+    body = render_issue(
+        records,
+        infra,
+        diff,
+        ns.repo_url,
+        ns.run_url,
+        ns.results_url,
+        extra_sections=regression_sections,
+    )
     ns.out.write_text(body, encoding="utf-8")
-    ns.state_out.write_text(issue_state(records, infra) + "\n", encoding="utf-8")
+    regression_state = "open" if records or infra or regression_sections else "close"
+    ns.state_out.write_text(regression_state + "\n", encoding="utf-8")
     flaky_tests = {
         failure["test"] for failure in diff.get("flaky") or [] if failure.get("test")
     }
@@ -792,11 +909,17 @@ def issue_main(argv: list[str]) -> int:
     flaky_records = derive_flaky(diff, window)
     ns.flaky_out.write_text(
         render_flaky(
-            flaky_records, window, diff, ns.repo_url, ns.run_url, ns.results_url
+            flaky_records,
+            window,
+            diff,
+            ns.repo_url,
+            ns.run_url,
+            ns.results_url,
+            extra_sections=flaky_sections,
         ),
         encoding="utf-8",
     )
-    flaky_state = "open" if flaky_records else "close"
+    flaky_state = "open" if flaky_records or flaky_sections else "close"
     ns.flaky_state_out.write_text(flaky_state + "\n", encoding="utf-8")
     return 0
 
@@ -1196,3 +1319,129 @@ def selftest() -> None:
 
     assert first_line("one\ntwo") == "one"
     assert len(first_line("x" * 500)) == MESSAGE_CHARS
+
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        suites_dir = root / "suites"
+        for suite, test in (("cdp", "plain/a.js"), ("cargo-test", "foo::bar")):
+            suite_dir = suites_dir / suite
+            suite_dir.mkdir(parents=True)
+            (suite_dir / "regressions.json").write_text(
+                json.dumps(
+                    {
+                        "sha": "new",
+                        "comparable": True,
+                        "regressions": [
+                            {
+                                "test": test,
+                                "subtest": "",
+                                "status": "FAIL",
+                                "message": "boom",
+                            }
+                        ],
+                        "new_timeouts": [],
+                        "flaky": [
+                            {"test": f"{test}::flake", "subtest": "", "status": "FLAKY"}
+                        ],
+                        "infra": [],
+                    }
+                ),
+                encoding="utf-8",
+            )
+        suites = suite_diffs(suites_dir)
+        assert [name for name, _ in suites] == ["cargo-test", "cdp"]
+        regression_sections = suite_regression_sections(suites)
+        assert [section.title for section in regression_sections] == [
+            "### cargo-test regressions (1)",
+            "### cdp regressions (1)",
+        ]
+        flaky_sections = suite_flaky_sections(suites)
+        assert [section.title for section in flaky_sections] == [
+            "### cargo-test flaky (1)",
+            "### cdp flaky (1)",
+        ]
+        empty_diff = {
+            "sha": "new",
+            "previous_sha": "old",
+            "wpt_revision": "rev",
+            "comparable": True,
+            "regressions": [],
+            "new_timeouts": [],
+            "newly_measured": [],
+            "fixes": [],
+            "infra": [],
+            "flaky": [],
+        }
+        diff_path = root / "diff.json"
+        diff_path.write_text(json.dumps(empty_diff), encoding="utf-8")
+        out_path = root / "issue.md"
+        state_out = root / "state.txt"
+        flaky_out = root / "flaky.md"
+        flaky_state_out = root / "flaky-state.txt"
+        assert (
+            issue_main(
+                [
+                    "--diff",
+                    str(diff_path),
+                    "--state",
+                    str(root / "missing-state.json"),
+                    "--repo-url",
+                    "R",
+                    "--run-url",
+                    "U",
+                    "--results-url",
+                    "S",
+                    "--out",
+                    str(out_path),
+                    "--state-out",
+                    str(state_out),
+                    "--flaky-out",
+                    str(flaky_out),
+                    "--flaky-state-out",
+                    str(flaky_state_out),
+                    "--date",
+                    "2026-12-15",
+                    "--suites-dir",
+                    str(suites_dir),
+                ]
+            )
+            == 0
+        )
+        issue_body = out_path.read_text(encoding="utf-8")
+        assert "### cdp regressions (1)" in issue_body
+        assert "- `plain/a.js` (FAIL)" in issue_body
+        assert "### cargo-test regressions (1)" in issue_body
+        assert state_out.read_text(encoding="utf-8") == "open\n"
+        flaky_body = flaky_out.read_text(encoding="utf-8")
+        assert "### cdp flaky (1)" in flaky_body
+        assert "- `plain/a.js::flake` (FLAKY)" in flaky_body
+        assert flaky_state_out.read_text(encoding="utf-8") == "open\n"
+        assert (
+            issue_main(
+                [
+                    "--diff",
+                    str(diff_path),
+                    "--state",
+                    str(root / "missing-state.json"),
+                    "--repo-url",
+                    "R",
+                    "--run-url",
+                    "U",
+                    "--results-url",
+                    "S",
+                    "--out",
+                    str(out_path),
+                    "--state-out",
+                    str(state_out),
+                    "--flaky-out",
+                    str(flaky_out),
+                    "--flaky-state-out",
+                    str(flaky_state_out),
+                    "--date",
+                    "2026-12-15",
+                ]
+            )
+            == 0
+        )
+        assert "### cdp regressions" not in out_path.read_text(encoding="utf-8")
+        assert state_out.read_text(encoding="utf-8") == "close\n"

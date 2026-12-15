@@ -35,6 +35,7 @@ export type RunRecord = {
   schema: typeof RECORD_SCHEMA
   product_revision: string | null
   wpt_revision: string | null
+  suite?: string
   time_start: number | null
   time_end: number | null
   totals: Counters
@@ -49,6 +50,7 @@ export type IndexEntry = {
   sha: string | null
   date: string
   wpt_revision: string | null
+  suite?: string
   totals: Counters
 }
 
@@ -56,6 +58,7 @@ export type Regression = {
   sha: string | null
   previous_sha: string | null
   wpt_revision: string | null
+  suite?: string
   comparable: boolean
   regressions: Array<Failure>
   new_timeouts: Array<Failure>
