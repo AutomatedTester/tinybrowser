@@ -1478,4 +1478,102 @@ mod tests {
         )
         .await;
     }
+
+    struct LimitedCarrier(EmbeddedCarrier, usize);
+
+    impl RendererCarrier for LimitedCarrier {
+        fn renderer_limit(&self) -> usize {
+            self.1
+        }
+
+        fn prompt_handler(&self) -> Option<Arc<PromptHandler>> {
+            self.0.prompt_handler()
+        }
+
+        fn spawn(
+            &self,
+            kill: watch::Receiver<bool>,
+        ) -> Pin<Box<dyn Future<Output = std::io::Result<RendererLink>> + Send + '_>> {
+            self.0.spawn(kill)
+        }
+    }
+
+    // https://html.spec.whatwg.org/multipage/document-sequences.html#browsing-context-group — independently created tabs spend one renderer each, a popup shares its opener's renderer, and closing tabs return their slots to the budget.
+    #[tokio::test(flavor = "current_thread")]
+    async fn independent_tabs_spend_a_renderer_each_and_closing_reclaims_it() {
+        run_embedded(
+            Duration::from_secs(60),
+            async {
+                let browser = open(Arc::new(LimitedCarrier(EmbeddedCarrier::new(), 2)));
+                let handle = browser.handle();
+                let first = open_page(&browser, "https://example.test/a").await;
+                let second = open_page(&browser, "https://example.test/b").await;
+
+                first
+                    .execute_script(page(
+                        "window.__popup = window.open('https://example.test/a'); !!window.__popup",
+                    ))
+                    .await
+                    .expect("the popup opens");
+                let popup_id = handle
+                    .all_tabs()
+                    .expect("tabs")
+                    .into_iter()
+                    .find(|id| *id != first.id() && *id != second.id())
+                    .expect("the popup is a tab");
+                let popup = handle.tab(popup_id).expect("the popup handle");
+                let loaded = popup
+                    .run_until_js_true(RunUntilJsTrueOptions {
+                        frame: FrameId::MAIN,
+                        source: ScriptSource::Page("document.title === 'a'"),
+                        timeout: Some(Duration::from_secs(10)),
+                    })
+                    .await
+                    .expect("the popup loads");
+                assert!(
+                    loaded,
+                    "a popup shares its opener's renderer even when the budget is full"
+                );
+
+                let third = handle
+                    .create_tab(&UserContextId::default_context())
+                    .await
+                    .expect("a third tab");
+                let _begun = third.goto("https://example.test/a").await;
+                let blocked = third
+                    .run_until_js_true(RunUntilJsTrueOptions {
+                        frame: FrameId::MAIN,
+                        source: ScriptSource::Page(
+                            "document.URL === 'https://example.test/a'",
+                        ),
+                        timeout: Some(Duration::from_secs(2)),
+                    })
+                    .await;
+                assert!(
+                    matches!(blocked, Err(TabError::RendererUnavailable { .. })),
+                    "an independent tab cannot share a renderer across browsing context groups: {blocked:?}"
+                );
+
+                handle.close_tab(popup.id()).await.expect("the popup closes");
+                handle.close_tab(first.id()).await.expect("the first tab closes");
+                let outcome = third.goto("https://example.test/a").await;
+                assert!(
+                    matches!(outcome, Ok(GotoOutcome::CrossDocument)),
+                    "closing tabs reclaim their renderer for the waiting tab: {outcome:?}"
+                );
+                let loaded = third
+                    .run_until_js_true(RunUntilJsTrueOptions {
+                        frame: FrameId::MAIN,
+                        source: ScriptSource::Page("document.title === 'a'"),
+                        timeout: Some(Duration::from_secs(10)),
+                    })
+                    .await
+                    .expect("the third tab loads");
+                assert!(loaded, "the third tab loads on the reclaimed renderer");
+                browser.close().await.expect("browser closes");
+            },
+            "independent tabs did not spend or reclaim renderers by browsing context group",
+        )
+        .await;
+    }
 }

@@ -30,7 +30,7 @@ use crate::frames::{FrameInfo, MainSpace};
 use crate::history::{
     Commit, EntryId, HistorySnapshot, HistoryStep, ImportedHistoryEntry, SessionHistory,
 };
-use crate::manager::RendererProcessManager;
+use crate::manager::{BrowsingContextGroupId, RendererGroup, RendererProcessManager};
 use crate::navigable::NavigableUrl;
 use crate::network::{DnrDocument, NavBody, NavOutcome, TabNetworkHandle, dial_failure};
 use crate::prompt::{PromptBehavior, PromptBroker};
@@ -494,9 +494,6 @@ enum InspectionCommand {
         frame: FrameId,
         reply: ReplySender<renderer::SerializedOrigin>,
     },
-    Frames {
-        reply: ReplySender<Vec<FrameInfo>>,
-    },
     IsCrashed {
         reply: ReplySender<bool>,
     },
@@ -538,7 +535,6 @@ impl InspectionCommand {
             DocumentUrl,
             DocumentTitle,
             DocumentOrigin,
-            Frames,
             IsCrashed,
             Reload,
             StopLoading,
@@ -1047,8 +1043,14 @@ impl TabHandle {
     }
 
     pub async fn document_url(&self, frame: FrameId) -> Result<String, TabError> {
-        self.ask(|reply| Command::Inspect(InspectionCommand::DocumentUrl { frame, reply }))
-            .await
+        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation — the registry commits the main URL when the document opens in the renderer, so a commit report can read it while the tab actor is still streaming the body.
+        match self.tabs.frame_url(self.id, frame) {
+            Some(url) if !url.is_empty() => Ok(url),
+            _ => {
+                self.ask(|reply| Command::Inspect(InspectionCommand::DocumentUrl { frame, reply }))
+                    .await
+            }
+        }
     }
 
     // https://html.spec.whatwg.org/multipage/browsers.html#concept-document-origin
@@ -1056,8 +1058,16 @@ impl TabHandle {
         &self,
         frame: FrameId,
     ) -> Result<renderer::SerializedOrigin, TabError> {
-        self.ask(|reply| Command::Inspect(InspectionCommand::DocumentOrigin { frame, reply }))
-            .await
+        // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-origin — the registry commits each frame's origin with its document, so a commit report can read it while the tab actor is still streaming the body; a frame with no committed origin yet asks the actor.
+        match self.tabs.frame_origin(self.id, frame) {
+            Some(origin) => Ok(origin),
+            None => {
+                self.ask(|reply| {
+                    Command::Inspect(InspectionCommand::DocumentOrigin { frame, reply })
+                })
+                .await
+            }
+        }
     }
 
     pub async fn document_title(&self, frame: FrameId) -> Result<String, TabError> {
@@ -1065,9 +1075,8 @@ impl TabHandle {
             .await
     }
 
-    pub async fn frames(&self) -> Result<Vec<FrameInfo>, TabError> {
-        self.ask(|reply| Command::Inspect(InspectionCommand::Frames { reply }))
-            .await
+    pub fn frames(&self) -> impl std::future::Future<Output = Result<Vec<FrameInfo>, TabError>> {
+        std::future::ready(Ok(self.tabs.frame_snapshot(self.id)))
     }
 
     pub async fn is_crashed(&self) -> Result<bool, TabError> {
@@ -1419,6 +1428,10 @@ struct PendingMount {
 struct Tab {
     id: TabId,
     user_context: UserContextId,
+    // https://html.spec.whatwg.org/multipage/document-sequences.html#browsing-context-group
+    browsing_context_group: BrowsingContextGroupId,
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation — the mount generation whose commit was already reported when its document opened in the renderer, so the post-mount reports do not repeat it.
+    committed_at_open: Option<u64>,
     partition: PartitionServices,
     renderers: Arc<RendererProcessManager>,
     network: TabNetworkHandle,
@@ -1482,6 +1495,8 @@ impl Tab {
             lifecycle,
         } = runtime;
         let initial_name = tabs.name(id);
+        // https://html.spec.whatwg.org/multipage/document-sequences.html#browsing-context-group
+        let browsing_context_group = tabs.browsing_context_group(id);
         let pending_mount = PendingMount {
             mount: blank_mount(renderer::TabState {
                 id: Some(renderer::WindowId::new(id.get())),
@@ -1500,6 +1515,8 @@ impl Tab {
         Self {
             id,
             user_context: tab.user_context,
+            browsing_context_group,
+            committed_at_open: None,
             partition,
             renderers,
             network,
@@ -1909,6 +1926,8 @@ impl Tab {
                 crate::assignment::AssignmentClient::Tab(self.id),
                 self.user_context.clone(),
                 site.clone(),
+                // https://html.spec.whatwg.org/multipage/document-sequences.html#browsing-context-group
+                RendererGroup::BrowsingContext(self.browsing_context_group),
                 self.network.clone(),
                 self.partition.clone(),
             )
@@ -2093,6 +2112,10 @@ impl Tab {
                 return Err(error);
             }
         };
+        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation — the document is committed in the renderer before its body is parsed, so the commit is reported now, before any parser-inserted script can run.
+        self.committed_at_open = Some(generation);
+        self.prompts.gate_prompt_events(self.id);
+        self.record_event(TabEvent::Navigated).await;
         let mut received = 0usize;
         let capture_body = self.network.broker().is_active() || self.subscribers.has_subscribers();
         let mut captured = Vec::new();
@@ -2765,7 +2788,11 @@ impl Tab {
                 body,
             })
             .await;
-            self.record_event(TabEvent::Navigated).await;
+            // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation — a streamed document already reported its commit when it opened in the renderer.
+            if self.committed_at_open.take() != Some(self.mount_generation) {
+                self.record_event(TabEvent::Navigated).await;
+            }
+            self.prompts.release_prompt_events(self.id);
         } else {
             if let Some(ref req_meta) = request_meta
                 && streamed
@@ -2881,17 +2908,14 @@ impl Tab {
             Ok(body) => body,
             Err(error) => {
                 drop(names);
-                if let Err(error) = self.tabs.restore_main_document(self.id, previous_main) {
-                    logging::debug!(target: "browser::tab", "document restore skipped: {error}");
-                }
-                if let Err(error) = self.tabs.reset_main_sandbox(self.id, previous_csp) {
-                    logging::debug!(target: "browser::tab", "sandbox restore skipped: {error}");
-                }
+                self.restore_failed_mount(previous_main, previous_csp);
                 logging::error!(
                     target: "browser::tab",
                     "navigation mount failed for {}: {error}",
                     log_url(&final_url)
                 );
+                self.committed_at_open = None;
+                self.prompts.release_prompt_events(self.id);
                 self.navigation_failed = true;
                 return None;
             }
@@ -2907,6 +2931,19 @@ impl Tab {
         self.history.set_current_title(title.clone());
         let _ = self.tabs.set_title(self.id, title);
         Some(body)
+    }
+
+    fn restore_failed_mount(
+        &mut self,
+        previous_main: crate::frames::MainDocument,
+        previous_csp: renderer::SandboxFlags,
+    ) {
+        if let Err(error) = self.tabs.restore_main_document(self.id, previous_main) {
+            logging::debug!(target: "browser::tab", "document restore skipped: {error}");
+        }
+        if let Err(error) = self.tabs.reset_main_sandbox(self.id, previous_csp) {
+            logging::debug!(target: "browser::tab", "sandbox restore skipped: {error}");
+        }
     }
 
     async fn handle_renderer_event(&mut self, frame: FrameId, event: &RendererEvent) {
@@ -4429,9 +4466,6 @@ impl InspectionCommand {
             Self::DocumentOrigin { frame, reply } => {
                 let result = tab.document_origin_in(frame).await;
                 let _result = reply.send(result);
-            }
-            Self::Frames { reply } => {
-                let _result = reply.send(Ok(tab.tabs.frame_snapshot(tab.id)));
             }
             Self::IsCrashed { reply } => {
                 let _result = reply.send(Ok(tab.crashed));

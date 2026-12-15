@@ -14,7 +14,7 @@ use crate::context::{BrowserContext, UserContextId};
 use crate::extension::wire_id;
 use crate::frames::FrameInfo;
 use crate::intercept::NetworkBroker;
-use crate::manager::RendererProcessManager;
+use crate::manager::{BrowsingContextGroupId, RendererProcessManager};
 use crate::prompt::PromptBroker;
 
 use super::{BrowserError, BrowserLifecycleEvent, Command, LifecycleNotifier, OpenWindowOptions};
@@ -42,6 +42,8 @@ impl TabNames {
 struct TabRecord {
     task: Option<TabTask>,
     user_context: UserContextId,
+    // https://html.spec.whatwg.org/multipage/document-sequences.html#browsing-context-group
+    group: BrowsingContextGroupId,
     hidden: bool,
     opener: Option<TabId>,
     opener_frame: Option<renderer::FrameId>,
@@ -65,10 +67,17 @@ struct TabRecord {
 }
 
 impl TabRecord {
-    fn new(user_context: UserContextId, hidden: bool, created: u64, index: i64) -> Self {
+    fn new(
+        user_context: UserContextId,
+        group: BrowsingContextGroupId,
+        hidden: bool,
+        created: u64,
+        index: i64,
+    ) -> Self {
         Self {
             task: None,
             user_context,
+            group,
             hidden,
             opener: None,
             opener_frame: None,
@@ -307,6 +316,8 @@ pub(crate) struct TabRegistry {
     last_focused: Arc<Mutex<Option<UserContextId>>>,
     changes: broadcast::Sender<TabChange>,
     next_created: Arc<std::sync::atomic::AtomicU64>,
+    // https://html.spec.whatwg.org/multipage/document-sequences.html#browsing-context-group — group 0 is never assigned, so a missing record can never collide with a live group.
+    next_group: Arc<std::sync::atomic::AtomicU64>,
     // https://developer.chrome.com/docs/extensions/reference/api/offscreen — an extension owns at most one offscreen document, and it is a hidden tab.
     offscreen: Arc<Mutex<std::collections::BTreeMap<::extensions::ExtensionId, TabId>>>,
 }
@@ -326,6 +337,7 @@ impl TabRegistry {
             last_focused: Arc::new(Mutex::new(None)),
             changes,
             next_created: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            next_group: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             // https://developer.chrome.com/docs/extensions/reference/api/offscreen — an extension owns at most one offscreen document, and it is a hidden tab.
             offscreen: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
         }
@@ -744,22 +756,24 @@ impl TabRegistry {
         self.records.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    // https://html.spec.whatwg.org/multipage/document-sequences.html#find-a-navigable-by-target-name — only navigables in the caller's browsing context group are searched.
     pub(crate) fn find_by_name(
         &self,
         caller: TabId,
         name: &renderer::ContextName,
     ) -> Option<TabId> {
         let records = self.lock();
-        let root = group_root(&records, caller);
+        let group = records.get(&caller).map(|record| record.group);
+        let group = group?;
         records
             .iter()
-            .find(|(id, record)| {
+            .find(|(_id, record)| {
                 record
                     .names
                     .live
                     .as_ref()
                     .is_some_and(|live| live.as_str() == name.as_str())
-                    && group_root(&records, **id) == root
+                    && record.group == group
             })
             .map(|(id, _)| *id)
     }
@@ -917,6 +931,20 @@ impl TabRegistry {
         let mut records = self.lock();
         record_mut(&mut records, tab)?.frames.set_main_host(host);
         Ok(())
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-origin
+    pub(crate) fn frame_origin(
+        &self,
+        tab: TabId,
+        frame: renderer::FrameId,
+    ) -> Option<renderer::SerializedOrigin> {
+        let records = self.lock();
+        let record = records.get(&tab)?;
+        record
+            .frames
+            .origin(frame)
+            .map(|origin| renderer::SerializedOrigin::from(&origin))
     }
 
     pub(crate) fn frame_sandbox(
@@ -1158,7 +1186,15 @@ impl TabRegistry {
             }
         }
         let position = i64::try_from(position).unwrap_or(i64::MAX);
-        let previous = records.insert(tab, TabRecord::new(user_context, hidden, created, position));
+        // https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-top-level-traversable — a traversable created without an opener starts a new browsing context group; an auxiliary popup joins its opener's group in `join_browsing_context_group`.
+        let group = BrowsingContextGroupId::new(
+            self.next_group
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        );
+        let previous = records.insert(
+            tab,
+            TabRecord::new(user_context, group, hidden, created, position),
+        );
         debug_assert!(previous.is_none(), "tab {tab} is registered twice");
     }
 
@@ -1430,6 +1466,31 @@ impl TabRegistry {
         self.lock().get(&id).and_then(|record| record.opener_frame)
     }
 
+    // https://html.spec.whatwg.org/multipage/document-sequences.html#browsing-context-group
+    pub(crate) fn browsing_context_group(&self, tab: TabId) -> BrowsingContextGroupId {
+        self.lock()
+            .get(&tab)
+            .map_or_else(|| BrowsingContextGroupId::new(0), |record| record.group)
+    }
+
+    // https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-auxiliary-browsing-context — an auxiliary popup is appended to its opener's browsing context group, so the two share an agent cluster.
+    pub(crate) fn join_browsing_context_group(
+        &self,
+        tab: TabId,
+        opener: TabId,
+    ) -> Result<(), RegistryError> {
+        let group = {
+            let records = self.lock();
+            records.get(&opener).map(|record| record.group)
+        };
+        let Some(group) = group else {
+            return Ok(());
+        };
+        let mut records = self.lock();
+        record_mut(&mut records, tab)?.group = group;
+        Ok(())
+    }
+
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#script-closable
     fn mark_script_created(&self, id: TabId) -> Result<(), RegistryError> {
         let mut records = self.lock();
@@ -1453,17 +1514,6 @@ impl TabRegistry {
 
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#window-open-steps — UA-defined cap on concurrent script-created tabs.
 const MAX_SCRIPT_CREATED_TABS: usize = 64;
-
-fn group_root(records: &HashMap<TabId, TabRecord>, tab: TabId) -> TabId {
-    let mut root = tab;
-    for _ in 0..=records.len() {
-        match records.get(&root).and_then(|record| record.opener) {
-            Some(opener) => root = opener,
-            None => break,
-        }
-    }
-    root
-}
 
 pub(crate) struct BrowserTask {
     commands: mpsc::Receiver<Command>,
@@ -1613,6 +1663,8 @@ impl BrowserTask {
         )?;
         if let (Some(opener), Some(frame)) = (tab.opener, tab.opener_frame) {
             self.tabs.set_opener(id, opener, frame)?;
+            // https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-auxiliary-browsing-context
+            self.tabs.join_browsing_context_group(id, opener)?;
         }
         if let Some((opener, frame)) = original_opener {
             self.tabs.set_original_opener(id, opener, frame)?;
@@ -1751,9 +1803,13 @@ impl BrowserTask {
             );
         }
         // https://html.spec.whatwg.org/multipage/browsers.html#process-isolation
-        let local = self
-            .adopt_local_popup(&handle, url.as_ref(), opener_assignment)
-            .await;
+        // https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-auxiliary-browsing-context — only a popup that keeps its opener shares the opener's browsing context group, so only it may adopt the opener's renderer; a noopener popup starts a new group and its own renderer.
+        let local = if opener_tab.is_some() {
+            self.adopt_local_popup(&handle, url.as_ref(), opener_assignment)
+                .await
+        } else {
+            None
+        };
         // https://html.spec.whatwg.org/multipage/nav-history-apis.html#window-open-steps
         if let Some(url) = url
             && url.as_str() != "about:blank"
@@ -1970,6 +2026,8 @@ mod tests {
         tabs.add_fixture(popup);
         tabs.set_opener(popup, opener, renderer::FrameId::MAIN)
             .expect("a registered tab accepts an opener");
+        tabs.join_browsing_context_group(popup, opener)
+            .expect("a popup joins its opener's browsing context group");
         tabs.insert_name(popup, Some(&name("peer")))
             .expect("a registered tab accepts a name");
         assert_eq!(tabs.name(popup), Some(name("peer")));
@@ -2063,6 +2121,8 @@ mod tests {
         tabs.add_fixture(popup);
         tabs.set_opener(popup, opener, renderer::FrameId::MAIN)
             .expect("a registered tab accepts an opener");
+        tabs.join_browsing_context_group(popup, opener)
+            .expect("a popup joins its opener's browsing context group");
         tabs.insert_name(popup, Some(&name("peer")))
             .expect("a registered tab accepts a name");
         assert_eq!(tabs.find_by_name(opener, &name("peer")), Some(popup));
@@ -2097,6 +2157,8 @@ mod tests {
         tabs.add_fixture(popup);
         tabs.set_opener(popup, opener, renderer::FrameId::MAIN)
             .expect("a registered tab accepts an opener");
+        tabs.join_browsing_context_group(popup, opener)
+            .expect("a popup joins its opener's browsing context group");
         tabs.insert_name(popup, Some(&name("peer")))
             .expect("a registered tab accepts a name");
         assert_eq!(tabs.find_by_name(opener, &name("peer")), Some(popup));
@@ -2564,6 +2626,66 @@ mod tests {
             tabs.hosted_frame(tab, owner, renderer::FrameId::new(9))
                 .is_none(),
             "a frame this tab never registered is not hosted"
+        );
+    }
+
+    // https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-top-level-traversable
+    #[tokio::test]
+    async fn independently_created_tabs_have_distinct_browsing_context_groups() {
+        let tabs = TabRegistry::new();
+        let first = TabId::new(1);
+        let second = TabId::new(2);
+        tabs.add_fixture(first);
+        tabs.add_fixture(second);
+        assert_ne!(
+            tabs.browsing_context_group(first),
+            tabs.browsing_context_group(second),
+            "two independently created same-site tabs belong to distinct browsing context groups"
+        );
+    }
+
+    // https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-auxiliary-browsing-context
+    #[tokio::test]
+    async fn a_popup_shares_its_openers_browsing_context_group() {
+        let tabs = TabRegistry::new();
+        let opener = TabId::new(1);
+        let popup = TabId::new(2);
+        let stranger = TabId::new(3);
+        tabs.add_fixture(opener);
+        tabs.add_fixture(popup);
+        tabs.add_fixture(stranger);
+        tabs.set_opener(popup, opener, renderer::FrameId::MAIN)
+            .expect("a registered tab accepts an opener");
+        tabs.join_browsing_context_group(popup, opener)
+            .expect("a popup joins its opener's browsing context group");
+        assert_eq!(
+            tabs.browsing_context_group(popup),
+            tabs.browsing_context_group(opener),
+            "a popup opened with its opener shares the opener's browsing context group"
+        );
+        assert_ne!(
+            tabs.browsing_context_group(popup),
+            tabs.browsing_context_group(stranger),
+            "an unrelated tab stays in its own browsing context group"
+        );
+    }
+
+    // https://html.spec.whatwg.org/multipage/document-sequences.html#browsing-context-group
+    #[tokio::test]
+    async fn a_browsing_context_group_survives_its_opener_closing() {
+        let tabs = TabRegistry::new();
+        let opener = TabId::new(1);
+        let popup = TabId::new(2);
+        tabs.add_fixture(opener);
+        tabs.add_fixture(popup);
+        tabs.join_browsing_context_group(popup, opener)
+            .expect("a popup joins its opener's browsing context group");
+        let group = tabs.browsing_context_group(popup);
+        let _task = tabs.remove(opener).expect("live tab");
+        assert_eq!(
+            tabs.browsing_context_group(popup),
+            group,
+            "closing the opener does not rehome the popup's browsing context group"
         );
     }
 

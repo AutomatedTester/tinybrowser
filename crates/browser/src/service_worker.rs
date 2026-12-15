@@ -83,6 +83,8 @@ impl RendererHosts for BrowserRendererHosts {
                     crate::assignment::AssignmentClient::ServiceWorker { space },
                     user_context,
                     site,
+                    // https://w3c.github.io/ServiceWorker/#service-worker-lifetime — a worker assignment holds no browsing context group.
+                    crate::manager::RendererGroup::ServiceWorker,
                     network,
                     partition,
                 )

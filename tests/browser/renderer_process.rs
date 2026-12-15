@@ -540,8 +540,21 @@ fn log_level_reaches_the_daemon_file() {
     close(&mut client, &created);
 }
 
+fn navigate(client: &mut cdp::Client, session: &str, url: &str) {
+    let _ = client.call("Page.navigate", &json!({"url": url}), Some(session));
+}
+
+fn wait_for_url(client: &mut cdp::Client, target: &str, url: &str, what: &str) {
+    test_support::wait_until(what, Duration::from_secs(5), || {
+        eval(client, target, "document.URL")
+            .ok()
+            .and_then(|loaded| (loaded == format!("\"{url}\"")).then_some(()))
+    });
+}
+
+// https://html.spec.whatwg.org/multipage/document-sequences.html#browsing-context-group
 #[test]
-fn same_site_assignments_share_only_after_the_process_budget() {
+fn same_site_assignments_share_only_within_a_browsing_context_group() {
     let server = TestServer::start(
         vec![(
             "/",
@@ -550,6 +563,7 @@ fn same_site_assignments_share_only_after_the_process_budget() {
         None,
     );
     let address = server.address();
+    let url = format!("http://{address}/");
 
     let mut fixture = Fixture::new("tinybrowser-renderer-budget");
     fixture.spawn_daemon_with_env("TINYBROWSER_RENDERER_PROCESS_LIMIT", "1");
@@ -558,50 +572,78 @@ fn same_site_assignments_share_only_after_the_process_budget() {
     wait_for_renderer_count(daemon, 1, Duration::from_secs(5));
     let mut client = fixture.connect();
     let first = create(&mut client);
-    let second = create(&mut client);
     let first_session = attach_target(&mut client, &first);
-    let second_session = attach_target(&mut client, &second);
-    for session in [&first_session, &second_session] {
-        client
-            .call("Page.enable", &json!({}), Some(session))
-            .expect("enable");
-        client
-            .call(
-                "Page.navigate",
-                &json!({"url": format!("http://{address}/")}),
-                Some(session),
-            )
-            .expect("navigate");
-    }
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut loaded = Vec::new();
-    while loaded.len() < 2 {
-        match client
-            .read_event(Duration::from_millis(500))
-            .expect("event read")
-        {
-            cdp::ClientEvent::Event(event) => {
-                if event["method"] == json!("Page.loadEventFired") {
-                    loaded.push(event["sessionId"].as_str().expect("session").to_owned());
-                }
-            }
-            cdp::ClientEvent::Idle => {}
-            cdp::ClientEvent::Closed => {
-                panic!("cdp connection closed before both assignments loaded");
-            }
+    client
+        .call("Page.enable", &json!({}), Some(&first_session))
+        .expect("enable");
+    navigate(&mut client, &first_session, &url);
+    wait_for_url(&mut client, &first, &url, "the first page to load");
+
+    let known = target_ids(&mut client);
+    assert_eq!(
+        eval(
+            &mut client,
+            &first,
+            &format!("window.__popup = window.open('{url}'); !!window.__popup")
+        )
+        .unwrap(),
+        "true"
+    );
+    let mut popup = None;
+    for _ in 0..50 {
+        popup = target_ids(&mut client)
+            .into_iter()
+            .find(|id| !known.contains(id));
+        if popup.is_some() {
+            break;
         }
-        assert!(Instant::now() < deadline, "both assignments did not load");
+        std::thread::sleep(Duration::from_millis(100));
     }
+    let popup = popup.expect("the popup target");
+    wait_for_url(&mut client, &popup, &url, "the popup to load");
     assert_eq!(renderer_children(daemon).len(), 1);
     assert_eq!(
         eval(&mut client, &first, "window.marker = 41").unwrap(),
         "41"
     );
     assert_eq!(
-        eval(&mut client, &second, "typeof window.marker").unwrap(),
+        eval(&mut client, &popup, "typeof window.marker").unwrap(),
         "\"undefined\""
     );
+
+    let second = create(&mut client);
+    let second_session = attach_target(&mut client, &second);
+    client
+        .call("Page.enable", &json!({}), Some(&second_session))
+        .expect("enable");
+    navigate(&mut client, &second_session, &url);
+    std::thread::sleep(Duration::from_millis(500));
+    let blocked = eval(&mut client, &second, "document.URL");
+    assert!(
+        blocked
+            .as_ref()
+            .map_or(true, |loaded| loaded != &format!("\"{url}\"")),
+        "an independent tab did not load on a renderer from another browsing context group: {blocked:?}"
+    );
+    assert_eq!(
+        renderer_children(daemon).len(),
+        1,
+        "the independent tab spent no renderer of its own"
+    );
+
     close(&mut client, &first);
+    assert_eq!(eval(&mut client, &popup, "2+2").unwrap(), "4");
+    close(&mut client, &popup);
+    test_support::wait_until(
+        "the independent tab to load on the reclaimed renderer",
+        Duration::from_secs(5),
+        || {
+            navigate(&mut client, &second_session, &url);
+            eval(&mut client, &second, "document.URL")
+                .ok()
+                .and_then(|loaded| (loaded == format!("\"{url}\"")).then_some(()))
+        },
+    );
     assert_eq!(eval(&mut client, &second, "2+2").unwrap(), "4");
-    assert_eq!(renderer_children(daemon).len(), 1);
+    wait_for_renderer_count(daemon, 1, Duration::from_secs(5));
 }

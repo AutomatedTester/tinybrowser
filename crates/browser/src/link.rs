@@ -110,6 +110,8 @@ type ResponseUpload = exchange::Upload<BrowserToRenderer, RendererToBrowser>;
 pub(crate) struct RendererLock {
     pub(crate) user_context: UserContextId,
     pub(crate) site: Site,
+    // https://html.spec.whatwg.org/multipage/document-sequences.html#browsing-context-group
+    pub(crate) group: crate::manager::RendererGroup,
 }
 
 pub(crate) struct RendererHandle {
