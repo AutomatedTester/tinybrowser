@@ -296,15 +296,32 @@ async function withAbort<T>(
   }
 }
 
+function applyOptions<Wait extends string>(
+  options: {
+    waitUntil?: Wait
+    timeoutMs?: number
+    maxSteps?: number
+    maxIdleSteps?: number
+  },
+  request: {
+    readonly waitUntil?: Wait | undefined
+    readonly timeoutMs?: number | undefined
+    readonly maxSteps?: number | undefined
+    readonly maxIdleSteps?: number | undefined
+  },
+): void {
+  if (request.waitUntil !== undefined) options.waitUntil = request.waitUntil
+  if (request.timeoutMs !== undefined) options.timeoutMs = request.timeoutMs
+  if (request.maxSteps !== undefined) options.maxSteps = request.maxSteps
+  if (request.maxIdleSteps !== undefined) options.maxIdleSteps = request.maxIdleSteps
+}
+
 function navigationOptions(
   request: Extract<WorkerRequest, { method: "navigate" | "setContent" | "traverseHistory" }>,
   signal: AbortSignal,
 ): NavigationOptions {
   const options: NavigationOptions = { signal }
-  if (request.waitUntil !== undefined) options.waitUntil = request.waitUntil
-  if (request.timeoutMs !== undefined) options.timeoutMs = request.timeoutMs
-  if (request.maxSteps !== undefined) options.maxSteps = request.maxSteps
-  if (request.maxIdleSteps !== undefined) options.maxIdleSteps = request.maxIdleSteps
+  applyOptions(options, request)
   return options
 }
 
@@ -313,10 +330,7 @@ function idleOptions(
   signal: AbortSignal,
 ): IdleOptions {
   const options: IdleOptions = { signal }
-  if (request.waitUntil !== undefined) options.waitUntil = request.waitUntil
-  if (request.timeoutMs !== undefined) options.timeoutMs = request.timeoutMs
-  if (request.maxSteps !== undefined) options.maxSteps = request.maxSteps
-  if (request.maxIdleSteps !== undefined) options.maxIdleSteps = request.maxIdleSteps
+  applyOptions(options, request)
   return options
 }
 

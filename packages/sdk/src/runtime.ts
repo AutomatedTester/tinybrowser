@@ -72,6 +72,17 @@ interface PendingCall<Error> {
   readonly method: string
 }
 
+function updatePending<Error>(
+  pending: ReadonlyMap<number, PendingCall<Error>>,
+  id: number,
+  call: PendingCall<Error> | undefined,
+): Map<number, PendingCall<Error>> {
+  const next = new Map(pending)
+  if (call === undefined) next.delete(id)
+  else next.set(id, call)
+  return next
+}
+
 export function messageOf(cause: unknown): string {
   if (cause instanceof Error) return cause.message
   if (typeof cause === "string") return cause
@@ -118,12 +129,9 @@ export const makeRuntime = <Payload, Error>(
       })
 
     const removePending = (id: number): Effect.Effect<void> =>
-      Ref.update(pending, (current) => {
-        if (!current.has(id)) return current
-        const next = new Map(current)
-        next.delete(id)
-        return next
-      })
+      Ref.update(pending, (current) =>
+        current.has(id) ? updatePending(current, id, undefined) : current,
+      )
 
     const dispatch = (text: string): Effect.Effect<void, Error> =>
       Effect.gen(function* () {
@@ -141,9 +149,7 @@ export const makeRuntime = <Payload, Error>(
         const entry = yield* Ref.modify(pending, (current) => {
           const found = current.get(id)
           if (found === undefined) return [undefined, current] as const
-          const next = new Map(current)
-          next.delete(id)
-          return [found, next] as const
+          return [found, updatePending(current, id, undefined)] as const
         })
         if (entry === undefined) return
         if (message.kind === "error") {
@@ -174,11 +180,9 @@ export const makeRuntime = <Payload, Error>(
       }
       const id = yield* Ref.modify(nextId, (current) => [current, current + 1] as const)
       const deferred = yield* Deferred.make<unknown, Error>()
-      yield* Ref.update(pending, (current) => {
-        const next = new Map(current)
-        next.set(id, { deferred, method })
-        return next
-      })
+      yield* Ref.update(pending, (current) =>
+        updatePending(current, id, { deferred, method }),
+      )
       const after = yield* Ref.get(closed)
       if (after !== null) {
         yield* removePending(id)

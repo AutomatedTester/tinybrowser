@@ -1,4 +1,5 @@
 import { readFile } from "node:fs/promises";
+import { Socket } from "node:net";
 import { join } from "node:path";
 
 import { headerWebSocket } from "../dist/index.js";
@@ -6,6 +7,7 @@ import type { FetchLike, WasiSinks } from "../dist/index.js";
 import { createTinyBrowser } from "../dist/promise/index.js";
 import type { TinyBrowserOptions, TinyBrowserPromise } from "../dist/promise/index.js";
 import { instantiate } from "../dist/wasm/tinybrowser.js";
+import { waitUntil } from "./test-support.js";
 
 export const CORE_MODULES = [
   "tinybrowser.core.wasm",
@@ -36,4 +38,56 @@ export async function launchLiveBrowser(
     files: {},
     ...options,
   });
+}
+
+export function tcpReachable(host: string, port: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const socket = new Socket();
+    let settled = false;
+    const finish = (reached: boolean): void => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      resolve(reached);
+    };
+    socket.setTimeout(2_000);
+    socket.once("connect", () => finish(true));
+    socket.once("timeout", () => finish(false));
+    socket.once("error", () => finish(false));
+    socket.connect(port, host);
+  });
+}
+
+export async function waitForListening(
+  port: number,
+  timeoutMs: number,
+): Promise<void> {
+  await waitUntil(`the browse relay to listen on ${port}`, timeoutMs, async () =>
+    (await tcpReachable("127.0.0.1", port)) ? true : undefined,
+  );
+}
+
+export function browseEnvironment(
+  home: string,
+  port: number,
+): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const [name, value] of Object.entries(process.env)) {
+    if (value !== undefined) env[name] = value;
+  }
+  return {
+    ...env,
+    HOME: home,
+    XDG_DATA_HOME: join(home, "data"),
+    XDG_CONFIG_HOME: join(home, "config"),
+    XDG_STATE_HOME: join(home, "state"),
+    XDG_CACHE_HOME: join(home, "cache"),
+    XDG_RUNTIME_DIR: join(home, "run"),
+    OPENCODE_BROWSER_HOME: join(home, "browse"),
+    OPENCODE_BROWSER_PORT: String(port),
+    OPENCODE_BROWSER_AUTOSTART: "0",
+    OPENCODE_BROWSER_AUTO_UPDATE: "off",
+    OPENCODE_BROWSER_UPDATE_CHECK: "0",
+    OPENCODE_BROWSER_FILE_ROOTS: join(home, "files"),
+  };
 }

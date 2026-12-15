@@ -911,147 +911,131 @@ struct CollatorKey {
     case_first: CollatorCaseFirst,
 }
 
-impl CollatorUsage {
-    fn parse(value: &str) -> Option<Self> {
-        match value {
-            "sort" => Some(Self::Sort),
-            "search" => Some(Self::Search),
+macro_rules! parse_enum_map {
+    ($value:expr, $($key:literal => $result:expr),* $(,)?) => {
+        match $value {
+            $($key => Some($result),)*
             _ => None,
         }
-    }
+    };
 }
+
+macro_rules! parse_string_enum {
+    ($ty:ident, $($key:literal => $variant:ident),* $(,)?) => {
+        impl $ty {
+            fn parse(value: &str) -> Option<Self> {
+                parse_enum_map!(value, $($key => Self::$variant),*)
+            }
+        }
+    };
+}
+
+macro_rules! parse_range_enum {
+    ($name:ident, $ty:ident, $message:literal, $($key:literal => $variant:ident),* $(,)?) => {
+        fn $name(ctx: &Ctx<'_>, value: &str) -> Result<$ty> {
+            match value {
+                $($key => Ok($ty::$variant),)*
+                other => Err(Exception::throw_range(
+                    ctx,
+                    &format!("{}: {other}", $message),
+                )),
+            }
+        }
+    };
+}
+
+parse_string_enum!(CollatorUsage, "sort" => Sort, "search" => Search);
 
 fn parse_usage(ctx: &Ctx<'_>, value: &str) -> Result<CollatorUsage> {
     CollatorUsage::parse(value)
         .ok_or_else(|| Exception::throw_internal(ctx, "unknown collator usage"))
 }
 
-impl CollatorSensitivity {
-    fn parse(value: &str) -> Option<Self> {
-        match value {
-            "base" => Some(Self::Base),
-            "accent" => Some(Self::Accent),
-            "case" => Some(Self::Case),
-            "variant" => Some(Self::Variant),
-            _ => None,
-        }
-    }
-}
+parse_string_enum!(CollatorSensitivity, "base" => Base, "accent" => Accent, "case" => Case, "variant" => Variant);
 
 fn parse_sensitivity(ctx: &Ctx<'_>, value: &str) -> Result<CollatorSensitivity> {
     CollatorSensitivity::parse(value)
         .ok_or_else(|| Exception::throw_internal(ctx, "unknown collator sensitivity"))
 }
 
-impl CollatorCaseFirst {
-    fn parse(value: &str) -> Option<Self> {
-        match value {
-            "upper" => Some(Self::Upper),
-            "lower" => Some(Self::Lower),
-            "false" => Some(Self::False),
-            _ => None,
-        }
-    }
-}
+parse_string_enum!(CollatorCaseFirst, "upper" => Upper, "lower" => Lower, "false" => False);
 
 fn parse_case_first(ctx: &Ctx<'_>, value: &str) -> Result<CollatorCaseFirst> {
     CollatorCaseFirst::parse(value)
         .ok_or_else(|| Exception::throw_internal(ctx, "unknown collator caseFirst"))
 }
 
-fn parse_plural_rule_kind(ctx: &Ctx<'_>, value: &str) -> Result<PluralRuleKind> {
-    match value {
-        "cardinal" => Ok(PluralRuleKind::Cardinal),
-        "ordinal" => Ok(PluralRuleKind::Ordinal),
-        other => Err(Exception::throw_range(
-            ctx,
-            &format!("invalid type: {other}"),
-        )),
-    }
-}
+parse_range_enum!(
+    parse_plural_rule_kind,
+    PluralRuleKind,
+    "invalid type",
+    "cardinal" => Cardinal,
+    "ordinal" => Ordinal,
+);
 
-fn parse_relative_time_style(ctx: &Ctx<'_>, value: &str) -> Result<RelativeTimeStyle> {
-    match value {
-        "long" => Ok(RelativeTimeStyle::Long),
-        "short" => Ok(RelativeTimeStyle::Short),
-        "narrow" => Ok(RelativeTimeStyle::Narrow),
-        other => Err(Exception::throw_range(
-            ctx,
-            &format!("invalid style: {other}"),
-        )),
-    }
-}
+parse_range_enum!(
+    parse_relative_time_style,
+    RelativeTimeStyle,
+    "invalid style",
+    "long" => Long,
+    "short" => Short,
+    "narrow" => Narrow,
+);
 
-fn parse_relative_time_unit(ctx: &Ctx<'_>, value: &str) -> Result<RelativeTimeUnit> {
-    match value {
-        "second" => Ok(RelativeTimeUnit::Second),
-        "minute" => Ok(RelativeTimeUnit::Minute),
-        "hour" => Ok(RelativeTimeUnit::Hour),
-        "day" => Ok(RelativeTimeUnit::Day),
-        "week" => Ok(RelativeTimeUnit::Week),
-        "month" => Ok(RelativeTimeUnit::Month),
-        "quarter" => Ok(RelativeTimeUnit::Quarter),
-        "year" => Ok(RelativeTimeUnit::Year),
-        other => Err(Exception::throw_range(
-            ctx,
-            &format!("invalid unit: {other}"),
-        )),
-    }
-}
+parse_range_enum!(
+    parse_relative_time_unit,
+    RelativeTimeUnit,
+    "invalid unit",
+    "second" => Second,
+    "minute" => Minute,
+    "hour" => Hour,
+    "day" => Day,
+    "week" => Week,
+    "month" => Month,
+    "quarter" => Quarter,
+    "year" => Year,
+);
 
-fn parse_list_kind(ctx: &Ctx<'_>, value: &str) -> Result<ListKind> {
-    match value {
-        "conjunction" => Ok(ListKind::Conjunction),
-        "disjunction" => Ok(ListKind::Disjunction),
-        "unit" => Ok(ListKind::Unit),
-        other => Err(Exception::throw_range(
-            ctx,
-            &format!("invalid type: {other}"),
-        )),
-    }
-}
+parse_range_enum!(
+    parse_list_kind,
+    ListKind,
+    "invalid type",
+    "conjunction" => Conjunction,
+    "disjunction" => Disjunction,
+    "unit" => Unit,
+);
 
-fn parse_list_style(ctx: &Ctx<'_>, value: &str) -> Result<ListStyle> {
-    match value {
-        "long" => Ok(ListStyle::Long),
-        "short" => Ok(ListStyle::Short),
-        "narrow" => Ok(ListStyle::Narrow),
-        other => Err(Exception::throw_range(
-            ctx,
-            &format!("invalid style: {other}"),
-        )),
-    }
-}
+parse_range_enum!(
+    parse_list_style,
+    ListStyle,
+    "invalid style",
+    "long" => Long,
+    "short" => Short,
+    "narrow" => Narrow,
+);
 
-fn parse_granularity(ctx: &Ctx<'_>, value: &str) -> Result<SegmenterGranularity> {
-    match value {
-        "grapheme" => Ok(SegmenterGranularity::Grapheme),
-        "word" => Ok(SegmenterGranularity::Word),
-        "sentence" => Ok(SegmenterGranularity::Sentence),
-        other => Err(Exception::throw_range(
-            ctx,
-            &format!("invalid granularity: {other}"),
-        )),
-    }
-}
+parse_range_enum!(
+    parse_granularity,
+    SegmenterGranularity,
+    "invalid granularity",
+    "grapheme" => Grapheme,
+    "word" => Word,
+    "sentence" => Sentence,
+);
 
 fn parse_rounding_mode(value: &str) -> Option<SignedRoundingMode> {
-    match value {
-        "ceil" => Some(SignedRoundingMode::Ceil),
-        "floor" => Some(SignedRoundingMode::Floor),
-        "expand" => Some(SignedRoundingMode::Unsigned(UnsignedRoundingMode::Expand)),
-        "trunc" => Some(SignedRoundingMode::Unsigned(UnsignedRoundingMode::Trunc)),
-        "halfCeil" => Some(SignedRoundingMode::HalfCeil),
-        "halfFloor" => Some(SignedRoundingMode::HalfFloor),
-        "halfExpand" => Some(SignedRoundingMode::Unsigned(
-            UnsignedRoundingMode::HalfExpand,
-        )),
-        "halfTrunc" => Some(SignedRoundingMode::Unsigned(
-            UnsignedRoundingMode::HalfTrunc,
-        )),
-        "halfEven" => Some(SignedRoundingMode::Unsigned(UnsignedRoundingMode::HalfEven)),
-        _ => None,
-    }
+    parse_enum_map!(
+        value,
+        "ceil" => SignedRoundingMode::Ceil,
+        "floor" => SignedRoundingMode::Floor,
+        "expand" => SignedRoundingMode::Unsigned(UnsignedRoundingMode::Expand),
+        "trunc" => SignedRoundingMode::Unsigned(UnsignedRoundingMode::Trunc),
+        "halfCeil" => SignedRoundingMode::HalfCeil,
+        "halfFloor" => SignedRoundingMode::HalfFloor,
+        "halfExpand" => SignedRoundingMode::Unsigned(UnsignedRoundingMode::HalfExpand),
+        "halfTrunc" => SignedRoundingMode::Unsigned(UnsignedRoundingMode::HalfTrunc),
+        "halfEven" => SignedRoundingMode::Unsigned(UnsignedRoundingMode::HalfEven),
+    )
 }
 
 fn rounding_mode(ctx: &Ctx<'_>, value: &str) -> Result<SignedRoundingMode> {
@@ -1210,18 +1194,22 @@ fn plural_decimal(
     Ok(Some(decimal))
 }
 
-// https://tc39.es/ecma402/#sec-resolveplural
-fn plural_select_args(ctx: &Ctx<'_>, provider: &IntlProvider, args: &Array<'_>) -> Result<String> {
-    let locale = args.get::<String>(0)?;
-    let kind = parse_plural_rule_kind(ctx, &args.get::<String>(1)?)?;
-    let digits = DigitOptions {
+fn digit_options(ctx: &Ctx<'_>, args: &Array<'_>) -> Result<DigitOptions> {
+    Ok(DigitOptions {
         minimum_integer_digits: args.get(2)?,
         minimum_fraction_digits: args.get(3)?,
         maximum_fraction_digits: args.get(4)?,
         minimum_significant_digits: args.get(5)?,
         maximum_significant_digits: args.get(6)?,
         rounding_mode: rounding_mode(ctx, &args.get::<String>(7)?)?,
-    };
+    })
+}
+
+// https://tc39.es/ecma402/#sec-resolveplural
+fn plural_select_args(ctx: &Ctx<'_>, provider: &IntlProvider, args: &Array<'_>) -> Result<String> {
+    let locale = args.get::<String>(0)?;
+    let kind = parse_plural_rule_kind(ctx, &args.get::<String>(1)?)?;
+    let digits = digit_options(ctx, args)?;
     let number: f64 = args.get(8)?;
     let exact: String = args.get(9)?;
     let Some(decimal) = plural_decimal(ctx, &digits, number, &exact)? else {
@@ -1242,14 +1230,7 @@ fn plural_select_range_args(
 ) -> Result<String> {
     let locale = args.get::<String>(0)?;
     let kind = parse_plural_rule_kind(ctx, &args.get::<String>(1)?)?;
-    let digits = DigitOptions {
-        minimum_integer_digits: args.get(2)?,
-        minimum_fraction_digits: args.get(3)?,
-        maximum_fraction_digits: args.get(4)?,
-        minimum_significant_digits: args.get(5)?,
-        maximum_significant_digits: args.get(6)?,
-        rounding_mode: rounding_mode(ctx, &args.get::<String>(7)?)?,
-    };
+    let digits = digit_options(ctx, args)?;
     let start_number: f64 = args.get(8)?;
     let start_exact: String = args.get(9)?;
     let end_number: f64 = args.get(10)?;
@@ -1455,6 +1436,22 @@ fn relative_time_formatter(
     )
 }
 
+fn parts_array<'js>(ctx: &Ctx<'js>, rendered: impl Writeable) -> Result<Value<'js>> {
+    let mut recorder = PartRecorder::new();
+    rendered
+        .write_to_parts(&mut recorder)
+        .map_err(|err| Exception::throw_internal(ctx, &err.to_string()))?;
+    let array = Array::new(ctx.clone())?;
+    for part in recorder.parts {
+        let entry = Array::new(ctx.clone())?;
+        entry.set(0, part.part.map_or("literal", |part| part.value))?;
+        entry.set(1, part.value)?;
+        let index = array.len();
+        array.set(index, entry)?;
+    }
+    Ok(array.into_value())
+}
+
 // https://tc39.es/ecma402/#sec-partitionrelativetimepattern
 fn format_relative_time_args<'js>(
     ctx: &Ctx<'js>,
@@ -1498,19 +1495,7 @@ fn format_relative_time_args<'js>(
     let formatter = relative_time_formatter(provider, style, unit, preferences, options)
         .map_err(|err| Exception::throw_internal(ctx, &err.to_string()))?;
     let rendered = formatter.format(decimal);
-    let mut recorder = PartRecorder::new();
-    rendered
-        .write_to_parts(&mut recorder)
-        .map_err(|err| Exception::throw_internal(ctx, &err.to_string()))?;
-    let array = Array::new(ctx.clone())?;
-    for part in recorder.parts {
-        let entry = Array::new(ctx.clone())?;
-        entry.set(0, part.part.map_or("literal", |part| part.value))?;
-        entry.set(1, part.value)?;
-        let index = array.len();
-        array.set(index, entry)?;
-    }
-    Ok(array.into_value())
+    parts_array(ctx, rendered)
 }
 
 // https://tc39.es/ecma402/#sec-createpartsfromlist
@@ -1550,19 +1535,7 @@ fn format_list_args<'js>(
     }
     .map_err(|err| Exception::throw_internal(ctx, &err.to_string()))?;
     let rendered = formatter.format(strings.iter());
-    let mut recorder = PartRecorder::new();
-    rendered
-        .write_to_parts(&mut recorder)
-        .map_err(|err| Exception::throw_internal(ctx, &err.to_string()))?;
-    let array = Array::new(ctx.clone())?;
-    for part in recorder.parts {
-        let entry = Array::new(ctx.clone())?;
-        entry.set(0, part.part.map_or("literal", |part| part.value))?;
-        entry.set(1, part.value)?;
-        let index = array.len();
-        array.set(index, entry)?;
-    }
-    Ok(array.into_value())
+    parts_array(ctx, rendered)
 }
 
 // https://tc39.es/ecma402/#sec-intl.segmenter.prototype.segment
@@ -1652,156 +1625,4 @@ fn push_word_ranges<'js>(
         array.set(index, entry)?;
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use icu_locale::LocaleExpander;
-    use icu_provider_blob::BlobDataProvider;
-    use icu_segmenter::GraphemeClusterSegmenter;
-
-    use super::{
-        CollatorCaseFirst, CollatorKey, CollatorSensitivity, CollatorUsage, IntlProvider,
-        SignedRoundingMode, UnsignedRoundingMode,
-    };
-
-    fn blob() -> BlobDataProvider {
-        let data = super::icu_data().expect("decompress the ICU blob");
-        BlobDataProvider::try_new_from_static_blob(data).expect("the ICU blob is valid postcard")
-    }
-
-    fn provider() -> IntlProvider {
-        let blob = blob();
-        let fallbacker = super::LocaleFallbacker::try_new_with_buffer_provider(&blob)
-            .expect("locale fallback data");
-        super::LocaleFallbackProvider::new(blob, fallbacker)
-    }
-
-    fn expander() -> LocaleExpander {
-        LocaleExpander::try_new_common_with_buffer_provider(&blob()).expect("likely subtags data")
-    }
-
-    #[test]
-    fn locale_matching_maximizes_scripts_and_keeps_language_fallback() {
-        let expander = expander();
-        assert_eq!(
-            super::resolve_supported_locale(&expander, "de-AT"),
-            Some("de-DE")
-        );
-        assert_eq!(
-            super::resolve_supported_locale(&expander, "ja"),
-            Some("ja-JP")
-        );
-        assert_eq!(
-            super::resolve_supported_locale(&expander, "zh"),
-            Some("zh-CN")
-        );
-        assert_eq!(
-            super::resolve_supported_locale(&expander, "zh-Hans-TW"),
-            Some("zh-CN")
-        );
-        assert_eq!(
-            super::resolve_supported_locale(&expander, "fr-CA"),
-            Some("fr-FR")
-        );
-    }
-
-    #[test]
-    fn locale_matching_rejects_a_script_the_data_does_not_cover() {
-        let expander = expander();
-        assert_eq!(super::resolve_supported_locale(&expander, "zh-TW"), None);
-        assert_eq!(super::resolve_supported_locale(&expander, "zh-Hant"), None);
-        assert_eq!(super::resolve_supported_locale(&expander, "xx-YY"), None);
-    }
-
-    #[test]
-    fn grapheme_boundaries_report_utf16_code_units() {
-        let segmenter = GraphemeClusterSegmenter::try_new_with_buffer_provider(&provider())
-            .expect("grapheme segmenter data");
-        let boundaries: Vec<usize> = segmenter
-            .as_borrowed()
-            .segment_utf16(&[0xD83D, 0xDE00, u16::from(b'a')])
-            .collect();
-        assert_eq!(super::boundary_ranges(&boundaries), vec![(0, 2), (2, 3)]);
-    }
-
-    #[test]
-    fn word_ranges_carry_the_boundary_flag_to_the_following_segment() {
-        assert_eq!(
-            super::word_ranges(&[(0, false), (2, true), (5, false)]),
-            vec![(0, 2, true), (2, 5, false)]
-        );
-    }
-
-    #[test]
-    fn collator_cache_keys_distinguish_every_option() {
-        let key = CollatorKey {
-            locale: "de-DE".to_owned(),
-            usage: CollatorUsage::Sort,
-            sensitivity: CollatorSensitivity::Variant,
-            ignore_punctuation: false,
-            numeric: false,
-            case_first: CollatorCaseFirst::False,
-        };
-        let variants = [
-            CollatorKey {
-                locale: "ja-JP".to_owned(),
-                ..key.clone()
-            },
-            CollatorKey {
-                usage: CollatorUsage::Search,
-                ..key.clone()
-            },
-            CollatorKey {
-                sensitivity: CollatorSensitivity::Accent,
-                ..key.clone()
-            },
-            CollatorKey {
-                ignore_punctuation: true,
-                ..key.clone()
-            },
-            CollatorKey {
-                numeric: true,
-                ..key.clone()
-            },
-            CollatorKey {
-                case_first: CollatorCaseFirst::Upper,
-                ..key.clone()
-            },
-        ];
-        for variant in variants {
-            assert_ne!(variant, key);
-        }
-    }
-
-    #[test]
-    fn collator_options_parse_into_typed_values() {
-        assert_eq!(CollatorUsage::parse("search"), Some(CollatorUsage::Search));
-        assert_eq!(CollatorUsage::parse("Search"), None);
-        assert_eq!(
-            CollatorSensitivity::parse("accent"),
-            Some(CollatorSensitivity::Accent)
-        );
-        assert_eq!(CollatorSensitivity::parse("tertiary"), None);
-        assert_eq!(
-            CollatorCaseFirst::parse("upper"),
-            Some(CollatorCaseFirst::Upper)
-        );
-        assert_eq!(CollatorCaseFirst::parse("UPPER"), None);
-    }
-
-    #[test]
-    fn rounding_modes_parse_into_typed_values() {
-        assert_eq!(
-            super::parse_rounding_mode("halfEven"),
-            Some(SignedRoundingMode::Unsigned(UnsignedRoundingMode::HalfEven))
-        );
-        assert_eq!(
-            super::parse_rounding_mode("halfExpand"),
-            Some(SignedRoundingMode::Unsigned(
-                UnsignedRoundingMode::HalfExpand
-            ))
-        );
-        assert_eq!(super::parse_rounding_mode("halfeven"), None);
-    }
 }

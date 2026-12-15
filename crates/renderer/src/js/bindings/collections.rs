@@ -1663,14 +1663,14 @@ pub(super) fn static_node_list<'js>(ctx: &Ctx<'js>, handles: &[Handle]) -> Resul
 
 pub(crate) fn install_collection_brand(ctx: &Ctx<'_>) -> Result<()> {
     let bridge = crate::js::bridge::object(ctx)?;
-    bridge.set(
-        "__tbWindowNamedValue",
-        crate::js::host_fn::function(ctx, 1, wrap_window_named_value)?,
-    )?;
-    bridge.set(
-        "__tbWindowNamedHas",
-        crate::js::host_fn::function(ctx, 1, wrap_window_named_has)?,
-    )?;
+    crate::js::host_fn::register_host_fns!(
+        bridge,
+        ctx,
+        [
+            ("__tbWindowNamedValue", 1, wrap_window_named_value),
+            ("__tbWindowNamedHas", 1, wrap_window_named_has),
+        ],
+    );
     crate::js::bridge::evaluate_shim(ctx, &COLLECTIONS_SHIM)?;
     Ok(())
 }

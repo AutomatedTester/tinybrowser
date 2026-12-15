@@ -1,6 +1,14 @@
-import { createReadStream, statSync } from "node:fs";
 import { createServer } from "node:http";
-import { extname, join, normalize, resolve, sep } from "node:path";
+import { normalize, resolve } from "node:path";
+
+import {
+  contentTypeFor,
+  listenOnRandomPort,
+  regularFile,
+  resolveWithinRoot,
+  sendText,
+  streamFile,
+} from "../lib/test-runner.mjs";
 
 const TYPES = new Map([
   [".css", "text/css; charset=utf-8"],
@@ -22,13 +30,8 @@ function target(root, pathname) {
   let path = decodeURIComponent(pathname.split("?")[0]);
   if (path.startsWith("/extensions/api_test/")) path = path.slice("/extensions/api_test".length);
   else if (path.startsWith("/extensions/")) path = path.slice("/extensions".length);
-  const file = resolve(root, `.${normalize(path)}`);
-  if (file !== root && !file.startsWith(`${root}${sep}`)) return null;
-  try {
-    return statSync(file).isFile() ? file : null;
-  } catch {
-    return null;
-  }
+  const file = resolveWithinRoot(root, `.${normalize(path)}`);
+  return file === null ? null : regularFile(file);
 }
 
 export async function startTestServer(root) {
@@ -37,25 +40,18 @@ export async function startTestServer(root) {
     const file = target(resolve(root), request.url ?? "/");
     if (file === null) {
       missing.add(request.url ?? "/");
-      response.writeHead(404, { "content-type": "text/plain" });
-      response.end("not found");
+      sendText(response, 404, "not found");
       return;
     }
-    response.writeHead(200, {
+    streamFile(response, file, contentTypeFor(file, TYPES), {
       "access-control-allow-origin": "*",
       "cache-control": "no-store",
-      "content-type": TYPES.get(extname(file).toLowerCase()) ?? "application/octet-stream",
     });
-    createReadStream(file).pipe(response);
   });
-  await new Promise((resolveListening, reject) => {
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", resolveListening);
-  });
-  const address = server.address();
+  const port = await listenOnRandomPort(server);
   return {
-    origin: `http://127.0.0.1:${address.port}`,
-    port: address.port,
+    origin: `http://127.0.0.1:${port}`,
+    port,
     missingRequests: () => [...missing],
     close: () => new Promise((resolveClose) => server.close(resolveClose)),
   };

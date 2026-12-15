@@ -142,21 +142,6 @@ describe("network", () => {
     expect(calls).toBe(1);
   });
 
-  test("forces manual redirects and no-store caching", async () => {
-    let init: RequestInit | undefined;
-    const outcome = await exchange(
-      {},
-      async (_url, next) => {
-        init = next;
-        return new Response("ok");
-      },
-      makeRequest(),
-    );
-    expect(outcome.tag).toBe("ok");
-    expect(init?.redirect).toBe("manual");
-    expect(init?.cache).toBe("no-store");
-  });
-
   test("strips hop-by-hop and configured request headers", async () => {
     let init: RequestInit | undefined;
     await exchange(

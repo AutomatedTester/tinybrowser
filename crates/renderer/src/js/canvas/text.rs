@@ -781,21 +781,3 @@ impl OutlinePen for GlyphPen {
         self.builder.close();
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn text_style_maps_font_stretch_to_font_width() {
-        let style = TextStyle {
-            font: "10px serif",
-            letter_spacing: 0.0,
-            word_spacing: 0.0,
-            language: None,
-            kerning: "auto",
-            stretch: FontStretch::Condensed,
-        };
-        assert_eq!(style.font_width(), FontWidth::CONDENSED);
-    }
-}

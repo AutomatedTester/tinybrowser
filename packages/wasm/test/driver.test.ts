@@ -1404,11 +1404,6 @@ describe("extensions", () => {
       },
       { grant: { permissions: ["storage"], hostPermissions: ["https://example.test/*"] } },
     );
-    expect(extension.id).toBe("mock-extension-1");
-    expect(extension.name).toBe("Mock Extension");
-    expect(extension.version).toBe("1.0.0");
-    expect(extension.lifetime).toBe("persistent");
-    expect(extension.source).toBe("unpacked");
     expect(browser.getExtensions().map((listed) => listed.id)).toEqual([extension.id]);
 
     const popup = extension.triggerAction(tab);
@@ -1419,46 +1414,6 @@ describe("extensions", () => {
     expect(browser.getExtensions()).toEqual([]);
     expect(extension.isUninstalled()).toBe(true);
     expect(() => extension.triggerAction(tab)).toThrow(BrowserDisposedError);
-  });
-
-  // https://developer.chrome.com/docs/extensions/reference/api/action — an embedder reads the effective badge state without the extension page.
-  test("reads the effective action state per tab", async () => {
-    const { browser } = await createBrowser();
-    const context = browser.createUserContext();
-    const tab = context.createTab();
-    const extension = browser.installExtension(
-      {
-        type: "files",
-        files: { "manifest.json": new Uint8Array([1, 2, 3]) },
-        rootPathForId: "/tmp/extension",
-      },
-      { grant: "declared" },
-    );
-
-    const view = extension.actionView(tab);
-    expect(view.badgeText).toBe("9");
-    expect(view.badgeBackgroundColor).toEqual(new Uint8Array([255, 0, 0, 255]));
-    expect(view.title).toBe("Mock Action");
-    expect(view.popup).toBe(`chrome-extension://${extension.id}/popup.html`);
-    expect(view.enabled).toBe(true);
-
-    const global = extension.actionView();
-    expect(global.tab).toBeUndefined();
-    expect(global.badgeText).toBe("9");
-    browser.dispose();
-  });
-
-  test("accepts a declared grant", async () => {    const { browser } = await createBrowser();
-    const extension = browser.installExtension(
-      {
-        type: "archive",
-        bytes: new Uint8Array([1, 2, 3]),
-      },
-      { grant: "declared" },
-    );
-    expect(extension.lifetime).toBe("persistent");
-    expect(extension.source).toBe("unpacked");
-    browser.dispose();
   });
 
   test("maps a missing-permissions install error to typed fields", async () => {

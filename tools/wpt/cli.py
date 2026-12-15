@@ -93,12 +93,6 @@ import regression_issue
 
 ROOT = Path(__file__).resolve().parents[2]
 CLI = Path(__file__).resolve()
-CORPUS_DIR = ROOT / "tools" / "wpt" / "corpus"
-
-
-def pinned_corpus(revision: str) -> Path:
-    return CORPUS_DIR / f"{revision}.json.gz"
-
 
 KNOWN_TEST_TYPES = "aamtest crashtest print-reftest reftest test262 testharness wdspec"
 KNOWN_TEST_TYPE_SET = set(KNOWN_TEST_TYPES.split())
@@ -111,11 +105,6 @@ WORKER_VARIANT = re.compile(
     r"(\.[a-z0-9]+)*\.html$"
     r"|^/html/canvas/.+\.w\.html$"
 )
-
-HARD_STATUSES = ("TIMEOUT", "CRASH", "ERROR")
-TIMEOUT_STATUSES = ("TIMEOUT", "EXTERNAL-TIMEOUT")
-UNMEASURED_STATUSES = HARD_STATUSES + ("EXTERNAL-TIMEOUT",)
-MAX_LISTED = 40
 
 HARNESS_VALUE_FLAGS = {
     "--wpt-root",
@@ -3106,15 +3095,6 @@ def _selftest() -> None:
     _, _, err = hoist_paths_after_test_types([], ["--test-types", "testharnes"])
     assert err is not None
 
-    assert corpus_counts(
-        {
-            "/a.any.html": {"s": "P", "c": [2, 3]},
-            "/a.any.worker.html": {"s": "P", "c": [0, 3]},
-            "/reftest.html": {"s": "P", "c": [0, 0]},
-            "/broken": {"c": "nope"},
-            "not-a-path": {"c": [1, 1]},
-        }
-    ) == {"/a.any.html": 3, "/a.any.worker.html": 3}
     ok = {"test": "/dom/ok.html", "status": "PASS"}
     skip = {
         "test": "/wasm/x.any.js",
@@ -3417,26 +3397,27 @@ def _selftest_corpus() -> None:
     """corpus: extraction, the gzipped round trip, and the argument grammar."""
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
+        summary = {
+            "/a.any.html": {"s": "P", "c": [2, 3]},
+            "/a.any.worker.html": {"s": "P", "c": [0, 3]},
+            "/reftest.html": {"s": "P", "c": [0, 0]},
+            "/broken": {"c": "nope"},
+            "not-a-path": {"c": [1, 1]},
+        }
+        assert corpus_counts(summary) == {
+            "/a.any.html": 3,
+            "/a.any.worker.html": 3,
+        }
         summary_path = tmp / "summary.json"
-        summary_path.write_text(
-            json.dumps(
-                {
-                    "/a.any.html": {"s": "P", "c": [1, 2]},
-                    "/a.any.worker.html": {"s": "P", "c": [0, 2]},
-                    "/reftest.html": {"s": "P", "c": [0, 0]},
-                }
-            )
-        )
+        summary_path.write_text(json.dumps(summary))
         out = tmp / "corpus.json.gz"
         with contextlib.redirect_stderr(io.StringIO()):
             assert corpus_main(["--summary", str(summary_path), "--out", str(out)]) == 0
         assert json.loads(gzip.decompress(out.read_bytes())) == {
-            "/a.any.html": 2,
-            "/a.any.worker.html": 2,
+            "/a.any.html": 3,
+            "/a.any.worker.html": 3,
         }
         assert out.read_bytes()[:2] == b"\x1f\x8b"
-        assert pinned_corpus("abc").name == "abc.json.gz"
-        assert pinned_corpus("abc").parent.name == "corpus"
 
         with (
             contextlib.redirect_stderr(io.StringIO()),
@@ -3580,7 +3561,6 @@ def _selftest_merge() -> None:
         pinned.write_text(
             chunk([result("/a.html")], run_info={**info, "revision": unknown})
         )
-        pass
         with (
             contextlib.redirect_stdout(io.StringIO()),
             contextlib.redirect_stderr(io.StringIO()),
@@ -3691,7 +3671,7 @@ def _selftest_publish() -> None:
     """Two records: one point, then a diff, then a pin change kills the diff.
 
     The failure list lives in a gzipped sidecar, so the assertions read it
-    back through `read_failures` — the same path the next publish uses.
+    back from that file.
     """
     record = {
         "schema": 2,
@@ -3833,9 +3813,12 @@ def _selftest_publish() -> None:
         assert not diff["comparable"]
         assert diff["regressions"] == [] and diff["fixes"] == []
 
-        (data / "failures.jsonl.gz").write_bytes(b"\x1f\x8b\x08truncated")
-        with contextlib.redirect_stderr(io.StringIO()):
-            assert _read_failures_gz(data / "failures.jsonl.gz") == []
+        (data / "history.jsonl.gz").write_bytes(b"\x1f\x8b\x08truncated")
+        with (
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            assert publish_main(["--record", str(path), "--data", str(data)]) == 2
 
 
 def _selftest_retry() -> None:

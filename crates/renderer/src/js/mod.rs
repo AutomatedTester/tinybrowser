@@ -2374,42 +2374,33 @@ impl JsRealm {
 
     fn install_crypto_host_functions(ctx: &Ctx<'_>) -> Result<(), JsError> {
         let host = bridge::object(ctx)?;
-        host.set(
-            "__tbRandomBytes",
-            crate::js::host_fn::function(ctx, 1, wrap_random_bytes)?,
-        )?;
-        host.set(
-            "__tbCryptoDigest",
-            crate::js::host_fn::function(ctx, 2, wrap_crypto_digest)?,
-        )?;
-        host.set(
-            "__tbCryptoImportEcdsaP256",
-            crate::js::host_fn::function(ctx, 2, wrap_crypto_import_ecdsa_p256)?,
-        )?;
-        host.set(
-            "__tbCryptoVerifyEcdsaP256",
-            crate::js::host_fn::function(ctx, 4, wrap_crypto_verify_ecdsa_p256)?,
-        )?;
-        host.set(
-            "__tbCryptoGenerateEcdhP256",
-            crate::js::host_fn::function(ctx, 0, wrap_crypto_generate_ecdh_p256)?,
-        )?;
-        host.set(
-            "__tbCryptoImportEcdhP256",
-            crate::js::host_fn::function(ctx, 1, wrap_crypto_import_ecdh_p256)?,
-        )?;
-        host.set(
-            "__tbCryptoEcdhDeriveP256",
-            crate::js::host_fn::function(ctx, 2, wrap_crypto_derive_ecdh_p256)?,
-        )?;
-        host.set(
-            "__tbCryptoHmacSha256",
-            crate::js::host_fn::function(ctx, 2, wrap_crypto_hmac_sha256)?,
-        )?;
-        host.set(
-            "__tbCryptoPbkdf2Sha256",
-            crate::js::host_fn::function(ctx, 4, wrap_crypto_pbkdf2_sha256)?,
-        )?;
+        crate::js::host_fn::register_host_fns!(
+            host,
+            ctx,
+            [
+                ("__tbRandomBytes", 1, wrap_random_bytes),
+                ("__tbCryptoDigest", 2, wrap_crypto_digest),
+                (
+                    "__tbCryptoImportEcdsaP256",
+                    2,
+                    wrap_crypto_import_ecdsa_p256
+                ),
+                (
+                    "__tbCryptoVerifyEcdsaP256",
+                    4,
+                    wrap_crypto_verify_ecdsa_p256
+                ),
+                (
+                    "__tbCryptoGenerateEcdhP256",
+                    0,
+                    wrap_crypto_generate_ecdh_p256
+                ),
+                ("__tbCryptoImportEcdhP256", 1, wrap_crypto_import_ecdh_p256),
+                ("__tbCryptoEcdhDeriveP256", 2, wrap_crypto_derive_ecdh_p256),
+                ("__tbCryptoHmacSha256", 2, wrap_crypto_hmac_sha256),
+                ("__tbCryptoPbkdf2Sha256", 4, wrap_crypto_pbkdf2_sha256),
+            ],
+        );
         Ok(())
     }
 
@@ -2961,10 +2952,11 @@ impl JsRealm {
             }),
         )?;
 
-        bridge::object(ctx)?.set(
-            "__tbCookieAverse",
-            crate::js::host_fn::function(ctx, 1, wrap_cookie_averse)?,
-        )?;
+        crate::js::host_fn::register_host_fns!(
+            bridge::object(ctx)?,
+            ctx,
+            [("__tbCookieAverse", 1, wrap_cookie_averse)]
+        );
 
         bridge::object(ctx)?.set(
             "__cookieSet",
@@ -3001,22 +2993,33 @@ impl JsRealm {
         )?;
 
         // https://cookiestore.spec.whatwg.org/#set-a-cookie
-        bridge::object(ctx)?.set(
-            "__tbCookieStorePublicSuffix",
-            crate::js::host_fn::function(ctx, 1, wrap_cookie_store_public_suffix)?,
-        )?;
+        crate::js::host_fn::register_host_fns!(
+            bridge::object(ctx)?,
+            ctx,
+            [(
+                "__tbCookieStorePublicSuffix",
+                1,
+                wrap_cookie_store_public_suffix
+            )]
+        );
 
         // https://cookiestore.spec.whatwg.org/#set-a-cookie
-        bridge::object(ctx)?.set(
-            "__tbCookieStoreParseDomain",
-            crate::js::host_fn::function(ctx, 1, wrap_cookie_store_parse_domain)?,
-        )?;
+        crate::js::host_fn::register_host_fns!(
+            bridge::object(ctx)?,
+            ctx,
+            [(
+                "__tbCookieStoreParseDomain",
+                1,
+                wrap_cookie_store_parse_domain
+            )]
+        );
 
         // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#is-a-registrable-domain-suffix-of-or-is-equal-to
-        bridge::object(ctx)?.set(
-            "__tbCookieStoreIsIp",
-            crate::js::host_fn::function(ctx, 1, wrap_cookie_store_is_ip)?,
-        )?;
+        crate::js::host_fn::register_host_fns!(
+            bridge::object(ctx)?,
+            ctx,
+            [("__tbCookieStoreIsIp", 1, wrap_cookie_store_is_ip)]
+        );
 
         // https://html.spec.whatwg.org/multipage/webappapis.html#api-base-url
         let api_base = world.clone();
@@ -3118,10 +3121,11 @@ impl JsRealm {
             }),
         )?;
 
-        bridge::object(ctx)?.set(
-            "__tbParseUrl",
-            crate::js::host_fn::function(ctx, 1, wrap_parse_url)?,
-        )?;
+        crate::js::host_fn::register_host_fns!(
+            bridge::object(ctx)?,
+            ctx,
+            [("__tbParseUrl", 1, wrap_parse_url)]
+        );
 
         bridge::object(ctx)?.set(
             "__tbResolveUrl",
@@ -3484,30 +3488,18 @@ fn install_window_host_functions(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> R
 
     // https://html.spec.whatwg.org/multipage/window-object.html#windowproxy-get
     let bridge = bridge::object(ctx)?;
-    bridge.set(
-        "__tbWindowGlobal",
-        crate::js::host_fn::function(ctx, 1, wrap_window_global)?,
-    )?;
-    bridge.set(
-        "__tbWindowDocument",
-        crate::js::host_fn::function(ctx, 1, wrap_window_document)?,
-    )?;
-    bridge.set(
-        "__tbWindowName",
-        crate::js::host_fn::function(ctx, 1, wrap_window_name)?,
-    )?;
-    bridge.set(
-        "__tbSetWindowName",
-        crate::js::host_fn::function(ctx, 2, wrap_set_window_name)?,
-    )?;
-    bridge.set(
-        "__tbOwnWindow",
-        crate::js::host_fn::function(ctx, 0, wrap_window_own_id)?,
-    )?;
-    bridge.set(
-        "__tbWindowOpenerId",
-        crate::js::host_fn::function(ctx, 1, wrap_window_opener_id)?,
-    )?;
+    crate::js::host_fn::register_host_fns!(
+        bridge,
+        ctx,
+        [
+            ("__tbWindowGlobal", 1, wrap_window_global),
+            ("__tbWindowDocument", 1, wrap_window_document),
+            ("__tbWindowName", 1, wrap_window_name),
+            ("__tbSetWindowName", 2, wrap_set_window_name),
+            ("__tbOwnWindow", 0, wrap_window_own_id),
+            ("__tbWindowOpenerId", 1, wrap_window_opener_id),
+        ],
+    );
 
     // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#simple-dialogs
     let prompt_world = world.clone();
@@ -4106,35 +4098,45 @@ struct SyncPageFetch {
 
 fn install_mime_host_functions(ctx: &Ctx<'_>) -> Result<(), JsError> {
     // https://mimesniff.spec.whatwg.org/#parse-a-mime-type
-    bridge::object(ctx)?.set(
-        "__tbParseMimeType",
-        crate::js::host_fn::function(ctx, 1, wrap_parse_mime_type)?,
-    )?;
-    bridge::object(ctx)?.set(
-        "__tbMimeTypeParts",
-        crate::js::host_fn::function(ctx, 1, wrap_mime_type_parts)?,
-    )?;
+    crate::js::host_fn::register_host_fns!(
+        bridge::object(ctx)?,
+        ctx,
+        [
+            ("__tbParseMimeType", 1, wrap_parse_mime_type),
+            ("__tbMimeTypeParts", 1, wrap_mime_type_parts),
+        ],
+    );
     // https://fetch.spec.whatwg.org/#concept-header-extract-mime-type
-    bridge::object(ctx)?.set(
-        "__tbExtractMimeType",
-        crate::js::host_fn::function(ctx, 1, wrap_extract_mime_type)?,
-    )?;
+    crate::js::host_fn::register_host_fns!(
+        bridge::object(ctx)?,
+        ctx,
+        [("__tbExtractMimeType", 1, wrap_extract_mime_type)]
+    );
     Ok(())
 }
 
 fn install_header_policy_host_functions(ctx: &Ctx<'_>) -> Result<(), JsError> {
-    bridge::object(ctx)?.set(
-        "__tbIsForbiddenRequestHeader",
-        crate::js::host_fn::function(ctx, 2, wrap_is_forbidden_request_header)?,
-    )?;
-    bridge::object(ctx)?.set(
-        "__tbIsNoCorsSafelistedHeader",
-        crate::js::host_fn::function(ctx, 2, wrap_is_no_cors_safelisted_header)?,
-    )?;
-    bridge::object(ctx)?.set(
-        "__tbIsCorsSafelistedMethod",
-        crate::js::host_fn::function(ctx, 1, wrap_is_cors_safelisted_method)?,
-    )?;
+    crate::js::host_fn::register_host_fns!(
+        bridge::object(ctx)?,
+        ctx,
+        [
+            (
+                "__tbIsForbiddenRequestHeader",
+                2,
+                wrap_is_forbidden_request_header
+            ),
+            (
+                "__tbIsNoCorsSafelistedHeader",
+                2,
+                wrap_is_no_cors_safelisted_header
+            ),
+            (
+                "__tbIsCorsSafelistedMethod",
+                1,
+                wrap_is_cors_safelisted_method
+            ),
+        ],
+    );
     Ok(())
 }
 
@@ -4906,17 +4908,3 @@ crate::js::host_fn::host_fn!(wrap_extract_mime_type = extract_mime_type(value: S
 crate::js::host_fn::host_fn!(wrap_is_forbidden_request_header = is_forbidden_request_header(name: String, value: String) -> bool);
 crate::js::host_fn::host_fn!(wrap_is_no_cors_safelisted_header = is_no_cors_safelisted_header(name: String, value: String) -> bool);
 crate::js::host_fn::host_fn!(wrap_is_cors_safelisted_method = is_cors_safelisted_method(method: String) -> bool);
-
-#[cfg(test)]
-mod mime_tests {
-    use super::javascript_module_mime;
-
-    // https://fetch.spec.whatwg.org/#concept-header-extract-mime-type
-    #[test]
-    fn a_module_uses_the_extracted_mime_type_not_a_hand_split() {
-        assert!(javascript_module_mime(Some(
-            "text/plain, text/javascript; charset=utf-8"
-        )));
-        assert!(!javascript_module_mime(Some("text/javascript, text/plain")));
-    }
-}

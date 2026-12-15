@@ -202,7 +202,6 @@ describe("snapshot", () => {
 
     const second = snapshotOf(resolved, { previous: toPrevious(first) });
     const confirmRef = second.refs.find((entry) => entry.name === "Confirm");
-    expect(confirmRef).not.toBeUndefined();
     if (confirmRef === undefined) throw new Error("confirm ref missing");
     expect(second.text).toContain(`*[${confirmRef.ref}] button "Confirm"`);
     expect(second.text).toContain('[e1] button "Save"');

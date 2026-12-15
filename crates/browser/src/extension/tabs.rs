@@ -9,9 +9,11 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use url::Url;
 
 use crate::actor::{TabHandle, TabId};
-use crate::browser::{BrowserHandle, TabRegistry, TabSnapshot};
+use crate::browser::{BrowserHandle, RegistryError, TabRegistry, TabSnapshot};
 use crate::context::UserContextId;
-use crate::extension::{ExtensionApi, ExtensionCaller, extension_url};
+use crate::extension::{
+    ExtensionApi, ExtensionApiReplyExt, ExtensionCaller, extension_url, wire_id,
+};
 
 // https://developer.chrome.com/docs/extensions/reference/api/tabs — the tab service owns the browser operations; the extension layer owns the protocol types and the per-extension redaction.
 pub(crate) struct TabsService<'a> {
@@ -59,9 +61,7 @@ impl TabsService<'_> {
             .active_tab(&self.caller_context(caller))
             .is_none()
         {
-            return ExtensionApiReply::Error {
-                message: "No active web contents to read a zoom factor from".to_owned(),
-            };
+            return ExtensionApiReply::error("No active web contents to read a zoom factor from");
         }
         ExtensionApiReply::Value(StructuredValue::Number(1.0))
     }
@@ -101,9 +101,7 @@ impl TabsService<'_> {
         {
             Ok(patterns) => patterns,
             Err(error) => {
-                return ExtensionApiReply::Error {
-                    message: error.to_string(),
-                };
+                return ExtensionApiReply::error(error.to_string());
             }
         };
         let caller_context = self.caller_context(caller);
@@ -168,7 +166,7 @@ impl TabsService<'_> {
         let url = match properties.url.as_deref() {
             Some(spec) => match resolve_url(extension, spec) {
                 Ok(url) => Some(url),
-                Err(message) => return ExtensionApiReply::Error { message },
+                Err(message) => return ExtensionApiReply::error(message),
             },
             None => None,
         };
@@ -223,7 +221,7 @@ impl TabsService<'_> {
         let url = match properties.url.as_deref() {
             Some(spec) => match resolve_url(extension, spec) {
                 Ok(url) => Some(url),
-                Err(message) => return ExtensionApiReply::Error { message },
+                Err(message) => return ExtensionApiReply::error(message),
             },
             None => None,
         };
@@ -242,40 +240,31 @@ impl TabsService<'_> {
             let reply = match registry.snapshot(tab) {
                 Some(_) => {
                     let mut failure = None;
-                    if let Some(active) = properties.active
-                        && let Err(error) = apply_active(&registry, tab, active)
-                    {
-                        failure = Some(error);
+                    let mut record = |result: Result<(), RegistryError>| {
+                        if let Err(error) = result {
+                            failure = Some(error.to_string());
+                        }
+                    };
+                    if let Some(active) = properties.active {
+                        record(apply_active(&registry, tab, active));
                     }
-                    if let Some(pinned) = properties.pinned
-                        && let Err(error) = registry.set_pinned(tab, pinned)
-                    {
-                        failure = Some(error.to_string());
+                    if let Some(pinned) = properties.pinned {
+                        record(registry.set_pinned(tab, pinned));
                     }
-                    if let Some(muted) = properties.muted
-                        && let Err(error) = registry.set_muted(tab, muted)
-                    {
-                        failure = Some(error.to_string());
+                    if let Some(muted) = properties.muted {
+                        record(registry.set_muted(tab, muted));
                     }
-                    if let Some(auto) = properties.auto_discardable
-                        && let Err(error) = registry.set_auto_discardable(tab, auto)
-                    {
-                        failure = Some(error.to_string());
+                    if let Some(auto) = properties.auto_discardable {
+                        record(registry.set_auto_discardable(tab, auto));
                     }
-                    if let Some(highlighted) = properties.highlighted
-                        && highlighted
-                        && let Err(error) = apply_active(&registry, tab, true)
-                    {
-                        failure = Some(error);
+                    if properties.highlighted == Some(true) {
+                        record(apply_active(&registry, tab, true));
                     }
-                    if let Some(opener) = opener
-                        && let Err(error) =
-                            registry.set_opener(tab, opener, renderer::FrameId::MAIN)
-                    {
-                        failure = Some(error.to_string());
+                    if let Some(opener) = opener {
+                        record(registry.set_opener(tab, opener, renderer::FrameId::MAIN));
                     }
                     match (failure, url) {
-                        (Some(message), _) => ExtensionApiReply::Error { message },
+                        (Some(message), _) => ExtensionApiReply::error(message),
                         (None, Some(url)) => {
                             let _ = registry.begin_navigation(tab, &url);
                             let handle = handle_for(&registry, tab);
@@ -289,7 +278,7 @@ impl TabsService<'_> {
                         (None, None) => snapshot_reply(&api, &registry, extension, tab),
                     }
                 }
-                None => no_tab(i64::try_from(tab.get()).unwrap_or(i64::MAX)),
+                None => no_tab(wire_id(tab.get())),
             };
             api.respond(extension, assignment, request_id, reply);
         });
@@ -339,19 +328,20 @@ impl TabsService<'_> {
             },
         };
         let Some(handle) = self.registry.tab(tab) else {
-            return no_tab(i64::try_from(tab.get()).unwrap_or(i64::MAX));
+            return no_tab(wire_id(tab.get()));
         };
         let extension = caller.extension;
         let api = Arc::clone(self.api);
         let assignment = caller.assignment;
         let request_id = self.api.next_id();
         rt::spawn(async move {
-            let reply = match handle.reload().await {
-                Ok(()) => ExtensionApiReply::Value(StructuredValue::Null),
-                Err(error) => ExtensionApiReply::Error {
-                    message: error.to_string(),
-                },
-            };
+            let reply = ExtensionApiReply::from_result(
+                handle
+                    .reload()
+                    .await
+                    .map(|()| StructuredValue::Null)
+                    .map_err(|error| error.to_string()),
+            );
             api.respond(extension, assignment, request_id, reply);
         });
         ExtensionApiReply::Pending(request_id)
@@ -373,9 +363,7 @@ impl TabsService<'_> {
             None => self.caller_context(caller),
         };
         let Some(active) = self.registry.active_tab(&context) else {
-            return ExtensionApiReply::Error {
-                message: "No active web contents to capture".to_owned(),
-            };
+            return no_active_contents();
         };
         // https://developer.chrome.com/docs/extensions/reference/api/action — an action popup is not a tab, so the page the popup covers is the visible tab of its window.
         let tab = self
@@ -383,23 +371,18 @@ impl TabsService<'_> {
             .extension_popup_tied_tab(active)
             .unwrap_or(active);
         let Some(snapshot) = self.registry.snapshot(tab) else {
-            return ExtensionApiReply::Error {
-                message: "No active web contents to capture".to_owned(),
-            };
+            return no_active_contents();
         };
         if !self
             .api
             .can_capture_visible_page(caller.extension, &snapshot)
         {
-            return ExtensionApiReply::Error {
-                message: "Either the '<all_urls>' or 'activeTab' permission is required."
-                    .to_owned(),
-            };
+            return ExtensionApiReply::error(
+                "Either the '<all_urls>' or 'activeTab' permission is required.",
+            );
         }
         let Some(handle) = self.registry.tab(tab) else {
-            return ExtensionApiReply::Error {
-                message: "No active web contents to capture".to_owned(),
-            };
+            return no_active_contents();
         };
         let extension = caller.extension;
         let api = Arc::clone(self.api);
@@ -547,9 +530,9 @@ pub(super) fn resolve_url(extension: ExtensionId, spec: &str) -> Result<String, 
     Ok(url.to_string())
 }
 
-fn apply_active(registry: &TabRegistry, tab: TabId, active: bool) -> Result<(), String> {
+fn apply_active(registry: &TabRegistry, tab: TabId, active: bool) -> Result<(), RegistryError> {
     if active {
-        registry.set_active(tab).map_err(|error| error.to_string())
+        registry.set_active(tab)
     } else {
         Ok(())
     }
@@ -594,7 +577,7 @@ fn snapshot_reply(
         Some(snapshot) => {
             ExtensionApiReply::Value(api.tab_snapshot_view(extension, &snapshot).to_structured())
         }
-        None => no_tab(i64::try_from(tab.get()).unwrap_or(i64::MAX)),
+        None => no_tab(wire_id(tab.get())),
     }
 }
 
@@ -606,9 +589,7 @@ async fn capture(
     let viewport = match handle.viewport().await {
         Ok(viewport) => viewport,
         Err(error) => {
-            return ExtensionApiReply::Error {
-                message: format!("Failed to capture tab: {error}"),
-            };
+            return ExtensionApiReply::error(format!("Failed to capture tab: {error}"));
         }
     };
     let format = match format {
@@ -637,32 +618,26 @@ async fn capture(
                 BASE64_STANDARD.encode(bytes)
             )))
         }
-        Err(error) => ExtensionApiReply::Error {
-            message: format!("Failed to capture tab: {error}"),
-        },
+        Err(error) => ExtensionApiReply::error(format!("Failed to capture tab: {error}")),
     }
 }
 
 fn no_tab(tab_id: i64) -> ExtensionApiReply {
-    ExtensionApiReply::Error {
-        message: format!("No tab with id: {tab_id}."),
-    }
+    ExtensionApiReply::error(format!("No tab with id: {tab_id}."))
+}
+
+fn no_active_contents() -> ExtensionApiReply {
+    ExtensionApiReply::error("No active web contents to capture")
 }
 
 fn no_window(window_id: i64) -> ExtensionApiReply {
-    ExtensionApiReply::Error {
-        message: format!("No window with id: {window_id}."),
-    }
+    ExtensionApiReply::error(format!("No window with id: {window_id}."))
 }
 
 fn no_current_window() -> ExtensionApiReply {
-    ExtensionApiReply::Error {
-        message: "No current window".to_owned(),
-    }
+    ExtensionApiReply::error("No current window")
 }
 
 fn error_reply(error: crate::BrowserError) -> ExtensionApiReply {
-    ExtensionApiReply::Error {
-        message: error.to_string(),
-    }
+    ExtensionApiReply::error(error.to_string())
 }

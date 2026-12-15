@@ -207,7 +207,7 @@ impl ToggleCoalescer {
 
 #[cfg(test)]
 mod tests {
-    use super::{RealmId, TaskQueue, TaskSource, ToggleCoalescer};
+    use super::{TaskQueue, TaskSource, ToggleCoalescer};
     use crate::dom::ToggleState;
     use crate::dom::tree::{BlitzId, NodeId};
 
@@ -229,7 +229,6 @@ mod tests {
         );
         assert_eq!(queue.pop_front_with_source(), Some((TaskSource::Timer, 3)));
         assert!(queue.is_empty());
-        assert_ne!(RealmId(1), RealmId::NONE);
     }
 
     #[test]

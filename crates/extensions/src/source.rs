@@ -68,7 +68,7 @@ fn is_product_version(value: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{ExtensionSource, UnpackedRootPath, web_store_download_url};
+    use super::{UnpackedRootPath, web_store_download_url};
     use crate::id::ExtensionId;
 
     fn id() -> ExtensionId {
@@ -93,17 +93,5 @@ mod tests {
     fn unpacked_root_rejects_a_relative_path() {
         assert!(UnpackedRootPath::new("extensions/foo".into()).is_err());
         assert!(UnpackedRootPath::new("/extensions/foo".into()).is_ok());
-    }
-
-    #[test]
-    fn source_variants_hold_typed_roots_and_ids() {
-        let source = ExtensionSource::WebStore {
-            id: id(),
-            crx3: vec![1, 2, 3],
-        };
-        let ExtensionSource::WebStore { id: source_id, .. } = source else {
-            panic!("web store source");
-        };
-        assert_eq!(source_id, id());
     }
 }

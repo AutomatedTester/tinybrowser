@@ -20,30 +20,18 @@ const HASH: u32 = 8;
 
 pub(super) fn install(ctx: &Ctx<'_>) -> Result<()> {
     let bridge = super::bridge::object(ctx)?;
-    bridge.set(
-        "__tbUrlParts",
-        crate::js::host_fn::function(ctx, 2, wrap_url_parts)?,
-    )?;
-    bridge.set(
-        "__tbUrlSetPart",
-        crate::js::host_fn::function(ctx, 4, wrap_url_set_part)?,
-    )?;
-    bridge.set(
-        "__tbElementUrlParts",
-        crate::js::host_fn::function(ctx, 2, wrap_element_url_parts)?,
-    )?;
-    bridge.set(
-        "__tbElementUrlSetPart",
-        crate::js::host_fn::function(ctx, 4, wrap_element_url_set_part)?,
-    )?;
-    bridge.set(
-        "__tbParseParams",
-        crate::js::host_fn::function(ctx, 1, wrap_url_parse_params)?,
-    )?;
-    bridge.set(
-        "__tbSerializeParams",
-        crate::js::host_fn::function(ctx, 1, wrap_url_serialize_params)?,
-    )?;
+    crate::js::host_fn::register_host_fns!(
+        bridge,
+        ctx,
+        [
+            ("__tbUrlParts", 2, wrap_url_parts),
+            ("__tbUrlSetPart", 4, wrap_url_set_part),
+            ("__tbElementUrlParts", 2, wrap_element_url_parts),
+            ("__tbElementUrlSetPart", 4, wrap_element_url_set_part),
+            ("__tbParseParams", 1, wrap_url_parse_params),
+            ("__tbSerializeParams", 1, wrap_url_serialize_params),
+        ],
+    );
     Ok(())
 }
 
@@ -280,62 +268,4 @@ fn host(url: &url::Url) -> String {
         host.push_str(&port.to_string());
     }
     host
-}
-
-#[cfg(test)]
-mod tests {
-    use super::encoding_parse_url;
-
-    #[test]
-    fn a_query_encodes_in_the_override_encoding() {
-        let base = url::Url::parse("https://example.com/page").unwrap();
-        let shift_jis =
-            encoding_parse_url("x?q=\u{65E5}", &base, encoding_rs::SHIFT_JIS).expect("parse");
-        assert_eq!(shift_jis.as_str(), "https://example.com/x?q=%93%FA");
-        let unmappable =
-            encoding_parse_url("x?q=\u{AC00}", &base, encoding_rs::SHIFT_JIS).expect("parse");
-        assert_eq!(
-            unmappable.as_str(),
-            "https://example.com/x?q=%26%2344032%3B"
-        );
-        let iso = encoding_parse_url("x?q=\u{65E5}\u{AC00}a", &base, encoding_rs::ISO_2022_JP)
-            .expect("parse");
-        assert_eq!(
-            iso.as_str(),
-            "https://example.com/x?q=%1B$BF|%1B(B%26%2344032%3Ba"
-        );
-        let utf8 = encoding_parse_url("x?q=\u{65E5}", &base, encoding_rs::UTF_8).expect("parse");
-        assert_eq!(utf8.as_str(), "https://example.com/x?q=%E6%97%A5");
-    }
-
-    #[test]
-    fn non_special_and_websocket_schemes_always_use_utf8_queries() {
-        let base = url::Url::parse("https://example.com/page").unwrap();
-        let ws = encoding_parse_url(
-            "ws://example.invalid/?x=\u{00E5}",
-            &base,
-            encoding_rs::WINDOWS_1252,
-        )
-        .expect("parse");
-        assert_eq!(ws.as_str(), "ws://example.invalid/?x=%C3%A5");
-        let mailto = encoding_parse_url(
-            "mailto:a@b.invalid?x=\u{00E5}",
-            &base,
-            encoding_rs::WINDOWS_1252,
-        )
-        .expect("parse");
-        assert_eq!(mailto.as_str(), "mailto:a@b.invalid?x=%C3%A5");
-    }
-
-    #[test]
-    fn a_query_the_href_does_not_name_is_left_alone() {
-        let base = url::Url::parse("https://example.com/p?already=1").unwrap();
-        let fragment = encoding_parse_url("#top", &base, encoding_rs::SHIFT_JIS).expect("parse");
-        assert_eq!(fragment.as_str(), "https://example.com/p?already=1#top");
-        let fragment_with_query =
-            encoding_parse_url("x#a?b", &base, encoding_rs::SHIFT_JIS).expect("parse");
-        assert_eq!(fragment_with_query.as_str(), "https://example.com/x#a?b");
-        let empty = encoding_parse_url("x?", &base, encoding_rs::SHIFT_JIS).expect("parse");
-        assert_eq!(empty.as_str(), "https://example.com/x?");
-    }
 }

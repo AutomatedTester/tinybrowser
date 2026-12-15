@@ -1028,6 +1028,28 @@ pub fn diff_history(
     }
 }
 
+fn sort_dedup_failures(failures: &mut Vec<Failure>) {
+    failures.sort_by(|left, right| {
+        (left.test.as_str(), left.subtest.as_str())
+            .cmp(&(right.test.as_str(), right.subtest.as_str()))
+    });
+    failures.dedup_by(|left, right| left.test == right.test && left.subtest == right.subtest);
+}
+
+fn sort_history(history: &mut [HistoryRun]) {
+    history.sort_by(|left, right| left.date.cmp(&right.date));
+}
+
+fn relevant_history(history: &mut [HistoryRun], record: &RunRecord) -> Vec<HistoryRun> {
+    sort_history(history);
+    history
+        .iter()
+        .filter(|run| run.sha != record.product_revision)
+        .filter(|run| run.wpt_revision == record.wpt_revision)
+        .cloned()
+        .collect()
+}
+
 pub fn retry_selection(
     report_path: &Path,
     history_path: &Path,
@@ -1055,14 +1077,8 @@ pub fn retry_selection(
     if history.is_empty() {
         return Ok(empty(RetryHistoryState::NoHistory, 0));
     }
-    history.sort_by(|left, right| left.date.cmp(&right.date));
     let history_runs = history.len();
-    let product_revision = record.product_revision.as_deref();
-    let relevant: Vec<HistoryRun> = history
-        .into_iter()
-        .filter(|run| run.sha.as_deref() != product_revision)
-        .filter(|run| run.wpt_revision == record.wpt_revision)
-        .collect();
+    let relevant = relevant_history(&mut history, &record);
     if relevant.is_empty() {
         return Ok(empty(RetryHistoryState::RevisionMismatch, history_runs));
     }
@@ -1072,11 +1088,7 @@ pub fn retry_selection(
     let mut new_results = diff.regressions;
     new_results.extend(diff.new_timeouts);
     new_results.extend(diff.newly_measured);
-    new_results.sort_by(|left, right| {
-        (left.test.as_str(), left.subtest.as_str())
-            .cmp(&(right.test.as_str(), right.subtest.as_str()))
-    });
-    new_results.dedup_by(|left, right| left.test == right.test && left.subtest == right.subtest);
+    sort_dedup_failures(&mut new_results);
     let files = new_results
         .iter()
         .map(|entry| entry.test.clone())
@@ -1097,11 +1109,7 @@ pub fn retry_selection(
 pub fn history_run(record: &RunRecord, date: String) -> HistoryRun {
     let mut failures = record.failures.clone().unwrap_or_default();
     failures.extend(record.flaky.clone().unwrap_or_default());
-    failures.sort_by(|left, right| {
-        (left.test.as_str(), left.subtest.as_str())
-            .cmp(&(right.test.as_str(), right.subtest.as_str()))
-    });
-    failures.dedup_by(|left, right| left.test == right.test && left.subtest == right.subtest);
+    sort_dedup_failures(&mut failures);
     HistoryRun {
         sha: record.product_revision.clone(),
         wpt_revision: record.wpt_revision.clone(),
@@ -1143,27 +1151,6 @@ pub fn write_history(path: &Path, history: &[HistoryRun]) -> io::Result<()> {
         encoder.finish()?.flush()?;
     }
     std::fs::rename(&temporary, path)
-}
-
-#[must_use]
-pub fn read_failures(path: &Path) -> Vec<Failure> {
-    let Ok(file) = File::open(path) else {
-        return Vec::new();
-    };
-    let reader = BufReader::new(GzDecoder::new(file));
-    let mut out = Vec::new();
-    for line in reader.lines() {
-        let Ok(line) = line else {
-            return Vec::new();
-        };
-        let Ok(entry) = serde_json::from_str::<Failure>(&line) else {
-            continue;
-        };
-        if !entry.test.is_empty() {
-            out.push(entry);
-        }
-    }
-    out
 }
 
 pub fn write_failures(path: &Path, failures: &[Failure]) -> io::Result<()> {
@@ -1285,23 +1272,13 @@ pub fn publish(
     let current_failures = record.failures.clone().unwrap_or_default();
     let measured = record.measured.clone().unwrap_or_default();
     let mut history = read_history(&history_path)?;
-    history.sort_by(|left, right| left.date.cmp(&right.date));
-    let relevant: Vec<HistoryRun> = history
-        .iter()
-        .filter(|run| run.sha != record.product_revision)
-        .filter(|run| run.wpt_revision == record.wpt_revision)
-        .cloned()
-        .collect();
+    let relevant = relevant_history(&mut history, &record);
     let comparable = !relevant.is_empty();
     let previous_sha = relevant.last().and_then(|run| run.sha.clone());
     let diff_parts = diff_history(&relevant, &current_failures, &measured, comparable);
     let mut flaky = record.flaky.clone().unwrap_or_default();
     flaky.extend(diff_parts.flaky);
-    flaky.sort_by(|left, right| {
-        (left.test.as_str(), left.subtest.as_str())
-            .cmp(&(right.test.as_str(), right.subtest.as_str()))
-    });
-    flaky.dedup_by(|left, right| left.test == right.test && left.subtest == right.subtest);
+    sort_dedup_failures(&mut flaky);
     let diff = Regression {
         sha: record.product_revision.clone(),
         previous_sha,
@@ -1318,7 +1295,7 @@ pub fn publish(
     let date = record_date(&record);
     history.retain(|run| run.sha != record.product_revision);
     history.push(history_run(&record, date));
-    history.sort_by(|left, right| left.date.cmp(&right.date));
+    sort_history(&mut history);
     if history.len() > HISTORY_RUNS {
         history.drain(0..history.len() - HISTORY_RUNS);
     }

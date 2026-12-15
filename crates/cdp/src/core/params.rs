@@ -682,29 +682,21 @@ mod tests {
     use super::{LoadUnpacked, StorageArea, TriggerAction};
 
     #[test]
-    fn load_unpacked_parses_camel_case_and_rejects_a_missing_path() {
-        let params: LoadUnpacked =
+    fn serde_wire_names_and_required_fields_match_the_protocol() {
+        let load: LoadUnpacked =
             serde_json::from_value(json!({"path": "/tmp/ext", "enableInIncognito": true}))
                 .expect("params");
-        assert_eq!(params.path, "/tmp/ext");
-        assert_eq!(params.enable_in_incognito, Some(true));
+        assert_eq!(load.path, "/tmp/ext");
+        assert_eq!(load.enable_in_incognito, Some(true));
+        assert!(serde_json::from_value::<LoadUnpacked>(json!({})).is_err());
 
-        let error = serde_json::from_value::<LoadUnpacked>(json!({}));
-        assert!(error.is_err(), "path is required");
-    }
-
-    #[test]
-    fn trigger_action_parses_the_target_id() {
-        let params: TriggerAction = serde_json::from_value(
+        let action: TriggerAction = serde_json::from_value(
             json!({"id": "cfhdojbkjhnklbpkdaibdccddilifddb", "targetId": "7"}),
         )
         .expect("params");
-        assert_eq!(params.id, "cfhdojbkjhnklbpkdaibdccddilifddb");
-        assert_eq!(params.target_id, "7");
-    }
+        assert_eq!(action.id, "cfhdojbkjhnklbpkdaibdccddilifddb");
+        assert_eq!(action.target_id, "7");
 
-    #[test]
-    fn storage_area_names_match_the_protocol() {
         assert_eq!(StorageArea::parse("local"), Some(StorageArea::Local));
         assert_eq!(StorageArea::parse("sync"), Some(StorageArea::Sync));
         assert_eq!(StorageArea::parse("session"), Some(StorageArea::Session));

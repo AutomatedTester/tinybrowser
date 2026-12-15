@@ -1,6 +1,8 @@
 use serde_json::json;
 
-use crate::fixture::{PIXEL, TestServer, evaluate, ok, open_page, poll_until, server};
+use crate::fixture::{
+    PIXEL, TestServer, evaluate, ok, open_page, poll_until, request_header, server,
+};
 
 const COUNT_SETTLEMENTS: &str = "
 window.__loaded = 0; window.__errors = 0; window.__widths = []; window.__counted = [];
@@ -532,14 +534,6 @@ fn a_link_crossorigin_write_refetches_the_sheet() {
     );
 }
 
-fn referer(head: &str) -> Option<&str> {
-    head.lines().find_map(|line| {
-        let (name, value) = line.split_once(':')?;
-        name.eq_ignore_ascii_case("referer")
-            .then(|| value.trim_start())
-    })
-}
-
 // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#referrer-policy-attribute
 #[test]
 fn each_referrerpolicy_state_reaches_the_dial() {
@@ -573,19 +567,19 @@ fn each_referrerpolicy_state_reaches_the_dial() {
     let origin_only = format!("http://{origin}/");
     let unsafe_head = foreign.wait("/unsafe.png");
     assert_eq!(
-        referer(&unsafe_head),
+        request_header(&unsafe_head, "referer"),
         Some(full.as_str()),
         "unsafe-url sends the full URL: {unsafe_head}"
     );
     let none_head = foreign.wait("/none.png");
     assert_eq!(
-        referer(&none_head),
+        request_header(&none_head, "referer"),
         None,
         "no-referrer sends no Referer at all: {none_head}"
     );
     let meta_head = foreign.wait("/meta.png");
     assert_eq!(
-        referer(&meta_head),
+        request_header(&meta_head, "referer"),
         Some(origin_only.as_str()),
         "the document's meta fallback decides an element with no attribute: {meta_head}"
     );
@@ -673,7 +667,10 @@ document.body.append(image);
     );
 
     let requests = foreign.wait_count("/slow.png", 2);
-    let referers: Vec<Option<&str>> = requests.iter().map(|head| referer(head)).collect();
+    let referers: Vec<Option<&str>> = requests
+        .iter()
+        .map(|head| request_header(head, "referer"))
+        .collect();
     let full = format!("http://{origin}/page/index.html");
     assert!(
         referers.contains(&Some(full.as_str())),
@@ -719,13 +716,13 @@ fn a_redirect_response_policy_decides_the_next_hop() {
     let first = far.wait("/first.png");
     let origin_only = format!("http://{origin}/");
     assert_eq!(
-        referer(&first),
+        request_header(&first, "referer"),
         Some(origin_only.as_str()),
         "the first hop uses the document's policy: {first}"
     );
     let second = far.wait("/second.png");
     assert_eq!(
-        referer(&second),
+        request_header(&second, "referer"),
         None,
         "the redirect response's policy governs the next hop: {second}"
     );

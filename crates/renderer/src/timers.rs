@@ -168,40 +168,58 @@ mod tests {
 
     #[test]
     fn cancelling_a_timer_removes_it_before_delivery() {
-        let base = Instant::now();
-        let mut queue = TimerQueue::default();
-        let id = queue.schedule(base, Duration::from_millis(20), 42u32);
-        assert_eq!(queue.remove(id), Some(42));
-        assert!(queue.is_empty());
-        assert_eq!(queue.next_deadline(), None);
-        assert_eq!(queue.take_due(base + Duration::from_secs(1)), None);
-    }
-
-    #[test]
-    fn cancelling_the_earliest_timer_advances_the_deadline_to_the_next_one() {
-        let base = Instant::now();
-        let mut queue = TimerQueue::default();
-        let first = queue.schedule(base, Duration::from_millis(10), 1u32);
-        let second = queue.schedule(base, Duration::from_millis(20), 2u32);
-        assert_eq!(queue.remove(first), Some(1));
-        assert_eq!(
-            queue.next_deadline(),
-            Some(base + Duration::from_millis(20))
+        type Case = (
+            &'static str,
+            &'static [(u64, u32)],
+            &'static [usize],
+            Option<u64>,
+            &'static [usize],
         );
-        assert!(!queue.has_due(base + Duration::from_millis(10)));
-        assert_eq!(queue.take_due(base + Duration::from_secs(1)), Some(second));
-        assert_eq!(queue.next_deadline(), None);
-    }
-
-    #[test]
-    fn stale_heap_entries_from_cancelled_timers_are_skipped() {
         let base = Instant::now();
-        let mut queue = TimerQueue::default();
-        let cancelled = queue.schedule(base, Duration::from_millis(10), 1u32);
-        let live = queue.schedule(base, Duration::from_millis(20), 2u32);
-        queue.remove(cancelled);
-        assert_eq!(queue.take_due(base + Duration::from_secs(1)), Some(live));
-        assert_eq!(queue.take_due(base + Duration::from_secs(1)), None);
+        let cases: &[Case] = &[
+            ("the only timer", &[(20, 42)], &[0], None, &[]),
+            (
+                "the earliest timer leaves a stale heap entry",
+                &[(10, 1), (20, 2)],
+                &[0],
+                Some(20),
+                &[1],
+            ),
+        ];
+        for &(label, timers, cancelled, deadline_ms, delivered) in cases {
+            let mut queue = TimerQueue::default();
+            let ids: Vec<_> = timers
+                .iter()
+                .map(|&(delay, payload)| {
+                    queue.schedule(base, Duration::from_millis(delay), payload)
+                })
+                .collect();
+            for &index in cancelled {
+                assert_eq!(queue.remove(ids[index]), Some(timers[index].1), "{label}");
+            }
+            assert_eq!(
+                queue.next_deadline(),
+                deadline_ms.map(|ms| base + Duration::from_millis(ms)),
+                "{label}"
+            );
+            assert!(!queue.has_due(base + Duration::from_millis(10)), "{label}");
+            for &index in delivered {
+                assert_eq!(
+                    queue.take_due(base + Duration::from_secs(1)),
+                    Some(ids[index]),
+                    "{label}"
+                );
+            }
+            assert_eq!(
+                queue.take_due(base + Duration::from_secs(1)),
+                None,
+                "{label}"
+            );
+            assert_eq!(queue.next_deadline(), None, "{label}");
+            if delivered.is_empty() {
+                assert!(queue.is_empty(), "{label}");
+            }
+        }
     }
 
     #[test]

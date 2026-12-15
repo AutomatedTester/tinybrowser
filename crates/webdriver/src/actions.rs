@@ -490,7 +490,7 @@ pub(crate) async fn release(
 mod tests {
     use serde_json::json;
 
-    use super::{InputState, PointerState, move_step, parse_reply, tick_entries};
+    use super::{move_step, parse_reply, tick_entries};
 
     fn sources() -> Vec<serde_json::Value> {
         vec![
@@ -542,24 +542,27 @@ mod tests {
     }
 
     #[test]
-    fn move_steps_interpolate_and_end_on_the_target() {
+    fn move_steps_interpolate_and_round_each_axis() {
         let pending = serde_json::from_value::<super::PendingMove>(json!({
             "source": {"type": "pointer", "id": "p"},
-            "from": [0, 10],
-            "item": {"type": "pointerMove", "x": 100, "y": 30},
+            "from": [0, 0],
+            "item": {"type": "pointerMove", "x": 7, "y": 11},
             "duration": 200,
         }))
         .expect("pending move");
+        let quarter = move_step(&pending, 0.25);
+        assert_eq!(quarter["item"]["x"], 2.0);
+        assert_eq!(quarter["item"]["y"], 3.0);
         let half = move_step(&pending, 0.5);
-        assert_eq!(half["item"]["x"], 50.0);
-        assert_eq!(half["item"]["y"], 20.0);
+        assert_eq!(half["item"]["x"], 4.0);
+        assert_eq!(half["item"]["y"], 6.0);
         let end = move_step(&pending, 1.0);
-        assert_eq!(end["item"]["x"], 100.0);
-        assert_eq!(end["item"]["y"], 30.0);
+        assert_eq!(end["item"]["x"], 7.0);
+        assert_eq!(end["item"]["y"], 11.0);
     }
 
     #[test]
-    fn scroll_steps_sum_to_the_delta() {
+    fn scroll_steps_emit_each_step_delta() {
         let mut pending = serde_json::from_value::<super::PendingMove>(json!({
             "source": {"type": "wheel", "id": "w"},
             "from": [1, 1],
@@ -567,56 +570,62 @@ mod tests {
             "duration": 50,
         }))
         .expect("pending scroll");
-        let mut total = 0.0;
+        let mut deltas = Vec::new();
         for ratio in [0.25, 0.5, 1.0] {
             let step = move_step(&pending, ratio);
-            total += step["item"]["deltaY"].as_f64().expect("deltaY");
-            pending.sent_y = total;
+            let delta = step["item"]["deltaY"].as_f64().expect("deltaY");
+            deltas.push(delta);
+            pending.sent_y += delta;
         }
-        assert!((total - 7.0).abs() < f64::EPSILON);
+        assert_eq!(deltas, vec![2.0, 2.0, 3.0]);
+
+        let mut negative = serde_json::from_value::<super::PendingMove>(json!({
+            "source": {"type": "wheel", "id": "w"},
+            "from": [1, 1],
+            "item": {"type": "scroll", "deltaX": 0, "deltaY": -5, "duration": 50},
+            "duration": 50,
+        }))
+        .expect("pending negative scroll");
+        let mut deltas = Vec::new();
+        for ratio in [0.25, 0.5, 1.0] {
+            let step = move_step(&negative, ratio);
+            let delta = step["item"]["deltaY"].as_f64().expect("deltaY");
+            deltas.push(delta);
+            negative.sent_y += delta;
+        }
+        assert_eq!(deltas, vec![-1.0, -2.0, -2.0]);
     }
 
     #[test]
-    fn input_state_round_trips_through_the_wire_shape() {
-        let state = InputState {
-            pointers: vec![PointerState {
-                id: "p".into(),
-                pointer_type: "mouse".into(),
-                x: 12.5,
-                y: 20.25,
-                pressed: vec![0, 2],
-                pointer_id: 3,
-                is_primary: true,
-                clicks: 2,
-                last_down: Some(super::ClickRecord {
-                    button: 0,
-                    time: 1000.5,
-                    x: 12.5,
-                    y: 20.25,
-                }),
-            }],
-            keys: vec![super::KeyState {
-                value: "a".into(),
-                source: "keyboard".into(),
-            }],
-            next: 4,
-            shift: true,
-            ctrl: false,
-            alt: false,
-            meta: true,
-        };
-        let encoded = serde_json::to_value(&state).expect("encode");
-        assert_eq!(encoded["pointers"][0]["pointerType"], json!("mouse"));
-        assert_eq!(encoded["pointers"][0]["lastDown"]["button"], json!(0));
-        assert_eq!(encoded["pointers"][0]["pressed"], json!([0, 2]));
-        assert_eq!(encoded["keys"][0]["source"], json!("keyboard"));
-        let decoded = serde_json::from_value::<InputState>(encoded).expect("decode");
-        assert_eq!(decoded.pointers.len(), 1);
-        assert_eq!(decoded.pointers[0].x, 12.5);
-        assert_eq!(decoded.pointers[0].pressed, vec![0, 2]);
-        assert_eq!(decoded.keys[0].value, "a");
-        assert!(decoded.shift);
-        assert!(decoded.meta);
+    fn action_reply_wire_fixture_parses_every_state_field() {
+        let reply = parse_reply(
+            r#"{"state":{"pointers":[{"id":"p","pointerType":"mouse","x":12.5,"y":20.25,"pressed":[0,2],"pointerId":3,"isPrimary":true,"clicks":2,"lastDown":{"button":0,"time":1000.5,"x":12.5,"y":20.25}}],"keys":[{"value":"a","source":"keyboard"}],"next":4,"shift":true,"ctrl":false,"alt":true,"meta":true},"moves":[]}"#,
+        )
+        .expect("fixture");
+        assert!(reply.moves.is_empty());
+        assert_eq!(reply.state.pointers.len(), 1);
+        let pointer = &reply.state.pointers[0];
+        assert_eq!(pointer.id, "p");
+        assert_eq!(pointer.pointer_type, "mouse");
+        assert_eq!(pointer.x, 12.5);
+        assert_eq!(pointer.y, 20.25);
+        assert_eq!(pointer.pressed, vec![0, 2]);
+        assert_eq!(pointer.pointer_id, 3);
+        assert!(pointer.is_primary);
+        assert_eq!(pointer.clicks, 2);
+        let down = pointer.last_down.as_ref().expect("lastDown");
+        assert_eq!(down.button, 0);
+        assert_eq!(down.time, 1000.5);
+        assert_eq!(down.x, 12.5);
+        assert_eq!(down.y, 20.25);
+        assert_eq!(reply.state.keys.len(), 1);
+        assert_eq!(reply.state.keys[0].value, "a");
+        assert_eq!(reply.state.keys[0].source, "keyboard");
+        assert_eq!(reply.state.next, 4);
+        assert!(reply.state.shift);
+        assert!(!reply.state.ctrl);
+        assert!(reply.state.alt);
+        assert!(reply.state.meta);
     }
 
     #[test]

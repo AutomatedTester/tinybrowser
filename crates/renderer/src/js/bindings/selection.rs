@@ -7,30 +7,18 @@ use crate::dom::range::{BoundaryPoint, RangeState};
 
 pub(crate) fn install(ctx: &Ctx<'_>) -> Result<()> {
     let host = crate::js::bridge::object(ctx)?;
-    host.set(
-        "__tbSelectionRange",
-        crate::js::host_fn::function(host.ctx(), 1, wrap_selection_range)?,
-    )?;
-    host.set(
-        "__tbSelectionDirection",
-        crate::js::host_fn::function(host.ctx(), 1, wrap_selection_direction)?,
-    )?;
-    host.set(
-        "__tbSelectionAddRange",
-        crate::js::host_fn::function(host.ctx(), 2, wrap_add_range)?,
-    )?;
-    host.set(
-        "__tbSelectionSetRange",
-        crate::js::host_fn::function(host.ctx(), 6, wrap_set_range)?,
-    )?;
-    host.set(
-        "__tbSelectionRemoveRange",
-        crate::js::host_fn::function(host.ctx(), 2, wrap_remove_range)?,
-    )?;
-    host.set(
-        "__tbSelectionClear",
-        crate::js::host_fn::function(host.ctx(), 1, wrap_clear)?,
-    )?;
+    crate::js::host_fn::register_host_fns!(
+        host,
+        host.ctx(),
+        [
+            ("__tbSelectionRange", 1, wrap_selection_range),
+            ("__tbSelectionDirection", 1, wrap_selection_direction),
+            ("__tbSelectionAddRange", 2, wrap_add_range),
+            ("__tbSelectionSetRange", 6, wrap_set_range),
+            ("__tbSelectionRemoveRange", 2, wrap_remove_range),
+            ("__tbSelectionClear", 1, wrap_clear),
+        ],
+    );
     Ok(())
 }
 

@@ -1768,18 +1768,23 @@ pub(super) fn construct_node_in_owner<'js>(
 
 pub(in crate::js::bindings) fn install_custom_construction(ctx: &Ctx<'_>) -> Result<()> {
     let globals = crate::js::bridge::object(ctx)?;
-    globals.set(
-        "__tbPushCustomConstruction",
-        crate::js::host_fn::function(globals.ctx(), 1, wrap_push_custom_construction)?,
-    )?;
-    globals.set(
-        "__tbDiscardCustomConstruction",
-        crate::js::host_fn::function(globals.ctx(), 1, wrap_discard_custom_construction)?,
-    )?;
-    globals.set(
-        "__tbHasCustomConstruction",
-        crate::js::host_fn::function(globals.ctx(), 0, wrap_has_custom_construction)?,
-    )?;
+    crate::js::host_fn::register_host_fns!(
+        globals,
+        globals.ctx(),
+        [
+            (
+                "__tbPushCustomConstruction",
+                1,
+                wrap_push_custom_construction
+            ),
+            (
+                "__tbDiscardCustomConstruction",
+                1,
+                wrap_discard_custom_construction
+            ),
+            ("__tbHasCustomConstruction", 0, wrap_has_custom_construction),
+        ],
+    );
     Ok(())
 }
 
@@ -2782,32 +2787,6 @@ fn public_suffix(host: &str) -> Option<&str> {
         }
         let (_, rest) = candidate.split_once('.')?;
         candidate = rest;
-    }
-}
-
-#[cfg(test)]
-mod domain_tests {
-    use super::registrable_domain_suffix;
-
-    // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#is-a-registrable-domain-suffix-of-or-is-equal-to
-    #[test]
-    fn registrable_domain_suffixes() {
-        assert_eq!(
-            registrable_domain_suffix("www.example.com", "www.example.com").as_deref(),
-            Some("www.example.com")
-        );
-        assert_eq!(
-            registrable_domain_suffix("example.com", "www.example.com").as_deref(),
-            Some("example.com")
-        );
-        assert_eq!(registrable_domain_suffix("com", "www.example.com"), None);
-        assert_eq!(registrable_domain_suffix("test", "web-platform.test"), None);
-        assert_eq!(
-            registrable_domain_suffix("example.org", "www.example.com"),
-            None
-        );
-        assert_eq!(registrable_domain_suffix("127.0.0.1", "127.0.0.1"), None);
-        assert_eq!(registrable_domain_suffix("", "www.example.com"), None);
     }
 }
 

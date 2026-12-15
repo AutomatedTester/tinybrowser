@@ -303,9 +303,7 @@ const __tbBidi = (() => {
     if (!internalIds) internalIds = { __proto__: null, next: 1 };
     const prev = call(I.mapGet, seen, node);
     if (prev) {
-      const dup = knownValue(prev, internalIds);
-      if (ownership === 'root') dup.handle = prev.handle || allocHandle(node);
-      return dup;
+      return knownValue(prev, internalIds);
     }
     const out = remote('node');
     out.sharedId = sharedIdFor(node, contextId);
@@ -371,9 +369,7 @@ const __tbBidi = (() => {
     if (!internalIds) internalIds = { __proto__: null, next: 1 };
     const prev = call(I.mapGet, seen, value);
     if (prev) {
-      const dup = knownValue(prev, internalIds);
-      if (ownership === 'root' && prev.handle) dup.handle = prev.handle;
-      return dup;
+      return knownValue(prev, internalIds);
     }
     const handle = ownership === 'root' ? allocHandle(value) : undefined;
     // https://w3c.github.io/webdriver-bidi/#serialize-as-a-remote-value

@@ -15,8 +15,7 @@
   const UNSIGNED_LONG_MAX = 0xFFFFFFFF;
 
   const slotOf = (slot, receiver) => {
-    const value = slot.get(receiver);
-    if (value === undefined) throw new TypeError('Illegal invocation');
+    const value = __tbBrand(receiver, slot);
     return value;
   };
   const illegalConstructor = () => {

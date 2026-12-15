@@ -80,3 +80,16 @@ macro_rules! host_fn {
 }
 
 pub(crate) use host_fn;
+
+macro_rules! register_host_fns {
+    ($target:expr, $ctx:expr, [$(($name:expr, $arity:expr, $hook:path)),* $(,)?] $(,)?) => {
+        $(
+            $target.set(
+                $name,
+                crate::js::host_fn::function($ctx, $arity, $hook)?,
+            )?;
+        )*
+    };
+}
+
+pub(crate) use register_host_fns;

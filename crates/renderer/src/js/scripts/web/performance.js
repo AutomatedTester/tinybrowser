@@ -689,8 +689,7 @@
       __tbArray.push(__tbObservers, this);
     }
     observe(options) {
-      const data = __tbObserverData.get(this);
-      if (data === undefined) throw new TypeError('Illegal invocation');
+      const data = __tbBrand(this, __tbObserverData);
       if (!__tbIsObject(options)) {
         throw new TypeError("Failed to execute 'observe' on 'PerformanceObserver': options is not a dictionary");
       }
@@ -752,15 +751,13 @@
       if (buffered) __tbScheduleObserver(this, data);
     }
     disconnect() {
-      const data = __tbObserverData.get(this);
-      if (data === undefined) throw new TypeError('Illegal invocation');
+      const data = __tbBrand(this, __tbObserverData);
       data.observed = [];
       data.records = [];
       data.scheduled = false;
     }
     takeRecords() {
-      const data = __tbObserverData.get(this);
-      if (data === undefined) throw new TypeError('Illegal invocation');
+      const data = __tbBrand(this, __tbObserverData);
       const records = data.records;
       data.records = [];
       return records;

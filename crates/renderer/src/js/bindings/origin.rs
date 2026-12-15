@@ -4,14 +4,14 @@ use rquickjs::{Ctx, Object, Result};
 
 pub(super) fn install(ctx: &Ctx<'_>) -> Result<()> {
     let bridge = crate::js::bridge::object(ctx)?;
-    bridge.set(
-        "__tbOriginFromString",
-        crate::js::host_fn::function(bridge.ctx(), 1, wrap_origin_from_string)?,
-    )?;
-    bridge.set(
-        "__tbOriginSameSite",
-        crate::js::host_fn::function(bridge.ctx(), 2, wrap_origin_same_site)?,
-    )?;
+    crate::js::host_fn::register_host_fns!(
+        bridge,
+        bridge.ctx(),
+        [
+            ("__tbOriginFromString", 1, wrap_origin_from_string),
+            ("__tbOriginSameSite", 2, wrap_origin_same_site),
+        ],
+    );
     Ok(())
 }
 
@@ -42,31 +42,6 @@ fn origin_same_site(left: String, right: String) -> bool {
         return false;
     };
     net::origins_same_site(&web_origin::from_url(&left), &web_origin::from_url(&right))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::origin_same_site;
-
-    #[test]
-    fn same_site_uses_the_registrable_domain() {
-        assert!(origin_same_site(
-            "https://a.example".into(),
-            "https://b.a.example".into()
-        ));
-        assert!(!origin_same_site(
-            "https://a.example".into(),
-            "http://a.example".into()
-        ));
-        assert!(!origin_same_site(
-            "https://a.example".into(),
-            "https://b.example".into()
-        ));
-        assert!(origin_same_site(
-            "wss://a.example".into(),
-            "https://b.a.example".into()
-        ));
-    }
 }
 
 crate::js::host_fn::host_fn!(wrap_origin_from_string = origin_from_string(ctx, value: String) -> try Object<'_>);

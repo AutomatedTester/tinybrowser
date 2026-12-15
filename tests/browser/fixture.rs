@@ -41,6 +41,115 @@ pub(crate) async fn bidi_call(
     }
 }
 
+pub(crate) async fn bidi_call_collecting(
+    socket: &mut BidiSocket,
+    next_id: &mut u64,
+    method: &str,
+    params: Value,
+) -> (Value, Vec<Value>) {
+    use futures_util::{SinkExt as _, StreamExt as _};
+
+    let id = *next_id;
+    *next_id += 1;
+    let payload = json!({"id": id, "method": method, "params": params}).to_string();
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::text(payload))
+        .await
+        .expect("send");
+    let mut events = Vec::new();
+    loop {
+        let message = socket.next().await.expect("reply").expect("frame");
+        if let tokio_tungstenite::tungstenite::Message::Text(text) = message {
+            let reply: Value = serde_json::from_str(&text).expect("bidi json");
+            if reply["id"] == json!(id) {
+                return (reply, events);
+            }
+            if reply["type"] == json!("event") {
+                events.push(reply);
+            }
+        }
+    }
+}
+
+pub(crate) fn bidi_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime")
+}
+
+pub(crate) async fn bidi_connect(fixture: &Fixture) -> (BidiSocket, u64) {
+    let url = format!("ws://{}/session", fixture.endpoint());
+    let (mut socket, _response) = tokio_tungstenite::connect_async(&url)
+        .await
+        .expect("bidi websocket");
+    let mut next_id = 1;
+    let opened = bidi_call(
+        &mut socket,
+        &mut next_id,
+        "session.new",
+        json!({"capabilities": {}}),
+    )
+    .await;
+    assert_eq!(opened["type"], json!("success"), "{opened}");
+    (socket, next_id)
+}
+
+pub(crate) fn png_dimensions(png: &[u8]) -> (u32, u32) {
+    assert!(png.len() >= 24, "a truncated PNG");
+    (
+        u32::from_be_bytes(png[16..20].try_into().expect("four bytes")),
+        u32::from_be_bytes(png[20..24].try_into().expect("four bytes")),
+    )
+}
+
+pub(crate) fn base64_decode(input: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u8;
+    for byte in input.bytes() {
+        let val = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' | b'\n' | b'\r' | b' ' => continue,
+            other => panic!("invalid base64 byte: {other}"),
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(u8::try_from(buf >> bits).expect("six bits fit in a byte"));
+            buf &= (1 << bits) - 1;
+        }
+    }
+    out
+}
+
+pub(crate) fn web_store_reachable() -> bool {
+    use std::net::{TcpStream, ToSocketAddrs};
+    let Ok(addresses) = "clients2.google.com:443".to_socket_addrs() else {
+        return false;
+    };
+    addresses
+        .into_iter()
+        .any(|address| TcpStream::connect_timeout(&address, Duration::from_secs(2)).is_ok())
+}
+
+pub(crate) fn archive_extension() -> Vec<u8> {
+    use base64::Engine as _;
+    let key = base64::engine::general_purpose::STANDARD.encode(b"a development public key in DER");
+    let manifest = format!(
+        r#"{{"manifest_version": 3, "name": "Archive Extension", "version": "1.0", "key": "{key}"}}"#
+    );
+    extension_archive(&[
+        ("manifest.json", manifest.as_bytes()),
+        ("page.html", b"<!doctype html><title>Archive page</title>"),
+    ])
+}
+
 pub(crate) fn read_request_head(stream: &mut impl Read) -> Option<String> {
     let head = read_request_head_bytes(stream)?;
     Some(String::from_utf8_lossy(&head).into_owned())
@@ -410,11 +519,15 @@ pub(crate) fn request_header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
     })
 }
 
-pub(crate) fn load_page(client: &mut cdp::Client, url: &str, timeout: Duration) -> String {
+pub(crate) fn create_target(client: &mut cdp::Client, url: &str) -> String {
     let created = client
-        .call("Target.createTarget", &json!({"url": "about:blank"}), None)
+        .call("Target.createTarget", &json!({"url": url}), None)
         .expect("create");
-    let target_id = created["targetId"].as_str().expect("id").to_owned();
+    created["targetId"].as_str().expect("id").to_owned()
+}
+
+pub(crate) fn load_page(client: &mut cdp::Client, url: &str, timeout: Duration) -> String {
+    let target_id = create_target(client, "about:blank");
     let session = attach(client, &target_id);
     client
         .call("Page.navigate", &json!({"url": url}), Some(&session))
@@ -529,15 +642,7 @@ impl Fixture {
     }
 
     pub fn run_cli(&self, args: &[&str]) -> std::process::Output {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_tinybrowser"))
-            .args(args)
-            .env("XDG_RUNTIME_DIR", &self.runtime)
-            .env("XDG_DATA_HOME", &self.data)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn cli");
+        let mut child = self.spawn_cli(args);
         let deadline = Instant::now() + CLI_TIMEOUT;
         loop {
             if child.try_wait().expect("cli wait").is_some() {
@@ -554,6 +659,18 @@ impl Fixture {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    pub fn spawn_cli(&self, args: &[&str]) -> Child {
+        Command::new(env!("CARGO_BIN_EXE_tinybrowser"))
+            .args(args)
+            .env("XDG_RUNTIME_DIR", &self.runtime)
+            .env("XDG_DATA_HOME", &self.data)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn cli")
     }
 
     pub fn children(&mut self) -> &mut [Child] {

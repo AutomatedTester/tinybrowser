@@ -652,23 +652,23 @@ pub(crate) fn publish_status(status: &DaemonStatus, profile: &Profile) {
     emit_serialized(&status.output(profile.name()));
 }
 
+fn emit_stopped(profile: &ProfileName) {
+    emit_json(&json!({
+        "stopped": false,
+        "state": "stopped",
+        "profile": profile.as_str(),
+    }));
+}
+
 pub(crate) fn stop(profile: &Profile, data_home: &Path) -> Result<(), DaemonError> {
     let runtime = profile_runtime_dir(profile.name(), data_home);
     if !runtime.exists() {
-        emit_json(&json!({
-            "stopped": false,
-            "state": "stopped",
-            "profile": profile.name().as_str(),
-        }));
+        emit_stopped(profile.name());
         return Ok(());
     }
     match daemon_state(&runtime, data_home, profile.name())? {
         DaemonState::Stopped => {
-            emit_json(&json!({
-                "stopped": false,
-                "state": "stopped",
-                "profile": profile.name().as_str(),
-            }));
+            emit_stopped(profile.name());
             Ok(())
         }
         DaemonState::Crashed {
@@ -690,11 +690,7 @@ pub(crate) fn stop(profile: &Profile, data_home: &Path) -> Result<(), DaemonErro
                 Ok(stop_live(&runtime, profile.name(), &endpoint)?)
             } else {
                 remove_endpoint(&runtime);
-                emit_json(&json!({
-                    "stopped": false,
-                    "state": "stopped",
-                    "profile": profile.name().as_str(),
-                }));
+                emit_stopped(profile.name());
                 Ok(())
             }
         }
@@ -738,45 +734,56 @@ fn finish_stop(runtime: &Path, profile: &ProfileName, endpoint: &DaemonEndpoint)
     }));
 }
 
-fn wait_for_lock_release(runtime: &Path, timeout: Duration) -> io::Result<bool> {
+fn wait_until<T>(
+    timeout: Duration,
+    mut poll: impl FnMut() -> io::Result<Option<T>>,
+) -> io::Result<Option<T>> {
     let deadline = Instant::now() + timeout;
     loop {
-        if let Some(lock) = acquire_lock(runtime)? {
-            drop(lock);
-            return Ok(true);
+        if let Some(value) = poll()? {
+            return Ok(Some(value));
         }
         if Instant::now() >= deadline {
-            return Ok(false);
+            return Ok(None);
         }
         thread::sleep(Duration::from_millis(20));
     }
+}
+
+fn wait_for_lock_release(runtime: &Path, timeout: Duration) -> io::Result<bool> {
+    let released = wait_until(timeout, || {
+        let Some(lock) = acquire_lock(runtime)? else {
+            return Ok(None);
+        };
+        drop(lock);
+        Ok(Some(()))
+    })?;
+    Ok(released.is_some())
 }
 
 fn wait_for_endpoint_while_locked(
     runtime: &Path,
     timeout: Duration,
 ) -> io::Result<Option<DaemonEndpoint>> {
-    let deadline = Instant::now() + timeout;
-    loop {
+    match wait_until(timeout, || {
         if let Some(lock) = acquire_lock(runtime)? {
             drop(lock);
-            return Ok(None);
+            return Ok(Some(None));
         }
         match read_endpoint(runtime) {
-            Ok(endpoint) => return Ok(Some(endpoint)),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
+            Ok(endpoint) => Ok(Some(Some(endpoint))),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
         }
-        if Instant::now() >= deadline {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!(
-                    "daemon is starting but published no endpoint within {}s",
-                    timeout.as_secs()
-                ),
-            ));
-        }
-        thread::sleep(Duration::from_millis(20));
+    })? {
+        Some(endpoint) => Ok(endpoint),
+        None => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!(
+                "daemon is starting but published no endpoint within {}s",
+                timeout.as_secs()
+            ),
+        )),
     }
 }
 
@@ -1039,25 +1046,21 @@ fn acquire_start_lock(runtime: &Path) -> io::Result<File> {
     let file = private_fs::file_options()
         .create(true)
         .open(runtime.join("start.lock"))?;
-    let deadline = Instant::now() + START_LOCK_TIMEOUT;
-    loop {
-        match file.try_lock() {
-            Ok(()) => return Ok(file),
-            Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
-                thread::sleep(Duration::from_millis(20));
-            }
-            Err(TryLockError::WouldBlock) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!(
-                        "another daemon start held the profile startup lock for {}s",
-                        START_LOCK_TIMEOUT.as_secs()
-                    ),
-                ));
-            }
-            Err(TryLockError::Error(error)) => return Err(error),
-        }
+    let locked = wait_until(START_LOCK_TIMEOUT, || match file.try_lock() {
+        Ok(()) => Ok(Some(())),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(error)) => Err(error),
+    })?;
+    if locked.is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!(
+                "another daemon start held the profile startup lock for {}s",
+                START_LOCK_TIMEOUT.as_secs()
+            ),
+        ));
     }
+    Ok(file)
 }
 
 fn read_endpoint(runtime: &Path) -> io::Result<DaemonEndpoint> {
@@ -1067,14 +1070,15 @@ fn read_endpoint(runtime: &Path) -> io::Result<DaemonEndpoint> {
 }
 
 fn wait_for_endpoint(runtime: &Path, timeout: Duration) -> io::Result<DaemonEndpoint> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        match read_endpoint(runtime) {
-            Ok(endpoint) => return Ok(endpoint),
-            Err(error) if Instant::now() >= deadline => return Err(error),
-            Err(_) => thread::sleep(Duration::from_millis(20)),
+    let mut last_error = io::Error::from(io::ErrorKind::TimedOut);
+    let endpoint = wait_until(timeout, || match read_endpoint(runtime) {
+        Ok(endpoint) => Ok(Some(endpoint)),
+        Err(error) => {
+            last_error = error;
+            Ok(None)
         }
-    }
+    })?;
+    endpoint.ok_or(last_error)
 }
 
 fn remove_endpoint(runtime: &Path) {

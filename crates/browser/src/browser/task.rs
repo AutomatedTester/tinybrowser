@@ -11,6 +11,7 @@ use crate::actor::{
     NewTab, RemoteWindowMessage, RendererAdoption, TabHandle, TabId, TabRuntime, TabTask,
 };
 use crate::context::{BrowserContext, UserContextId};
+use crate::extension::wire_id;
 use crate::frames::FrameInfo;
 use crate::intercept::NetworkBroker;
 use crate::manager::RendererProcessManager;
@@ -232,9 +233,7 @@ fn record_snapshot(
         id,
         index,
         window_id,
-        opener_tab_id: view
-            .opener
-            .map(|opener| i64::try_from(opener.get()).unwrap_or(i64::MAX)),
+        opener_tab_id: view.opener.map(|opener| wire_id(opener.get())),
         active,
         highlighted: active,
         pinned: view.pinned,
@@ -590,137 +589,92 @@ impl TabRegistry {
         }
     }
 
-    pub(crate) fn set_title(&self, id: TabId, title: String) -> Result<(), RegistryError> {
-        let (index, context, view) = {
+    fn mutate_tab(
+        &self,
+        id: TabId,
+        mutate: impl FnOnce(&mut TabRecord) -> Result<Option<TabChangeInfo>, RegistryError>,
+    ) -> Result<(), RegistryError> {
+        let (index, context, view, change) = {
             let mut records = self.lock();
             let record = live_record_mut(&mut records, id)?;
-            if record.title == title {
+            let Some(change) = mutate(record)? else {
                 return Ok(());
-            }
-            record.title.clone_from(&title);
+            };
             let view = record_view(record);
             let context = record.user_context.clone();
-            (index_locked(&records, id), context, view)
+            let index = index_locked(&records, id);
+            (index, context, view, change)
         };
         let tab = self.snapshot_with(id, index, &context, view);
-        {
-            self.publish(TabChange::Updated {
-                tab,
-                change: TabChangeInfo {
-                    title: Some(title),
-                    ..TabChangeInfo::default()
-                },
-            });
-        }
+        self.publish(TabChange::Updated { tab, change });
         Ok(())
+    }
+
+    pub(crate) fn set_title(&self, id: TabId, title: String) -> Result<(), RegistryError> {
+        self.mutate_tab(id, |record| {
+            if record.title == title {
+                return Ok(None);
+            }
+            record.title.clone_from(&title);
+            Ok(Some(TabChangeInfo {
+                title: Some(title),
+                ..TabChangeInfo::default()
+            }))
+        })
     }
 
     pub(crate) fn begin_navigation(&self, id: TabId, url: &str) -> Result<(), RegistryError> {
-        let (index, context, view) = {
-            let mut records = self.lock();
-            let record = live_record_mut(&mut records, id)?;
+        self.mutate_tab(id, |record| {
             record.status = TabStatus::Loading;
             record.pending_url = Some(url.to_owned());
-            let view = record_view(record);
-            let context = record.user_context.clone();
-            (index_locked(&records, id), context, view)
-        };
-        let tab = self.snapshot_with(id, index, &context, view);
-        {
-            self.publish(TabChange::Updated {
-                tab,
-                change: TabChangeInfo {
-                    status: Some(TabStatus::Loading),
-                    ..TabChangeInfo::default()
-                },
-            });
-        }
-        Ok(())
+            Ok(Some(TabChangeInfo {
+                status: Some(TabStatus::Loading),
+                ..TabChangeInfo::default()
+            }))
+        })
     }
 
     pub(crate) fn finish_navigation(&self, id: TabId) -> Result<(), RegistryError> {
-        let (index, context, view, status_changed, url) = {
-            let mut records = self.lock();
-            let record = live_record_mut(&mut records, id)?;
+        self.mutate_tab(id, |record| {
             let status_changed = record.status != TabStatus::Complete;
             record.status = TabStatus::Complete;
             record.pending_url = None;
-            let view = record_view(record);
-            let context = record.user_context.clone();
+            if !status_changed {
+                return Ok(None);
+            }
             let url = record.frames.main_url();
-            (
-                index_locked(&records, id),
-                context,
-                view,
-                status_changed,
-                url,
-            )
-        };
-        if !status_changed {
-            return Ok(());
-        }
-        let tab = self.snapshot_with(id, index, &context, view);
-        {
-            self.publish(TabChange::Updated {
-                tab,
-                change: TabChangeInfo {
-                    status: Some(TabStatus::Complete),
-                    url: (!url.is_empty()).then_some(url),
-                    ..TabChangeInfo::default()
-                },
-            });
-        }
-        Ok(())
+            Ok(Some(TabChangeInfo {
+                status: Some(TabStatus::Complete),
+                url: (!url.is_empty()).then_some(url),
+                ..TabChangeInfo::default()
+            }))
+        })
     }
 
     pub(crate) fn set_pinned(&self, id: TabId, pinned: bool) -> Result<(), RegistryError> {
-        let (index, context, view) = {
-            let mut records = self.lock();
-            let record = live_record_mut(&mut records, id)?;
+        self.mutate_tab(id, |record| {
             if record.pinned == pinned {
-                return Ok(());
+                return Ok(None);
             }
             record.pinned = pinned;
-            let view = record_view(record);
-            let context = record.user_context.clone();
-            (index_locked(&records, id), context, view)
-        };
-        let tab = self.snapshot_with(id, index, &context, view);
-        {
-            self.publish(TabChange::Updated {
-                tab,
-                change: TabChangeInfo {
-                    pinned: Some(pinned),
-                    ..TabChangeInfo::default()
-                },
-            });
-        }
-        Ok(())
+            Ok(Some(TabChangeInfo {
+                pinned: Some(pinned),
+                ..TabChangeInfo::default()
+            }))
+        })
     }
 
     pub(crate) fn set_muted(&self, id: TabId, muted: bool) -> Result<(), RegistryError> {
-        let (index, context, view) = {
-            let mut records = self.lock();
-            let record = live_record_mut(&mut records, id)?;
+        self.mutate_tab(id, |record| {
             if record.muted == muted {
-                return Ok(());
+                return Ok(None);
             }
             record.muted = muted;
-            let view = record_view(record);
-            let context = record.user_context.clone();
-            (index_locked(&records, id), context, view)
-        };
-        let tab = self.snapshot_with(id, index, &context, view);
-        {
-            self.publish(TabChange::Updated {
-                tab,
-                change: TabChangeInfo {
-                    muted: Some(muted),
-                    ..TabChangeInfo::default()
-                },
-            });
-        }
-        Ok(())
+            Ok(Some(TabChangeInfo {
+                muted: Some(muted),
+                ..TabChangeInfo::default()
+            }))
+        })
     }
 
     pub(crate) fn set_auto_discardable(
@@ -728,28 +682,16 @@ impl TabRegistry {
         id: TabId,
         auto_discardable: bool,
     ) -> Result<(), RegistryError> {
-        let (index, context, view) = {
-            let mut records = self.lock();
-            let record = live_record_mut(&mut records, id)?;
+        self.mutate_tab(id, |record| {
             if record.auto_discardable == auto_discardable {
-                return Ok(());
+                return Ok(None);
             }
             record.auto_discardable = auto_discardable;
-            let view = record_view(record);
-            let context = record.user_context.clone();
-            (index_locked(&records, id), context, view)
-        };
-        let tab = self.snapshot_with(id, index, &context, view);
-        {
-            self.publish(TabChange::Updated {
-                tab,
-                change: TabChangeInfo {
-                    auto_discardable: Some(auto_discardable),
-                    ..TabChangeInfo::default()
-                },
-            });
-        }
-        Ok(())
+            Ok(Some(TabChangeInfo {
+                auto_discardable: Some(auto_discardable),
+                ..TabChangeInfo::default()
+            }))
+        })
     }
 
     fn snapshot_with(
@@ -765,28 +707,12 @@ impl TabRegistry {
     }
 
     fn publish_url_change(&self, id: TabId) {
-        let (index, context, view, url) = {
-            let records = self.lock();
-            let Some(record) = records.get(&id).filter(|record| record.is_live()) else {
-                return;
-            };
-            (
-                index_locked(&records, id),
-                record.user_context.clone(),
-                record_view(record),
-                record.frames.main_url(),
-            )
-        };
-        let tab = self.snapshot_with(id, index, &context, view);
-        {
-            self.publish(TabChange::Updated {
-                tab,
-                change: TabChangeInfo {
-                    url: Some(url),
-                    ..TabChangeInfo::default()
-                },
-            });
-        }
+        let _ = self.mutate_tab(id, |record| {
+            Ok(Some(TabChangeInfo {
+                url: Some(record.frames.main_url()),
+                ..TabChangeInfo::default()
+            }))
+        });
     }
 
     pub(crate) fn offscreen_tab(&self, extension: ::extensions::ExtensionId) -> Option<TabId> {
@@ -1973,6 +1899,13 @@ mod tests {
         renderer::ContextName::parse(raw).expect("a test name is non-empty")
     }
 
+    fn new_task(id: u64) -> (TabRegistry, TabId) {
+        let tabs = TabRegistry::new();
+        let tab = TabId::new(id);
+        tabs.add_fixture(tab);
+        (tabs, tab)
+    }
+
     fn register(
         tabs: &TabRegistry,
         tab: TabId,
@@ -1983,6 +1916,22 @@ mod tests {
     ) -> bool {
         tabs.register_frame(tab, frame, parent, kind, sandbox, host())
             .expect("a fixture tab registers frames")
+    }
+
+    fn register_with(
+        tabs: &TabRegistry,
+        tab: TabId,
+        frame: renderer::FrameId,
+        parent: renderer::FrameId,
+    ) -> bool {
+        register(
+            tabs,
+            tab,
+            frame,
+            parent,
+            renderer::FrameKind::Child,
+            renderer::SandboxFlags::empty(),
+        )
     }
 
     // https://developer.chrome.com/docs/extensions/reference/api/windows#the-current-window
@@ -2034,9 +1983,7 @@ mod tests {
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#resetBCName
     #[tokio::test]
     async fn a_reset_clears_only_the_live_name() {
-        let tabs = TabRegistry::new();
-        let tab = TabId::new(1);
-        tabs.add_fixture(tab);
+        let (tabs, tab) = new_task(1);
         tabs.rename(tab, renderer::NameChange::Assigned(Some(name("peer"))))
             .expect("a live tab accepts a rename");
         assert_eq!(tabs.name(tab), Some(name("peer")));
@@ -2059,9 +2006,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_commit_settles_the_name_unless_a_script_renamed_it() {
-        let tabs = TabRegistry::new();
-        let tab = TabId::new(1);
-        tabs.add_fixture(tab);
+        let (tabs, tab) = new_task(1);
         tabs.rename(tab, renderer::NameChange::Assigned(Some(name("old"))))
             .expect("a live tab accepts a rename");
 
@@ -2081,9 +2026,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_unaccepted_name_commit_restores_the_names_it_replaced() {
-        let tabs = TabRegistry::new();
-        let tab = TabId::new(1);
-        tabs.add_fixture(tab);
+        let (tabs, tab) = new_task(1);
         let names = tabs
             .commit_name(tab, Some(&name("kept")))
             .expect("live tab");
@@ -2186,35 +2129,19 @@ mod tests {
     // https://w3c.github.io/webappsec-csp/#sandbox
     #[tokio::test]
     async fn a_browser_owns_each_frames_sandbox_set() {
-        let tabs = TabRegistry::new();
-        let tab = TabId::new(1);
-        tabs.add_fixture(tab);
+        let (tabs, tab) = new_task(1);
         let main = renderer::FrameId::MAIN;
         let child = renderer::FrameId::new(7);
         tabs.set_sandbox(tab, renderer::SandboxFlags::empty())
             .expect("a fixture tab accepts a sandbox");
 
-        assert!(register(
-            &tabs,
-            tab,
-            child,
-            main,
-            renderer::FrameKind::Child,
-            renderer::SandboxFlags::empty(),
-        ));
+        assert!(register_with(&tabs, tab, child, main));
         assert_eq!(
             tabs.frame_sandbox(tab, child),
             Some(renderer::SandboxFlags::empty())
         );
 
-        assert!(!register(
-            &tabs,
-            tab,
-            main,
-            main,
-            renderer::FrameKind::Child,
-            renderer::SandboxFlags::empty(),
-        ));
+        assert!(!register_with(&tabs, tab, main, main));
         assert!(!register(
             &tabs,
             tab,
@@ -2248,14 +2175,7 @@ mod tests {
         );
 
         let grandchild = renderer::FrameId::new(8);
-        assert!(register(
-            &tabs,
-            tab,
-            grandchild,
-            restricted,
-            renderer::FrameKind::Child,
-            renderer::SandboxFlags::empty(),
-        ));
+        assert!(register_with(&tabs, tab, grandchild, restricted));
         tabs.commit_child_frame(
             tab,
             grandchild,
@@ -2272,21 +2192,12 @@ mod tests {
     // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-creation-sandboxing-flags
     #[tokio::test]
     async fn an_escaping_popup_starts_unsandboxed_and_clear_frames_keeps_main() {
-        let tabs = TabRegistry::new();
-        let tab = TabId::new(1);
-        tabs.add_fixture(tab);
+        let (tabs, tab) = new_task(1);
         let main = renderer::FrameId::MAIN;
         let child = renderer::FrameId::new(7);
         tabs.set_sandbox(tab, renderer::SandboxFlags::empty())
             .expect("a fixture tab accepts a sandbox");
-        assert!(register(
-            &tabs,
-            tab,
-            child,
-            main,
-            renderer::FrameKind::Child,
-            renderer::SandboxFlags::empty(),
-        ));
+        assert!(register_with(&tabs, tab, child, main));
 
         let escaping = renderer::SandboxFlags::parse(Some(
             "allow-scripts allow-popups allow-popups-to-escape-sandbox",
@@ -2329,9 +2240,7 @@ mod tests {
 
     #[tokio::test]
     async fn child_frame_origin_is_committed_and_revoked_with_descendants() {
-        let tabs = TabRegistry::new();
-        let tab = TabId::new(42);
-        tabs.add_fixture(tab);
+        let (tabs, tab) = new_task(42);
         let main = renderer::FrameId::MAIN;
         let child = renderer::FrameId::new(2);
         let grandchild = renderer::FrameId::new(3);
@@ -2344,14 +2253,7 @@ mod tests {
         let child_claim =
             renderer::SerializedOrigin::parse("https://child.example").expect("origin");
 
-        assert!(register(
-            &tabs,
-            tab,
-            child,
-            main,
-            renderer::FrameKind::Child,
-            renderer::SandboxFlags::empty(),
-        ));
+        assert!(register_with(&tabs, tab, child, main));
         assert!(register(
             &tabs,
             tab,
@@ -2408,9 +2310,7 @@ mod tests {
     // https://wicg.github.io/private-network-access/#integration-with-fetch
     #[tokio::test]
     async fn a_public_document_dials_as_public_whatever_the_renderer_sends() {
-        let tabs = TabRegistry::new();
-        let tab = TabId::new(1);
-        tabs.add_fixture(tab);
+        let (tabs, tab) = new_task(1);
         let page = url::Url::parse("https://public.example/").expect("url");
         tabs.commit_main_document(
             tab,
@@ -2443,9 +2343,7 @@ mod tests {
     // https://wicg.github.io/private-network-access/#integration-with-html
     #[tokio::test]
     async fn an_aborted_commit_restores_the_previous_main_document() {
-        let tabs = TabRegistry::new();
-        let tab = TabId::new(1);
-        tabs.add_fixture(tab);
+        let (tabs, tab) = new_task(1);
         let previous = url::Url::parse("http://intranet.test/").expect("url");
         tabs.commit_main_document(
             tab,
@@ -2486,9 +2384,7 @@ mod tests {
     // https://wicg.github.io/private-network-access/#integration-with-html
     #[tokio::test]
     async fn a_local_documents_space_is_inherited_and_a_commit_replaces_it() {
-        let tabs = TabRegistry::new();
-        let tab = TabId::new(1);
-        tabs.add_fixture(tab);
+        let (tabs, tab) = new_task(1);
         let local = url::Url::parse("http://intranet.test/").expect("url");
         tabs.commit_main_document(
             tab,
@@ -2539,14 +2435,7 @@ mod tests {
         );
 
         let grandchild = renderer::FrameId::new(3);
-        assert!(register(
-            &tabs,
-            tab,
-            grandchild,
-            frame,
-            renderer::FrameKind::Child,
-            renderer::SandboxFlags::empty(),
-        ));
+        assert!(register_with(&tabs, tab, grandchild, frame));
         assert_eq!(
             tabs.address_space(tab, grandchild),
             Some(net::AddressSpace::Public),
@@ -2557,9 +2446,7 @@ mod tests {
     // https://w3c.github.io/webdriver-bidi/#event-browsingContext-contextDestroyed
     #[tokio::test]
     async fn taking_a_detached_parent_consumes_the_descendants_it_reports() {
-        let tabs = TabRegistry::new();
-        let tab = TabId::new(43);
-        tabs.add_fixture(tab);
+        let (tabs, tab) = new_task(43);
         let main = renderer::FrameId::MAIN;
         let child = renderer::FrameId::new(2);
         let grandchild = renderer::FrameId::new(3);
@@ -2567,14 +2454,7 @@ mod tests {
             (child, main, "https://child.example/"),
             (grandchild, child, "https://grandchild.example/"),
         ] {
-            assert!(register(
-                &tabs,
-                tab,
-                frame,
-                parent,
-                renderer::FrameKind::Child,
-                renderer::SandboxFlags::empty(),
-            ));
+            assert!(register_with(&tabs, tab, frame, parent));
             tabs.commit_child_frame(
                 tab,
                 frame,
@@ -2618,19 +2498,10 @@ mod tests {
     // https://w3c.github.io/webdriver-bidi/#event-browsingContext-contextDestroyed
     #[tokio::test]
     async fn clearing_the_frame_tree_forgets_detached_frames() {
-        let tabs = TabRegistry::new();
-        let tab = TabId::new(44);
-        tabs.add_fixture(tab);
+        let (tabs, tab) = new_task(44);
         let main = renderer::FrameId::MAIN;
         let child = renderer::FrameId::new(2);
-        assert!(register(
-            &tabs,
-            tab,
-            child,
-            main,
-            renderer::FrameKind::Child,
-            renderer::SandboxFlags::empty(),
-        ));
+        assert!(register_with(&tabs, tab, child, main));
         assert!(
             tabs.remove_frame(tab, child)
                 .expect("a live tab reports frame removal")
@@ -2647,19 +2518,10 @@ mod tests {
     // https://w3c.github.io/webdriver-bidi/#event-browsingContext-contextDestroyed
     #[tokio::test]
     async fn detaching_children_keeps_their_info_for_the_destroyed_event() {
-        let tabs = TabRegistry::new();
-        let tab = TabId::new(45);
-        tabs.add_fixture(tab);
+        let (tabs, tab) = new_task(45);
         let main = renderer::FrameId::MAIN;
         let child = renderer::FrameId::new(2);
-        assert!(register(
-            &tabs,
-            tab,
-            child,
-            main,
-            renderer::FrameKind::Child,
-            renderer::SandboxFlags::empty(),
-        ));
+        assert!(register_with(&tabs, tab, child, main));
         tabs.commit_child_frame(
             tab,
             child,
@@ -2682,9 +2544,7 @@ mod tests {
     // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks — both the content-script and extension service calls read a frame only while the asking renderer owns it.
     #[tokio::test]
     async fn a_frame_belongs_only_to_the_renderer_that_committed_it() {
-        let tabs = TabRegistry::new();
-        let tab = TabId::new(1);
-        tabs.add_fixture(tab);
+        let (tabs, tab) = new_task(1);
         let owner = RendererAssignmentId::new(1);
         let intruder = RendererAssignmentId::new(2);
         let page = url::Url::parse("https://site.example/page").expect("url");

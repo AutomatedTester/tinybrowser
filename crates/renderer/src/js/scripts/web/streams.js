@@ -8,11 +8,6 @@ const __tbEnqueueWithSize = (queue, sizes, chunk, size) => {
   __tbArray.push(sizes, numeric);
   return numeric;
 };
-const __tbDequeueWithSize = (queue, sizes) => {
-  const chunk = __tbArray.shift(queue);
-  const size = __tbArray.shift(sizes);
-  return { chunk, size };
-};
 const __tbExtractHighWaterMark = (strategy, fallback) => {
   // https://streams.spec.whatwg.org/#extract-high-water-mark
   const object = strategy === undefined ? {} : Object(strategy);
@@ -170,18 +165,15 @@ const __tbTransformControllerBrand = value => __tbBrand(value, __tbTransformCont
 const __tbReaderOf = data => data.reader === null ? null : __tbReadableReaderData.get(data.reader);
 const __tbWriterOf = data => data.writer === null ? null : __tbWritableWriterData.get(data.writer);
 const __tbReadableControllerStream = value => {
-  const info = __tbReadableControllerData.get(value);
-  if (info === undefined) throw new TypeError('Illegal invocation');
+  const info = __tbBrand(value, __tbReadableControllerData);
   return info.stream;
 };
 const __tbByteControllerStream = value => {
-  const info = __tbByteControllerData.get(value);
-  if (info === undefined) throw new TypeError('Illegal invocation');
+  const info = __tbBrand(value, __tbByteControllerData);
   return info.stream;
 };
 const __tbWritableControllerStream = value => {
-  const info = __tbWritableControllerData.get(value);
-  if (info === undefined) throw new TypeError('Illegal invocation');
+  const info = __tbBrand(value, __tbWritableControllerData);
   return info.stream;
 };
 const __tbDefineEnumerableMembers = prototype => {
@@ -566,8 +558,7 @@ class ReadableStreamBYOBRequest {
     throw new TypeError('Illegal constructor');
   }
   get view() {
-    const info = __tbBYOBRequestData.get(this);
-    if (info === undefined) throw new TypeError('Illegal invocation');
+    const info = __tbBrand(this, __tbBYOBRequestData);
     return info.view;
   }
   respond(bytesWritten) {
@@ -808,8 +799,7 @@ class ReadableStreamDefaultReader {
   }
   releaseLock() {
     // https://streams.spec.whatwg.org/#dom-readablestreamdefaultreader-releaselock
-    const reader = __tbReadableReaderData.get(this);
-    if (reader === undefined) throw new TypeError('Illegal invocation');
+    const reader = __tbBrand(this, __tbReadableReaderData);
     if (reader.stream === null) return;
     __tbReaderRelease(reader.stream);
   }
@@ -837,8 +827,7 @@ class ReadableStreamBYOBReader {
     return __tbReadableBYOBRead(reader.stream, view);
   }
   releaseLock() {
-    const reader = __tbReadableReaderData.get(this);
-    if (reader === undefined) throw new TypeError('Illegal invocation');
+    const reader = __tbBrand(this, __tbReadableReaderData);
     if (reader.stream === null) return;
     __tbReaderRelease(reader.stream);
   }
@@ -1159,8 +1148,7 @@ const __tbReadableAsyncIteratorPrototype = __tbObjectCreate(
   Object.getPrototypeOf(Object.getPrototypeOf((async function* () {}).prototype)),
 );
 const __tbAsyncIteratorInfo = value => {
-  const info = __tbReadableAsyncIteratorData.get(value);
-  if (info === undefined) throw new TypeError('Illegal invocation');
+  const info = __tbBrand(value, __tbReadableAsyncIteratorData);
   return info;
 };
 const __tbAsyncIteratorDrain = info => {
@@ -1902,8 +1890,7 @@ class WritableStreamDefaultWriter {
   }
   releaseLock() {
     // https://streams.spec.whatwg.org/#dom-writablestreamdefaultwriter-releaselock
-    const writer = __tbWritableWriterData.get(this);
-    if (writer === undefined) throw new TypeError('Illegal invocation');
+    const writer = __tbBrand(this, __tbWritableWriterData);
     if (writer.stream === null) return;
     __tbWriterRelease(writer.stream);
   }
@@ -1996,8 +1983,7 @@ const __tbWritableStream = WritableStream;
 
 const __tbQueuingStrategyData = host.slots('tinybrowser.queuingstrategy.data');
 const __tbQueuingStrategyHighWaterMark = value => {
-  const data = __tbQueuingStrategyData.get(value);
-  if (data === undefined) throw new TypeError('Illegal invocation');
+  const data = __tbBrand(value, __tbQueuingStrategyData);
   return data.highWaterMark;
 };
 const __tbByteLengthQueuingStrategySizeFunction = chunk => {
@@ -2041,6 +2027,26 @@ __tbInstallStreamGlobal('CountQueuingStrategy', CountQueuingStrategy);
 Object.defineProperty(ByteLengthQueuingStrategy.prototype, Symbol.toStringTag, { value: 'ByteLengthQueuingStrategy', writable: false, enumerable: false, configurable: true });
 Object.defineProperty(CountQueuingStrategy.prototype, Symbol.toStringTag, { value: 'CountQueuingStrategy', writable: false, enumerable: false, configurable: true });
 
+const __tbTransformFinish = (data, run) => {
+  if (data.finishPromise !== undefined) return null;
+  let resolveFinish;
+  let rejectFinish;
+  data.finishPromise = new Promise((resolve, reject) => {
+    resolveFinish = resolve;
+    rejectFinish = reject;
+  });
+  data.finishPromise.catch(() => {});
+  let result;
+  try {
+    result = run();
+  } catch (error) {
+    result = Promise.reject(error);
+  }
+  data.transformAlgorithm = null;
+  data.flushAlgorithm = null;
+  data.cancelAlgorithm = null;
+  return { result, resolve: resolveFinish, reject: rejectFinish };
+};
 const __tbTransformSetBackpressure = (data, backpressure) => {
   // https://streams.spec.whatwg.org/#transform-stream-set-backpressure
   if (data.backpressureChangePromise !== undefined) data.backpressureChangePromise.resolve();
@@ -2151,36 +2157,22 @@ class TransformStream {
       },
       cancel(reason) {
         // https://streams.spec.whatwg.org/#transform-stream-default-source-cancel-algorithm
-        if (data.finishPromise !== undefined) return data.finishPromise;
-        let resolveFinish;
-        let rejectFinish;
-        data.finishPromise = new Promise((resolve, reject) => {
-          resolveFinish = resolve;
-          rejectFinish = reject;
-        });
-        data.finishPromise.catch(() => {});
-        let result;
-        try {
-          result = data.cancelAlgorithm === null ? undefined : data.cancelAlgorithm(reason);
-        } catch (error) {
-          result = Promise.reject(error);
-        }
-        data.transformAlgorithm = null;
-        data.flushAlgorithm = null;
-        data.cancelAlgorithm = null;
+        const finish = __tbTransformFinish(data, () =>
+          data.cancelAlgorithm === null ? undefined : data.cancelAlgorithm(reason));
+        if (finish === null) return data.finishPromise;
         // https://streams.spec.whatwg.org/#transform-stream-default-source-cancel-algorithm — WebIDL adopts the callback's promise, so its settlement lands one reaction later than the raw promise.
-        __tbPromiseResolve(result).then(() => {
+        __tbPromiseResolve(finish.result).then(() => {
           if (data.writableState.state === 'errored') {
-            rejectFinish(data.writableState.storedError);
+            finish.reject(data.writableState.storedError);
           } else {
             __tbWritableControllerErrorIfNeeded(data.writableState, reason);
             __tbTransformUnblockWrite(data);
-            resolveFinish();
+            finish.resolve();
           }
         }, error => {
           __tbWritableControllerErrorIfNeeded(data.writableState, error);
           __tbTransformUnblockWrite(data);
-          rejectFinish(error);
+          finish.reject(error);
         });
         return data.finishPromise;
       },
@@ -2199,65 +2191,37 @@ class TransformStream {
       },
       close() {
         // https://streams.spec.whatwg.org/#transform-stream-default-sink-close-algorithm
-        if (data.finishPromise !== undefined) return data.finishPromise;
-        let resolveFinish;
-        let rejectFinish;
-        data.finishPromise = new Promise((resolve, reject) => {
-          resolveFinish = resolve;
-          rejectFinish = reject;
-        });
-        data.finishPromise.catch(() => {});
-        let result;
-        try {
-          result = data.flushAlgorithm === null ? undefined : data.flushAlgorithm();
-        } catch (error) {
-          result = Promise.reject(error);
-        }
-        data.transformAlgorithm = null;
-        data.flushAlgorithm = null;
-        data.cancelAlgorithm = null;
-        Promise.resolve(result).then(() => {
+        const finish = __tbTransformFinish(data, () =>
+          data.flushAlgorithm === null ? undefined : data.flushAlgorithm());
+        if (finish === null) return data.finishPromise;
+        Promise.resolve(finish.result).then(() => {
           if (data.readableState.state === 'errored') {
-            rejectFinish(data.readableState.storedError);
+            finish.reject(data.readableState.storedError);
           } else {
             __tbReadableControllerClose(data.readableState);
-            resolveFinish();
+            finish.resolve();
           }
         }, error => {
           __tbReadableControllerError(data.readableState, error);
-          rejectFinish(error);
+          finish.reject(error);
         });
         return data.finishPromise;
       },
       abort(reason) {
         // https://streams.spec.whatwg.org/#transform-stream-default-sink-abort-algorithm
-        if (data.finishPromise !== undefined) return data.finishPromise;
-        let resolveFinish;
-        let rejectFinish;
-        data.finishPromise = new Promise((resolve, reject) => {
-          resolveFinish = resolve;
-          rejectFinish = reject;
-        });
-        data.finishPromise.catch(() => {});
-        let result;
-        try {
-          result = data.cancelAlgorithm === null ? undefined : data.cancelAlgorithm(reason);
-        } catch (error) {
-          result = Promise.reject(error);
-        }
-        data.transformAlgorithm = null;
-        data.flushAlgorithm = null;
-        data.cancelAlgorithm = null;
-        Promise.resolve(result).then(() => {
+        const finish = __tbTransformFinish(data, () =>
+          data.cancelAlgorithm === null ? undefined : data.cancelAlgorithm(reason));
+        if (finish === null) return data.finishPromise;
+        Promise.resolve(finish.result).then(() => {
           if (data.readableState.state === 'errored') {
-            rejectFinish(data.readableState.storedError);
+            finish.reject(data.readableState.storedError);
           } else {
             __tbReadableControllerError(data.readableState, reason);
-            resolveFinish();
+            finish.resolve();
           }
         }, error => {
           __tbReadableControllerError(data.readableState, error);
-          rejectFinish(error);
+          finish.reject(error);
         });
         return data.finishPromise;
       },

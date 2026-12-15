@@ -300,7 +300,6 @@ describe("store", () => {
     });
 
     const snapshot = loadSession(sql, "s1");
-    expect(snapshot).not.toBeUndefined();
     if (snapshot === undefined) throw new Error("session missing");
     expect(snapshot.storageState).toEqual(storageState);
     expect(snapshot.tabs).toEqual([
@@ -310,7 +309,6 @@ describe("store", () => {
     expect(hasTab(sql, "s1", "missing")).toBe(false);
 
     const info = loadSessionInfo(sql, "s1");
-    expect(info).not.toBeUndefined();
     if (info === undefined) throw new Error("session info missing");
     expect(info.profile).toEqual({ userAgent: "TinyTest/1.0" });
     expect(info.cookieCount).toBe(3);
@@ -366,7 +364,6 @@ describe("store", () => {
     });
 
     const snapshot = loadSession(sql, "s1");
-    expect(snapshot).not.toBeUndefined();
     if (snapshot === undefined) throw new Error("session missing");
     expect(snapshot.session).toEqual({
       id: "s1",
@@ -408,7 +405,6 @@ describe("store", () => {
     });
 
     let snapshot = loadSession(sql, "s1");
-    expect(snapshot).not.toBeUndefined();
     if (snapshot === undefined) throw new Error("session missing");
     expect(snapshot.tabs.map((tab) => tab.tabId)).toEqual(["main", "second"]);
     expect(snapshot.tabs[0]?.state).toEqual(tabFixture());
@@ -426,7 +422,6 @@ describe("store", () => {
     });
 
     snapshot = loadSession(sql, "s1");
-    expect(snapshot).not.toBeUndefined();
     if (snapshot === undefined) throw new Error("session missing");
     expect(snapshot.tabs.map((tab) => tab.tabId)).toEqual(["main", "second"]);
     expect(snapshot.tabs[0]?.state).toEqual(updatedMain);

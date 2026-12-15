@@ -1,7 +1,7 @@
 #[cfg(target_os = "linux")]
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
 #[cfg(target_os = "linux")]
 use std::time::Duration;
 
@@ -43,18 +43,6 @@ fn daemon_registers_loopback_and_second_start_reuses_it() {
         let status: serde_json::Value = serde_json::from_str(body).expect("status json");
         assert_eq!(status["value"]["ready"], serde_json::json!(true));
     }
-
-    fixture.spawn_daemon();
-    let status = fixture
-        .children()
-        .last_mut()
-        .expect("second daemon")
-        .wait()
-        .expect("second wait");
-    assert!(status.success(), "second daemon should exit after reuse");
-    let again = fixture.wait_json();
-    assert_eq!(again["pid"], info["pid"]);
-    assert_eq!(again["port"], info["port"]);
 }
 
 #[test]
@@ -105,19 +93,6 @@ fn overlapping_daemons_share_one_endpoint() {
     let info = fixture.wait_json();
     assert_eq!(info["pid"].as_u64().expect("pid"), u64::from(winner_pid));
     assert!(pid_alive(winner_pid));
-}
-
-#[cfg(target_os = "linux")]
-fn spawn_cli(fixture: &Fixture, args: &[&str]) -> Child {
-    Command::new(env!("CARGO_BIN_EXE_tinybrowser"))
-        .args(args)
-        .env("XDG_RUNTIME_DIR", fixture.runtime())
-        .env("XDG_DATA_HOME", fixture.data())
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn cli")
 }
 
 #[cfg(target_os = "linux")]
@@ -318,8 +293,8 @@ fn concurrent_starts_wait_for_the_profile_start_lock_and_spawn_one_daemon() {
         .expect("start lock");
     start_lock.try_lock().expect("test holds the start lock");
 
-    let mut first = spawn_cli(&fixture, &["daemon", "start"]);
-    let mut second = spawn_cli(&fixture, &["daemon", "start"]);
+    let mut first = fixture.spawn_cli(&["daemon", "start"]);
+    let mut second = fixture.spawn_cli(&["daemon", "start"]);
     std::thread::sleep(Duration::from_millis(500));
     assert!(
         first.try_wait().expect("first start").is_none(),

@@ -1,8 +1,15 @@
-import { fork } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import {
+  forkWorker,
+  globPattern,
+  installSignalHandlers,
+  parsePositiveInteger,
+  runWorkers,
+  superviseWorker,
+} from "../lib/test-runner.mjs";
 import { discoverCases } from "./cases.mjs";
 
 const TOOLS = dirname(fileURLToPath(import.meta.url));
@@ -22,14 +29,7 @@ const STATUSES = [
   "HARNESS_FAILURE",
 ];
 
-const activeWorkers = new Set();
 let temporaryRoot = null;
-
-function parsePositiveInteger(raw, name) {
-  const value = Number(raw);
-  if (!Number.isInteger(value) || value < 1) throw new Error(`${name} must be a positive integer`);
-  return value;
-}
 
 function parseArguments(args) {
   const options = {
@@ -54,11 +54,6 @@ function parseArguments(args) {
   }
   options.jobs ??= options.all ? 4 : 1;
   return options;
-}
-
-function globPattern(pattern) {
-  const escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, "\\$&");
-  return new RegExp(`^${escaped.replaceAll("*", ".*")}$`);
 }
 
 function selectCases(cases, options) {
@@ -243,107 +238,34 @@ function classifyResult(result) {
   return result;
 }
 
-function killWorker(worker) {
-  if (worker.pid === undefined) return;
-  for (const target of [-worker.pid, worker.pid]) {
-    try {
-      process.kill(target, "SIGKILL");
-    } catch (error) {
-      if (error.code !== "ESRCH" && error.code !== "EPERM") {
-        console.error(`cannot signal ${target}: ${error.message}`);
-      }
-    }
-  }
-}
-
 function runOne(test, input) {
-  return new Promise((resolveResult) => {
-    const worker = fork(WORKER, [], {
-      detached: true,
-      env: {
-        ...process.env,
-        TINYBROWSER_EXTENSION_TEST_INPUT: JSON.stringify({
-          binary: input.binary,
-          customArg: test.options.custom_arg ?? null,
-          extensionRoot: test.extensionRoot,
-          extensionUrl: test.extensionUrl,
-          id: test.id,
-          protocolTimeout: Math.max(100, Math.floor(input.timeoutMs * 0.8)),
-          resolve: test.options.resolve ?? [],
-          responses: input.responses,
-          testDataRoot: API_TEST,
-          testRoot: API_TEST,
-          timeoutMs: Math.max(100, input.timeoutMs - 200),
-        }),
-        TMPDIR: input.temporaryRoot,
-      },
-      stdio: ["ignore", "pipe", "pipe", "ipc"],
-    });
-    activeWorkers.add(worker);
-    let stderr = "";
-    worker.stderr.on("data", (chunk) => {
-      stderr = (stderr + chunk).slice(-4_000);
-    });
-    worker.stdout.resume();
-    let finished = false;
-    const timer = setTimeout(() => {
-      finish({
-        api: test.api,
-        dir: test.dir,
-        id: test.id,
-        message: `${test.id} exceeded ${input.timeoutMs} ms`,
-        status: "TIMEOUT",
-      });
-    }, input.timeoutMs);
-
-    function describe(message) {
-      const tail = stderr.trim().replaceAll(/\s+/g, " ").slice(-500);
-      return tail ? `${message} (worker stderr: ${tail})` : message;
-    }
-
-    function finish(result) {
-      if (finished) return;
-      finished = true;
-      clearTimeout(timer);
-      activeWorkers.delete(worker);
-      killWorker(worker);
-      resolveResult(classifyResult({ api: test.api, dir: test.dir, ...result }));
-    }
-
-    worker.once("message", (message) => {
-      if (message?.type === "result" && message.result?.id === test.id) {
-        finish(message.result);
-      } else {
-        finish({ id: test.id, message: describe("worker returned an invalid result"), status: "CRASH" });
-      }
-    });
-    worker.once("error", (error) => {
-      finish({ id: test.id, message: describe(error.stack ?? String(error)), status: "CRASH" });
-    });
-    worker.once("exit", (code, signal) => {
-      finish({
-        id: test.id,
-        message: describe(`worker exited before reporting (code=${code}, signal=${signal})`),
-        status: "CRASH",
-      });
-    });
+  const worker = forkWorker(WORKER, {
+    inputVariable: "TINYBROWSER_EXTENSION_TEST_INPUT",
+    input: {
+      binary: input.binary,
+      customArg: test.options.custom_arg ?? null,
+      extensionRoot: test.extensionRoot,
+      extensionUrl: test.extensionUrl,
+      id: test.id,
+      protocolTimeout: Math.max(100, Math.floor(input.timeoutMs * 0.8)),
+      resolve: test.options.resolve ?? [],
+      responses: input.responses,
+      testDataRoot: API_TEST,
+      testRoot: API_TEST,
+      timeoutMs: Math.max(100, input.timeoutMs - 200),
+    },
+    temporaryRoot: input.temporaryRoot,
   });
-}
-
-async function runWorkers(tests, jobs, input) {
-  const results = new Array(tests.length);
-  let next = 0;
-  async function worker() {
-    while (next < tests.length) {
-      const index = next++;
-      const result = await runOne(tests[index], input);
-      results[index] = result;
-      const detail = result.status === "PASS" ? "" : ` ${result.message ?? ""}`;
-      console.log(`${result.status.padEnd(20)} ${result.id}${detail}`.trimEnd());
-    }
-  }
-  await Promise.all(Array.from({ length: Math.min(jobs, tests.length) }, worker));
-  return results;
+  return superviseWorker(worker, {
+    expectedId: test.id,
+    timeoutMs: input.timeoutMs,
+    timeoutResult: {
+      id: test.id,
+      message: `${test.id} exceeded ${input.timeoutMs} ms`,
+      status: "TIMEOUT",
+    },
+    finalize: (result) => classifyResult({ api: test.api, dir: test.dir, ...result }),
+  });
 }
 
 function printHarnessHistogram(classified) {
@@ -415,12 +337,13 @@ async function main() {
   rmSync(temporaryRoot, { recursive: true, force: true });
   mkdirSync(temporaryRoot, { recursive: true });
   try {
-    const results = await runWorkers(runnable, options.jobs, {
+    const input = {
       binary,
       responses: {},
       temporaryRoot,
       timeoutMs: options.timeoutMs,
-    });
+    };
+    const results = await runWorkers(runnable, options.jobs, (test) => runOne(test, input));
     const skipped = classified
       .filter((test) => test.status !== "RUN")
       .map((test) => ({
@@ -442,12 +365,8 @@ async function main() {
   }
 }
 
-for (const [signal, exitCode] of [["SIGINT", 130], ["SIGTERM", 143]]) {
-  process.once(signal, () => {
-    for (const worker of activeWorkers) killWorker(worker);
-    if (temporaryRoot) rmSync(temporaryRoot, { recursive: true, force: true });
-    process.exit(exitCode);
-  });
-}
+installSignalHandlers(() => {
+  if (temporaryRoot) rmSync(temporaryRoot, { recursive: true, force: true });
+});
 
 await main();

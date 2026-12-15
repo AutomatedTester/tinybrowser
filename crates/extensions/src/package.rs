@@ -74,11 +74,6 @@ impl FileMap {
         self.0.get(&path).map(Vec::as_slice)
     }
 
-    #[must_use]
-    pub fn get_normalized(&self, path: &PackagePath) -> Option<&[u8]> {
-        self.0.get(path).map(Vec::as_slice)
-    }
-
     pub fn iter(&self) -> impl Iterator<Item = (&PackagePath, &[u8])> {
         self.0.iter().map(|(path, bytes)| (path, bytes.as_slice()))
     }
@@ -217,22 +212,6 @@ impl ExtensionPackage {
     #[must_use]
     pub fn display_name(&self) -> String {
         self.localize(&self.manifest.name)
-    }
-
-    #[must_use]
-    pub fn display_short_name(&self) -> String {
-        self.manifest
-            .short_name
-            .as_ref()
-            .map_or_else(|| self.display_name(), |name| self.localize(name))
-    }
-
-    #[must_use]
-    pub fn display_description(&self) -> Option<String> {
-        self.manifest
-            .description
-            .as_ref()
-            .map(|description| self.localize(description))
     }
 }
 

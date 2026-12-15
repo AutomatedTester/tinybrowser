@@ -854,14 +854,14 @@ fn build_stage(extension: &Extension, phase: Stage) -> StageIndex {
                 rule: rule_index,
             };
             let ngrams = rule.filter.required_ngrams().to_vec();
-            let domains = if rule.request_domains.is_empty() {
-                if rule.initiator_domains.is_empty() {
+            let domains = if rule.request_domains.included_is_empty() {
+                if rule.initiator_domains.included_is_empty() {
                     DomainKey::None
                 } else {
-                    DomainKey::Initiator(rule.initiator_domains.domains())
+                    DomainKey::Initiator(rule.initiator_domains.included().domains())
                 }
             } else {
-                DomainKey::Request(rule.request_domains.domains())
+                DomainKey::Request(rule.request_domains.included().domains())
             };
             let target = if matches!(rule.filter, Filter::Regex { .. }) {
                 &mut regex

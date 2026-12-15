@@ -161,38 +161,36 @@ pub(crate) fn offscreen_canvas_id<'js>(
 
 pub(crate) fn install(ctx: &Ctx<'_>) -> Result<()> {
     let host = crate::js::bridge::object(ctx)?;
-    host.set(
-        "__tbOffscreenCanvasNew",
-        crate::js::host_fn::function(host.ctx(), 2, wrap_offscreen_canvas_new)?,
-    )?;
-    host.set(
-        "__tbOffscreenCanvasWidth",
-        crate::js::host_fn::function(host.ctx(), 1, wrap_offscreen_canvas_width)?,
-    )?;
-    host.set(
-        "__tbOffscreenCanvasHeight",
-        crate::js::host_fn::function(host.ctx(), 1, wrap_offscreen_canvas_height)?,
-    )?;
-    host.set(
-        "__tbOffscreenCanvasSetWidth",
-        crate::js::host_fn::function(host.ctx(), 2, wrap_offscreen_canvas_set_width)?,
-    )?;
-    host.set(
-        "__tbOffscreenCanvasSetHeight",
-        crate::js::host_fn::function(host.ctx(), 2, wrap_offscreen_canvas_set_height)?,
-    )?;
-    host.set(
-        "__tbOffscreenCanvasContext",
-        crate::js::host_fn::function(host.ctx(), 1, wrap_offscreen_canvas_context)?,
-    )?;
-    host.set(
-        "__tbOffscreenCanvasTransferToImageBitmap",
-        crate::js::host_fn::function(host.ctx(), 1, wrap_offscreen_transfer_to_image_bitmap)?,
-    )?;
-    host.set(
-        "__tbOffscreenCanvasDetach",
-        crate::js::host_fn::function(host.ctx(), 1, wrap_offscreen_canvas_detach)?,
-    )?;
+    crate::js::host_fn::register_host_fns!(
+        host,
+        host.ctx(),
+        [
+            ("__tbOffscreenCanvasNew", 2, wrap_offscreen_canvas_new),
+            ("__tbOffscreenCanvasWidth", 1, wrap_offscreen_canvas_width),
+            ("__tbOffscreenCanvasHeight", 1, wrap_offscreen_canvas_height),
+            (
+                "__tbOffscreenCanvasSetWidth",
+                2,
+                wrap_offscreen_canvas_set_width
+            ),
+            (
+                "__tbOffscreenCanvasSetHeight",
+                2,
+                wrap_offscreen_canvas_set_height
+            ),
+            (
+                "__tbOffscreenCanvasContext",
+                1,
+                wrap_offscreen_canvas_context
+            ),
+            (
+                "__tbOffscreenCanvasTransferToImageBitmap",
+                1,
+                wrap_offscreen_transfer_to_image_bitmap
+            ),
+            ("__tbOffscreenCanvasDetach", 1, wrap_offscreen_canvas_detach),
+        ],
+    );
     let ctor = Function::new(ctx.clone(), || {})?;
     let prototype = Object::new(ctx.clone())?;
     install_members(ctx, &prototype)?;
@@ -204,14 +202,14 @@ pub(crate) fn install(ctx: &Ctx<'_>) -> Result<()> {
     install_image_data(ctx)?;
     install_image_bitmap(ctx)?;
     let host = crate::js::bridge::object(ctx)?;
-    host.set(
-        "__tbImageBitmapPixels",
-        crate::js::host_fn::function(host.ctx(), 1, wrap_image_bitmap_pixels)?,
-    )?;
-    host.set(
-        "__tbImageBitmapFrom",
-        crate::js::host_fn::function(host.ctx(), 4, wrap_image_bitmap_from)?,
-    )?;
+    crate::js::host_fn::register_host_fns!(
+        host,
+        host.ctx(),
+        [
+            ("__tbImageBitmapPixels", 1, wrap_image_bitmap_pixels),
+            ("__tbImageBitmapFrom", 4, wrap_image_bitmap_from),
+        ],
+    );
     Ok(())
 }
 
@@ -370,15 +368,17 @@ fn install_gradient_objects(ctx: &Ctx<'_>) -> Result<()> {
     for name in ["CanvasGradient", "CanvasPattern"] {
         let prototype = Object::new(ctx.clone())?;
         if name == "CanvasGradient" {
-            prototype.set(
-                "addColorStop",
-                crate::js::host_fn::function(prototype.ctx(), 2, wrap_add_color_stop)?,
-            )?;
+            crate::js::host_fn::register_host_fns!(
+                prototype,
+                prototype.ctx(),
+                [("addColorStop", 2, wrap_add_color_stop)]
+            );
         } else {
-            prototype.set(
-                "setTransform",
-                crate::js::host_fn::function(prototype.ctx(), 1, wrap_set_pattern_transform)?,
-            )?;
+            crate::js::host_fn::register_host_fns!(
+                prototype,
+                prototype.ctx(),
+                [("setTransform", 1, wrap_set_pattern_transform)]
+            );
         }
         let ctor = Function::new(ctx.clone(), || {})?;
         ctor.set("prototype", prototype.clone())?;
@@ -415,22 +415,16 @@ fn install_text_metrics_objects(ctx: &Ctx<'_>) -> Result<()> {
     ] {
         metrics.prop(name, Accessor::from(getter))?;
     }
-    metrics.set(
-        "getTextClusters",
-        crate::js::host_fn::function(metrics.ctx(), 0, wrap_get_text_clusters)?,
-    )?;
-    metrics.set(
-        "getActualBoundingBox",
-        crate::js::host_fn::function(metrics.ctx(), 0, wrap_get_actual_bounding_box)?,
-    )?;
-    metrics.set(
-        "getSelectionRects",
-        crate::js::host_fn::function(metrics.ctx(), 0, wrap_get_selection_rects)?,
-    )?;
-    metrics.set(
-        "getIndexFromOffset",
-        crate::js::host_fn::function(metrics.ctx(), 1, wrap_get_index_from_offset)?,
-    )?;
+    crate::js::host_fn::register_host_fns!(
+        metrics,
+        metrics.ctx(),
+        [
+            ("getTextClusters", 0, wrap_get_text_clusters),
+            ("getActualBoundingBox", 0, wrap_get_actual_bounding_box),
+            ("getSelectionRects", 0, wrap_get_selection_rects),
+            ("getIndexFromOffset", 1, wrap_get_index_from_offset),
+        ],
+    );
 
     let cluster = Object::new(ctx.clone())?;
     cluster.prop("begin", Accessor::from(cluster_begin))?;
@@ -1265,13 +1259,7 @@ fn arc(
     {
         return Ok(());
     }
-    if *radius < 0.0 {
-        return Err(crate::js::bindings::throw_dom(
-            this.0.ctx(),
-            "IndexSizeError",
-            "radius is negative",
-        ));
-    }
+    check_canvas_radius(this.0.ctx(), *radius)?;
     with_canvas(this.0.ctx(), &this.0, |canvas| {
         canvas.arc(
             f32_of(*x),
@@ -1282,6 +1270,17 @@ fn arc(
             counterclockwise,
         );
     })
+}
+
+fn check_canvas_radius(ctx: &Ctx<'_>, radius: f64) -> Result<()> {
+    if radius < 0.0 {
+        return Err(crate::js::bindings::throw_dom(
+            ctx,
+            "IndexSizeError",
+            "radius is negative",
+        ));
+    }
+    Ok(())
 }
 
 fn arc_to(
@@ -1300,13 +1299,7 @@ fn arc_to(
     {
         return Ok(());
     }
-    if *radius < 0.0 {
-        return Err(crate::js::bindings::throw_dom(
-            this.0.ctx(),
-            "IndexSizeError",
-            "radius is negative",
-        ));
-    }
+    check_canvas_radius(this.0.ctx(), *radius)?;
     with_canvas(this.0.ctx(), &this.0, |canvas| {
         canvas.arc_to(
             f32_of(*x1),
@@ -1548,12 +1541,12 @@ fn clip<'js>(
     with_canvas(ctx, &this.0, |canvas| canvas.clip(false))
 }
 
-fn is_point_in_path<'js>(
-    this: This<Object<'js>>,
-    args: rquickjs::function::Rest<Value<'js>>,
-) -> Result<bool> {
-    let ctx = this.0.ctx();
-    let (path, offset) = match args.0.first() {
+fn point_in_path_operands<'js>(
+    ctx: &Ctx<'js>,
+    args: &[Value<'js>],
+    name: &str,
+) -> Result<(Option<Class<'js, JsPath2D>>, usize, f32, f32)> {
+    let (path, offset) = match args.first() {
         Some(value) => match Class::<JsPath2D>::from_value(value) {
             Ok(path) => (Some(path), 1),
             Err(_) => (None, 0),
@@ -1561,15 +1554,22 @@ fn is_point_in_path<'js>(
         None => (None, 0),
     };
     let x = args
-        .0
         .get(offset)
-        .ok_or_else(|| Exception::throw_type(ctx, "isPointInPath needs x"))?;
+        .ok_or_else(|| Exception::throw_type(ctx, &format!("{name} needs x")))?;
     let y = args
-        .0
         .get(offset + 1)
-        .ok_or_else(|| Exception::throw_type(ctx, "isPointInPath needs y"))?;
+        .ok_or_else(|| Exception::throw_type(ctx, &format!("{name} needs y")))?;
     let x = f32_of(*Coerced::<f64>::from_js(ctx, x.clone())?);
     let y = f32_of(*Coerced::<f64>::from_js(ctx, y.clone())?);
+    Ok((path, offset, x, y))
+}
+
+fn is_point_in_path<'js>(
+    this: This<Object<'js>>,
+    args: rquickjs::function::Rest<Value<'js>>,
+) -> Result<bool> {
+    let ctx = this.0.ctx();
+    let (path, offset, x, y) = point_in_path_operands(ctx, &args.0, "isPointInPath")?;
     let even_odd = fill_rule(ctx, args.0.get(offset + 2).cloned())?;
     let Some(path) = path else {
         return with_canvas(ctx, &this.0, |canvas| {
@@ -1587,23 +1587,7 @@ fn is_point_in_stroke<'js>(
     args: rquickjs::function::Rest<Value<'js>>,
 ) -> Result<bool> {
     let ctx = this.0.ctx();
-    let (path, offset) = match args.0.first() {
-        Some(value) => match Class::<JsPath2D>::from_value(value) {
-            Ok(path) => (Some(path), 1),
-            Err(_) => (None, 0),
-        },
-        None => (None, 0),
-    };
-    let x = args
-        .0
-        .get(offset)
-        .ok_or_else(|| Exception::throw_type(ctx, "isPointInStroke needs x"))?;
-    let y = args
-        .0
-        .get(offset + 1)
-        .ok_or_else(|| Exception::throw_type(ctx, "isPointInStroke needs y"))?;
-    let x = f32_of(*Coerced::<f64>::from_js(ctx, x.clone())?);
-    let y = f32_of(*Coerced::<f64>::from_js(ctx, y.clone())?);
+    let (path, _, x, y) = point_in_path_operands(ctx, &args.0, "isPointInStroke")?;
     let Some(path) = path else {
         return with_canvas(ctx, &this.0, |canvas| canvas.is_point_in_stroke(x, y));
     };
@@ -2441,14 +2425,22 @@ fn install_image_bitmap(ctx: &Ctx<'_>) -> Result<()> {
     ctor.set("prototype", prototype)?;
     ctx.globals().set("ImageBitmap", ctor)?;
     let host = crate::js::bridge::object(ctx)?;
-    host.set(
-        "createImageBitmapDecode",
-        crate::js::host_fn::function(host.ctx(), 1, wrap_create_image_bitmap_decode)?,
-    )?;
-    host.set(
-        "createImageBitmapFromSource",
-        crate::js::host_fn::function(host.ctx(), 1, wrap_create_image_bitmap_from_source)?,
-    )?;
+    crate::js::host_fn::register_host_fns!(
+        host,
+        host.ctx(),
+        [
+            (
+                "createImageBitmapDecode",
+                1,
+                wrap_create_image_bitmap_decode
+            ),
+            (
+                "createImageBitmapFromSource",
+                1,
+                wrap_create_image_bitmap_from_source
+            ),
+        ],
+    );
     Ok(())
 }
 
@@ -4441,42 +4433,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn vector_raster_size_upscales_to_the_destination_scale() {
-        let size = vector_raster_size(
-            10,
-            10,
-            Rect::new(0.0, 0.0, 10.0, 10.0),
-            Rect::new(0.0, 0.0, 100.0, 100.0),
-            2.0,
-            2.0,
-        );
-        assert_eq!(size, Some((200, 200)));
-    }
-
-    #[test]
-    fn vector_raster_size_keeps_the_intrinsic_size_for_a_downscale() {
-        let size = vector_raster_size(
-            100,
-            100,
-            Rect::new(0.0, 0.0, 100.0, 100.0),
-            Rect::new(0.0, 0.0, 10.0, 10.0),
-            1.0,
-            1.0,
-        );
-        assert_eq!(size, Some((100, 100)));
-    }
-
-    #[test]
-    fn vector_raster_size_scales_a_source_subrect_back_to_the_whole_image() {
-        let size = vector_raster_size(
-            100,
-            100,
-            Rect::new(0.0, 0.0, 50.0, 50.0),
-            Rect::new(0.0, 0.0, 100.0, 100.0),
-            2.0,
-            2.0,
-        );
-        assert_eq!(size, Some((400, 400)));
+    fn vector_raster_size_follows_the_destination_scale_and_subrect() {
+        let cases = [
+            (
+                10,
+                10,
+                Rect::new(0.0, 0.0, 10.0, 10.0),
+                Rect::new(0.0, 0.0, 100.0, 100.0),
+                2.0,
+                2.0,
+                Some((200, 200)),
+            ),
+            (
+                100,
+                100,
+                Rect::new(0.0, 0.0, 100.0, 100.0),
+                Rect::new(0.0, 0.0, 10.0, 10.0),
+                1.0,
+                1.0,
+                Some((100, 100)),
+            ),
+            (
+                100,
+                100,
+                Rect::new(0.0, 0.0, 50.0, 50.0),
+                Rect::new(0.0, 0.0, 100.0, 100.0),
+                2.0,
+                2.0,
+                Some((400, 400)),
+            ),
+        ];
+        for (width, height, src, dst, scale_x, scale_y, expected) in cases {
+            assert_eq!(
+                vector_raster_size(width, height, src, dst, scale_x, scale_y),
+                expected
+            );
+        }
     }
 
     #[test]
@@ -4499,29 +4491,17 @@ mod tests {
 
     #[test]
     fn svg_raster_cache_reuses_a_raster_for_the_same_tree_and_size() {
-        let svg = test_svg("<rect width=\"4\" height=\"4\"/>", 4, 4);
+        let first = test_svg("<rect width=\"4\" height=\"4\"/>", 4, 4);
+        let second = test_svg("<circle cx=\"2\" cy=\"2\" r=\"2\"/>", 4, 4);
         let mut cache = SvgRasterCache::default();
         let pixels: Arc<[u8]> = Arc::from(vec![7u8; 4 * 4 * 4].into_boxed_slice());
-        cache.insert(&svg, 4, 4, pixels.clone());
-        let hit = cache.get(&svg, 4, 4).expect("cached raster");
+        cache.insert(&first, 4, 4, pixels.clone());
+        let hit = cache.get(&first, 4, 4).expect("cached raster");
         assert!(
             Arc::ptr_eq(&pixels, &hit),
             "a repeated draw must reuse the cached raster, not copy or redraw it"
         );
-        assert!(cache.get(&svg, 5, 5).is_none(), "a new size must miss");
-    }
-
-    #[test]
-    fn svg_raster_cache_keys_on_the_parsed_tree() {
-        let first = test_svg("<rect width=\"4\" height=\"4\"/>", 4, 4);
-        let second = test_svg("<circle cx=\"2\" cy=\"2\" r=\"2\"/>", 4, 4);
-        let mut cache = SvgRasterCache::default();
-        cache.insert(
-            &first,
-            4,
-            4,
-            Arc::from(vec![0u8; 4 * 4 * 4].into_boxed_slice()),
-        );
+        assert!(cache.get(&first, 5, 5).is_none(), "a new size must miss");
         assert!(
             cache.get(&second, 4, 4).is_none(),
             "a different SVG at the same size must not reuse the raster"

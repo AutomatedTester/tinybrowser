@@ -6,8 +6,8 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::task::{Context, Poll, Waker};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -22,30 +22,11 @@ use crate::bindings::tinybrowser::browser::host;
 use crate::bindings::tinybrowser::browser::types::{
     ExtensionFiles, FileReadError as WireFileReadError,
 };
+use crate::exchange::{Exchange, lock};
 use crate::input::MAX_UPLOAD_BYTES;
 
 type FilesAnswer = Result<Vec<(String, Vec<u8>)>, WireFileReadError>;
 type ExtensionAnswer = Result<ExtensionFiles, WireFileReadError>;
-
-struct Slot<T> {
-    answer: Option<T>,
-    waker: Option<Waker>,
-}
-
-struct Exchange<T> {
-    slot: Mutex<Slot<T>>,
-}
-
-impl<T> Exchange<T> {
-    fn new() -> Self {
-        Self {
-            slot: Mutex::new(Slot {
-                answer: None,
-                waker: None,
-            }),
-        }
-    }
-}
 
 #[derive(Clone)]
 pub(crate) struct HostFiles {
@@ -73,14 +54,16 @@ impl HostFiles {
         let Some(exchange) = lock(&self.inner.files).remove(&id) else {
             return false;
         };
-        settle(&exchange, answer)
+        exchange.complete(answer);
+        true
     }
 
     pub(crate) fn complete_extension(&self, id: u64, answer: ExtensionAnswer) -> bool {
         let Some(exchange) = lock(&self.inner.extensions).remove(&id) else {
             return false;
         };
-        settle(&exchange, answer)
+        exchange.complete(answer);
+        true
     }
 
     async fn read(self, paths: Vec<String>) -> Result<Vec<(String, Vec<u8>)>, FileReadError> {
@@ -274,14 +257,12 @@ impl<T> Future for SlotFuture<'_, T> {
     type Output = T;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> {
-        let mut slot = lock(&self.exchange.slot);
-        if let Some(answer) = slot.answer.take() {
-            drop(slot);
-            self.done = true;
-            Poll::Ready(answer)
-        } else {
-            slot.waker = Some(cx.waker().clone());
-            Poll::Pending
+        match self.exchange.poll(cx) {
+            Poll::Ready(answer) => {
+                self.done = true;
+                Poll::Ready(answer)
+            }
+            Poll::Pending => Poll::Pending,
         }
     }
 }
@@ -294,40 +275,12 @@ impl<T> Drop for SlotFuture<'_, T> {
     }
 }
 
-fn settle<T>(exchange: &Exchange<T>, answer: T) -> bool {
-    let waker = {
-        let mut slot = lock(&exchange.slot);
-        slot.answer = Some(answer);
-        slot.waker.take()
-    };
-    if let Some(waker) = waker {
-        waker.wake();
-    }
-    true
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::task::Wake;
+    use std::task::Waker;
 
     use super::*;
-
-    struct FlagWaker(AtomicBool);
-
-    impl Wake for FlagWaker {
-        fn wake(self: Arc<Self>) {
-            self.0.store(true, Ordering::SeqCst);
-        }
-
-        fn wake_by_ref(self: &Arc<Self>) {
-            self.0.store(true, Ordering::SeqCst);
-        }
-    }
+    use crate::exchange::FlagWaker;
 
     #[test]
     fn a_completion_wakes_the_registered_waker_and_settles_once() {
@@ -335,7 +288,7 @@ mod tests {
         let exchange = Arc::new(Exchange::new());
         lock(&files.inner.files).insert(7, Arc::clone(&exchange));
 
-        let flag = Arc::new(FlagWaker(AtomicBool::new(false)));
+        let flag = Arc::new(FlagWaker::new());
         let waker = Waker::from(Arc::clone(&flag));
         let mut context = Context::from_waker(&waker);
         let mut slot = SlotFuture {
@@ -345,11 +298,11 @@ mod tests {
             done: false,
         };
         assert!(Pin::new(&mut slot).poll(&mut context).is_pending());
-        assert!(!flag.0.load(Ordering::SeqCst));
+        assert!(!flag.is_set());
 
         let answer = vec![("note.txt".to_owned(), vec![104, 105])];
         assert!(files.complete_files(7, Ok(answer.clone())));
-        assert!(flag.0.load(Ordering::SeqCst));
+        assert!(flag.is_set());
         assert!(matches!(
             Pin::new(&mut slot).poll(&mut context),
             Poll::Ready(Ok(entries)) if entries == answer

@@ -7,8 +7,7 @@
       parsers.set(this, new Native());
     }
     parseFromString(source, type) {
-      const parser = parsers.get(this);
-      if (parser === undefined) throw new TypeError('Illegal invocation');
+      const parser = __tbBrand(this, parsers);
       return parser.parseFromString(source, type);
     }
   }

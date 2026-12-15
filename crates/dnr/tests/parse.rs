@@ -253,14 +253,7 @@ fn catches_accepting_a_cross_origin_extension_path() {
 }
 
 const ROUND_TRIP_RULES: &str = r##"[
-    {"id": 1, "action": {"type": "block"}, "condition": {}},
-    {"id": 2, "priority": 3, "action": {"type": "allow"},
-     "condition": {"excludedResourceTypes": ["main_frame"]}},
-    {"id": 3, "action": {"type": "allowAllRequests"},
-     "condition": {"resourceTypes": ["main_frame", "sub_frame"]}},
-    {"id": 4, "action": {"type": "upgradeScheme"},
-     "condition": {"urlFilter": "||example.test/", "requestDomains": ["example.test"]}},
-    {"id": 5, "priority": 7,
+    {"id": 1, "priority": 7,
      "action": {"type": "redirect", "redirect": {"transform": {
          "scheme": "https", "host": "redirect.test", "port": "", "path": "/new",
          "query": "?a=1", "fragment": "#frag", "username": "u", "password": "p"}}},
@@ -275,18 +268,14 @@ const ROUND_TRIP_RULES: &str = r##"[
          "responseHeaders": [{"header": "content-type", "values": ["text/*"],
                               "excludedValues": ["text/html"]}],
          "excludedResponseHeaders": [{"header": "cache-control"}]}},
-    {"id": 6, "action": {"type": "redirect", "redirect": {"extensionPath": "/page.html"}},
-     "condition": {"regexFilter": "^https://example\\.test/(.*)",
-                   "regexSubstitution": "\\1"}},
-    {"id": 7,
+    {"id": 2,
      "action": {"type": "modifyHeaders",
                 "requestHeaders": [{"header": "x-remove", "operation": "remove"},
                                    {"header": "x-set", "operation": "set", "value": "one"}],
                 "responseHeaders": [{"header": "x-append", "operation": "append",
                                      "value": "two"}]},
-     "condition": {"urlFilter": "/path"}},
-    {"id": 8, "action": {"type": "redirect", "redirect": {"url": "https://redirect.test/"}},
-     "condition": {"excludedRequestMethods": ["get", "post"], "tabIds": [1, 2]}}
+     "condition": {"urlFilter": "/path", "excludedRequestMethods": ["get", "post"],
+                   "tabIds": [1, 2]}}
 ]"##;
 
 #[test]

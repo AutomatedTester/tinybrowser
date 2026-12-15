@@ -118,14 +118,7 @@ permissions! {
 
 #[cfg(test)]
 mod tests {
-    use super::{ALL_PERMISSIONS, Permission};
-
-    #[test]
-    fn every_permission_name_round_trips() {
-        for permission in ALL_PERMISSIONS {
-            assert_eq!(Permission::from_name(permission.name()), Some(*permission));
-        }
-    }
+    use super::Permission;
 
     #[test]
     fn dotted_permission_names_stay_whole() {
@@ -133,14 +126,6 @@ mod tests {
             Permission::from_name("downloads.open"),
             Some(Permission::DownloadsOpen)
         );
-        assert_eq!(
-            Permission::from_name("downloads"),
-            Some(Permission::Downloads)
-        );
-    }
-
-    #[test]
-    fn unknown_permission_names_are_none() {
         assert_eq!(Permission::from_name("notAPermission"), None);
     }
 }

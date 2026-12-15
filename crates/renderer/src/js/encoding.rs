@@ -8,50 +8,23 @@ use rquickjs::{Ctx, Exception, Object, Result, TypedArray, Value};
 
 pub(super) fn install(ctx: &Ctx<'_>) -> Result<()> {
     let host = super::bridge::object(ctx)?;
-    host.set(
-        "__tbUtf8Encode",
-        crate::js::host_fn::function(host.ctx(), 1, wrap_utf8_encode)?,
-    )?;
-    host.set(
-        "__tbEncodeInto",
-        crate::js::host_fn::function(host.ctx(), 2, wrap_encode_into)?,
-    )?;
-    host.set(
-        "__tbDecode",
-        crate::js::host_fn::function(host.ctx(), 4, wrap_decode)?,
-    )?;
-    host.set(
-        "__tbDecodeXmlResponse",
-        crate::js::host_fn::function(host.ctx(), 2, wrap_decode_xml_response)?,
-    )?;
-    host.set(
-        "__tbDecoderInit",
-        crate::js::host_fn::function(host.ctx(), 2, wrap_decoder_init)?,
-    )?;
-    host.set(
-        "__tbDecoderDecode",
-        crate::js::host_fn::function(host.ctx(), 4, wrap_decoder_decode)?,
-    )?;
-    host.set(
-        "__tbDecoderFree",
-        crate::js::host_fn::function(host.ctx(), 1, wrap_decoder_free)?,
-    )?;
-    host.set(
-        "__tbAtob",
-        crate::js::host_fn::function(host.ctx(), 1, wrap_atob)?,
-    )?;
-    host.set(
-        "__tbBtoa",
-        crate::js::host_fn::function(host.ctx(), 1, wrap_btoa)?,
-    )?;
-    host.set(
-        "__tbBase64Encode",
-        crate::js::host_fn::function(host.ctx(), 1, wrap_base64_encode)?,
-    )?;
-    host.set(
-        "__tbEncodingName",
-        crate::js::host_fn::function(host.ctx(), 1, wrap_encoding_name)?,
-    )?;
+    crate::js::host_fn::register_host_fns!(
+        host,
+        host.ctx(),
+        [
+            ("__tbUtf8Encode", 1, wrap_utf8_encode),
+            ("__tbEncodeInto", 2, wrap_encode_into),
+            ("__tbDecode", 4, wrap_decode),
+            ("__tbDecodeXmlResponse", 2, wrap_decode_xml_response),
+            ("__tbDecoderInit", 2, wrap_decoder_init),
+            ("__tbDecoderDecode", 4, wrap_decoder_decode),
+            ("__tbDecoderFree", 1, wrap_decoder_free),
+            ("__tbAtob", 1, wrap_atob),
+            ("__tbBtoa", 1, wrap_btoa),
+            ("__tbBase64Encode", 1, wrap_base64_encode),
+            ("__tbEncodingName", 1, wrap_encoding_name),
+        ],
+    );
     Ok(())
 }
 

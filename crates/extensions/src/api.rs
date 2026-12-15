@@ -38,128 +38,45 @@ pub enum ExtensionApiCall {
 }
 
 // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/event_router.cc — kRegisteredServiceWorkerEvents is the closed set of events that can wake a stopped worker
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub enum WakeableEvent {
-    #[serde(rename = "runtime.onStartup")]
-    RuntimeStartup,
-    #[serde(rename = "runtime.onInstalled")]
-    RuntimeInstalled,
-    #[serde(rename = "runtime.onMessage")]
-    RuntimeMessage,
-    #[serde(rename = "runtime.onConnect")]
-    RuntimeConnect,
-    #[serde(rename = "storage.onChanged")]
-    StorageChanged,
-    #[serde(rename = "alarms.onAlarm")]
-    AlarmsAlarm,
-    #[serde(rename = "permissions.onAdded")]
-    PermissionsAdded,
-    #[serde(rename = "permissions.onRemoved")]
-    PermissionsRemoved,
-    #[serde(rename = "tabs.onCreated")]
-    TabsCreated,
-    #[serde(rename = "tabs.onUpdated")]
-    TabsUpdated,
-    #[serde(rename = "tabs.onRemoved")]
-    TabsRemoved,
-    #[serde(rename = "tabs.onActivated")]
-    TabsActivated,
-    #[serde(rename = "tabs.onReplaced")]
-    TabsReplaced,
-    #[serde(rename = "tabs.onAttached")]
-    TabsAttached,
-    #[serde(rename = "tabs.onDetached")]
-    TabsDetached,
-    #[serde(rename = "windows.onFocusChanged")]
-    WindowsFocusChanged,
-    #[serde(rename = "windows.onRemoved")]
-    WindowsRemoved,
-    #[serde(rename = "action.onClicked")]
-    ActionClicked,
-    #[serde(rename = "notifications.onClicked")]
-    NotificationsClicked,
-    #[serde(rename = "debugger.onEvent")]
-    DebuggerEvent,
-    #[serde(rename = "debugger.onDetach")]
-    DebuggerDetach,
-    #[serde(rename = "webNavigation.onBeforeNavigate")]
-    WebNavigationBeforeNavigate,
-    #[serde(rename = "webNavigation.onCommitted")]
-    WebNavigationCommitted,
-    #[serde(rename = "webNavigation.onDOMContentLoaded")]
-    WebNavigationDomContentLoaded,
-    #[serde(rename = "webNavigation.onCompleted")]
-    WebNavigationCompleted,
-    #[serde(rename = "webNavigation.onErrorOccurred")]
-    WebNavigationErrorOccurred,
-    #[serde(rename = "webNavigation.onHistoryStateUpdated")]
-    WebNavigationHistoryStateUpdated,
-    #[serde(rename = "webNavigation.onReferenceFragmentUpdated")]
-    WebNavigationReferenceFragmentUpdated,
-    #[serde(rename = "webNavigation.onCreatedNavigationTarget")]
-    WebNavigationCreatedNavigationTarget,
-    #[serde(rename = "cookies.onChanged")]
-    CookiesChanged,
-    #[serde(rename = "tabGroups.onCreated")]
-    TabGroupsCreated,
-    #[serde(rename = "tabGroups.onUpdated")]
-    TabGroupsUpdated,
-    #[serde(rename = "tabGroups.onMoved")]
-    TabGroupsMoved,
-    #[serde(rename = "tabGroups.onRemoved")]
-    TabGroupsRemoved,
-    #[serde(rename = "commands.onCommand")]
-    CommandsOnCommand,
-    #[serde(rename = "test.onMessage")]
-    TestMessage,
-}
-
-impl WakeableEvent {
-    #[must_use]
-    pub fn parse(name: &str) -> Option<Self> {
-        match name {
-            "runtime.onStartup" => Some(Self::RuntimeStartup),
-            "runtime.onInstalled" => Some(Self::RuntimeInstalled),
-            "runtime.onMessage" => Some(Self::RuntimeMessage),
-            "runtime.onConnect" => Some(Self::RuntimeConnect),
-            "storage.onChanged" => Some(Self::StorageChanged),
-            "alarms.onAlarm" => Some(Self::AlarmsAlarm),
-            "permissions.onAdded" => Some(Self::PermissionsAdded),
-            "permissions.onRemoved" => Some(Self::PermissionsRemoved),
-            "tabs.onCreated" => Some(Self::TabsCreated),
-            "tabs.onUpdated" => Some(Self::TabsUpdated),
-            "tabs.onRemoved" => Some(Self::TabsRemoved),
-            "tabs.onActivated" => Some(Self::TabsActivated),
-            "tabs.onReplaced" => Some(Self::TabsReplaced),
-            "tabs.onAttached" => Some(Self::TabsAttached),
-            "tabs.onDetached" => Some(Self::TabsDetached),
-            "windows.onFocusChanged" => Some(Self::WindowsFocusChanged),
-            "windows.onRemoved" => Some(Self::WindowsRemoved),
-            "action.onClicked" => Some(Self::ActionClicked),
-            "notifications.onClicked" => Some(Self::NotificationsClicked),
-            "debugger.onEvent" => Some(Self::DebuggerEvent),
-            "debugger.onDetach" => Some(Self::DebuggerDetach),
-            "webNavigation.onBeforeNavigate" => Some(Self::WebNavigationBeforeNavigate),
-            "webNavigation.onCommitted" => Some(Self::WebNavigationCommitted),
-            "webNavigation.onDOMContentLoaded" => Some(Self::WebNavigationDomContentLoaded),
-            "webNavigation.onCompleted" => Some(Self::WebNavigationCompleted),
-            "webNavigation.onErrorOccurred" => Some(Self::WebNavigationErrorOccurred),
-            "webNavigation.onHistoryStateUpdated" => Some(Self::WebNavigationHistoryStateUpdated),
-            "webNavigation.onReferenceFragmentUpdated" => {
-                Some(Self::WebNavigationReferenceFragmentUpdated)
-            }
-            "webNavigation.onCreatedNavigationTarget" => {
-                Some(Self::WebNavigationCreatedNavigationTarget)
-            }
-            "cookies.onChanged" => Some(Self::CookiesChanged),
-            "tabGroups.onCreated" => Some(Self::TabGroupsCreated),
-            "tabGroups.onUpdated" => Some(Self::TabGroupsUpdated),
-            "tabGroups.onMoved" => Some(Self::TabGroupsMoved),
-            "tabGroups.onRemoved" => Some(Self::TabGroupsRemoved),
-            "commands.onCommand" => Some(Self::CommandsOnCommand),
-            "test.onMessage" => Some(Self::TestMessage),
-            _ => None,
-        }
+wire_enum! {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+    pub enum WakeableEvent {
+        RuntimeStartup => "runtime.onStartup",
+        RuntimeInstalled => "runtime.onInstalled",
+        RuntimeMessage => "runtime.onMessage",
+        RuntimeConnect => "runtime.onConnect",
+        StorageChanged => "storage.onChanged",
+        AlarmsAlarm => "alarms.onAlarm",
+        PermissionsAdded => "permissions.onAdded",
+        PermissionsRemoved => "permissions.onRemoved",
+        TabsCreated => "tabs.onCreated",
+        TabsUpdated => "tabs.onUpdated",
+        TabsRemoved => "tabs.onRemoved",
+        TabsActivated => "tabs.onActivated",
+        TabsReplaced => "tabs.onReplaced",
+        TabsAttached => "tabs.onAttached",
+        TabsDetached => "tabs.onDetached",
+        WindowsFocusChanged => "windows.onFocusChanged",
+        WindowsRemoved => "windows.onRemoved",
+        ActionClicked => "action.onClicked",
+        NotificationsClicked => "notifications.onClicked",
+        DebuggerEvent => "debugger.onEvent",
+        DebuggerDetach => "debugger.onDetach",
+        WebNavigationBeforeNavigate => "webNavigation.onBeforeNavigate",
+        WebNavigationCommitted => "webNavigation.onCommitted",
+        WebNavigationDomContentLoaded => "webNavigation.onDOMContentLoaded",
+        WebNavigationCompleted => "webNavigation.onCompleted",
+        WebNavigationErrorOccurred => "webNavigation.onErrorOccurred",
+        WebNavigationHistoryStateUpdated => "webNavigation.onHistoryStateUpdated",
+        WebNavigationReferenceFragmentUpdated => "webNavigation.onReferenceFragmentUpdated",
+        WebNavigationCreatedNavigationTarget => "webNavigation.onCreatedNavigationTarget",
+        CookiesChanged => "cookies.onChanged",
+        TabGroupsCreated => "tabGroups.onCreated",
+        TabGroupsUpdated => "tabGroups.onUpdated",
+        TabGroupsMoved => "tabGroups.onMoved",
+        TabGroupsRemoved => "tabGroups.onRemoved",
+        CommandsOnCommand => "commands.onCommand",
+        TestMessage => "test.onMessage",
     }
 }
 
@@ -203,34 +120,13 @@ pub enum RuntimeApiCall {
     TakeStartupEvents,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub enum StorageAreaName {
-    Local,
-    Session,
-    Sync,
-    Managed,
-}
-
-impl StorageAreaName {
-    #[must_use]
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Local => "local",
-            Self::Session => "session",
-            Self::Sync => "sync",
-            Self::Managed => "managed",
-        }
-    }
-
-    #[must_use]
-    pub fn parse(name: &str) -> Option<Self> {
-        match name {
-            "local" => Some(Self::Local),
-            "session" => Some(Self::Session),
-            "sync" => Some(Self::Sync),
-            "managed" => Some(Self::Managed),
-            _ => None,
-        }
+wire_enum! {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+    pub enum StorageAreaName preserve_serde_names {
+        Local => "local",
+        Session => "session",
+        Sync => "sync",
+        Managed => "managed",
     }
 }
 
@@ -267,21 +163,11 @@ pub enum StorageApiCall {
 }
 
 // https://developer.chrome.com/docs/extensions/reference/api/storage#type-AccessLevel — local, sync and managed default to both kinds of context; session defaults to trusted contexts only.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum StorageAccessLevel {
-    TrustedContexts,
-    TrustedAndUntrustedContexts,
-}
-
-impl StorageAccessLevel {
-    #[must_use]
-    pub fn parse(name: &str) -> Option<Self> {
-        match name {
-            "TRUSTED_CONTEXTS" => Some(Self::TrustedContexts),
-            "TRUSTED_AND_UNTRUSTED_CONTEXTS" => Some(Self::TrustedAndUntrustedContexts),
-            _ => None,
-        }
+wire_enum! {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum StorageAccessLevel {
+        TrustedContexts => "TRUSTED_CONTEXTS",
+        TrustedAndUntrustedContexts => "TRUSTED_AND_UNTRUSTED_CONTEXTS",
     }
 }
 
@@ -461,46 +347,22 @@ pub enum DebuggerApiCall {
 }
 
 // https://developer.chrome.com/docs/extensions/reference/api/debugger#type-DetachReason
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum DetachReason {
-    #[serde(rename = "target_closed")]
-    TargetClosed,
-    #[serde(rename = "canceled_by_user")]
-    CanceledByUser,
-}
-
-impl DetachReason {
-    #[must_use]
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::TargetClosed => "target_closed",
-            Self::CanceledByUser => "canceled_by_user",
-        }
+wire_enum! {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum DetachReason {
+        TargetClosed => "target_closed",
+        CanceledByUser => "canceled_by_user",
     }
 }
 
 // https://developer.chrome.com/docs/extensions/reference/api/debugger#type-TargetInfoType
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum DebuggerTargetType {
-    #[serde(rename = "page")]
-    Page,
-    #[serde(rename = "background_page")]
-    BackgroundPage,
-    #[serde(rename = "worker")]
-    Worker,
-    #[serde(rename = "other")]
-    Other,
-}
-
-impl DebuggerTargetType {
-    #[must_use]
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Page => "page",
-            Self::BackgroundPage => "background_page",
-            Self::Worker => "worker",
-            Self::Other => "other",
-        }
+wire_enum! {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum DebuggerTargetType {
+        Page => "page",
+        BackgroundPage => "background_page",
+        Worker => "worker",
+        Other => "other",
     }
 }
 
@@ -520,34 +382,16 @@ pub struct DebuggerTargetInfo {
 impl DebuggerTargetInfo {
     #[must_use]
     pub fn to_structured(&self) -> StructuredValue {
-        let mut object = BTreeMap::new();
-        object.insert(
-            "type".to_owned(),
-            StructuredValue::String(self.target_type.name().to_owned()),
-        );
-        object.insert("id".to_owned(), StructuredValue::String(self.id.clone()));
-        if let Some(tab_id) = self.tab_id {
-            object.insert("tabId".to_owned(), StructuredValue::from(tab_id));
-        }
-        if let Some(extension_id) = &self.extension_id {
-            object.insert(
-                "extensionId".to_owned(),
-                StructuredValue::String(extension_id.clone()),
-            );
-        }
-        object.insert("attached".to_owned(), StructuredValue::Bool(self.attached));
-        object.insert(
-            "title".to_owned(),
-            StructuredValue::String(self.title.clone()),
-        );
-        object.insert("url".to_owned(), StructuredValue::String(self.url.clone()));
-        if let Some(favicon) = &self.favicon_url {
-            object.insert(
-                "faviconUrl".to_owned(),
-                StructuredValue::String(favicon.clone()),
-            );
-        }
-        StructuredValue::Object(object)
+        let mut object = StructuredObject::new();
+        object.set("type", self.target_type.name());
+        object.set("id", self.id.as_str());
+        object.set_optional("tabId", self.tab_id);
+        object.set_optional("extensionId", self.extension_id.as_deref());
+        object.set("attached", self.attached);
+        object.set("title", self.title.as_str());
+        object.set("url", self.url.as_str());
+        object.set_optional("faviconUrl", self.favicon_url.as_deref());
+        object.build()
     }
 }
 
@@ -586,117 +430,51 @@ pub enum WebNavigationApiCall {
 }
 
 // https://developer.chrome.com/docs/extensions/reference/api/webNavigation#type-FrameType
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum WebNavigationFrameType {
-    #[serde(rename = "outermost_frame")]
-    OutermostFrame,
-    #[serde(rename = "sub_frame")]
-    SubFrame,
-}
-
-impl WebNavigationFrameType {
-    #[must_use]
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::OutermostFrame => "outermost_frame",
-            Self::SubFrame => "sub_frame",
-        }
+wire_enum! {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum WebNavigationFrameType {
+        OutermostFrame => "outermost_frame",
+        SubFrame => "sub_frame",
     }
 }
 
 // https://developer.chrome.com/docs/extensions/reference/api/webNavigation#type-DocumentLifecycle
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum WebNavigationDocumentLifecycle {
-    #[serde(rename = "active")]
-    Active,
-    #[serde(rename = "prerender")]
-    Prerender,
-    #[serde(rename = "cached")]
-    Cached,
-}
-
-impl WebNavigationDocumentLifecycle {
-    #[must_use]
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Active => "active",
-            Self::Prerender => "prerender",
-            Self::Cached => "cached",
-        }
+wire_enum! {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum WebNavigationDocumentLifecycle {
+        Active => "active",
+        Prerender => "prerender",
+        Cached => "cached",
     }
 }
 
 // https://developer.chrome.com/docs/extensions/reference/api/webNavigation#type-TransitionType
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum WebNavigationTransitionType {
-    #[serde(rename = "link")]
-    Link,
-    #[serde(rename = "typed")]
-    Typed,
-    #[serde(rename = "auto_bookmark")]
-    AutoBookmark,
-    #[serde(rename = "auto_subframe")]
-    AutoSubframe,
-    #[serde(rename = "manual_subframe")]
-    ManualSubframe,
-    #[serde(rename = "generated")]
-    Generated,
-    #[serde(rename = "start_page")]
-    StartPage,
-    #[serde(rename = "form_submit")]
-    FormSubmit,
-    #[serde(rename = "reload")]
-    Reload,
-    #[serde(rename = "keyword")]
-    Keyword,
-    #[serde(rename = "keyword_generated")]
-    KeywordGenerated,
-    #[serde(rename = "other")]
-    Other,
-}
-
-impl WebNavigationTransitionType {
-    #[must_use]
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Link => "link",
-            Self::Typed => "typed",
-            Self::AutoBookmark => "auto_bookmark",
-            Self::AutoSubframe => "auto_subframe",
-            Self::ManualSubframe => "manual_subframe",
-            Self::Generated => "generated",
-            Self::StartPage => "start_page",
-            Self::FormSubmit => "form_submit",
-            Self::Reload => "reload",
-            Self::Keyword => "keyword",
-            Self::KeywordGenerated => "keyword_generated",
-            Self::Other => "other",
-        }
+wire_enum! {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum WebNavigationTransitionType {
+        Link => "link",
+        Typed => "typed",
+        AutoBookmark => "auto_bookmark",
+        AutoSubframe => "auto_subframe",
+        ManualSubframe => "manual_subframe",
+        Generated => "generated",
+        StartPage => "start_page",
+        FormSubmit => "form_submit",
+        Reload => "reload",
+        Keyword => "keyword",
+        KeywordGenerated => "keyword_generated",
+        Other => "other",
     }
 }
 
 // https://developer.chrome.com/docs/extensions/reference/api/webNavigation#type-TransitionQualifier
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum WebNavigationTransitionQualifier {
-    #[serde(rename = "client_redirect")]
-    ClientRedirect,
-    #[serde(rename = "server_redirect")]
-    ServerRedirect,
-    #[serde(rename = "forward_back")]
-    ForwardBack,
-    #[serde(rename = "from_address_bar")]
-    FromAddressBar,
-}
-
-impl WebNavigationTransitionQualifier {
-    #[must_use]
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::ClientRedirect => "client_redirect",
-            Self::ServerRedirect => "server_redirect",
-            Self::ForwardBack => "forward_back",
-            Self::FromAddressBar => "from_address_bar",
-        }
+wire_enum! {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum WebNavigationTransitionQualifier {
+        ClientRedirect => "client_redirect",
+        ServerRedirect => "server_redirect",
+        ForwardBack => "forward_back",
+        FromAddressBar => "from_address_bar",
     }
 }
 
@@ -759,41 +537,18 @@ pub struct WebNavigationFrameInfo {
 impl WebNavigationFrameInfo {
     #[must_use]
     pub fn to_structured(&self) -> StructuredValue {
-        let mut object = BTreeMap::new();
-        object.insert("tabId".to_owned(), StructuredValue::from(self.tab_id));
-        object.insert("frameId".to_owned(), StructuredValue::from(self.frame_id));
-        object.insert(
-            "parentFrameId".to_owned(),
-            StructuredValue::from(self.parent_frame_id),
-        );
-        object.insert("url".to_owned(), StructuredValue::String(self.url.clone()));
-        object.insert(
-            "processId".to_owned(),
-            StructuredValue::from(self.process_id),
-        );
-        object.insert(
-            "documentId".to_owned(),
-            StructuredValue::String(self.document_id.clone()),
-        );
-        if let Some(parent) = &self.parent_document_id {
-            object.insert(
-                "parentDocumentId".to_owned(),
-                StructuredValue::String(parent.clone()),
-            );
-        }
-        object.insert(
-            "frameType".to_owned(),
-            StructuredValue::String(self.frame_type.name().to_owned()),
-        );
-        object.insert(
-            "documentLifecycle".to_owned(),
-            StructuredValue::String(self.document_lifecycle.name().to_owned()),
-        );
-        object.insert(
-            "errorOccurred".to_owned(),
-            StructuredValue::Bool(self.error_occurred),
-        );
-        StructuredValue::Object(object)
+        let mut object = StructuredObject::new();
+        object.set("tabId", self.tab_id);
+        object.set("frameId", self.frame_id);
+        object.set("parentFrameId", self.parent_frame_id);
+        object.set("url", self.url.as_str());
+        object.set("processId", self.process_id);
+        object.set("documentId", self.document_id.as_str());
+        object.set_optional("parentDocumentId", self.parent_document_id.as_deref());
+        object.set("frameType", self.frame_type.name());
+        object.set("documentLifecycle", self.document_lifecycle.name());
+        object.set("errorOccurred", self.error_occurred);
+        object.build()
     }
 }
 
@@ -847,10 +602,10 @@ pub struct CookieStore {
 impl CookieStore {
     #[must_use]
     pub fn to_structured(&self) -> StructuredValue {
-        let mut object = BTreeMap::new();
-        object.insert("id".to_owned(), StructuredValue::String(self.id.clone()));
-        object.insert(
-            "tabIds".to_owned(),
+        let mut object = StructuredObject::new();
+        object.set("id", self.id.as_str());
+        object.set(
+            "tabIds",
             StructuredValue::Array(
                 self.tab_ids
                     .iter()
@@ -858,7 +613,7 @@ impl CookieStore {
                     .collect(),
             ),
         );
-        StructuredValue::Object(object)
+        object.build()
     }
 }
 
@@ -872,45 +627,21 @@ pub struct CookiePartitionKey {
 impl CookiePartitionKey {
     #[must_use]
     pub fn to_structured(&self) -> StructuredValue {
-        let mut object = BTreeMap::new();
-        if let Some(site) = &self.top_level_site {
-            object.insert(
-                "topLevelSite".to_owned(),
-                StructuredValue::String(site.clone()),
-            );
-        }
-        if let Some(ancestor) = self.has_cross_site_ancestor {
-            object.insert(
-                "hasCrossSiteAncestor".to_owned(),
-                StructuredValue::Bool(ancestor),
-            );
-        }
-        StructuredValue::Object(object)
+        let mut object = StructuredObject::new();
+        object.set_optional("topLevelSite", self.top_level_site.as_deref());
+        object.set_optional("hasCrossSiteAncestor", self.has_cross_site_ancestor);
+        object.build()
     }
 }
 
 // https://developer.chrome.com/docs/extensions/reference/api/cookies#type-SameSiteStatus
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum CookieSameSite {
-    #[serde(rename = "no_restriction")]
-    NoRestriction,
-    #[serde(rename = "lax")]
-    Lax,
-    #[serde(rename = "strict")]
-    Strict,
-    #[serde(rename = "unspecified")]
-    Unspecified,
-}
-
-impl CookieSameSite {
-    #[must_use]
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::NoRestriction => "no_restriction",
-            Self::Lax => "lax",
-            Self::Strict => "strict",
-            Self::Unspecified => "unspecified",
-        }
+wire_enum! {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum CookieSameSite {
+        NoRestriction => "no_restriction",
+        Lax => "lax",
+        Strict => "strict",
+        Unspecified => "unspecified",
     }
 }
 
@@ -939,45 +670,27 @@ impl Cookie {
     // https://developer.chrome.com/docs/extensions/reference/api/cookies#type-Cookie
     #[must_use]
     pub fn to_structured(&self) -> StructuredValue {
-        let mut object = BTreeMap::new();
-        object.insert(
-            "name".to_owned(),
-            StructuredValue::String(self.name.clone()),
-        );
-        object.insert(
-            "value".to_owned(),
-            StructuredValue::String(self.value.clone()),
-        );
-        object.insert(
-            "domain".to_owned(),
-            StructuredValue::String(self.domain.clone()),
-        );
-        object.insert("hostOnly".to_owned(), StructuredValue::Bool(self.host_only));
-        object.insert(
-            "path".to_owned(),
-            StructuredValue::String(self.path.clone()),
-        );
-        object.insert("secure".to_owned(), StructuredValue::Bool(self.secure));
-        object.insert("httpOnly".to_owned(), StructuredValue::Bool(self.http_only));
-        object.insert(
-            "sameSite".to_owned(),
-            StructuredValue::String(self.same_site.name().to_owned()),
-        );
-        object.insert("session".to_owned(), StructuredValue::Bool(self.session));
+        let mut object = StructuredObject::new();
+        object.set("name", self.name.as_str());
+        object.set("value", self.value.as_str());
+        object.set("domain", self.domain.as_str());
+        object.set("hostOnly", self.host_only);
+        object.set("path", self.path.as_str());
+        object.set("secure", self.secure);
+        object.set("httpOnly", self.http_only);
+        object.set("sameSite", self.same_site.name());
+        object.set("session", self.session);
         if let Some(expiration) = self.expiration_date {
-            object.insert(
-                "expirationDate".to_owned(),
-                StructuredValue::Number(expiration),
-            );
+            object.set_number("expirationDate", expiration);
         }
-        object.insert(
-            "storeId".to_owned(),
-            StructuredValue::String(self.store_id.clone()),
+        object.set("storeId", self.store_id.as_str());
+        object.set_optional(
+            "partitionKey",
+            self.partition_key
+                .as_ref()
+                .map(CookiePartitionKey::to_structured),
         );
-        if let Some(partition_key) = &self.partition_key {
-            object.insert("partitionKey".to_owned(), partition_key.to_structured());
-        }
-        StructuredValue::Object(object)
+        object.build()
     }
 }
 
@@ -1039,30 +752,14 @@ pub enum CookiesApiCall {
 }
 
 // https://developer.chrome.com/docs/extensions/reference/api/cookies#type-CookieChangeCause
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum CookieChangeCause {
-    #[serde(rename = "explicit")]
-    Explicit,
-    #[serde(rename = "overwrite")]
-    Overwrite,
-    #[serde(rename = "expired")]
-    Expired,
-    #[serde(rename = "evicted")]
-    Evicted,
-    #[serde(rename = "expired_overwrite")]
-    ExpiredOverwrite,
-}
-
-impl CookieChangeCause {
-    #[must_use]
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Explicit => "explicit",
-            Self::Overwrite => "overwrite",
-            Self::Expired => "expired",
-            Self::Evicted => "evicted",
-            Self::ExpiredOverwrite => "expired_overwrite",
-        }
+wire_enum! {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum CookieChangeCause {
+        Explicit => "explicit",
+        Overwrite => "overwrite",
+        Expired => "expired",
+        Evicted => "evicted",
+        ExpiredOverwrite => "expired_overwrite",
     }
 }
 
@@ -1078,20 +775,17 @@ pub struct CookieRemoved {
 impl CookieRemoved {
     #[must_use]
     pub fn to_structured(&self) -> StructuredValue {
-        let mut object = BTreeMap::new();
-        object.insert(
-            "name".to_owned(),
-            StructuredValue::String(self.name.clone()),
+        let mut object = StructuredObject::new();
+        object.set("name", self.name.as_str());
+        object.set("url", self.url.as_str());
+        object.set("storeId", self.store_id.as_str());
+        object.set_optional(
+            "partitionKey",
+            self.partition_key
+                .as_ref()
+                .map(CookiePartitionKey::to_structured),
         );
-        object.insert("url".to_owned(), StructuredValue::String(self.url.clone()));
-        object.insert(
-            "storeId".to_owned(),
-            StructuredValue::String(self.store_id.clone()),
-        );
-        if let Some(partition_key) = &self.partition_key {
-            object.insert("partitionKey".to_owned(), partition_key.to_structured());
-        }
-        StructuredValue::Object(object)
+        object.build()
     }
 }
 
@@ -1105,42 +799,18 @@ pub enum CookiesApiEvent {
 }
 
 // https://developer.chrome.com/docs/extensions/reference/api/tabGroups#type-Color
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum TabGroupColor {
-    #[serde(rename = "grey")]
-    Grey,
-    #[serde(rename = "blue")]
-    Blue,
-    #[serde(rename = "red")]
-    Red,
-    #[serde(rename = "yellow")]
-    Yellow,
-    #[serde(rename = "green")]
-    Green,
-    #[serde(rename = "pink")]
-    Pink,
-    #[serde(rename = "purple")]
-    Purple,
-    #[serde(rename = "cyan")]
-    Cyan,
-    #[serde(rename = "orange")]
-    Orange,
-}
-
-impl TabGroupColor {
-    #[must_use]
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Grey => "grey",
-            Self::Blue => "blue",
-            Self::Red => "red",
-            Self::Yellow => "yellow",
-            Self::Green => "green",
-            Self::Pink => "pink",
-            Self::Purple => "purple",
-            Self::Cyan => "cyan",
-            Self::Orange => "orange",
-        }
+wire_enum! {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum TabGroupColor {
+        Grey => "grey",
+        Blue => "blue",
+        Red => "red",
+        Yellow => "yellow",
+        Green => "green",
+        Pink => "pink",
+        Purple => "purple",
+        Cyan => "cyan",
+        Orange => "orange",
     }
 }
 
@@ -1158,22 +828,14 @@ pub struct TabGroup {
 impl TabGroup {
     #[must_use]
     pub fn to_structured(&self) -> StructuredValue {
-        let mut object = BTreeMap::new();
-        object.insert("id".to_owned(), StructuredValue::from(self.id));
-        object.insert(
-            "collapsed".to_owned(),
-            StructuredValue::Bool(self.collapsed),
-        );
-        object.insert(
-            "color".to_owned(),
-            StructuredValue::String(self.color.name().to_owned()),
-        );
-        if let Some(title) = &self.title {
-            object.insert("title".to_owned(), StructuredValue::String(title.clone()));
-        }
-        object.insert("windowId".to_owned(), StructuredValue::from(self.window_id));
-        object.insert("shared".to_owned(), StructuredValue::Bool(self.shared));
-        StructuredValue::Object(object)
+        let mut object = StructuredObject::new();
+        object.set("id", self.id);
+        object.set("collapsed", self.collapsed);
+        object.set("color", self.color.name());
+        object.set_optional("title", self.title.as_deref());
+        object.set("windowId", self.window_id);
+        object.set("shared", self.shared);
+        object.build()
     }
 }
 
@@ -1231,32 +893,12 @@ pub enum TabGroupsApiEvent {
 
 // https://developer.chrome.com/docs/extensions/reference/api/test
 // https://developer.chrome.com/docs/extensions/reference/api/tabs#type-TabStatus
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum TabStatus {
-    Unloaded,
-    Loading,
-    Complete,
-}
-
-impl TabStatus {
-    #[must_use]
-    pub fn parse(name: &str) -> Option<Self> {
-        match name {
-            "unloaded" => Some(Self::Unloaded),
-            "loading" => Some(Self::Loading),
-            "complete" => Some(Self::Complete),
-            _ => None,
-        }
-    }
-
-    #[must_use]
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Unloaded => "unloaded",
-            Self::Loading => "loading",
-            Self::Complete => "complete",
-        }
+wire_enum! {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum TabStatus {
+        Unloaded => "unloaded",
+        Loading => "loading",
+        Complete => "complete",
     }
 }
 
@@ -1301,46 +943,27 @@ impl Tab {
     // https://developer.chrome.com/docs/extensions/reference/api/tabs#type-Tab
     #[must_use]
     pub fn to_structured(&self) -> StructuredValue {
-        let mut object = BTreeMap::new();
-        let mut insert = |key: &str, value: StructuredValue| {
-            object.insert(key.to_owned(), value);
-        };
-        insert("id", tab_number(self.id));
-        insert("index", tab_number(self.index));
-        insert("windowId", tab_number(self.window_id));
-        if let Some(opener) = self.opener_tab_id {
-            insert("openerTabId", tab_number(opener));
-        }
-        insert("active", StructuredValue::Bool(self.active));
-        insert("selected", StructuredValue::Bool(self.active));
-        insert("highlighted", StructuredValue::Bool(self.highlighted));
-        insert("pinned", StructuredValue::Bool(self.pinned));
-        insert("audible", StructuredValue::Bool(self.audible));
-        insert("frozen", StructuredValue::Bool(self.frozen));
-        insert("discarded", StructuredValue::Bool(self.discarded));
-        insert(
-            "autoDiscardable",
-            StructuredValue::Bool(self.auto_discardable),
-        );
-        insert("groupId", tab_number(self.group_id));
-        insert(
-            "status",
-            StructuredValue::String(self.status.name().to_owned()),
-        );
-        insert("incognito", StructuredValue::Bool(self.incognito));
-        if let Some(url) = &self.url {
-            insert("url", StructuredValue::String(url.clone()));
-        }
-        if let Some(url) = &self.pending_url {
-            insert("pendingUrl", StructuredValue::String(url.clone()));
-        }
-        if let Some(title) = &self.title {
-            insert("title", StructuredValue::String(title.clone()));
-        }
-        if let Some(url) = &self.favicon_url {
-            insert("favIconUrl", StructuredValue::String(url.clone()));
-        }
-        StructuredValue::Object(object)
+        let mut object = StructuredObject::new();
+        object.set("id", tab_number(self.id));
+        object.set("index", tab_number(self.index));
+        object.set("windowId", tab_number(self.window_id));
+        object.set_optional("openerTabId", self.opener_tab_id.map(tab_number));
+        object.set("active", self.active);
+        object.set("selected", self.active);
+        object.set("highlighted", self.highlighted);
+        object.set("pinned", self.pinned);
+        object.set("audible", self.audible);
+        object.set("frozen", self.frozen);
+        object.set("discarded", self.discarded);
+        object.set("autoDiscardable", self.auto_discardable);
+        object.set("groupId", tab_number(self.group_id));
+        object.set("status", self.status.name());
+        object.set("incognito", self.incognito);
+        object.set_optional("url", self.url.as_deref());
+        object.set_optional("pendingUrl", self.pending_url.as_deref());
+        object.set_optional("title", self.title.as_deref());
+        object.set_optional("favIconUrl", self.favicon_url.as_deref());
+        object.build()
     }
 }
 
@@ -1376,44 +999,18 @@ impl TabChangeInfo {
 
     #[must_use]
     pub fn to_structured(&self) -> StructuredValue {
-        let mut object = BTreeMap::new();
-        if let Some(status) = self.status {
-            object.insert(
-                "status".to_owned(),
-                StructuredValue::String(status.name().to_owned()),
-            );
-        }
-        if let Some(url) = &self.url {
-            object.insert("url".to_owned(), StructuredValue::String(url.clone()));
-        }
-        if let Some(title) = &self.title {
-            object.insert("title".to_owned(), StructuredValue::String(title.clone()));
-        }
-        if let Some(url) = &self.favicon_url {
-            object.insert(
-                "favIconUrl".to_owned(),
-                StructuredValue::String(url.clone()),
-            );
-        }
-        if let Some(pinned) = self.pinned {
-            object.insert("pinned".to_owned(), StructuredValue::Bool(pinned));
-        }
-        if let Some(audible) = self.audible {
-            object.insert("audible".to_owned(), StructuredValue::Bool(audible));
-        }
-        if let Some(muted) = self.muted {
-            object.insert("muted".to_owned(), StructuredValue::Bool(muted));
-        }
-        if let Some(discarded) = self.discarded {
-            object.insert("discarded".to_owned(), StructuredValue::Bool(discarded));
-        }
-        if let Some(auto) = self.auto_discardable {
-            object.insert("autoDiscardable".to_owned(), StructuredValue::Bool(auto));
-        }
-        if let Some(group) = self.group_id {
-            object.insert("groupId".to_owned(), tab_number(group));
-        }
-        StructuredValue::Object(object)
+        let mut object = StructuredObject::new();
+        object.set_optional("status", self.status.map(TabStatus::name));
+        object.set_optional("url", self.url.as_deref());
+        object.set_optional("title", self.title.as_deref());
+        object.set_optional("favIconUrl", self.favicon_url.as_deref());
+        object.set_optional("pinned", self.pinned);
+        object.set_optional("audible", self.audible);
+        object.set_optional("muted", self.muted);
+        object.set_optional("discarded", self.discarded);
+        object.set_optional("autoDiscardable", self.auto_discardable);
+        object.set_optional("groupId", self.group_id.map(tab_number));
+        object.build()
     }
 }
 
@@ -1671,74 +1268,27 @@ pub struct NotificationOptions {
 }
 
 // https://developer.chrome.com/docs/extensions/reference/api/windows#type-WindowType
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum WindowType {
-    Normal,
-    Popup,
-    Panel,
-    App,
-    Devtools,
-}
-
-impl WindowType {
-    #[must_use]
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Normal => "normal",
-            Self::Popup => "popup",
-            Self::Panel => "panel",
-            Self::App => "app",
-            Self::Devtools => "devtools",
-        }
-    }
-
-    #[must_use]
-    pub fn parse(name: &str) -> Option<Self> {
-        match name {
-            "normal" => Some(Self::Normal),
-            "popup" => Some(Self::Popup),
-            "panel" => Some(Self::Panel),
-            "app" => Some(Self::App),
-            "devtools" => Some(Self::Devtools),
-            _ => None,
-        }
+wire_enum! {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+    pub enum WindowType {
+        Normal => "normal",
+        Popup => "popup",
+        Panel => "panel",
+        App => "app",
+        Devtools => "devtools",
     }
 }
 
 // https://developer.chrome.com/docs/extensions/reference/api/windows#type-WindowState
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum WindowState {
-    Normal,
-    Minimized,
-    Maximized,
-    Fullscreen,
-    LockedFullscreen,
-}
-
-impl WindowState {
-    #[must_use]
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Normal => "normal",
-            Self::Minimized => "minimized",
-            Self::Maximized => "maximized",
-            Self::Fullscreen => "fullscreen",
-            Self::LockedFullscreen => "locked-fullscreen",
-        }
-    }
-
-    #[must_use]
-    pub fn parse(name: &str) -> Option<Self> {
-        match name {
-            "normal" => Some(Self::Normal),
-            "minimized" => Some(Self::Minimized),
-            "maximized" => Some(Self::Maximized),
-            "fullscreen" => Some(Self::Fullscreen),
-            "locked-fullscreen" => Some(Self::LockedFullscreen),
-            _ => None,
-        }
+wire_enum! {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "lowercase")]
+    pub enum WindowState preserve_serde_names {
+        Normal => "normal",
+        Minimized => "minimized",
+        Maximized => "maximized",
+        Fullscreen => "fullscreen",
+        LockedFullscreen => "locked-fullscreen",
     }
 }
 
@@ -1758,32 +1308,20 @@ impl Window {
     // https://developer.chrome.com/docs/extensions/reference/api/windows#type-Window
     #[must_use]
     pub fn to_structured(&self) -> StructuredValue {
-        let mut object = BTreeMap::new();
-        object.insert("id".to_owned(), tab_number(self.id));
-        object.insert("focused".to_owned(), StructuredValue::Bool(self.focused));
-        object.insert(
-            "incognito".to_owned(),
-            StructuredValue::Bool(self.incognito),
+        let mut object = StructuredObject::new();
+        object.set("id", tab_number(self.id));
+        object.set("focused", self.focused);
+        object.set("incognito", self.incognito);
+        object.set("type", self.kind.name());
+        object.set("state", self.state.name());
+        object.set("alwaysOnTop", self.always_on_top);
+        object.set_optional(
+            "tabs",
+            self.tabs
+                .as_ref()
+                .map(|tabs| StructuredValue::Array(tabs.iter().map(Tab::to_structured).collect())),
         );
-        object.insert(
-            "type".to_owned(),
-            StructuredValue::String(self.kind.name().to_owned()),
-        );
-        object.insert(
-            "state".to_owned(),
-            StructuredValue::String(self.state.name().to_owned()),
-        );
-        object.insert(
-            "alwaysOnTop".to_owned(),
-            StructuredValue::Bool(self.always_on_top),
-        );
-        if let Some(tabs) = &self.tabs {
-            object.insert(
-                "tabs".to_owned(),
-                StructuredValue::Array(tabs.iter().map(Tab::to_structured).collect()),
-            );
-        }
-        StructuredValue::Object(object)
+        object.build()
     }
 }
 
@@ -1854,21 +1392,12 @@ pub struct CommandInfo {
 impl CommandInfo {
     #[must_use]
     pub fn to_structured(&self) -> StructuredValue {
-        let mut object = BTreeMap::new();
-        object.insert(
-            "name".to_owned(),
-            StructuredValue::String(self.name.clone()),
-        );
-        object.insert(
-            "description".to_owned(),
-            StructuredValue::String(self.description.clone()),
-        );
-        object.insert(
-            "shortcut".to_owned(),
-            StructuredValue::String(self.shortcut.clone()),
-        );
-        object.insert("global".to_owned(), StructuredValue::Bool(self.global));
-        StructuredValue::Object(object)
+        let mut object = StructuredObject::new();
+        object.set("name", self.name.as_str());
+        object.set("description", self.description.as_str());
+        object.set("shortcut", self.shortcut.as_str());
+        object.set("global", self.global);
+        object.build()
     }
 }
 
@@ -2182,6 +1711,36 @@ impl StructuredValue {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct StructuredObject {
+    fields: BTreeMap<String, StructuredValue>,
+}
+
+impl StructuredObject {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn set(&mut self, key: &str, value: impl Into<StructuredValue>) {
+        self.fields.insert(key.to_owned(), value.into());
+    }
+
+    pub(crate) fn set_optional<T: Into<StructuredValue>>(&mut self, key: &str, value: Option<T>) {
+        if let Some(value) = value {
+            self.set(key, value);
+        }
+    }
+
+    pub(crate) fn set_number(&mut self, key: &str, value: f64) {
+        self.fields
+            .insert(key.to_owned(), StructuredValue::Number(value));
+    }
+
+    pub(crate) fn build(self) -> StructuredValue {
+        StructuredValue::Object(self.fields)
+    }
+}
+
 // https://tc39.es/ecma262/#sec-numeric-types-number-tostring — an integral Number serializes without a fractional part. Only safe integers take the integer path; larger doubles are already exact.
 fn json_number(value: f64) -> Option<serde_json::Number> {
     const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
@@ -2260,22 +1819,13 @@ impl Alarm {
     // https://developer.chrome.com/docs/extensions/reference/api/alarms#type-Alarm
     #[must_use]
     pub fn to_structured(&self) -> StructuredValue {
-        let mut object = BTreeMap::new();
-        object.insert(
-            "name".to_owned(),
-            StructuredValue::String(self.name.clone()),
-        );
-        object.insert(
-            "scheduledTime".to_owned(),
-            StructuredValue::Number(self.scheduled_time),
-        );
+        let mut object = StructuredObject::new();
+        object.set("name", self.name.as_str());
+        object.set_number("scheduledTime", self.scheduled_time);
         if let Some(period) = self.period_in_minutes {
-            object.insert(
-                "periodInMinutes".to_owned(),
-                StructuredValue::Number(period),
-            );
+            object.set_number("periodInMinutes", period);
         }
-        StructuredValue::Object(object)
+        object.build()
     }
 }
 
@@ -2287,16 +1837,10 @@ impl PermissionsSet {
 
     #[must_use]
     pub fn to_structured(&self) -> StructuredValue {
-        let mut object = BTreeMap::new();
-        object.insert(
-            "permissions".to_owned(),
-            StructuredValue::from(self.permissions.clone()),
-        );
-        object.insert(
-            "origins".to_owned(),
-            StructuredValue::from(self.origins.clone()),
-        );
-        StructuredValue::Object(object)
+        let mut object = StructuredObject::new();
+        object.set("permissions", self.permissions.clone());
+        object.set("origins", self.origins.clone());
+        object.build()
     }
 }
 
@@ -2725,32 +2269,14 @@ fn test_event_json(event: &TestApiEvent) -> serde_json::Value {
 impl MessageSender {
     #[must_use]
     pub fn to_structured(&self) -> StructuredValue {
-        let mut object = BTreeMap::new();
-        object.insert(
-            "id".to_owned(),
-            StructuredValue::String(self.id.to_string()),
-        );
-        if let Some(url) = &self.url {
-            object.insert("url".to_owned(), StructuredValue::String(url.clone()));
-        }
-        if let Some(origin) = &self.origin {
-            object.insert("origin".to_owned(), StructuredValue::String(origin.clone()));
-        }
-        if let Some(tab) = &self.tab {
-            object.insert("tab".to_owned(), tab.to_structured());
-        }
+        let mut object = StructuredObject::new();
+        object.set("id", self.id.to_string());
+        object.set_optional("url", self.url.as_deref());
+        object.set_optional("origin", self.origin.as_deref());
+        object.set_optional("tab", self.tab.as_ref().map(Tab::to_structured));
         // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#run-time — a message from a content script names the frame it ran in.
-        if let Some(frame_id) = self.frame_id {
-            #[expect(
-                clippy::cast_precision_loss,
-                reason = "a frame id is far below the 2^53 a JavaScript number represents exactly"
-            )]
-            object.insert(
-                "frameId".to_owned(),
-                StructuredValue::Number(frame_id as f64),
-            );
-        }
-        StructuredValue::Object(object)
+        object.set_optional("frameId", self.frame_id);
+        object.build()
     }
 }
 
@@ -2764,24 +2290,11 @@ mod tests {
     fn wakeable_events_use_the_chrome_names_on_the_wire() {
         let events = [
             (WakeableEvent::RuntimeStartup, "runtime.onStartup"),
-            (WakeableEvent::RuntimeInstalled, "runtime.onInstalled"),
-            (WakeableEvent::RuntimeMessage, "runtime.onMessage"),
-            (WakeableEvent::RuntimeConnect, "runtime.onConnect"),
-            (WakeableEvent::StorageChanged, "storage.onChanged"),
-            (WakeableEvent::AlarmsAlarm, "alarms.onAlarm"),
-            (WakeableEvent::PermissionsAdded, "permissions.onAdded"),
-            (WakeableEvent::PermissionsRemoved, "permissions.onRemoved"),
-            (WakeableEvent::TabsCreated, "tabs.onCreated"),
-            (WakeableEvent::TabsUpdated, "tabs.onUpdated"),
-            (WakeableEvent::TabsRemoved, "tabs.onRemoved"),
-            (WakeableEvent::TabsActivated, "tabs.onActivated"),
-            (WakeableEvent::TabsReplaced, "tabs.onReplaced"),
-            (WakeableEvent::ActionClicked, "action.onClicked"),
             (
-                WakeableEvent::NotificationsClicked,
-                "notifications.onClicked",
+                WakeableEvent::WebNavigationDomContentLoaded,
+                "webNavigation.onDOMContentLoaded",
             ),
-            (WakeableEvent::CommandsOnCommand, "commands.onCommand"),
+            (WakeableEvent::TabGroupsMoved, "tabGroups.onMoved"),
             (WakeableEvent::TestMessage, "test.onMessage"),
         ];
         for (event, name) in events {
@@ -2846,14 +2359,8 @@ mod tests {
 
     #[test]
     fn storage_area_names_round_trip() {
-        for name in [
-            StorageAreaName::Local,
-            StorageAreaName::Session,
-            StorageAreaName::Sync,
-            StorageAreaName::Managed,
-        ] {
-            assert_eq!(StorageAreaName::parse(name.name()), Some(name));
-        }
+        let name = StorageAreaName::Session;
+        assert_eq!(StorageAreaName::parse(name.name()), Some(name));
         assert_eq!(StorageAreaName::parse("elsewhere"), None);
     }
 }

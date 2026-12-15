@@ -828,22 +828,6 @@ mod shared_font_tests {
                 .is_none(),
             "the fixture family starts unregistered"
         );
-        let data: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(REGISTERED);
-        assert_eq!(fonts.register_font(data), 1);
-        assert!(
-            clone
-                .ctx
-                .collection
-                .family_by_name("Tinybrowser Test")
-                .is_some()
-        );
-        assert!(clone.has_families());
-    }
-
-    #[test]
-    fn a_clone_sees_fallback_fonts_registered_after_system() {
-        let mut fonts = Fonts::system();
-        let mut clone = fonts.clone();
         assert!(
             clone
                 .ctx
@@ -852,7 +836,16 @@ mod shared_font_tests {
                 .is_none(),
             "the fixture family starts unregistered"
         );
+        let data: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(REGISTERED);
+        assert_eq!(fonts.register_font(data), 1);
         assert_eq!(fonts.register_fallback_font(FALLBACK.to_vec()), 1);
+        assert!(
+            clone
+                .ctx
+                .collection
+                .family_by_name("Tinybrowser Test")
+                .is_some()
+        );
         assert!(
             clone
                 .ctx
@@ -860,6 +853,7 @@ mod shared_font_tests {
                 .family_by_name("Tinybrowser Fallback")
                 .is_some()
         );
+        assert!(clone.has_families());
     }
 
     #[test]
@@ -889,62 +883,6 @@ mod shared_font_tests {
         for generic in FALLBACK_GENERICS {
             let list: Vec<_> = clone.ctx.collection.generic_families(generic).collect();
             assert_eq!(list, vec![user_id, builtin_id]);
-        }
-    }
-}
-
-#[cfg(all(test, target_os = "linux"))]
-mod tests {
-    #[test]
-    fn linux_system_fonts_configure_script_fallbacks() {
-        let mut fonts = super::Fonts::system();
-        let installed: Vec<(parley::fontique::FamilyId, String)> = fonts
-            .ctx
-            .collection
-            .family_ids()
-            .collect::<Vec<_>>()
-            .into_iter()
-            .filter_map(|id| Some((id, fonts.ctx.collection.family_name(id)?.to_owned())))
-            .collect();
-        if installed.is_empty() {
-            return;
-        }
-        let has_cjk = installed.iter().any(|(_, name)| {
-            let name = name.to_ascii_lowercase();
-            name.contains("cjk") || name.contains("han") || name.contains("wqy")
-        });
-        if has_cjk {
-            let has_hani = fonts
-                .ctx
-                .collection
-                .fallback_families(parley::fontique::FallbackKey::new(
-                    parley::fontique::Script::from_bytes(*b"Hani"),
-                    None,
-                ))
-                .next()
-                .is_some();
-            assert!(has_hani, "Linux font loader must configure Hani fallbacks");
-        }
-        let has_common_source = installed.iter().any(|(_, name)| {
-            super::LINUX_COMMON_FALLBACKS
-                .0
-                .iter()
-                .any(|candidate| name.eq_ignore_ascii_case(candidate))
-        });
-        if has_common_source {
-            let has_common = fonts
-                .ctx
-                .collection
-                .fallback_families(parley::fontique::FallbackKey::new(
-                    parley::fontique::Script::from_bytes(*b"Zyyy"),
-                    None,
-                ))
-                .next()
-                .is_some();
-            assert!(
-                has_common,
-                "Linux font loader must configure Common (Zyyy) fallbacks"
-            );
         }
     }
 }

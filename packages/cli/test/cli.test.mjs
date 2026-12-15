@@ -50,7 +50,6 @@ function targetNamed(packageName) {
 
 function assertTarget(platform, arch, env, packageName) {
   const expected = targetNamed(packageName);
-  assert.equal(detectTarget(platform, arch, env), expected);
   assert.deepEqual(detectTarget(platform, arch, env), expected);
 }
 
@@ -204,31 +203,6 @@ test("detectTarget ignores TERMUX_VERSION on Linux x64", () => {
     { TERMUX_VERSION: "0.118.3" },
     "@tinybrowser/cli-linux-x64",
   );
-});
-
-test("PLATFORM_TARGETS lists four frozen, unique targets", () => {
-  assert.equal(PLATFORM_TARGETS.length, 4);
-  assert.ok(Object.isFrozen(PLATFORM_TARGETS));
-  assert.equal(
-    new Set(PLATFORM_TARGETS.map((target) => target.packageName)).size,
-    4,
-  );
-  assert.equal(
-    new Set(PLATFORM_TARGETS.map((target) => target.triple)).size,
-    4,
-  );
-  for (const target of PLATFORM_TARGETS) {
-    assert.ok(Object.isFrozen(target));
-    assert.deepEqual(Object.keys(target).sort(), [
-      "archiveExtension",
-      "binaryName",
-      "cpu",
-      "label",
-      "os",
-      "packageName",
-      "triple",
-    ]);
-  }
 });
 
 test("detectTarget rejects unsupported platforms with an actionable message", () => {

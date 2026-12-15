@@ -1132,49 +1132,18 @@ mod sandbox_flag_tests {
 }
 
 #[cfg(test)]
-mod body_wire_speed_tests {
-    use std::time::{Duration, Instant};
-
-    use serde::{Deserialize, Serialize};
+mod body_wire_tests {
     use url::Url;
 
-    use super::{DialOutcome, ResponseBody, StreamId};
+    use super::{DialOutcome, ResponseBody};
     use crate::AddressSpace;
     use crate::cors::ResponseType;
 
-    #[derive(Clone, Debug, Serialize, Deserialize)]
-    enum NaiveBody {
-        Bytes(Vec<u8>),
-        Undecodable,
-        Streamed(StreamId),
-    }
-
-    #[derive(Clone, Debug, Serialize, Deserialize)]
-    struct NaiveOutcome {
-        status: u16,
-        status_text: String,
-        final_url: Url,
-        final_method: crate::Method,
-        content_type: Option<String>,
-        headers: Vec<(String, String)>,
-        body: NaiveBody,
-        response_type: ResponseType,
-        crossed_origin: bool,
-        redirect_count: u32,
-        cookies_stored: bool,
-        referrer: Option<Url>,
-        address_space: AddressSpace,
-    }
-
-    fn url() -> Url {
-        Url::parse("https://example.test/page").expect("url")
-    }
-
-    fn fixed(body: Vec<u8>) -> DialOutcome {
+    fn outcome(body: Vec<u8>) -> DialOutcome {
         DialOutcome {
             status: 200,
             status_text: "OK".to_owned(),
-            final_url: url(),
+            final_url: Url::parse("https://example.test/page").expect("url"),
             final_method: crate::Method::GET,
             content_type: Some("text/html".to_owned()),
             headers: vec![("content-type".to_owned(), "text/html".to_owned())],
@@ -1188,75 +1157,26 @@ mod body_wire_speed_tests {
         }
     }
 
-    fn naive(body: Vec<u8>) -> NaiveOutcome {
-        NaiveOutcome {
-            status: 200,
-            status_text: "OK".to_owned(),
-            final_url: url(),
-            final_method: crate::Method::GET,
-            content_type: Some("text/html".to_owned()),
-            headers: vec![("content-type".to_owned(), "text/html".to_owned())],
-            body: NaiveBody::Bytes(body),
-            response_type: ResponseType::Basic,
-            crossed_origin: false,
-            redirect_count: 0,
-            cookies_stored: false,
-            referrer: None,
-            address_space: AddressSpace::Public,
-        }
-    }
-
-    fn best_of(rounds: u32, mut run: impl FnMut()) -> Duration {
-        let mut best = Duration::MAX;
-        for _ in 0..rounds {
-            let start = Instant::now();
-            run();
-            best = best.min(start.elapsed());
-        }
-        best
-    }
-
     #[test]
-    fn a_dial_outcome_body_crosses_the_wire_in_one_block() {
-        let body = vec![0x5a; 4 * 1024 * 1024];
-        let fixed = fixed(body.clone());
-        let naive = naive(body.clone());
-
-        let fixed_wire = postcard::to_allocvec(&fixed).expect("encode fixed");
-        let naive_wire = postcard::to_allocvec(&naive).expect("encode naive");
+    fn a_dial_outcome_body_crosses_the_wire_as_bytes() {
+        let body = vec![0x5a; 64];
+        let encoded = postcard::to_allocvec(&outcome(body.clone())).expect("encode");
+        let decoded: DialOutcome = postcard::from_bytes(&encoded).expect("decode");
+        assert_eq!(decoded.status, 200);
+        assert_eq!(decoded.status_text, "OK");
+        assert_eq!(decoded.final_url.as_str(), "https://example.test/page");
+        assert_eq!(decoded.final_method, crate::Method::GET);
+        assert_eq!(decoded.content_type.as_deref(), Some("text/html"));
         assert_eq!(
-            fixed_wire, naive_wire,
-            "the bulk form is the same length varint and raw bytes"
+            decoded.headers,
+            vec![("content-type".to_owned(), "text/html".to_owned())]
         );
-        let decoded: DialOutcome = postcard::from_bytes(&fixed_wire).expect("decode fixed");
-        assert!(matches!(&decoded.body, ResponseBody::Bytes(bytes) if bytes == &body));
-
-        let encode_fixed = best_of(7, || {
-            drop(postcard::to_allocvec(&fixed).expect("encode fixed"));
-        });
-        let encode_naive = best_of(7, || {
-            drop(postcard::to_allocvec(&naive).expect("encode naive"));
-        });
-        let decode_fixed = best_of(7, || {
-            let _: DialOutcome = postcard::from_bytes(&fixed_wire).expect("decode fixed");
-        });
-        let decode_naive = best_of(7, || {
-            let _: NaiveOutcome = postcard::from_bytes(&naive_wire).expect("decode naive");
-        });
-        eprintln!(
-            "4 MiB DialOutcome body: encode bulk {}us vs byte-at-a-time {}us; decode bulk {}us vs byte-at-a-time {}us",
-            encode_fixed.as_micros(),
-            encode_naive.as_micros(),
-            decode_fixed.as_micros(),
-            decode_naive.as_micros()
-        );
-        assert!(
-            encode_fixed < encode_naive,
-            "serialize_bytes must beat the byte-at-a-time sequence encoder"
-        );
-        assert!(
-            decode_fixed < decode_naive,
-            "visit_byte_buf must beat the byte-at-a-time sequence decoder"
-        );
+        assert!(matches!(decoded.body, ResponseBody::Bytes(bytes) if bytes == body));
+        assert_eq!(decoded.response_type, ResponseType::Basic);
+        assert!(!decoded.crossed_origin);
+        assert_eq!(decoded.redirect_count, 0);
+        assert!(!decoded.cookies_stored);
+        assert!(decoded.referrer.is_none());
+        assert_eq!(decoded.address_space, AddressSpace::Public);
     }
 }

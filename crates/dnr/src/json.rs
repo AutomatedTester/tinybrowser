@@ -12,9 +12,10 @@ use crate::headers::{
 };
 use crate::regex::{Regex, RegexError, valid_rewrite};
 use crate::rule::{
-    Action, ComponentChange, DomainList, DomainType, Filter, HeaderCondition, METHOD_ANY, Method,
-    MethodBits, ModifyHeaderInfo, PortChange, QueryChange, QueryParam, QueryTransform,
-    RESOURCE_TYPE_ANY, Redirect, ResourceType, Rule, RuleId, TypeBits, UrlTransform,
+    Action, ComponentChange, DomainList, DomainSet, DomainType, Filter, HeaderCondition,
+    METHOD_ANY, Method, MethodBits, ModifyHeaderInfo, PortChange, QueryChange, QueryParam,
+    QueryTransform, RESOURCE_TYPE_ANY, Redirect, ResourceType, Rule, RuleId, TypeBits,
+    UrlTransform,
 };
 use crate::url_filter::{UrlFilter, UrlFilterError};
 
@@ -488,11 +489,8 @@ fn parse_rule(
         index_priority: (u64::from(priority) << 8) | u64::from(rank),
         filter: condition.filter,
         initiator_domains: condition.initiator_domains,
-        excluded_initiator_domains: condition.excluded_initiator_domains,
         request_domains: condition.request_domains,
-        excluded_request_domains: condition.excluded_request_domains,
         top_domains: condition.top_domains,
-        excluded_top_domains: condition.excluded_top_domains,
         resource_types: condition.resource_types,
         request_methods: condition.request_methods,
         domain_type: condition.domain_type,
@@ -506,12 +504,9 @@ fn parse_rule(
 
 struct ParsedCondition {
     filter: Filter,
-    initiator_domains: DomainList,
-    excluded_initiator_domains: DomainList,
-    request_domains: DomainList,
-    excluded_request_domains: DomainList,
-    top_domains: DomainList,
-    excluded_top_domains: DomainList,
+    initiator_domains: DomainSet,
+    request_domains: DomainSet,
+    top_domains: DomainSet,
     resource_types: u16,
     request_methods: u16,
     domain_type: Option<crate::rule::DomainType>,
@@ -551,11 +546,8 @@ fn parse_condition(
     Ok(ParsedCondition {
         filter,
         initiator_domains: domains.initiator,
-        excluded_initiator_domains: domains.excluded_initiator,
         request_domains: domains.request,
-        excluded_request_domains: domains.excluded_request,
         top_domains: domains.top,
-        excluded_top_domains: domains.excluded_top,
         resource_types,
         request_methods,
         domain_type,
@@ -631,21 +623,30 @@ fn compile_filter(spec: &FilterSpec, require_capturing: bool) -> Result<Filter, 
 }
 
 struct DomainFilters {
-    initiator: Option<Vec<String>>,
-    excluded_initiator: Option<Vec<String>>,
-    request: Option<Vec<String>>,
-    excluded_request: Option<Vec<String>>,
-    top: Option<Vec<String>>,
-    excluded_top: Option<Vec<String>>,
+    initiator: DomainInputs,
+    request: DomainInputs,
+    top: DomainInputs,
+}
+
+struct DomainInputs {
+    included: Option<Vec<String>>,
+    excluded: Option<Vec<String>>,
 }
 
 struct ResolvedDomains {
-    initiator: DomainList,
-    excluded_initiator: DomainList,
-    request: DomainList,
-    excluded_request: DomainList,
-    top: DomainList,
-    excluded_top: DomainList,
+    initiator: DomainSet,
+    request: DomainSet,
+    top: DomainSet,
+}
+
+fn reject_empty_domains(
+    domains: Option<&[String]>,
+    key: &'static str,
+) -> Result<(), ValidationError> {
+    if domains.is_some_and(<[String]>::is_empty) {
+        return Err(ValidationError::EmptyList(key));
+    }
+    Ok(())
 }
 
 fn parse_domain_filters(
@@ -664,57 +665,57 @@ fn parse_domain_filters(
     if excluded_domains.is_some() && excluded_initiator.is_some() {
         return Err(ValidationError::ExcludedDomainsAndExcludedInitiatorDomainsBothSpecified);
     }
-    if domains.as_ref().is_some_and(Vec::is_empty) {
-        return Err(ValidationError::EmptyList("domains"));
-    }
-    if initiator.as_ref().is_some_and(Vec::is_empty) {
-        return Err(ValidationError::EmptyList("initiatorDomains"));
-    }
+    reject_empty_domains(domains.as_deref(), "domains")?;
+    reject_empty_domains(initiator.as_deref(), "initiatorDomains")?;
     let request = optional_string_list(object.get("requestDomains"), "requestDomains")?;
-    if request.as_ref().is_some_and(Vec::is_empty) {
-        return Err(ValidationError::EmptyList("requestDomains"));
-    }
+    reject_empty_domains(request.as_deref(), "requestDomains")?;
     let excluded_request = optional_string_list(
         object.get("excludedRequestDomains"),
         "excludedRequestDomains",
     )?;
     let top = optional_string_list(object.get("topDomains"), "topDomains")?;
-    if top.as_ref().is_some_and(Vec::is_empty) {
-        return Err(ValidationError::EmptyList("topDomains"));
-    }
+    reject_empty_domains(top.as_deref(), "topDomains")?;
     let excluded_top =
         optional_string_list(object.get("excludedTopDomains"), "excludedTopDomains")?;
     Ok(DomainFilters {
-        initiator: initiator.or(domains),
-        excluded_initiator: excluded_initiator.or(excluded_domains),
-        request,
-        excluded_request,
-        top,
-        excluded_top,
+        initiator: DomainInputs {
+            included: initiator.or(domains),
+            excluded: excluded_initiator.or(excluded_domains),
+        },
+        request: DomainInputs {
+            included: request,
+            excluded: excluded_request,
+        },
+        top: DomainInputs {
+            included: top,
+            excluded: excluded_top,
+        },
     })
+}
+
+impl DomainInputs {
+    fn resolve(
+        self,
+        included_key: &'static str,
+        excluded_key: &'static str,
+    ) -> Result<DomainSet, ValidationError> {
+        Ok(DomainSet::new(
+            parse_domain_list(self.included, included_key)?,
+            parse_domain_list(self.excluded, excluded_key)?,
+        ))
+    }
 }
 
 impl DomainFilters {
     fn resolve(self) -> Result<ResolvedDomains, ValidationError> {
         Ok(ResolvedDomains {
-            initiator: parse_domain_list(
-                self.initiator,
-                ValidationError::NonAscii("initiatorDomains"),
-            )?,
-            excluded_initiator: parse_domain_list(
-                self.excluded_initiator,
-                ValidationError::NonAscii("excludedInitiatorDomains"),
-            )?,
-            request: parse_domain_list(self.request, ValidationError::NonAscii("requestDomains"))?,
-            excluded_request: parse_domain_list(
-                self.excluded_request,
-                ValidationError::NonAscii("excludedRequestDomains"),
-            )?,
-            top: parse_domain_list(self.top, ValidationError::NonAscii("topDomains"))?,
-            excluded_top: parse_domain_list(
-                self.excluded_top,
-                ValidationError::NonAscii("excludedTopDomains"),
-            )?,
+            initiator: self
+                .initiator
+                .resolve("initiatorDomains", "excludedInitiatorDomains")?,
+            request: self
+                .request
+                .resolve("requestDomains", "excludedRequestDomains")?,
+            top: self.top.resolve("topDomains", "excludedTopDomains")?,
         })
     }
 }
@@ -802,13 +803,13 @@ fn parse_response_header_conditions(
 }
 fn parse_domain_list(
     domains: Option<Vec<String>>,
-    error: ValidationError,
+    key: &'static str,
 ) -> Result<DomainList, ValidationError> {
     let Some(domains) = domains else {
         return Ok(DomainList::default());
     };
     if domains.iter().any(|domain| !domain.is_ascii()) {
-        return Err(error);
+        return Err(ValidationError::NonAscii(key));
     }
     Ok(DomainList::new(&domains))
 }
@@ -1298,82 +1299,69 @@ impl Rule {
                 }
             }
         }
-        insert_domains(&mut condition, "initiatorDomains", &self.initiator_domains);
-        insert_domains(
+        insert_domain_set(
             &mut condition,
+            &self.initiator_domains,
+            "initiatorDomains",
             "excludedInitiatorDomains",
-            &self.excluded_initiator_domains,
         );
-        insert_domains(&mut condition, "requestDomains", &self.request_domains);
-        insert_domains(
+        insert_domain_set(
             &mut condition,
+            &self.request_domains,
+            "requestDomains",
             "excludedRequestDomains",
-            &self.excluded_request_domains,
         );
-        insert_domains(&mut condition, "topDomains", &self.top_domains);
-        insert_domains(
+        insert_domain_set(
             &mut condition,
+            &self.top_domains,
+            "topDomains",
             "excludedTopDomains",
-            &self.excluded_top_domains,
         );
         if self.resource_types != RESOURCE_TYPE_ANY & !ResourceType::MainFrame.bit() {
             condition.insert(
                 "resourceTypes".to_owned(),
-                Value::Array(
+                value_array(
                     ResourceType::ALL
                         .iter()
                         .filter(|resource| self.resource_types & resource.bit() != 0)
-                        .map(|resource| Value::from(resource.as_str()))
-                        .collect(),
+                        .map(|resource| Value::from(resource.as_str())),
                 ),
             );
         }
         insert_request_methods(&mut condition, self.request_methods);
-        if let Some(domain_type) = self.domain_type {
-            condition.insert(
-                "domainType".to_owned(),
-                Value::from(match domain_type {
-                    DomainType::FirstParty => "firstParty",
-                    DomainType::ThirdParty => "thirdParty",
-                }),
-            );
-        }
+        insert_if_some(
+            &mut condition,
+            "domainType",
+            self.domain_type.map(|domain_type| match domain_type {
+                DomainType::FirstParty => "firstParty",
+                DomainType::ThirdParty => "thirdParty",
+            }),
+        );
         if !self.tab_ids.is_empty() {
             condition.insert(
                 "tabIds".to_owned(),
-                Value::Array(self.tab_ids.iter().map(|id| Value::from(*id)).collect()),
+                value_array(self.tab_ids.iter().map(|id| Value::from(*id))),
             );
         }
         if !self.excluded_tab_ids.is_empty() {
             condition.insert(
                 "excludedTabIds".to_owned(),
-                Value::Array(
-                    self.excluded_tab_ids
-                        .iter()
-                        .map(|id| Value::from(*id))
-                        .collect(),
-                ),
+                value_array(self.excluded_tab_ids.iter().map(|id| Value::from(*id))),
             );
         }
         if !self.response_headers.is_empty() {
             condition.insert(
                 "responseHeaders".to_owned(),
-                Value::Array(
-                    self.response_headers
-                        .iter()
-                        .map(header_condition_to_value)
-                        .collect(),
-                ),
+                value_array(self.response_headers.iter().map(header_condition_to_value)),
             );
         }
         if !self.excluded_response_headers.is_empty() {
             condition.insert(
                 "excludedResponseHeaders".to_owned(),
-                Value::Array(
+                value_array(
                     self.excluded_response_headers
                         .iter()
-                        .map(header_condition_to_value)
-                        .collect(),
+                        .map(header_condition_to_value),
                 ),
             );
         }
@@ -1382,41 +1370,57 @@ impl Rule {
 
     fn action_to_value(&self) -> Value {
         let mut action = Map::new();
+        let action_type = match &self.action {
+            Action::Block => "block",
+            Action::Allow => "allow",
+            Action::AllowAllRequests => "allowAllRequests",
+            Action::UpgradeScheme => "upgradeScheme",
+            Action::Redirect(_) => "redirect",
+            Action::ModifyHeaders { .. } => "modifyHeaders",
+        };
+        action.insert("type".to_owned(), Value::from(action_type));
         match &self.action {
-            Action::Block => {
-                action.insert("type".to_owned(), Value::from("block"));
-            }
-            Action::Allow => {
-                action.insert("type".to_owned(), Value::from("allow"));
-            }
-            Action::AllowAllRequests => {
-                action.insert("type".to_owned(), Value::from("allowAllRequests"));
-            }
-            Action::UpgradeScheme => {
-                action.insert("type".to_owned(), Value::from("upgradeScheme"));
-            }
             Action::Redirect(redirect) => {
-                action.insert("type".to_owned(), Value::from("redirect"));
                 action.insert("redirect".to_owned(), redirect_to_value(redirect));
             }
             Action::ModifyHeaders { request, response } => {
-                action.insert("type".to_owned(), Value::from("modifyHeaders"));
                 if !request.is_empty() {
                     action.insert(
                         "requestHeaders".to_owned(),
-                        Value::Array(request.iter().map(modify_header_to_value).collect()),
+                        value_array(request.iter().map(modify_header_to_value)),
                     );
                 }
                 if !response.is_empty() {
                     action.insert(
                         "responseHeaders".to_owned(),
-                        Value::Array(response.iter().map(modify_header_to_value).collect()),
+                        value_array(response.iter().map(modify_header_to_value)),
                     );
                 }
             }
+            Action::Block | Action::Allow | Action::AllowAllRequests | Action::UpgradeScheme => {}
         }
         Value::Object(action)
     }
+}
+
+fn value_array(values: impl IntoIterator<Item = Value>) -> Value {
+    Value::Array(values.into_iter().collect())
+}
+
+fn insert_if_some<T: Into<Value>>(object: &mut Map<String, Value>, key: &str, value: Option<T>) {
+    if let Some(value) = value {
+        object.insert(key.to_owned(), value.into());
+    }
+}
+
+fn insert_domain_set(
+    object: &mut Map<String, Value>,
+    domains: &DomainSet,
+    included_key: &str,
+    excluded_key: &str,
+) {
+    insert_domains(object, included_key, domains.included());
+    insert_domains(object, excluded_key, domains.excluded());
 }
 
 fn insert_domains(object: &mut Map<String, Value>, key: &str, domains: &DomainList) {
@@ -1425,12 +1429,11 @@ fn insert_domains(object: &mut Map<String, Value>, key: &str, domains: &DomainLi
     }
     object.insert(
         key.to_owned(),
-        Value::Array(
+        value_array(
             domains
                 .domains()
                 .iter()
-                .map(|domain| Value::from(domain.clone()))
-                .collect(),
+                .map(|domain| Value::from(domain.as_str())),
         ),
     );
 }
@@ -1440,24 +1443,20 @@ fn insert_request_methods(condition: &mut Map<String, Value>, methods: u16) {
         return;
     }
     let excluded = methods & Method::NonHttp.bit() != 0;
-    let selected: Vec<Value> = Method::ALL
-        .iter()
-        .filter(|method| {
-            if excluded {
-                methods & method.bit() == 0
-            } else {
-                methods & method.bit() != 0
-            }
-        })
-        .map(|method| Value::from(method.as_str()))
-        .collect();
     condition.insert(
         if excluded {
             "excludedRequestMethods".to_owned()
         } else {
             "requestMethods".to_owned()
         },
-        Value::Array(selected),
+        value_array(Method::ALL.iter().filter_map(|method| {
+            let selected = if excluded {
+                methods & method.bit() == 0
+            } else {
+                methods & method.bit() != 0
+            };
+            selected.then(|| Value::from(method.as_str()))
+        })),
     );
 }
 
@@ -1467,24 +1466,22 @@ fn header_condition_to_value(condition: &HeaderCondition) -> Value {
     if !condition.values().is_empty() {
         object.insert(
             "values".to_owned(),
-            Value::Array(
+            value_array(
                 condition
                     .values()
                     .iter()
-                    .map(|value| Value::from(value.source()))
-                    .collect(),
+                    .map(|value| Value::from(value.source())),
             ),
         );
     }
     if !condition.excluded_values().is_empty() {
         object.insert(
             "excludedValues".to_owned(),
-            Value::Array(
+            value_array(
                 condition
                     .excluded_values()
                     .iter()
-                    .map(|value| Value::from(value.source()))
-                    .collect(),
+                    .map(|value| Value::from(value.source())),
             ),
         );
     }
@@ -1515,26 +1512,24 @@ fn redirect_to_value(redirect: &Redirect) -> Value {
 
 fn transform_to_value(transform: &UrlTransform) -> Value {
     let mut object = Map::new();
-    if let Some(scheme) = &transform.scheme {
-        object.insert("scheme".to_owned(), Value::from(scheme.clone()));
-    }
-    if let Some(host) = &transform.host {
-        object.insert("host".to_owned(), Value::from(host.clone()));
-    }
-    if let Some(port) = &transform.port {
-        let port = match port {
+    insert_if_some(&mut object, "scheme", transform.scheme.as_deref());
+    insert_if_some(&mut object, "host", transform.host.as_deref());
+    insert_if_some(
+        &mut object,
+        "port",
+        transform.port.as_ref().map(|port| match port {
             PortChange::Clear => String::new(),
             PortChange::Set(port) => port.to_string(),
-        };
-        object.insert("port".to_owned(), Value::from(port));
-    }
-    if let Some(path) = &transform.path {
-        let path = match path {
+        }),
+    );
+    insert_if_some(
+        &mut object,
+        "path",
+        transform.path.as_ref().map(|path| match path {
             ComponentChange::Clear => String::new(),
             ComponentChange::Set(path) => path.clone(),
-        };
-        object.insert("path".to_owned(), Value::from(path));
-    }
+        }),
+    );
     if let Some(query) = &transform.query {
         match query {
             QueryChange::Clear => {
@@ -1548,19 +1543,16 @@ fn transform_to_value(transform: &UrlTransform) -> Value {
             }
         }
     }
-    if let Some(fragment) = &transform.fragment {
-        let fragment = match fragment {
+    insert_if_some(
+        &mut object,
+        "fragment",
+        transform.fragment.as_ref().map(|fragment| match fragment {
             ComponentChange::Clear => String::new(),
             ComponentChange::Set(fragment) => format!("#{fragment}"),
-        };
-        object.insert("fragment".to_owned(), Value::from(fragment));
-    }
-    if let Some(username) = &transform.username {
-        object.insert("username".to_owned(), Value::from(username.clone()));
-    }
-    if let Some(password) = &transform.password {
-        object.insert("password".to_owned(), Value::from(password.clone()));
-    }
+        }),
+    );
+    insert_if_some(&mut object, "username", transform.username.as_deref());
+    insert_if_some(&mut object, "password", transform.password.as_deref());
     Value::Object(object)
 }
 
@@ -1569,33 +1561,28 @@ fn query_transform_to_value(transform: &QueryTransform) -> Value {
     if !transform.remove.is_empty() {
         object.insert(
             "removeParams".to_owned(),
-            Value::Array(
+            value_array(
                 transform
                     .remove
                     .iter()
-                    .map(|param| Value::from(param.clone()))
-                    .collect(),
+                    .map(|param| Value::from(param.as_str())),
             ),
         );
     }
     if !transform.add_or_replace.is_empty() {
         object.insert(
             "addOrReplaceParams".to_owned(),
-            Value::Array(
-                transform
-                    .add_or_replace
-                    .iter()
-                    .map(|param| {
-                        let mut object = Map::new();
-                        object.insert("key".to_owned(), Value::from(param.key.clone()));
-                        object.insert("value".to_owned(), Value::from(param.value.clone()));
-                        if param.replace_only {
-                            object.insert("replaceOnly".to_owned(), Value::Bool(true));
-                        }
-                        Value::Object(object)
-                    })
-                    .collect(),
-            ),
+            value_array(transform.add_or_replace.iter().map(|param| {
+                let mut object = Map::new();
+                object.insert("key".to_owned(), Value::from(param.key.as_str()));
+                object.insert("value".to_owned(), Value::from(param.value.as_str()));
+                insert_if_some(
+                    &mut object,
+                    "replaceOnly",
+                    param.replace_only.then_some(true),
+                );
+                Value::Object(object)
+            })),
         );
     }
     Value::Object(object)
@@ -1608,8 +1595,6 @@ fn modify_header_to_value(header: &ModifyHeaderInfo) -> Value {
         "operation".to_owned(),
         Value::from(header.action().as_str()),
     );
-    if let Some(value) = header.value() {
-        object.insert("value".to_owned(), Value::from(value));
-    }
+    insert_if_some(&mut object, "value", header.value());
     Value::Object(object)
 }

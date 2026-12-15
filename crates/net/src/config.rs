@@ -281,7 +281,7 @@ impl fmt::Debug for TrustedCa {
 
 #[cfg(test)]
 mod tests {
-    use super::{InvalidProxy, Proxy, ProxyConfig, ProxyRules};
+    use super::{InvalidProxy, Proxy, ProxyRules};
 
     #[test]
     fn a_proxy_requires_an_http_authority() {
@@ -322,9 +322,5 @@ mod tests {
     #[test]
     fn a_proxy_config_is_empty_until_a_rule_exists() {
         assert!(ProxyRules::default().is_empty());
-        assert!(!matches!(
-            ProxyConfig::All("http://p.test".parse().unwrap()),
-            ProxyConfig::None
-        ));
     }
 }

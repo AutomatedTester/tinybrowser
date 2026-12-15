@@ -18,8 +18,7 @@ mod test;
 mod windows;
 
 pub use action::{
-    ExtensionActionChange, ExtensionActionClick, ExtensionActionResult, ExtensionActionView,
-    ExtensionTriggerError,
+    ExtensionActionClick, ExtensionActionResult, ExtensionActionView, ExtensionTriggerError,
 };
 pub(crate) use api::validate_world_id;
 pub use api::{PermissionRequest, PermissionRequestHandler};
@@ -61,6 +60,33 @@ pub(crate) use store::{PersistentExtension, StoredExtension};
 pub(crate) use tab_groups::TabGroups;
 pub(crate) use tabs::TabsService;
 pub(crate) use windows::WindowsService;
+
+pub(crate) trait ExtensionApiReplyExt {
+    fn error<M: Into<String>>(message: M) -> ::extensions::ExtensionApiReply;
+
+    fn from_result(
+        result: Result<::extensions::StructuredValue, String>,
+    ) -> ::extensions::ExtensionApiReply;
+}
+
+impl ExtensionApiReplyExt for ::extensions::ExtensionApiReply {
+    fn error<M: Into<String>>(message: M) -> Self {
+        Self::Error {
+            message: message.into(),
+        }
+    }
+
+    fn from_result(result: Result<::extensions::StructuredValue, String>) -> Self {
+        match result {
+            Ok(value) => Self::Value(value),
+            Err(message) => Self::Error { message },
+        }
+    }
+}
+
+pub(crate) fn wire_id(raw: u64) -> i64 {
+    i64::try_from(raw).unwrap_or(i64::MAX)
+}
 
 // https://developer.chrome.com/docs/extensions/reference/api/webNavigation#type-Details — a page's process is its renderer: the OS process natively, and the single Wasm process on the Wasm surface.
 pub(crate) fn renderer_process_id() -> i64 {

@@ -763,12 +763,7 @@ fn check_grant(
 // https://source.chromium.org/chromium/chromium/src/+/main:url/origin.cc — a tuple origin serializes a non-special scheme as scheme://host
 #[must_use]
 pub(crate) fn extension_origin(id: ExtensionId) -> url::Origin {
-    web_origin::from_url(&extension_origin_url(id))
-}
-
-#[must_use]
-fn extension_origin_url(id: ExtensionId) -> Url {
-    Url::parse(&format!("{}/", id.host())).expect("an extension host is a valid URL")
+    web_origin::from_url(&id.base_url())
 }
 
 // https://source.chromium.org/chromium/chromium/src/+/main:url/gurl.cc — the package lookup is a path relative to the extension root

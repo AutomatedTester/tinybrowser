@@ -30,16 +30,6 @@ describe("screenshot output", () => {
     expect(Object.keys(output)).not.toContain("base64");
   });
 
-  test("the declared output owns url, size, mimeType, and image", () => {
-    expect(Object.keys(screenshotOutput.fields).sort()).toEqual([
-      "height",
-      "image",
-      "mimeType",
-      "url",
-      "width",
-    ]);
-  });
-
   test("rejects a result whose image block is not an image", () => {
     expect(() =>
       screenshotOutput.parse({

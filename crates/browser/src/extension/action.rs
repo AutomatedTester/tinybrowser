@@ -2,7 +2,6 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use ::extensions::{ActionIcon, ExtensionId};
-use tokio::sync::broadcast;
 
 use crate::{BrowserError, TabError, TabHandle, TabId};
 
@@ -46,13 +45,6 @@ pub struct ExtensionActionView {
     pub popup: Option<String>,
     pub icon: Option<ActionIcon>,
     pub enabled: bool,
-}
-
-// https://developer.chrome.com/docs/extensions/reference/api/action — an embedder redraws the toolbar entry when the state it named changes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ExtensionActionChange {
-    pub extension: ExtensionId,
-    pub tab: Option<TabId>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -105,8 +97,6 @@ impl ActionRecord {
 pub(crate) struct ExtensionActionState {
     records: Mutex<BTreeMap<ExtensionId, ActionRecord>>,
     tied: Mutex<HashMap<TabId, TabId>>,
-    clicks: Mutex<Vec<ExtensionActionClick>>,
-    changes: broadcast::Sender<ExtensionActionChange>,
 }
 
 impl Default for ExtensionActionState {
@@ -114,8 +104,6 @@ impl Default for ExtensionActionState {
         Self {
             records: Mutex::new(BTreeMap::new()),
             tied: Mutex::new(HashMap::new()),
-            clicks: Mutex::new(Vec::new()),
-            changes: broadcast::channel(64).0,
         }
     }
 }
@@ -123,14 +111,6 @@ impl Default for ExtensionActionState {
 impl ExtensionActionState {
     fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         mutex.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    pub(crate) fn subscribe(&self) -> broadcast::Receiver<ExtensionActionChange> {
-        self.changes.subscribe()
-    }
-
-    fn publish(&self, change: ExtensionActionChange) {
-        let _ = self.changes.send(change);
     }
 
     pub(crate) fn view(&self, extension: ExtensionId, tab: Option<TabId>) -> ExtensionActionView {
@@ -158,8 +138,6 @@ impl ExtensionActionState {
     ) {
         let mut records = Self::lock(&self.records);
         change(records.entry(extension).or_default().settings_mut(tab));
-        drop(records);
-        self.publish(ExtensionActionChange { extension, tab });
     }
 
     pub(crate) fn set_badge_text(&self, extension: ExtensionId, tab: Option<TabId>, text: String) {
@@ -223,14 +201,6 @@ impl ExtensionActionState {
         Self::lock(&self.tied).get(&popup).copied()
     }
 
-    pub(crate) fn push_click(&self, extension: ExtensionId, tab: TabId) {
-        Self::lock(&self.clicks).push(ExtensionActionClick { extension, tab });
-    }
-
-    pub(crate) fn take_clicks(&self) -> Vec<ExtensionActionClick> {
-        std::mem::take(&mut *Self::lock(&self.clicks))
-    }
-
     pub(crate) fn tab_closed(&self, tab: TabId) {
         Self::lock(&self.tied).remove(&tab);
         for record in Self::lock(&self.records).values_mut() {
@@ -256,18 +226,6 @@ mod tests {
         assert_eq!(state.tied_tab(popup), Some(source));
         state.tab_closed(popup);
         assert_eq!(state.tied_tab(popup), None);
-    }
-
-    #[test]
-    fn clicks_drain_once() {
-        let state = ExtensionActionState::default();
-        let id = ExtensionId::parse("cfhdojbkjhnklbpkdaibdccddilifddb").expect("id");
-        state.push_click(id, TabId::new(3));
-        let clicks = state.take_clicks();
-        assert_eq!(clicks.len(), 1);
-        assert_eq!(clicks[0].extension, id);
-        assert_eq!(clicks[0].tab, TabId::new(3));
-        assert_eq!(state.take_clicks(), Vec::new());
     }
 
     // https://developer.chrome.com/docs/extensions/reference/api/action#method-getBadgeText — a per-tab value wins over the global one

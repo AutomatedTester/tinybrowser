@@ -1,33 +1,16 @@
-use std::net::{TcpListener, TcpStream, ToSocketAddrs};
-use std::process::Command;
+use std::net::TcpListener;
 use std::time::Duration;
 
 use serde_json::json;
 
-use crate::fixture::{Fixture, TestServer, attach, evaluate, ok, poll_until, wait_for_load};
+use crate::fixture::{
+    Fixture, TestServer, attach, evaluate, ok, poll_until, wait_for_load, web_store_reachable,
+};
 
 const DARK_READER: &str = "eimadpbcbfnmbkopoojfekhnkhdbieeh";
 
 // https://chromewebstore.google.com/detail/dark-reader/eimadpbcbfnmbkopoojfekhnkhdbieeh — installed from the Web Store, so the test records the release it was written against instead of pinning the store.
 const DARK_READER_VERSION: &str = "4.9.135";
-
-fn web_store_reachable() -> bool {
-    let Ok(addresses) = "clients2.google.com:443".to_socket_addrs() else {
-        return false;
-    };
-    addresses
-        .into_iter()
-        .any(|address| TcpStream::connect_timeout(&address, Duration::from_secs(2)).is_ok())
-}
-
-fn run_cli(fixture: &Fixture, args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_tinybrowser"))
-        .args(args)
-        .env("XDG_RUNTIME_DIR", fixture.runtime())
-        .env("XDG_DATA_HOME", fixture.data())
-        .output()
-        .expect("run tinybrowser")
-}
 
 struct Run {
     client: cdp::Client,
@@ -50,22 +33,19 @@ fn dark_reader_4_9_135_darkens_a_light_page_and_its_popup_restores_the_site() {
 }
 
 fn dark_reader_start(fixture: &mut Fixture) -> Run {
-    let install = run_cli(
-        fixture,
-        &[
-            "extension",
-            "install",
-            "--web-store",
-            DARK_READER,
-            "--grant-declared",
-        ],
-    );
+    let install = fixture.run_cli(&[
+        "extension",
+        "install",
+        "--web-store",
+        DARK_READER,
+        "--grant-declared",
+    ]);
     assert!(
         install.status.success(),
         "the Web Store install failed: {}",
         String::from_utf8_lossy(&install.stderr)
     );
-    let listed = run_cli(fixture, &["extension", "list", "--json"]);
+    let listed = fixture.run_cli(&["extension", "list", "--json"]);
     assert!(
         listed.status.success(),
         "{}",

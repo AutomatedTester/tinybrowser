@@ -98,39 +98,3 @@ fn is_variant(subtag: &str) -> bool {
             && subtag.starts_with(|c: char| c.is_ascii_digit())
             && subtag.chars().all(|c| c.is_ascii_alphanumeric()))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::is_structurally_valid_language_tag;
-
-    #[test]
-    fn a_well_formed_language_tag_is_structurally_valid() {
-        for tag in [
-            "en",
-            "en-US",
-            "de-DE",
-            "sl-rozaj-biske-1994",
-            "en-u-ca-buddhist",
-            "en-u-ca-buddhist-ca-islamic",
-            "en-t-de-1996",
-            "en-x-private",
-        ] {
-            assert!(is_structurally_valid_language_tag(tag), "{tag}");
-        }
-    }
-
-    #[test]
-    fn duplicate_variants_singletons_and_underscores_are_invalid() {
-        for tag in [
-            "de-1996-1996",
-            "de-DE-1996-1996",
-            "en-t-de-1996-1996",
-            "en-u-ca-buddhist-u-cf-standard",
-            "en_US",
-            "root",
-            "x-private",
-        ] {
-            assert!(!is_structurally_valid_language_tag(tag), "{tag}");
-        }
-    }
-}

@@ -2961,120 +2961,99 @@ mod tests {
     );
 
     fn wire_table() -> Vec<WireCase> {
-        use net::cors::{CredentialsMode, RedirectMode, RequestMode};
+        use net::cors::{CredentialsMode as C, CrossOrigin, RedirectMode as R, RequestMode as M};
 
-        let anonymous = Some(net::cors::CrossOrigin::Anonymous);
-        let fetch = |mode, credentials| {
-            RequestPolicy::Fetch(renderer::CorsRequest {
-                mode,
-                credentials,
-                redirect: RedirectMode::Follow,
-            })
-        };
-        let mut table = vec![
-            (
-                fetch(renderer::CorsMode::NoCors, CredentialsMode::Omit),
-                RequestMode::NoCors,
-                CredentialsMode::Omit,
-                RedirectMode::Follow,
-                "no-cors",
-                "empty",
-            ),
-            (
+        let anon = Some(CrossOrigin::Anonymous);
+        let no_cors = RequestPolicy::Fetch(renderer::CorsRequest {
+            mode: renderer::CorsMode::NoCors,
+            credentials: C::Omit,
+            redirect: R::Follow,
+        });
+        let row = |p, m, c, r, fm, d| (p, m, c, r, fm, d);
+        vec![
+            row(no_cors, M::NoCors, C::Omit, R::Follow, "no-cors", "empty"),
+            row(
                 RequestPolicy::ClassicScript { crossorigin: None },
-                RequestMode::NoCors,
-                CredentialsMode::Include,
-                RedirectMode::Follow,
+                M::NoCors,
+                C::Include,
+                R::Follow,
                 "no-cors",
                 "script",
             ),
-            (
-                RequestPolicy::ClassicScript {
-                    crossorigin: anonymous,
-                },
-                RequestMode::Cors,
-                CredentialsMode::SameOrigin,
-                RedirectMode::Follow,
+            row(
+                RequestPolicy::ClassicScript { crossorigin: anon },
+                M::Cors,
+                C::SameOrigin,
+                R::Follow,
                 "cors",
                 "script",
             ),
-            (
+            row(
                 RequestPolicy::Stylesheet { crossorigin: None },
-                RequestMode::NoCors,
-                CredentialsMode::Include,
-                RedirectMode::Follow,
+                M::NoCors,
+                C::Include,
+                R::Follow,
                 "no-cors",
                 "style",
             ),
-            (
-                RequestPolicy::Image {
-                    crossorigin: anonymous,
-                },
-                RequestMode::Cors,
-                CredentialsMode::SameOrigin,
-                RedirectMode::Follow,
+            row(
+                RequestPolicy::Image { crossorigin: anon },
+                M::Cors,
+                C::SameOrigin,
+                R::Follow,
                 "cors",
                 "image",
             ),
-            (
+            row(
                 RequestPolicy::Font,
-                RequestMode::Cors,
-                CredentialsMode::SameOrigin,
-                RedirectMode::Follow,
+                M::Cors,
+                C::SameOrigin,
+                R::Follow,
                 "cors",
                 "font",
             ),
-            (
+            row(
                 RequestPolicy::FrameLoad,
-                RequestMode::Navigate,
-                CredentialsMode::Include,
-                RedirectMode::Follow,
+                M::Navigate,
+                C::Include,
+                R::Follow,
                 "navigate",
                 "iframe",
             ),
-            (
+            row(
                 RequestPolicy::CspReportTo,
-                RequestMode::Cors,
-                CredentialsMode::SameOrigin,
-                RedirectMode::Follow,
+                M::Cors,
+                C::SameOrigin,
+                R::Follow,
                 "cors",
                 "report",
             ),
-            (
+            row(
                 RequestPolicy::CspReportUri,
-                RequestMode::NoCors,
-                CredentialsMode::SameOrigin,
-                RedirectMode::Error,
+                M::NoCors,
+                C::SameOrigin,
+                R::Error,
                 "no-cors",
                 "report",
             ),
-        ];
-        table.extend(wire_module_table());
-        table
-    }
-
-    // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-single-module-script
-    fn wire_module_table() -> [WireCase; 2] {
-        use net::cors::{CredentialsMode, RedirectMode, RequestMode};
-
-        [
-            (
+            // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-single-module-script
+            row(
                 RequestPolicy::ModuleScript {
-                    credentials: CredentialsMode::Include,
+                    credentials: C::Include,
                 },
-                RequestMode::Cors,
-                CredentialsMode::Include,
-                RedirectMode::Follow,
+                M::Cors,
+                C::Include,
+                R::Follow,
                 "cors",
                 "script",
             ),
-            (
+            row(
                 RequestPolicy::ModuleWorkerScript {
-                    credentials: CredentialsMode::Include,
+                    credentials: C::Include,
                 },
-                RequestMode::SameOrigin,
-                CredentialsMode::Include,
-                RedirectMode::Follow,
+                M::SameOrigin,
+                C::Include,
+                R::Follow,
                 "same-origin",
                 "script",
             ),

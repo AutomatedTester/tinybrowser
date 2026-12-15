@@ -1415,10 +1415,11 @@ fn form_controls(
 }
 
 pub(super) fn install(ctx: &Ctx<'_>) -> Result<()> {
-    crate::js::bridge::object(ctx)?.set(
-        "__tbSetSelectionRange",
-        crate::js::host_fn::function(ctx, 4, wrap_set_selection_range_host)?,
-    )?;
+    crate::js::host_fn::register_host_fns!(
+        crate::js::bridge::object(ctx)?,
+        ctx,
+        [("__tbSetSelectionRange", 4, wrap_set_selection_range_host)]
+    );
     html_form_element_generated::install(ctx)?;
     html_input_element_generated::install(ctx)?;
     html_text_area_element_generated::install(ctx)?;

@@ -214,9 +214,37 @@ document.getElementById('slow').src = '/slow.png';
         ],
         std::time::Duration::from_millis(300),
     );
-    let (_fixture, _client, _session) = open_page(
+    let (_fixture, mut client, session) = open_page(
         "tinybrowser-image-srcset-load",
         &format!("http://{origin}/"),
+    );
+    assert_eq!(
+        evaluate(&mut client, &session, "document.readyState"),
+        json!("complete")
+    );
+    assert_eq!(
+        evaluate(
+            &mut client,
+            &session,
+            "String(document.getElementById('set').complete)"
+        ),
+        json!("true")
+    );
+    assert_eq!(
+        evaluate(
+            &mut client,
+            &session,
+            "document.getElementById('set').currentSrc"
+        ),
+        json!("")
+    );
+    assert_eq!(
+        evaluate(
+            &mut client,
+            &session,
+            "String(document.getElementById('slow').complete)"
+        ),
+        json!("true")
     );
 }
 

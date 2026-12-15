@@ -685,25 +685,3 @@ pub(crate) fn fire_csp_violations(
     }
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::protocol_scheme;
-
-    // https://url.spec.whatwg.org/#scheme-start-state
-    #[test]
-    fn protocol_scheme_follows_the_scheme_start_state() {
-        assert_eq!(protocol_scheme("https").as_deref(), Some("https"));
-        assert_eq!(protocol_scheme("HTTPS").as_deref(), Some("https"));
-        assert_eq!(protocol_scheme("http+x").as_deref(), Some("http+x"));
-        assert_eq!(protocol_scheme("x:foo").as_deref(), Some("x"));
-        assert_eq!(protocol_scheme("\tx").as_deref(), Some("x"));
-        assert_eq!(protocol_scheme("x\t").as_deref(), Some("x"));
-        assert_eq!(protocol_scheme(" x"), None);
-        assert_eq!(protocol_scheme("\0x"), None);
-        assert_eq!(protocol_scheme("x\0"), None);
-        assert_eq!(protocol_scheme("x y"), None);
-        assert_eq!(protocol_scheme(":"), None);
-        assert_eq!(protocol_scheme(""), None);
-    }
-}

@@ -24,167 +24,74 @@ fn optional<'js, T: IntoJs<'js>>(value: Option<T>, ctx: &Ctx<'js>) -> Result<Val
 }
 
 pub(super) fn install(_ctx: &Ctx<'_>, globals: &Object<'_>) -> Result<()> {
-    globals.set(
-        "__tbFormEntries",
-        crate::js::host_fn::function(globals.ctx(), 1, wrap_form_entries)?,
-    )?;
-    globals.set(
-        "__tbFormNavigate",
-        crate::js::host_fn::function(globals.ctx(), 6, wrap_form_navigate)?,
-    )?;
-    globals.set(
-        "__tbFormPlan",
-        crate::js::host_fn::function(globals.ctx(), 1, wrap_form_plan)?,
-    )?;
-    globals.set(
-        "__tbSetInputFiles",
-        crate::js::host_fn::function(globals.ctx(), 2, wrap_set_input_files)?,
-    )?;
-    globals.set(
-        "__tbInputFileList",
-        crate::js::host_fn::function(globals.ctx(), 1, wrap_input_file_list)?,
-    )?;
-    globals.set(
-        "__tbInputFileObjects",
-        crate::js::host_fn::function(globals.ctx(), 1, wrap_input_file_objects)?,
-    )?;
-    globals.set(
-        "__tbEncodeFormBytes",
-        crate::js::host_fn::function(globals.ctx(), 2, wrap_encode_form_bytes_js)?,
-    )?;
-    globals.set(
-        "__tbUrlEncodeForm",
-        crate::js::host_fn::function(globals.ctx(), 2, wrap_urlencode)?,
-    )?;
-    globals.set(
-        "__tbSetOptionSelectedness",
-        crate::js::host_fn::function(globals.ctx(), 2, wrap_store_option_selectedness)?,
-    )?;
-    globals.set(
-        "__tbFormCanSubmit",
-        crate::js::host_fn::function(globals.ctx(), 1, wrap_form_can_submit)?,
-    )?;
-    globals.set(
-        "__tbFireSubmitEvent",
-        crate::js::host_fn::function(globals.ctx(), 2, wrap_fire_submit_event_js)?,
-    )?;
-    globals.set(
-        "__tbSameOriginWithTop",
-        crate::js::host_fn::function(globals.ctx(), 0, wrap_same_origin_with_top)?,
-    )?;
-    globals.set(
-        "__tbParseFloat",
-        crate::js::host_fn::function(globals.ctx(), 1, wrap_parse_float)?,
-    )?;
-    globals.set(
-        "__tbParseNonNegativeInteger",
-        crate::js::host_fn::function(globals.ctx(), 1, wrap_parse_non_negative_integer_js)?,
-    )?;
-    globals.set(
-        "__tbValueInUnits",
-        crate::js::host_fn::function(globals.ctx(), 2, wrap_value_in_units_js)?,
-    )?;
-    globals.set(
-        "__tbValueAsNumber",
-        crate::js::host_fn::function(globals.ctx(), 2, wrap_value_as_number_js)?,
-    )?;
-    globals.set(
-        "__tbValueAsDate",
-        crate::js::host_fn::function(globals.ctx(), 2, wrap_value_as_date_js)?,
-    )?;
-    globals.set(
-        "__tbFormatValueInUnits",
-        crate::js::host_fn::function(globals.ctx(), 2, wrap_format_value_in_units_js)?,
-    )?;
-    globals.set(
-        "__tbFormatValueAsNumber",
-        crate::js::host_fn::function(globals.ctx(), 2, wrap_format_value_as_number_js)?,
-    )?;
-    globals.set(
-        "__tbFormatValueAsDate",
-        crate::js::host_fn::function(globals.ctx(), 2, wrap_format_value_as_date_js)?,
-    )?;
-    globals.set(
-        "__tbStepMismatch",
-        crate::js::host_fn::function(globals.ctx(), 1, wrap_step_mismatch_js)?,
-    )?;
-    globals.set(
-        "__tbDecimalScale",
-        crate::js::host_fn::function(globals.ctx(), 1, wrap_decimal_scale_js)?,
-    )?;
-    globals.set(
-        "__tbDefaultStep",
-        crate::js::host_fn::function(globals.ctx(), 1, wrap_default_step_js)?,
-    )?;
-    globals.set(
-        "__tbNumberBufferState",
-        crate::js::host_fn::function(globals.ctx(), 1, wrap_number_buffer_state_js)?,
-    )?;
+    crate::js::host_fn::register_host_fns!(
+        globals,
+        globals.ctx(),
+        [
+            ("__tbFormEntries", 1, wrap_form_entries),
+            ("__tbFormNavigate", 6, wrap_form_navigate),
+            ("__tbFormPlan", 1, wrap_form_plan),
+            ("__tbSetInputFiles", 2, wrap_set_input_files),
+            ("__tbInputFileList", 1, wrap_input_file_list),
+            ("__tbInputFileObjects", 1, wrap_input_file_objects),
+            ("__tbEncodeFormBytes", 2, wrap_encode_form_bytes_js),
+            ("__tbUrlEncodeForm", 2, wrap_urlencode),
+            (
+                "__tbSetOptionSelectedness",
+                2,
+                wrap_store_option_selectedness
+            ),
+            ("__tbFormCanSubmit", 1, wrap_form_can_submit),
+            ("__tbFireSubmitEvent", 2, wrap_fire_submit_event_js),
+            ("__tbSameOriginWithTop", 0, wrap_same_origin_with_top),
+            ("__tbParseFloat", 1, wrap_parse_float),
+            (
+                "__tbParseNonNegativeInteger",
+                1,
+                wrap_parse_non_negative_integer_js
+            ),
+            ("__tbValueInUnits", 2, wrap_value_in_units_js),
+            ("__tbValueAsNumber", 2, wrap_value_as_number_js),
+            ("__tbValueAsDate", 2, wrap_value_as_date_js),
+            ("__tbFormatValueInUnits", 2, wrap_format_value_in_units_js),
+            ("__tbFormatValueAsNumber", 2, wrap_format_value_as_number_js),
+            ("__tbFormatValueAsDate", 2, wrap_format_value_as_date_js),
+            ("__tbStepMismatch", 1, wrap_step_mismatch_js),
+            ("__tbDecimalScale", 1, wrap_decimal_scale_js),
+            ("__tbDefaultStep", 1, wrap_default_step_js),
+            ("__tbNumberBufferState", 1, wrap_number_buffer_state_js),
+        ],
+    );
     install_control_state(globals)?;
     Ok(())
 }
 
 fn install_control_state(globals: &Object<'_>) -> Result<()> {
-    globals.set(
-        "__tbUserEdited",
-        crate::js::host_fn::function(globals.ctx(), 1, wrap_user_edited)?,
-    )?;
-    globals.set(
-        "__tbIsActuallyDisabled",
-        crate::js::host_fn::function(globals.ctx(), 1, wrap_is_actually_disabled)?,
-    )?;
-    globals.set(
-        "__tbMarkUserEdited",
-        crate::js::host_fn::function(globals.ctx(), 1, wrap_mark_user_edited)?,
-    )?;
-    globals.set(
-        "__tbBadInput",
-        crate::js::host_fn::function(globals.ctx(), 1, wrap_bad_input)?,
-    )?;
-    globals.set(
-        "__tbSetBadInput",
-        crate::js::host_fn::function(globals.ctx(), 2, wrap_set_bad_input)?,
-    )?;
-    globals.set(
-        "__tbCustomValidity",
-        crate::js::host_fn::function(globals.ctx(), 1, wrap_custom_validity)?,
-    )?;
-    globals.set(
-        "__tbSetCustomValidity",
-        crate::js::host_fn::function(globals.ctx(), 2, wrap_set_custom_validity)?,
-    )?;
-    globals.set(
-        "__tbNumberBuffer",
-        crate::js::host_fn::function(globals.ctx(), 1, wrap_number_buffer)?,
-    )?;
-    globals.set(
-        "__tbSetNumberBuffer",
-        crate::js::host_fn::function(globals.ctx(), 2, wrap_set_number_buffer)?,
-    )?;
-    globals.set(
-        "__tbCaret",
-        crate::js::host_fn::function(globals.ctx(), 1, wrap_caret)?,
-    )?;
-    globals.set(
-        "__tbSetCaret",
-        crate::js::host_fn::function(globals.ctx(), 2, wrap_set_caret)?,
-    )?;
-    globals.set(
-        "__tbOutputValueMode",
-        crate::js::host_fn::function(globals.ctx(), 1, wrap_output_value_mode)?,
-    )?;
-    globals.set(
-        "__tbSetOutputValueMode",
-        crate::js::host_fn::function(globals.ctx(), 2, wrap_set_output_value_mode)?,
-    )?;
-    globals.set(
-        "__tbOutputDefaultValue",
-        crate::js::host_fn::function(globals.ctx(), 1, wrap_output_default_value)?,
-    )?;
-    globals.set(
-        "__tbSetOutputDefaultValue",
-        crate::js::host_fn::function(globals.ctx(), 2, wrap_set_output_default_value)?,
-    )?;
+    crate::js::host_fn::register_host_fns!(
+        globals,
+        globals.ctx(),
+        [
+            ("__tbUserEdited", 1, wrap_user_edited),
+            ("__tbIsActuallyDisabled", 1, wrap_is_actually_disabled),
+            ("__tbMarkUserEdited", 1, wrap_mark_user_edited),
+            ("__tbBadInput", 1, wrap_bad_input),
+            ("__tbSetBadInput", 2, wrap_set_bad_input),
+            ("__tbCustomValidity", 1, wrap_custom_validity),
+            ("__tbSetCustomValidity", 2, wrap_set_custom_validity),
+            ("__tbNumberBuffer", 1, wrap_number_buffer),
+            ("__tbSetNumberBuffer", 2, wrap_set_number_buffer),
+            ("__tbCaret", 1, wrap_caret),
+            ("__tbSetCaret", 2, wrap_set_caret),
+            ("__tbOutputValueMode", 1, wrap_output_value_mode),
+            ("__tbSetOutputValueMode", 2, wrap_set_output_value_mode),
+            ("__tbOutputDefaultValue", 1, wrap_output_default_value),
+            (
+                "__tbSetOutputDefaultValue",
+                2,
+                wrap_set_output_default_value
+            ),
+        ],
+    );
     Ok(())
 }
 

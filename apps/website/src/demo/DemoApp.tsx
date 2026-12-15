@@ -25,11 +25,10 @@ import {
   DUAL_MOBILE_WIDTH,
   MAX_VIEWPORT_WIDTH,
   MIN_VIEWPORT_WIDTH,
-  WEBDRIVER_KEYS,
   canvasPoint,
   clearOverlayCanvas,
   formatError,
-  inputModifiers,
+  keyInputEvent,
   paintCanvas,
   type HopEntry,
   type SessionSlot,
@@ -54,6 +53,7 @@ import { StoragePanel } from "./shell/StoragePanel"
 import { formatConsoleArgs, type ConsoleEntry } from "./shell/console"
 import { drawHighlightBox } from "./shell/overlay"
 import { hopsAtom } from "./hops"
+import { ariaBool } from "./ui"
 
 const PROGRESSIVE_PAINT_INTERVAL_MS = 200
 const MAX_CONSOLE_ENTRIES = 400
@@ -108,8 +108,6 @@ async function tabUrl(tab: WorkerTab): Promise<string> {
     return ""
   }
 }
-
-const ariaBool = (value: boolean): "true" | "false" => (value ? "true" : "false")
 
 function panesFor(lab: LabId): "one" | "two" | "extension" {
   switch (lab) {
@@ -239,6 +237,12 @@ export function DemoApp() {
     return overlayEl
   }
 
+  function resetInspection(): void {
+    pinnedInspect = null
+    pinHighlight = null
+    overlayRefs = null
+  }
+
   function redrawOverlays(hoverHit: InspectHit | null): void {
     if (!overlayEl) return
     clearOverlayCanvas(overlayEl)
@@ -254,15 +258,9 @@ export function DemoApp() {
     if (pinHighlight !== null) {
       drawHighlightBox(overlayEl, { rect: pinHighlight.rect, label: pinHighlight.label })
     }
-    const overlay = activeOverlay()
-    if (overlay !== undefined && overlay !== overlayEl && pickPreviewHit !== null) {
+    if (pickPreviewHit !== null) {
+      const overlay = activeOverlay() ?? overlayEl
       drawHighlightBox(overlay, {
-        rect: pickPreviewRect(pickPreviewHit),
-        label: inspectLabel(pickPreviewHit),
-        dashed: true,
-      })
-    } else if (pickPreviewHit !== null) {
-      drawHighlightBox(overlayEl, {
         rect: pickPreviewRect(pickPreviewHit),
         label: inspectLabel(pickPreviewHit),
         dashed: true,
@@ -666,9 +664,7 @@ export function DemoApp() {
     if (session === getActiveSession()) {
       setUrl(normalized)
     }
-    pinnedInspect = null
-    pinHighlight = null
-    overlayRefs = null
+    resetInspection()
     session.lastRgba = null
     session.lastSource = { kind: "url", url: normalized }
     return runPump(session, {
@@ -682,9 +678,7 @@ export function DemoApp() {
     targetUrl: string,
     html: string,
   ): Promise<boolean> {
-    pinnedInspect = null
-    pinHighlight = null
-    overlayRefs = null
+    resetInspection()
     session.lastRgba = null
     session.lastSource = { kind: "html", url: targetUrl, html }
     return runPump(session, {
@@ -719,31 +713,27 @@ export function DemoApp() {
     return mountSession(active, targetUrl, html)
   }
 
+  async function reloadSession(session: SessionState, active: boolean): Promise<boolean> {
+    const source = session.lastSource
+    if (source.kind === "url") {
+      return active ? openUrlInActive(source.url) : navigateSession(session, source.url)
+    }
+    return active
+      ? openFixtureInActive(source.url, source.html)
+      : mountSession(session, source.url, source.html)
+  }
+
   function reloadActive(): void {
     const active = getActiveSession()
     if (!active) return
-    if (active.lastSource.kind === "url") {
-      void openUrlInActive(active.lastSource.url)
-    } else {
-      void openFixtureInActive(active.lastSource.url, active.lastSource.html)
-    }
+    void reloadSession(active, true)
   }
 
   async function reloadBothSessions(): Promise<void> {
     if (!sessionA) return
     clearHops()
-    if (sessionA.lastSource.kind === "url") {
-      await navigateSession(sessionA, sessionA.lastSource.url)
-    } else {
-      await mountSession(sessionA, sessionA.lastSource.url, sessionA.lastSource.html)
-    }
-    if (sessionB) {
-      if (sessionB.lastSource.kind === "url") {
-        await navigateSession(sessionB, sessionB.lastSource.url)
-      } else {
-        await mountSession(sessionB, sessionB.lastSource.url, sessionB.lastSource.html)
-      }
-    }
+    await reloadSession(sessionA, false)
+    if (sessionB) await reloadSession(sessionB, false)
   }
 
   async function dispatchInputTo(session: SessionState, event: InputEvent): Promise<void> {
@@ -1095,31 +1085,15 @@ export function DemoApp() {
       },
       onKeyDown: (event: KeyboardEvent) => {
         const targetSession = pickTargetSession(slot)
-        if (!targetSession || event.metaKey || event.ctrlKey) return
-        const mapped = WEBDRIVER_KEYS[event.key] ?? (event.key.length === 1 ? event.key : null)
-        if (mapped === null) return
-        event.preventDefault()
-        void dispatchInputTo(targetSession, {
-          tag: "key-down",
-          val: {
-            key: mapped,
-            modifiers: inputModifiers(event),
-          },
-        })
+        if (!targetSession) return
+        const input = keyInputEvent("key-down", event)
+        if (input !== null) void dispatchInputTo(targetSession, input)
       },
       onKeyUp: (event: KeyboardEvent) => {
         const targetSession = pickTargetSession(slot)
-        if (!targetSession || event.metaKey || event.ctrlKey) return
-        const mapped = WEBDRIVER_KEYS[event.key] ?? (event.key.length === 1 ? event.key : null)
-        if (mapped === null) return
-        event.preventDefault()
-        void dispatchInputTo(targetSession, {
-          tag: "key-up",
-          val: {
-            key: mapped,
-            modifiers: inputModifiers(event),
-          },
-        })
+        if (!targetSession) return
+        const input = keyInputEvent("key-up", event)
+        if (input !== null) void dispatchInputTo(targetSession, input)
       },
       onWheel: (event: WheelEvent & { currentTarget: HTMLCanvasElement }) => {
         const targetSession = pickTargetSession(slot)
@@ -1146,8 +1120,7 @@ export function DemoApp() {
   async function selectLab(id: LabId): Promise<void> {
     setLab(id)
     if (!ready()) return
-    pinHighlight = null
-    overlayRefs = null
+    resetInspection()
     redrawOverlays(null)
     flush()
     switch (id) {
@@ -1164,6 +1137,8 @@ export function DemoApp() {
         await openUrlInActive(NOT_AN_IFRAME_URL)
         break
       case "ax-tree":
+      case "screenshot":
+      case "web-extension":
         setStageMode("single")
         await setActiveSlot("a")
         break
@@ -1184,14 +1159,6 @@ export function DemoApp() {
       }
       case "viewports":
         setStageMode("dual")
-        await setActiveSlot("a")
-        break
-      case "screenshot":
-        setStageMode("single")
-        await setActiveSlot("a")
-        break
-      case "web-extension":
-        setStageMode("single")
         await setActiveSlot("a")
         break
       default: {

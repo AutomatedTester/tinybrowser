@@ -8,7 +8,7 @@ use ::extensions::{
 use crate::actor::TabId;
 use crate::browser::{BrowserHandle, TabRegistry};
 use crate::context::UserContextId;
-use crate::extension::{ExtensionApi, ExtensionCaller};
+use crate::extension::{ExtensionApi, ExtensionApiReplyExt, ExtensionCaller};
 
 use super::tabs::resolve_url;
 
@@ -109,7 +109,7 @@ impl WindowsService<'_> {
         for spec in &data.url {
             match resolve_url(caller.extension, spec) {
                 Ok(url) => urls.push(url),
-                Err(message) => return ExtensionApiReply::Error { message },
+                Err(message) => return ExtensionApiReply::error(message),
             }
         }
         if urls.is_empty() {
@@ -126,9 +126,7 @@ impl WindowsService<'_> {
                 let handle = match browser.create_tab_at(&context, index == 0, None).await {
                     Ok(handle) => handle,
                     Err(error) => {
-                        let reply = ExtensionApiReply::Error {
-                            message: error.to_string(),
-                        };
+                        let reply = ExtensionApiReply::error(error.to_string());
                         api.respond(extension, assignment, request_id, reply);
                         return;
                     }
@@ -170,9 +168,7 @@ impl WindowsService<'_> {
                 .or_else(|| first_tab(self.registry, window_id))
             && let Err(error) = self.registry.set_active(tab)
         {
-            return ExtensionApiReply::Error {
-                message: error.to_string(),
-            };
+            return ExtensionApiReply::error(error.to_string());
         }
         // https://developer.chrome.com/docs/extensions/reference/api/windows#event-onFocusChanged — the embedder has one window per user context, so focusing a window focuses the browser.
         if info.focused == Some(true) {
@@ -208,9 +204,7 @@ impl WindowsService<'_> {
             let mut reply = ExtensionApiReply::Value(StructuredValue::Null);
             for tab in tabs {
                 if let Err(error) = browser.close_tab(tab).await {
-                    reply = ExtensionApiReply::Error {
-                        message: error.to_string(),
-                    };
+                    reply = ExtensionApiReply::error(error.to_string());
                     break;
                 }
             }
@@ -364,15 +358,11 @@ fn unsupported_bounds(
 }
 
 fn unsupported(method: &str, option: &str) -> ExtensionApiReply {
-    ExtensionApiReply::Error {
-        message: format!(
-            "chrome.windows.{method} does not support the {option} option in tinybrowser; the embedder has no on-screen window."
-        ),
-    }
+    ExtensionApiReply::error(format!(
+        "chrome.windows.{method} does not support the {option} option in tinybrowser; the embedder has no on-screen window."
+    ))
 }
 
 fn no_window(window_id: i64) -> ExtensionApiReply {
-    ExtensionApiReply::Error {
-        message: format!("No window with id: {window_id}."),
-    }
+    ExtensionApiReply::error(format!("No window with id: {window_id}."))
 }

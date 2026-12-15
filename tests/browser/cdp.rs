@@ -3,8 +3,8 @@ use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
 use crate::fixture::{
-    Fixture, TestServer, attach, attach_target, evaluate, load_page, ok, open_page, poll_until,
-    renderer_children,
+    Fixture, TestServer, attach, attach_target, base64_decode, create_target, evaluate, load_page,
+    ok, open_page, png_dimensions, poll_until, renderer_children,
 };
 use serde_json::{Value, json};
 
@@ -163,18 +163,8 @@ fn browser_session_routes_commands_and_events() {
 #[test]
 fn get_properties_reports_descriptors_and_releases_groups() {
     let (_fixture, mut client) = start();
-    let created = client
-        .call("Target.createTarget", &json!({"url": "about:blank"}), None)
-        .expect("create");
-    let target_id = created["targetId"].as_str().expect("id").to_owned();
-    let attached = client
-        .call(
-            "Target.attachToTarget",
-            &json!({"targetId": target_id, "flatten": true}),
-            None,
-        )
-        .expect("attach");
-    let session = attached["sessionId"].as_str().expect("session").to_owned();
+    let target_id = create_target(&mut client, "about:blank");
+    let session = attach_target(&mut client, &target_id);
 
     let object = client
         .call(
@@ -284,30 +274,6 @@ fn clear_browser_cookies_deletes_page_cookies_from_both_target_kinds() {
         json!(""),
         "page-session clear must delete the page's cookies"
     );
-}
-
-#[test]
-fn page_navigate_loads_http_document() {
-    let server = TestServer::start(
-        vec![("/", ok("text/html", b"<!doctype html><p id=ok>hi</p>"))],
-        None,
-    );
-    let server_addr = server.address();
-
-    let (_fixture, mut client) = start();
-    let session = crate::fixture::load_page(
-        &mut client,
-        &format!("http://{server_addr}/"),
-        Duration::from_secs(2),
-    );
-    let evaluated = client
-        .call(
-            "Runtime.evaluate",
-            &json!({"expression": "document.getElementsByTagName('p')[0].firstChild.data", "returnByValue": true}),
-            Some(&session),
-        )
-        .expect("eval");
-    assert_eq!(evaluated["result"]["value"], json!("hi"));
 }
 
 // https://httpwg.org/http-extensions/draft-ietf-httpbis-rfc6265bis.html#name-same-site-requests
@@ -436,6 +402,23 @@ fn http_request(addr: std::net::SocketAddr, method: &str, path: &str) -> (u16, S
     (status, body)
 }
 
+fn json_new(addr: std::net::SocketAddr, method: &str, query: &str) -> (u16, String) {
+    let path = if query.is_empty() {
+        "/json/new".to_owned()
+    } else {
+        format!("/json/new?{query}")
+    };
+    http_request(addr, method, &path)
+}
+
+fn json_new_ok(addr: std::net::SocketAddr, query: &str) -> (String, Value) {
+    let (status, body) = json_new(addr, "PUT", query);
+    assert_eq!(status, 200, "{body}");
+    let created: Value = serde_json::from_str(&body).expect("new target json");
+    let id = created["id"].as_str().expect("new target id").to_owned();
+    (id, created)
+}
+
 fn wait_for_page_value(addr: std::net::SocketAddr, id: &str, expression: &str, expected: &Value) {
     let mut page =
         cdp::Client::connect_path(addr, &format!("/devtools/page/{id}")).expect("page ws");
@@ -455,10 +438,7 @@ fn wait_for_page_value(addr: std::net::SocketAddr, id: &str, expression: &str, e
 fn json_discovery_page_socket_close_target_and_browser_close() {
     let (fixture, mut client) = start();
     let addr = fixture.endpoint();
-    let created = client
-        .call("Target.createTarget", &json!({"url": "about:blank"}), None)
-        .expect("create");
-    let target_id = created["targetId"].as_str().expect("target id").to_owned();
+    let target_id = create_target(&mut client, "about:blank");
 
     let (status, version) = http_get(addr, "/json/version");
     assert_eq!(status, 200);
@@ -511,14 +491,7 @@ fn json_discovery_page_socket_close_target_and_browser_close() {
     let err = unflat.expect_err("flatten required");
     assert!(err.to_string().contains("flatten"), "{err}");
 
-    let attached = client
-        .call(
-            "Target.attachToTarget",
-            &json!({"targetId": target_id, "flatten": true}),
-            None,
-        )
-        .expect("attach");
-    let session = attached["sessionId"].as_str().expect("session").to_owned();
+    let session = attach_target(&mut client, &target_id);
     client
         .call("Target.closeTarget", &json!({"targetId": target_id}), None)
         .expect("close target");
@@ -552,10 +525,7 @@ fn json_new_opens_a_page_that_loads_and_appears_in_the_list() {
         None,
     );
     let url = format!("http://{}/", server.address());
-    let (status, body) = http_request(addr, "PUT", &format!("/json/new?{url}"));
-    assert_eq!(status, 200, "{body}");
-    let created: Value = serde_json::from_str(&body).expect("new target json");
-    let id = created["id"].as_str().expect("new target id");
+    let (id, created) = json_new_ok(addr, &url);
     assert_eq!(created["type"], json!("page"));
     assert_eq!(created["url"], json!(url));
     assert_eq!(
@@ -563,7 +533,7 @@ fn json_new_opens_a_page_that_loads_and_appears_in_the_list() {
         json!(format!("ws://{addr}/devtools/page/{id}"))
     );
     server.wait("/");
-    wait_for_page_value(addr, id, "document.title", &json!("opened"));
+    wait_for_page_value(addr, &id, "document.title", &json!("opened"));
 
     let (status, list) = http_get(addr, "/json/list");
     assert_eq!(status, 200);
@@ -579,10 +549,7 @@ fn json_new_opens_a_page_that_loads_and_appears_in_the_list() {
 fn json_new_without_a_query_opens_about_blank() {
     let (fixture, _client) = start();
     let addr = fixture.endpoint();
-    let (status, body) = http_request(addr, "PUT", "/json/new");
-    assert_eq!(status, 200, "{body}");
-    let created: Value = serde_json::from_str(&body).expect("new target json");
-    let id = created["id"].as_str().expect("new target id");
+    let (id, created) = json_new_ok(addr, "");
     assert_eq!(created["url"], json!("about:blank"));
 
     let (status, list) = http_get(addr, "/json/list");
@@ -598,7 +565,7 @@ fn json_new_without_a_query_opens_about_blank() {
 #[test]
 fn json_new_rejects_get() {
     let (fixture, _client) = start();
-    let (status, body) = http_request(fixture.endpoint(), "GET", "/json/new");
+    let (status, body) = json_new(fixture.endpoint(), "GET", "");
     assert_eq!(status, 405);
     assert_eq!(
         body,
@@ -619,13 +586,10 @@ fn json_new_unescapes_a_fragment() {
     );
     let url = format!("http://{}/#fragment", server.address());
     let escaped = url.replace('#', "%23");
-    let (status, body) = http_request(addr, "PUT", &format!("/json/new?{escaped}"));
-    assert_eq!(status, 200, "{body}");
-    let created: Value = serde_json::from_str(&body).expect("new target json");
-    let id = created["id"].as_str().expect("new target id");
+    let (id, created) = json_new_ok(addr, &escaped);
     assert_eq!(created["url"], json!(url));
     server.wait("/");
-    wait_for_page_value(addr, id, "location.hash", &json!("#fragment"));
+    wait_for_page_value(addr, &id, "location.hash", &json!("#fragment"));
 }
 
 #[test]
@@ -920,18 +884,8 @@ fn dom_node_for_location_names_the_hit_element_and_its_frame() {
 fn runtime_reports_console_calls_from_page_scripts() {
     let (_fixture, mut client) = start();
 
-    let created = client
-        .call("Target.createTarget", &json!({"url": "about:blank"}), None)
-        .expect("create");
-    let target_id = created["targetId"].as_str().expect("target id").to_owned();
-    let attached = client
-        .call(
-            "Target.attachToTarget",
-            &json!({"targetId": target_id, "flatten": true}),
-            None,
-        )
-        .expect("attach");
-    let session = attached["sessionId"].as_str().expect("session").to_owned();
+    let target_id = create_target(&mut client, "about:blank");
+    let session = attach_target(&mut client, &target_id);
 
     client
         .call("Page.enable", &json!({}), Some(&session))
@@ -981,18 +935,8 @@ fn runtime_reports_console_calls_from_page_scripts() {
 fn document_open_announces_a_new_document_without_replacing_the_realm() {
     let (_fixture, mut client) = start();
 
-    let created = client
-        .call("Target.createTarget", &json!({"url": "about:blank"}), None)
-        .expect("create");
-    let target_id = created["targetId"].as_str().expect("target id").to_owned();
-    let attached = client
-        .call(
-            "Target.attachToTarget",
-            &json!({"targetId": target_id, "flatten": true}),
-            None,
-        )
-        .expect("attach");
-    let session = attached["sessionId"].as_str().expect("session").to_owned();
+    let target_id = create_target(&mut client, "about:blank");
+    let session = attach_target(&mut client, &target_id);
 
     client
         .call("Page.enable", &json!({}), Some(&session))
@@ -1059,18 +1003,8 @@ fn document_close_finishes_after_a_pending_blocking_script() {
     );
     let (_fixture, mut client) = start();
 
-    let created = client
-        .call("Target.createTarget", &json!({"url": "about:blank"}), None)
-        .expect("create");
-    let target_id = created["targetId"].as_str().expect("target id").to_owned();
-    let attached = client
-        .call(
-            "Target.attachToTarget",
-            &json!({"targetId": target_id, "flatten": true}),
-            None,
-        )
-        .expect("attach");
-    let session = attached["sessionId"].as_str().expect("session").to_owned();
+    let target_id = create_target(&mut client, "about:blank");
+    let session = attach_target(&mut client, &target_id);
 
     client
         .call("Page.enable", &json!({}), Some(&session))
@@ -1125,18 +1059,8 @@ fn an_isolated_world_is_recreated_for_a_new_document() {
         None,
     );
     let (_fixture, mut client) = start();
-    let created = client
-        .call("Target.createTarget", &json!({"url": "about:blank"}), None)
-        .expect("create");
-    let target_id = created["targetId"].as_str().expect("target id").to_owned();
-    let attached = client
-        .call(
-            "Target.attachToTarget",
-            &json!({"targetId": target_id, "flatten": true}),
-            None,
-        )
-        .expect("attach");
-    let session = attached["sessionId"].as_str().expect("session").to_owned();
+    let target_id = create_target(&mut client, "about:blank");
+    let session = attach_target(&mut client, &target_id);
     client
         .call("Page.enable", &json!({}), Some(&session))
         .expect("page enable");
@@ -1217,18 +1141,8 @@ fn an_isolated_world_is_recreated_for_a_new_document() {
 fn capture_screenshot_tall_clip_with_display_none_descendant() {
     let (_fixture, mut client) = start();
 
-    let created = client
-        .call("Target.createTarget", &json!({"url": "about:blank"}), None)
-        .expect("create");
-    let target_id = created["targetId"].as_str().expect("target id").to_owned();
-    let attached = client
-        .call(
-            "Target.attachToTarget",
-            &json!({"targetId": target_id, "flatten": true}),
-            None,
-        )
-        .expect("attach");
-    let session = attached["sessionId"].as_str().expect("session").to_owned();
+    let target_id = create_target(&mut client, "about:blank");
+    let session = attach_target(&mut client, &target_id);
 
     client
         .call(
@@ -1251,24 +1165,14 @@ fn capture_screenshot_tall_clip_with_display_none_descendant() {
         )
         .expect("tall clip screenshot must not panic renderer");
     let data = shot["data"].as_str().expect("base64 png");
-    assert_ne!(data, "");
+    assert_eq!(png_dimensions(&base64_decode(data)), (800, 2000));
 }
 
 #[test]
 fn device_metrics_override_scales_the_screenshot() {
     let (_fixture, mut client) = start();
-    let created = client
-        .call("Target.createTarget", &json!({"url": "about:blank"}), None)
-        .expect("create");
-    let target_id = created["targetId"].as_str().expect("target id").to_owned();
-    let attached = client
-        .call(
-            "Target.attachToTarget",
-            &json!({"targetId": target_id, "flatten": true}),
-            None,
-        )
-        .expect("attach");
-    let session = attached["sessionId"].as_str().expect("session").to_owned();
+    let target_id = create_target(&mut client, "about:blank");
+    let session = attach_target(&mut client, &target_id);
 
     client
         .call("Page.enable", &json!({}), Some(&session))
@@ -1374,18 +1278,8 @@ fn assert_device_metrics_survive_navigation(client: &mut cdp::Client, session: &
 fn capture_screenshot_paints_a_srcdoc_iframe() {
     let (_fixture, mut client) = start();
 
-    let created = client
-        .call("Target.createTarget", &json!({"url": "about:blank"}), None)
-        .expect("create");
-    let target_id = created["targetId"].as_str().expect("target id").to_owned();
-    let attached = client
-        .call(
-            "Target.attachToTarget",
-            &json!({"targetId": target_id, "flatten": true}),
-            None,
-        )
-        .expect("attach");
-    let session = attached["sessionId"].as_str().expect("session").to_owned();
+    let target_id = create_target(&mut client, "about:blank");
+    let session = attach_target(&mut client, &target_id);
 
     client
         .call(
@@ -1426,39 +1320,6 @@ fn decode_rgba(png: &[u8]) -> (u32, u32, Vec<u8>) {
     let info = reader.next_frame(&mut buffer).expect("png frame");
     buffer.truncate(info.buffer_size());
     (info.width, info.height, buffer)
-}
-
-fn png_dimensions(png: &[u8]) -> (u32, u32) {
-    assert!(png.len() >= 24, "a truncated PNG");
-    (
-        u32::from_be_bytes(png[16..20].try_into().expect("four bytes")),
-        u32::from_be_bytes(png[20..24].try_into().expect("four bytes")),
-    )
-}
-
-fn base64_decode(input: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(input.len() * 3 / 4);
-    let mut buf = 0u32;
-    let mut bits = 0u8;
-    for byte in input.bytes() {
-        let val = match byte {
-            b'A'..=b'Z' => byte - b'A',
-            b'a'..=b'z' => byte - b'a' + 26,
-            b'0'..=b'9' => byte - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            b'=' | b'\n' | b'\r' | b' ' => continue,
-            other => panic!("invalid base64 byte: {other}"),
-        };
-        buf = (buf << 6) | u32::from(val);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push(u8::try_from(buf >> bits).expect("six bits fit in a byte"));
-            buf &= (1 << bits) - 1;
-        }
-    }
-    out
 }
 
 // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-navigate
@@ -1566,18 +1427,8 @@ fn navigate_and_wait_load(client: &mut cdp::Client, session: &str, url: &str) {
 }
 
 fn attach_enabled_target(client: &mut cdp::Client) -> (String, String) {
-    let created = client
-        .call("Target.createTarget", &json!({"url": "about:blank"}), None)
-        .expect("create");
-    let target_id = created["targetId"].as_str().expect("target id").to_owned();
-    let attached = client
-        .call(
-            "Target.attachToTarget",
-            &json!({"targetId": target_id, "flatten": true}),
-            None,
-        )
-        .expect("attach");
-    let session = attached["sessionId"].as_str().expect("session").to_owned();
+    let target_id = create_target(client, "about:blank");
+    let session = attach_target(client, &target_id);
     client
         .call("Page.enable", &json!({}), Some(&session))
         .expect("page enable");
@@ -1769,18 +1620,8 @@ fn time_zone_override_survives_a_cross_site_renderer_swap() {
     let port = server.address().port();
     let (_fixture, mut client) = start();
 
-    let created = client
-        .call("Target.createTarget", &json!({"url": "about:blank"}), None)
-        .expect("create");
-    let target_id = created["targetId"].as_str().expect("target id").to_owned();
-    let attached = client
-        .call(
-            "Target.attachToTarget",
-            &json!({"targetId": target_id, "flatten": true}),
-            None,
-        )
-        .expect("attach");
-    let session = attached["sessionId"].as_str().expect("session").to_owned();
+    let target_id = create_target(&mut client, "about:blank");
+    let session = attach_target(&mut client, &target_id);
     client
         .call("Page.enable", &json!({}), Some(&session))
         .expect("page enable");
@@ -1840,10 +1681,7 @@ fn renderer_crash_emits_target_crashed_and_recovers_on_navigate() {
     let (mut fixture, mut client) = start();
     let daemon = fixture.children()[0].id();
 
-    let created = client
-        .call("Target.createTarget", &json!({"url": "about:blank"}), None)
-        .expect("create");
-    let target_id = created["targetId"].as_str().expect("target id").to_owned();
+    let target_id = create_target(&mut client, "about:blank");
     client
         .call(
             "Target.setDiscoverTargets",

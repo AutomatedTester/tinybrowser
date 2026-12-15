@@ -220,6 +220,47 @@ impl DomainList {
     }
 }
 
+// https://source.chromium.org/chromium/chromium/src/+/main:components/url_pattern_index/url_pattern_index.cc — a domain condition has an optional included list and an excluded list; a host matches when it matches an included entry (or no list exists) and no more-specific excluded entry
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct DomainSet {
+    included: DomainList,
+    excluded: DomainList,
+}
+
+impl DomainSet {
+    pub(crate) fn new(included: DomainList, excluded: DomainList) -> Self {
+        Self { included, excluded }
+    }
+
+    pub(crate) fn included(&self) -> &DomainList {
+        &self.included
+    }
+
+    pub(crate) fn excluded(&self) -> &DomainList {
+        &self.excluded
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.included.is_empty() && self.excluded.is_empty()
+    }
+
+    pub(crate) fn included_is_empty(&self) -> bool {
+        self.included.is_empty()
+    }
+
+    pub(crate) fn matches(&self, host: &str) -> bool {
+        let included = if self.included.is_empty() {
+            1
+        } else {
+            self.included.longest_match(host)
+        };
+        if included == 0 {
+            return false;
+        }
+        self.excluded.longest_match(host) < included
+    }
+}
+
 // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#type-HeaderInfo
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct HeaderCondition {
@@ -308,12 +349,9 @@ pub struct Rule {
     pub(crate) priority: u32,
     pub(crate) index_priority: u64,
     pub(crate) filter: Filter,
-    pub(crate) initiator_domains: DomainList,
-    pub(crate) excluded_initiator_domains: DomainList,
-    pub(crate) request_domains: DomainList,
-    pub(crate) excluded_request_domains: DomainList,
-    pub(crate) top_domains: DomainList,
-    pub(crate) excluded_top_domains: DomainList,
+    pub(crate) initiator_domains: DomainSet,
+    pub(crate) request_domains: DomainSet,
+    pub(crate) top_domains: DomainSet,
     pub(crate) resource_types: TypeMask,
     pub(crate) request_methods: MethodMask,
     pub(crate) domain_type: Option<DomainType>,
@@ -425,45 +463,21 @@ impl Rule {
     // https://source.chromium.org/chromium/chromium/src/+/main:components/url_pattern_index/url_pattern_index.cc;l=853
     fn initiator_matches(&self, initiator_host: Option<&str>) -> bool {
         let Some(host) = initiator_host else {
-            return self.initiator_domains.is_empty() && self.excluded_initiator_domains.is_empty();
+            return self.initiator_domains.is_empty();
         };
-        let included = if self.initiator_domains.is_empty() {
-            1
-        } else {
-            self.initiator_domains.longest_match(host)
-        };
-        if included == 0 {
-            return false;
-        }
-        self.excluded_initiator_domains.longest_match(host) < included
+        self.initiator_domains.matches(host)
     }
 
     fn request_domains_match(&self, input: &MatchInput<'_>) -> bool {
         let host = &input.spec[input.host_start..input.host_end];
-        let included = if self.request_domains.is_empty() {
-            1
-        } else {
-            self.request_domains.longest_match(host)
-        };
-        if included == 0 {
-            return false;
-        }
-        self.excluded_request_domains.longest_match(host) < included
+        self.request_domains.matches(host)
     }
 
     fn top_domains_match(&self, top_host: Option<&str>) -> bool {
         let Some(host) = top_host else {
-            return self.top_domains.is_empty();
+            return self.top_domains.included_is_empty();
         };
-        let included = if self.top_domains.is_empty() {
-            1
-        } else {
-            self.top_domains.longest_match(host)
-        };
-        if included == 0 {
-            return false;
-        }
-        self.excluded_top_domains.longest_match(host) < included
+        self.top_domains.matches(host)
     }
 
     fn tab_matches(&self, tab_id: Option<i64>) -> bool {

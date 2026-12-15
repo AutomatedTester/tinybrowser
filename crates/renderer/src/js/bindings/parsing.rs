@@ -291,19 +291,21 @@ fn parse_string_document<'js>(
 
 // https://xhr.spec.whatwg.org/#document-response
 pub(super) fn install_xhr_parse(ctx: &Ctx<'_>) -> Result<()> {
-    crate::js::bridge::object(ctx)?.set(
-        "__tbXhrParseDocument",
-        crate::js::host_fn::function(ctx, 3, wrap_xhr_parse_document)?,
-    )?;
+    crate::js::host_fn::register_host_fns!(
+        crate::js::bridge::object(ctx)?,
+        ctx,
+        [("__tbXhrParseDocument", 3, wrap_xhr_parse_document)]
+    );
     Ok(())
 }
 
 // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-document-parsehtmlunsafe
 pub(super) fn install_document_parse(ctx: &Ctx<'_>) -> Result<()> {
-    crate::js::bridge::object(ctx)?.set(
-        "__tbParseHTMLDocument",
-        crate::js::host_fn::function(ctx, 1, wrap_parse_html_document)?,
-    )?;
+    crate::js::host_fn::register_host_fns!(
+        crate::js::bridge::object(ctx)?,
+        ctx,
+        [("__tbParseHTMLDocument", 1, wrap_parse_html_document)]
+    );
     Ok(())
 }
 

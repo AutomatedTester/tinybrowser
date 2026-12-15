@@ -14,167 +14,127 @@ pub(super) fn install(ctx: &Ctx<'_>) -> Result<()> {
 }
 
 fn install_style_functions(bridge: &Object<'_>) -> Result<()> {
-    bridge.set(
-        "__tb_css_supports_declaration",
-        crate::js::host_fn::function(bridge.ctx(), 2, wrap_css_supports_declaration)?,
-    )?;
-    bridge.set(
-        "__tb_css_supports_condition",
-        crate::js::host_fn::function(bridge.ctx(), 1, wrap_css_supports_condition)?,
-    )?;
-    bridge.set(
-        "__tb_style_property_supported",
-        crate::js::host_fn::function(bridge.ctx(), 1, wrap_style_property_supported)?,
-    )?;
-    bridge.set(
-        "__tb_inline_style_css_text",
-        crate::js::host_fn::function(bridge.ctx(), 1, wrap_inline_style_css_text)?,
-    )?;
-    bridge.set(
-        "__tb_inline_style_property_names",
-        crate::js::host_fn::function(bridge.ctx(), 1, wrap_inline_style_property_names)?,
-    )?;
-    bridge.set(
-        "__tb_inline_style_get_property",
-        crate::js::host_fn::function(bridge.ctx(), 2, wrap_inline_style_get_property)?,
-    )?;
-    bridge.set(
-        "__tb_inline_style_set_css_text",
-        crate::js::host_fn::function(bridge.ctx(), 2, wrap_inline_style_set_css_text)?,
-    )?;
-    bridge.set(
-        "__tb_inline_style_set_property",
-        crate::js::host_fn::function(bridge.ctx(), 4, wrap_inline_style_set_property)?,
-    )?;
-    bridge.set(
-        "__tb_inline_style_remove_property",
-        crate::js::host_fn::function(bridge.ctx(), 2, wrap_inline_style_remove_property)?,
-    )?;
+    crate::js::host_fn::register_host_fns!(
+        bridge,
+        bridge.ctx(),
+        [
+            (
+                "__tb_css_supports_declaration",
+                2,
+                wrap_css_supports_declaration
+            ),
+            (
+                "__tb_css_supports_condition",
+                1,
+                wrap_css_supports_condition
+            ),
+            (
+                "__tb_style_property_supported",
+                1,
+                wrap_style_property_supported
+            ),
+            ("__tb_inline_style_css_text", 1, wrap_inline_style_css_text),
+            (
+                "__tb_inline_style_property_names",
+                1,
+                wrap_inline_style_property_names
+            ),
+            (
+                "__tb_inline_style_get_property",
+                2,
+                wrap_inline_style_get_property
+            ),
+            (
+                "__tb_inline_style_set_css_text",
+                2,
+                wrap_inline_style_set_css_text
+            ),
+            (
+                "__tb_inline_style_set_property",
+                4,
+                wrap_inline_style_set_property
+            ),
+            (
+                "__tb_inline_style_remove_property",
+                2,
+                wrap_inline_style_remove_property
+            ),
+        ],
+    );
     Ok(())
 }
 
 fn install_sheet_functions(bridge: &Object<'_>) -> Result<()> {
-    bridge.set(
-        "__tb_sheet_owner_nodes",
-        crate::js::host_fn::function(bridge.ctx(), 1, wrap_sheet_owner_nodes)?,
-    )?;
-    bridge.set(
-        "__tb_node_sheet_id",
-        crate::js::host_fn::function(bridge.ctx(), 1, wrap_node_sheet_id)?,
-    )?;
-    bridge.set(
-        "__tb_hold_node_sheet",
-        crate::js::host_fn::function(bridge.ctx(), 1, wrap_hold_node_sheet)?,
-    )?;
-    bridge.set(
-        "__tb_sheet_generation",
-        crate::js::host_fn::function(bridge.ctx(), 0, wrap_sheet_generation)?,
-    )?;
-    bridge.set(
-        "__tb_sheet_origin_state",
-        crate::js::host_fn::function(bridge.ctx(), 2, wrap_sheet_origin_state)?,
-    )?;
-    bridge.set(
-        "__tb_sheet_disabled",
-        crate::js::host_fn::function(bridge.ctx(), 2, wrap_sheet_disabled)?,
-    )?;
-    bridge.set(
-        "__tb_set_sheet_disabled",
-        crate::js::host_fn::function(bridge.ctx(), 3, wrap_set_sheet_disabled)?,
-    )?;
-    bridge.set(
-        "__tb_sheet_rule_count",
-        crate::js::host_fn::function(bridge.ctx(), 3, wrap_sheet_rule_count)?,
-    )?;
-    bridge.set(
-        "__tb_sheet_rule_info",
-        crate::js::host_fn::function(bridge.ctx(), 3, wrap_sheet_rule_info)?,
-    )?;
-    bridge.set(
-        "__tb_sheet_style_css_text",
-        crate::js::host_fn::function(bridge.ctx(), 3, wrap_sheet_style_css_text)?,
-    )?;
-    bridge.set(
-        "__tb_sheet_style_get_property",
-        crate::js::host_fn::function(bridge.ctx(), 4, wrap_sheet_style_get_property)?,
-    )?;
-    bridge.set(
-        "__tb_sheet_style_names",
-        crate::js::host_fn::function(bridge.ctx(), 3, wrap_sheet_style_names)?,
-    )?;
-    bridge.set(
-        "__tb_sheet_style_set_property",
-        crate::js::host_fn::function(bridge.ctx(), 6, wrap_sheet_style_set_property)?,
-    )?;
-    bridge.set(
-        "__tb_sheet_style_set_css_text",
-        crate::js::host_fn::function(bridge.ctx(), 4, wrap_sheet_style_set_css_text)?,
-    )?;
-    bridge.set(
-        "__tb_sheet_rule_set_selector_text",
-        crate::js::host_fn::function(bridge.ctx(), 4, wrap_sheet_rule_set_selector_text)?,
-    )?;
-    bridge.set(
-        "__tb_sheet_rule_set_media",
-        crate::js::host_fn::function(bridge.ctx(), 4, wrap_sheet_rule_set_media)?,
-    )?;
-    bridge.set(
-        "__tb_sheet_rule_set_key_text",
-        crate::js::host_fn::function(bridge.ctx(), 4, wrap_sheet_rule_set_key_text)?,
-    )?;
-    bridge.set(
-        "__tb_sheet_rule_set_name",
-        crate::js::host_fn::function(bridge.ctx(), 4, wrap_sheet_rule_set_name)?,
-    )?;
-    bridge.set(
-        "__tb_sheet_find_keyframe",
-        crate::js::host_fn::function(bridge.ctx(), 4, wrap_sheet_find_keyframe)?,
-    )?;
-    bridge.set(
-        "__tb_sheet_import_sheet",
-        crate::js::host_fn::function(bridge.ctx(), 3, wrap_sheet_import_sheet)?,
-    )?;
-    bridge.set(
-        "__tb_sheet_insert_rule",
-        crate::js::host_fn::function(bridge.ctx(), 5, wrap_sheet_insert_rule)?,
-    )?;
-    bridge.set(
-        "__tb_sheet_delete_rule",
-        crate::js::host_fn::function(bridge.ctx(), 4, wrap_sheet_delete_rule)?,
-    )?;
+    crate::js::host_fn::register_host_fns!(
+        bridge,
+        bridge.ctx(),
+        [
+            ("__tb_sheet_owner_nodes", 1, wrap_sheet_owner_nodes),
+            ("__tb_node_sheet_id", 1, wrap_node_sheet_id),
+            ("__tb_hold_node_sheet", 1, wrap_hold_node_sheet),
+            ("__tb_sheet_generation", 0, wrap_sheet_generation),
+            ("__tb_sheet_origin_state", 2, wrap_sheet_origin_state),
+            ("__tb_sheet_disabled", 2, wrap_sheet_disabled),
+            ("__tb_set_sheet_disabled", 3, wrap_set_sheet_disabled),
+            ("__tb_sheet_rule_count", 3, wrap_sheet_rule_count),
+            ("__tb_sheet_rule_info", 3, wrap_sheet_rule_info),
+            ("__tb_sheet_style_css_text", 3, wrap_sheet_style_css_text),
+            (
+                "__tb_sheet_style_get_property",
+                4,
+                wrap_sheet_style_get_property
+            ),
+            ("__tb_sheet_style_names", 3, wrap_sheet_style_names),
+            (
+                "__tb_sheet_style_set_property",
+                6,
+                wrap_sheet_style_set_property
+            ),
+            (
+                "__tb_sheet_style_set_css_text",
+                4,
+                wrap_sheet_style_set_css_text
+            ),
+            (
+                "__tb_sheet_rule_set_selector_text",
+                4,
+                wrap_sheet_rule_set_selector_text
+            ),
+            ("__tb_sheet_rule_set_media", 4, wrap_sheet_rule_set_media),
+            (
+                "__tb_sheet_rule_set_key_text",
+                4,
+                wrap_sheet_rule_set_key_text
+            ),
+            ("__tb_sheet_rule_set_name", 4, wrap_sheet_rule_set_name),
+            ("__tb_sheet_find_keyframe", 4, wrap_sheet_find_keyframe),
+            ("__tb_sheet_import_sheet", 3, wrap_sheet_import_sheet),
+            ("__tb_sheet_insert_rule", 5, wrap_sheet_insert_rule),
+            ("__tb_sheet_delete_rule", 4, wrap_sheet_delete_rule),
+        ],
+    );
     install_constructable_sheet_functions(bridge)
 }
 
 // https://drafts.csswg.org/cssom/#the-cssstylesheet-interface
 fn install_constructable_sheet_functions(bridge: &Object<'_>) -> Result<()> {
-    bridge.set(
-        "__tb_create_sheet",
-        crate::js::host_fn::function(bridge.ctx(), 5, wrap_create_sheet)?,
-    )?;
-    bridge.set(
-        "__tb_replace_sheet",
-        crate::js::host_fn::function(bridge.ctx(), 4, wrap_replace_sheet)?,
-    )?;
-    bridge.set(
-        "__tb_sheet_media_text",
-        crate::js::host_fn::function(bridge.ctx(), 2, wrap_sheet_media_text)?,
-    )?;
-    bridge.set(
-        "__tb_set_sheet_media_text",
-        crate::js::host_fn::function(bridge.ctx(), 3, wrap_set_sheet_media_text)?,
-    )?;
-    bridge.set(
-        "__tb_cssom_sheet_disabled",
-        crate::js::host_fn::function(bridge.ctx(), 2, wrap_cssom_sheet_disabled)?,
-    )?;
-    bridge.set(
-        "__tb_set_cssom_sheet_disabled",
-        crate::js::host_fn::function(bridge.ctx(), 3, wrap_set_cssom_sheet_disabled)?,
-    )?;
-    bridge.set(
-        "__tb_set_adopted_sheets",
-        crate::js::host_fn::function(bridge.ctx(), 2, wrap_set_adopted_sheets)?,
-    )?;
+    crate::js::host_fn::register_host_fns!(
+        bridge,
+        bridge.ctx(),
+        [
+            ("__tb_create_sheet", 5, wrap_create_sheet),
+            ("__tb_replace_sheet", 4, wrap_replace_sheet),
+            ("__tb_sheet_media_text", 2, wrap_sheet_media_text),
+            ("__tb_set_sheet_media_text", 3, wrap_set_sheet_media_text),
+            ("__tb_cssom_sheet_disabled", 2, wrap_cssom_sheet_disabled),
+            (
+                "__tb_set_cssom_sheet_disabled",
+                3,
+                wrap_set_cssom_sheet_disabled
+            ),
+            ("__tb_set_adopted_sheets", 2, wrap_set_adopted_sheets),
+        ],
+    );
     Ok(())
 }
 

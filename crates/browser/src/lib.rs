@@ -61,10 +61,10 @@ pub use extension::extension_requirements;
 #[cfg(not(target_family = "wasm"))]
 pub use extension::read_unpacked_extension;
 pub use extension::{
-    DYNAMIC_RULESET_ID, DebuggerSink, DebuggerTransport, DnrApiError, ExtensionActionChange,
-    ExtensionActionClick, ExtensionActionError, ExtensionActionResult, ExtensionActionView,
-    ExtensionInstallError, ExtensionInstallSource, ExtensionRequirements, ExtensionSourceKind,
-    ExtensionTestConfig, ExtensionTestEvent, ExtensionTriggerError, ExtensionUninstallError,
+    DYNAMIC_RULESET_ID, DebuggerSink, DebuggerTransport, DnrApiError, ExtensionActionClick,
+    ExtensionActionError, ExtensionActionResult, ExtensionActionView, ExtensionInstallError,
+    ExtensionInstallSource, ExtensionRequirements, ExtensionSourceKind, ExtensionTestConfig,
+    ExtensionTestEvent, ExtensionTriggerError, ExtensionUninstallError,
     GUARANTEED_MINIMUM_STATIC_RULES, GrantedPermissions, InstallLifetime, InstalledExtension,
     MAX_NUMBER_OF_DYNAMIC_RULES, MAX_NUMBER_OF_ENABLED_STATIC_RULESETS, MAX_NUMBER_OF_REGEX_RULES,
     MAX_NUMBER_OF_SESSION_RULES, MAX_NUMBER_OF_STATIC_RULESETS, MAX_NUMBER_OF_UNSAFE_DYNAMIC_RULES,

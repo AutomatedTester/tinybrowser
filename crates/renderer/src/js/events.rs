@@ -294,6 +294,30 @@ impl<'js> event_generated::Event<'js> for JsEvent {
     }
 }
 
+fn add_event_listener_parsed<'js>(
+    ctx: &Ctx<'js>,
+    target: EventTargetKey,
+    typ: rquickjs::String<'js>,
+    callback: Value<'js>,
+    options: event_target_generated::AddEventListenerOptionsOrBoolean,
+) -> Result<()> {
+    let callback = listener_callback(ctx, callback)?;
+    let options = listener_options(options);
+    add_listener_parsed(ctx, target, typ.to_string()?, callback, options)
+}
+
+fn remove_event_listener_parsed<'js>(
+    ctx: &Ctx<'js>,
+    target: EventTargetKey,
+    typ: rquickjs::String<'js>,
+    callback: Value<'js>,
+    options: event_target_generated::BooleanOrEventListenerOptions,
+) -> Result<()> {
+    let callback = listener_callback(ctx, callback)?;
+    let capture = remove_capture(options);
+    remove_listener_parsed(ctx, target, &typ.to_string()?, callback.as_ref(), capture)
+}
+
 // https://dom.spec.whatwg.org/#interface-eventtarget
 #[derive(Trace, rquickjs::JsLifetime)]
 pub struct JsEventTarget {
@@ -317,12 +341,10 @@ impl<'js> event_target_generated::EventTarget<'js> for JsEventTarget {
         options: event_target_generated::AddEventListenerOptionsOrBoolean,
     ) -> Result<()> {
         register_standalone(&ctx, self.id, &this)?;
-        let callback = listener_callback(&ctx, callback)?;
-        let options = listener_options(options);
-        add_listener_parsed(
+        add_event_listener_parsed(
             &ctx,
             EventTargetKey::Standalone(self.id),
-            typ.to_string()?,
+            typ,
             callback,
             options,
         )
@@ -338,14 +360,12 @@ impl<'js> event_target_generated::EventTarget<'js> for JsEventTarget {
         options: event_target_generated::BooleanOrEventListenerOptions,
     ) -> Result<()> {
         register_standalone(&ctx, self.id, &this)?;
-        let callback = listener_callback(&ctx, callback)?;
-        let capture = remove_capture(options);
-        remove_listener_parsed(
+        remove_event_listener_parsed(
             &ctx,
             EventTargetKey::Standalone(self.id),
-            &typ.to_string()?,
-            callback.as_ref(),
-            capture,
+            typ,
+            callback,
+            options,
         )
     }
 
@@ -370,12 +390,10 @@ impl<'js> event_target_generated::EventTarget<'js> for JsNode {
         callback: Value<'js>,
         options: event_target_generated::AddEventListenerOptionsOrBoolean,
     ) -> Result<()> {
-        let callback = listener_callback(&ctx, callback)?;
-        let options = listener_options(options);
-        add_listener_parsed(
+        add_event_listener_parsed(
             &ctx,
             EventTargetKey::Node(self.node_id()),
-            typ.to_string()?,
+            typ,
             callback,
             options,
         )
@@ -389,14 +407,12 @@ impl<'js> event_target_generated::EventTarget<'js> for JsNode {
         callback: Value<'js>,
         options: event_target_generated::BooleanOrEventListenerOptions,
     ) -> Result<()> {
-        let callback = listener_callback(&ctx, callback)?;
-        let capture = remove_capture(options);
-        remove_listener_parsed(
+        remove_event_listener_parsed(
             &ctx,
             EventTargetKey::Node(self.node_id()),
-            &typ.to_string()?,
-            callback.as_ref(),
-            capture,
+            typ,
+            callback,
+            options,
         )
     }
 
@@ -443,23 +459,21 @@ pub(crate) fn remove_capture(
 
 pub(crate) fn install_event_target_bridge(ctx: &Ctx<'_>) -> Result<()> {
     let bridge = super::bridge::object(ctx)?;
-    bridge.set(
-        "__tbDispatchTargetTrusted",
-        crate::js::host_fn::function(ctx, 2, wrap_dispatch_trusted_bridge)?,
-    )?;
+    crate::js::host_fn::register_host_fns!(
+        bridge,
+        ctx,
+        [("__tbDispatchTargetTrusted", 2, wrap_dispatch_trusted_bridge)]
+    );
     // https://dom.spec.whatwg.org/#concept-event-listener-inner-invoke
-    bridge.set(
-        "__tbCurrentEvent",
-        crate::js::host_fn::function(ctx, 0, wrap_current_event)?,
-    )?;
-    bridge.set(
-        "__tbEventDispatching",
-        crate::js::host_fn::function(ctx, 1, wrap_event_dispatching_bridge)?,
-    )?;
-    bridge.set(
-        "__tbIsEvent",
-        crate::js::host_fn::function(ctx, 1, wrap_is_event_bridge)?,
-    )?;
+    crate::js::host_fn::register_host_fns!(
+        bridge,
+        ctx,
+        [
+            ("__tbCurrentEvent", 0, wrap_current_event),
+            ("__tbEventDispatching", 1, wrap_event_dispatching_bridge),
+            ("__tbIsEvent", 1, wrap_is_event_bridge),
+        ],
+    );
     Ok(())
 }
 
@@ -648,24 +662,31 @@ fn set_custom_event_prototype<'js>(ctx: &Ctx<'js>, class: &Class<'js, JsEvent>) 
     set_exposed_event_prototype(ctx, class, "CustomEvent")
 }
 
+fn event_from_constructor_args<'js>(
+    ctx: &Ctx<'js>,
+    args: Rest<Value<'js>>,
+) -> Result<Class<'js, JsEvent>> {
+    let mut args = args.0.into_iter();
+    let Some(typ) = args.next() else {
+        return Err(Exception::throw_type(
+            ctx,
+            "1 argument required, but only 0 present",
+        ));
+    };
+    let typ = bindings::webidl_to_string(ctx, typ)?;
+    let init = args
+        .next()
+        .unwrap_or_else(|| Value::new_undefined(ctx.clone()));
+    let init = event_generated::EventInit::from_object(ctx, &init)?;
+    realm_event(ctx, JsEvent::from_init(typ, &init))
+}
+
 // https://dom.spec.whatwg.org/#dom-customevent-customevent
 pub(crate) fn construct_custom_event<'js>(
     ctx: Ctx<'js>,
     args: Rest<Value<'js>>,
 ) -> Result<Value<'js>> {
-    let mut args = args.0.into_iter();
-    let Some(typ) = args.next() else {
-        return Err(Exception::throw_type(
-            &ctx,
-            "1 argument required, but only 0 present",
-        ));
-    };
-    let typ = bindings::webidl_to_string(&ctx, typ)?;
-    let init = args
-        .next()
-        .unwrap_or_else(|| Value::new_undefined(ctx.clone()));
-    let init = event_generated::EventInit::from_object(&ctx, &init)?;
-    let class = realm_event(&ctx, JsEvent::from_init(typ, &init))?;
+    let class = event_from_constructor_args(&ctx, args)?;
     set_custom_event_prototype(&ctx, &class)?;
     Ok(Class::into_value(class))
 }
@@ -705,19 +726,7 @@ pub(crate) fn construct_security_policy_violation_event<'js>(
     ctx: Ctx<'js>,
     args: Rest<Value<'js>>,
 ) -> Result<Value<'js>> {
-    let mut args = args.0.into_iter();
-    let Some(typ) = args.next() else {
-        return Err(Exception::throw_type(
-            &ctx,
-            "1 argument required, but only 0 present",
-        ));
-    };
-    let typ = bindings::webidl_to_string(&ctx, typ)?;
-    let init = args
-        .next()
-        .unwrap_or_else(|| Value::new_undefined(ctx.clone()));
-    let init = event_generated::EventInit::from_object(&ctx, &init)?;
-    let class = realm_event(&ctx, JsEvent::from_init(typ, &init))?;
+    let class = event_from_constructor_args(&ctx, args)?;
     if bindings::world(&ctx)?
         .borrow()
         .event_ctors

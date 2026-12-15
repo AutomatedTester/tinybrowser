@@ -27,6 +27,7 @@ use serde_json::json;
 use tokio::sync::{Notify, broadcast};
 use url::Url;
 
+use super::ExtensionApiReplyExt;
 use super::TabGroups;
 use super::action::{ExtensionActionState, ExtensionActionView};
 use super::events::ExtensionEventHub;
@@ -35,6 +36,7 @@ use super::navigation::NavigationState;
 use super::prefs::{ExtensionPrefs, event_listener_name};
 use super::registry::ExtensionRegistry;
 use super::test::{ExtensionTestConfig, ExtensionTestEvent, TestState};
+use super::wire_id;
 use crate::actor::TabId;
 use crate::browser::{TabChange, TabRegistry, TabSnapshot};
 use crate::profile::store::ProfileStorage;
@@ -359,10 +361,10 @@ impl ExtensionApi {
             .duration_since(UNIX_EPOCH)
             .map_or(0.0, |elapsed| elapsed.as_secs_f64() * 1000.0);
         let event = WebNavigationApiEvent::CreatedNavigationTarget {
-            source_tab_id: i64::try_from(source_tab.get()).unwrap_or(i64::MAX),
+            source_tab_id: wire_id(source_tab.get()),
             source_process_id: super::renderer_process_id(),
-            source_frame_id: i64::try_from(source_frame.get()).unwrap_or(i64::MAX),
-            tab_id: i64::try_from(tab.get()).unwrap_or(i64::MAX),
+            source_frame_id: wire_id(source_frame.get()),
+            tab_id: wire_id(tab.get()),
             url: url.to_string(),
             time_stamp: timestamp,
         };
@@ -449,7 +451,7 @@ impl ExtensionApi {
                     window_id,
                     is_window_closing,
                 } => ExtensionApiEvent::Tabs(TabsApiEvent::Removed {
-                    tab_id: i64::try_from(tab_id.get()).unwrap_or(i64::MAX),
+                    tab_id: wire_id(tab_id.get()),
                     window_id: *window_id,
                     is_window_closing: *is_window_closing,
                 }),
@@ -565,11 +567,7 @@ impl ExtensionApi {
         {
             return true;
         }
-        self.active_tab_allows(
-            extension,
-            i64::try_from(snapshot.id.get()).unwrap_or(i64::MAX),
-            url,
-        )
+        self.active_tab_allows(extension, wire_id(snapshot.id.get()), url)
     }
 
     // https://source.chromium.org/chromium/chromium/src/+/main:extensions/common/permissions/permissions_data.cc — capture needs <all_urls> (or a matching host grant) or an activeTab grant on the tab.
@@ -587,11 +585,7 @@ impl ExtensionApi {
             return true;
         }
         granted.allows_api(Permission::ActiveTab)
-            && self.active_tab_allows(
-                extension,
-                i64::try_from(snapshot.id.get()).unwrap_or(i64::MAX),
-                &snapshot.url,
-            )
+            && self.active_tab_allows(extension, wire_id(snapshot.id.get()), &snapshot.url)
     }
 
     // https://developer.chrome.com/docs/extensions/reference/api — an asynchronous API reply settles the exact context that awaited it.
@@ -915,9 +909,9 @@ impl ExtensionApi {
     ) -> Result<(), ExtensionApiReply> {
         self.require(caller.extension, Permission::UserScripts)?;
         if !self.user_scripts_enabled {
-            return Err(ExtensionApiReply::Error {
-                message: "The userScripts API is not available. The user must enable user scripts for this extension.".to_owned(),
-            });
+            return Err(ExtensionApiReply::error(
+                "The userScripts API is not available. The user must enable user scripts for this extension.",
+            ));
         }
         Ok(())
     }
@@ -1008,12 +1002,10 @@ impl ExtensionApi {
         }
         let extension = caller.extension;
         match call {
-            ScriptingApiCall::RegisterContentScripts { scripts } => {
-                match self.register_content_scripts(extension, scripts) {
-                    Ok(()) => ExtensionApiReply::Value(StructuredValue::Null),
-                    Err(message) => ExtensionApiReply::Error { message },
-                }
-            }
+            ScriptingApiCall::RegisterContentScripts { scripts } => ExtensionApiReply::from_result(
+                self.register_content_scripts(extension, scripts)
+                    .map(|()| StructuredValue::Null),
+            ),
             ScriptingApiCall::GetRegisteredContentScripts { ids } => {
                 ExtensionApiReply::Value(StructuredValue::Array(
                     filter_scripts(self.registered_content_scripts(extension), ids.as_deref())
@@ -1022,23 +1014,19 @@ impl ExtensionApi {
                         .collect(),
                 ))
             }
-            ScriptingApiCall::UpdateContentScripts { scripts } => {
-                match self.update_content_scripts(extension, scripts) {
-                    Ok(()) => ExtensionApiReply::Value(StructuredValue::Null),
-                    Err(message) => ExtensionApiReply::Error { message },
-                }
-            }
-            ScriptingApiCall::UnregisterContentScripts { ids } => {
-                match self.unregister_content_scripts(extension, ids.as_deref()) {
-                    Ok(()) => ExtensionApiReply::Value(StructuredValue::Null),
-                    Err(message) => ExtensionApiReply::Error { message },
-                }
-            }
+            ScriptingApiCall::UpdateContentScripts { scripts } => ExtensionApiReply::from_result(
+                self.update_content_scripts(extension, scripts)
+                    .map(|()| StructuredValue::Null),
+            ),
+            ScriptingApiCall::UnregisterContentScripts { ids } => ExtensionApiReply::from_result(
+                self.unregister_content_scripts(extension, ids.as_deref())
+                    .map(|()| StructuredValue::Null),
+            ),
             ScriptingApiCall::ExecuteScript(_)
             | ScriptingApiCall::InsertCss(_)
-            | ScriptingApiCall::RemoveCss(_) => ExtensionApiReply::Error {
-                message: "The browser answers this call from the tab registry.".to_owned(),
-            },
+            | ScriptingApiCall::RemoveCss(_) => {
+                ExtensionApiReply::error("The browser answers this call from the tab registry.")
+            }
         }
     }
 
@@ -1052,12 +1040,10 @@ impl ExtensionApi {
         }
         let extension = caller.extension;
         match call {
-            UserScriptsApiCall::Register { scripts } => {
-                match self.register_user_scripts(extension, scripts) {
-                    Ok(()) => ExtensionApiReply::Value(StructuredValue::Null),
-                    Err(message) => ExtensionApiReply::Error { message },
-                }
-            }
+            UserScriptsApiCall::Register { scripts } => ExtensionApiReply::from_result(
+                self.register_user_scripts(extension, scripts)
+                    .map(|()| StructuredValue::Null),
+            ),
             UserScriptsApiCall::GetScripts { ids } => {
                 ExtensionApiReply::Value(StructuredValue::Array(
                     filter_scripts(self.registered_user_scripts(extension), ids.as_deref())
@@ -1066,24 +1052,18 @@ impl ExtensionApi {
                         .collect(),
                 ))
             }
-            UserScriptsApiCall::Unregister { ids } => {
-                match self.unregister_user_scripts(extension, ids.as_deref()) {
-                    Ok(()) => ExtensionApiReply::Value(StructuredValue::Null),
-                    Err(message) => ExtensionApiReply::Error { message },
-                }
-            }
-            UserScriptsApiCall::Update { scripts } => {
-                match self.update_user_scripts(extension, scripts) {
-                    Ok(()) => ExtensionApiReply::Value(StructuredValue::Null),
-                    Err(message) => ExtensionApiReply::Error { message },
-                }
-            }
-            UserScriptsApiCall::ConfigureWorld { properties } => {
-                match self.configure_user_script_world(extension, properties) {
-                    Ok(count) => ExtensionApiReply::Value(count.into()),
-                    Err(message) => ExtensionApiReply::Error { message },
-                }
-            }
+            UserScriptsApiCall::Unregister { ids } => ExtensionApiReply::from_result(
+                self.unregister_user_scripts(extension, ids.as_deref())
+                    .map(|()| StructuredValue::Null),
+            ),
+            UserScriptsApiCall::Update { scripts } => ExtensionApiReply::from_result(
+                self.update_user_scripts(extension, scripts)
+                    .map(|()| StructuredValue::Null),
+            ),
+            UserScriptsApiCall::ConfigureWorld { properties } => ExtensionApiReply::from_result(
+                self.configure_user_script_world(extension, properties)
+                    .map(StructuredValue::from),
+            ),
             UserScriptsApiCall::GetWorldConfigurations => {
                 ExtensionApiReply::Value(StructuredValue::Array(
                     self.user_script_worlds(extension)
@@ -1093,14 +1073,14 @@ impl ExtensionApi {
                 ))
             }
             UserScriptsApiCall::ResetWorldConfiguration { world_id } => {
-                match self.reset_user_script_world(extension, world_id.as_deref()) {
-                    Ok(()) => ExtensionApiReply::Value(StructuredValue::Null),
-                    Err(message) => ExtensionApiReply::Error { message },
-                }
+                ExtensionApiReply::from_result(
+                    self.reset_user_script_world(extension, world_id.as_deref())
+                        .map(|()| StructuredValue::Null),
+                )
             }
-            UserScriptsApiCall::Execute(_) => ExtensionApiReply::Error {
-                message: "The browser answers this call from the tab registry.".to_owned(),
-            },
+            UserScriptsApiCall::Execute(_) => {
+                ExtensionApiReply::error("The browser answers this call from the tab registry.")
+            }
         }
     }
 
@@ -1497,9 +1477,7 @@ impl ExtensionApi {
         call: ExtensionApiCall,
     ) -> ExtensionApiReply {
         if caller.kind.is_content_script() && !content_script_allows(&call) {
-            return ExtensionApiReply::Error {
-                message: "This API is not available to content scripts.".to_owned(),
-            };
+            return ExtensionApiReply::error("This API is not available to content scripts.");
         }
         match call {
             ExtensionApiCall::Runtime(call) => self.runtime(caller, call),
@@ -1516,17 +1494,17 @@ impl ExtensionApi {
             ExtensionApiCall::Scripting(call) => self.scripting(caller, call),
             ExtensionApiCall::UserScripts(call) => self.user_scripts(caller, call),
             // https://developer.chrome.com/docs/extensions/reference/api/offscreen — the browser owns the hidden document, so the surface dispatches it where it can reach the tab registry.
-            ExtensionApiCall::Offscreen(_) => ExtensionApiReply::Error {
-                message: "The offscreen API is not available in this context.".to_owned(),
-            },
+            ExtensionApiCall::Offscreen(_) => {
+                ExtensionApiReply::error("The offscreen API is not available in this context.")
+            }
             ExtensionApiCall::Debugger(call) => self.debugger(caller, call),
             ExtensionApiCall::WebNavigation(call) => self.web_navigation_api(caller, call),
             ExtensionApiCall::Cookies(call) => self.cookies_api(caller, call),
             ExtensionApiCall::TabGroups(call) => self.tab_groups_api(caller, call),
             // https://developer.chrome.com/docs/extensions/reference/api/windows — windows need the tab registry, so the link answers them before this point.
-            ExtensionApiCall::Windows(_) => ExtensionApiReply::Error {
-                message: "The windows API needs a browser tab surface.".to_owned(),
-            },
+            ExtensionApiCall::Windows(_) => {
+                ExtensionApiReply::error("The windows API needs a browser tab surface.")
+            }
             ExtensionApiCall::ExtensionNamespace(call) => Self::extension_namespace(&call),
             ExtensionApiCall::Commands(call) => self.commands(caller, &call),
             ExtensionApiCall::Test(call) => self.test(caller, call),
@@ -1536,9 +1514,7 @@ impl ExtensionApi {
     // https://developer.chrome.com/docs/extensions/reference/api/commands#method-getAll — the manifest names each command, and an embedder without extension keyboard shortcuts reports an empty active shortcut.
     fn commands(&self, caller: &ExtensionCaller, call: &CommandsApiCall) -> ExtensionApiReply {
         let Some(package) = self.registry.package(caller.extension) else {
-            return ExtensionApiReply::Error {
-                message: "Extension context invalidated.".to_owned(),
-            };
+            return ExtensionApiReply::error("Extension context invalidated.");
         };
         match call {
             CommandsApiCall::GetAll => {
@@ -1594,9 +1570,9 @@ impl ExtensionApi {
             | TabsApiCall::Remove { .. }
             | TabsApiCall::Reload { .. }
             | TabsApiCall::CaptureVisibleTab { .. }
-            | TabsApiCall::GetZoom { .. } => ExtensionApiReply::Error {
-                message: "Extension context invalidated.".to_owned(),
-            },
+            | TabsApiCall::GetZoom { .. } => {
+                ExtensionApiReply::error("Extension context invalidated.")
+            }
         }
     }
 
@@ -1612,9 +1588,7 @@ impl ExtensionApi {
     // https://developer.chrome.com/docs/extensions/reference/api/tabs#method-group — every grouped tab must be in the group's window, and a new group starts at its first tab.
     fn tabs_group(&self, options: &TabGroupOptions) -> ExtensionApiReply {
         if options.tab_ids.is_empty() {
-            return ExtensionApiReply::Error {
-                message: "No tabs were passed to tabs.group".to_owned(),
-            };
+            return ExtensionApiReply::error("No tabs were passed to tabs.group");
         }
         let mut tabs = Vec::with_capacity(options.tab_ids.len());
         for tab_id in &options.tab_ids {
@@ -1637,21 +1611,15 @@ impl ExtensionApi {
             .iter()
             .any(|(_, snapshot)| snapshot.window_id != window_id)
         {
-            return ExtensionApiReply::Error {
-                message: "Tabs can only be grouped in the same window.".to_owned(),
-            };
+            return ExtensionApiReply::error("Tabs can only be grouped in the same window.");
         }
         let mut created = None;
         let group_id = if let Some(group_id) = options.group_id {
             let Ok(group) = self.tab_groups_get(group_id) else {
-                return ExtensionApiReply::Error {
-                    message: format!("No group with id: {group_id}."),
-                };
+                return ExtensionApiReply::error(format!("No group with id: {group_id}."));
             };
             if group.window_id != window_id {
-                return ExtensionApiReply::Error {
-                    message: "Tabs can only be grouped in the same window.".to_owned(),
-                };
+                return ExtensionApiReply::error("Tabs can only be grouped in the same window.");
             }
             group_id
         } else {
@@ -1671,9 +1639,7 @@ impl ExtensionApi {
         };
         let ids: Vec<TabId> = tabs.iter().map(|(id, _)| *id).collect();
         if let Err(error) = self.tabs.set_group(&ids, group_id) {
-            return ExtensionApiReply::Error {
-                message: error.to_string(),
-            };
+            return ExtensionApiReply::error(error.to_string());
         }
         if let Some(group) = created {
             self.broadcast_tab_group(TabGroupsApiEvent::Created { group });
@@ -1696,9 +1662,7 @@ impl ExtensionApi {
                 groups.insert(snapshot.group_id);
             }
             if let Err(error) = self.tabs.set_group(&[id], -1) {
-                return ExtensionApiReply::Error {
-                    message: error.to_string(),
-                };
+                return ExtensionApiReply::error(error.to_string());
             }
         }
         for group_id in groups {
@@ -1758,16 +1722,12 @@ impl ExtensionApi {
                     ExtensionApiReply::Value(StructuredValue::Array(views))
                 }
             }
-            Err(error) => ExtensionApiReply::Error {
-                message: error.to_string(),
-            },
+            Err(error) => ExtensionApiReply::error(error.to_string()),
         }
     }
 
     fn no_tab(tab_id: i64) -> ExtensionApiReply {
-        ExtensionApiReply::Error {
-            message: format!("No tab with id: {tab_id}."),
-        }
+        ExtensionApiReply::error(format!("No tab with id: {tab_id}."))
     }
 
     fn tabs_send_message(
@@ -1778,14 +1738,10 @@ impl ExtensionApi {
         options: &TabMessageOptions,
     ) -> ExtensionApiReply {
         if self.registry.package(caller.extension).is_none() {
-            return ExtensionApiReply::Error {
-                message: "Extension context invalidated.".to_owned(),
-            };
+            return ExtensionApiReply::error("Extension context invalidated.");
         }
         let Ok(raw) = u64::try_from(tab_id) else {
-            return ExtensionApiReply::Error {
-                message: format!("No tab with id: {tab_id}."),
-            };
+            return ExtensionApiReply::error(format!("No tab with id: {tab_id}."));
         };
         let tab = TabId::new(raw);
         let frame = options.frame_id.map(renderer::FrameId::new);
@@ -1799,9 +1755,7 @@ impl ExtensionApi {
             .hub
             .broadcast_in_tab(caller.extension, tab, frame, &event);
         if delivered == 0 {
-            return ExtensionApiReply::Error {
-                message: RECEIVING_END_DOES_NOT_EXIST.to_owned(),
-            };
+            return ExtensionApiReply::error(RECEIVING_END_DOES_NOT_EXIST);
         }
         self.messages
             .lock()
@@ -1828,14 +1782,10 @@ impl ExtensionApi {
         _document_id: Option<String>,
     ) -> ExtensionApiReply {
         if self.registry.package(caller.extension).is_none() {
-            return ExtensionApiReply::Error {
-                message: "Extension context invalidated.".to_owned(),
-            };
+            return ExtensionApiReply::error("Extension context invalidated.");
         }
         let Ok(raw) = u64::try_from(tab_id) else {
-            return ExtensionApiReply::Error {
-                message: format!("No tab with id: {tab_id}."),
-            };
+            return ExtensionApiReply::error(format!("No tab with id: {tab_id}."));
         };
         let tab = TabId::new(raw);
         let frame = frame_id.map(renderer::FrameId::new);
@@ -1879,9 +1829,7 @@ impl ExtensionApi {
             .broadcast_in_tab(caller.extension, tab, frame, &event);
         if delivered == 0 {
             self.disconnect_port(source);
-            return ExtensionApiReply::Error {
-                message: RECEIVING_END_DOES_NOT_EXIST.to_owned(),
-            };
+            return ExtensionApiReply::error(RECEIVING_END_DOES_NOT_EXIST);
         }
         ExtensionApiReply::Value(StructuredValue::from(source))
     }
@@ -1890,14 +1838,10 @@ impl ExtensionApi {
     fn action(&self, caller: &ExtensionCaller, call: ActionApiCall) -> ExtensionApiReply {
         let extension = caller.extension;
         let Some(package) = self.registry.package(extension) else {
-            return ExtensionApiReply::Error {
-                message: "Extension context invalidated.".to_owned(),
-            };
+            return ExtensionApiReply::error("Extension context invalidated.");
         };
         if package.manifest().action.is_none() {
-            return ExtensionApiReply::Error {
-                message: "This extension has no action specified.".to_owned(),
-            };
+            return ExtensionApiReply::error("This extension has no action specified.");
         }
         let tab_of =
             |tab_id: Option<i64>| tab_id.and_then(|id| u64::try_from(id).ok()).map(TabId::new);
@@ -1970,9 +1914,9 @@ impl ExtensionApi {
                 ExtensionApiReply::Value(StructuredValue::Object(settings))
             }
             // https://developer.chrome.com/docs/extensions/reference/api/action#method-openPopup — only the browser can open a tab, so the tab service answers this call.
-            ActionApiCall::OpenPopup { .. } => ExtensionApiReply::Error {
-                message: "Could not find an active browser window.".to_owned(),
-            },
+            ActionApiCall::OpenPopup { .. } => {
+                ExtensionApiReply::error("Could not find an active browser window.")
+            }
         }
     }
 
@@ -2001,7 +1945,7 @@ impl ExtensionApi {
                     return reply;
                 }
                 if let Err(message) = validate_notification(&options) {
-                    return ExtensionApiReply::Error { message };
+                    return ExtensionApiReply::error(message);
                 }
                 let notification_id = notification_id
                     .filter(|id| !id.is_empty())
@@ -2036,11 +1980,9 @@ impl ExtensionApi {
         let text = text.unwrap_or_default();
         let size = text.len();
         if size > 100 {
-            return ExtensionApiReply::Error {
-                message: format!(
-                    "Badge text size is {size} bytes which exceeds the limit of 100 bytes."
-                ),
-            };
+            return ExtensionApiReply::error(format!(
+                "Badge text size is {size} bytes which exceeds the limit of 100 bytes."
+            ));
         }
         self.actions.set_badge_text(extension, tab, text);
         ExtensionApiReply::Value(StructuredValue::Null)
@@ -2116,64 +2058,62 @@ impl ExtensionApi {
                 self.get_dnr_rules(extension, dnr::RulesetKind::Session, rule_ids.as_deref())
             }
             DeclarativeNetRequestApiCall::UpdateEnabledRulesets(options) => {
-                let result = self.registry.update_enabled_rulesets(
-                    extension,
-                    &options.enable_ruleset_ids,
-                    &options.disable_ruleset_ids,
-                );
-                match result {
-                    Ok(()) => ExtensionApiReply::Value(StructuredValue::Null),
-                    Err(error) => ExtensionApiReply::Error {
-                        message: error.enabled_rulesets_message(),
-                    },
-                }
+                ExtensionApiReply::from_result(
+                    self.registry
+                        .update_enabled_rulesets(
+                            extension,
+                            &options.enable_ruleset_ids,
+                            &options.disable_ruleset_ids,
+                        )
+                        .map(|()| StructuredValue::Null)
+                        .map_err(|error| error.enabled_rulesets_message()),
+                )
             }
-            DeclarativeNetRequestApiCall::GetEnabledRulesets => {
-                match self.registry.enabled_static_rulesets(extension) {
-                    Ok(rulesets) => ExtensionApiReply::Value(StructuredValue::Array(
-                        rulesets.into_iter().map(StructuredValue::String).collect(),
-                    )),
-                    Err(error) => ExtensionApiReply::Error {
-                        message: error.api_message(),
-                    },
-                }
-            }
+            DeclarativeNetRequestApiCall::GetEnabledRulesets => ExtensionApiReply::from_result(
+                self.registry
+                    .enabled_static_rulesets(extension)
+                    .map(|rulesets| {
+                        StructuredValue::Array(
+                            rulesets.into_iter().map(StructuredValue::String).collect(),
+                        )
+                    })
+                    .map_err(|error| error.api_message()),
+            ),
             DeclarativeNetRequestApiCall::UpdateStaticRules(options) => {
                 let disable = rule_ids(&options.disable_rule_ids);
                 let enable = rule_ids(&options.enable_rule_ids);
-                match self.registry.update_static_rules(
-                    extension,
-                    &options.ruleset_id,
-                    &disable,
-                    &enable,
-                ) {
-                    Ok(()) => ExtensionApiReply::Value(StructuredValue::Null),
-                    Err(error) => ExtensionApiReply::Error {
-                        message: error.api_message(),
-                    },
-                }
+                ExtensionApiReply::from_result(
+                    self.registry
+                        .update_static_rules(extension, &options.ruleset_id, &disable, &enable)
+                        .map(|()| StructuredValue::Null)
+                        .map_err(|error| error.api_message()),
+                )
             }
             DeclarativeNetRequestApiCall::GetDisabledRuleIds { ruleset_id } => {
-                match self.registry.disabled_rule_ids(extension, &ruleset_id) {
-                    Ok(ids) => ExtensionApiReply::Value(StructuredValue::Array(
-                        ids.iter()
-                            .map(|id| StructuredValue::Number(f64::from(id.get())))
-                            .collect(),
-                    )),
-                    Err(error) => ExtensionApiReply::Error {
-                        message: error.api_message(),
-                    },
-                }
+                ExtensionApiReply::from_result(
+                    self.registry
+                        .disabled_rule_ids(extension, &ruleset_id)
+                        .map(|ids| {
+                            StructuredValue::Array(
+                                ids.iter()
+                                    .map(|id| StructuredValue::Number(f64::from(id.get())))
+                                    .collect(),
+                            )
+                        })
+                        .map_err(|error| error.api_message()),
+                )
             }
             DeclarativeNetRequestApiCall::GetAvailableStaticRuleCount => {
-                match self.registry.available_static_rule_count(extension) {
-                    Ok(count) => ExtensionApiReply::Value(StructuredValue::Number(f64::from(
-                        u32::try_from(count).expect("a static rule count fits in u32"),
-                    ))),
-                    Err(error) => ExtensionApiReply::Error {
-                        message: error.api_message(),
-                    },
-                }
+                ExtensionApiReply::from_result(
+                    self.registry
+                        .available_static_rule_count(extension)
+                        .map(|count| {
+                            StructuredValue::Number(f64::from(
+                                u32::try_from(count).expect("a static rule count fits in u32"),
+                            ))
+                        })
+                        .map_err(|error| error.api_message()),
+                )
             }
             DeclarativeNetRequestApiCall::IsRegexSupported(options) => is_regex_supported(&options),
             DeclarativeNetRequestApiCall::TestMatchOutcome(request) => {
@@ -2182,11 +2122,9 @@ impl ExtensionApi {
             DeclarativeNetRequestApiCall::SetExtensionActionOptions(options) => {
                 // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/api/declarative_net_request/declarative_net_request_api.cc;l=729 — a tab update cannot land without the action count shown as badge text, and this browser has no action badge to update
                 if options.tab_update.is_some() {
-                    return ExtensionApiReply::Error {
-                        message:
-                            "Cannot increment action count unless displaying action count as badge text."
-                                .to_owned(),
-                    };
+                    return ExtensionApiReply::error(
+                        "Cannot increment action count unless displaying action count as badge text.",
+                    );
                 }
                 ExtensionApiReply::Value(StructuredValue::Null)
             }
@@ -2206,12 +2144,10 @@ impl ExtensionApi {
             {
                 Ok(())
             }
-            Some(_) => Err(ExtensionApiReply::Error {
-                message: "You do not have permission to use this function.".to_owned(),
-            }),
-            None => Err(ExtensionApiReply::Error {
-                message: "Extension context invalidated.".to_owned(),
-            }),
+            Some(_) => Err(ExtensionApiReply::error(
+                "You do not have permission to use this function.",
+            )),
+            None => Err(ExtensionApiReply::error("Extension context invalidated.")),
         }
     }
 
@@ -2228,7 +2164,7 @@ impl ExtensionApi {
             .collect();
         let add = match parse_dnr_rules(kind, extension, &mut values) {
             Ok(add) => add,
-            Err(message) => return ExtensionApiReply::Error { message },
+            Err(message) => return ExtensionApiReply::error(message),
         };
         let remove = rule_ids(&options.remove_rule_ids);
         let result = match kind {
@@ -2240,12 +2176,11 @@ impl ExtensionApi {
             }
             dnr::RulesetKind::Static => unreachable!("static rulesets are updated by id"),
         };
-        match result {
-            Ok(()) => ExtensionApiReply::Value(StructuredValue::Null),
-            Err(error) => ExtensionApiReply::Error {
-                message: error.api_message(),
-            },
-        }
+        ExtensionApiReply::from_result(
+            result
+                .map(|()| StructuredValue::Null)
+                .map_err(|error| error.api_message()),
+        )
     }
 
     fn get_dnr_rules(
@@ -2259,22 +2194,23 @@ impl ExtensionApi {
             dnr::RulesetKind::Session => self.registry.get_session_rules(extension),
             dnr::RulesetKind::Static => unreachable!("static rulesets are listed by id"),
         };
-        match rules {
-            Ok(rules) => ExtensionApiReply::Value(StructuredValue::Array(
-                rules
-                    .iter()
-                    .filter(|rule| {
-                        rule_ids
-                            .as_ref()
-                            .is_none_or(|ids| ids.contains(&rule.id().get()))
-                    })
-                    .map(|rule| StructuredValue::from_json(&rule.to_value()))
-                    .collect(),
-            )),
-            Err(error) => ExtensionApiReply::Error {
-                message: error.api_message(),
-            },
-        }
+        ExtensionApiReply::from_result(
+            rules
+                .map(|rules| {
+                    StructuredValue::Array(
+                        rules
+                            .iter()
+                            .filter(|rule| {
+                                rule_ids
+                                    .as_ref()
+                                    .is_none_or(|ids| ids.contains(&rule.id().get()))
+                            })
+                            .map(|rule| StructuredValue::from_json(&rule.to_value()))
+                            .collect(),
+                    )
+                })
+                .map_err(|error| error.api_message()),
+        )
     }
 
     // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#method-testMatchOutcome
@@ -2285,16 +2221,12 @@ impl ExtensionApi {
     ) -> ExtensionApiReply {
         // https://chromium.googlesource.com/chromium/src/+/main/extensions/common/api/declarative_net_request.webidl — "non-http" is internal to the matcher and is not one of the API's RequestMethod values
         if request.method == Method::NonHttp {
-            return ExtensionApiReply::Error {
-                message: "Invalid test request method.".to_owned(),
-            };
+            return ExtensionApiReply::error("Invalid test request method.");
         }
         let url = match Url::parse(&request.url) {
             Ok(url) if !url.cannot_be_a_base() => url,
             _ => {
-                return ExtensionApiReply::Error {
-                    message: "Invalid test request URL.".to_owned(),
-                };
+                return ExtensionApiReply::error("Invalid test request URL.");
             }
         };
         let initiator = match request.initiator {
@@ -2302,26 +2234,20 @@ impl ExtensionApi {
             Some(initiator) => match Url::parse(&initiator) {
                 Ok(url) if !url.cannot_be_a_base() => Some(url),
                 _ => {
-                    return ExtensionApiReply::Error {
-                        message: "Invalid test request initiator.".to_owned(),
-                    };
+                    return ExtensionApiReply::error("Invalid test request initiator.");
                 }
             },
         };
         // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/api/declarative_net_request/declarative_net_request_api.cc;l=575 — a tab id below zero is not a tab
         if request.tab_id.is_some_and(|tab_id| tab_id < 0) {
-            return ExtensionApiReply::Error {
-                message: "Invalid test request tab ID.".to_owned(),
-            };
+            return ExtensionApiReply::error("Invalid test request tab ID.");
         }
         let top_url = match request.top_url {
             None => None,
             Some(top_url) => match Url::parse(&top_url) {
                 Ok(url) if !url.cannot_be_a_base() => Some(url),
                 _ => {
-                    return ExtensionApiReply::Error {
-                        message: "Invalid test request top URL.".to_owned(),
-                    };
+                    return ExtensionApiReply::error("Invalid test request top URL.");
                 }
             },
         };
@@ -2340,31 +2266,30 @@ impl ExtensionApi {
                 values.into_iter().map(move |value| (name.clone(), value))
             }))
         });
-        match self
-            .registry
-            .test_match_outcome(extension, &dnr_request, response_headers.as_ref())
-        {
-            Ok(matched) => ExtensionApiReply::Value(StructuredValue::from_json(&json!({
-                "matchedRules": matched
-                    .iter()
-                    .map(|rule| json!({
-                        "ruleId": rule.rule.get(),
-                        "rulesetId": rule.ruleset.as_str(),
+        ExtensionApiReply::from_result(
+            self.registry
+                .test_match_outcome(extension, &dnr_request, response_headers.as_ref())
+                .map(|matched| {
+                    StructuredValue::from_json(&json!({
+                        "matchedRules": matched
+                            .iter()
+                            .map(|rule| json!({
+                                "ruleId": rule.rule.get(),
+                                "rulesetId": rule.ruleset.as_str(),
+                            }))
+                            .collect::<Vec<_>>(),
                     }))
-                    .collect::<Vec<_>>(),
-            }))),
-            Err(error) => ExtensionApiReply::Error {
-                message: error.api_message(),
-            },
-        }
+                })
+                .map_err(|error| error.api_message()),
+        )
     }
 
     // https://developer.chrome.com/docs/extensions/reference/api/test
     fn test(&self, caller: &ExtensionCaller, call: TestApiCall) -> ExtensionApiReply {
         if !self.test_enabled {
-            return ExtensionApiReply::Error {
-                message: "The chrome.test namespace is only available in tests.".to_owned(),
-            };
+            return ExtensionApiReply::error(
+                "The chrome.test namespace is only available in tests.",
+            );
         }
         match call {
             TestApiCall::IsEnabled => ExtensionApiReply::Value(StructuredValue::Bool(true)),
@@ -2439,9 +2364,7 @@ impl ExtensionApi {
 
     fn runtime(&self, caller: &ExtensionCaller, call: RuntimeApiCall) -> ExtensionApiReply {
         let Some(package) = self.registry.package(caller.extension) else {
-            return ExtensionApiReply::Error {
-                message: "Extension context invalidated.".to_owned(),
-            };
+            return ExtensionApiReply::error("Extension context invalidated.");
         };
         match call {
             RuntimeApiCall::GetPlatformInfo => ExtensionApiReply::Value(platform_info()),
@@ -2489,20 +2412,19 @@ impl ExtensionApi {
                     }
                     // https://developer.chrome.com/docs/extensions/develop/concepts/messaging — runtime.connect and runtime.sendMessage never reach a content script
                     ExtensionContextKind::ContentScript => {
-                        return ExtensionApiReply::Error {
-                            message: "Listener registration is only available in the extension's service worker and pages."
-                                .to_owned(),
-                        };
+                        return ExtensionApiReply::error(
+                            "Listener registration is only available in the extension's service worker and pages.",
+                        );
                     }
                 }
                 ExtensionApiReply::Value(StructuredValue::Null)
             }
-            RuntimeApiCall::OpenOptionsPage => ExtensionApiReply::Error {
-                message: "openOptionsPage is handled by the browser tab surface.".to_owned(),
-            },
-            RuntimeApiCall::Reload => ExtensionApiReply::Error {
-                message: "reload is handled by the browser tab surface.".to_owned(),
-            },
+            RuntimeApiCall::OpenOptionsPage => {
+                ExtensionApiReply::error("openOptionsPage is handled by the browser tab surface.")
+            }
+            RuntimeApiCall::Reload => {
+                ExtensionApiReply::error("reload is handled by the browser tab surface.")
+            }
         }
     }
 
@@ -2517,10 +2439,9 @@ impl ExtensionApi {
             }
             Some(url) => {
                 if Url::parse(&url).is_err() {
-                    return ExtensionApiReply::Error {
-                        message: "Invalid value for argument 1. Property 'url': Invalid URL."
-                            .to_owned(),
-                    };
+                    return ExtensionApiReply::error(
+                        "Invalid value for argument 1. Property 'url': Invalid URL.",
+                    );
                 }
                 urls.insert(extension, url);
             }
@@ -2535,9 +2456,7 @@ impl ExtensionApi {
         message: StructuredValue,
     ) -> ExtensionApiReply {
         if self.registry.package(caller.extension).is_none() {
-            return ExtensionApiReply::Error {
-                message: "Extension context invalidated.".to_owned(),
-            };
+            return ExtensionApiReply::error("Extension context invalidated.");
         }
         let request_id = self.next_id();
         let event = ExtensionApiEvent::Runtime(RuntimeApiEvent::Message {
@@ -2548,9 +2467,7 @@ impl ExtensionApi {
         let delivered =
             self.broadcast_to_extension_contexts(caller.extension, Some(caller.assignment), &event);
         if delivered == 0 {
-            return ExtensionApiReply::Error {
-                message: RECEIVING_END_DOES_NOT_EXIST.to_owned(),
-            };
+            return ExtensionApiReply::error(RECEIVING_END_DOES_NOT_EXIST);
         }
         self.messages
             .lock()
@@ -2580,9 +2497,7 @@ impl ExtensionApi {
             return ExtensionApiReply::Value(StructuredValue::Null);
         };
         if pending.extension != caller.extension {
-            return ExtensionApiReply::Error {
-                message: "Extension context invalidated.".to_owned(),
-            };
+            return ExtensionApiReply::error("Extension context invalidated.");
         }
         let reply = pending.reply;
         let extension = pending.extension;
@@ -2642,9 +2557,7 @@ impl ExtensionApi {
     // https://developer.chrome.com/docs/extensions/reference/api/runtime#method-connect — the source port and one target port share a connection; the target endpoint reaches every context that has an onConnect listener.
     fn connect(&self, caller: &ExtensionCaller, name: Option<String>) -> ExtensionApiReply {
         if self.registry.package(caller.extension).is_none() {
-            return ExtensionApiReply::Error {
-                message: "Extension context invalidated.".to_owned(),
-            };
+            return ExtensionApiReply::error("Extension context invalidated.");
         }
         let source = self.next_id();
         let target = self.next_id();
@@ -2721,9 +2634,7 @@ impl ExtensionApi {
                 return ExtensionApiReply::Value(StructuredValue::Null);
             };
             if endpoint.owner != caller.assignment && endpoint.role == PortRole::Source {
-                return ExtensionApiReply::Error {
-                    message: "Extension context invalidated.".to_owned(),
-                };
+                return ExtensionApiReply::error("Extension context invalidated.");
             }
             let Some(connection) = ports.connections.get(&endpoint.connection) else {
                 return ExtensionApiReply::Value(StructuredValue::Null);
@@ -2796,9 +2707,7 @@ impl ExtensionApi {
         // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/api/storage/storage_api.cc — a content script may not change an access level, and it reads an area only when the extension widened it to untrusted contexts
         if caller.kind.is_content_script() {
             if matches!(call, StorageApiCall::SetAccessLevel { .. }) {
-                return ExtensionApiReply::Error {
-                    message: "Context cannot set the storage access level".to_owned(),
-                };
+                return ExtensionApiReply::error("Context cannot set the storage access level");
             }
             let area = storage_area(&call);
             let allowed = self
@@ -2808,15 +2717,13 @@ impl ExtensionApi {
                 .access_level(caller.extension, area)
                 == StorageAccessLevel::TrustedAndUntrustedContexts;
             if !allowed {
-                return ExtensionApiReply::Error {
-                    message: "Access to storage is not allowed from this context.".to_owned(),
-                };
+                return ExtensionApiReply::error(
+                    "Access to storage is not allowed from this context.",
+                );
             }
         }
         let Some(package) = self.registry.package(caller.extension) else {
-            return ExtensionApiReply::Error {
-                message: "Extension context invalidated.".to_owned(),
-            };
+            return ExtensionApiReply::error("Extension context invalidated.");
         };
         if storage_area(&call) == StorageAreaName::Managed {
             return match call {
@@ -2831,9 +2738,9 @@ impl ExtensionApi {
                 }
                 StorageApiCall::Set { .. }
                 | StorageApiCall::Remove { .. }
-                | StorageApiCall::Clear { .. } => ExtensionApiReply::Error {
-                    message: "This is not allowed for the managed storage area.".to_owned(),
-                },
+                | StorageApiCall::Clear { .. } => {
+                    ExtensionApiReply::error("This is not allowed for the managed storage area.")
+                }
                 // https://developer.chrome.com/docs/extensions/reference/api/storage/StorageArea#method-StorageArea-setAccessLevel — the read-only managed area still takes an access level.
                 StorageApiCall::SetAccessLevel { area, access_level } => {
                     self.set_storage_access_level(caller.extension, area, access_level)
@@ -2888,9 +2795,7 @@ impl ExtensionApi {
         if prefs.set_access_level(extension, area, access_level)
             && let Err(error) = self.profile.save_extension_prefs(&prefs)
         {
-            return ExtensionApiReply::Error {
-                message: error.to_string(),
-            };
+            return ExtensionApiReply::error(error.to_string());
         }
         ExtensionApiReply::Value(StructuredValue::Null)
     }
@@ -2923,14 +2828,12 @@ impl ExtensionApi {
             }
             if let Err(quota) = check_quota(area, map, unlimited) {
                 *area_map_mut(&mut data, extension, area) = before;
-                return ExtensionApiReply::Error { message: quota };
+                return ExtensionApiReply::error(quota);
             }
         }
         if let Err(error) = self.persist(area, &data) {
             *area_map_mut(&mut data, extension, area) = before;
-            return ExtensionApiReply::Error {
-                message: error.to_string(),
-            };
+            return ExtensionApiReply::error(error.to_string());
         }
         drop(data);
         self.emit_storage(extension, area, changes);
@@ -2962,9 +2865,7 @@ impl ExtensionApi {
         }
         if let Err(error) = self.persist(area, &data) {
             *area_map_mut(&mut data, extension, area) = before;
-            return ExtensionApiReply::Error {
-                message: error.to_string(),
-            };
+            return ExtensionApiReply::error(error.to_string());
         }
         drop(data);
         self.emit_storage(extension, area, changes);
@@ -2989,9 +2890,7 @@ impl ExtensionApi {
         }
         if let Err(error) = self.persist(area, &data) {
             *area_map_mut(&mut data, extension, area) = before;
-            return ExtensionApiReply::Error {
-                message: error.to_string(),
-            };
+            return ExtensionApiReply::error(error.to_string());
         }
         drop(data);
         self.emit_storage(extension, area, changes);
@@ -3032,9 +2931,7 @@ impl ExtensionApi {
     // https://developer.chrome.com/docs/extensions/reference/api/i18n#method-getMessage — a message that does not exist answers with the empty string, never an error.
     fn i18n(&self, caller: &ExtensionCaller, call: I18nApiCall) -> ExtensionApiReply {
         let Some(package) = self.registry.package(caller.extension) else {
-            return ExtensionApiReply::Error {
-                message: "Extension context invalidated.".to_owned(),
-            };
+            return ExtensionApiReply::error("Extension context invalidated.");
         };
         match call {
             I18nApiCall::GetMessage {
@@ -3076,7 +2973,7 @@ impl ExtensionApi {
         match call {
             AlarmsApiCall::Create { name, info } => {
                 if let Err(message) = validate_alarm(&info) {
-                    return ExtensionApiReply::Error { message };
+                    return ExtensionApiReply::error(message);
                 }
                 let alarm = self.build_alarm(name, &info);
                 self.alarms
@@ -3206,9 +3103,7 @@ impl ExtensionApi {
 
     fn permissions(&self, caller: &ExtensionCaller, call: PermissionsApiCall) -> ExtensionApiReply {
         let Some(stored) = self.registry.stored(caller.extension) else {
-            return ExtensionApiReply::Error {
-                message: "Extension context invalidated.".to_owned(),
-            };
+            return ExtensionApiReply::error("Extension context invalidated.");
         };
         match call {
             PermissionsApiCall::Contains { requested } => ExtensionApiReply::Value(
@@ -3233,31 +3128,23 @@ impl ExtensionApi {
         user_gesture: bool,
     ) -> ExtensionApiReply {
         if !user_gesture {
-            return ExtensionApiReply::Error {
-                message: "This function must be called during a user gesture.".to_owned(),
-            };
+            return ExtensionApiReply::error("This function must be called during a user gesture.");
         }
         let Some(stored) = self.registry.stored(extension) else {
-            return ExtensionApiReply::Error {
-                message: "Extension context invalidated.".to_owned(),
-            };
+            return ExtensionApiReply::error("Extension context invalidated.");
         };
         let manifest = stored.package.manifest();
         let Some(api) = parse_api_permissions(&requested.permissions) else {
-            return ExtensionApiReply::Error {
-                message: "Unknown permission.".to_owned(),
-            };
+            return ExtensionApiReply::error("Unknown permission.");
         };
         let Some(origins) = parse_origins(&requested.origins) else {
-            return ExtensionApiReply::Error {
-                message: "Invalid origin pattern.".to_owned(),
-            };
+            return ExtensionApiReply::error("Invalid origin pattern.");
         };
         let unpacked = unpack_requested_permissions(manifest, api, origins);
         if unpacked.unlisted {
-            return ExtensionApiReply::Error {
-                message: "Only permissions specified in the manifest may be requested.".to_owned(),
-            };
+            return ExtensionApiReply::error(
+                "Only permissions specified in the manifest may be requested.",
+            );
         }
         let new_api: BTreeSet<Permission> = unpacked
             .optional_api
@@ -3298,9 +3185,7 @@ impl ExtensionApi {
             return ExtensionApiReply::Value(StructuredValue::Bool(false));
         }
         if let Err(error) = self.registry.grant(extension, new_api, new_hosts) {
-            return ExtensionApiReply::Error {
-                message: error.to_string(),
-            };
+            return ExtensionApiReply::error(error.to_string());
         }
         // https://developer.chrome.com/docs/extensions/reference/api/permissions#event-onAdded — the event names the permissions that were just added.
         let event =
@@ -3315,19 +3200,13 @@ impl ExtensionApi {
         requested: &PermissionsSet,
     ) -> ExtensionApiReply {
         let Some(stored) = self.registry.stored(extension) else {
-            return ExtensionApiReply::Error {
-                message: "Extension context invalidated.".to_owned(),
-            };
+            return ExtensionApiReply::error("Extension context invalidated.");
         };
         let Some(api) = parse_api_permissions(&requested.permissions) else {
-            return ExtensionApiReply::Error {
-                message: "Unknown permission.".to_owned(),
-            };
+            return ExtensionApiReply::error("Unknown permission.");
         };
         let Some(origins) = parse_origins(&requested.origins) else {
-            return ExtensionApiReply::Error {
-                message: "Invalid origin pattern.".to_owned(),
-            };
+            return ExtensionApiReply::error("Invalid origin pattern.");
         };
         let required: BTreeSet<Permission> = stored
             .package
@@ -3357,9 +3236,7 @@ impl ExtensionApi {
             .registry
             .revoke(extension, &removable, &removable_origins)
         {
-            return ExtensionApiReply::Error {
-                message: error.to_string(),
-            };
+            return ExtensionApiReply::error(error.to_string());
         }
         let granted = self.registry.stored(extension).map(|stored| stored.granted);
         if let Some(granted) = granted {
@@ -3381,9 +3258,7 @@ impl ExtensionApi {
             return reply;
         }
         let Some(transport) = self.debugger_transport() else {
-            return ExtensionApiReply::Error {
-                message: "Cannot attach to this target.".to_owned(),
-            };
+            return ExtensionApiReply::error("Cannot attach to this target.");
         };
         match call {
             DebuggerApiCall::Attach {
@@ -3391,19 +3266,17 @@ impl ExtensionApi {
                 required_version,
             } => {
                 if let Err(message) = check_protocol_version(&required_version) {
-                    return ExtensionApiReply::Error { message };
+                    return ExtensionApiReply::error(message);
                 }
                 let tab = match self.debugger_tab(&target) {
                     Ok(tab) => tab,
-                    Err(message) => return ExtensionApiReply::Error { message },
+                    Err(message) => return ExtensionApiReply::error(message),
                 };
                 let Some(client) = self.debugger_client(caller.extension) else {
-                    return ExtensionApiReply::Error {
-                        message: "Extension context invalidated.".to_owned(),
-                    };
+                    return ExtensionApiReply::error("Extension context invalidated.");
                 };
                 if let Err(message) = self.debugger_may_attach_to_tab(&client, tab) {
-                    return ExtensionApiReply::Error { message };
+                    return ExtensionApiReply::error(message);
                 }
                 let debuggee = debuggee_for_tab(tab);
                 let request_id = self.next_id();
@@ -3414,18 +3287,18 @@ impl ExtensionApi {
                 ));
                 match transport.attach(tab, caller.extension, request_id, sink) {
                     Ok(()) => ExtensionApiReply::Pending(request_id),
-                    Err(message) => ExtensionApiReply::Error { message },
+                    Err(message) => ExtensionApiReply::error(message),
                 }
             }
             DebuggerApiCall::Detach { target } => {
                 let tab = match self.debugger_tab(&target) {
                     Ok(tab) => tab,
-                    Err(message) => return ExtensionApiReply::Error { message },
+                    Err(message) => return ExtensionApiReply::error(message),
                 };
                 let request_id = self.next_id();
                 match transport.detach(tab, caller.extension, request_id) {
                     Ok(()) => ExtensionApiReply::Pending(request_id),
-                    Err(message) => ExtensionApiReply::Error { message },
+                    Err(message) => ExtensionApiReply::error(message),
                 }
             }
             DebuggerApiCall::SendCommand {
@@ -3435,18 +3308,16 @@ impl ExtensionApi {
             } => {
                 let tab = match self.debugger_tab(&target.debuggee) {
                     Ok(tab) => tab,
-                    Err(message) => return ExtensionApiReply::Error { message },
+                    Err(message) => return ExtensionApiReply::error(message),
                 };
                 let params = params.map(|params| params.to_json());
                 let Some(client) = self.debugger_client(caller.extension) else {
-                    return ExtensionApiReply::Error {
-                        message: "Extension context invalidated.".to_owned(),
-                    };
+                    return ExtensionApiReply::error("Extension context invalidated.");
                 };
                 if let Err(message) =
                     client.check_command(&tab.get().to_string(), &method, params.as_ref())
                 {
-                    return ExtensionApiReply::Error { message };
+                    return ExtensionApiReply::error(message);
                 }
                 let request_id = self.next_id();
                 match transport.send(
@@ -3458,7 +3329,7 @@ impl ExtensionApi {
                     params.as_ref(),
                 ) {
                     Ok(()) => ExtensionApiReply::Pending(request_id),
-                    Err(message) => ExtensionApiReply::Error { message },
+                    Err(message) => ExtensionApiReply::error(message),
                 }
             }
             DebuggerApiCall::GetTargets => {
@@ -3548,26 +3419,19 @@ impl ExtensionApi {
                         });
                 }
                 let (Some(tab), Some(frame)) = (details.tab_id, details.frame_id) else {
-                    return ExtensionApiReply::Error {
-                        message: "Either documentId or both tabId and frameId must be specified."
-                            .to_owned(),
-                    };
+                    return ExtensionApiReply::error(
+                        "Either documentId or both tabId and frameId must be specified.",
+                    );
                 };
                 let Ok(tab) = u64::try_from(tab) else {
-                    return ExtensionApiReply::Error {
-                        message: format!("No tab with given id {tab}."),
-                    };
+                    return ExtensionApiReply::error(format!("No tab with given id {tab}."));
                 };
                 let tab = crate::actor::TabId::new(tab);
                 if !self.tabs.ids().contains(&tab) {
-                    return ExtensionApiReply::Error {
-                        message: format!("No tab with id: {}.", tab.get()),
-                    };
+                    return ExtensionApiReply::error(format!("No tab with id: {}.", tab.get()));
                 }
                 let Ok(frame) = u64::try_from(frame) else {
-                    return ExtensionApiReply::Error {
-                        message: format!("No frame with id {frame}."),
-                    };
+                    return ExtensionApiReply::error(format!("No frame with id {frame}."));
                 };
                 let frame = renderer::FrameId::new(frame);
                 let found = self
@@ -3582,15 +3446,11 @@ impl ExtensionApi {
             }
             WebNavigationApiCall::GetAllFrames { tab_id } => {
                 let Ok(tab) = u64::try_from(tab_id) else {
-                    return ExtensionApiReply::Error {
-                        message: format!("No tab with id: {tab_id}."),
-                    };
+                    return ExtensionApiReply::error(format!("No tab with id: {tab_id}."));
                 };
                 let tab = crate::actor::TabId::new(tab);
                 if !self.tabs.ids().contains(&tab) {
-                    return ExtensionApiReply::Error {
-                        message: format!("No tab with id: {}.", tab.get()),
-                    };
+                    return ExtensionApiReply::error(format!("No tab with id: {}.", tab.get()));
                 }
                 let frames = self.navigation_frames(tab);
                 ExtensionApiReply::Value(StructuredValue::Array(
@@ -3622,7 +3482,7 @@ impl ExtensionApi {
             return Vec::new();
         };
         vec![WebNavigationFrameInfo {
-            tab_id: i64::try_from(tab.get()).unwrap_or(i64::MAX),
+            tab_id: wire_id(tab.get()),
             frame_id: 0,
             parent_frame_id: -1,
             url: frame.url,
@@ -3649,9 +3509,7 @@ impl ExtensionApi {
             .stored(caller.extension)
             .map(|stored| stored.granted);
         let Some(granted) = granted else {
-            return ExtensionApiReply::Error {
-                message: "Extension context invalidated.".to_owned(),
-            };
+            return ExtensionApiReply::error("Extension context invalidated.");
         };
         let result = match call {
             CookiesApiCall::Get(details) => self.cookie_get(&granted, &details),
@@ -3660,10 +3518,7 @@ impl ExtensionApi {
             CookiesApiCall::Remove(details) => self.cookie_remove(&granted, &details),
             CookiesApiCall::GetAllCookieStores => Ok(self.cookie_stores()),
         };
-        match result {
-            Ok(value) => ExtensionApiReply::Value(value),
-            Err(message) => ExtensionApiReply::Error { message },
-        }
+        ExtensionApiReply::from_result(result)
     }
 
     fn cookie_get(
@@ -3815,7 +3670,7 @@ impl ExtensionApi {
                         .tabs
                         .ids_in(&context)
                         .into_iter()
-                        .map(|tab| i64::try_from(tab.get()).unwrap_or(i64::MAX))
+                        .map(|tab| wire_id(tab.get()))
                         .collect(),
                     None => Vec::new(),
                 };
@@ -3856,10 +3711,9 @@ impl ExtensionApi {
             return reply;
         }
         let result = match call {
-            TabGroupsApiCall::Get { group_id } => match self.tab_groups_get(group_id) {
-                Ok(group) => Ok(group.to_structured()),
-                Err(message) => Err(message),
-            },
+            TabGroupsApiCall::Get { group_id } => self
+                .tab_groups_get(group_id)
+                .map(|group| group.to_structured()),
             TabGroupsApiCall::Query { query } => Ok(StructuredValue::Array(
                 self.tab_groups
                     .lock()
@@ -3889,9 +3743,7 @@ impl ExtensionApi {
                 if let Some(window_id) = mov.window_id
                     && self.tabs.window_context(window_id).is_none()
                 {
-                    return ExtensionApiReply::Error {
-                        message: format!("No window with id: {window_id}."),
-                    };
+                    return ExtensionApiReply::error(format!("No window with id: {window_id}."));
                 }
                 let moved = self
                     .tab_groups
@@ -3909,10 +3761,7 @@ impl ExtensionApi {
                 }
             }
         };
-        match result {
-            Ok(value) => ExtensionApiReply::Value(value),
-            Err(message) => ExtensionApiReply::Error { message },
-        }
+        ExtensionApiReply::from_result(result)
     }
 
     fn tab_groups_get(&self, group_id: i64) -> Result<TabGroup, String> {
@@ -3943,12 +3792,10 @@ impl ExtensionApi {
     ) -> Result<(), ExtensionApiReply> {
         match self.registry.stored(extension) {
             Some(stored) if stored.granted.allows_api(permission) => Ok(()),
-            Some(_) => Err(ExtensionApiReply::Error {
-                message: "You do not have permission to use this function.".to_owned(),
-            }),
-            None => Err(ExtensionApiReply::Error {
-                message: "Extension context invalidated.".to_owned(),
-            }),
+            Some(_) => Err(ExtensionApiReply::error(
+                "You do not have permission to use this function.",
+            )),
+            None => Err(ExtensionApiReply::error("Extension context invalidated.")),
         }
     }
 
@@ -4463,7 +4310,7 @@ fn id_number(value: i64) -> f64 {
 
 fn tab_view_unscrubbed(snapshot: &TabSnapshot, url_visible: bool, pending_visible: bool) -> Tab {
     Tab {
-        id: i64::try_from(snapshot.id.get()).unwrap_or(i64::MAX),
+        id: wire_id(snapshot.id.get()),
         index: snapshot.index,
         window_id: snapshot.window_id,
         opener_tab_id: snapshot.opener_tab_id,
@@ -4577,17 +4424,13 @@ fn color_value(color: [u8; 4]) -> StructuredValue {
 }
 
 fn invalid_color() -> ExtensionApiReply {
-    ExtensionApiReply::Error {
-        message: "The color specification could not be parsed.".to_owned(),
-    }
+    ExtensionApiReply::error("The color specification could not be parsed.")
 }
 
 fn invalid_popup() -> ExtensionApiReply {
-    ExtensionApiReply::Error {
-        message:
-            "The specified popup path is invalid. Ensure it is a path to a file in this extension."
-                .to_owned(),
-    }
+    ExtensionApiReply::error(
+        "The specified popup path is invalid. Ensure it is a path to a file in this extension.",
+    )
 }
 
 fn platform_info() -> StructuredValue {
@@ -4679,8 +4522,7 @@ fn parse_dnr_rules(
     extension: ExtensionId,
     values: &mut [serde_json::Value],
 ) -> Result<Vec<dnr::Rule>, String> {
-    let base_url =
-        Url::parse(&format!("{}/", extension.host())).expect("an extension host is a valid url");
+    let base_url = extension.base_url();
     // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest — every rule number is an integer, but the renderer wire carries numbers as doubles
     for value in values.iter_mut() {
         normalize_integral_numbers(value);
@@ -5303,12 +5145,12 @@ mod tests {
 
     const OBSERVER: u64 = 1_000_000;
 
-    fn events(api: &Arc<ExtensionApi>, extension: ExtensionId) -> Seen {
+    fn subscribe(api: &Arc<ExtensionApi>, extension: ExtensionId, assignment: u64) -> Seen {
         let events = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&events);
         let subscription = api.hub().subscribe(
             extension,
-            RendererAssignmentId::new(OBSERVER),
+            RendererAssignmentId::new(assignment),
             super::super::ExtensionListenerKind::ExtensionContext,
             Box::new(move |event, _frame| {
                 sink.lock()
@@ -5317,6 +5159,14 @@ mod tests {
                 true
             }),
         );
+        Seen {
+            events,
+            _subscription: subscription,
+        }
+    }
+
+    fn events(api: &Arc<ExtensionApi>, extension: ExtensionId) -> Seen {
+        let seen = subscribe(api, extension, OBSERVER);
         for event in [WakeableEvent::RuntimeConnect, WakeableEvent::RuntimeMessage] {
             value(api.dispatch(
                 &caller(extension, OBSERVER),
@@ -5326,15 +5176,14 @@ mod tests {
                 }),
             ));
         }
-        Seen {
-            events,
-            _subscription: subscription,
-        }
+        seen
     }
 
-    async fn api_with(
+    async fn open_api(
         clock: rt::Clock,
         permission_request: Option<Arc<PermissionRequestHandler>>,
+        source: ExtensionInstallSource,
+        granted: GrantedPermissions,
     ) -> (Arc<ExtensionApi>, ExtensionId) {
         let registry = Arc::new(
             ExtensionRegistry::open(
@@ -5350,17 +5199,7 @@ mod tests {
             .expect("registry"),
         );
         let (id, _) = registry
-            .install(
-                install_source(),
-                GrantedPermissions::new(
-                    [
-                        ::extensions::Permission::Storage,
-                        ::extensions::Permission::Alarms,
-                    ],
-                    [],
-                ),
-                InstallLifetime::Session,
-            )
+            .install(source, granted, InstallLifetime::Session)
             .await
             .expect("install");
         let api = ExtensionApi::open(
@@ -5378,48 +5217,52 @@ mod tests {
         (api, id)
     }
 
+    async fn api_with(
+        clock: rt::Clock,
+        permission_request: Option<Arc<PermissionRequestHandler>>,
+    ) -> (Arc<ExtensionApi>, ExtensionId) {
+        open_api(
+            clock,
+            permission_request,
+            install_source(),
+            GrantedPermissions::new(
+                [
+                    ::extensions::Permission::Storage,
+                    ::extensions::Permission::Alarms,
+                ],
+                [],
+            ),
+        )
+        .await
+    }
+
     async fn api() -> (Arc<ExtensionApi>, ExtensionId) {
         api_with(rt::Clock::default(), None).await
     }
 
     async fn api_with_dnr() -> (Arc<ExtensionApi>, ExtensionId) {
-        let registry = Arc::new(
-            ExtensionRegistry::open(
-                Arc::new(MemoryProfileStorage),
-                net::Agent::with_transport(
-                    net::AgentOptions {
-                        clock: rt::Clock::default(),
-                        ..net::AgentOptions::default()
-                    },
-                    Arc::new(Unreachable),
-                ),
-            )
-            .expect("registry"),
-        );
-        let (id, _) = registry
-            .install(
-                crate::extension::test_support::dnr_install_source(),
-                GrantedPermissions::new(
-                    [::extensions::Permission::DeclarativeNetRequest],
-                    [::extensions::MatchPattern::parse("<all_urls>").expect("pattern")],
-                ),
-                InstallLifetime::Session,
-            )
-            .await
-            .expect("install");
-        let api = ExtensionApi::open(
-            registry,
-            Arc::new(MemoryProfileStorage),
+        open_api(
             rt::Clock::default(),
-            vec!["en-US".to_owned(), "en".to_owned()],
             None,
-            false,
-            false,
-            crate::browser::TabRegistry::new(),
-            Arc::new(crate::storage::CookieStores::default()),
+            crate::extension::test_support::dnr_install_source(),
+            GrantedPermissions::new(
+                [::extensions::Permission::DeclarativeNetRequest],
+                [::extensions::MatchPattern::parse("<all_urls>").expect("pattern")],
+            ),
         )
-        .expect("api");
-        (api, id)
+        .await
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a port endpoint id is a small positive integer"
+    )]
+    fn endpoint(reply: ExtensionApiReply) -> u64 {
+        let StructuredValue::Number(value) = value(reply) else {
+            panic!("expected a port");
+        };
+        value as u64
     }
 
     fn dnr(value: DeclarativeNetRequestApiCall) -> ExtensionApiCall {
@@ -5475,19 +5318,7 @@ mod tests {
     #[tokio::test]
     async fn a_document_listener_routes_connects_without_waking_the_worker() {
         let (api, id) = api().await;
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let sink = Arc::clone(&seen);
-        let _subscription = api.hub().subscribe(
-            id,
-            RendererAssignmentId::new(1),
-            super::super::ExtensionListenerKind::ExtensionContext,
-            Box::new(move |event, _frame| {
-                sink.lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .push(event.clone());
-                true
-            }),
-        );
+        let seen = subscribe(&api, id, 1);
         value(api.dispatch(
             &caller(id, 1),
             ExtensionApiCall::Runtime(RuntimeApiCall::ListenerRegistered {
@@ -5500,7 +5331,7 @@ mod tests {
             ExtensionApiCall::Runtime(RuntimeApiCall::Connect { name: None }),
         ));
         assert!(matches!(
-            seen.lock().unwrap_or_else(PoisonError::into_inner).last(),
+            seen.lock().last(),
             Some(ExtensionApiEvent::Runtime(
                 RuntimeApiEvent::PortConnect { .. }
             ))
@@ -5965,23 +5796,12 @@ mod tests {
         let (api, id) = api().await;
         let source = caller(id, 1);
         let seen = events(&api, id);
-        let endpoint = match api.dispatch(
+        let endpoint = endpoint(api.dispatch(
             &source,
             ExtensionApiCall::Runtime(RuntimeApiCall::Connect {
                 name: Some("work".to_owned()),
             }),
-        ) {
-            ExtensionApiReply::Value(StructuredValue::Number(endpoint)) => {
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    clippy::cast_sign_loss,
-                    reason = "a port endpoint id is a small positive integer"
-                )]
-                let endpoint = endpoint as u64;
-                endpoint
-            }
-            other => panic!("expected a port, got {other:?}"),
-        };
+        ));
         let target = {
             let seen = seen.lock();
             match seen.first() {
@@ -6040,38 +5860,15 @@ mod tests {
     #[tokio::test]
     async fn a_connect_with_no_listener_disconnects_the_opener() {
         let (api, id) = api().await;
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let sink = Arc::clone(&seen);
-        let _subscription = api.hub().subscribe(
-            id,
-            RendererAssignmentId::new(1),
-            super::super::ExtensionListenerKind::ExtensionContext,
-            Box::new(move |event, _frame| {
-                sink.lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .push(event.clone());
-                true
-            }),
-        );
-        let reply = api.dispatch(
+        let seen = subscribe(&api, id, 1);
+        let source = endpoint(api.dispatch(
             &caller(id, 1),
             ExtensionApiCall::Runtime(RuntimeApiCall::Connect {
                 name: Some("work".to_owned()),
             }),
-        );
-        let StructuredValue::Number(source) = value(reply) else {
-            panic!("expected a port");
-        };
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "a port endpoint id is a small positive integer"
-        )]
-        let source = source as u64;
+        ));
         assert!(matches!(
-            seen.lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .last(),
+            seen.lock().last(),
             Some(ExtensionApiEvent::Runtime(RuntimeApiEvent::PortDisconnect {
                 endpoint,
                 error: Some(message),

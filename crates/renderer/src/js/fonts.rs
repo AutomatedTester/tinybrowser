@@ -10,30 +10,18 @@ use crate::js::world::{FontFamilyEntry, FontRegistration};
 
 pub(crate) fn install(ctx: &Ctx<'_>) -> Result<()> {
     let bridge = crate::js::bridge::object(ctx)?;
-    bridge.set(
-        "__tbRegisterFont",
-        crate::js::host_fn::function(bridge.ctx(), 2, wrap_register_font)?,
-    )?;
-    bridge.set(
-        "__tbUnregisterFont",
-        crate::js::host_fn::function(bridge.ctx(), 1, wrap_unregister_font)?,
-    )?;
-    bridge.set(
-        "__tbValidateFont",
-        crate::js::host_fn::function(bridge.ctx(), 1, wrap_validate_font)?,
-    )?;
-    bridge.set(
-        "__tbFontFamilyAvailable",
-        crate::js::host_fn::function(bridge.ctx(), 1, wrap_family_available)?,
-    )?;
-    bridge.set(
-        "__tbFontFaceStatus",
-        crate::js::host_fn::function(bridge.ctx(), 1, wrap_font_face_status)?,
-    )?;
-    bridge.set(
-        "__tbFontFaceRuleId",
-        crate::js::host_fn::function(bridge.ctx(), 2, wrap_font_face_rule_id)?,
-    )?;
+    crate::js::host_fn::register_host_fns!(
+        bridge,
+        bridge.ctx(),
+        [
+            ("__tbRegisterFont", 2, wrap_register_font),
+            ("__tbUnregisterFont", 1, wrap_unregister_font),
+            ("__tbValidateFont", 1, wrap_validate_font),
+            ("__tbFontFamilyAvailable", 1, wrap_family_available),
+            ("__tbFontFaceStatus", 1, wrap_font_face_status),
+            ("__tbFontFaceRuleId", 2, wrap_font_face_rule_id),
+        ],
+    );
     Ok(())
 }
 

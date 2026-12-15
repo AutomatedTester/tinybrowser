@@ -192,6 +192,48 @@ impl SubscriptionSet {
     }
 }
 
+const EVENT_MODULES: &[(&str, &[&str])] = &[
+    (
+        "browsingContext",
+        &[
+            "browsingContext.contextCreated",
+            "browsingContext.contextDestroyed",
+            "browsingContext.navigationStarted",
+            "browsingContext.fragmentNavigated",
+            "browsingContext.domContentLoaded",
+            "browsingContext.load",
+            "browsingContext.navigationAborted",
+            "browsingContext.navigationFailed",
+            "browsingContext.navigationCommitted",
+            "browsingContext.userPromptOpened",
+            "browsingContext.userPromptClosed",
+            "browsingContext.historyUpdated",
+            "browsingContext.downloadWillBegin",
+            "browsingContext.downloadEnd",
+        ],
+    ),
+    (
+        "network",
+        &[
+            "network.beforeRequestSent",
+            "network.responseStarted",
+            "network.responseCompleted",
+            "network.fetchError",
+            "network.authRequired",
+        ],
+    ),
+    ("log", &["log.entryAdded"]),
+    (
+        "script",
+        &[
+            "script.message",
+            "script.realmCreated",
+            "script.realmDestroyed",
+        ],
+    ),
+    ("input", &["input.fileDialogOpened"]),
+];
+
 pub(crate) fn expand_events(events: &[String]) -> Vec<String> {
     let mut out = Vec::new();
     for name in events {
@@ -203,50 +245,14 @@ pub(crate) fn expand_events(events: &[String]) -> Vec<String> {
             );
             continue;
         }
-        match name.as_str() {
-            "browsingContext" => {
-                for ev in [
-                    "browsingContext.contextCreated",
-                    "browsingContext.contextDestroyed",
-                    "browsingContext.navigationStarted",
-                    "browsingContext.fragmentNavigated",
-                    "browsingContext.domContentLoaded",
-                    "browsingContext.load",
-                    "browsingContext.navigationAborted",
-                    "browsingContext.navigationFailed",
-                    "browsingContext.navigationCommitted",
-                    "browsingContext.userPromptOpened",
-                    "browsingContext.userPromptClosed",
-                    "browsingContext.historyUpdated",
-                    "browsingContext.downloadWillBegin",
-                    "browsingContext.downloadEnd",
-                ] {
-                    out.push(ev.to_owned());
-                }
+        match EVENT_MODULES
+            .iter()
+            .find(|(module, _)| *module == name.as_str())
+        {
+            Some((_, module_events)) => {
+                out.extend(module_events.iter().map(|event| (*event).to_owned()));
             }
-            "network" => {
-                for ev in [
-                    "network.beforeRequestSent",
-                    "network.responseStarted",
-                    "network.responseCompleted",
-                    "network.fetchError",
-                    "network.authRequired",
-                ] {
-                    out.push(ev.to_owned());
-                }
-            }
-            "log" => out.push("log.entryAdded".to_owned()),
-            "script" => {
-                for ev in [
-                    "script.message",
-                    "script.realmCreated",
-                    "script.realmDestroyed",
-                ] {
-                    out.push(ev.to_owned());
-                }
-            }
-            "input" => out.push("input.fileDialogOpened".to_owned()),
-            other => out.push(other.to_owned()),
+            None => out.push(name.clone()),
         }
     }
     out
@@ -255,38 +261,9 @@ pub(crate) fn expand_events(events: &[String]) -> Vec<String> {
 pub(crate) fn is_known_event_or_module(name: &str) -> bool {
     name == extension_test::MODULE
         || extension_test::EVENTS.contains(&name)
-        || matches!(
-            name,
-            "browsingContext"
-                | "browsingContext.contextCreated"
-                | "browsingContext.contextDestroyed"
-                | "browsingContext.navigationStarted"
-                | "browsingContext.fragmentNavigated"
-                | "browsingContext.domContentLoaded"
-                | "browsingContext.load"
-                | "browsingContext.navigationAborted"
-                | "browsingContext.navigationFailed"
-                | "browsingContext.navigationCommitted"
-                | "browsingContext.userPromptOpened"
-                | "browsingContext.userPromptClosed"
-                | "browsingContext.historyUpdated"
-                | "browsingContext.downloadWillBegin"
-                | "browsingContext.downloadEnd"
-                | "network"
-                | "network.beforeRequestSent"
-                | "network.responseStarted"
-                | "network.responseCompleted"
-                | "network.fetchError"
-                | "network.authRequired"
-                | "log"
-                | "log.entryAdded"
-                | "script"
-                | "script.message"
-                | "script.realmCreated"
-                | "script.realmDestroyed"
-                | "input"
-                | "input.fileDialogOpened"
-        )
+        || EVENT_MODULES
+            .iter()
+            .any(|(module, events)| *module == name || events.contains(&name))
 }
 
 pub(crate) enum CollectorScope {
@@ -2015,6 +1992,47 @@ fn bidi_response_data(
     data
 }
 
+enum UserContextField {
+    Include,
+    Omit,
+}
+
+async fn emit_network_event(
+    state: &Arc<BidiState>,
+    method: &str,
+    tab: Option<TabId>,
+    params: Value,
+    user_context: UserContextField,
+) {
+    match user_context {
+        UserContextField::Include => {
+            state.emit_with_user_context(method, tab, params).await;
+        }
+        UserContextField::Omit => {
+            state.emit(method, tab, params).await;
+        }
+    }
+}
+
+async fn network_event_params(
+    state: &Arc<BidiState>,
+    tab: Option<TabId>,
+    frame: FrameId,
+    is_navigation: bool,
+    is_blocked: bool,
+    request: RequestData<'_>,
+    timestamp_ms: u64,
+) -> Value {
+    json!({
+        "context": tab.map(|t| format_context_id(t, frame)),
+        "isBlocked": is_blocked,
+        "navigation": nav_value(state, is_navigation, tab, frame).await,
+        "redirectCount": 0,
+        "request": bidi_request_data(request),
+        "timestamp": timestamp_ms,
+    })
+}
+
 async fn forward_before_request_sent(state: &Arc<BidiState>, event: NetworkEvent) {
     let NetworkEvent::BeforeRequestSent {
         request_id,
@@ -2036,12 +2054,13 @@ async fn forward_before_request_sent(state: &Arc<BidiState>, event: NetworkEvent
     else {
         return;
     };
-    let mut params = json!({
-        "context": tab.map(|t| format_context_id(t, frame)),
-        "isBlocked": is_blocked,
-        "navigation": nav_value(state, is_navigation, tab, frame).await,
-        "redirectCount": 0,
-        "request": bidi_request_data(RequestData {
+    let mut params = network_event_params(
+        state,
+        tab,
+        frame,
+        is_navigation,
+        is_blocked,
+        RequestData {
             request_id,
             url: &url,
             method: &method,
@@ -2052,14 +2071,20 @@ async fn forward_before_request_sent(state: &Arc<BidiState>, event: NetworkEvent
             frame,
             timestamp_ms,
             cookies: &request_cookies,
-        }),
-        "timestamp": timestamp_ms,
-        "initiator": { "type": "other" },
-    });
+        },
+        timestamp_ms,
+    )
+    .await;
+    params["initiator"] = json!({ "type": "other" });
     attach_intercepts(&mut params, &intercepts);
-    state
-        .emit_with_user_context("network.beforeRequestSent", tab, params)
-        .await;
+    emit_network_event(
+        state,
+        "network.beforeRequestSent",
+        tab,
+        params,
+        UserContextField::Include,
+    )
+    .await;
 }
 
 // https://w3c.github.io/webdriver-bidi/#event-network-authRequired
@@ -2088,12 +2113,13 @@ async fn forward_auth_required(state: &Arc<BidiState>, event: NetworkEvent) {
     else {
         return;
     };
-    let mut params = json!({
-        "context": tab.map(|t| format_context_id(t, frame)),
-        "isBlocked": is_blocked,
-        "navigation": nav_value(state, is_navigation, tab, frame).await,
-        "redirectCount": 0,
-        "request": bidi_request_data(RequestData {
+    let mut params = network_event_params(
+        state,
+        tab,
+        frame,
+        is_navigation,
+        is_blocked,
+        RequestData {
             request_id,
             url: &url,
             method: &method,
@@ -2104,12 +2130,21 @@ async fn forward_auth_required(state: &Arc<BidiState>, event: NetworkEvent) {
             frame,
             timestamp_ms,
             cookies: &request_cookies,
-        }),
-        "response": bidi_response_data(&url, status, &status_text, false, &headers, &mime_type, 0),
-        "timestamp": timestamp_ms,
-    });
+        },
+        timestamp_ms,
+    )
+    .await;
+    params["response"] =
+        bidi_response_data(&url, status, &status_text, false, &headers, &mime_type, 0);
     attach_intercepts(&mut params, &intercepts);
-    state.emit("network.authRequired", tab, params).await;
+    emit_network_event(
+        state,
+        "network.authRequired",
+        tab,
+        params,
+        UserContextField::Omit,
+    )
+    .await;
 }
 
 async fn forward_network_event(state: &Arc<BidiState>, event: NetworkEvent) {
@@ -2158,12 +2193,13 @@ async fn forward_response_started(state: &Arc<BidiState>, event: NetworkEvent) {
     else {
         return;
     };
-    let mut params = json!({
-        "context": tab.map(|t| format_context_id(t, frame)),
-        "isBlocked": is_blocked,
-        "navigation": nav_value(state, is_navigation, tab, frame).await,
-        "redirectCount": 0,
-        "request": bidi_request_data(RequestData {
+    let mut params = network_event_params(
+        state,
+        tab,
+        frame,
+        is_navigation,
+        is_blocked,
+        RequestData {
             request_id,
             url: &url,
             method: &method,
@@ -2174,14 +2210,28 @@ async fn forward_response_started(state: &Arc<BidiState>, event: NetworkEvent) {
             frame,
             timestamp_ms,
             cookies: &request_cookies,
-        }),
-        "response": bidi_response_data(&url, status, &status_text, from_cache, &headers, &mime_type, 0),
-        "timestamp": timestamp_ms,
-    });
+        },
+        timestamp_ms,
+    )
+    .await;
+    params["response"] = bidi_response_data(
+        &url,
+        status,
+        &status_text,
+        from_cache,
+        &headers,
+        &mime_type,
+        0,
+    );
     attach_intercepts(&mut params, &intercepts);
-    state
-        .emit_with_user_context("network.responseStarted", tab, params)
-        .await;
+    emit_network_event(
+        state,
+        "network.responseStarted",
+        tab,
+        params,
+        UserContextField::Include,
+    )
+    .await;
 }
 
 async fn forward_response_completed(state: &Arc<BidiState>, event: NetworkEvent) {
@@ -2209,12 +2259,13 @@ async fn forward_response_completed(state: &Arc<BidiState>, event: NetworkEvent)
     else {
         return;
     };
-    let params = json!({
-        "context": tab.map(|t| format_context_id(t, frame)),
-        "isBlocked": false,
-        "navigation": nav_value(state, is_navigation, tab, frame).await,
-        "redirectCount": 0,
-        "request": bidi_request_data(RequestData {
+    let mut params = network_event_params(
+        state,
+        tab,
+        frame,
+        is_navigation,
+        false,
+        RequestData {
             request_id,
             url: &url,
             method: &method,
@@ -2225,13 +2276,27 @@ async fn forward_response_completed(state: &Arc<BidiState>, event: NetworkEvent)
             frame,
             timestamp_ms,
             cookies: &request_cookies,
-        }),
-        "response": bidi_response_data(&url, status, &status_text, from_cache, &headers, &mime_type, encoded_data_length),
-        "timestamp": timestamp_ms,
-    });
-    state
-        .emit_with_user_context("network.responseCompleted", tab, params)
-        .await;
+        },
+        timestamp_ms,
+    )
+    .await;
+    params["response"] = bidi_response_data(
+        &url,
+        status,
+        &status_text,
+        from_cache,
+        &headers,
+        &mime_type,
+        encoded_data_length,
+    );
+    emit_network_event(
+        state,
+        "network.responseCompleted",
+        tab,
+        params,
+        UserContextField::Include,
+    )
+    .await;
 }
 
 async fn forward_fetch_error(state: &Arc<BidiState>, event: NetworkEvent) {
@@ -2254,12 +2319,13 @@ async fn forward_fetch_error(state: &Arc<BidiState>, event: NetworkEvent) {
     else {
         return;
     };
-    let params = json!({
-        "context": tab.map(|t| format_context_id(t, frame)),
-        "isBlocked": false,
-        "navigation": nav_value(state, is_navigation, tab, frame).await,
-        "redirectCount": 0,
-        "request": bidi_request_data(RequestData {
+    let mut params = network_event_params(
+        state,
+        tab,
+        frame,
+        is_navigation,
+        false,
+        RequestData {
             request_id,
             url: &url,
             method: &method,
@@ -2270,13 +2336,19 @@ async fn forward_fetch_error(state: &Arc<BidiState>, event: NetworkEvent) {
             frame,
             timestamp_ms,
             cookies: &request_cookies,
-        }),
-        "timestamp": timestamp_ms,
-        "errorText": error_text,
-    });
-    state
-        .emit_with_user_context("network.fetchError", tab, params)
-        .await;
+        },
+        timestamp_ms,
+    )
+    .await;
+    params["errorText"] = json!(error_text);
+    emit_network_event(
+        state,
+        "network.fetchError",
+        tab,
+        params,
+        UserContextField::Include,
+    )
+    .await;
 }
 
 async fn forward_prompt_event(state: &Arc<BidiState>, event: PromptEvent) {
