@@ -986,7 +986,7 @@ export function emitBidiRust(protocol: BidiProtocol, config: BidiRustConfig): st
     if (marker === undefined) throw new Error("unreachable marker")
     const paramsType = params.get(event.method)
     if (paramsType === undefined) throw new Error("unreachable params")
-    push(marker.module, `/// <${link(event.definition)}> — \`${event.method}\`\n#[derive(Clone, Copy, Debug)]\npub struct ${marker.rustName};\n\nimpl crate::Event for ${marker.rustName} {\n    const METHOD: &'static str = ${rustString(event.method)};\n    type Params = ${rustType(model, paramsType, marker.module)};\n}\n`)
+    push(marker.module, `/// <${link(event.definition)}> — \`${event.method}\`\n#[derive(Clone, Copy, Debug)]\npub struct ${marker.rustName};\n\nimpl crate::EventMethod for ${marker.rustName} {\n    const METHOD: &'static str = ${rustString(event.method)};\n    type Params = ${rustType(model, paramsType, marker.module)};\n}\n`)
   }
   const commandModules = new Map<string, Array<Method>>()
   for (const command of commands) {
@@ -1040,8 +1040,65 @@ export function emitBidiRust(protocol: BidiProtocol, config: BidiRustConfig): st
     rootItems.map(skipEach).join("\n"),
     modules,
     root,
+    envelopes(protocol),
     SUPPORT,
   ].join("\n")
+}
+
+// https://w3c.github.io/webdriver-bidi/#protocol — the message envelopes: `result:|params:` carry one command's or event's own types, so the structs are generic where the CDDL unions every module's result or event
+function envelopes(protocol: BidiProtocol): string {
+  const success = envelopeTag(protocol, "CommandResponse", ["type", "id", "result"], ["Extensible"], "success")
+  const error = envelopeTag(
+    protocol,
+    "ErrorResponse",
+    ["type", "id", "error", "message", "stacktrace"],
+    ["Extensible"],
+    "error",
+  )
+  const event = envelopeTag(protocol, "Event", ["type"], ["EventData", "Extensible"], "event")
+  const tag = (name: string, variant: string, literal: string): string =>
+    `#[rustfmt::skip]\n/// <${SPEC}/#protocol> — \`${name}.type\`\n#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]\npub enum ${name}Type {\n    #[serde(rename = ${rustString(literal)})]\n    ${variant},\n}\n\n#[rustfmt::skip]\nimpl ${name}Type {\n    #[must_use]\n    pub fn as_str(self) -> &'static str {\n        match self {\n            Self::${variant} => ${rustString(literal)},\n        }\n    }\n}\n`
+  return [
+    `#[rustfmt::skip]\n/// <${SPEC}/#protocol> — \`CommandResponse\`\n#[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]\npub struct CommandResponse<R> {\n    #[serde(rename = "type")]\n    pub r#type: CommandResponseType,\n    pub id: JsUint,\n    pub result: R,\n    #[serde(flatten)]\n    pub extensible: serde_json::Map<String, serde_json::Value>,\n}\n`,
+    tag("CommandResponse", "Success", success),
+    `#[rustfmt::skip]\n/// <${SPEC}/#protocol> — \`ErrorResponse\`\n#[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]\npub struct ErrorResponse {\n    #[serde(rename = "type")]\n    pub r#type: ErrorResponseType,\n    #[serde(deserialize_with = "crate::required")]\n    pub id: Nullable<JsUint>,\n    pub error: ErrorCode,\n    pub message: String,\n    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]\n    pub stacktrace: Option<String>,\n    #[serde(flatten)]\n    pub extensible: serde_json::Map<String, serde_json::Value>,\n}\n`,
+    tag("ErrorResponse", "Error", error),
+    `#[rustfmt::skip]\n/// <${SPEC}/#protocol> — \`Event\`\n#[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]\npub struct Event<P> {\n    #[serde(rename = "type")]\n    pub r#type: EventType,\n    pub method: String,\n    pub params: P,\n    #[serde(flatten)]\n    pub extensible: serde_json::Map<String, serde_json::Value>,\n}\n`,
+    tag("Event", "Event", event),
+  ].join("\n")
+}
+
+function envelopeTag(
+  protocol: BidiProtocol,
+  definition: string,
+  fields: ReadonlyArray<string>,
+  spreads: ReadonlyArray<string>,
+  literal: string,
+): string {
+  const found = protocol.byName.get(definition)
+  if (found === undefined) throw new Error(`unresolved CDDL reference ${definition}`)
+  if (found.type.kind !== "group" || found.type.variants.length !== 1) {
+    throw new Error(`${definition} must be a single map for the envelope types`)
+  }
+  const entries = found.type.variants[0]?.entries ?? []
+  const names: string[] = []
+  for (const entry of entries) {
+    if (entry.kind === "field") {
+      names.push(entry.name)
+      continue
+    }
+    if (entry.kind !== "spread" || entry.type.kind !== "reference" || !spreads.includes(entry.type.name)) {
+      throw new Error(`${definition} has an unexpected entry for the envelope types`)
+    }
+  }
+  if (names.join(",") !== fields.join(",")) {
+    throw new Error(`${definition} fields ${names.join(", ")} do not match the envelope types`)
+  }
+  const tag = entries.find((entry) => entry.kind === "field" && entry.name === "type")
+  if (tag === undefined || tag.kind !== "field" || tag.type.kind !== "literal" || tag.type.value !== literal) {
+    throw new Error(`${definition}.type must be ${JSON.stringify(literal)} for the envelope types`)
+  }
+  return literal
 }
 
 function skipEach(text: string): string {
@@ -1063,7 +1120,7 @@ pub trait Method {
 }
 
 /// <https://w3c.github.io/webdriver-bidi/#events>
-pub trait Event {
+pub trait EventMethod {
     const METHOD: &'static str;
     type Params: serde::Serialize;
 }

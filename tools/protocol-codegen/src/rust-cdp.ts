@@ -559,6 +559,53 @@ pub trait Event: serde::Serialize {
     const METHOD: &'static str;
 }
 
+// https://chromedevtools.github.io/devtools-protocol/tot/ — a command carries an id, a method and its params; a reply carries the id and either the result or an error; an event carries a method and its params; sessionId scopes a message to a flattened session
+#[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+pub struct CommandMessage<P> {
+    pub id: serde_json::Value,
+    pub method: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub params: Option<P>,
+    #[serde(rename = "sessionId", default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+}
+
+// https://chromedevtools.github.io/devtools-protocol/tot/
+#[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(untagged)]
+pub enum Reply<R> {
+    Success {
+        id: serde_json::Value,
+        result: R,
+        #[serde(rename = "sessionId", default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+    },
+    Error {
+        id: serde_json::Value,
+        error: Error,
+        #[serde(rename = "sessionId", default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+    },
+}
+
+// https://www.jsonrpc.org/specification#error-object
+#[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+pub struct Error {
+    pub code: i64,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<serde_json::Value>,
+}
+
+// https://chromedevtools.github.io/devtools-protocol/tot/
+#[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+pub struct EventMessage<P> {
+    pub method: String,
+    pub params: P,
+    #[serde(rename = "sessionId", default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+}
+
 #[derive(Debug)]
 pub enum CommandError {
     MethodNotFound,

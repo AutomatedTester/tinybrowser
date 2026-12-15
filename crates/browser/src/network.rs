@@ -14,8 +14,8 @@ use url::Url;
 use crate::actor::{NavigationInitiator, TabId};
 use crate::intercept::{
     AuthCredentials, AuthOutcome, AuthPromptEligibility, BeforeRequestAction,
-    MAX_CACHED_BODY_BYTES, NetworkBroker, NetworkRequestId, RequestMeta, ResponseAction,
-    ResponseMeta,
+    MAX_CACHED_BODY_BYTES, NetworkBroker, NetworkRequestId, RequestMeta, ResourceType,
+    ResponseAction, ResponseMeta,
 };
 use crate::wire::RendererAssignmentId;
 
@@ -826,7 +826,7 @@ impl TabNetworkHandle {
             method: navigation.method.as_str().to_owned(),
             headers: Vec::new(),
             cookies: Vec::new(),
-            resource_type: "Document".to_owned(),
+            resource_type: ResourceType::Document,
             initiator_type: None,
             body_size,
         })?;
@@ -1475,7 +1475,7 @@ impl TabNetworkHandle {
             method: request.method.as_str().to_owned(),
             headers: request.headers.clone(),
             cookies: Vec::new(),
-            resource_type: resource_type_for(request.policy.kind()).to_owned(),
+            resource_type: resource_type_for(request.policy.kind()),
             initiator_type: request.initiator_type,
             body_size: request
                 .has_body()
@@ -2790,16 +2790,17 @@ pub fn mime_from_headers(headers: &[(String, String)]) -> String {
     })
 }
 
-fn resource_type_for(kind: DialKind) -> &'static str {
+// https://chromedevtools.github.io/devtools-protocol/tot/Network/#type-ResourceType
+fn resource_type_for(kind: DialKind) -> ResourceType {
     match kind {
-        DialKind::FrameLoad => "Document",
-        DialKind::ClassicScript | DialKind::ModuleScript => "Script",
-        DialKind::Stylesheet => "Stylesheet",
-        DialKind::Image => "Image",
-        DialKind::Font => "Font",
-        DialKind::JsFetch => "Fetch",
-        DialKind::Ping => "Ping",
-        DialKind::CspReport => "Other",
+        DialKind::FrameLoad => ResourceType::Document,
+        DialKind::ClassicScript | DialKind::ModuleScript => ResourceType::Script,
+        DialKind::Stylesheet => ResourceType::Stylesheet,
+        DialKind::Image => ResourceType::Image,
+        DialKind::Font => ResourceType::Font,
+        DialKind::JsFetch => ResourceType::Fetch,
+        DialKind::Ping => ResourceType::Ping,
+        DialKind::CspReport => ResourceType::Other,
     }
 }
 

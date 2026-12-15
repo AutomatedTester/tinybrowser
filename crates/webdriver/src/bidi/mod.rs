@@ -26,12 +26,12 @@ use browser::{
     now_millis,
 };
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
 
 use bidi_protocol::browsing_context::{self as bc, NavigationInfo};
 use bidi_protocol::network as net;
-use bidi_protocol::{Command, CommandError, Event, JsUint, NonEmpty, Nullable};
+use bidi_protocol::{Command, CommandError, EventMethod, JsUint, NonEmpty, Nullable};
 
 use crate::bidi::protocol::{
     BidiError, BidiResult, browsing_context_id, error_response, event_message, ok_response,
@@ -769,7 +769,11 @@ impl BidiState {
         }
     }
 
-    pub(crate) async fn emit<E: Event>(&self, tab: Option<TabId>, params: &E::Params) -> bool {
+    pub(crate) async fn emit<E: EventMethod>(
+        &self,
+        tab: Option<TabId>,
+        params: &E::Params,
+    ) -> bool {
         let uc = tab.and_then(|t| self.user_context_of(t));
         self.emit_with_context::<E>(tab, uc.as_ref(), params).await
     }
@@ -799,7 +803,7 @@ impl BidiState {
             .map(|user_context| user_context_id(&user_context))
     }
 
-    pub(crate) async fn emit_with_context<E: Event>(
+    pub(crate) async fn emit_with_context<E: EventMethod>(
         &self,
         tab: Option<TabId>,
         user_context: Option<&UserContextId>,
@@ -816,7 +820,7 @@ impl BidiState {
         subscribed
     }
 
-    pub(crate) fn send_event<E: Event>(&self, params: &E::Params) {
+    pub(crate) fn send_event<E: EventMethod>(&self, params: &E::Params) {
         if let Some(message) = event_message::<E>(params) {
             let _ = self.out_tx.send(message);
         }
@@ -1240,7 +1244,10 @@ async fn handle_message(state: &Arc<BidiState>, raw: &str) -> Value {
             &BidiError::invalid_argument("command method must be a string"),
         );
     };
-    let params = obj.get("params").cloned().unwrap_or_else(|| json!({}));
+    let params = obj
+        .get("params")
+        .cloned()
+        .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
     if !params.is_object() {
         return error_response(
             Some(id),
@@ -1961,16 +1968,16 @@ fn queue_file_dialog_opened(
 }
 
 // https://fetch.spec.whatwg.org/#concept-request-destination
-fn request_destination(resource_type: &str, frame: FrameId) -> &'static str {
+fn request_destination(resource_type: browser::ResourceType, frame: FrameId) -> &'static str {
     match resource_type {
-        "Document" if frame == FrameId::MAIN => "document",
-        "Document" => "iframe",
-        "Script" => "script",
-        "Stylesheet" => "style",
-        "Image" => "image",
-        "Font" => "font",
-        "Fetch" | "Ping" => "empty",
-        _ => "other",
+        browser::ResourceType::Document if frame == FrameId::MAIN => "document",
+        browser::ResourceType::Document => "iframe",
+        browser::ResourceType::Script => "script",
+        browser::ResourceType::Stylesheet => "style",
+        browser::ResourceType::Image => "image",
+        browser::ResourceType::Font => "font",
+        browser::ResourceType::Fetch | browser::ResourceType::Ping => "empty",
+        browser::ResourceType::Other => "other",
     }
 }
 
@@ -1980,7 +1987,7 @@ struct RequestData<'a> {
     url: &'a str,
     method: &'a str,
     headers: &'a [(String, String)],
-    resource_type: &'a str,
+    resource_type: browser::ResourceType,
     initiator_type: Option<browser::RequestInitiator>,
     body_size: Option<u64>,
     frame: FrameId,
@@ -2137,7 +2144,7 @@ async fn forward_before_request_sent(state: &Arc<BidiState>, event: NetworkEvent
             url: &url,
             method: &method,
             headers: &headers,
-            resource_type: &resource_type,
+            resource_type,
             initiator_type,
             body_size,
             frame,
@@ -2203,7 +2210,7 @@ async fn forward_auth_required(state: &Arc<BidiState>, event: NetworkEvent) {
             url: &url,
             method: &method,
             headers: &request_headers,
-            resource_type: &resource_type,
+            resource_type,
             initiator_type,
             body_size,
             frame,
@@ -2284,7 +2291,7 @@ async fn forward_response_started(state: &Arc<BidiState>, event: NetworkEvent) {
             url: &url,
             method: &method,
             headers: &request_headers,
-            resource_type: &resource_type,
+            resource_type,
             initiator_type,
             body_size,
             frame,
@@ -2352,7 +2359,7 @@ async fn forward_response_completed(state: &Arc<BidiState>, event: NetworkEvent)
             url: &url,
             method: &method,
             headers: &request_headers,
-            resource_type: &resource_type,
+            resource_type,
             initiator_type,
             body_size,
             frame,
@@ -2415,7 +2422,7 @@ async fn forward_fetch_error(state: &Arc<BidiState>, event: NetworkEvent) {
             url: &url,
             method: &method,
             headers: &request_headers,
-            resource_type: &resource_type,
+            resource_type,
             initiator_type,
             body_size,
             frame,
@@ -2917,7 +2924,7 @@ mod tests {
             url: "https://example.test/",
             method: "GET",
             headers: &[],
-            resource_type: "Fetch",
+            resource_type: browser::ResourceType::Fetch,
             initiator_type: None,
             body_size: None,
             frame: FrameId::MAIN,
@@ -2939,25 +2946,43 @@ mod tests {
     fn request_data_names_the_fetch_destination() {
         let destination = super::request_destination;
         assert_eq!(
-            destination("Document", FrameId::MAIN),
+            destination(browser::ResourceType::Document, FrameId::MAIN),
             "document",
             "a top-level navigation is a document request"
         );
         assert_eq!(
-            destination("Document", FrameId::new(3)),
+            destination(browser::ResourceType::Document, FrameId::new(3)),
             "iframe",
             "a child frame navigation is an iframe request"
         );
-        assert_eq!(destination("Script", FrameId::MAIN), "script");
-        assert_eq!(destination("Stylesheet", FrameId::MAIN), "style");
-        assert_eq!(destination("Image", FrameId::MAIN), "image");
-        assert_eq!(destination("Font", FrameId::MAIN), "font");
         assert_eq!(
-            destination("Fetch", FrameId::MAIN),
+            destination(browser::ResourceType::Script, FrameId::MAIN),
+            "script"
+        );
+        assert_eq!(
+            destination(browser::ResourceType::Stylesheet, FrameId::MAIN),
+            "style"
+        );
+        assert_eq!(
+            destination(browser::ResourceType::Image, FrameId::MAIN),
+            "image"
+        );
+        assert_eq!(
+            destination(browser::ResourceType::Font, FrameId::MAIN),
+            "font"
+        );
+        assert_eq!(
+            destination(browser::ResourceType::Fetch, FrameId::MAIN),
             "empty",
             "a fetch request carries the empty fetch destination"
         );
-        assert_eq!(destination("Ping", FrameId::MAIN), "empty");
-        assert_eq!(destination("Other", FrameId::MAIN), "other");
+        assert_eq!(
+            destination(browser::ResourceType::Ping, FrameId::MAIN),
+            "empty"
+        );
+        assert_eq!(
+            destination(browser::ResourceType::Other, FrameId::MAIN),
+            "other"
+        );
     }
 }

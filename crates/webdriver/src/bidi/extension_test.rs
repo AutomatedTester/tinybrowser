@@ -5,7 +5,7 @@ use crate::bidi::protocol::encode;
 use serde_json::Value;
 use std::sync::Arc;
 
-use bidi_protocol::Event as _;
+use bidi_protocol::EventMethod as _;
 use bidi_protocol::tinybrowser_extension_test as protocol;
 use bidi_protocol::{EmptyResult, JsUint, Nullable};
 use browser::{ExtensionTestConfig, ExtensionTestEvent};

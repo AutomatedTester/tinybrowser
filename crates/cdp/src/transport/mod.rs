@@ -254,18 +254,15 @@ impl Client {
     ) -> io::Result<Value> {
         self.next_id += 1;
         let id = self.next_id;
-        let mut message = json!({
-            "id": id,
-            "method": method,
-            "params": params,
-        });
-        if let Some(session) = session_id
-            && let Some(object) = message.as_object_mut()
-        {
-            object.insert("sessionId".into(), json!(session));
-        }
+        let message = cdp_protocol::CommandMessage {
+            id: Value::from(id),
+            method: method.to_owned(),
+            params: Some(params),
+            session_id: session_id.map(str::to_owned),
+        };
+        let text = serde_json::to_string(&message).map_err(json_io)?;
         self.socket
-            .send(Message::Text(message.to_string().into()))
+            .send(Message::Text(text.into()))
             .map_err(ws_io)?;
         loop {
             let incoming = self.socket.read().map_err(ws_io)?;
@@ -273,7 +270,7 @@ impl Client {
                 continue;
             };
             let parsed: Value = serde_json::from_str(&text).map_err(json_io)?;
-            if parsed.get("id") == Some(&json!(id)) {
+            if parsed.get("id").and_then(Value::as_i64) == Some(id) {
                 if let Some(error) = parsed.get("error") {
                     return Err(io::Error::other(error.to_string()));
                 }

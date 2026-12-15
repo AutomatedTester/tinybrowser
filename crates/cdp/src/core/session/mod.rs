@@ -11,8 +11,6 @@ use browser::{
     ExecuteScriptOptions, FrameId, FrameInfo, InterceptId, NetworkEvent, NetworkRequestId,
     PromptEvent, SameDocumentKind, ScreencastFrame, TabEvent, TabHandle, TabId, UserContextId,
 };
-use serde::Deserialize as _;
-use serde::de::value::StrDeserializer;
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc};
 
@@ -21,7 +19,7 @@ use cdp_protocol as protocol;
 use crate::core::dispatch;
 use crate::core::dispatch::{
     DispatchError, DispatchResult, RUNTIME_CLEAR_HANDLES, Request, Target, cdp_frame_id,
-    frame_object, push_event, reply_message, target_info, url_security_origin,
+    error_reply, frame_object, push_event, reply_message, target_info, url_security_origin,
 };
 use crate::core::files::{BoxFuture, FileReader};
 
@@ -1980,10 +1978,7 @@ impl Session {
             Ok(value) => value,
             Err(error) => {
                 return Outcome {
-                    reply: json!({
-                        "id": Value::Null,
-                        "error": {"code": -32700, "message": error.to_string()},
-                    }),
+                    reply: error_reply(&Value::Null, None, -32700, error.to_string()),
                     close: false,
                     deferred: false,
                     evaluation: None,
@@ -1993,10 +1988,7 @@ impl Session {
         let id = parsed.get("id").cloned().unwrap_or(Value::Null);
         let Some(method) = parsed.get("method").and_then(Value::as_str) else {
             return Outcome {
-                reply: json!({
-                    "id": id,
-                    "error": {"code": -32600, "message": "missing method"},
-                }),
+                reply: error_reply(&id, None, -32600, "missing method".to_owned()),
                 close: false,
                 deferred: false,
                 evaluation: None,
@@ -2252,7 +2244,7 @@ impl Session {
                     let failed = protocol::network::LoadingFailedEvent {
                         request_id: network_request_id(request_id),
                         timestamp: protocol::network::MonotonicTime(timestamp),
-                        r#type: resource_type_of(&resource_type),
+                        r#type: resource_type_of(resource_type),
                         error_text,
                         canceled: None,
                         blocked_reason: None,
@@ -2290,7 +2282,7 @@ impl Session {
             return;
         };
         let frame_id = protocol::page::FrameId(cdp_frame_id(tab_id, frame));
-        let resource_type = resource_type_of(&resource_type);
+        let resource_type = resource_type_of(resource_type);
         let request = network_request(url.clone(), method, headers);
         let owned_fetch = is_blocked
             && self
@@ -2368,7 +2360,7 @@ impl Session {
             request_id: fetch_request_id(request_id),
             request: network_request(url, method, request_headers),
             frame_id: protocol::page::FrameId(cdp_frame_id(tab_id, frame)),
-            resource_type: resource_type_of(&resource_type),
+            resource_type: resource_type_of(resource_type),
             response_error_reason: None,
             response_status_code: Some(i64::from(status)),
             response_status_text: Some(status_text),
@@ -2420,7 +2412,7 @@ impl Session {
             request_id: network_request_id(request_id),
             loader_id: protocol::network::LoaderId(self.current_loader(tab_id)),
             timestamp: protocol::network::MonotonicTime(timestamp),
-            r#type: resource_type_of(&resource_type),
+            r#type: resource_type_of(resource_type),
             response: protocol::network::Response {
                 from_disk_cache: Some(from_cache),
                 from_prefetch_cache: Some(false),
@@ -2758,14 +2750,16 @@ fn fetch_request_id(id: NetworkRequestId) -> protocol::fetch::RequestId {
 }
 
 // https://chromedevtools.github.io/devtools-protocol/tot/Network/#type-ResourceType
-fn resource_type_of(name: &str) -> protocol::network::ResourceType {
-    let name = StrDeserializer::<serde::de::value::Error>::new(name);
-    match protocol::network::ResourceType::deserialize(name) {
-        Ok(resource_type) => resource_type,
-        Err(error) => {
-            logging::error!(target: "cdp", "Network.ResourceType: {error}");
-            protocol::network::ResourceType::Other
-        }
+fn resource_type_of(resource_type: browser::ResourceType) -> protocol::network::ResourceType {
+    match resource_type {
+        browser::ResourceType::Document => protocol::network::ResourceType::Document,
+        browser::ResourceType::Stylesheet => protocol::network::ResourceType::Stylesheet,
+        browser::ResourceType::Image => protocol::network::ResourceType::Image,
+        browser::ResourceType::Font => protocol::network::ResourceType::Font,
+        browser::ResourceType::Script => protocol::network::ResourceType::Script,
+        browser::ResourceType::Fetch => protocol::network::ResourceType::Fetch,
+        browser::ResourceType::Ping => protocol::network::ResourceType::Ping,
+        browser::ResourceType::Other => protocol::network::ResourceType::Other,
     }
 }
 

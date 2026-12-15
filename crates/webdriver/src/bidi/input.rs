@@ -4,7 +4,7 @@ use crate::bidi::protocol::encode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bidi_protocol::Event;
+use bidi_protocol::EventMethod as _;
 use bidi_protocol::input::{
     FileDialogInfo, KeySourceAction, Origin, PerformActionsParameters, ReleaseActionsParameters,
     SetFilesParameters, SourceActions, WheelSourceAction,

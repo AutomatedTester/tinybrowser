@@ -5,7 +5,7 @@ use browser::{
     TabHandle, TabId, UserContextId,
 };
 use cdp_protocol as protocol;
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::sync::mpsc;
 
 pub(crate) const MAX_SCREENSHOT_DIM: f64 = 4096.0;
@@ -109,20 +109,17 @@ pub(crate) fn push_event<E: protocol::Event>(
     session: Option<&str>,
     event: &E,
 ) {
-    let params = match serde_json::to_value(event) {
-        Ok(params) => params,
+    let message = protocol::EventMessage {
+        method: E::METHOD.to_owned(),
+        params: event,
+        session_id: session.map(str::to_owned),
+    };
+    match serde_json::to_value(&message) {
+        Ok(message) => messages.push(message),
         Err(error) => {
             logging::error!(target: "cdp", "{} params did not serialize: {error}", E::METHOD);
-            return;
         }
-    };
-    let mut message = json!({"method": E::METHOD, "params": params});
-    if let Some(session) = session
-        && let Some(object) = message.as_object_mut()
-    {
-        object.insert("sessionId".into(), json!(session));
     }
-    messages.push(message);
 }
 
 // https://chromedevtools.github.io/devtools-protocol/ — a reply carries the request id, the session it came on, and either a result or an error
@@ -132,19 +129,47 @@ pub(crate) fn reply_message(
     method: &str,
     outcome: Result<Value, DispatchError>,
 ) -> Value {
-    let mut message = match outcome {
-        Ok(result) => json!({"id": id, "result": result}),
-        Err(error) => json!({
-            "id": id,
-            "error": {"code": error.code(), "message": error.message(method)},
-        }),
+    let reply: protocol::Reply<Value> = match outcome {
+        Ok(result) => protocol::Reply::Success {
+            id: id.clone(),
+            result,
+            session_id: session.map(str::to_owned),
+        },
+        Err(error) => protocol::Reply::Error {
+            id: id.clone(),
+            error: protocol::Error {
+                code: i64::from(error.code()),
+                message: error.message(method),
+                data: None,
+            },
+            session_id: session.map(str::to_owned),
+        },
     };
-    if let Some(session) = session
-        && let Some(object) = message.as_object_mut()
-    {
-        object.insert("sessionId".into(), json!(session));
+    envelope(&reply)
+}
+
+// https://www.jsonrpc.org/specification#error-object
+pub(crate) fn error_reply(id: &Value, session: Option<&str>, code: i64, message: String) -> Value {
+    envelope(&protocol::Reply::<Value>::Error {
+        id: id.clone(),
+        error: protocol::Error {
+            code,
+            message,
+            data: None,
+        },
+        session_id: session.map(str::to_owned),
+    })
+}
+
+// https://chromedevtools.github.io/devtools-protocol/ — a reply carries the request id, the session it came on, and either a result or an error
+fn envelope<T: serde::Serialize>(message: &T) -> Value {
+    match serde_json::to_value(message) {
+        Ok(value) => value,
+        Err(error) => {
+            logging::error!(target: "cdp", "reply failed to serialize: {error}");
+            Value::Null
+        }
     }
-    message
 }
 
 pub(crate) fn protocol_integer<T>(value: T) -> Result<i64, DispatchError>

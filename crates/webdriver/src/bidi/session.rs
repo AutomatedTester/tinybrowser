@@ -4,7 +4,7 @@ use crate::bidi::protocol::encode;
 use std::sync::Arc;
 
 use bidi_protocol::EmptyResult;
-use bidi_protocol::Event;
+use bidi_protocol::EventMethod as _;
 use bidi_protocol::browsing_context::{ContextCreated, ContextCreatedParameters};
 use bidi_protocol::log::EntryAdded;
 use bidi_protocol::script::RealmCreated;

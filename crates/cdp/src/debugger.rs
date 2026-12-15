@@ -243,7 +243,11 @@ async fn run_session(
     fail_outstanding(&sink, &mut outstanding);
     match ending {
         Ending::DetachReply { request_id } => {
-            sink.command_result(request_id, Some(json!({})), None);
+            sink.command_result(
+                request_id,
+                Some(Value::Object(serde_json::Map::new())),
+                None,
+            );
         }
         Ending::DetachEvent { reason } => sink.detached(reason),
         Ending::Closed => {}
@@ -293,7 +297,11 @@ async fn session_loop(
         return Ending::Closed;
     };
     let mut session = Session::new(browser.clone(), Some(handle), Arc::new(NoFiles));
-    sink.command_result(attach_request_id, Some(json!({})), None);
+    sink.command_result(
+        attach_request_id,
+        Some(Value::Object(serde_json::Map::new())),
+        None,
+    );
     let mut lifecycle = browser.subscribe();
     loop {
         let step = tokio::select! {
@@ -323,15 +331,21 @@ async fn session_loop(
                 method,
                 params,
             })) => {
-                let mut message = json!({"id": request_id, "method": method});
-                if let Some(params) = params {
-                    message["params"] = params;
-                }
-                if let Some(session_id) = session_id {
-                    message["sessionId"] = json!(session_id);
-                }
+                let message = cdp_protocol::CommandMessage {
+                    id: Value::from(request_id),
+                    method,
+                    params,
+                    session_id,
+                };
                 outstanding.insert(request_id);
-                let reply = session.handle(&message.to_string()).await;
+                let text = match serde_json::to_string(&message) {
+                    Ok(text) => text,
+                    Err(error) => {
+                        logging::error!(target: "cdp", "command failed to serialize: {error}");
+                        String::new()
+                    }
+                };
+                let reply = session.handle(&text).await;
                 forward(sink, outstanding, reply.messages);
                 if session.is_done() {
                     return Ending::DetachEvent {

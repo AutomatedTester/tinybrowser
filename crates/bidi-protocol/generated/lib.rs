@@ -2375,7 +2375,7 @@ pub mod browsing_context {
     #[derive(Clone, Copy, Debug)]
     pub struct ContextCreated;
 
-    impl crate::Event for ContextCreated {
+    impl crate::EventMethod for ContextCreated {
         const METHOD: &'static str = "browsingContext.contextCreated";
         type Params = ContextCreatedParameters;
     }
@@ -2384,7 +2384,7 @@ pub mod browsing_context {
     #[derive(Clone, Copy, Debug)]
     pub struct ContextDestroyed;
 
-    impl crate::Event for ContextDestroyed {
+    impl crate::EventMethod for ContextDestroyed {
         const METHOD: &'static str = "browsingContext.contextDestroyed";
         type Params = Info;
     }
@@ -2393,7 +2393,7 @@ pub mod browsing_context {
     #[derive(Clone, Copy, Debug)]
     pub struct DomContentLoaded;
 
-    impl crate::Event for DomContentLoaded {
+    impl crate::EventMethod for DomContentLoaded {
         const METHOD: &'static str = "browsingContext.domContentLoaded";
         type Params = NavigationInfo;
     }
@@ -2402,7 +2402,7 @@ pub mod browsing_context {
     #[derive(Clone, Copy, Debug)]
     pub struct DownloadEnd;
 
-    impl crate::Event for DownloadEnd {
+    impl crate::EventMethod for DownloadEnd {
         const METHOD: &'static str = "browsingContext.downloadEnd";
         type Params = DownloadEndParams;
     }
@@ -2411,7 +2411,7 @@ pub mod browsing_context {
     #[derive(Clone, Copy, Debug)]
     pub struct DownloadWillBegin;
 
-    impl crate::Event for DownloadWillBegin {
+    impl crate::EventMethod for DownloadWillBegin {
         const METHOD: &'static str = "browsingContext.downloadWillBegin";
         type Params = DownloadWillBeginParams;
     }
@@ -2420,7 +2420,7 @@ pub mod browsing_context {
     #[derive(Clone, Copy, Debug)]
     pub struct FragmentNavigated;
 
-    impl crate::Event for FragmentNavigated {
+    impl crate::EventMethod for FragmentNavigated {
         const METHOD: &'static str = "browsingContext.fragmentNavigated";
         type Params = NavigationInfo;
     }
@@ -2429,7 +2429,7 @@ pub mod browsing_context {
     #[derive(Clone, Copy, Debug)]
     pub struct HistoryUpdated;
 
-    impl crate::Event for HistoryUpdated {
+    impl crate::EventMethod for HistoryUpdated {
         const METHOD: &'static str = "browsingContext.historyUpdated";
         type Params = HistoryUpdatedParameters;
     }
@@ -2438,7 +2438,7 @@ pub mod browsing_context {
     #[derive(Clone, Copy, Debug)]
     pub struct Load;
 
-    impl crate::Event for Load {
+    impl crate::EventMethod for Load {
         const METHOD: &'static str = "browsingContext.load";
         type Params = NavigationInfo;
     }
@@ -2447,7 +2447,7 @@ pub mod browsing_context {
     #[derive(Clone, Copy, Debug)]
     pub struct NavigationAborted;
 
-    impl crate::Event for NavigationAborted {
+    impl crate::EventMethod for NavigationAborted {
         const METHOD: &'static str = "browsingContext.navigationAborted";
         type Params = NavigationInfo;
     }
@@ -2456,7 +2456,7 @@ pub mod browsing_context {
     #[derive(Clone, Copy, Debug)]
     pub struct NavigationCommitted;
 
-    impl crate::Event for NavigationCommitted {
+    impl crate::EventMethod for NavigationCommitted {
         const METHOD: &'static str = "browsingContext.navigationCommitted";
         type Params = NavigationInfo;
     }
@@ -2465,7 +2465,7 @@ pub mod browsing_context {
     #[derive(Clone, Copy, Debug)]
     pub struct NavigationFailed;
 
-    impl crate::Event for NavigationFailed {
+    impl crate::EventMethod for NavigationFailed {
         const METHOD: &'static str = "browsingContext.navigationFailed";
         type Params = NavigationInfo;
     }
@@ -2474,7 +2474,7 @@ pub mod browsing_context {
     #[derive(Clone, Copy, Debug)]
     pub struct NavigationStarted;
 
-    impl crate::Event for NavigationStarted {
+    impl crate::EventMethod for NavigationStarted {
         const METHOD: &'static str = "browsingContext.navigationStarted";
         type Params = NavigationInfo;
     }
@@ -2483,7 +2483,7 @@ pub mod browsing_context {
     #[derive(Clone, Copy, Debug)]
     pub struct UserPromptClosed;
 
-    impl crate::Event for UserPromptClosed {
+    impl crate::EventMethod for UserPromptClosed {
         const METHOD: &'static str = "browsingContext.userPromptClosed";
         type Params = UserPromptClosedParameters;
     }
@@ -2492,7 +2492,7 @@ pub mod browsing_context {
     #[derive(Clone, Copy, Debug)]
     pub struct UserPromptOpened;
 
-    impl crate::Event for UserPromptOpened {
+    impl crate::EventMethod for UserPromptOpened {
         const METHOD: &'static str = "browsingContext.userPromptOpened";
         type Params = UserPromptOpenedParameters;
     }
@@ -5241,7 +5241,7 @@ pub mod input {
     #[derive(Clone, Copy, Debug)]
     pub struct FileDialogOpened;
 
-    impl crate::Event for FileDialogOpened {
+    impl crate::EventMethod for FileDialogOpened {
         const METHOD: &'static str = "input.fileDialogOpened";
         type Params = FileDialogInfo;
     }
@@ -5445,7 +5445,7 @@ pub mod log {
     #[derive(Clone, Copy, Debug)]
     pub struct EntryAdded;
 
-    impl crate::Event for EntryAdded {
+    impl crate::EventMethod for EntryAdded {
         const METHOD: &'static str = "log.entryAdded";
         type Params = Entry;
     }
@@ -6901,7 +6901,7 @@ pub mod network {
     #[derive(Clone, Copy, Debug)]
     pub struct AuthRequired;
 
-    impl crate::Event for AuthRequired {
+    impl crate::EventMethod for AuthRequired {
         const METHOD: &'static str = "network.authRequired";
         type Params = AuthRequiredParameters;
     }
@@ -6910,7 +6910,7 @@ pub mod network {
     #[derive(Clone, Copy, Debug)]
     pub struct BeforeRequestSent;
 
-    impl crate::Event for BeforeRequestSent {
+    impl crate::EventMethod for BeforeRequestSent {
         const METHOD: &'static str = "network.beforeRequestSent";
         type Params = BeforeRequestSentParameters;
     }
@@ -6919,7 +6919,7 @@ pub mod network {
     #[derive(Clone, Copy, Debug)]
     pub struct FetchError;
 
-    impl crate::Event for FetchError {
+    impl crate::EventMethod for FetchError {
         const METHOD: &'static str = "network.fetchError";
         type Params = FetchErrorParameters;
     }
@@ -6928,7 +6928,7 @@ pub mod network {
     #[derive(Clone, Copy, Debug)]
     pub struct ResponseCompleted;
 
-    impl crate::Event for ResponseCompleted {
+    impl crate::EventMethod for ResponseCompleted {
         const METHOD: &'static str = "network.responseCompleted";
         type Params = ResponseCompletedParameters;
     }
@@ -6937,7 +6937,7 @@ pub mod network {
     #[derive(Clone, Copy, Debug)]
     pub struct ResponseStarted;
 
-    impl crate::Event for ResponseStarted {
+    impl crate::EventMethod for ResponseStarted {
         const METHOD: &'static str = "network.responseStarted";
         type Params = ResponseStartedParameters;
     }
@@ -9928,7 +9928,7 @@ pub mod script {
     #[derive(Clone, Copy, Debug)]
     pub struct Message;
 
-    impl crate::Event for Message {
+    impl crate::EventMethod for Message {
         const METHOD: &'static str = "script.message";
         type Params = MessageParameters;
     }
@@ -9937,7 +9937,7 @@ pub mod script {
     #[derive(Clone, Copy, Debug)]
     pub struct RealmCreated;
 
-    impl crate::Event for RealmCreated {
+    impl crate::EventMethod for RealmCreated {
         const METHOD: &'static str = "script.realmCreated";
         type Params = RealmInfo;
     }
@@ -9946,7 +9946,7 @@ pub mod script {
     #[derive(Clone, Copy, Debug)]
     pub struct RealmDestroyed;
 
-    impl crate::Event for RealmDestroyed {
+    impl crate::EventMethod for RealmDestroyed {
         const METHOD: &'static str = "script.realmDestroyed";
         type Params = RealmDestroyedParameters;
     }
@@ -11284,7 +11284,7 @@ pub mod tinybrowser_extension_test {
     #[derive(Clone, Copy, Debug)]
     pub struct Finished;
 
-    impl crate::Event for Finished {
+    impl crate::EventMethod for Finished {
         const METHOD: &'static str = "tinybrowser:extensionTest.finished";
         type Params = FinishedParameters;
     }
@@ -11293,7 +11293,7 @@ pub mod tinybrowser_extension_test {
     #[derive(Clone, Copy, Debug)]
     pub struct Log;
 
-    impl crate::Event for Log {
+    impl crate::EventMethod for Log {
         const METHOD: &'static str = "tinybrowser:extensionTest.log";
         type Params = LogParameters;
     }
@@ -11302,7 +11302,7 @@ pub mod tinybrowser_extension_test {
     #[derive(Clone, Copy, Debug)]
     pub struct Message;
 
-    impl crate::Event for Message {
+    impl crate::EventMethod for Message {
         const METHOD: &'static str = "tinybrowser:extensionTest.message";
         type Params = MessageParameters;
     }
@@ -11311,7 +11311,7 @@ pub mod tinybrowser_extension_test {
     #[derive(Clone, Copy, Debug)]
     pub struct Result;
 
-    impl crate::Event for Result {
+    impl crate::EventMethod for Result {
         const METHOD: &'static str = "tinybrowser:extensionTest.result";
         type Params = ResultParameters;
     }
@@ -11320,7 +11320,7 @@ pub mod tinybrowser_extension_test {
     #[derive(Clone, Copy, Debug)]
     pub struct ScriptResult;
 
-    impl crate::Event for ScriptResult {
+    impl crate::EventMethod for ScriptResult {
         const METHOD: &'static str = "tinybrowser:extensionTest.scriptResult";
         type Params = ScriptResultParameters;
     }
@@ -11329,7 +11329,7 @@ pub mod tinybrowser_extension_test {
     #[derive(Clone, Copy, Debug)]
     pub struct Started;
 
-    impl crate::Event for Started {
+    impl crate::EventMethod for Started {
         const METHOD: &'static str = "tinybrowser:extensionTest.started";
         type Params = StartedParameters;
     }
@@ -12150,6 +12150,100 @@ impl Command {
     }
 }
 
+#[rustfmt::skip]
+/// <https://w3c.github.io/webdriver-bidi/#protocol> — `CommandResponse`
+#[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+pub struct CommandResponse<R> {
+    #[serde(rename = "type")]
+    pub r#type: CommandResponseType,
+    pub id: JsUint,
+    pub result: R,
+    #[serde(flatten)]
+    pub extensible: serde_json::Map<String, serde_json::Value>,
+}
+
+#[rustfmt::skip]
+/// <https://w3c.github.io/webdriver-bidi/#protocol> — `CommandResponse.type`
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+pub enum CommandResponseType {
+    #[serde(rename = "success")]
+    Success,
+}
+
+#[rustfmt::skip]
+impl CommandResponseType {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Success => "success",
+        }
+    }
+}
+
+#[rustfmt::skip]
+/// <https://w3c.github.io/webdriver-bidi/#protocol> — `ErrorResponse`
+#[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+pub struct ErrorResponse {
+    #[serde(rename = "type")]
+    pub r#type: ErrorResponseType,
+    #[serde(deserialize_with = "crate::required")]
+    pub id: Nullable<JsUint>,
+    pub error: ErrorCode,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
+    pub stacktrace: Option<String>,
+    #[serde(flatten)]
+    pub extensible: serde_json::Map<String, serde_json::Value>,
+}
+
+#[rustfmt::skip]
+/// <https://w3c.github.io/webdriver-bidi/#protocol> — `ErrorResponse.type`
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+pub enum ErrorResponseType {
+    #[serde(rename = "error")]
+    Error,
+}
+
+#[rustfmt::skip]
+impl ErrorResponseType {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Error => "error",
+        }
+    }
+}
+
+#[rustfmt::skip]
+/// <https://w3c.github.io/webdriver-bidi/#protocol> — `Event`
+#[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+pub struct Event<P> {
+    #[serde(rename = "type")]
+    pub r#type: EventType,
+    pub method: String,
+    pub params: P,
+    #[serde(flatten)]
+    pub extensible: serde_json::Map<String, serde_json::Value>,
+}
+
+#[rustfmt::skip]
+/// <https://w3c.github.io/webdriver-bidi/#protocol> — `Event.type`
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+pub enum EventType {
+    #[serde(rename = "event")]
+    Event,
+}
+
+#[rustfmt::skip]
+impl EventType {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Event => "event",
+        }
+    }
+}
+
 /// <https://w3c.github.io/webdriver-bidi/#commands>
 pub trait Method {
     const NAME: &'static str;
@@ -12158,7 +12252,7 @@ pub trait Method {
 }
 
 /// <https://w3c.github.io/webdriver-bidi/#events>
-pub trait Event {
+pub trait EventMethod {
     const METHOD: &'static str;
     type Params: serde::Serialize;
 }
