@@ -19,6 +19,11 @@ const VENDOR_ROOT_COMMANDS = "tinybrowser.CommandData"
 const PROSE_RESULTS: ReadonlyMap<string, string> = new Map([["permissions.setPermission", "EmptyResult"]])
 const VENDOR_ROOT_EVENTS = "tinybrowser.EventData"
 
+// https://w3c.github.io/webdriver-bidi/#serialize-as-a-remote-value — the prose sets namespaceURI to Get(value, "namespaceURI"), which is null for a node without a namespace, while the CDDL says text; Chromium, Firefox and WPT script/evaluate/result_node.py send null
+const PROSE_NULLABLE_FIELDS: ReadonlyArray<{ readonly definition: string; readonly field: string }> = [
+  { definition: "script.NodeProperties", field: "namespaceURI" },
+]
+
 const NATIVE_TYPES: Readonly<Record<NativeName, Schema.Top>> = {
   any: Schema.Unknown,
   bool: Schema.Boolean,
@@ -76,13 +81,31 @@ function readDefinitions(): ReadonlyArray<CddlDefinition> {
   const spec = parseCddlFile(join(VENDOR_DIR, "all.cddl"))
   const permissions = parseCddlFile(join(VENDOR_DIR, "permissions.cddl"))
   const vendor = parseCddlFile(join(VENDOR_DIR, "tinybrowser.cddl"))
-  const definitions = [...spec, ...permissions, ...vendor]
+  const definitions = [...spec, ...permissions, ...vendor].map(withProseNullableFields)
   const seen = new Set<string>()
   for (const definition of definitions) {
     if (seen.has(definition.name)) throw new Error(`duplicate CDDL definition ${definition.name}`)
     seen.add(definition.name)
   }
   return definitions
+}
+
+function withProseNullableFields(definition: CddlDefinition): CddlDefinition {
+  const fields = PROSE_NULLABLE_FIELDS.flatMap((entry) => (entry.definition === definition.name ? [entry.field] : []))
+  if (fields.length === 0) return definition
+  const type = definition.type
+  if (type.kind !== "group") throw new Error(`${definition.name} is not a map, so its fields cannot be made nullable`)
+  const pending = new Set(fields)
+  const variants = type.variants.map((variant) => ({
+    ...variant,
+    entries: variant.entries.map((entry) => {
+      if (entry.kind !== "field" || !pending.has(entry.name)) return entry
+      pending.delete(entry.name)
+      return { ...entry, type: { kind: "choice" as const, options: [entry.type, { kind: "literal" as const, value: null }] } }
+    }),
+  }))
+  if (pending.size > 0) throw new Error(`${definition.name} has no field ${[...pending].join(", ")} to make nullable`)
+  return { ...definition, type: { ...type, variants } }
 }
 
 function segmentName(segment: string): string {

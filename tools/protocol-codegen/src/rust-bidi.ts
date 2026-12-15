@@ -78,6 +78,7 @@ interface UnionVariant {
 interface UnionItem {
   readonly kind: "union"
   readonly variants: ReadonlyArray<UnionVariant>
+  readonly exclusive: boolean
 }
 
 interface NewtypeItem {
@@ -307,7 +308,7 @@ class Model {
       const type = this.type(owner, `variant${index + 1}`, option)
       return { name: scope.claim(this.variantName(type, index)), type }
     })
-    return { kind: "union", variants }
+    return { kind: "union", variants, exclusive: false }
   }
 
   variantName(type: RType, index: number): string {
@@ -364,7 +365,7 @@ class Model {
       const variantType = this.#anonymous(owner, suffix, () => this.#structBody(owner, fields, suffix))
       return { name: scope.claim(upperCamel(suffix)), type: variantType }
     })
-    return { kind: "union", variants }
+    return { kind: "union", variants, exclusive: true }
   }
 
   #structBody(owner: { readonly module: string; readonly rustName: string; readonly cddl: string }, expanded: Expanded, prefix = ""): StructItem {
@@ -388,7 +389,7 @@ class Model {
         if (type.value === null) throw new Error(`${owner.cddl}.${suffix}: null is only valid inside a choice`)
         if (typeof type.value !== "string") {
           const literal = type.value
-          return this.#anonymous(owner, suffix, () => ({ kind: "union", variants: [{ name: literalVariant(String(literal)), literal }] }))
+          return this.#anonymous(owner, suffix, () => ({ kind: "union", variants: [{ name: literalVariant(String(literal)), literal }], exclusive: false }))
         }
         return this.#anonymous(owner, suffix, () => ({ kind: "literals", values: [type.value as string] }))
       case "choice": {
@@ -647,10 +648,6 @@ function boxCycles(model: Model, owner: string, type: RType): RType {
   }
 }
 
-function needsPresent(type: RType): boolean {
-  return type.kind === "nullable" || (type.kind === "primitive" && type.rust === "serde_json::Value")
-}
-
 function hashable(model: Model, type: RType, seen = new Set<string>()): { readonly eq: boolean; readonly hash: boolean } {
   switch (type.kind) {
     case "primitive":
@@ -703,6 +700,9 @@ function derives(model: Model, key: string, extra: ReadonlyArray<string>, serde:
   return `#[derive(${traits.join(", ")})]\n`
 }
 
+// https://www.rfc-editor.org/rfc/rfc8610#section-3.5.1 — a map without \`* text => any\` is closed; the engine ignores unknown keys like Chromium and Firefox, except in the maps WPT checks as closed (emulation/set_media_features_override/invalid.py)
+const CLOSED_MAPS: ReadonlySet<string> = new Set(["emulation.MediaFeatures"])
+
 function emitItem(model: Model, key: string, item: Item): string {
   const docs = `/// <${link(item.cddl.split("#")[0] ?? item.cddl)}> — \`${item.cddl}\`\n`
   const from = item.module
@@ -726,10 +726,10 @@ function emitItem(model: Model, key: string, item: Item): string {
         if (name.replace(/^r#/, "") !== field.json) attributes.push(`rename = ${rustString(field.json)}`)
         const inner = rustType(model, boxCycles(model, key, field.type), from)
         if (field.optional) {
-          attributes.push(`default`, `skip_serializing_if = "Option::is_none"`)
-          if (needsPresent(field.type)) attributes.push(`deserialize_with = "crate::present"`)
+          attributes.push(`default`, `skip_serializing_if = "Option::is_none"`, `deserialize_with = "crate::present"`)
           return `${attributes.length > 0 ? `    #[serde(${attributes.join(", ")})]\n` : ""}    pub ${name}: Option<${inner}>,\n`
         }
+        if (field.type.kind === "nullable") attributes.push(`deserialize_with = "crate::required"`)
         return `${attributes.length > 0 ? `    #[serde(${attributes.join(", ")})]\n` : ""}    pub ${name}: ${inner},\n`
       })
       if (item.body.rest !== undefined) {
@@ -741,7 +741,9 @@ function emitItem(model: Model, key: string, item: Item): string {
       }
       const defaultable = item.body.fields.every((field) => field.optional)
       const extra = defaultable ? ["Default"] : []
-      return `${docs}${derives(model, key, extra, true)}pub struct ${item.rustName} {\n${fields.join("")}}\n`
+      const name = item.rustName
+      if (CLOSED_MAPS.has(item.cddl) && item.body.rest !== undefined) throw new Error(`${item.cddl} is extensible, so it cannot be closed`)
+      return `${docs}${derives(model, key, extra, true)}#[serde(remote = "Self"${CLOSED_MAPS.has(item.cddl) ? ", deny_unknown_fields" : ""})]\npub struct ${name} {\n${fields.join("")}}\n\nimpl serde::Serialize for ${name} {\n    fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {\n        ${name}::serialize(self, serializer)\n    }\n}\n\nimpl<'de> serde::Deserialize<'de> for ${name} {\n    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {\n        ${name}::deserialize(crate::MapOnly(deserializer))\n    }\n}\n`
     }
     case "union":
       return emitUnion(model, key, item, item.body, docs)
@@ -809,7 +811,10 @@ function emitNumber(model: Model, key: string, item: Item, body: NumberItem, doc
   const saturating = integer
     ? `\n    #[must_use]\n    pub fn saturating(value: ${body.rust}) -> Self {\n        Self(${saturate(body)})\n    }\n`
     : ""
-  return `${docs}${derives(model, key, ["Copy"], false)}pub struct ${name}(${body.rust});\n\nimpl ${name} {\n${consts.join("")}\n    #[must_use]\n    pub fn new(value: ${body.rust}) -> Option<Self> {\n        if ${checks.join(" && ")} {\n            Some(Self(value))\n        } else {\n            None\n        }\n    }\n${saturating}\n    #[must_use]\n    pub fn get(self) -> ${body.rust} {\n        self.0\n    }\n}\n${lossless}\nimpl serde::Serialize for ${name} {\n    fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {\n        serde::Serialize::serialize(&self.0, serializer)\n    }\n}\n\nimpl<'de> serde::Deserialize<'de> for ${name} {\n    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {\n        let value = <${body.rust} as serde::Deserialize>::deserialize(deserializer)?;\n        Self::new(value).ok_or_else(|| serde::de::Error::custom(format!(${rustString(`${name} must be in ${range}: {value}`)})))\n    }\n}\n`
+  const decode = body.rust === "f64"
+    ? `        let value = <f64 as serde::Deserialize>::deserialize(deserializer)?;\n        Self::new(value)`
+    : `        let value = crate::integer(deserializer)?;\n        ${body.rust}::try_from(value).ok().and_then(Self::new)`
+  return `${docs}${derives(model, key, ["Copy"], false)}pub struct ${name}(${body.rust});\n\nimpl ${name} {\n${consts.join("")}\n    #[must_use]\n    pub fn new(value: ${body.rust}) -> Option<Self> {\n        if ${checks.join(" && ")} {\n            Some(Self(value))\n        } else {\n            None\n        }\n    }\n${saturating}\n    #[must_use]\n    pub fn get(self) -> ${body.rust} {\n        self.0\n    }\n}\n${lossless}\nimpl serde::Serialize for ${name} {\n    fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {\n        serde::Serialize::serialize(&self.0, serializer)\n    }\n}\n\nimpl<'de> serde::Deserialize<'de> for ${name} {\n    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {\n${decode}.ok_or_else(|| serde::de::Error::custom(format!(${rustString(`${name} must be in ${range}: {value}`)})))\n    }\n}\n`
 }
 
 function emitUnion(model: Model, key: string, item: Item, body: UnionItem, docs: string): string {
@@ -837,7 +842,7 @@ function emitUnion(model: Model, key: string, item: Item, body: UnionItem, docs:
   const tag = typed.length === 0 ? undefined : tagField(model, typed)
   const keys = typed.length < 2 || tag !== undefined ? undefined : distinguishingKeys(model, typed)
   let dispatch: string
-  if (keys !== undefined) {
+  if (keys !== undefined && body.exclusive) {
     const presence = keys.map((key) => `value.get(${rustString(key)}).is_some()`).join(", ")
     const arms = typed
       .map((variant, index) => {
@@ -846,6 +851,11 @@ function emitUnion(model: Model, key: string, item: Item, body: UnionItem, docs:
       })
       .join("")
     dispatch = `        match (${presence}) {\n${arms}            _ => Err(serde::de::Error::custom(format!(${rustString(`${item.rustName} needs exactly one of ${keys.join(", ")}: {value}`)}))),\n        }\n`
+  } else if (keys !== undefined) {
+    const arms = typed
+      .map((variant, index) => `        if value.get(${rustString(keys[index] ?? "")}).is_some() {\n            return serde_json::from_value(value).map(Self::${variant.name}).map_err(serde::de::Error::custom);\n        }\n`)
+      .join("")
+    dispatch = `${arms}        Err(serde::de::Error::custom(format!(${rustString(`${item.rustName} needs one of ${keys.join(", ")}: {value}`)})))\n`
   } else if (typed.length === 0) {
     dispatch = `        Err(serde::de::Error::custom(format!(${rustString(`${item.rustName} is not one of its literals: {value}`)})))\n`
   } else if (tag !== undefined) {
@@ -882,7 +892,7 @@ function structKeys(model: Model, type: RType): StructKeys | undefined {
   }
 }
 
-// https://www.rfc-editor.org/rfc/rfc8610#section-3.5.1 — a map matches one member only when it has that member's own key, so a union whose members each own a required key dispatches on which key is present
+// https://www.rfc-editor.org/rfc/rfc8610#section-3.5.1 — a map matches one member only when it has that member's own key; a type choice takes the first member whose key is present (WPT script/evaluate/target.py, session/unsubscribe), a group choice inside one map takes exactly one (WPT emulation/set_geolocation_override/invalid.py)
 function distinguishingKeys(model: Model, typed: ReadonlyArray<UnionVariant & { readonly type: RType }>): ReadonlyArray<string> | undefined {
   const members = typed.map((variant) => structKeys(model, variant.type))
   const keys: string[] = []
@@ -1123,10 +1133,106 @@ impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for NonEmpty<T> {
     }
 }
 
-/// <https://www.rfc-editor.org/rfc/rfc8610#section-3.2> — an optional field that is present keeps its value, even when that value is null
+/// <https://w3c.github.io/webdriver-bidi/#transport>
+/// <https://tc39.es/ecma262/#sec-numeric-types-number-tostring> — an integral Number serializes without a fraction, as JSON.stringify writes it
+pub fn to_json<T: serde::Serialize>(value: &T) -> serde_json::Result<String> {
+    let mut out = Vec::new();
+    let mut serializer = serde_json::Serializer::with_formatter(&mut out, JsNumberFormatter);
+    value.serialize(&mut serializer)?;
+    String::from_utf8(out).map_err(<serde_json::Error as serde::ser::Error>::custom)
+}
+
+struct JsNumberFormatter;
+
+impl serde_json::ser::Formatter for JsNumberFormatter {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "an f64 with no fraction and a magnitude below 2^53 is an exact integer"
+    )]
+    fn write_f64<W: ?Sized + std::io::Write>(
+        &mut self,
+        writer: &mut W,
+        value: f64,
+    ) -> std::io::Result<()> {
+        if value.fract() == 0.0 && value.abs() < 9_007_199_254_740_992.0 {
+            serde_json::ser::CompactFormatter.write_i64(writer, value as i64)
+        } else {
+            serde_json::ser::CompactFormatter.write_f64(writer, value)
+        }
+    }
+}
+
+/// <https://www.rfc-editor.org/rfc/rfc8610#section-3.2> — an optional field that is present must match its type, so null only where the type allows null
 fn present<'de, D: serde::Deserializer<'de>, T: serde::Deserialize<'de>>(
     deserializer: D,
 ) -> Result<Option<T>, D::Error> {
     T::deserialize(deserializer).map(Some)
+}
+
+/// <https://www.rfc-editor.org/rfc/rfc8610#section-2.2.2> — a required \`T / null\` field must be present, even when its value is null
+fn required<'de, D: serde::Deserializer<'de>, T: serde::Deserialize<'de>>(
+    deserializer: D,
+) -> Result<T, D::Error> {
+    T::deserialize(deserializer)
+}
+
+/// <https://www.rfc-editor.org/rfc/rfc8610#section-3.5.1> — a CDDL map matches a JSON object, never an array
+struct MapOnly<D>(D);
+
+impl<'de, D: serde::Deserializer<'de>> serde::Deserializer<'de> for MapOnly<D> {
+    type Error = D::Error;
+
+    fn deserialize_any<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, D::Error> {
+        self.0.deserialize_any(visitor)
+    }
+
+    fn deserialize_struct<V: serde::de::Visitor<'de>>(
+        self,
+        _name: &'static str,
+        _fields: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, D::Error> {
+        self.0.deserialize_map(visitor)
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf option unit
+        unit_struct newtype_struct seq tuple tuple_struct map enum identifier ignored_any
+    }
+}
+
+/// <https://www.rfc-editor.org/rfc/rfc8610#section-3.8.1> — an integer range matches a JSON number with no fraction, as Chromium and Firefox read \`640.0\`
+fn integer<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<i128, D::Error> {
+    struct Integer;
+
+    impl serde::de::Visitor<'_> for Integer {
+        type Value = i128;
+
+        fn expecting(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            formatter.write_str("an integer")
+        }
+
+        fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<i128, E> {
+            Ok(i128::from(value))
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<i128, E> {
+            Ok(i128::from(value))
+        }
+
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "an f64 with no fraction and a magnitude below 2^53 is an exact integer"
+        )]
+        fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<i128, E> {
+            if value.fract() == 0.0 && value.abs() < 9_007_199_254_740_992.0 {
+                Ok(value as i128)
+            } else {
+                Err(E::invalid_type(serde::de::Unexpected::Float(value), &self))
+            }
+        }
+    }
+
+    deserializer.deserialize_any(Integer)
 }
 `

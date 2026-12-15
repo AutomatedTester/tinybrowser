@@ -116,9 +116,24 @@ impl ErrorCode {
 #[rustfmt::skip]
 /// <https://w3c.github.io/webdriver-bidi/#protocol> — `Extensible`
 #[derive(Clone, Debug, Default, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(remote = "Self")]
 pub struct Extensible {
     #[serde(flatten)]
     pub extensible: serde_json::Map<String, serde_json::Value>,
+}
+
+#[rustfmt::skip]
+impl serde::Serialize for Extensible {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+        Extensible::serialize(self, serializer)
+    }
+}
+
+#[rustfmt::skip]
+impl<'de> serde::Deserialize<'de> for Extensible {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+        Extensible::deserialize(crate::MapOnly(deserializer))
+    }
 }
 
 #[rustfmt::skip]
@@ -175,8 +190,8 @@ impl serde::Serialize for JsInt {
 #[rustfmt::skip]
 impl<'de> serde::Deserialize<'de> for JsInt {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
-        let value = <i64 as serde::Deserialize>::deserialize(deserializer)?;
-        Self::new(value).ok_or_else(|| serde::de::Error::custom(format!("JsInt must be in [-9007199254740991, 9007199254740991]: {value}")))
+        let value = crate::integer(deserializer)?;
+        i64::try_from(value).ok().and_then(Self::new).ok_or_else(|| serde::de::Error::custom(format!("JsInt must be in [-9007199254740991, 9007199254740991]: {value}")))
     }
 }
 
@@ -227,8 +242,8 @@ impl serde::Serialize for JsUint {
 #[rustfmt::skip]
 impl<'de> serde::Deserialize<'de> for JsUint {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
-        let value = <u64 as serde::Deserialize>::deserialize(deserializer)?;
-        Self::new(value).ok_or_else(|| serde::de::Error::custom(format!("JsUint must be in [0, 9007199254740991]: {value}")))
+        let value = crate::integer(deserializer)?;
+        u64::try_from(value).ok().and_then(Self::new).ok_or_else(|| serde::de::Error::custom(format!("JsUint must be in [0, 9007199254740991]: {value}")))
     }
 }
 
@@ -241,6 +256,7 @@ pub mod browser {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browser> — `browser.ClientWindowInfo`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct ClientWindowInfo {
         pub active: bool,
         #[serde(rename = "clientWindow")]
@@ -250,6 +266,18 @@ pub mod browser {
         pub width: crate::JsUint,
         pub x: crate::JsInt,
         pub y: crate::JsInt,
+    }
+
+    impl serde::Serialize for ClientWindowInfo {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            ClientWindowInfo::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for ClientWindowInfo {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            ClientWindowInfo::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browser> — `browser.ClientWindowInfo#State`
@@ -282,13 +310,26 @@ pub mod browser {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browser> — `browser.CreateUserContextParameters`
     #[derive(Clone, Debug, Default, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct CreateUserContextParameters {
-        #[serde(rename = "acceptInsecureCerts", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "acceptInsecureCerts", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub accept_insecure_certs: Option<bool>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub proxy: Option<crate::session::ProxyConfiguration>,
-        #[serde(rename = "unhandledPromptBehavior", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "unhandledPromptBehavior", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub unhandled_prompt_behavior: Option<crate::session::UserPromptHandler>,
+    }
+
+    impl serde::Serialize for CreateUserContextParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            CreateUserContextParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for CreateUserContextParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            CreateUserContextParameters::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browser> — `browser.CreateUserContextResult`
@@ -323,10 +364,23 @@ pub mod browser {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browser> — `browser.DownloadBehaviorAllowed`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct DownloadBehaviorAllowed {
         pub r#type: DownloadBehaviorAllowedType,
         #[serde(rename = "destinationFolder")]
         pub destination_folder: String,
+    }
+
+    impl serde::Serialize for DownloadBehaviorAllowed {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            DownloadBehaviorAllowed::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for DownloadBehaviorAllowed {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            DownloadBehaviorAllowed::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browser> — `browser.DownloadBehaviorAllowed#Type`
@@ -347,8 +401,21 @@ pub mod browser {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browser> — `browser.DownloadBehaviorDenied`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct DownloadBehaviorDenied {
         pub r#type: DownloadBehaviorDeniedType,
+    }
+
+    impl serde::Serialize for DownloadBehaviorDenied {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            DownloadBehaviorDenied::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for DownloadBehaviorDenied {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            DownloadBehaviorDenied::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browser> — `browser.DownloadBehaviorDenied#Type`
@@ -369,23 +436,62 @@ pub mod browser {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browser> — `browser.GetClientWindowsResult`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct GetClientWindowsResult {
         #[serde(rename = "clientWindows")]
         pub client_windows: Vec<ClientWindowInfo>,
     }
 
+    impl serde::Serialize for GetClientWindowsResult {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            GetClientWindowsResult::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for GetClientWindowsResult {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            GetClientWindowsResult::deserialize(crate::MapOnly(deserializer))
+        }
+    }
+
     /// <https://w3c.github.io/webdriver-bidi/#module-browser> — `browser.GetUserContextsResult`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct GetUserContextsResult {
         #[serde(rename = "userContexts")]
         pub user_contexts: crate::NonEmpty<UserContextInfo>,
     }
 
+    impl serde::Serialize for GetUserContextsResult {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            GetUserContextsResult::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for GetUserContextsResult {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            GetUserContextsResult::deserialize(crate::MapOnly(deserializer))
+        }
+    }
+
     /// <https://w3c.github.io/webdriver-bidi/#module-browser> — `browser.RemoveUserContextParameters`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct RemoveUserContextParameters {
         #[serde(rename = "userContext")]
         pub user_context: UserContext,
+    }
+
+    impl serde::Serialize for RemoveUserContextParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            RemoveUserContextParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for RemoveUserContextParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            RemoveUserContextParameters::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browser> — `browser.RemoveUserContextResult`
@@ -420,10 +526,23 @@ pub mod browser {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browser> — `browser.SetClientWindowStateParameters#variant1`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct SetClientWindowStateParametersVariant1 {
         #[serde(rename = "clientWindow")]
         pub client_window: ClientWindow,
         pub state: SetClientWindowStateParametersVariant1State,
+    }
+
+    impl serde::Serialize for SetClientWindowStateParametersVariant1 {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            SetClientWindowStateParametersVariant1::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for SetClientWindowStateParametersVariant1 {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            SetClientWindowStateParametersVariant1::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browser> — `browser.SetClientWindowStateParameters#variant1State`
@@ -450,18 +569,31 @@ pub mod browser {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browser> — `browser.SetClientWindowStateParameters#variant2`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct SetClientWindowStateParametersVariant2 {
         #[serde(rename = "clientWindow")]
         pub client_window: ClientWindow,
         pub state: SetClientWindowStateParametersVariant2State,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub width: Option<crate::JsUint>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub height: Option<crate::JsUint>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub x: Option<crate::JsInt>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub y: Option<crate::JsInt>,
+    }
+
+    impl serde::Serialize for SetClientWindowStateParametersVariant2 {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            SetClientWindowStateParametersVariant2::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for SetClientWindowStateParametersVariant2 {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            SetClientWindowStateParametersVariant2::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browser> — `browser.SetClientWindowStateParameters#variant2State`
@@ -485,11 +617,24 @@ pub mod browser {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browser> — `browser.SetDownloadBehaviorParameters`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct SetDownloadBehaviorParameters {
-        #[serde(rename = "downloadBehavior")]
+        #[serde(rename = "downloadBehavior", deserialize_with = "crate::required")]
         pub download_behavior: crate::Nullable<DownloadBehavior>,
-        #[serde(rename = "userContexts", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "userContexts", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub user_contexts: Option<crate::NonEmpty<UserContext>>,
+    }
+
+    impl serde::Serialize for SetDownloadBehaviorParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            SetDownloadBehaviorParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for SetDownloadBehaviorParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            SetDownloadBehaviorParameters::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browser> — `browser.SetDownloadBehaviorResult`
@@ -502,9 +647,22 @@ pub mod browser {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browser> — `browser.UserContextInfo`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct UserContextInfo {
         #[serde(rename = "userContext")]
         pub user_context: UserContext,
+    }
+
+    impl serde::Serialize for UserContextInfo {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            UserContextInfo::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for UserContextInfo {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            UserContextInfo::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browser> — `browser.close`
@@ -615,9 +773,22 @@ pub mod browser {
 pub mod browsing_context {
     /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.AccessibilityLocator`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct AccessibilityLocator {
         pub r#type: AccessibilityLocatorType,
         pub value: AccessibilityLocatorValue,
+    }
+
+    impl serde::Serialize for AccessibilityLocator {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            AccessibilityLocator::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for AccessibilityLocator {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            AccessibilityLocator::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.AccessibilityLocator#Type`
@@ -638,17 +809,43 @@ pub mod browsing_context {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.AccessibilityLocator#Value`
     #[derive(Clone, Debug, Default, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct AccessibilityLocatorValue {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub name: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub role: Option<String>,
+    }
+
+    impl serde::Serialize for AccessibilityLocatorValue {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            AccessibilityLocatorValue::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for AccessibilityLocatorValue {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            AccessibilityLocatorValue::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.ActivateParameters`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct ActivateParameters {
         pub context: BrowsingContext,
+    }
+
+    impl serde::Serialize for ActivateParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            ActivateParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for ActivateParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            ActivateParameters::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.ActivateResult`
@@ -656,41 +853,82 @@ pub mod browsing_context {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.BaseInfo`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct BaseInfo {
+        #[serde(deserialize_with = "crate::required")]
         pub children: crate::Nullable<InfoList>,
         #[serde(rename = "clientWindow")]
         pub client_window: crate::browser::ClientWindow,
         pub context: BrowsingContext,
-        #[serde(rename = "originalOpener")]
+        #[serde(rename = "originalOpener", deserialize_with = "crate::required")]
         pub original_opener: crate::Nullable<BrowsingContext>,
         pub url: String,
         #[serde(rename = "userContext")]
         pub user_context: crate::browser::UserContext,
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub parent: Option<crate::Nullable<BrowsingContext>>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub title: Option<String>,
+    }
+
+    impl serde::Serialize for BaseInfo {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            BaseInfo::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for BaseInfo {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            BaseInfo::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.BaseNavigationInfo`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct BaseNavigationInfo {
         pub context: BrowsingContext,
+        #[serde(deserialize_with = "crate::required")]
         pub navigation: crate::Nullable<Navigation>,
         pub timestamp: crate::JsUint,
         pub url: String,
-        #[serde(rename = "userContext", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "userContext", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub user_context: Option<crate::browser::UserContext>,
+    }
+
+    impl serde::Serialize for BaseNavigationInfo {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            BaseNavigationInfo::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for BaseNavigationInfo {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            BaseNavigationInfo::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.BoxClipRectangle`
     #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct BoxClipRectangle {
         pub r#type: BoxClipRectangleType,
         pub x: f64,
         pub y: f64,
         pub width: f64,
         pub height: f64,
+    }
+
+    impl serde::Serialize for BoxClipRectangle {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            BoxClipRectangle::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for BoxClipRectangle {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            BoxClipRectangle::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.BoxClipRectangle#Type`
@@ -716,16 +954,29 @@ pub mod browsing_context {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.CaptureScreenshotParameters`
     #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct CaptureScreenshotParameters {
         pub context: BrowsingContext,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub origin: Option<CaptureScreenshotParametersOrigin>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub format: Option<ImageFormat>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub clip: Option<ClipRectangle>,
-        #[serde(rename = "imageSize", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "imageSize", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub image_size: Option<ImageSize>,
+    }
+
+    impl serde::Serialize for CaptureScreenshotParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            CaptureScreenshotParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for CaptureScreenshotParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            CaptureScreenshotParameters::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.CaptureScreenshotParameters#Origin`
@@ -749,8 +1000,21 @@ pub mod browsing_context {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.CaptureScreenshotResult`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct CaptureScreenshotResult {
         pub data: String,
+    }
+
+    impl serde::Serialize for CaptureScreenshotResult {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            CaptureScreenshotResult::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for CaptureScreenshotResult {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            CaptureScreenshotResult::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.ClipRectangle`
@@ -782,10 +1046,23 @@ pub mod browsing_context {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.CloseParameters`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct CloseParameters {
         pub context: BrowsingContext,
-        #[serde(rename = "promptUnload", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "promptUnload", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub prompt_unload: Option<bool>,
+    }
+
+    impl serde::Serialize for CloseParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            CloseParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for CloseParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            CloseParameters::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.CloseResult`
@@ -793,29 +1070,56 @@ pub mod browsing_context {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.ContextCreatedParameters`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct ContextCreatedParameters {
+        #[serde(deserialize_with = "crate::required")]
         pub children: crate::Nullable<InfoList>,
         #[serde(rename = "clientWindow")]
         pub client_window: crate::browser::ClientWindow,
         pub context: BrowsingContext,
-        #[serde(rename = "originalOpener")]
+        #[serde(rename = "originalOpener", deserialize_with = "crate::required")]
         pub original_opener: crate::Nullable<BrowsingContext>,
         pub url: String,
         #[serde(rename = "userContext")]
         pub user_context: crate::browser::UserContext,
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub parent: Option<crate::Nullable<BrowsingContext>>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub title: Option<String>,
         #[serde(rename = "hasPlannedNavigation")]
         pub has_planned_navigation: bool,
     }
 
+    impl serde::Serialize for ContextCreatedParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            ContextCreatedParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for ContextCreatedParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            ContextCreatedParameters::deserialize(crate::MapOnly(deserializer))
+        }
+    }
+
     /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.ContextLocator`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct ContextLocator {
         pub r#type: ContextLocatorType,
         pub value: ContextLocatorValue,
+    }
+
+    impl serde::Serialize for ContextLocator {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            ContextLocator::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for ContextLocator {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            ContextLocator::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.ContextLocator#Type`
@@ -836,28 +1140,67 @@ pub mod browsing_context {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.ContextLocator#Value`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct ContextLocatorValue {
         pub context: BrowsingContext,
     }
 
+    impl serde::Serialize for ContextLocatorValue {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            ContextLocatorValue::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for ContextLocatorValue {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            ContextLocatorValue::deserialize(crate::MapOnly(deserializer))
+        }
+    }
+
     /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.CreateParameters`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct CreateParameters {
         pub r#type: CreateType,
-        #[serde(rename = "referenceContext", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "referenceContext", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub reference_context: Option<BrowsingContext>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub background: Option<bool>,
-        #[serde(rename = "userContext", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "userContext", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub user_context: Option<crate::browser::UserContext>,
+    }
+
+    impl serde::Serialize for CreateParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            CreateParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for CreateParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            CreateParameters::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.CreateResult`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct CreateResult {
         pub context: BrowsingContext,
-        #[serde(rename = "userContext", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "userContext", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub user_context: Option<crate::browser::UserContext>,
+    }
+
+    impl serde::Serialize for CreateResult {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            CreateResult::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for CreateResult {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            CreateResult::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.CreateType`
@@ -881,9 +1224,22 @@ pub mod browsing_context {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.CssLocator`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct CssLocator {
         pub r#type: CssLocatorType,
         pub value: String,
+    }
+
+    impl serde::Serialize for CssLocator {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            CssLocator::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for CssLocator {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            CssLocator::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.CssLocator#Type`
@@ -909,15 +1265,29 @@ pub mod browsing_context {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.DownloadCanceledParams`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct DownloadCanceledParams {
         pub status: DownloadCanceledParamsStatus,
         pub download: Download,
         pub context: BrowsingContext,
+        #[serde(deserialize_with = "crate::required")]
         pub navigation: crate::Nullable<Navigation>,
         pub timestamp: crate::JsUint,
         pub url: String,
-        #[serde(rename = "userContext", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "userContext", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub user_context: Option<crate::browser::UserContext>,
+    }
+
+    impl serde::Serialize for DownloadCanceledParams {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            DownloadCanceledParams::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for DownloadCanceledParams {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            DownloadCanceledParams::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.DownloadCanceledParams#Status`
@@ -938,16 +1308,31 @@ pub mod browsing_context {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.DownloadCompleteParams`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct DownloadCompleteParams {
         pub status: DownloadCompleteParamsStatus,
         pub download: Download,
+        #[serde(deserialize_with = "crate::required")]
         pub filepath: crate::Nullable<String>,
         pub context: BrowsingContext,
+        #[serde(deserialize_with = "crate::required")]
         pub navigation: crate::Nullable<Navigation>,
         pub timestamp: crate::JsUint,
         pub url: String,
-        #[serde(rename = "userContext", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "userContext", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub user_context: Option<crate::browser::UserContext>,
+    }
+
+    impl serde::Serialize for DownloadCompleteParams {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            DownloadCompleteParams::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for DownloadCompleteParams {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            DownloadCompleteParams::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.DownloadCompleteParams#Status`
@@ -995,23 +1380,50 @@ pub mod browsing_context {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.DownloadWillBeginParams`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct DownloadWillBeginParams {
         pub download: Download,
         #[serde(rename = "suggestedFilename")]
         pub suggested_filename: String,
         pub context: BrowsingContext,
+        #[serde(deserialize_with = "crate::required")]
         pub navigation: crate::Nullable<Navigation>,
         pub timestamp: crate::JsUint,
         pub url: String,
-        #[serde(rename = "userContext", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "userContext", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub user_context: Option<crate::browser::UserContext>,
+    }
+
+    impl serde::Serialize for DownloadWillBeginParams {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            DownloadWillBeginParams::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for DownloadWillBeginParams {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            DownloadWillBeginParams::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.ElementClipRectangle`
     #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct ElementClipRectangle {
         pub r#type: ElementClipRectangleType,
         pub element: crate::script::SharedReference,
+    }
+
+    impl serde::Serialize for ElementClipRectangle {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            ElementClipRectangle::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for ElementClipRectangle {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            ElementClipRectangle::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.ElementClipRectangle#Type`
@@ -1032,27 +1444,66 @@ pub mod browsing_context {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.GetTreeParameters`
     #[derive(Clone, Debug, Default, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct GetTreeParameters {
-        #[serde(rename = "maxDepth", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "maxDepth", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub max_depth: Option<crate::JsUint>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub root: Option<BrowsingContext>,
+    }
+
+    impl serde::Serialize for GetTreeParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            GetTreeParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for GetTreeParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            GetTreeParameters::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.GetTreeResult`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct GetTreeResult {
         pub contexts: InfoList,
     }
 
+    impl serde::Serialize for GetTreeResult {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            GetTreeResult::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for GetTreeResult {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            GetTreeResult::deserialize(crate::MapOnly(deserializer))
+        }
+    }
+
     /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.HandleUserPromptParameters`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct HandleUserPromptParameters {
         pub context: BrowsingContext,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub accept: Option<bool>,
-        #[serde(rename = "userText", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "userText", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub user_text: Option<String>,
+    }
+
+    impl serde::Serialize for HandleUserPromptParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            HandleUserPromptParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for HandleUserPromptParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            HandleUserPromptParameters::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.HandleUserPromptResult`
@@ -1060,20 +1511,46 @@ pub mod browsing_context {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.HistoryUpdatedParameters`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct HistoryUpdatedParameters {
         pub context: BrowsingContext,
         pub timestamp: crate::JsUint,
         pub url: String,
-        #[serde(rename = "userContext", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "userContext", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub user_context: Option<crate::browser::UserContext>,
+    }
+
+    impl serde::Serialize for HistoryUpdatedParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            HistoryUpdatedParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for HistoryUpdatedParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            HistoryUpdatedParameters::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.ImageFormat`
     #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct ImageFormat {
         pub r#type: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub quality: Option<ImageFormatQuality>,
+    }
+
+    impl serde::Serialize for ImageFormat {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            ImageFormat::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for ImageFormat {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            ImageFormat::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.ImageFormat#Quality`
@@ -1114,11 +1591,24 @@ pub mod browsing_context {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.ImageSize`
     #[derive(Clone, Debug, Default, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct ImageSize {
-        #[serde(rename = "maxWidth", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "maxWidth", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub max_width: Option<ImageSizeMaxWidth>,
-        #[serde(rename = "maxHeight", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "maxHeight", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub max_height: Option<ImageSizeMaxHeight>,
+    }
+
+    impl serde::Serialize for ImageSize {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            ImageSize::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for ImageSize {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            ImageSize::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.ImageSize#MaxHeight`
@@ -1157,8 +1647,8 @@ pub mod browsing_context {
 
     impl<'de> serde::Deserialize<'de> for ImageSizeMaxHeight {
         fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
-            let value = <u64 as serde::Deserialize>::deserialize(deserializer)?;
-            Self::new(value).ok_or_else(|| serde::de::Error::custom(format!("ImageSizeMaxHeight must be in [1, 9007199254740991]: {value}")))
+            let value = crate::integer(deserializer)?;
+            u64::try_from(value).ok().and_then(Self::new).ok_or_else(|| serde::de::Error::custom(format!("ImageSizeMaxHeight must be in [1, 9007199254740991]: {value}")))
         }
     }
 
@@ -1198,8 +1688,8 @@ pub mod browsing_context {
 
     impl<'de> serde::Deserialize<'de> for ImageSizeMaxWidth {
         fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
-            let value = <u64 as serde::Deserialize>::deserialize(deserializer)?;
-            Self::new(value).ok_or_else(|| serde::de::Error::custom(format!("ImageSizeMaxWidth must be in [1, 9007199254740991]: {value}")))
+            let value = crate::integer(deserializer)?;
+            u64::try_from(value).ok().and_then(Self::new).ok_or_else(|| serde::de::Error::custom(format!("ImageSizeMaxWidth must be in [1, 9007199254740991]: {value}")))
         }
     }
 
@@ -1211,15 +1701,28 @@ pub mod browsing_context {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.InnerTextLocator`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct InnerTextLocator {
         pub r#type: InnerTextLocatorType,
         pub value: String,
-        #[serde(rename = "ignoreCase", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "ignoreCase", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub ignore_case: Option<bool>,
-        #[serde(rename = "matchType", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "matchType", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub match_type: Option<InnerTextLocatorMatchType>,
-        #[serde(rename = "maxDepth", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "maxDepth", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub max_depth: Option<crate::JsUint>,
+    }
+
+    impl serde::Serialize for InnerTextLocator {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            InnerTextLocator::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for InnerTextLocator {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            InnerTextLocator::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.InnerTextLocator#MatchType`
@@ -1259,15 +1762,28 @@ pub mod browsing_context {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.LocateNodesParameters`
     #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct LocateNodesParameters {
         pub context: BrowsingContext,
         pub locator: Locator,
-        #[serde(rename = "maxNodeCount", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "maxNodeCount", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub max_node_count: Option<LocateNodesParametersMaxNodeCount>,
-        #[serde(rename = "serializationOptions", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "serializationOptions", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub serialization_options: Option<crate::script::SerializationOptions>,
-        #[serde(rename = "startNodes", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "startNodes", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub start_nodes: Option<crate::NonEmpty<crate::script::SharedReference>>,
+    }
+
+    impl serde::Serialize for LocateNodesParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            LocateNodesParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for LocateNodesParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            LocateNodesParameters::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.LocateNodesParameters#MaxNodeCount`
@@ -1306,15 +1822,28 @@ pub mod browsing_context {
 
     impl<'de> serde::Deserialize<'de> for LocateNodesParametersMaxNodeCount {
         fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
-            let value = <u64 as serde::Deserialize>::deserialize(deserializer)?;
-            Self::new(value).ok_or_else(|| serde::de::Error::custom(format!("LocateNodesParametersMaxNodeCount must be in [1, 9007199254740991]: {value}")))
+            let value = crate::integer(deserializer)?;
+            u64::try_from(value).ok().and_then(Self::new).ok_or_else(|| serde::de::Error::custom(format!("LocateNodesParametersMaxNodeCount must be in [1, 9007199254740991]: {value}")))
         }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.LocateNodesResult`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct LocateNodesResult {
         pub nodes: Vec<crate::script::NodeRemoteValue>,
+    }
+
+    impl serde::Serialize for LocateNodesResult {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            LocateNodesResult::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for LocateNodesResult {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            LocateNodesResult::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.Locator`
@@ -1355,18 +1884,45 @@ pub mod browsing_context {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.NavigateParameters`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct NavigateParameters {
         pub context: BrowsingContext,
         pub url: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub wait: Option<ReadinessState>,
+    }
+
+    impl serde::Serialize for NavigateParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            NavigateParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for NavigateParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            NavigateParameters::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.NavigateResult`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct NavigateResult {
+        #[serde(deserialize_with = "crate::required")]
         pub navigation: crate::Nullable<Navigation>,
         pub url: String,
+    }
+
+    impl serde::Serialize for NavigateResult {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            NavigateResult::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for NavigateResult {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            NavigateResult::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.Navigation`
@@ -1401,12 +1957,25 @@ pub mod browsing_context {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.ReloadParameters`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct ReloadParameters {
         pub context: BrowsingContext,
-        #[serde(rename = "ignoreCache", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "ignoreCache", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub ignore_cache: Option<bool>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub wait: Option<ReadinessState>,
+    }
+
+    impl serde::Serialize for ReloadParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            ReloadParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for ReloadParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            ReloadParameters::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.ReloadResult`
@@ -1414,12 +1983,26 @@ pub mod browsing_context {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.SetBypassCSPParameters`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct SetBypassCspParameters {
+        #[serde(deserialize_with = "crate::required")]
         pub bypass: crate::Nullable<SetBypassCspParametersBypass>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub contexts: Option<crate::NonEmpty<BrowsingContext>>,
-        #[serde(rename = "userContexts", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "userContexts", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub user_contexts: Option<crate::NonEmpty<crate::browser::UserContext>>,
+    }
+
+    impl serde::Serialize for SetBypassCspParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            SetBypassCspParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for SetBypassCspParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            SetBypassCspParameters::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.SetBypassCSPParameters#Bypass`
@@ -1451,15 +2034,28 @@ pub mod browsing_context {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.SetViewportParameters`
     #[derive(Clone, Debug, Default, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct SetViewportParameters {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub context: Option<BrowsingContext>,
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub viewport: Option<crate::Nullable<Viewport>>,
         #[serde(rename = "devicePixelRatio", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub device_pixel_ratio: Option<crate::Nullable<SetViewportParametersDevicePixelRatio>>,
-        #[serde(rename = "userContexts", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "userContexts", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub user_contexts: Option<crate::NonEmpty<crate::browser::UserContext>>,
+    }
+
+    impl serde::Serialize for SetViewportParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            SetViewportParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for SetViewportParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            SetViewportParameters::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.SetViewportParameters#DevicePixelRatio`
@@ -1502,9 +2098,22 @@ pub mod browsing_context {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.TraverseHistoryParameters`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct TraverseHistoryParameters {
         pub context: BrowsingContext,
         pub delta: crate::JsInt,
+    }
+
+    impl serde::Serialize for TraverseHistoryParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            TraverseHistoryParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for TraverseHistoryParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            TraverseHistoryParameters::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.TraverseHistoryResult`
@@ -1512,27 +2121,53 @@ pub mod browsing_context {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.UserPromptClosedParameters`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct UserPromptClosedParameters {
         pub context: BrowsingContext,
         pub accepted: bool,
         pub r#type: UserPromptType,
-        #[serde(rename = "userContext", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "userContext", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub user_context: Option<crate::browser::UserContext>,
-        #[serde(rename = "userText", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "userText", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub user_text: Option<String>,
+    }
+
+    impl serde::Serialize for UserPromptClosedParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            UserPromptClosedParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for UserPromptClosedParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            UserPromptClosedParameters::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.UserPromptOpenedParameters`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct UserPromptOpenedParameters {
         pub context: BrowsingContext,
         pub handler: crate::session::UserPromptHandlerType,
         pub message: String,
         pub r#type: UserPromptType,
-        #[serde(rename = "userContext", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "userContext", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub user_context: Option<crate::browser::UserContext>,
-        #[serde(rename = "defaultValue", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "defaultValue", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub default_value: Option<String>,
+    }
+
+    impl serde::Serialize for UserPromptOpenedParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            UserPromptOpenedParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for UserPromptOpenedParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            UserPromptOpenedParameters::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.UserPromptType`
@@ -1562,16 +2197,42 @@ pub mod browsing_context {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.Viewport`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct Viewport {
         pub width: crate::JsUint,
         pub height: crate::JsUint,
     }
 
+    impl serde::Serialize for Viewport {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            Viewport::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for Viewport {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            Viewport::deserialize(crate::MapOnly(deserializer))
+        }
+    }
+
     /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.XPathLocator`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct XPathLocator {
         pub r#type: XPathLocatorType,
         pub value: String,
+    }
+
+    impl serde::Serialize for XPathLocator {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            XPathLocator::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for XPathLocator {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            XPathLocator::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-browsingContext> — `browsingContext.XPathLocator#Type`
@@ -1908,10 +2569,11 @@ pub mod emulation {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-emulation> — `emulation.GeolocationCoordinates`
     #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct GeolocationCoordinates {
         pub latitude: GeolocationCoordinatesLatitude,
         pub longitude: GeolocationCoordinatesLongitude,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub accuracy: Option<GeolocationCoordinatesAccuracy>,
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub altitude: Option<crate::Nullable<f64>>,
@@ -1921,6 +2583,18 @@ pub mod emulation {
         pub heading: Option<crate::Nullable<GeolocationCoordinatesHeading>>,
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub speed: Option<crate::Nullable<GeolocationCoordinatesSpeed>>,
+    }
+
+    impl serde::Serialize for GeolocationCoordinates {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            GeolocationCoordinates::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for GeolocationCoordinates {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            GeolocationCoordinates::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-emulation> — `emulation.GeolocationCoordinates#Accuracy`
@@ -2138,8 +2812,21 @@ pub mod emulation {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-emulation> — `emulation.GeolocationPositionError`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct GeolocationPositionError {
         pub r#type: GeolocationPositionErrorType,
+    }
+
+    impl serde::Serialize for GeolocationPositionError {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            GeolocationPositionError::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for GeolocationPositionError {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            GeolocationPositionError::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-emulation> — `emulation.GeolocationPositionError#Type`
@@ -2160,6 +2847,7 @@ pub mod emulation {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-emulation> — `emulation.MediaFeatures`
     #[derive(Clone, Debug, Default, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self", deny_unknown_fields)]
     pub struct MediaFeatures {
         #[serde(rename = "any-hover", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub any_hover: Option<crate::Nullable<MediaFeaturesAnyHover>>,
@@ -2219,6 +2907,18 @@ pub mod emulation {
         pub video_color_gamut: Option<crate::Nullable<MediaFeaturesVideoColorGamut>>,
         #[serde(rename = "video-dynamic-range", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub video_dynamic_range: Option<crate::Nullable<MediaFeaturesVideoDynamicRange>>,
+    }
+
+    impl serde::Serialize for MediaFeatures {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            MediaFeatures::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for MediaFeatures {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            MediaFeatures::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-emulation> — `emulation.MediaFeatures#Any-hover`
@@ -2734,8 +3434,21 @@ pub mod emulation {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-emulation> — `emulation.NetworkConditionsOffline`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct NetworkConditionsOffline {
         pub r#type: NetworkConditionsOfflineType,
+    }
+
+    impl serde::Serialize for NetworkConditionsOffline {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            NetworkConditionsOffline::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for NetworkConditionsOffline {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            NetworkConditionsOffline::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-emulation> — `emulation.NetworkConditionsOffline#Type`
@@ -2756,9 +3469,22 @@ pub mod emulation {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-emulation> — `emulation.ScreenOrientation`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct ScreenOrientation {
         pub natural: ScreenOrientationNatural,
         pub r#type: ScreenOrientationType,
+    }
+
+    impl serde::Serialize for ScreenOrientation {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            ScreenOrientation::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for ScreenOrientation {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            ScreenOrientation::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-emulation> — `emulation.ScreenOrientationNatural`
@@ -2807,12 +3533,26 @@ pub mod emulation {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-emulation> — `emulation.SetForcedColorsModeThemeOverrideParameters`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct SetForcedColorsModeThemeOverrideParameters {
+        #[serde(deserialize_with = "crate::required")]
         pub theme: crate::Nullable<ForcedColorsModeTheme>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub contexts: Option<crate::NonEmpty<crate::browsing_context::BrowsingContext>>,
-        #[serde(rename = "userContexts", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "userContexts", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub user_contexts: Option<crate::NonEmpty<crate::browser::UserContext>>,
+    }
+
+    impl serde::Serialize for SetForcedColorsModeThemeOverrideParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            SetForcedColorsModeThemeOverrideParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for SetForcedColorsModeThemeOverrideParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            SetForcedColorsModeThemeOverrideParameters::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-emulation> — `emulation.SetForcedColorsModeThemeOverrideResult`
@@ -2847,22 +3587,49 @@ pub mod emulation {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-emulation> — `emulation.SetGeolocationOverrideParameters#coordinates`
     #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct SetGeolocationOverrideParametersCoordinates {
+        #[serde(deserialize_with = "crate::required")]
         pub coordinates: crate::Nullable<GeolocationCoordinates>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub contexts: Option<crate::NonEmpty<crate::browsing_context::BrowsingContext>>,
-        #[serde(rename = "userContexts", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "userContexts", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub user_contexts: Option<crate::NonEmpty<crate::browser::UserContext>>,
+    }
+
+    impl serde::Serialize for SetGeolocationOverrideParametersCoordinates {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            SetGeolocationOverrideParametersCoordinates::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for SetGeolocationOverrideParametersCoordinates {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            SetGeolocationOverrideParametersCoordinates::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-emulation> — `emulation.SetGeolocationOverrideParameters#error`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct SetGeolocationOverrideParametersError {
         pub error: GeolocationPositionError,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub contexts: Option<crate::NonEmpty<crate::browsing_context::BrowsingContext>>,
-        #[serde(rename = "userContexts", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "userContexts", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub user_contexts: Option<crate::NonEmpty<crate::browser::UserContext>>,
+    }
+
+    impl serde::Serialize for SetGeolocationOverrideParametersError {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            SetGeolocationOverrideParametersError::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for SetGeolocationOverrideParametersError {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            SetGeolocationOverrideParametersError::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-emulation> — `emulation.SetGeolocationOverrideResult`
@@ -2870,12 +3637,26 @@ pub mod emulation {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-emulation> — `emulation.SetLocaleOverrideParameters`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct SetLocaleOverrideParameters {
+        #[serde(deserialize_with = "crate::required")]
         pub locale: crate::Nullable<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub contexts: Option<crate::NonEmpty<crate::browsing_context::BrowsingContext>>,
-        #[serde(rename = "userContexts", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "userContexts", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub user_contexts: Option<crate::NonEmpty<crate::browser::UserContext>>,
+    }
+
+    impl serde::Serialize for SetLocaleOverrideParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            SetLocaleOverrideParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for SetLocaleOverrideParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            SetLocaleOverrideParameters::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-emulation> — `emulation.SetLocaleOverrideResult`
@@ -2883,12 +3664,26 @@ pub mod emulation {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-emulation> — `emulation.SetMediaFeaturesOverrideParameters`
     #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct SetMediaFeaturesOverrideParameters {
+        #[serde(deserialize_with = "crate::required")]
         pub features: crate::Nullable<MediaFeatures>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub contexts: Option<crate::NonEmpty<crate::browsing_context::BrowsingContext>>,
-        #[serde(rename = "userContexts", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "userContexts", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub user_contexts: Option<crate::NonEmpty<crate::browser::UserContext>>,
+    }
+
+    impl serde::Serialize for SetMediaFeaturesOverrideParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            SetMediaFeaturesOverrideParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for SetMediaFeaturesOverrideParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            SetMediaFeaturesOverrideParameters::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-emulation> — `emulation.SetMediaFeaturesOverrideResult`
@@ -2896,13 +3691,26 @@ pub mod emulation {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-emulation> — `emulation.SetNetworkConditionsParameters`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct SetNetworkConditionsParameters {
-        #[serde(rename = "networkConditions")]
+        #[serde(rename = "networkConditions", deserialize_with = "crate::required")]
         pub network_conditions: crate::Nullable<NetworkConditions>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub contexts: Option<crate::NonEmpty<crate::browsing_context::BrowsingContext>>,
-        #[serde(rename = "userContexts", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "userContexts", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub user_contexts: Option<crate::NonEmpty<crate::browser::UserContext>>,
+    }
+
+    impl serde::Serialize for SetNetworkConditionsParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            SetNetworkConditionsParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for SetNetworkConditionsParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            SetNetworkConditionsParameters::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-emulation> — `emulation.SetNetworkConditionsResult`
@@ -2910,13 +3718,26 @@ pub mod emulation {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-emulation> — `emulation.SetScreenOrientationOverrideParameters`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct SetScreenOrientationOverrideParameters {
-        #[serde(rename = "screenOrientation")]
+        #[serde(rename = "screenOrientation", deserialize_with = "crate::required")]
         pub screen_orientation: crate::Nullable<ScreenOrientation>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub contexts: Option<crate::NonEmpty<crate::browsing_context::BrowsingContext>>,
-        #[serde(rename = "userContexts", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "userContexts", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub user_contexts: Option<crate::NonEmpty<crate::browser::UserContext>>,
+    }
+
+    impl serde::Serialize for SetScreenOrientationOverrideParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            SetScreenOrientationOverrideParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for SetScreenOrientationOverrideParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            SetScreenOrientationOverrideParameters::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-emulation> — `emulation.SetScreenOrientationOverrideResult`
@@ -2924,12 +3745,26 @@ pub mod emulation {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-emulation> — `emulation.SetScriptingEnabledParameters`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct SetScriptingEnabledParameters {
+        #[serde(deserialize_with = "crate::required")]
         pub enabled: crate::Nullable<SetScriptingEnabledParametersEnabled>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub contexts: Option<crate::NonEmpty<crate::browsing_context::BrowsingContext>>,
-        #[serde(rename = "userContexts", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "userContexts", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub user_contexts: Option<crate::NonEmpty<crate::browser::UserContext>>,
+    }
+
+    impl serde::Serialize for SetScriptingEnabledParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            SetScriptingEnabledParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for SetScriptingEnabledParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            SetScriptingEnabledParameters::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-emulation> — `emulation.SetScriptingEnabledParameters#Enabled`
@@ -2961,12 +3796,26 @@ pub mod emulation {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-emulation> — `emulation.SetTimezoneOverrideParameters`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct SetTimezoneOverrideParameters {
+        #[serde(deserialize_with = "crate::required")]
         pub timezone: crate::Nullable<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub contexts: Option<crate::NonEmpty<crate::browsing_context::BrowsingContext>>,
-        #[serde(rename = "userContexts", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "userContexts", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub user_contexts: Option<crate::NonEmpty<crate::browser::UserContext>>,
+    }
+
+    impl serde::Serialize for SetTimezoneOverrideParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            SetTimezoneOverrideParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for SetTimezoneOverrideParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            SetTimezoneOverrideParameters::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-emulation> — `emulation.SetTimezoneOverrideResult`
@@ -2974,13 +3823,26 @@ pub mod emulation {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-emulation> — `emulation.SetTouchOverrideParameters`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct SetTouchOverrideParameters {
-        #[serde(rename = "maxTouchPoints")]
+        #[serde(rename = "maxTouchPoints", deserialize_with = "crate::required")]
         pub max_touch_points: crate::Nullable<SetTouchOverrideParametersMaxTouchPoints>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub contexts: Option<crate::NonEmpty<crate::browsing_context::BrowsingContext>>,
-        #[serde(rename = "userContexts", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "userContexts", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub user_contexts: Option<crate::NonEmpty<crate::browser::UserContext>>,
+    }
+
+    impl serde::Serialize for SetTouchOverrideParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            SetTouchOverrideParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for SetTouchOverrideParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            SetTouchOverrideParameters::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-emulation> — `emulation.SetTouchOverrideParameters#MaxTouchPoints`
@@ -3019,8 +3881,8 @@ pub mod emulation {
 
     impl<'de> serde::Deserialize<'de> for SetTouchOverrideParametersMaxTouchPoints {
         fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
-            let value = <u64 as serde::Deserialize>::deserialize(deserializer)?;
-            Self::new(value).ok_or_else(|| serde::de::Error::custom(format!("SetTouchOverrideParametersMaxTouchPoints must be in [1, 9007199254740991]: {value}")))
+            let value = crate::integer(deserializer)?;
+            u64::try_from(value).ok().and_then(Self::new).ok_or_else(|| serde::de::Error::custom(format!("SetTouchOverrideParametersMaxTouchPoints must be in [1, 9007199254740991]: {value}")))
         }
     }
 
@@ -3029,13 +3891,26 @@ pub mod emulation {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-emulation> — `emulation.SetUserAgentOverrideParameters`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct SetUserAgentOverrideParameters {
-        #[serde(rename = "userAgent")]
+        #[serde(rename = "userAgent", deserialize_with = "crate::required")]
         pub user_agent: crate::Nullable<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub contexts: Option<crate::NonEmpty<crate::browsing_context::BrowsingContext>>,
-        #[serde(rename = "userContexts", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "userContexts", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub user_contexts: Option<crate::NonEmpty<crate::browser::UserContext>>,
+    }
+
+    impl serde::Serialize for SetUserAgentOverrideParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            SetUserAgentOverrideParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for SetUserAgentOverrideParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            SetUserAgentOverrideParameters::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-emulation> — `emulation.SetUserAgentOverrideResult`
@@ -3188,9 +4063,22 @@ pub mod emulation {
 pub mod input {
     /// <https://w3c.github.io/webdriver-bidi/#module-input> — `input.ElementOrigin`
     #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct ElementOrigin {
         pub r#type: ElementOriginType,
         pub element: crate::script::SharedReference,
+    }
+
+    impl serde::Serialize for ElementOrigin {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            ElementOrigin::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for ElementOrigin {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            ElementOrigin::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-input> — `input.ElementOrigin#Type`
@@ -3211,20 +4099,46 @@ pub mod input {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-input> — `input.FileDialogInfo`
     #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct FileDialogInfo {
         pub context: crate::browsing_context::BrowsingContext,
-        #[serde(rename = "userContext", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "userContext", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub user_context: Option<crate::browser::UserContext>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub element: Option<crate::script::SharedReference>,
         pub multiple: bool,
     }
 
+    impl serde::Serialize for FileDialogInfo {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            FileDialogInfo::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for FileDialogInfo {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            FileDialogInfo::deserialize(crate::MapOnly(deserializer))
+        }
+    }
+
     /// <https://w3c.github.io/webdriver-bidi/#module-input> — `input.KeyDownAction`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct KeyDownAction {
         pub r#type: KeyDownActionType,
         pub value: String,
+    }
+
+    impl serde::Serialize for KeyDownAction {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            KeyDownAction::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for KeyDownAction {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            KeyDownAction::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-input> — `input.KeyDownAction#Type`
@@ -3275,10 +4189,23 @@ pub mod input {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-input> — `input.KeySourceActions`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct KeySourceActions {
         pub r#type: KeySourceActionsType,
         pub id: String,
         pub actions: Vec<KeySourceAction>,
+    }
+
+    impl serde::Serialize for KeySourceActions {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            KeySourceActions::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for KeySourceActions {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            KeySourceActions::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-input> — `input.KeySourceActions#Type`
@@ -3299,9 +4226,22 @@ pub mod input {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-input> — `input.KeyUpAction`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct KeyUpAction {
         pub r#type: KeyUpActionType,
         pub value: String,
+    }
+
+    impl serde::Serialize for KeyUpAction {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            KeyUpAction::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for KeyUpAction {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            KeyUpAction::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-input> — `input.KeyUpAction#Type`
@@ -3325,10 +4265,23 @@ pub mod input {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-input> — `input.NoneSourceActions`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct NoneSourceActions {
         pub r#type: NoneSourceActionsType,
         pub id: String,
         pub actions: Vec<NoneSourceAction>,
+    }
+
+    impl serde::Serialize for NoneSourceActions {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            NoneSourceActions::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for NoneSourceActions {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            NoneSourceActions::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-input> — `input.NoneSourceActions#Type`
@@ -3383,10 +4336,23 @@ pub mod input {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-input> — `input.PauseAction`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct PauseAction {
         pub r#type: PauseActionType,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub duration: Option<crate::JsUint>,
+    }
+
+    impl serde::Serialize for PauseAction {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            PauseAction::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for PauseAction {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            PauseAction::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-input> — `input.PauseAction#Type`
@@ -3407,9 +4373,22 @@ pub mod input {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-input> — `input.PerformActionsParameters`
     #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct PerformActionsParameters {
         pub context: crate::browsing_context::BrowsingContext,
         pub actions: Vec<SourceActions>,
+    }
+
+    impl serde::Serialize for PerformActionsParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            PerformActionsParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for PerformActionsParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            PerformActionsParameters::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-input> — `input.PerformActionsResult`
@@ -3417,23 +4396,36 @@ pub mod input {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-input> — `input.PointerDownAction`
     #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct PointerDownAction {
         pub r#type: PointerDownActionType,
         pub button: crate::JsUint,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub width: Option<crate::JsUint>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub height: Option<crate::JsUint>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub pressure: Option<PointerDownActionPressure>,
-        #[serde(rename = "tangentialPressure", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "tangentialPressure", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub tangential_pressure: Option<PointerDownActionTangentialPressure>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub twist: Option<PointerDownActionTwist>,
-        #[serde(rename = "altitudeAngle", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "altitudeAngle", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub altitude_angle: Option<PointerDownActionAltitudeAngle>,
-        #[serde(rename = "azimuthAngle", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "azimuthAngle", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub azimuth_angle: Option<PointerDownActionAzimuthAngle>,
+    }
+
+    impl serde::Serialize for PointerDownAction {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            PointerDownAction::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for PointerDownAction {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            PointerDownAction::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-input> — `input.PointerDownAction#AltitudeAngle`
@@ -3616,8 +4608,8 @@ pub mod input {
 
     impl<'de> serde::Deserialize<'de> for PointerDownActionTwist {
         fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
-            let value = <u64 as serde::Deserialize>::deserialize(deserializer)?;
-            Self::new(value).ok_or_else(|| serde::de::Error::custom(format!("PointerDownActionTwist must be in [0, 359]: {value}")))
+            let value = crate::integer(deserializer)?;
+            u64::try_from(value).ok().and_then(Self::new).ok_or_else(|| serde::de::Error::custom(format!("PointerDownActionTwist must be in [0, 359]: {value}")))
         }
     }
 
@@ -3639,28 +4631,41 @@ pub mod input {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-input> — `input.PointerMoveAction`
     #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct PointerMoveAction {
         pub r#type: PointerMoveActionType,
         pub x: f64,
         pub y: f64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub duration: Option<crate::JsUint>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub origin: Option<Origin>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub width: Option<crate::JsUint>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub height: Option<crate::JsUint>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub pressure: Option<PointerMoveActionPressure>,
-        #[serde(rename = "tangentialPressure", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "tangentialPressure", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub tangential_pressure: Option<PointerMoveActionTangentialPressure>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub twist: Option<PointerMoveActionTwist>,
-        #[serde(rename = "altitudeAngle", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "altitudeAngle", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub altitude_angle: Option<PointerMoveActionAltitudeAngle>,
-        #[serde(rename = "azimuthAngle", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "azimuthAngle", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub azimuth_angle: Option<PointerMoveActionAzimuthAngle>,
+    }
+
+    impl serde::Serialize for PointerMoveAction {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            PointerMoveAction::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for PointerMoveAction {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            PointerMoveAction::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-input> — `input.PointerMoveAction#AltitudeAngle`
@@ -3843,8 +4848,8 @@ pub mod input {
 
     impl<'de> serde::Deserialize<'de> for PointerMoveActionTwist {
         fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
-            let value = <u64 as serde::Deserialize>::deserialize(deserializer)?;
-            Self::new(value).ok_or_else(|| serde::de::Error::custom(format!("PointerMoveActionTwist must be in [0, 359]: {value}")))
+            let value = crate::integer(deserializer)?;
+            u64::try_from(value).ok().and_then(Self::new).ok_or_else(|| serde::de::Error::custom(format!("PointerMoveActionTwist must be in [0, 359]: {value}")))
         }
     }
 
@@ -3866,9 +4871,22 @@ pub mod input {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-input> — `input.PointerParameters`
     #[derive(Clone, Debug, Default, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct PointerParameters {
-        #[serde(rename = "pointerType", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "pointerType", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub pointer_type: Option<PointerType>,
+    }
+
+    impl serde::Serialize for PointerParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            PointerParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for PointerParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            PointerParameters::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-input> — `input.PointerSourceAction`
@@ -3906,12 +4924,25 @@ pub mod input {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-input> — `input.PointerSourceActions`
     #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct PointerSourceActions {
         pub r#type: PointerSourceActionsType,
         pub id: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub parameters: Option<PointerParameters>,
         pub actions: Vec<PointerSourceAction>,
+    }
+
+    impl serde::Serialize for PointerSourceActions {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            PointerSourceActions::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for PointerSourceActions {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            PointerSourceActions::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-input> — `input.PointerSourceActions#Type`
@@ -3954,9 +4985,22 @@ pub mod input {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-input> — `input.PointerUpAction`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct PointerUpAction {
         pub r#type: PointerUpActionType,
         pub button: crate::JsUint,
+    }
+
+    impl serde::Serialize for PointerUpAction {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            PointerUpAction::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for PointerUpAction {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            PointerUpAction::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-input> — `input.PointerUpAction#Type`
@@ -3977,8 +5021,21 @@ pub mod input {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-input> — `input.ReleaseActionsParameters`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct ReleaseActionsParameters {
         pub context: crate::browsing_context::BrowsingContext,
+    }
+
+    impl serde::Serialize for ReleaseActionsParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            ReleaseActionsParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for ReleaseActionsParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            ReleaseActionsParameters::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-input> — `input.ReleaseActionsResult`
@@ -3986,10 +5043,23 @@ pub mod input {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-input> — `input.SetFilesParameters`
     #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct SetFilesParameters {
         pub context: crate::browsing_context::BrowsingContext,
         pub element: crate::script::SharedReference,
         pub files: Vec<String>,
+    }
+
+    impl serde::Serialize for SetFilesParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            SetFilesParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for SetFilesParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            SetFilesParameters::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-input> — `input.SetFilesResult`
@@ -4030,6 +5100,7 @@ pub mod input {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-input> — `input.WheelScrollAction`
     #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct WheelScrollAction {
         pub r#type: WheelScrollActionType,
         pub x: crate::JsInt,
@@ -4038,10 +5109,22 @@ pub mod input {
         pub delta_x: crate::JsInt,
         #[serde(rename = "deltaY")]
         pub delta_y: crate::JsInt,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub duration: Option<crate::JsUint>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub origin: Option<Origin>,
+    }
+
+    impl serde::Serialize for WheelScrollAction {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            WheelScrollAction::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for WheelScrollAction {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            WheelScrollAction::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-input> — `input.WheelScrollAction#Type`
@@ -4089,10 +5172,23 @@ pub mod input {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-input> — `input.WheelSourceActions`
     #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct WheelSourceActions {
         pub r#type: WheelSourceActionsType,
         pub id: String,
         pub actions: Vec<WheelSourceAction>,
+    }
+
+    impl serde::Serialize for WheelSourceActions {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            WheelSourceActions::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for WheelSourceActions {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            WheelSourceActions::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-input> — `input.WheelSourceActions#Type`
@@ -4176,16 +5272,30 @@ pub mod input {
 pub mod log {
     /// <https://w3c.github.io/webdriver-bidi/#module-log> — `log.ConsoleLogEntry`
     #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct ConsoleLogEntry {
         pub level: Level,
         pub source: crate::script::Source,
+        #[serde(deserialize_with = "crate::required")]
         pub text: crate::Nullable<String>,
         pub timestamp: crate::JsUint,
-        #[serde(rename = "stackTrace", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "stackTrace", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub stack_trace: Option<crate::script::StackTrace>,
         pub r#type: ConsoleLogEntryType,
         pub method: String,
         pub args: Vec<crate::script::RemoteValue>,
+    }
+
+    impl serde::Serialize for ConsoleLogEntry {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            ConsoleLogEntry::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for ConsoleLogEntry {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            ConsoleLogEntry::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-log> — `log.ConsoleLogEntry#Type`
@@ -4240,26 +5350,54 @@ pub mod log {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-log> — `log.GenericLogEntry`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct GenericLogEntry {
         pub level: Level,
         pub source: crate::script::Source,
+        #[serde(deserialize_with = "crate::required")]
         pub text: crate::Nullable<String>,
         pub timestamp: crate::JsUint,
-        #[serde(rename = "stackTrace", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "stackTrace", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub stack_trace: Option<crate::script::StackTrace>,
         pub r#type: String,
     }
 
+    impl serde::Serialize for GenericLogEntry {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            GenericLogEntry::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for GenericLogEntry {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            GenericLogEntry::deserialize(crate::MapOnly(deserializer))
+        }
+    }
+
     /// <https://w3c.github.io/webdriver-bidi/#module-log> — `log.JavascriptLogEntry`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct JavascriptLogEntry {
         pub level: Level,
         pub source: crate::script::Source,
+        #[serde(deserialize_with = "crate::required")]
         pub text: crate::Nullable<String>,
         pub timestamp: crate::JsUint,
-        #[serde(rename = "stackTrace", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "stackTrace", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub stack_trace: Option<crate::script::StackTrace>,
         pub r#type: JavascriptLogEntryType,
+    }
+
+    impl serde::Serialize for JavascriptLogEntry {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            JavascriptLogEntry::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for JavascriptLogEntry {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            JavascriptLogEntry::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-log> — `log.JavascriptLogEntry#Type`
@@ -4317,54 +5455,132 @@ pub mod log {
 pub mod network {
     /// <https://w3c.github.io/webdriver-bidi/#module-network> — `network.AddDataCollectorParameters`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct AddDataCollectorParameters {
         #[serde(rename = "dataTypes")]
         pub data_types: crate::NonEmpty<DataType>,
         #[serde(rename = "maxEncodedDataSize")]
         pub max_encoded_data_size: crate::JsUint,
-        #[serde(rename = "collectorType", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "collectorType", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub collector_type: Option<CollectorType>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub contexts: Option<crate::NonEmpty<crate::browsing_context::BrowsingContext>>,
-        #[serde(rename = "userContexts", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "userContexts", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub user_contexts: Option<crate::NonEmpty<crate::browser::UserContext>>,
+    }
+
+    impl serde::Serialize for AddDataCollectorParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            AddDataCollectorParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for AddDataCollectorParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            AddDataCollectorParameters::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-network> — `network.AddDataCollectorResult`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct AddDataCollectorResult {
         pub collector: Collector,
     }
 
+    impl serde::Serialize for AddDataCollectorResult {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            AddDataCollectorResult::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for AddDataCollectorResult {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            AddDataCollectorResult::deserialize(crate::MapOnly(deserializer))
+        }
+    }
+
     /// <https://w3c.github.io/webdriver-bidi/#module-network> — `network.AddInterceptParameters`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct AddInterceptParameters {
         pub phases: crate::NonEmpty<InterceptPhase>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub contexts: Option<crate::NonEmpty<crate::browsing_context::BrowsingContext>>,
-        #[serde(rename = "urlPatterns", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "urlPatterns", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub url_patterns: Option<Vec<UrlPattern>>,
+    }
+
+    impl serde::Serialize for AddInterceptParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            AddInterceptParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for AddInterceptParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            AddInterceptParameters::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-network> — `network.AddInterceptResult`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct AddInterceptResult {
         pub intercept: Intercept,
     }
 
+    impl serde::Serialize for AddInterceptResult {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            AddInterceptResult::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for AddInterceptResult {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            AddInterceptResult::deserialize(crate::MapOnly(deserializer))
+        }
+    }
+
     /// <https://w3c.github.io/webdriver-bidi/#module-network> — `network.AuthChallenge`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct AuthChallenge {
         pub scheme: String,
         pub realm: String,
     }
 
+    impl serde::Serialize for AuthChallenge {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            AuthChallenge::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for AuthChallenge {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            AuthChallenge::deserialize(crate::MapOnly(deserializer))
+        }
+    }
+
     /// <https://w3c.github.io/webdriver-bidi/#module-network> — `network.AuthCredentials`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct AuthCredentials {
         pub r#type: AuthCredentialsType,
         pub username: String,
         pub password: String,
+    }
+
+    impl serde::Serialize for AuthCredentials {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            AuthCredentials::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for AuthCredentials {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            AuthCredentials::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-network> — `network.AuthCredentials#Type`
@@ -4385,10 +5601,13 @@ pub mod network {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-network> — `network.AuthRequiredParameters`
     #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct AuthRequiredParameters {
+        #[serde(deserialize_with = "crate::required")]
         pub context: crate::Nullable<crate::browsing_context::BrowsingContext>,
         #[serde(rename = "isBlocked")]
         pub is_blocked: bool,
+        #[serde(deserialize_with = "crate::required")]
         pub navigation: crate::Nullable<crate::browsing_context::Navigation>,
         #[serde(rename = "redirectCount")]
         pub redirect_count: crate::JsUint,
@@ -4396,16 +5615,41 @@ pub mod network {
         pub timestamp: crate::JsUint,
         #[serde(rename = "userContext", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub user_context: Option<crate::Nullable<crate::browser::UserContext>>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub intercepts: Option<crate::NonEmpty<Intercept>>,
         pub response: ResponseData,
     }
 
+    impl serde::Serialize for AuthRequiredParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            AuthRequiredParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for AuthRequiredParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            AuthRequiredParameters::deserialize(crate::MapOnly(deserializer))
+        }
+    }
+
     /// <https://w3c.github.io/webdriver-bidi/#module-network> — `network.Base64Value`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct Base64Value {
         pub r#type: Base64ValueType,
         pub value: String,
+    }
+
+    impl serde::Serialize for Base64Value {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            Base64Value::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for Base64Value {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            Base64Value::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-network> — `network.Base64Value#Type`
@@ -4426,10 +5670,13 @@ pub mod network {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-network> — `network.BeforeRequestSentParameters`
     #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct BeforeRequestSentParameters {
+        #[serde(deserialize_with = "crate::required")]
         pub context: crate::Nullable<crate::browsing_context::BrowsingContext>,
         #[serde(rename = "isBlocked")]
         pub is_blocked: bool,
+        #[serde(deserialize_with = "crate::required")]
         pub navigation: crate::Nullable<crate::browsing_context::Navigation>,
         #[serde(rename = "redirectCount")]
         pub redirect_count: crate::JsUint,
@@ -4437,10 +5684,22 @@ pub mod network {
         pub timestamp: crate::JsUint,
         #[serde(rename = "userContext", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub user_context: Option<crate::Nullable<crate::browser::UserContext>>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub intercepts: Option<crate::NonEmpty<Intercept>>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub initiator: Option<Initiator>,
+    }
+
+    impl serde::Serialize for BeforeRequestSentParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            BeforeRequestSentParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for BeforeRequestSentParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            BeforeRequestSentParameters::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-network> — `network.BytesValue`
@@ -4493,18 +5752,31 @@ pub mod network {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-network> — `network.ContinueRequestParameters`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct ContinueRequestParameters {
         pub request: Request,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub body: Option<BytesValue>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub cookies: Option<Vec<CookieHeader>>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub headers: Option<Vec<Header>>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub method: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub url: Option<String>,
+    }
+
+    impl serde::Serialize for ContinueRequestParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            ContinueRequestParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for ContinueRequestParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            ContinueRequestParameters::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-network> — `network.ContinueRequestResult`
@@ -4512,18 +5784,31 @@ pub mod network {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-network> — `network.ContinueResponseParameters`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct ContinueResponseParameters {
         pub request: Request,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub cookies: Option<Vec<SetCookieHeader>>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub credentials: Option<AuthCredentials>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub headers: Option<Vec<Header>>,
-        #[serde(rename = "reasonPhrase", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "reasonPhrase", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub reason_phrase: Option<String>,
-        #[serde(rename = "statusCode", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "statusCode", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub status_code: Option<crate::JsUint>,
+    }
+
+    impl serde::Serialize for ContinueResponseParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            ContinueResponseParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for ContinueResponseParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            ContinueResponseParameters::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-network> — `network.ContinueResponseResult`
@@ -4558,10 +5843,23 @@ pub mod network {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-network> — `network.ContinueWithAuthParameters#credentials`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct ContinueWithAuthParametersCredentials {
         pub request: Request,
         pub action: ContinueWithAuthParametersCredentialsAction,
         pub credentials: AuthCredentials,
+    }
+
+    impl serde::Serialize for ContinueWithAuthParametersCredentials {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            ContinueWithAuthParametersCredentials::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for ContinueWithAuthParametersCredentials {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            ContinueWithAuthParametersCredentials::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-network> — `network.ContinueWithAuthParameters#credentialsAction`
@@ -4582,9 +5880,22 @@ pub mod network {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-network> — `network.ContinueWithAuthParameters#variant2`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct ContinueWithAuthParametersVariant2 {
         pub request: Request,
         pub action: ContinueWithAuthParametersVariant2Action,
+    }
+
+    impl serde::Serialize for ContinueWithAuthParametersVariant2 {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            ContinueWithAuthParametersVariant2::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for ContinueWithAuthParametersVariant2 {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            ContinueWithAuthParametersVariant2::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-network> — `network.ContinueWithAuthParameters#variant2Action`
@@ -4611,6 +5922,7 @@ pub mod network {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-network> — `network.Cookie`
     #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct Cookie {
         pub name: String,
         pub value: BytesValue,
@@ -4622,17 +5934,42 @@ pub mod network {
         pub secure: bool,
         #[serde(rename = "sameSite")]
         pub same_site: SameSite,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub expiry: Option<crate::JsUint>,
         #[serde(flatten)]
         pub extensible: serde_json::Map<String, serde_json::Value>,
     }
 
+    impl serde::Serialize for Cookie {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            Cookie::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for Cookie {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            Cookie::deserialize(crate::MapOnly(deserializer))
+        }
+    }
+
     /// <https://w3c.github.io/webdriver-bidi/#module-network> — `network.CookieHeader`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct CookieHeader {
         pub name: String,
         pub value: BytesValue,
+    }
+
+    impl serde::Serialize for CookieHeader {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            CookieHeader::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for CookieHeader {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            CookieHeader::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-network> — `network.DataType`
@@ -4656,6 +5993,7 @@ pub mod network {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-network> — `network.DisownDataParameters`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct DisownDataParameters {
         #[serde(rename = "dataType")]
         pub data_type: DataType,
@@ -4663,13 +6001,38 @@ pub mod network {
         pub request: Request,
     }
 
+    impl serde::Serialize for DisownDataParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            DisownDataParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for DisownDataParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            DisownDataParameters::deserialize(crate::MapOnly(deserializer))
+        }
+    }
+
     /// <https://w3c.github.io/webdriver-bidi/#module-network> — `network.DisownDataResult`
     pub type DisownDataResult = crate::EmptyResult;
 
     /// <https://w3c.github.io/webdriver-bidi/#module-network> — `network.FailRequestParameters`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct FailRequestParameters {
         pub request: Request,
+    }
+
+    impl serde::Serialize for FailRequestParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            FailRequestParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for FailRequestParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            FailRequestParameters::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-network> — `network.FailRequestResult`
@@ -4677,10 +6040,13 @@ pub mod network {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-network> — `network.FetchErrorParameters`
     #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct FetchErrorParameters {
+        #[serde(deserialize_with = "crate::required")]
         pub context: crate::Nullable<crate::browsing_context::BrowsingContext>,
         #[serde(rename = "isBlocked")]
         pub is_blocked: bool,
+        #[serde(deserialize_with = "crate::required")]
         pub navigation: crate::Nullable<crate::browsing_context::Navigation>,
         #[serde(rename = "redirectCount")]
         pub redirect_count: crate::JsUint,
@@ -4688,14 +6054,27 @@ pub mod network {
         pub timestamp: crate::JsUint,
         #[serde(rename = "userContext", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub user_context: Option<crate::Nullable<crate::browser::UserContext>>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub intercepts: Option<crate::NonEmpty<Intercept>>,
         #[serde(rename = "errorText")]
         pub error_text: String,
     }
 
+    impl serde::Serialize for FetchErrorParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            FetchErrorParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for FetchErrorParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            FetchErrorParameters::deserialize(crate::MapOnly(deserializer))
+        }
+    }
+
     /// <https://w3c.github.io/webdriver-bidi/#module-network> — `network.FetchTimingInfo`
     #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct FetchTimingInfo {
         #[serde(rename = "timeOrigin")]
         pub time_origin: f64,
@@ -4725,44 +6104,108 @@ pub mod network {
         pub response_end: f64,
     }
 
+    impl serde::Serialize for FetchTimingInfo {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            FetchTimingInfo::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for FetchTimingInfo {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            FetchTimingInfo::deserialize(crate::MapOnly(deserializer))
+        }
+    }
+
     /// <https://w3c.github.io/webdriver-bidi/#module-network> — `network.GetDataParameters`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct GetDataParameters {
         #[serde(rename = "dataType")]
         pub data_type: DataType,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub collector: Option<Collector>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub disown: Option<bool>,
         pub request: Request,
     }
 
+    impl serde::Serialize for GetDataParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            GetDataParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for GetDataParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            GetDataParameters::deserialize(crate::MapOnly(deserializer))
+        }
+    }
+
     /// <https://w3c.github.io/webdriver-bidi/#module-network> — `network.GetDataResult`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct GetDataResult {
         pub bytes: BytesValue,
     }
 
+    impl serde::Serialize for GetDataResult {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            GetDataResult::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for GetDataResult {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            GetDataResult::deserialize(crate::MapOnly(deserializer))
+        }
+    }
+
     /// <https://w3c.github.io/webdriver-bidi/#module-network> — `network.Header`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct Header {
         pub name: String,
         pub value: BytesValue,
     }
 
+    impl serde::Serialize for Header {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            Header::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for Header {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            Header::deserialize(crate::MapOnly(deserializer))
+        }
+    }
+
     /// <https://w3c.github.io/webdriver-bidi/#module-network> — `network.Initiator`
     #[derive(Clone, Debug, Default, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct Initiator {
-        #[serde(rename = "columnNumber", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "columnNumber", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub column_number: Option<crate::JsUint>,
-        #[serde(rename = "lineNumber", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "lineNumber", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub line_number: Option<crate::JsUint>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub request: Option<Request>,
-        #[serde(rename = "stackTrace", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "stackTrace", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub stack_trace: Option<crate::script::StackTrace>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub r#type: Option<InitiatorType>,
+    }
+
+    impl serde::Serialize for Initiator {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            Initiator::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for Initiator {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            Initiator::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-network> — `network.Initiator#Type`
@@ -4819,18 +6262,31 @@ pub mod network {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-network> — `network.ProvideResponseParameters`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct ProvideResponseParameters {
         pub request: Request,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub body: Option<BytesValue>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub cookies: Option<Vec<SetCookieHeader>>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub headers: Option<Vec<Header>>,
-        #[serde(rename = "reasonPhrase", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "reasonPhrase", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub reason_phrase: Option<String>,
-        #[serde(rename = "statusCode", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "statusCode", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub status_code: Option<crate::JsUint>,
+    }
+
+    impl serde::Serialize for ProvideResponseParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            ProvideResponseParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for ProvideResponseParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            ProvideResponseParameters::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-network> — `network.ProvideResponseResult`
@@ -4838,8 +6294,21 @@ pub mod network {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-network> — `network.RemoveDataCollectorParameters`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct RemoveDataCollectorParameters {
         pub collector: Collector,
+    }
+
+    impl serde::Serialize for RemoveDataCollectorParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            RemoveDataCollectorParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for RemoveDataCollectorParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            RemoveDataCollectorParameters::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-network> — `network.RemoveDataCollectorResult`
@@ -4847,8 +6316,21 @@ pub mod network {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-network> — `network.RemoveInterceptParameters`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct RemoveInterceptParameters {
         pub intercept: Intercept,
+    }
+
+    impl serde::Serialize for RemoveInterceptParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            RemoveInterceptParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for RemoveInterceptParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            RemoveInterceptParameters::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-network> — `network.RemoveInterceptResult`
@@ -4861,6 +6343,7 @@ pub mod network {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-network> — `network.RequestData`
     #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct RequestData {
         pub request: Request,
         pub url: String,
@@ -4869,20 +6352,35 @@ pub mod network {
         pub cookies: Vec<Cookie>,
         #[serde(rename = "headersSize")]
         pub headers_size: crate::JsUint,
-        #[serde(rename = "bodySize")]
+        #[serde(rename = "bodySize", deserialize_with = "crate::required")]
         pub body_size: crate::Nullable<crate::JsUint>,
         pub destination: String,
-        #[serde(rename = "initiatorType")]
+        #[serde(rename = "initiatorType", deserialize_with = "crate::required")]
         pub initiator_type: crate::Nullable<String>,
         pub timings: FetchTimingInfo,
     }
 
+    impl serde::Serialize for RequestData {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            RequestData::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for RequestData {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            RequestData::deserialize(crate::MapOnly(deserializer))
+        }
+    }
+
     /// <https://w3c.github.io/webdriver-bidi/#module-network> — `network.ResponseCompletedParameters`
     #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct ResponseCompletedParameters {
+        #[serde(deserialize_with = "crate::required")]
         pub context: crate::Nullable<crate::browsing_context::BrowsingContext>,
         #[serde(rename = "isBlocked")]
         pub is_blocked: bool,
+        #[serde(deserialize_with = "crate::required")]
         pub navigation: crate::Nullable<crate::browsing_context::Navigation>,
         #[serde(rename = "redirectCount")]
         pub redirect_count: crate::JsUint,
@@ -4890,19 +6388,45 @@ pub mod network {
         pub timestamp: crate::JsUint,
         #[serde(rename = "userContext", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub user_context: Option<crate::Nullable<crate::browser::UserContext>>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub intercepts: Option<crate::NonEmpty<Intercept>>,
         pub response: ResponseData,
     }
 
+    impl serde::Serialize for ResponseCompletedParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            ResponseCompletedParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for ResponseCompletedParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            ResponseCompletedParameters::deserialize(crate::MapOnly(deserializer))
+        }
+    }
+
     /// <https://w3c.github.io/webdriver-bidi/#module-network> — `network.ResponseContent`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct ResponseContent {
         pub size: crate::JsUint,
     }
 
+    impl serde::Serialize for ResponseContent {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            ResponseContent::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for ResponseContent {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            ResponseContent::deserialize(crate::MapOnly(deserializer))
+        }
+    }
+
     /// <https://w3c.github.io/webdriver-bidi/#module-network> — `network.ResponseData`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct ResponseData {
         pub url: String,
         pub protocol: String,
@@ -4916,21 +6440,36 @@ pub mod network {
         pub mime_type: String,
         #[serde(rename = "bytesReceived")]
         pub bytes_received: crate::JsUint,
-        #[serde(rename = "headersSize")]
+        #[serde(rename = "headersSize", deserialize_with = "crate::required")]
         pub headers_size: crate::Nullable<crate::JsUint>,
-        #[serde(rename = "bodySize")]
+        #[serde(rename = "bodySize", deserialize_with = "crate::required")]
         pub body_size: crate::Nullable<crate::JsUint>,
         pub content: ResponseContent,
-        #[serde(rename = "authChallenges", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "authChallenges", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub auth_challenges: Option<Vec<AuthChallenge>>,
+    }
+
+    impl serde::Serialize for ResponseData {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            ResponseData::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for ResponseData {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            ResponseData::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-network> — `network.ResponseStartedParameters`
     #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct ResponseStartedParameters {
+        #[serde(deserialize_with = "crate::required")]
         pub context: crate::Nullable<crate::browsing_context::BrowsingContext>,
         #[serde(rename = "isBlocked")]
         pub is_blocked: bool,
+        #[serde(deserialize_with = "crate::required")]
         pub navigation: crate::Nullable<crate::browsing_context::Navigation>,
         #[serde(rename = "redirectCount")]
         pub redirect_count: crate::JsUint,
@@ -4938,9 +6477,21 @@ pub mod network {
         pub timestamp: crate::JsUint,
         #[serde(rename = "userContext", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub user_context: Option<crate::Nullable<crate::browser::UserContext>>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub intercepts: Option<crate::NonEmpty<Intercept>>,
         pub response: ResponseData,
+    }
+
+    impl serde::Serialize for ResponseStartedParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            ResponseStartedParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for ResponseStartedParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            ResponseStartedParameters::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-network> — `network.SameSite`
@@ -4970,11 +6521,24 @@ pub mod network {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-network> — `network.SetCacheBehaviorParameters`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct SetCacheBehaviorParameters {
         #[serde(rename = "cacheBehavior")]
         pub cache_behavior: SetCacheBehaviorParametersCacheBehavior,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub contexts: Option<crate::NonEmpty<crate::browsing_context::BrowsingContext>>,
+    }
+
+    impl serde::Serialize for SetCacheBehaviorParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            SetCacheBehaviorParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for SetCacheBehaviorParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            SetCacheBehaviorParameters::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-network> — `network.SetCacheBehaviorParameters#CacheBehavior`
@@ -5001,33 +6565,59 @@ pub mod network {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-network> — `network.SetCookieHeader`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct SetCookieHeader {
         pub name: String,
         pub value: BytesValue,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub domain: Option<String>,
-        #[serde(rename = "httpOnly", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "httpOnly", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub http_only: Option<bool>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub expiry: Option<String>,
-        #[serde(rename = "maxAge", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "maxAge", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub max_age: Option<crate::JsInt>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub path: Option<String>,
-        #[serde(rename = "sameSite", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "sameSite", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub same_site: Option<SameSite>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub secure: Option<bool>,
+    }
+
+    impl serde::Serialize for SetCookieHeader {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            SetCookieHeader::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for SetCookieHeader {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            SetCookieHeader::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-network> — `network.SetExtraHeadersParameters`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct SetExtraHeadersParameters {
         pub headers: Vec<Header>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub contexts: Option<crate::NonEmpty<crate::browsing_context::BrowsingContext>>,
-        #[serde(rename = "userContexts", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "userContexts", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub user_contexts: Option<crate::NonEmpty<crate::browser::UserContext>>,
+    }
+
+    impl serde::Serialize for SetExtraHeadersParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            SetExtraHeadersParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for SetExtraHeadersParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            SetExtraHeadersParameters::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-network> — `network.SetExtraHeadersResult`
@@ -5035,9 +6625,22 @@ pub mod network {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-network> — `network.StringValue`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct StringValue {
         pub r#type: StringValueType,
         pub value: String,
+    }
+
+    impl serde::Serialize for StringValue {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            StringValue::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for StringValue {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            StringValue::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-network> — `network.StringValue#Type`
@@ -5085,18 +6688,31 @@ pub mod network {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-network> — `network.UrlPatternPattern`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct UrlPatternPattern {
         pub r#type: UrlPatternPatternType,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub protocol: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub hostname: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub port: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub pathname: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub search: Option<String>,
+    }
+
+    impl serde::Serialize for UrlPatternPattern {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            UrlPatternPattern::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for UrlPatternPattern {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            UrlPatternPattern::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-network> — `network.UrlPatternPattern#Type`
@@ -5117,9 +6733,22 @@ pub mod network {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-network> — `network.UrlPatternString`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct UrlPatternString {
         pub r#type: UrlPatternStringType,
         pub pattern: String,
+    }
+
+    impl serde::Serialize for UrlPatternString {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            UrlPatternString::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for UrlPatternString {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            UrlPatternString::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-network> — `network.UrlPatternString#Type`
@@ -5369,8 +6998,21 @@ pub mod network {
 pub mod permissions {
     /// <https://w3c.github.io/permissions/#webdriver-bidi-module-permissions> — `permissions.PermissionDescriptor`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct PermissionDescriptor {
         pub name: String,
+    }
+
+    impl serde::Serialize for PermissionDescriptor {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            PermissionDescriptor::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for PermissionDescriptor {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            PermissionDescriptor::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/permissions/#webdriver-bidi-module-permissions> — `permissions.PermissionState`
@@ -5397,14 +7039,27 @@ pub mod permissions {
 
     /// <https://w3c.github.io/permissions/#webdriver-bidi-module-permissions> — `permissions.SetPermissionParameters`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct SetPermissionParameters {
         pub descriptor: PermissionDescriptor,
         pub state: PermissionState,
         pub origin: String,
-        #[serde(rename = "embeddedOrigin", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "embeddedOrigin", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub embedded_origin: Option<String>,
-        #[serde(rename = "userContext", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "userContext", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub user_context: Option<String>,
+    }
+
+    impl serde::Serialize for SetPermissionParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            SetPermissionParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for SetPermissionParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            SetPermissionParameters::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/permissions/#webdriver-bidi-module-permissions> — `permissions.setPermission`
@@ -5437,33 +7092,72 @@ pub mod permissions {
 pub mod script {
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.AddPreloadScriptParameters`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct AddPreloadScriptParameters {
         #[serde(rename = "functionDeclaration")]
         pub function_declaration: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub arguments: Option<Vec<ChannelValue>>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub contexts: Option<crate::NonEmpty<crate::browsing_context::BrowsingContext>>,
-        #[serde(rename = "userContexts", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "userContexts", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub user_contexts: Option<crate::NonEmpty<crate::browser::UserContext>>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub sandbox: Option<String>,
+    }
+
+    impl serde::Serialize for AddPreloadScriptParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            AddPreloadScriptParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for AddPreloadScriptParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            AddPreloadScriptParameters::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.AddPreloadScriptResult`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct AddPreloadScriptResult {
         pub script: PreloadScript,
     }
 
+    impl serde::Serialize for AddPreloadScriptResult {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            AddPreloadScriptResult::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for AddPreloadScriptResult {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            AddPreloadScriptResult::deserialize(crate::MapOnly(deserializer))
+        }
+    }
+
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.ArrayBufferRemoteValue`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct ArrayBufferRemoteValue {
         pub r#type: ArrayBufferRemoteValueType,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub handle: Option<Handle>,
-        #[serde(rename = "internalId", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "internalId", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub internal_id: Option<InternalId>,
+    }
+
+    impl serde::Serialize for ArrayBufferRemoteValue {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            ArrayBufferRemoteValue::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for ArrayBufferRemoteValue {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            ArrayBufferRemoteValue::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.ArrayBufferRemoteValue#Type`
@@ -5484,9 +7178,22 @@ pub mod script {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.ArrayLocalValue`
     #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct ArrayLocalValue {
         pub r#type: ArrayLocalValueType,
         pub value: ListLocalValue,
+    }
+
+    impl serde::Serialize for ArrayLocalValue {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            ArrayLocalValue::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for ArrayLocalValue {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            ArrayLocalValue::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.ArrayLocalValue#Type`
@@ -5507,14 +7214,27 @@ pub mod script {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.ArrayRemoteValue`
     #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct ArrayRemoteValue {
         pub r#type: ArrayRemoteValueType,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub handle: Option<Handle>,
-        #[serde(rename = "internalId", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "internalId", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub internal_id: Option<InternalId>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub value: Option<ListRemoteValue>,
+    }
+
+    impl serde::Serialize for ArrayRemoteValue {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            ArrayRemoteValue::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for ArrayRemoteValue {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            ArrayRemoteValue::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.ArrayRemoteValue#Type`
@@ -5535,10 +7255,23 @@ pub mod script {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.AudioWorkletRealmInfo`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct AudioWorkletRealmInfo {
         pub realm: Realm,
         pub origin: String,
         pub r#type: AudioWorkletRealmInfoType,
+    }
+
+    impl serde::Serialize for AudioWorkletRealmInfo {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            AudioWorkletRealmInfo::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for AudioWorkletRealmInfo {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            AudioWorkletRealmInfo::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.AudioWorkletRealmInfo#Type`
@@ -5559,9 +7292,22 @@ pub mod script {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.BigIntValue`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct BigIntValue {
         pub r#type: BigIntValueType,
         pub value: String,
+    }
+
+    impl serde::Serialize for BigIntValue {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            BigIntValue::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for BigIntValue {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            BigIntValue::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.BigIntValue#Type`
@@ -5582,9 +7328,22 @@ pub mod script {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.BooleanValue`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct BooleanValue {
         pub r#type: BooleanValueType,
         pub value: bool,
+    }
+
+    impl serde::Serialize for BooleanValue {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            BooleanValue::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for BooleanValue {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            BooleanValue::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.BooleanValue#Type`
@@ -5605,22 +7364,35 @@ pub mod script {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.CallFunctionParameters`
     #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct CallFunctionParameters {
         #[serde(rename = "functionDeclaration")]
         pub function_declaration: String,
         #[serde(rename = "awaitPromise")]
         pub await_promise: bool,
         pub target: Target,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub arguments: Option<Vec<LocalValue>>,
-        #[serde(rename = "resultOwnership", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "resultOwnership", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub result_ownership: Option<ResultOwnership>,
-        #[serde(rename = "serializationOptions", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "serializationOptions", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub serialization_options: Option<SerializationOptions>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub this: Option<LocalValue>,
-        #[serde(rename = "userActivation", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "userActivation", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub user_activation: Option<bool>,
+    }
+
+    impl serde::Serialize for CallFunctionParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            CallFunctionParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for CallFunctionParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            CallFunctionParameters::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.CallFunctionResult`
@@ -5633,19 +7405,45 @@ pub mod script {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.ChannelProperties`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct ChannelProperties {
         pub channel: Channel,
-        #[serde(rename = "serializationOptions", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "serializationOptions", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub serialization_options: Option<SerializationOptions>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub ownership: Option<ResultOwnership>,
+    }
+
+    impl serde::Serialize for ChannelProperties {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            ChannelProperties::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for ChannelProperties {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            ChannelProperties::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.ChannelValue`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct ChannelValue {
         pub r#type: ChannelValueType,
         pub value: ChannelProperties,
+    }
+
+    impl serde::Serialize for ChannelValue {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            ChannelValue::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for ChannelValue {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            ChannelValue::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.ChannelValue#Type`
@@ -5666,17 +7464,43 @@ pub mod script {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.ContextTarget`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct ContextTarget {
         pub context: crate::browsing_context::BrowsingContext,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub sandbox: Option<String>,
+    }
+
+    impl serde::Serialize for ContextTarget {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            ContextTarget::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for ContextTarget {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            ContextTarget::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.DateLocalValue`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct DateLocalValue {
         pub r#type: DateLocalValueType,
         pub value: String,
+    }
+
+    impl serde::Serialize for DateLocalValue {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            DateLocalValue::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for DateLocalValue {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            DateLocalValue::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.DateLocalValue#Type`
@@ -5697,13 +7521,26 @@ pub mod script {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.DateRemoteValue`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct DateRemoteValue {
         pub r#type: DateRemoteValueType,
         pub value: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub handle: Option<Handle>,
-        #[serde(rename = "internalId", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "internalId", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub internal_id: Option<InternalId>,
+    }
+
+    impl serde::Serialize for DateRemoteValue {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            DateRemoteValue::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for DateRemoteValue {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            DateRemoteValue::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.DateRemoteValue#Type`
@@ -5724,11 +7561,24 @@ pub mod script {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.DedicatedWorkerRealmInfo`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct DedicatedWorkerRealmInfo {
         pub realm: Realm,
         pub origin: String,
         pub r#type: DedicatedWorkerRealmInfoType,
         pub owners: (Realm,),
+    }
+
+    impl serde::Serialize for DedicatedWorkerRealmInfo {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            DedicatedWorkerRealmInfo::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for DedicatedWorkerRealmInfo {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            DedicatedWorkerRealmInfo::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.DedicatedWorkerRealmInfo#Type`
@@ -5749,9 +7599,22 @@ pub mod script {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.DisownParameters`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct DisownParameters {
         pub handles: Vec<Handle>,
         pub target: Target,
+    }
+
+    impl serde::Serialize for DisownParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            DisownParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for DisownParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            DisownParameters::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.DisownResult`
@@ -5759,12 +7622,25 @@ pub mod script {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.ErrorRemoteValue`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct ErrorRemoteValue {
         pub r#type: ErrorRemoteValueType,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub handle: Option<Handle>,
-        #[serde(rename = "internalId", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "internalId", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub internal_id: Option<InternalId>,
+    }
+
+    impl serde::Serialize for ErrorRemoteValue {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            ErrorRemoteValue::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for ErrorRemoteValue {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            ErrorRemoteValue::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.ErrorRemoteValue#Type`
@@ -5785,17 +7661,30 @@ pub mod script {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.EvaluateParameters`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct EvaluateParameters {
         pub expression: String,
         pub target: Target,
         #[serde(rename = "awaitPromise")]
         pub await_promise: bool,
-        #[serde(rename = "resultOwnership", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "resultOwnership", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub result_ownership: Option<ResultOwnership>,
-        #[serde(rename = "serializationOptions", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "serializationOptions", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub serialization_options: Option<SerializationOptions>,
-        #[serde(rename = "userActivation", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "userActivation", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub user_activation: Option<bool>,
+    }
+
+    impl serde::Serialize for EvaluateParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            EvaluateParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for EvaluateParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            EvaluateParameters::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.EvaluateResult`
@@ -5830,11 +7719,24 @@ pub mod script {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.EvaluationResultException`
     #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct EvaluationResultException {
         pub r#type: EvaluationResultExceptionType,
         #[serde(rename = "exceptionDetails")]
         pub exception_details: ExceptionDetails,
         pub realm: Realm,
+    }
+
+    impl serde::Serialize for EvaluationResultException {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            EvaluationResultException::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for EvaluationResultException {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            EvaluationResultException::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.EvaluationResultException#Type`
@@ -5855,10 +7757,23 @@ pub mod script {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.EvaluationResultSuccess`
     #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct EvaluationResultSuccess {
         pub r#type: EvaluationResultSuccessType,
         pub result: RemoteValue,
         pub realm: Realm,
+    }
+
+    impl serde::Serialize for EvaluationResultSuccess {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            EvaluationResultSuccess::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for EvaluationResultSuccess {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            EvaluationResultSuccess::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.EvaluationResultSuccess#Type`
@@ -5879,6 +7794,7 @@ pub mod script {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.ExceptionDetails`
     #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct ExceptionDetails {
         #[serde(rename = "columnNumber")]
         pub column_number: crate::JsUint,
@@ -5890,14 +7806,39 @@ pub mod script {
         pub text: String,
     }
 
+    impl serde::Serialize for ExceptionDetails {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            ExceptionDetails::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for ExceptionDetails {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            ExceptionDetails::deserialize(crate::MapOnly(deserializer))
+        }
+    }
+
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.FunctionRemoteValue`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct FunctionRemoteValue {
         pub r#type: FunctionRemoteValueType,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub handle: Option<Handle>,
-        #[serde(rename = "internalId", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "internalId", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub internal_id: Option<InternalId>,
+    }
+
+    impl serde::Serialize for FunctionRemoteValue {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            FunctionRemoteValue::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for FunctionRemoteValue {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            FunctionRemoteValue::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.FunctionRemoteValue#Type`
@@ -5918,12 +7859,25 @@ pub mod script {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.GeneratorRemoteValue`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct GeneratorRemoteValue {
         pub r#type: GeneratorRemoteValueType,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub handle: Option<Handle>,
-        #[serde(rename = "internalId", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "internalId", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub internal_id: Option<InternalId>,
+    }
+
+    impl serde::Serialize for GeneratorRemoteValue {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            GeneratorRemoteValue::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for GeneratorRemoteValue {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            GeneratorRemoteValue::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.GeneratorRemoteValue#Type`
@@ -5944,17 +7898,43 @@ pub mod script {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.GetRealmsParameters`
     #[derive(Clone, Debug, Default, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct GetRealmsParameters {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub context: Option<crate::browsing_context::BrowsingContext>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub r#type: Option<RealmType>,
+    }
+
+    impl serde::Serialize for GetRealmsParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            GetRealmsParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for GetRealmsParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            GetRealmsParameters::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.GetRealmsResult`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct GetRealmsResult {
         pub realms: Vec<RealmInfo>,
+    }
+
+    impl serde::Serialize for GetRealmsResult {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            GetRealmsResult::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for GetRealmsResult {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            GetRealmsResult::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.Handle`
@@ -5964,14 +7944,27 @@ pub mod script {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.HTMLCollectionRemoteValue`
     #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct HtmlCollectionRemoteValue {
         pub r#type: HtmlCollectionRemoteValueType,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub handle: Option<Handle>,
-        #[serde(rename = "internalId", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "internalId", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub internal_id: Option<InternalId>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub value: Option<ListRemoteValue>,
+    }
+
+    impl serde::Serialize for HtmlCollectionRemoteValue {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            HtmlCollectionRemoteValue::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for HtmlCollectionRemoteValue {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            HtmlCollectionRemoteValue::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.HTMLCollectionRemoteValue#Type`
@@ -6067,9 +8060,22 @@ pub mod script {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.MapLocalValue`
     #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct MapLocalValue {
         pub r#type: MapLocalValueType,
         pub value: MappingLocalValue,
+    }
+
+    impl serde::Serialize for MapLocalValue {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            MapLocalValue::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for MapLocalValue {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            MapLocalValue::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.MapLocalValue#Type`
@@ -6154,14 +8160,27 @@ pub mod script {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.MapRemoteValue`
     #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct MapRemoteValue {
         pub r#type: MapRemoteValueType,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub handle: Option<Handle>,
-        #[serde(rename = "internalId", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "internalId", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub internal_id: Option<InternalId>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub value: Option<MappingRemoteValue>,
+    }
+
+    impl serde::Serialize for MapRemoteValue {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            MapRemoteValue::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for MapRemoteValue {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            MapRemoteValue::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.MapRemoteValue#Type`
@@ -6182,22 +8201,48 @@ pub mod script {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.MessageParameters`
     #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct MessageParameters {
         pub channel: Channel,
         pub data: RemoteValue,
         pub source: Source,
     }
 
+    impl serde::Serialize for MessageParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            MessageParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for MessageParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            MessageParameters::deserialize(crate::MapOnly(deserializer))
+        }
+    }
+
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.NodeListRemoteValue`
     #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct NodeListRemoteValue {
         pub r#type: NodeListRemoteValueType,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub handle: Option<Handle>,
-        #[serde(rename = "internalId", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "internalId", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub internal_id: Option<InternalId>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub value: Option<ListRemoteValue>,
+    }
+
+    impl serde::Serialize for NodeListRemoteValue {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            NodeListRemoteValue::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for NodeListRemoteValue {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            NodeListRemoteValue::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.NodeListRemoteValue#Type`
@@ -6218,32 +8263,58 @@ pub mod script {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.NodeProperties`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct NodeProperties {
         #[serde(rename = "nodeType")]
         pub node_type: crate::JsUint,
         #[serde(rename = "childNodeCount")]
         pub child_node_count: crate::JsUint,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub attributes: Option<NodePropertiesAttributes>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub children: Option<Vec<NodeRemoteValue>>,
-        #[serde(rename = "localName", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "localName", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub local_name: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub mode: Option<NodePropertiesMode>,
-        #[serde(rename = "namespaceURI", default, skip_serializing_if = "Option::is_none")]
-        pub namespace_uri: Option<String>,
-        #[serde(rename = "nodeValue", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "namespaceURI", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
+        pub namespace_uri: Option<crate::Nullable<String>>,
+        #[serde(rename = "nodeValue", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub node_value: Option<String>,
         #[serde(rename = "shadowRoot", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub shadow_root: Option<crate::Nullable<Box<NodeRemoteValue>>>,
     }
 
+    impl serde::Serialize for NodeProperties {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            NodeProperties::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for NodeProperties {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            NodeProperties::deserialize(crate::MapOnly(deserializer))
+        }
+    }
+
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.NodeProperties#Attributes`
     #[derive(Clone, Debug, Default, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct NodePropertiesAttributes {
         #[serde(flatten)]
         pub extensible: std::collections::BTreeMap<String, String>,
+    }
+
+    impl serde::Serialize for NodePropertiesAttributes {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            NodePropertiesAttributes::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for NodePropertiesAttributes {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            NodePropertiesAttributes::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.NodeProperties#Mode`
@@ -6267,16 +8338,29 @@ pub mod script {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.NodeRemoteValue`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct NodeRemoteValue {
         pub r#type: NodeRemoteValueType,
-        #[serde(rename = "sharedId", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "sharedId", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub shared_id: Option<SharedId>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub handle: Option<Handle>,
-        #[serde(rename = "internalId", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "internalId", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub internal_id: Option<InternalId>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub value: Option<Box<NodeProperties>>,
+    }
+
+    impl serde::Serialize for NodeRemoteValue {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            NodeRemoteValue::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for NodeRemoteValue {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            NodeRemoteValue::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.NodeRemoteValue#Type`
@@ -6297,8 +8381,21 @@ pub mod script {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.NullValue`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct NullValue {
         pub r#type: NullValueType,
+    }
+
+    impl serde::Serialize for NullValue {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            NullValue::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for NullValue {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            NullValue::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.NullValue#Type`
@@ -6319,9 +8416,22 @@ pub mod script {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.NumberValue`
     #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct NumberValue {
         pub r#type: NumberValueType,
         pub value: NumberValueValue,
+    }
+
+    impl serde::Serialize for NumberValue {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            NumberValue::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for NumberValue {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            NumberValue::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.NumberValue#Type`
@@ -6371,9 +8481,22 @@ pub mod script {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.ObjectLocalValue`
     #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct ObjectLocalValue {
         pub r#type: ObjectLocalValueType,
         pub value: MappingLocalValue,
+    }
+
+    impl serde::Serialize for ObjectLocalValue {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            ObjectLocalValue::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for ObjectLocalValue {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            ObjectLocalValue::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.ObjectLocalValue#Type`
@@ -6394,14 +8517,27 @@ pub mod script {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.ObjectRemoteValue`
     #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct ObjectRemoteValue {
         pub r#type: ObjectRemoteValueType,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub handle: Option<Handle>,
-        #[serde(rename = "internalId", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "internalId", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub internal_id: Option<InternalId>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub value: Option<MappingRemoteValue>,
+    }
+
+    impl serde::Serialize for ObjectRemoteValue {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            ObjectRemoteValue::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for ObjectRemoteValue {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            ObjectRemoteValue::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.ObjectRemoteValue#Type`
@@ -6422,10 +8558,23 @@ pub mod script {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.PaintWorkletRealmInfo`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct PaintWorkletRealmInfo {
         pub realm: Realm,
         pub origin: String,
         pub r#type: PaintWorkletRealmInfoType,
+    }
+
+    impl serde::Serialize for PaintWorkletRealmInfo {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            PaintWorkletRealmInfo::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for PaintWorkletRealmInfo {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            PaintWorkletRealmInfo::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.PaintWorkletRealmInfo#Type`
@@ -6490,12 +8639,25 @@ pub mod script {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.PromiseRemoteValue`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct PromiseRemoteValue {
         pub r#type: PromiseRemoteValueType,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub handle: Option<Handle>,
-        #[serde(rename = "internalId", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "internalId", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub internal_id: Option<InternalId>,
+    }
+
+    impl serde::Serialize for PromiseRemoteValue {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            PromiseRemoteValue::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for PromiseRemoteValue {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            PromiseRemoteValue::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.PromiseRemoteValue#Type`
@@ -6516,12 +8678,25 @@ pub mod script {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.ProxyRemoteValue`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct ProxyRemoteValue {
         pub r#type: ProxyRemoteValueType,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub handle: Option<Handle>,
-        #[serde(rename = "internalId", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "internalId", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub internal_id: Option<InternalId>,
+    }
+
+    impl serde::Serialize for ProxyRemoteValue {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            ProxyRemoteValue::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for ProxyRemoteValue {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            ProxyRemoteValue::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.ProxyRemoteValue#Type`
@@ -6547,8 +8722,21 @@ pub mod script {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.RealmDestroyedParameters`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct RealmDestroyedParameters {
         pub realm: Realm,
+    }
+
+    impl serde::Serialize for RealmDestroyedParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            RealmDestroyedParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for RealmDestroyedParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            RealmDestroyedParameters::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.RealmInfo`
@@ -6598,8 +8786,21 @@ pub mod script {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.RealmTarget`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct RealmTarget {
         pub realm: Realm,
+    }
+
+    impl serde::Serialize for RealmTarget {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            RealmTarget::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for RealmTarget {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            RealmTarget::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.RealmType`
@@ -6641,9 +8842,22 @@ pub mod script {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.RegExpLocalValue`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct RegExpLocalValue {
         pub r#type: RegExpLocalValueType,
         pub value: RegExpValue,
+    }
+
+    impl serde::Serialize for RegExpLocalValue {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            RegExpLocalValue::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for RegExpLocalValue {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            RegExpLocalValue::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.RegExpLocalValue#Type`
@@ -6664,13 +8878,26 @@ pub mod script {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.RegExpRemoteValue`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct RegExpRemoteValue {
         pub r#type: RegExpRemoteValueType,
         pub value: RegExpValue,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub handle: Option<Handle>,
-        #[serde(rename = "internalId", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "internalId", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub internal_id: Option<InternalId>,
+    }
+
+    impl serde::Serialize for RegExpRemoteValue {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            RegExpRemoteValue::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for RegExpRemoteValue {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            RegExpRemoteValue::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.RegExpRemoteValue#Type`
@@ -6691,20 +8918,46 @@ pub mod script {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.RegExpValue`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct RegExpValue {
         pub pattern: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub flags: Option<String>,
+    }
+
+    impl serde::Serialize for RegExpValue {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            RegExpValue::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for RegExpValue {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            RegExpValue::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.RemoteObjectReference`
     #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct RemoteObjectReference {
         pub handle: Handle,
-        #[serde(rename = "sharedId", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "sharedId", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub shared_id: Option<SharedId>,
         #[serde(flatten)]
         pub extensible: serde_json::Map<String, serde_json::Value>,
+    }
+
+    impl serde::Serialize for RemoteObjectReference {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            RemoteObjectReference::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for RemoteObjectReference {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            RemoteObjectReference::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.RemoteReference`
@@ -6822,8 +9075,21 @@ pub mod script {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.RemovePreloadScriptParameters`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct RemovePreloadScriptParameters {
         pub script: PreloadScript,
+    }
+
+    impl serde::Serialize for RemovePreloadScriptParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            RemovePreloadScriptParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for RemovePreloadScriptParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            RemovePreloadScriptParameters::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.RemovePreloadScriptResult`
@@ -6850,13 +9116,26 @@ pub mod script {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.SerializationOptions`
     #[derive(Clone, Debug, Default, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct SerializationOptions {
         #[serde(rename = "maxDomDepth", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub max_dom_depth: Option<crate::Nullable<crate::JsUint>>,
         #[serde(rename = "maxObjectDepth", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub max_object_depth: Option<crate::Nullable<crate::JsUint>>,
-        #[serde(rename = "includeShadowTree", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "includeShadowTree", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub include_shadow_tree: Option<SerializationOptionsIncludeShadowTree>,
+    }
+
+    impl serde::Serialize for SerializationOptions {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            SerializationOptions::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for SerializationOptions {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            SerializationOptions::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.SerializationOptions#IncludeShadowTree`
@@ -6883,10 +9162,23 @@ pub mod script {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.ServiceWorkerRealmInfo`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct ServiceWorkerRealmInfo {
         pub realm: Realm,
         pub origin: String,
         pub r#type: ServiceWorkerRealmInfoType,
+    }
+
+    impl serde::Serialize for ServiceWorkerRealmInfo {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            ServiceWorkerRealmInfo::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for ServiceWorkerRealmInfo {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            ServiceWorkerRealmInfo::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.ServiceWorkerRealmInfo#Type`
@@ -6907,9 +9199,22 @@ pub mod script {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.SetLocalValue`
     #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct SetLocalValue {
         pub r#type: SetLocalValueType,
         pub value: ListLocalValue,
+    }
+
+    impl serde::Serialize for SetLocalValue {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            SetLocalValue::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for SetLocalValue {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            SetLocalValue::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.SetLocalValue#Type`
@@ -6930,14 +9235,27 @@ pub mod script {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.SetRemoteValue`
     #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct SetRemoteValue {
         pub r#type: SetRemoteValueType,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub handle: Option<Handle>,
-        #[serde(rename = "internalId", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "internalId", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub internal_id: Option<InternalId>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub value: Option<ListRemoteValue>,
+    }
+
+    impl serde::Serialize for SetRemoteValue {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            SetRemoteValue::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for SetRemoteValue {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            SetRemoteValue::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.SetRemoteValue#Type`
@@ -6963,21 +9281,47 @@ pub mod script {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.SharedReference`
     #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct SharedReference {
         #[serde(rename = "sharedId")]
         pub shared_id: SharedId,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub handle: Option<Handle>,
         #[serde(flatten)]
         pub extensible: serde_json::Map<String, serde_json::Value>,
     }
 
+    impl serde::Serialize for SharedReference {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            SharedReference::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for SharedReference {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            SharedReference::deserialize(crate::MapOnly(deserializer))
+        }
+    }
+
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.SharedWorkerRealmInfo`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct SharedWorkerRealmInfo {
         pub realm: Realm,
         pub origin: String,
         pub r#type: SharedWorkerRealmInfoType,
+    }
+
+    impl serde::Serialize for SharedWorkerRealmInfo {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            SharedWorkerRealmInfo::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for SharedWorkerRealmInfo {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            SharedWorkerRealmInfo::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.SharedWorkerRealmInfo#Type`
@@ -6998,12 +9342,25 @@ pub mod script {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.Source`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct Source {
         pub realm: Realm,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub context: Option<crate::browsing_context::BrowsingContext>,
-        #[serde(rename = "userContext", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "userContext", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub user_context: Option<crate::browser::UserContext>,
+    }
+
+    impl serde::Serialize for Source {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            Source::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for Source {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            Source::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.SpecialNumber`
@@ -7033,6 +9390,7 @@ pub mod script {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.StackFrame`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct StackFrame {
         #[serde(rename = "columnNumber")]
         pub column_number: crate::JsUint,
@@ -7043,18 +9401,56 @@ pub mod script {
         pub url: String,
     }
 
+    impl serde::Serialize for StackFrame {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            StackFrame::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for StackFrame {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            StackFrame::deserialize(crate::MapOnly(deserializer))
+        }
+    }
+
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.StackTrace`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct StackTrace {
         #[serde(rename = "callFrames")]
         pub call_frames: Vec<StackFrame>,
     }
 
+    impl serde::Serialize for StackTrace {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            StackTrace::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for StackTrace {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            StackTrace::deserialize(crate::MapOnly(deserializer))
+        }
+    }
+
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.StringValue`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct StringValue {
         pub r#type: StringValueType,
         pub value: String,
+    }
+
+    impl serde::Serialize for StringValue {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            StringValue::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for StringValue {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            StringValue::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.StringValue#Type`
@@ -7075,12 +9471,25 @@ pub mod script {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.SymbolRemoteValue`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct SymbolRemoteValue {
         pub r#type: SymbolRemoteValueType,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub handle: Option<Handle>,
-        #[serde(rename = "internalId", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "internalId", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub internal_id: Option<InternalId>,
+    }
+
+    impl serde::Serialize for SymbolRemoteValue {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            SymbolRemoteValue::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for SymbolRemoteValue {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            SymbolRemoteValue::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.SymbolRemoteValue#Type`
@@ -7118,22 +9527,37 @@ pub mod script {
     impl<'de> serde::Deserialize<'de> for Target {
         fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
             let value = <serde_json::Value as serde::Deserialize>::deserialize(deserializer)?;
-            match (value.get("context").is_some(), value.get("realm").is_some()) {
-                (true, false) => serde_json::from_value(value).map(Self::ContextTarget).map_err(serde::de::Error::custom),
-                (false, true) => serde_json::from_value(value).map(Self::RealmTarget).map_err(serde::de::Error::custom),
-                _ => Err(serde::de::Error::custom(format!("Target needs exactly one of context, realm: {value}"))),
+            if value.get("context").is_some() {
+                return serde_json::from_value(value).map(Self::ContextTarget).map_err(serde::de::Error::custom);
             }
+            if value.get("realm").is_some() {
+                return serde_json::from_value(value).map(Self::RealmTarget).map_err(serde::de::Error::custom);
+            }
+            Err(serde::de::Error::custom(format!("Target needs one of context, realm: {value}")))
         }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.TypedArrayRemoteValue`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct TypedArrayRemoteValue {
         pub r#type: TypedArrayRemoteValueType,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub handle: Option<Handle>,
-        #[serde(rename = "internalId", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "internalId", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub internal_id: Option<InternalId>,
+    }
+
+    impl serde::Serialize for TypedArrayRemoteValue {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            TypedArrayRemoteValue::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for TypedArrayRemoteValue {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            TypedArrayRemoteValue::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.TypedArrayRemoteValue#Type`
@@ -7154,8 +9578,21 @@ pub mod script {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.UndefinedValue`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct UndefinedValue {
         pub r#type: UndefinedValueType,
+    }
+
+    impl serde::Serialize for UndefinedValue {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            UndefinedValue::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for UndefinedValue {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            UndefinedValue::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.UndefinedValue#Type`
@@ -7176,12 +9613,25 @@ pub mod script {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.WeakMapRemoteValue`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct WeakMapRemoteValue {
         pub r#type: WeakMapRemoteValueType,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub handle: Option<Handle>,
-        #[serde(rename = "internalId", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "internalId", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub internal_id: Option<InternalId>,
+    }
+
+    impl serde::Serialize for WeakMapRemoteValue {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            WeakMapRemoteValue::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for WeakMapRemoteValue {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            WeakMapRemoteValue::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.WeakMapRemoteValue#Type`
@@ -7202,12 +9652,25 @@ pub mod script {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.WeakSetRemoteValue`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct WeakSetRemoteValue {
         pub r#type: WeakSetRemoteValueType,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub handle: Option<Handle>,
-        #[serde(rename = "internalId", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "internalId", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub internal_id: Option<InternalId>,
+    }
+
+    impl serde::Serialize for WeakSetRemoteValue {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            WeakSetRemoteValue::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for WeakSetRemoteValue {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            WeakSetRemoteValue::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.WeakSetRemoteValue#Type`
@@ -7228,19 +9691,45 @@ pub mod script {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.WindowProxyProperties`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct WindowProxyProperties {
         pub context: crate::browsing_context::BrowsingContext,
     }
 
+    impl serde::Serialize for WindowProxyProperties {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            WindowProxyProperties::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for WindowProxyProperties {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            WindowProxyProperties::deserialize(crate::MapOnly(deserializer))
+        }
+    }
+
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.WindowProxyRemoteValue`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct WindowProxyRemoteValue {
         pub r#type: WindowProxyRemoteValueType,
         pub value: WindowProxyProperties,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub handle: Option<Handle>,
-        #[serde(rename = "internalId", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "internalId", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub internal_id: Option<InternalId>,
+    }
+
+    impl serde::Serialize for WindowProxyRemoteValue {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            WindowProxyRemoteValue::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for WindowProxyRemoteValue {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            WindowProxyRemoteValue::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.WindowProxyRemoteValue#Type`
@@ -7261,15 +9750,28 @@ pub mod script {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.WindowRealmInfo`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct WindowRealmInfo {
         pub realm: Realm,
         pub origin: String,
         pub r#type: WindowRealmInfoType,
         pub context: crate::browsing_context::BrowsingContext,
-        #[serde(rename = "userContext", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "userContext", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub user_context: Option<crate::browser::UserContext>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub sandbox: Option<String>,
+    }
+
+    impl serde::Serialize for WindowRealmInfo {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            WindowRealmInfo::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for WindowRealmInfo {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            WindowRealmInfo::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.WindowRealmInfo#Type`
@@ -7290,10 +9792,23 @@ pub mod script {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.WorkerRealmInfo`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct WorkerRealmInfo {
         pub realm: Realm,
         pub origin: String,
         pub r#type: WorkerRealmInfoType,
+    }
+
+    impl serde::Serialize for WorkerRealmInfo {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            WorkerRealmInfo::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for WorkerRealmInfo {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            WorkerRealmInfo::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.WorkerRealmInfo#Type`
@@ -7314,10 +9829,23 @@ pub mod script {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.WorkletRealmInfo`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct WorkletRealmInfo {
         pub realm: Realm,
         pub origin: String,
         pub r#type: WorkletRealmInfoType,
+    }
+
+    impl serde::Serialize for WorkletRealmInfo {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            WorkletRealmInfo::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for WorkletRealmInfo {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            WorkletRealmInfo::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-script> — `script.WorkletRealmInfo#Type`
@@ -7458,11 +9986,24 @@ pub mod script {
 pub mod session {
     /// <https://w3c.github.io/webdriver-bidi/#module-session> — `session.AutodetectProxyConfiguration`
     #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct AutodetectProxyConfiguration {
         #[serde(rename = "proxyType")]
         pub proxy_type: AutodetectProxyConfigurationProxyType,
         #[serde(flatten)]
         pub extensible: serde_json::Map<String, serde_json::Value>,
+    }
+
+    impl serde::Serialize for AutodetectProxyConfiguration {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            AutodetectProxyConfiguration::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for AutodetectProxyConfiguration {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            AutodetectProxyConfiguration::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-session> — `session.AutodetectProxyConfiguration#ProxyType`
@@ -7483,34 +10024,61 @@ pub mod session {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-session> — `session.CapabilitiesRequest`
     #[derive(Clone, Debug, Default, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct CapabilitiesRequest {
-        #[serde(rename = "alwaysMatch", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "alwaysMatch", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub always_match: Option<CapabilityRequest>,
-        #[serde(rename = "firstMatch", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "firstMatch", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub first_match: Option<Vec<CapabilityRequest>>,
+    }
+
+    impl serde::Serialize for CapabilitiesRequest {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            CapabilitiesRequest::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for CapabilitiesRequest {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            CapabilitiesRequest::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-session> — `session.CapabilityRequest`
     #[derive(Clone, Debug, Default, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct CapabilityRequest {
-        #[serde(rename = "acceptInsecureCerts", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "acceptInsecureCerts", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub accept_insecure_certs: Option<bool>,
-        #[serde(rename = "browserName", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "browserName", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub browser_name: Option<String>,
-        #[serde(rename = "browserVersion", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "browserVersion", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub browser_version: Option<String>,
-        #[serde(rename = "platformName", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "platformName", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub platform_name: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub proxy: Option<ProxyConfiguration>,
-        #[serde(rename = "unhandledPromptBehavior", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "unhandledPromptBehavior", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub unhandled_prompt_behavior: Option<UserPromptHandler>,
         #[serde(flatten)]
         pub extensible: serde_json::Map<String, serde_json::Value>,
     }
 
+    impl serde::Serialize for CapabilityRequest {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            CapabilityRequest::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for CapabilityRequest {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            CapabilityRequest::deserialize(crate::MapOnly(deserializer))
+        }
+    }
+
     /// <https://w3c.github.io/webdriver-bidi/#module-session> — `session.CapabilityResponse`
     #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct CapabilityResponse {
         #[serde(rename = "acceptInsecureCerts")]
         pub accept_insecure_certs: bool,
@@ -7524,23 +10092,48 @@ pub mod session {
         pub set_window_rect: bool,
         #[serde(rename = "userAgent")]
         pub user_agent: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub proxy: Option<ProxyConfiguration>,
-        #[serde(rename = "unhandledPromptBehavior", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "unhandledPromptBehavior", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub unhandled_prompt_behavior: Option<UserPromptHandler>,
-        #[serde(rename = "webSocketUrl", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "webSocketUrl", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub web_socket_url: Option<String>,
         #[serde(flatten)]
         pub extensible: serde_json::Map<String, serde_json::Value>,
     }
 
+    impl serde::Serialize for CapabilityResponse {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            CapabilityResponse::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for CapabilityResponse {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            CapabilityResponse::deserialize(crate::MapOnly(deserializer))
+        }
+    }
+
     /// <https://w3c.github.io/webdriver-bidi/#module-session> — `session.DirectProxyConfiguration`
     #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct DirectProxyConfiguration {
         #[serde(rename = "proxyType")]
         pub proxy_type: DirectProxyConfigurationProxyType,
         #[serde(flatten)]
         pub extensible: serde_json::Map<String, serde_json::Value>,
+    }
+
+    impl serde::Serialize for DirectProxyConfiguration {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            DirectProxyConfiguration::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for DirectProxyConfiguration {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            DirectProxyConfiguration::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-session> — `session.DirectProxyConfiguration#ProxyType`
@@ -7564,21 +10157,34 @@ pub mod session {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-session> — `session.ManualProxyConfiguration`
     #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct ManualProxyConfiguration {
         #[serde(rename = "proxyType")]
         pub proxy_type: ManualProxyConfigurationProxyType,
-        #[serde(rename = "httpProxy", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "httpProxy", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub http_proxy: Option<String>,
-        #[serde(rename = "sslProxy", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "sslProxy", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub ssl_proxy: Option<String>,
-        #[serde(rename = "socksProxy", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "socksProxy", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub socks_proxy: Option<String>,
-        #[serde(rename = "socksVersion", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "socksVersion", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub socks_version: Option<ManualProxyConfigurationSocksVersion>,
-        #[serde(rename = "noProxy", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "noProxy", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub no_proxy: Option<Vec<String>>,
         #[serde(flatten)]
         pub extensible: serde_json::Map<String, serde_json::Value>,
+    }
+
+    impl serde::Serialize for ManualProxyConfiguration {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            ManualProxyConfiguration::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for ManualProxyConfiguration {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            ManualProxyConfiguration::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-session> — `session.ManualProxyConfiguration#ProxyType`
@@ -7633,27 +10239,54 @@ pub mod session {
 
     impl<'de> serde::Deserialize<'de> for ManualProxyConfigurationSocksVersion {
         fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
-            let value = <u64 as serde::Deserialize>::deserialize(deserializer)?;
-            Self::new(value).ok_or_else(|| serde::de::Error::custom(format!("ManualProxyConfigurationSocksVersion must be in [0, 255]: {value}")))
+            let value = crate::integer(deserializer)?;
+            u64::try_from(value).ok().and_then(Self::new).ok_or_else(|| serde::de::Error::custom(format!("ManualProxyConfigurationSocksVersion must be in [0, 255]: {value}")))
         }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-session> — `session.NewParameters`
     #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct NewParameters {
         pub capabilities: CapabilitiesRequest,
     }
 
+    impl serde::Serialize for NewParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            NewParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for NewParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            NewParameters::deserialize(crate::MapOnly(deserializer))
+        }
+    }
+
     /// <https://w3c.github.io/webdriver-bidi/#module-session> — `session.NewResult`
     #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct NewResult {
         #[serde(rename = "sessionId")]
         pub session_id: String,
         pub capabilities: CapabilityResponse,
     }
 
+    impl serde::Serialize for NewResult {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            NewResult::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for NewResult {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            NewResult::deserialize(crate::MapOnly(deserializer))
+        }
+    }
+
     /// <https://w3c.github.io/webdriver-bidi/#module-session> — `session.PacProxyConfiguration`
     #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct PacProxyConfiguration {
         #[serde(rename = "proxyType")]
         pub proxy_type: PacProxyConfigurationProxyType,
@@ -7661,6 +10294,18 @@ pub mod session {
         pub proxy_autoconfig_url: String,
         #[serde(flatten)]
         pub extensible: serde_json::Map<String, serde_json::Value>,
+    }
+
+    impl serde::Serialize for PacProxyConfiguration {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            PacProxyConfiguration::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for PacProxyConfiguration {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            PacProxyConfiguration::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-session> — `session.PacProxyConfiguration#ProxyType`
@@ -7717,25 +10362,64 @@ pub mod session {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-session> — `session.StatusResult`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct StatusResult {
         pub ready: bool,
         pub message: String,
     }
 
+    impl serde::Serialize for StatusResult {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            StatusResult::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for StatusResult {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            StatusResult::deserialize(crate::MapOnly(deserializer))
+        }
+    }
+
     /// <https://w3c.github.io/webdriver-bidi/#module-session> — `session.SubscribeParameters`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct SubscribeParameters {
         pub events: crate::NonEmpty<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub contexts: Option<crate::NonEmpty<crate::browsing_context::BrowsingContext>>,
-        #[serde(rename = "userContexts", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "userContexts", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub user_contexts: Option<crate::NonEmpty<crate::browser::UserContext>>,
+    }
+
+    impl serde::Serialize for SubscribeParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            SubscribeParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for SubscribeParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            SubscribeParameters::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-session> — `session.SubscribeResult`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct SubscribeResult {
         pub subscription: Subscription,
+    }
+
+    impl serde::Serialize for SubscribeResult {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            SubscribeResult::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for SubscribeResult {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            SubscribeResult::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-session> — `session.Subscription`
@@ -7745,11 +10429,24 @@ pub mod session {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-session> — `session.SystemProxyConfiguration`
     #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct SystemProxyConfiguration {
         #[serde(rename = "proxyType")]
         pub proxy_type: SystemProxyConfigurationProxyType,
         #[serde(flatten)]
         pub extensible: serde_json::Map<String, serde_json::Value>,
+    }
+
+    impl serde::Serialize for SystemProxyConfiguration {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            SystemProxyConfiguration::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for SystemProxyConfiguration {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            SystemProxyConfiguration::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-session> — `session.SystemProxyConfiguration#ProxyType`
@@ -7770,14 +10467,40 @@ pub mod session {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-session> — `session.UnsubscribeByAttributesRequest`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct UnsubscribeByAttributesRequest {
         pub events: crate::NonEmpty<String>,
     }
 
+    impl serde::Serialize for UnsubscribeByAttributesRequest {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            UnsubscribeByAttributesRequest::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for UnsubscribeByAttributesRequest {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            UnsubscribeByAttributesRequest::deserialize(crate::MapOnly(deserializer))
+        }
+    }
+
     /// <https://w3c.github.io/webdriver-bidi/#module-session> — `session.UnsubscribeByIDRequest`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct UnsubscribeByIdRequest {
         pub subscriptions: crate::NonEmpty<Subscription>,
+    }
+
+    impl serde::Serialize for UnsubscribeByIdRequest {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            UnsubscribeByIdRequest::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for UnsubscribeByIdRequest {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            UnsubscribeByIdRequest::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-session> — `session.UnsubscribeParameters`
@@ -7799,11 +10522,13 @@ pub mod session {
     impl<'de> serde::Deserialize<'de> for UnsubscribeParameters {
         fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
             let value = <serde_json::Value as serde::Deserialize>::deserialize(deserializer)?;
-            match (value.get("events").is_some(), value.get("subscriptions").is_some()) {
-                (true, false) => serde_json::from_value(value).map(Self::UnsubscribeByAttributesRequest).map_err(serde::de::Error::custom),
-                (false, true) => serde_json::from_value(value).map(Self::UnsubscribeByIdRequest).map_err(serde::de::Error::custom),
-                _ => Err(serde::de::Error::custom(format!("UnsubscribeParameters needs exactly one of events, subscriptions: {value}"))),
+            if value.get("events").is_some() {
+                return serde_json::from_value(value).map(Self::UnsubscribeByAttributesRequest).map_err(serde::de::Error::custom);
             }
+            if value.get("subscriptions").is_some() {
+                return serde_json::from_value(value).map(Self::UnsubscribeByIdRequest).map_err(serde::de::Error::custom);
+            }
+            Err(serde::de::Error::custom(format!("UnsubscribeParameters needs one of events, subscriptions: {value}")))
         }
     }
 
@@ -7812,19 +10537,32 @@ pub mod session {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-session> — `session.UserPromptHandler`
     #[derive(Clone, Debug, Default, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct UserPromptHandler {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub alert: Option<UserPromptHandlerType>,
-        #[serde(rename = "beforeUnload", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "beforeUnload", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub before_unload: Option<UserPromptHandlerType>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub confirm: Option<UserPromptHandlerType>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub default: Option<UserPromptHandlerType>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub file: Option<UserPromptHandlerType>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub prompt: Option<UserPromptHandlerType>,
+    }
+
+    impl serde::Serialize for UserPromptHandler {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            UserPromptHandler::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for UserPromptHandler {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            UserPromptHandler::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-session> — `session.UserPromptHandlerType`
@@ -7931,9 +10669,22 @@ pub mod session {
 pub mod storage {
     /// <https://w3c.github.io/webdriver-bidi/#module-storage> — `storage.BrowsingContextPartitionDescriptor`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct BrowsingContextPartitionDescriptor {
         pub r#type: BrowsingContextPartitionDescriptorType,
         pub context: crate::browsing_context::BrowsingContext,
+    }
+
+    impl serde::Serialize for BrowsingContextPartitionDescriptor {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            BrowsingContextPartitionDescriptor::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for BrowsingContextPartitionDescriptor {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            BrowsingContextPartitionDescriptor::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-storage> — `storage.BrowsingContextPartitionDescriptor#Type`
@@ -7954,80 +10705,158 @@ pub mod storage {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-storage> — `storage.CookieFilter`
     #[derive(Clone, Debug, Default, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct CookieFilter {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub name: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub value: Option<crate::network::BytesValue>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub domain: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub path: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub size: Option<crate::JsUint>,
-        #[serde(rename = "httpOnly", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "httpOnly", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub http_only: Option<bool>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub secure: Option<bool>,
-        #[serde(rename = "sameSite", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "sameSite", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub same_site: Option<crate::network::SameSite>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub expiry: Option<crate::JsUint>,
         #[serde(flatten)]
         pub extensible: serde_json::Map<String, serde_json::Value>,
     }
 
+    impl serde::Serialize for CookieFilter {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            CookieFilter::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for CookieFilter {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            CookieFilter::deserialize(crate::MapOnly(deserializer))
+        }
+    }
+
     /// <https://w3c.github.io/webdriver-bidi/#module-storage> — `storage.DeleteCookiesParameters`
     #[derive(Clone, Debug, Default, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct DeleteCookiesParameters {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub filter: Option<CookieFilter>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub partition: Option<PartitionDescriptor>,
+    }
+
+    impl serde::Serialize for DeleteCookiesParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            DeleteCookiesParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for DeleteCookiesParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            DeleteCookiesParameters::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-storage> — `storage.DeleteCookiesResult`
     #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct DeleteCookiesResult {
         #[serde(rename = "partitionKey")]
         pub partition_key: PartitionKey,
     }
 
+    impl serde::Serialize for DeleteCookiesResult {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            DeleteCookiesResult::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for DeleteCookiesResult {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            DeleteCookiesResult::deserialize(crate::MapOnly(deserializer))
+        }
+    }
+
     /// <https://w3c.github.io/webdriver-bidi/#module-storage> — `storage.GetCookiesParameters`
     #[derive(Clone, Debug, Default, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct GetCookiesParameters {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub filter: Option<CookieFilter>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub partition: Option<PartitionDescriptor>,
+    }
+
+    impl serde::Serialize for GetCookiesParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            GetCookiesParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for GetCookiesParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            GetCookiesParameters::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-storage> — `storage.GetCookiesResult`
     #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct GetCookiesResult {
         pub cookies: Vec<crate::network::Cookie>,
         #[serde(rename = "partitionKey")]
         pub partition_key: PartitionKey,
     }
 
+    impl serde::Serialize for GetCookiesResult {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            GetCookiesResult::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for GetCookiesResult {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            GetCookiesResult::deserialize(crate::MapOnly(deserializer))
+        }
+    }
+
     /// <https://w3c.github.io/webdriver-bidi/#module-storage> — `storage.PartialCookie`
     #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct PartialCookie {
         pub name: String,
         pub value: crate::network::BytesValue,
         pub domain: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub path: Option<String>,
-        #[serde(rename = "httpOnly", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "httpOnly", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub http_only: Option<bool>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub secure: Option<bool>,
-        #[serde(rename = "sameSite", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "sameSite", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub same_site: Option<crate::network::SameSite>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub expiry: Option<crate::JsUint>,
         #[serde(flatten)]
         pub extensible: serde_json::Map<String, serde_json::Value>,
+    }
+
+    impl serde::Serialize for PartialCookie {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            PartialCookie::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for PartialCookie {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            PartialCookie::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-storage> — `storage.PartitionDescriptor`
@@ -8059,40 +10888,92 @@ pub mod storage {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-storage> — `storage.PartitionKey`
     #[derive(Clone, Debug, Default, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct PartitionKey {
-        #[serde(rename = "userContext", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "userContext", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub user_context: Option<String>,
-        #[serde(rename = "sourceOrigin", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "sourceOrigin", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub source_origin: Option<String>,
         #[serde(flatten)]
         pub extensible: serde_json::Map<String, serde_json::Value>,
     }
 
+    impl serde::Serialize for PartitionKey {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            PartitionKey::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for PartitionKey {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            PartitionKey::deserialize(crate::MapOnly(deserializer))
+        }
+    }
+
     /// <https://w3c.github.io/webdriver-bidi/#module-storage> — `storage.SetCookieParameters`
     #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct SetCookieParameters {
         pub cookie: PartialCookie,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub partition: Option<PartitionDescriptor>,
+    }
+
+    impl serde::Serialize for SetCookieParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            SetCookieParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for SetCookieParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            SetCookieParameters::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-storage> — `storage.SetCookieResult`
     #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct SetCookieResult {
         #[serde(rename = "partitionKey")]
         pub partition_key: PartitionKey,
     }
 
+    impl serde::Serialize for SetCookieResult {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            SetCookieResult::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for SetCookieResult {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            SetCookieResult::deserialize(crate::MapOnly(deserializer))
+        }
+    }
+
     /// <https://w3c.github.io/webdriver-bidi/#module-storage> — `storage.StorageKeyPartitionDescriptor`
     #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct StorageKeyPartitionDescriptor {
         pub r#type: StorageKeyPartitionDescriptorType,
-        #[serde(rename = "userContext", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "userContext", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub user_context: Option<String>,
-        #[serde(rename = "sourceOrigin", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "sourceOrigin", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub source_origin: Option<String>,
         #[serde(flatten)]
         pub extensible: serde_json::Map<String, serde_json::Value>,
+    }
+
+    impl serde::Serialize for StorageKeyPartitionDescriptor {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            StorageKeyPartitionDescriptor::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for StorageKeyPartitionDescriptor {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            StorageKeyPartitionDescriptor::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-storage> — `storage.StorageKeyPartitionDescriptor#Type`
@@ -8167,13 +11048,26 @@ pub mod storage {
 pub mod tinybrowser_extension_test {
     /// <https://github.com/tinybrowser-dev/tinybrowser/blob/main/packages/sdk/vendor/webdriver-bidi/tinybrowser.cddl> — `tinybrowser.extensionTest.ConfigureParameters`
     #[derive(Clone, Debug, Default, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct ConfigureParameters {
-        #[serde(rename = "customArg", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "customArg", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub custom_arg: Option<String>,
-        #[serde(rename = "testServerPort", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "testServerPort", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub test_server_port: Option<crate::JsUint>,
-        #[serde(rename = "testDataDirectory", default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "testDataDirectory", default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub test_data_directory: Option<String>,
+    }
+
+    impl serde::Serialize for ConfigureParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            ConfigureParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for ConfigureParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            ConfigureParameters::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://github.com/tinybrowser-dev/tinybrowser/blob/main/packages/sdk/vendor/webdriver-bidi/tinybrowser.cddl> — `tinybrowser.extensionTest.ConfigureResult`
@@ -8181,6 +11075,7 @@ pub mod tinybrowser_extension_test {
 
     /// <https://github.com/tinybrowser-dev/tinybrowser/blob/main/packages/sdk/vendor/webdriver-bidi/tinybrowser.cddl> — `tinybrowser.extensionTest.FinishedParameters`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct FinishedParameters {
         #[serde(rename = "testName")]
         pub test_name: String,
@@ -8189,30 +11084,82 @@ pub mod tinybrowser_extension_test {
         pub remaining_tests: crate::JsUint,
         #[serde(rename = "assertionDescription")]
         pub assertion_description: String,
+        #[serde(deserialize_with = "crate::required")]
         pub message: crate::Nullable<String>,
+    }
+
+    impl serde::Serialize for FinishedParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            FinishedParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for FinishedParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            FinishedParameters::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://github.com/tinybrowser-dev/tinybrowser/blob/main/packages/sdk/vendor/webdriver-bidi/tinybrowser.cddl> — `tinybrowser.extensionTest.LogParameters`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct LogParameters {
         pub message: String,
     }
 
+    impl serde::Serialize for LogParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            LogParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for LogParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            LogParameters::deserialize(crate::MapOnly(deserializer))
+        }
+    }
+
     /// <https://github.com/tinybrowser-dev/tinybrowser/blob/main/packages/sdk/vendor/webdriver-bidi/tinybrowser.cddl> — `tinybrowser.extensionTest.MessageParameters`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct MessageParameters {
         pub id: crate::JsUint,
         pub message: String,
     }
 
+    impl serde::Serialize for MessageParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            MessageParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for MessageParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            MessageParameters::deserialize(crate::MapOnly(deserializer))
+        }
+    }
+
     /// <https://github.com/tinybrowser-dev/tinybrowser/blob/main/packages/sdk/vendor/webdriver-bidi/tinybrowser.cddl> — `tinybrowser.extensionTest.ReplyMessageParameters`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct ReplyMessageParameters {
         pub id: crate::JsUint,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub response: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub error: Option<String>,
+    }
+
+    impl serde::Serialize for ReplyMessageParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            ReplyMessageParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for ReplyMessageParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            ReplyMessageParameters::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://github.com/tinybrowser-dev/tinybrowser/blob/main/packages/sdk/vendor/webdriver-bidi/tinybrowser.cddl> — `tinybrowser.extensionTest.ReplyMessageResult`
@@ -8220,19 +11167,47 @@ pub mod tinybrowser_extension_test {
 
     /// <https://github.com/tinybrowser-dev/tinybrowser/blob/main/packages/sdk/vendor/webdriver-bidi/tinybrowser.cddl> — `tinybrowser.extensionTest.ResultParameters`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct ResultParameters {
         pub passed: bool,
+        #[serde(deserialize_with = "crate::required")]
         pub message: crate::Nullable<String>,
+    }
+
+    impl serde::Serialize for ResultParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            ResultParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for ResultParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            ResultParameters::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://github.com/tinybrowser-dev/tinybrowser/blob/main/packages/sdk/vendor/webdriver-bidi/tinybrowser.cddl> — `tinybrowser.extensionTest.ScriptResultParameters`
     #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct ScriptResultParameters {
         pub result: serde_json::Value,
     }
 
+    impl serde::Serialize for ScriptResultParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            ScriptResultParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for ScriptResultParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            ScriptResultParameters::deserialize(crate::MapOnly(deserializer))
+        }
+    }
+
     /// <https://github.com/tinybrowser-dev/tinybrowser/blob/main/packages/sdk/vendor/webdriver-bidi/tinybrowser.cddl> — `tinybrowser.extensionTest.SendMessageParameters`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct SendMessageParameters {
         pub extension: String,
         pub message: String,
@@ -8240,14 +11215,39 @@ pub mod tinybrowser_extension_test {
         pub last_message: bool,
     }
 
+    impl serde::Serialize for SendMessageParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            SendMessageParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for SendMessageParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            SendMessageParameters::deserialize(crate::MapOnly(deserializer))
+        }
+    }
+
     /// <https://github.com/tinybrowser-dev/tinybrowser/blob/main/packages/sdk/vendor/webdriver-bidi/tinybrowser.cddl> — `tinybrowser.extensionTest.SendMessageResult`
     pub type SendMessageResult = crate::EmptyResult;
 
     /// <https://github.com/tinybrowser-dev/tinybrowser/blob/main/packages/sdk/vendor/webdriver-bidi/tinybrowser.cddl> — `tinybrowser.extensionTest.StartedParameters`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct StartedParameters {
         #[serde(rename = "testName")]
         pub test_name: String,
+    }
+
+    impl serde::Serialize for StartedParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            StartedParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for StartedParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            StartedParameters::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://github.com/tinybrowser-dev/tinybrowser/blob/main/packages/sdk/vendor/webdriver-bidi/tinybrowser.cddl> — `tinybrowser:extensionTest.configure`
@@ -8360,33 +11360,75 @@ pub mod tinybrowser_extension_test {
 pub mod tinybrowser_web_extension {
     /// <https://github.com/tinybrowser-dev/tinybrowser/blob/main/packages/sdk/vendor/webdriver-bidi/tinybrowser.cddl> — `tinybrowser.webExtension.ActionStateParameters`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct ActionStateParameters {
         pub extension: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
         pub tab: Option<crate::JsUint>,
+    }
+
+    impl serde::Serialize for ActionStateParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            ActionStateParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for ActionStateParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            ActionStateParameters::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://github.com/tinybrowser-dev/tinybrowser/blob/main/packages/sdk/vendor/webdriver-bidi/tinybrowser.cddl> — `tinybrowser.webExtension.ActionStateResult`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct ActionStateResult {
         pub extension: String,
+        #[serde(deserialize_with = "crate::required")]
         pub tab: crate::Nullable<crate::JsUint>,
         #[serde(rename = "badgeText")]
         pub badge_text: String,
-        #[serde(rename = "badgeBackgroundColor")]
+        #[serde(rename = "badgeBackgroundColor", deserialize_with = "crate::required")]
         pub badge_background_color: crate::Nullable<(crate::JsUint, crate::JsUint, crate::JsUint, crate::JsUint)>,
-        #[serde(rename = "badgeTextColor")]
+        #[serde(rename = "badgeTextColor", deserialize_with = "crate::required")]
         pub badge_text_color: crate::Nullable<(crate::JsUint, crate::JsUint, crate::JsUint, crate::JsUint)>,
+        #[serde(deserialize_with = "crate::required")]
         pub title: crate::Nullable<String>,
+        #[serde(deserialize_with = "crate::required")]
         pub popup: crate::Nullable<String>,
         pub enabled: bool,
     }
 
+    impl serde::Serialize for ActionStateResult {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            ActionStateResult::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for ActionStateResult {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            ActionStateResult::deserialize(crate::MapOnly(deserializer))
+        }
+    }
+
     /// <https://github.com/tinybrowser-dev/tinybrowser/blob/main/packages/sdk/vendor/webdriver-bidi/tinybrowser.cddl> — `tinybrowser.webExtension.ExtensionArchivePath`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct ExtensionArchivePath {
         pub r#type: ExtensionArchivePathType,
         pub path: String,
+    }
+
+    impl serde::Serialize for ExtensionArchivePath {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            ExtensionArchivePath::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for ExtensionArchivePath {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            ExtensionArchivePath::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://github.com/tinybrowser-dev/tinybrowser/blob/main/packages/sdk/vendor/webdriver-bidi/tinybrowser.cddl> — `tinybrowser.webExtension.ExtensionArchivePath#Type`
@@ -8407,9 +11449,22 @@ pub mod tinybrowser_web_extension {
 
     /// <https://github.com/tinybrowser-dev/tinybrowser/blob/main/packages/sdk/vendor/webdriver-bidi/tinybrowser.cddl> — `tinybrowser.webExtension.ExtensionBase64`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct ExtensionBase64 {
         pub r#type: ExtensionBase64Type,
         pub value: String,
+    }
+
+    impl serde::Serialize for ExtensionBase64 {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            ExtensionBase64::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for ExtensionBase64 {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            ExtensionBase64::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://github.com/tinybrowser-dev/tinybrowser/blob/main/packages/sdk/vendor/webdriver-bidi/tinybrowser.cddl> — `tinybrowser.webExtension.ExtensionBase64#Type`
@@ -8463,12 +11518,25 @@ pub mod tinybrowser_web_extension {
 
     /// <https://github.com/tinybrowser-dev/tinybrowser/blob/main/packages/sdk/vendor/webdriver-bidi/tinybrowser.cddl> — `tinybrowser.webExtension.ExtensionInfo`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct ExtensionInfo {
         pub id: String,
         pub name: String,
         pub version: String,
         pub lifetime: ExtensionInfoLifetime,
         pub source: ExtensionInfoSource,
+    }
+
+    impl serde::Serialize for ExtensionInfo {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            ExtensionInfo::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for ExtensionInfo {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            ExtensionInfo::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://github.com/tinybrowser-dev/tinybrowser/blob/main/packages/sdk/vendor/webdriver-bidi/tinybrowser.cddl> — `tinybrowser.webExtension.ExtensionInfo#Lifetime`
@@ -8514,9 +11582,22 @@ pub mod tinybrowser_web_extension {
 
     /// <https://github.com/tinybrowser-dev/tinybrowser/blob/main/packages/sdk/vendor/webdriver-bidi/tinybrowser.cddl> — `tinybrowser.webExtension.ExtensionPath`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct ExtensionPath {
         pub r#type: ExtensionPathType,
         pub path: String,
+    }
+
+    impl serde::Serialize for ExtensionPath {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            ExtensionPath::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for ExtensionPath {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            ExtensionPath::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://github.com/tinybrowser-dev/tinybrowser/blob/main/packages/sdk/vendor/webdriver-bidi/tinybrowser.cddl> — `tinybrowser.webExtension.ExtensionPath#Type`
@@ -8537,9 +11618,22 @@ pub mod tinybrowser_web_extension {
 
     /// <https://github.com/tinybrowser-dev/tinybrowser/blob/main/packages/sdk/vendor/webdriver-bidi/tinybrowser.cddl> — `tinybrowser.webExtension.ExtensionWebStore`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct ExtensionWebStore {
         pub r#type: ExtensionWebStoreType,
         pub id: String,
+    }
+
+    impl serde::Serialize for ExtensionWebStore {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            ExtensionWebStore::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for ExtensionWebStore {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            ExtensionWebStore::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://github.com/tinybrowser-dev/tinybrowser/blob/main/packages/sdk/vendor/webdriver-bidi/tinybrowser.cddl> — `tinybrowser.webExtension.ExtensionWebStore#Type`
@@ -8560,8 +11654,21 @@ pub mod tinybrowser_web_extension {
 
     /// <https://github.com/tinybrowser-dev/tinybrowser/blob/main/packages/sdk/vendor/webdriver-bidi/tinybrowser.cddl> — `tinybrowser.webExtension.GetExtensionsResult`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct GetExtensionsResult {
         pub extensions: Vec<ExtensionInfo>,
+    }
+
+    impl serde::Serialize for GetExtensionsResult {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            GetExtensionsResult::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for GetExtensionsResult {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            GetExtensionsResult::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://github.com/tinybrowser-dev/tinybrowser/blob/main/packages/sdk/vendor/webdriver-bidi/tinybrowser.cddl> — `tinybrowser.webExtension.Grant`
@@ -8595,37 +11702,103 @@ pub mod tinybrowser_web_extension {
 
     /// <https://github.com/tinybrowser-dev/tinybrowser/blob/main/packages/sdk/vendor/webdriver-bidi/tinybrowser.cddl> — `tinybrowser.webExtension.InstallParameters`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct InstallParameters {
         #[serde(rename = "extensionData")]
         pub extension_data: ExtensionData,
         pub grant: Grant,
     }
 
+    impl serde::Serialize for InstallParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            InstallParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for InstallParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            InstallParameters::deserialize(crate::MapOnly(deserializer))
+        }
+    }
+
     /// <https://github.com/tinybrowser-dev/tinybrowser/blob/main/packages/sdk/vendor/webdriver-bidi/tinybrowser.cddl> — `tinybrowser.webExtension.InstallResult`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct InstallResult {
         pub extension: String,
     }
 
+    impl serde::Serialize for InstallResult {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            InstallResult::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for InstallResult {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            InstallResult::deserialize(crate::MapOnly(deserializer))
+        }
+    }
+
     /// <https://github.com/tinybrowser-dev/tinybrowser/blob/main/packages/sdk/vendor/webdriver-bidi/tinybrowser.cddl> — `tinybrowser.webExtension.ListedGrant`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct ListedGrant {
         pub permissions: Vec<String>,
         #[serde(rename = "hostPermissions")]
         pub host_permissions: Vec<String>,
     }
 
+    impl serde::Serialize for ListedGrant {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            ListedGrant::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for ListedGrant {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            ListedGrant::deserialize(crate::MapOnly(deserializer))
+        }
+    }
+
     /// <https://github.com/tinybrowser-dev/tinybrowser/blob/main/packages/sdk/vendor/webdriver-bidi/tinybrowser.cddl> — `tinybrowser.webExtension.TriggerActionParameters`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct TriggerActionParameters {
         pub extension: String,
         pub context: String,
     }
 
+    impl serde::Serialize for TriggerActionParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            TriggerActionParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for TriggerActionParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            TriggerActionParameters::deserialize(crate::MapOnly(deserializer))
+        }
+    }
+
     /// <https://github.com/tinybrowser-dev/tinybrowser/blob/main/packages/sdk/vendor/webdriver-bidi/tinybrowser.cddl> — `tinybrowser.webExtension.TriggerActionResult`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct TriggerActionResult {
+        #[serde(deserialize_with = "crate::required")]
         pub context: crate::Nullable<String>,
+    }
+
+    impl serde::Serialize for TriggerActionResult {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            TriggerActionResult::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for TriggerActionResult {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            TriggerActionResult::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://github.com/tinybrowser-dev/tinybrowser/blob/main/packages/sdk/vendor/webdriver-bidi/tinybrowser.cddl> — `tinybrowser:webExtension.actionState`
@@ -8702,9 +11875,22 @@ pub mod web_extension {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-webExtension> — `webExtension.ExtensionArchivePath`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct ExtensionArchivePath {
         pub r#type: ExtensionArchivePathType,
         pub path: String,
+    }
+
+    impl serde::Serialize for ExtensionArchivePath {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            ExtensionArchivePath::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for ExtensionArchivePath {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            ExtensionArchivePath::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-webExtension> — `webExtension.ExtensionArchivePath#Type`
@@ -8725,9 +11911,22 @@ pub mod web_extension {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-webExtension> — `webExtension.ExtensionBase64Encoded`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct ExtensionBase64Encoded {
         pub r#type: ExtensionBase64EncodedType,
         pub value: String,
+    }
+
+    impl serde::Serialize for ExtensionBase64Encoded {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            ExtensionBase64Encoded::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for ExtensionBase64Encoded {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            ExtensionBase64Encoded::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-webExtension> — `webExtension.ExtensionBase64Encoded#Type`
@@ -8778,9 +11977,22 @@ pub mod web_extension {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-webExtension> — `webExtension.ExtensionPath`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct ExtensionPath {
         pub r#type: ExtensionPathType,
         pub path: String,
+    }
+
+    impl serde::Serialize for ExtensionPath {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            ExtensionPath::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for ExtensionPath {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            ExtensionPath::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-webExtension> — `webExtension.ExtensionPath#Type`
@@ -8801,21 +12013,60 @@ pub mod web_extension {
 
     /// <https://w3c.github.io/webdriver-bidi/#module-webExtension> — `webExtension.InstallParameters`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct InstallParameters {
         #[serde(rename = "extensionData")]
         pub extension_data: ExtensionData,
     }
 
+    impl serde::Serialize for InstallParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            InstallParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for InstallParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            InstallParameters::deserialize(crate::MapOnly(deserializer))
+        }
+    }
+
     /// <https://w3c.github.io/webdriver-bidi/#module-webExtension> — `webExtension.InstallResult`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct InstallResult {
         pub extension: Extension,
     }
 
+    impl serde::Serialize for InstallResult {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            InstallResult::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for InstallResult {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            InstallResult::deserialize(crate::MapOnly(deserializer))
+        }
+    }
+
     /// <https://w3c.github.io/webdriver-bidi/#module-webExtension> — `webExtension.UninstallParameters`
     #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(remote = "Self")]
     pub struct UninstallParameters {
         pub extension: Extension,
+    }
+
+    impl serde::Serialize for UninstallParameters {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+            UninstallParameters::serialize(self, serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for UninstallParameters {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+            UninstallParameters::deserialize(crate::MapOnly(deserializer))
+        }
     }
 
     /// <https://w3c.github.io/webdriver-bidi/#module-webExtension> — `webExtension.UninstallResult`
@@ -8977,9 +12228,105 @@ impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for NonEmpty<T> {
     }
 }
 
-/// <https://www.rfc-editor.org/rfc/rfc8610#section-3.2> — an optional field that is present keeps its value, even when that value is null
+/// <https://w3c.github.io/webdriver-bidi/#transport>
+/// <https://tc39.es/ecma262/#sec-numeric-types-number-tostring> — an integral Number serializes without a fraction, as JSON.stringify writes it
+pub fn to_json<T: serde::Serialize>(value: &T) -> serde_json::Result<String> {
+    let mut out = Vec::new();
+    let mut serializer = serde_json::Serializer::with_formatter(&mut out, JsNumberFormatter);
+    value.serialize(&mut serializer)?;
+    String::from_utf8(out).map_err(<serde_json::Error as serde::ser::Error>::custom)
+}
+
+struct JsNumberFormatter;
+
+impl serde_json::ser::Formatter for JsNumberFormatter {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "an f64 with no fraction and a magnitude below 2^53 is an exact integer"
+    )]
+    fn write_f64<W: ?Sized + std::io::Write>(
+        &mut self,
+        writer: &mut W,
+        value: f64,
+    ) -> std::io::Result<()> {
+        if value.fract() == 0.0 && value.abs() < 9_007_199_254_740_992.0 {
+            serde_json::ser::CompactFormatter.write_i64(writer, value as i64)
+        } else {
+            serde_json::ser::CompactFormatter.write_f64(writer, value)
+        }
+    }
+}
+
+/// <https://www.rfc-editor.org/rfc/rfc8610#section-3.2> — an optional field that is present must match its type, so null only where the type allows null
 fn present<'de, D: serde::Deserializer<'de>, T: serde::Deserialize<'de>>(
     deserializer: D,
 ) -> Result<Option<T>, D::Error> {
     T::deserialize(deserializer).map(Some)
+}
+
+/// <https://www.rfc-editor.org/rfc/rfc8610#section-2.2.2> — a required `T / null` field must be present, even when its value is null
+fn required<'de, D: serde::Deserializer<'de>, T: serde::Deserialize<'de>>(
+    deserializer: D,
+) -> Result<T, D::Error> {
+    T::deserialize(deserializer)
+}
+
+/// <https://www.rfc-editor.org/rfc/rfc8610#section-3.5.1> — a CDDL map matches a JSON object, never an array
+struct MapOnly<D>(D);
+
+impl<'de, D: serde::Deserializer<'de>> serde::Deserializer<'de> for MapOnly<D> {
+    type Error = D::Error;
+
+    fn deserialize_any<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, D::Error> {
+        self.0.deserialize_any(visitor)
+    }
+
+    fn deserialize_struct<V: serde::de::Visitor<'de>>(
+        self,
+        _name: &'static str,
+        _fields: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, D::Error> {
+        self.0.deserialize_map(visitor)
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf option unit
+        unit_struct newtype_struct seq tuple tuple_struct map enum identifier ignored_any
+    }
+}
+
+/// <https://www.rfc-editor.org/rfc/rfc8610#section-3.8.1> — an integer range matches a JSON number with no fraction, as Chromium and Firefox read `640.0`
+fn integer<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<i128, D::Error> {
+    struct Integer;
+
+    impl serde::de::Visitor<'_> for Integer {
+        type Value = i128;
+
+        fn expecting(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            formatter.write_str("an integer")
+        }
+
+        fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<i128, E> {
+            Ok(i128::from(value))
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<i128, E> {
+            Ok(i128::from(value))
+        }
+
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "an f64 with no fraction and a magnitude below 2^53 is an exact integer"
+        )]
+        fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<i128, E> {
+            if value.fract() == 0.0 && value.abs() < 9_007_199_254_740_992.0 {
+                Ok(value as i128)
+            } else {
+                Err(E::invalid_type(serde::de::Unexpected::Float(value), &self))
+            }
+        }
+    }
+
+    deserializer.deserialize_any(Integer)
 }
