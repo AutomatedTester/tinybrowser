@@ -17,11 +17,15 @@ on:
       - "tools/wpt-fast/**"
       - "tools/wpt-harness/**"
       - "tools/wpt-report/**"
+      - "tools/cdp-tests/**"
+      - "tools/extension-tests/**"
+      - "third_party/blink-cdp/**"
+      - "third_party/chromium-extension-tests/**"
       - ".github/actions/**"
       - ".github/workflows/wpt.yml"
   pull_request:
-    branches: [main]
     types: [labeled, synchronize, reopened]
+  merge_group:
   workflow_dispatch:
     inputs:
       harness-chunks:
@@ -438,10 +442,106 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  cdp-corpus:
+    name: "wpt: blink cdp corpus"
+    needs: [build-browser-wpt]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+      - name: Blink CDP corpus (pinned, shallow)
+        run: git submodule update --init --depth 1 third_party/blink-cdp
+      - uses: astral-sh/setup-uv@v10.3.3
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: actions/download-artifact@v8
+        with:
+          name: tinybrowser-wpt
+      - name: Run Blink CDP corpus
+        env:
+          BINARY: ${{ github.workspace }}/tinybrowser-wpt
+          REPORT: ${{ github.workspace }}/cdp-results.json
+          TINYBROWSER_BINARY: ${{ github.workspace }}/tinybrowser-wpt
+        run: |
+          set -euo pipefail
+          chmod +x "$BINARY"
+          tools/cdp-tests/run --all --binary "$BINARY" --out "$REPORT" || true
+          if [[ ! -s "$REPORT" ]]; then
+            echo "::error::Blink CDP corpus produced no report at $REPORT"
+            exit 1
+          fi
+      - name: Convert cdp-corpus report
+        if: ${{ always() }}
+        env:
+          REPORT: ${{ github.workspace }}/cdp-results.json
+        run: |
+          set -euo pipefail
+          if [[ ! -f "$REPORT" ]]; then
+            echo "::error::Blink CDP corpus produced no report at $REPORT"
+            exit 1
+          fi
+          python3 tools/wpt/cli.py convert-suite --suite cdp-corpus --format cdp --input "$REPORT" --out cdp-corpus-report.json --sha "$GITHUB_SHA"
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() && hashFiles('cdp-corpus-report.json') != '' }}
+        with:
+          name: suite-report-cdp-corpus
+          path: cdp-corpus-report.json
+          if-no-files-found: error
+          retention-days: 30
+
+  extension-corpus:
+    name: "wpt: chromium extension corpus"
+    needs: [build-browser-wpt]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+      - name: Chromium extension corpus (pinned, shallow)
+        run: git submodule update --init --depth 1 third_party/chromium-extension-tests
+      - uses: astral-sh/setup-uv@v10.3.3
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: actions/download-artifact@v8
+        with:
+          name: tinybrowser-wpt
+      - name: Run Chromium extension corpus
+        env:
+          BINARY: ${{ github.workspace }}/tinybrowser-wpt
+          REPORT: ${{ github.workspace }}/extension-results.json
+          TINYBROWSER_BINARY: ${{ github.workspace }}/tinybrowser-wpt
+        run: |
+          set -euo pipefail
+          chmod +x "$BINARY"
+          tools/extension-tests/run --all --binary "$BINARY" --out "$REPORT" || true
+          if [[ ! -s "$REPORT" ]]; then
+            echo "::error::Chromium extension corpus produced no report at $REPORT"
+            exit 1
+          fi
+      - name: Convert extension-corpus report
+        if: ${{ always() }}
+        env:
+          REPORT: ${{ github.workspace }}/extension-results.json
+        run: |
+          set -euo pipefail
+          if [[ ! -f "$REPORT" ]]; then
+            echo "::error::Chromium extension corpus produced no report at $REPORT"
+            exit 1
+          fi
+          python3 tools/wpt/cli.py convert-suite --suite extension-corpus --format extension --input "$REPORT" --out extension-corpus-report.json --sha "$GITHUB_SHA"
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() && hashFiles('extension-corpus-report.json') != '' }}
+        with:
+          name: suite-report-extension-corpus
+          path: extension-corpus-report.json
+          if-no-files-found: error
+          retention-days: 30
+
   wpt-score:
     name: "wpt: score & publish"
-    needs: [wpt-plan, wpt-build-tools, wpt-harness, wpt-webdriver, wpt-test262]
-    if: ${{ !cancelled() && needs.wpt-harness.result != 'skipped' }}
+    needs: [wpt-plan, wpt-build-tools, wpt-harness, wpt-webdriver, wpt-test262, cdp-corpus, extension-corpus]
+    if: ${{ always() && !cancelled() && needs.wpt-plan.result == 'success' && needs.wpt-harness.result != 'skipped' }}
     permissions:
       contents: read
     runs-on: ubuntu-24.04
@@ -461,6 +561,16 @@ jobs:
           pattern: wpt-report-*
           path: reports
           merge-multiple: true
+      - uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: suite-report-cdp-corpus
+          path: suite-reports/cdp-corpus
+      - uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: suite-report-extension-corpus
+          path: suite-reports/extension-corpus
       - name: Corpus counts
         run: |
           set -euo pipefail
@@ -536,46 +646,85 @@ jobs:
             summary.txt
           if-no-files-found: warn
           retention-days: 7
-      - name: Regression report against the published history (report only)
-        if: ${{ !cancelled() && (github.event_name != 'push' || github.ref != 'refs/heads/main') }}
+      - name: Record cdp-corpus suite
+        if: ${{ !cancelled() && hashFiles('suite-reports/cdp-corpus/cdp-corpus-report.json') != '' }}
+        run: |
+          set -euo pipefail
+          python3 tools/wpt/cli.py suite-record --suite cdp-corpus --report suite-reports/cdp-corpus/cdp-corpus-report.json --out cdp-corpus-record.json --sha "$GITHUB_SHA"
+      - name: Record extension-corpus suite
+        if: ${{ !cancelled() && hashFiles('suite-reports/extension-corpus/extension-corpus-report.json') != '' }}
+        run: |
+          set -euo pipefail
+          python3 tools/wpt/cli.py suite-record --suite extension-corpus --report suite-reports/extension-corpus/extension-corpus-report.json --out extension-corpus-record.json --sha "$GITHUB_SHA"
+      - name: Regression, flake, and infrastructure gate
+        id: gate
+        if: ${{ !cancelled() && hashFiles('run.json') != '' }}
         run: |
           set -uo pipefail
-          if [[ ! -f run.json ]]; then
-            echo "::warning::no run.json (the merge did not finish); skipping the regression report"
-            exit 0
-          fi
+          gate_failed=false
+          gate_log=""
           scratch="$RUNNER_TEMP/wpt-results"
           rm -rf "$scratch"
+          mkdir -p wpt-regressions
           if ! git clone --quiet --depth 1 \
             https://github.com/tinybrowser-dev/tinybrowser-wpt-results.git "$scratch"; then
-            echo "::warning::could not clone the WPT results history; skipping the regression report"
+            echo "::error::could not clone the WPT results history for the strict gate"
+            gate_failed=true
+            echo "gate_failed=$gate_failed" >> "$GITHUB_OUTPUT"
+            : > wpt-regressions/report.txt
             exit 0
           fi
-          set +e
-          publish="$(python3 tools/wpt/cli.py publish \
-            --record run.json --data "$scratch" --sha "$GITHUB_SHA" 2>&1)"
-          publish_status=$?
-          set -e
-          report=""
-          mkdir -p wpt-regressions
-          if [[ "$publish_status" -eq 0 ]]; then
-            report="$(python3 tools/wpt/cli.py summary --data "$scratch" 2>&1)"
-            cp "$scratch/regressions.json" wpt-regressions/regressions.json
-          fi
-          printf '%s\n%s\n' "$publish" "$report" > wpt-regressions/report.txt
+          gate_suite() {
+            suite="$1"
+            record="$2"
+            data="$3"
+            if [[ ! -f "$record" ]]; then
+              echo "::error::missing suite record for $suite at $record"
+              gate_failed=true
+              return
+            fi
+            mkdir -p "$data"
+            publish_output="$(python3 tools/wpt/cli.py publish --record "$record" --data "$data" --sha "$GITHUB_SHA" 2>&1)"
+            publish_status=$?
+            gate_log+="$publish_output"$'\n'
+            if (( publish_status != 0 )); then
+              echo "::error::publish failed for $suite (exit $publish_status)"
+              gate_failed=true
+              return
+            fi
+            if [[ -f "$data/regressions.json" ]]; then
+              if ! python3 tools/wpt/cli.py regression-state --diff "$data/regressions.json" --previous-state "$data/regressions-issue.json" --out "$data/regressions-issue.json"; then
+                echo "::error::regression-state failed for $suite"
+                gate_failed=true
+              fi
+            fi
+            gate_output="$(python3 tools/wpt/cli.py check-gate --data "$scratch" --suite "$suite" --fail-on-regression --fail-on-flake --fail-on-infra 2>&1)"
+            gate_status=$?
+            gate_log+="check-gate --suite $suite (exit $gate_status): $gate_output"$'\n'
+            {
+              printf '### %s gate\n\n```\n%s\n```\n' "$suite" "$gate_output"
+            } >> "$GITHUB_STEP_SUMMARY"
+            if (( gate_status != 0 )); then
+              echo "::error::check-gate failed for $suite (exit $gate_status)"
+              gate_failed=true
+            fi
+            summary_output="$(python3 tools/wpt/cli.py summary --data "$data" 2>&1)" || summary_output=""
+            if [[ -n "$summary_output" ]]; then
+              gate_log+="$summary_output"$'\n'
+            fi
+          }
           {
             echo
-            echo "## WPT regressions (report only, not a check result)"
-            echo
-            echo '```'
-            if [[ -n "$publish" ]]; then
-              printf '%s\n' "$publish"
-            fi
-            if [[ -n "$report" ]]; then
-              printf '%s\n' "$report"
-            fi
-            echo '```'
+            echo "## WPT, Blink CDP corpus, and Chromium extension corpus gate"
           } >> "$GITHUB_STEP_SUMMARY"
+          gate_suite wpt run.json "$scratch"
+          gate_suite cdp-corpus cdp-corpus-record.json "$scratch/suites/cdp-corpus"
+          gate_suite extension-corpus extension-corpus-record.json "$scratch/suites/extension-corpus"
+          if [[ -f "$scratch/regressions.json" ]]; then
+            cp "$scratch/regressions.json" wpt-regressions/regressions.json
+          fi
+          printf '%s\n' "$gate_log" > wpt-regressions/report.txt
+          echo "gate_failed=$gate_failed" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() && hashFiles('wpt-regressions/report.txt') != '' }}
         with:
@@ -607,26 +756,62 @@ jobs:
             echo "::warning::the GitHub App returned no token; skipping the history publish"
             exit 0
           fi
-          git clone --depth 1 \
-            "https://x-access-token:${TOKEN}@github.com/tinybrowser-dev/tinybrowser-wpt-results.git" \
-            results
-          python3 tools/wpt/cli.py publish \
-            --record run.json --data results --sha "$GITHUB_SHA"
-          python3 tools/wpt/cli.py regression-state \
-            --diff results/regressions.json \
-            --previous-state results/regressions-issue.json \
-            --out results/regressions-issue.json
-          python3 tools/wpt/cli.py summary --data results >> "$GITHUB_STEP_SUMMARY"
-          cd results
-          if [[ -z "$(git status --porcelain)" ]]; then
-            echo "no change to publish"
-            exit 0
+          published=false
+          for attempt in 1 2 3 4 5; do
+            rm -rf results
+            if git clone --depth 1 \
+              "https://x-access-token:${TOKEN}@github.com/tinybrowser-dev/tinybrowser-wpt-results.git" \
+              results; then
+              python3 tools/wpt/cli.py publish \
+                --record run.json --data results --sha "$GITHUB_SHA"
+              if [[ -f cdp-corpus-record.json ]]; then
+                mkdir -p results/suites/cdp-corpus
+                python3 tools/wpt/cli.py publish \
+                  --record cdp-corpus-record.json --data results/suites/cdp-corpus --sha "$GITHUB_SHA"
+              fi
+              if [[ -f extension-corpus-record.json ]]; then
+                mkdir -p results/suites/extension-corpus
+                python3 tools/wpt/cli.py publish \
+                  --record extension-corpus-record.json --data results/suites/extension-corpus --sha "$GITHUB_SHA"
+              fi
+              python3 tools/wpt/cli.py regression-state \
+                --diff results/regressions.json \
+                --previous-state results/regressions-issue.json \
+                --out results/regressions-issue.json
+              for suite in cdp-corpus extension-corpus; do
+                if [[ -f "results/suites/$suite/regressions.json" ]]; then
+                  python3 tools/wpt/cli.py regression-state \
+                    --diff "results/suites/$suite/regressions.json" \
+                    --previous-state "results/suites/$suite/regressions-issue.json" \
+                    --out "results/suites/$suite/regressions-issue.json"
+                fi
+              done
+              if [[ -z "$(git -C results status --porcelain)" ]]; then
+                echo "no change to publish"
+                published=true
+                break
+              fi
+              git -C results config user.name "github-actions[bot]"
+              git -C results config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+              git -C results add -A
+              git -C results commit -m "wpt: ${GITHUB_SHA:0:8}"
+              if git -C results push origin HEAD:main; then
+                published=true
+                break
+              fi
+              echo "::warning::results push was rejected on attempt $attempt; re-cloning and re-publishing"
+            else
+              echo "::warning::results clone failed on attempt $attempt"
+            fi
+            sleep $((attempt * 5))
+          done
+          if [[ "$published" != "true" ]]; then
+            echo "::error::could not publish WPT history after 5 attempts"
+            exit 1
           fi
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -A
-          git commit --amend -m "wpt: ${GITHUB_SHA:0:8}"
-          git push --force origin HEAD:main
+          if [[ -f results/regressions.json ]]; then
+            python3 tools/wpt/cli.py summary --data results >> "$GITHUB_STEP_SUMMARY"
+          fi
       - uses: actions/upload-artifact@v7
         if: ${{ always() && steps.publish.outcome == 'success' && hashFiles('results/regressions.json') != '' }}
         with:
@@ -634,5 +819,14 @@ jobs:
           path: |
             results/regressions.json
             results/regressions-issue.json
+            results/suites/cdp-corpus/regressions.json
+            results/suites/cdp-corpus/regressions-issue.json
+            results/suites/extension-corpus/regressions.json
+            results/suites/extension-corpus/regressions-issue.json
           if-no-files-found: error
           retention-days: 7
+      - name: Fail on regression, flake, or infrastructure failure
+        if: ${{ always() && steps.gate.outputs.gate_failed == 'true' }}
+        run: |
+          echo "::error::wpt score found a regression, flake, or infrastructure failure; see the gate summary above"
+          exit 1
