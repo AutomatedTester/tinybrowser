@@ -144,9 +144,9 @@ jobs:
             echo "::error::a tear model failed; reproduce it from packages/wasm with 'bunx tear test <file> --test <id> --replay <token>' using the replay line tear printed"
             exit 1
           fi
-      - name: SDK generated protocol check
-        working-directory: packages/sdk
-        run: bun run check:generated
+      - name: Protocol codegen check
+        working-directory: tools/protocol-codegen
+        run: bun run check
       - name: SDK package check
         working-directory: packages/sdk
         run: bun run check:ci

@@ -47,13 +47,11 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
-    "generate": "bun run scripts/generate.ts",
-    "check:generated": "bun run scripts/check-generated.ts",
     "test": "vitest run --config vitest.ci.config.ts",
     "test:live": "vitest run test/live-wasm.test.ts",
     "mutants": "stryker run",
     "typecheck": "tsc --noEmit",
-    "check": "bun run check:generated && bun run typecheck && bun run test",
+    "check": "bun run typecheck && bun run test",
     "check:ci": "tsc -p tsconfig.ci.json && vitest run --config vitest.ci.config.ts",
     "prepack": "node -e \"for (const file of ['LICENSE', 'NOTICE', 'CREDITS.md']) require('node:fs').copyFileSync('../../' + file, file)\""
   },

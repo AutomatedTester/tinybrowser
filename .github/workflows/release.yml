@@ -375,6 +375,9 @@ jobs:
       - name: Check @tinybrowser/wasm
         working-directory: packages/wasm
         run: bun run check
+      - name: Check protocol codegen
+        working-directory: tools/protocol-codegen
+        run: bun run check
       - name: Check @tinybrowser/sdk
         working-directory: packages/sdk
         run: bun run check

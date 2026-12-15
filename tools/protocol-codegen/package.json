@@ -1,0 +1,17 @@
+{
+  "name": "@tinybrowser/protocol-codegen",
+  "private": true,
+  "description": "Generates the CDP and WebDriver BiDi types of @tinybrowser/sdk and the engine crates from the vendored protocol specs",
+  "type": "module",
+  "scripts": {
+    "generate": "bun run src/generate.ts",
+    "check:generated": "bun run src/check-generated.ts",
+    "typecheck": "tsc --noEmit",
+    "check": "bun run check:generated && bun run typecheck"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.12",
+    "effect": "4.2.1",
+    "typescript": "7.1.0-beta"
+  }
+}

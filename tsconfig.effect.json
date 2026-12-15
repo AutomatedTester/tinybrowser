@@ -95,7 +95,7 @@
             }
           },
           {
-            "include": ["**/scripts/**/*.ts"],
+            "include": ["**/scripts/**/*.ts", "tools/protocol-codegen/src/**/*.ts"],
             "options": {
               // the build and codegen scripts report progress and use Effect Codegen
               "diagnosticSeverity": {

@@ -1,7 +1,7 @@
 {
   "name": "tinybrowser-workspace",
   "private": true,
-  "workspaces": ["packages/*", "apps/*"],
+  "workspaces": ["packages/*", "apps/*", "tools/protocol-codegen"],
   "scripts": {
     "test:cli": "node --test packages/cli/test/cli.test.mjs",
     "build:wasm": "bun run --cwd packages/wasm build",
@@ -9,13 +9,15 @@
     "check:wasm:ci": "bun run --cwd packages/wasm check:ci",
     "build:sdk": "bun run --cwd packages/sdk build",
     "check:sdk": "bun run --cwd packages/sdk check",
-    "check:sdk:ci": "bun run --cwd packages/sdk check:generated && bun run --cwd packages/sdk check:ci",
+    "check:sdk:ci": "bun run --cwd packages/sdk check:ci",
+    "generate:protocol": "bun run --cwd tools/protocol-codegen generate",
+    "check:protocol-codegen": "bun run --cwd tools/protocol-codegen check",
     "test:executor": "bun run --cwd apps/executor test",
     "typecheck:executor": "bun run --cwd apps/executor typecheck",
     "check:website": "bun run --cwd apps/website check",
     "dev:website": "bun run --cwd apps/website dev",
     "build:website": "bun run --cwd apps/website build",
-    "test": "bun run test:cli && bun run check:wasm:ci && bun run check:sdk:ci && bun run typecheck:executor && bun run test:executor"
+    "test": "bun run test:cli && bun run check:wasm:ci && bun run check:protocol-codegen && bun run check:sdk:ci && bun run typecheck:executor && bun run test:executor"
   },
   "devDependencies": {
     "@arethetypeswrong/cli": "0.18.6",

@@ -9,8 +9,8 @@ Chrome DevTools Protocol repository.
 - `browser_protocol.json` SHA256: `7a80e0f6feba28131060966c4fc57a39495efc0d9a209f2462f51ffee9d5bc04`
 - `js_protocol.json` SHA256: `cd77c2c629bd3ca2901ea6634ba8a29fdfd4fff35d0ec63d6f21904007b5a0a6`
 
-`scripts/generate.ts` reads these files and writes `src/generated/cdp.ts` and
-`src/promise/generated/cdp.ts`. Both generated files are committed, and
+`tools/protocol-codegen/src/generate.ts` reads these files and writes `packages/sdk/src/generated/cdp.ts` and
+`packages/sdk/src/promise/generated/cdp.ts`. Both generated files are committed, and
 `bun run check:generated` fails when they differ from a fresh generation.
 
 To move to a newer protocol, replace both JSON files, update this file with the
