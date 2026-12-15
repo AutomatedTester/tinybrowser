@@ -1201,6 +1201,12 @@ impl Document {
         self.frame.get() != FrameId::MAIN.get() && self.needs_proxy_sets_replay()
     }
 
+    // https://html.spec.whatwg.org/multipage/window-object.html#windowproxy-set
+    #[must_use]
+    pub(crate) fn flushable_proxy_replay(&self) -> bool {
+        self.needs_proxy_sets_replay() && self.has_realm() && !self.has_pending_frame_load()
+    }
+
     #[must_use]
     pub(crate) fn has_pending_frame_load(&self) -> bool {
         self.dials.has_pending_frame_load()
