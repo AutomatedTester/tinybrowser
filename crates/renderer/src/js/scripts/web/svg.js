@@ -17,8 +17,7 @@
     constructor: { value: SVGAnimatedString, writable: true, configurable: true },
   });
   const animated = value => {
-    const entry = animated_slots.get(value);
-    if (entry === undefined) throw new TypeError('Illegal invocation');
+    const entry = __tbBrand(value, animated_slots);
     return entry;
   };
   Object.defineProperty(SVGAnimatedString.prototype, 'baseVal', {

@@ -4,14 +4,14 @@ use rquickjs::{Ctx, Object, Result};
 
 pub(super) fn install(ctx: &Ctx<'_>) -> Result<()> {
     let bridge = crate::js::bridge::object(ctx)?;
-    bridge.set(
-        "__tbOriginFromString",
-        crate::js::host_fn::function(bridge.ctx(), 1, wrap_origin_from_string)?,
-    )?;
-    bridge.set(
-        "__tbOriginSameSite",
-        crate::js::host_fn::function(bridge.ctx(), 2, wrap_origin_same_site)?,
-    )?;
+    crate::js::host_fn::register_host_fns!(
+        bridge,
+        bridge.ctx(),
+        [
+            ("__tbOriginFromString", 1, wrap_origin_from_string),
+            ("__tbOriginSameSite", 2, wrap_origin_same_site),
+        ],
+    );
     Ok(())
 }
 

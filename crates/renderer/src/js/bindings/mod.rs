@@ -796,19 +796,24 @@ fn install_common(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Result<()> {
     Class::<JsEvent>::define(&globals)?;
     crate::js::bridge::evaluate_shim(ctx, &events::EVENT_CTOR_SHIM)?;
     let bridge = crate::js::bridge::object(ctx)?;
-    bridge.set(
-        "__tb_new_custom_event",
-        crate::js::host_fn::function(ctx, 0, wrap_construct_custom_event)?,
-    )?;
-    bridge.set(
-        "__tb_init_custom_event",
-        crate::js::host_fn::function(ctx, 0, wrap_init_custom_event)?,
-    )?;
+    crate::js::host_fn::register_host_fns!(
+        bridge,
+        ctx,
+        [
+            ("__tb_new_custom_event", 0, wrap_construct_custom_event),
+            ("__tb_init_custom_event", 0, wrap_init_custom_event),
+        ],
+    );
     crate::js::bridge::evaluate_shim(ctx, &events::CUSTOM_EVENT_SHIM)?;
-    bridge.set(
-        "__tb_new_security_policy_violation_event",
-        crate::js::host_fn::function(ctx, 0, wrap_construct_security_policy_violation_event)?,
-    )?;
+    crate::js::host_fn::register_host_fns!(
+        bridge,
+        ctx,
+        [(
+            "__tb_new_security_policy_violation_event",
+            0,
+            wrap_construct_security_policy_violation_event
+        )]
+    );
     crate::js::bridge::evaluate_shim(ctx, &events::SECURITY_POLICY_VIOLATION_EVENT_SHIM)?;
     Class::<JsEventTarget>::define(&globals)?;
     events::install_event_target_bridge(ctx)?;
@@ -817,22 +822,20 @@ fn install_common(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Result<()> {
     crate::js::bridge::evaluate_shim(ctx, &events::ABORT_SHIM)?;
     install_host_functions(ctx)?;
     capture_host_primitives(ctx, &globals, world)?;
-    globals.set(
-        "addEventListener",
-        crate::js::host_fn::function(ctx, 2, wrap_window_add_event_listener)?,
-    )?;
-    globals.set(
-        "removeEventListener",
-        crate::js::host_fn::function(ctx, 2, wrap_window_remove_event_listener)?,
-    )?;
-    globals.set(
-        "dispatchEvent",
-        crate::js::host_fn::function(ctx, 1, wrap_window_dispatch_event)?,
-    )?;
-    bridge.set(
-        "__tbDispatchTrusted",
-        crate::js::host_fn::function(ctx, 1, wrap_window_dispatch_trusted_event)?,
-    )?;
+    crate::js::host_fn::register_host_fns!(
+        globals,
+        ctx,
+        [
+            ("addEventListener", 2, wrap_window_add_event_listener),
+            ("removeEventListener", 2, wrap_window_remove_event_listener),
+            ("dispatchEvent", 1, wrap_window_dispatch_event),
+        ],
+    );
+    crate::js::host_fn::register_host_fns!(
+        bridge,
+        ctx,
+        [("__tbDispatchTrusted", 1, wrap_window_dispatch_trusted_event)]
+    );
     Ok(())
 }
 
@@ -867,30 +870,26 @@ fn install_document(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Result<()> {
         .set("__tb_documentHandlerNames", DOCUMENT_HANDLER_NAMES.to_vec())?;
     crate::js::bridge::object(ctx)?
         .set("__tb_bodyWindowHandlers", BODY_WINDOW_HANDLERS.to_vec())?;
-    crate::js::bridge::object(ctx)?.set(
-        "__tbGetNodeHandler",
-        crate::js::host_fn::function(ctx, 2, wrap_get_node_handler)?,
-    )?;
-    crate::js::bridge::object(ctx)?.set(
-        "__tbSetNodeHandler",
-        crate::js::host_fn::function(ctx, 3, wrap_set_node_handler)?,
-    )?;
-    crate::js::bridge::object(ctx)?.set(
-        "__tbGetWindowReflectingHandler",
-        crate::js::host_fn::function(ctx, 2, wrap_get_window_reflecting_handler)?,
-    )?;
-    crate::js::bridge::object(ctx)?.set(
-        "__tbSetWindowReflectingHandler",
-        crate::js::host_fn::function(ctx, 3, wrap_set_window_reflecting_handler)?,
-    )?;
-    crate::js::bridge::object(ctx)?.set(
-        "__tbGetWindowHandler",
-        crate::js::host_fn::function(ctx, 1, wrap_get_window_handler)?,
-    )?;
-    crate::js::bridge::object(ctx)?.set(
-        "__tbSetWindowHandler",
-        crate::js::host_fn::function(ctx, 2, wrap_set_window_handler)?,
-    )?;
+    crate::js::host_fn::register_host_fns!(
+        crate::js::bridge::object(ctx)?,
+        ctx,
+        [
+            ("__tbGetNodeHandler", 2, wrap_get_node_handler),
+            ("__tbSetNodeHandler", 3, wrap_set_node_handler),
+            (
+                "__tbGetWindowReflectingHandler",
+                2,
+                wrap_get_window_reflecting_handler
+            ),
+            (
+                "__tbSetWindowReflectingHandler",
+                3,
+                wrap_set_window_reflecting_handler
+            ),
+            ("__tbGetWindowHandler", 1, wrap_get_window_handler),
+            ("__tbSetWindowHandler", 2, wrap_set_window_handler),
+        ],
+    );
     install_brands(ctx)?;
     node::install(ctx)?;
     range::install(ctx)?;
@@ -925,91 +924,40 @@ fn is_proxy(value: Value<'_>) -> bool {
 
 fn install_host_functions(ctx: &Ctx<'_>) -> Result<()> {
     let bridge = crate::js::bridge::object(ctx)?;
-    bridge.set(
-        "__tbIsProxy",
-        crate::js::host_fn::function(ctx, 1, wrap_is_proxy)?,
-    )?;
-    bridge.set(
-        "__tbIdentity",
-        crate::js::host_fn::function(ctx, 0, wrap_identity)?,
-    )?;
-    bridge.set(
-        "__tbLanguages",
-        crate::js::host_fn::function(ctx, 0, wrap_languages)?,
-    )?;
-    bridge.set(
-        "__tbUserAgent",
-        crate::js::host_fn::function(ctx, 0, wrap_user_agent)?,
-    )?;
-    bridge.set(
-        "__tbNavigatorPlatform",
-        crate::js::host_fn::function(ctx, 0, wrap_navigator_platform)?,
-    )?;
-    bridge.set(
-        "__tbFullyActive",
-        crate::js::host_fn::function(ctx, 0, wrap_fully_active)?,
-    )?;
-    bridge.set(
-        "__tbEmulation",
-        crate::js::host_fn::function(ctx, 0, wrap_emulation)?,
-    )?;
-    bridge.set(
-        "__tbMatchMediaFeature",
-        crate::js::host_fn::function(ctx, 2, wrap_match_media_feature)?,
-    )?;
-    bridge.set(
-        "__tbMaxTouchPoints",
-        crate::js::host_fn::function(ctx, 0, wrap_max_touch_points)?,
-    )?;
-    bridge.set(
-        "__tb_deliver_mutations",
-        crate::js::host_fn::function(ctx, 0, wrap_deliver_mutations)?,
-    )?;
-    bridge.set(
-        "__tb_viewport_size",
-        crate::js::host_fn::function(ctx, 0, wrap_viewport_size)?,
-    )?;
-    bridge.set(
-        "__tb_device_pixel_ratio",
-        crate::js::host_fn::function(ctx, 0, wrap_device_pixel_ratio)?,
-    )?;
-    bridge.set(
-        "__tb_construct",
-        crate::js::host_fn::function(ctx, 1, wrap_construct_node)?,
-    )?;
-    bridge.set(
-        "__tb_construct_in_frame",
-        crate::js::host_fn::function(ctx, 2, wrap_construct_node_in_frame)?,
-    )?;
-    bridge.set(
-        "__tb_resolved_style",
-        crate::js::host_fn::function(ctx, 3, wrap_resolved_style)?,
-    )?;
-    bridge.set(
-        "__tb_has_computed_style",
-        crate::js::host_fn::function(ctx, 1, wrap_has_computed_style)?,
-    )?;
-    bridge.set(
-        "__tb_parse_pseudo_element",
-        crate::js::host_fn::function(ctx, 1, wrap_parse_pseudo_element)?,
-    )?;
-    bridge.set(
-        "__tb_computed_style_names",
-        crate::js::host_fn::function(ctx, 2, wrap_computed_style_names)?,
-    )?;
-    bridge.set(
-        "__tbMarkHTMLDDA",
-        crate::js::host_fn::function(ctx, 1, wrap_mark_html_dda)?,
-    )?;
+    crate::js::host_fn::register_host_fns!(
+        bridge,
+        ctx,
+        [
+            ("__tbIsProxy", 1, wrap_is_proxy),
+            ("__tbIdentity", 0, wrap_identity),
+            ("__tbLanguages", 0, wrap_languages),
+            ("__tbUserAgent", 0, wrap_user_agent),
+            ("__tbNavigatorPlatform", 0, wrap_navigator_platform),
+            ("__tbFullyActive", 0, wrap_fully_active),
+            ("__tbEmulation", 0, wrap_emulation),
+            ("__tbMatchMediaFeature", 2, wrap_match_media_feature),
+            ("__tbMaxTouchPoints", 0, wrap_max_touch_points),
+            ("__tb_deliver_mutations", 0, wrap_deliver_mutations),
+            ("__tb_viewport_size", 0, wrap_viewport_size),
+            ("__tb_device_pixel_ratio", 0, wrap_device_pixel_ratio),
+            ("__tb_construct", 1, wrap_construct_node),
+            ("__tb_construct_in_frame", 2, wrap_construct_node_in_frame),
+            ("__tb_resolved_style", 3, wrap_resolved_style),
+            ("__tb_has_computed_style", 1, wrap_has_computed_style),
+            ("__tb_parse_pseudo_element", 1, wrap_parse_pseudo_element),
+            ("__tb_computed_style_names", 2, wrap_computed_style_names),
+            ("__tbMarkHTMLDDA", 1, wrap_mark_html_dda),
+        ],
+    );
     node::scrolling::install(ctx)?;
-    crate::js::bridge::object(ctx)?.set(
-        "__tbSetHTMLUnsafe",
-        crate::js::host_fn::function(ctx, 3, wrap_set_html_unsafe_host)?,
-    )?;
-    crate::js::bridge::object(ctx)?.set(
-        "__tbInsertHTMLUnsafe",
-        crate::js::host_fn::function(ctx, 4, wrap_insert_html_unsafe_host)?,
-    )?;
+    crate::js::host_fn::register_host_fns!(
+        crate::js::bridge::object(ctx)?,
+        ctx,
+        [
+            ("__tbSetHTMLUnsafe", 3, wrap_set_html_unsafe_host),
+            ("__tbInsertHTMLUnsafe", 4, wrap_insert_html_unsafe_host),
+        ],
+    );
     parsing::install_xhr_parse(ctx)?;
     parsing::install_document_parse(ctx)?;
     cssom_host::install(ctx)?;

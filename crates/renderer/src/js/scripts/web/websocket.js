@@ -1,16 +1,6 @@
 // https://websockets.spec.whatwg.org/#the-websocket-interface
 const __tbWebSocketData = host.slots('tinybrowser.websocket.data');
 const __tbWebSocketSockets = Object.create(null);
-const __tbWebSocketFresh = () => ({
-  __proto__: null,
-  id: 0,
-  url: '',
-  state: 0,
-  protocol: '',
-  extensions: '',
-  binaryType: 'blob',
-  bufferedAmount: 0,
-});
 const __tbWebSocketBrand = value => __tbBrand(value, __tbWebSocketData, 'Illegal invocation');
 // https://websockets.spec.whatwg.org/#dom-websocket-websocket
 const __tbWebSocketToken = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;

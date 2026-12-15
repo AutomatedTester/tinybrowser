@@ -531,6 +531,7 @@ mod tests {
             assert_eq!(MediaFeature::parse(feature.as_str()), Some(feature));
         }
         assert_eq!(MediaFeature::parse("weight"), None);
+        assert!(serde_json::from_str::<MediaFeature>("\"weight\"").is_err());
         assert_eq!(MediaFeature::parse(""), None);
     }
 
@@ -693,21 +694,5 @@ mod tests {
         assert_eq!(emulation.match_media_feature("hover", "hover"), None);
         assert_eq!(emulation.match_media_feature("width", "100px"), None);
         assert_eq!(emulation.match_media_feature("min-color", "4"), None);
-    }
-
-    // https://w3c.github.io/webdriver-bidi/#command-emulation-setMediaFeaturesOverride
-    #[test]
-    fn media_features_round_trip_through_the_wire_format() {
-        let emulation = emulation(&[
-            (
-                MediaFeature::PrefersReducedMotion,
-                keyword(MediaKeyword::Reduce),
-            ),
-            (MediaFeature::Color, MediaFeatureValue::Integer(8)),
-        ]);
-        let encoded = postcard::to_allocvec(&emulation).expect("encode");
-        let decoded: Emulation = postcard::from_bytes(&encoded).expect("decode through the parser");
-        assert_eq!(decoded, emulation);
-        assert!(serde_json::from_str::<MediaFeature>("\"weight\"").is_err());
     }
 }

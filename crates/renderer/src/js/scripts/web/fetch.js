@@ -77,8 +77,7 @@ Object.defineProperty(__tbHeadersIteratorProto, Symbol.toStringTag, {
 });
 Object.defineProperty(__tbHeadersIteratorProto, 'next', {
   value: function() {
-    const state = __tbHeadersIteratorState.get(this);
-    if (state === undefined) throw new TypeError('Illegal invocation');
+    const state = __tbBrand(this, __tbHeadersIteratorState);
     const list = __tbSortedHeaders(state.headers);
     if (state.index >= list.length) return { value: undefined, done: true };
     const entry = list[state.index++];
@@ -345,10 +344,13 @@ const __tbReadResult = bytes => {
   result.bytes = bytes;
   return result;
 };
-const __tbConsumeBody = data => {
+const __tbBodyCheckAbort = (data, work) => {
   if (data.bodySignal !== undefined && data.bodySignal !== null && data.bodySignal.aborted) {
     return Promise.reject(data.bodySignal.reason);
   }
+  return work();
+};
+const __tbConsumeBody = data => __tbBodyCheckAbort(data, () => {
   if (data.stream === null) return Promise.resolve(__tbReadResult(new __tbUint8Array(0)));
   if (data.stream.locked || __tbBodyUsed(data)) return Promise.reject(new TypeError('Body already used'));
   data.bodyUsed = true;
@@ -359,7 +361,7 @@ const __tbConsumeBody = data => {
     result => { markDisturbed(); return result; },
     error => { markDisturbed(); throw error; },
   );
-};
+});
 const __tbBodyData = (receiver, slots) => __tbBrand(receiver, slots);
 const __tbInstallBody = (proto, slots) => {
   Object.defineProperties(proto, {
@@ -402,73 +404,59 @@ const __tbInstallBody = (proto, slots) => {
     text: {
       value() {
         const data = __tbBodyData(this, slots);
-        if (data.bodySignal !== undefined && data.bodySignal !== null && data.bodySignal.aborted) {
-          return Promise.reject(data.bodySignal.reason);
-        }
-        return __tbConsumeBody(data)
-          .then(result => __tbDecodeBytes(result.bytes, 'utf-8', false, false));
+        return __tbBodyCheckAbort(data, () => __tbConsumeBody(data)
+          .then(result => __tbDecodeBytes(result.bytes, 'utf-8', false, false)));
       },
       writable: true, configurable: true,
     },
     json: {
       value() {
         const data = __tbBodyData(this, slots);
-        if (data.bodySignal !== undefined && data.bodySignal !== null && data.bodySignal.aborted) {
-          return Promise.reject(data.bodySignal.reason);
-        }
-        return __tbConsumeBody(data)
-          .then(result => JSON.parse(__tbDecodeBytes(result.bytes, 'utf-8', false, false)));
+        return __tbBodyCheckAbort(data, () => __tbConsumeBody(data)
+          .then(result => JSON.parse(__tbDecodeBytes(result.bytes, 'utf-8', false, false))));
       },
       writable: true, configurable: true,
     },
     arrayBuffer: {
       value() {
         const data = __tbBodyData(this, slots);
-        if (data.bodySignal !== undefined && data.bodySignal !== null && data.bodySignal.aborted) {
-          return Promise.reject(data.bodySignal.reason);
-        }
-        return __tbConsumeBody(data)
-          .then(result => __tbBytesCopy(result.bytes).buffer);
+        return __tbBodyCheckAbort(data, () => __tbConsumeBody(data)
+          .then(result => __tbBytesCopy(result.bytes).buffer));
       },
       writable: true, configurable: true,
     },
     bytes: {
       value() {
         const data = __tbBodyData(this, slots);
-        if (data.bodySignal !== undefined && data.bodySignal !== null && data.bodySignal.aborted) {
-          return Promise.reject(data.bodySignal.reason);
-        }
-        return __tbConsumeBody(data)
-          .then(result => __tbBytesCopy(result.bytes));
+        return __tbBodyCheckAbort(data, () => __tbConsumeBody(data)
+          .then(result => __tbBytesCopy(result.bytes)));
       },
       writable: true, configurable: true,
     },
     blob: {
       value() {
         const data = __tbBodyData(this, slots);
-        if (data.bodySignal !== undefined && data.bodySignal !== null && data.bodySignal.aborted) {
-          return Promise.reject(data.bodySignal.reason);
-        }
-        const type = __tbBlobTypeFromHeader(__tbHeadersLookupRaw(data.headers, 'content-type'));
-        return __tbConsumeBody(data).then(result => __tbMakeBlob(result.bytes, type));
+        return __tbBodyCheckAbort(data, () => {
+          const type = __tbBlobTypeFromHeader(__tbHeadersLookupRaw(data.headers, 'content-type'));
+          return __tbConsumeBody(data).then(result => __tbMakeBlob(result.bytes, type));
+        });
       },
       writable: true, configurable: true,
     },
     formData: {
       value() {
         const data = __tbBodyData(this, slots);
-        if (data.bodySignal !== undefined && data.bodySignal !== null && data.bodySignal.aborted) {
-          return Promise.reject(data.bodySignal.reason);
-        }
-        const contentType = __tbContentType(data.headers);
-        if (data.stream === null) {
-          if (contentType !== null && contentType.essence === 'application/x-www-form-urlencoded') {
-            return Promise.resolve(new FormData());
+        return __tbBodyCheckAbort(data, () => {
+          const contentType = __tbContentType(data.headers);
+          if (data.stream === null) {
+            if (contentType !== null && contentType.essence === 'application/x-www-form-urlencoded') {
+              return Promise.resolve(new FormData());
+            }
+            return Promise.reject(new TypeError('Body is not a form'));
           }
-          return Promise.reject(new TypeError('Body is not a form'));
-        }
-        return __tbConsumeBody(data)
-          .then(result => __tbFormDataFromBytes(result.bytes, contentType));
+          return __tbConsumeBody(data)
+            .then(result => __tbFormDataFromBytes(result.bytes, contentType));
+        });
       },
       writable: true, configurable: true,
     },

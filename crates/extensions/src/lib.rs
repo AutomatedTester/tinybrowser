@@ -1,3 +1,6 @@
+#[macro_use]
+mod wire_enum;
+
 mod api;
 mod content_script;
 mod crx;

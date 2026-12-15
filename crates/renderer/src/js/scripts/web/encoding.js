@@ -4,7 +4,6 @@ const __tbFileListData = host.slots('tinybrowser.filelist.data');
 const __tbReaderData = host.slots('tinybrowser.filereader.data');
 const __tbProgressData = host.slots('tinybrowser.progress.data');
 const __tbDecoderData = host.slots('tinybrowser.textdecoder.data');
-const __tbStreamData = host.slots('tinybrowser.readablestream.data');
 const __tbToLatin1 = bytes => {
   // https://tc39.es/ecma262/#sec-apply
   const parts = __tbPrivateArray();
@@ -14,7 +13,6 @@ const __tbToLatin1 = bytes => {
   return __tbArray.join(parts, '');
 };
 const __tbUtf8Encode = value => host.__tbUtf8Encode(__tbIDLString(value));
-const __tbUtf8Decode = bytes => host.__tbDecode(bytes, 'utf-8', false, true);
 const __tbEncoding = label => {
   const name = host.__tbEncodingName(String(label));
   return name === null || name === undefined

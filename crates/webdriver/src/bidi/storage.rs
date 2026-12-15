@@ -12,6 +12,7 @@ use crate::bidi::network::decode_bytes_value;
 use crate::bidi::protocol::{
     BidiError, BidiResult, optional_bool, optional_str, require_object, require_str,
 };
+use crate::session::{IntegralFloat, SafeIntegerError, parse_safe_integer};
 
 struct ResolvedPartition {
     user_context: UserContextId,
@@ -215,24 +216,12 @@ fn parse_expiry_secs(v: &Value) -> Result<u64, BidiError> {
     if let Some(secs) = v.as_u64() {
         return Ok(secs);
     }
-    if let Some(float) = v.as_f64() {
-        #[expect(
-            clippy::cast_precision_loss,
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "MAX_SAFE_INT (2^53 - 1) is exactly representable in f64"
-        )]
-        if float.is_finite()
-            && float >= 0.0
-            && float.fract() == 0.0
-            && float <= crate::session::MAX_SAFE_INT as f64
-        {
-            return Ok(float as u64);
-        }
+    match parse_safe_integer(v, IntegralFloat::Accept) {
+        Ok(number) if number >= 0 => Ok(number.unsigned_abs()),
+        Ok(_) | Err(SafeIntegerError::NotInteger | SafeIntegerError::OutOfRange { .. }) => Err(
+            BidiError::invalid_argument("expiry must be a non-negative integer"),
+        ),
     }
-    Err(BidiError::invalid_argument(
-        "expiry must be a non-negative integer",
-    ))
 }
 
 // https://w3c.github.io/webdriver-bidi/#command-storage-getCookies

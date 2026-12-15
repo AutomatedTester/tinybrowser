@@ -1768,18 +1768,23 @@ pub(super) fn construct_node_in_owner<'js>(
 
 pub(in crate::js::bindings) fn install_custom_construction(ctx: &Ctx<'_>) -> Result<()> {
     let globals = crate::js::bridge::object(ctx)?;
-    globals.set(
-        "__tbPushCustomConstruction",
-        crate::js::host_fn::function(globals.ctx(), 1, wrap_push_custom_construction)?,
-    )?;
-    globals.set(
-        "__tbDiscardCustomConstruction",
-        crate::js::host_fn::function(globals.ctx(), 1, wrap_discard_custom_construction)?,
-    )?;
-    globals.set(
-        "__tbHasCustomConstruction",
-        crate::js::host_fn::function(globals.ctx(), 0, wrap_has_custom_construction)?,
-    )?;
+    crate::js::host_fn::register_host_fns!(
+        globals,
+        globals.ctx(),
+        [
+            (
+                "__tbPushCustomConstruction",
+                1,
+                wrap_push_custom_construction
+            ),
+            (
+                "__tbDiscardCustomConstruction",
+                1,
+                wrap_discard_custom_construction
+            ),
+            ("__tbHasCustomConstruction", 0, wrap_has_custom_construction),
+        ],
+    );
     Ok(())
 }
 

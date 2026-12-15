@@ -243,8 +243,7 @@ impl ExtensionDnr {
         let permissions: Vec<Permission> = api_permissions.collect();
         let plain = permissions.contains(&Permission::DeclarativeNetRequest);
         let host_access = permissions.contains(&Permission::DeclarativeNetRequestWithHostAccess);
-        let base_url = Url::parse(&format!("{}/", package.id().host()))
-            .expect("an extension host is a valid url");
+        let base_url = package.id().base_url();
         let static_rulesets = static_rulesets(&package, &base_url)?;
         Ok(Self {
             id: package.id(),

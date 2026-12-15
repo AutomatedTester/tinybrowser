@@ -668,4 +668,43 @@ mod tests {
         assert!(matches("file:///*", "file:///tmp/x"));
         assert!(matches("file://*", "file:///tmp/x"));
     }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/common/manifest_handlers/permissions_parser.cc — Extension::kValidHostPermissionSchemes
+    #[test]
+    fn host_permissions_accept_the_declared_schemes_only() {
+        let accepted = [
+            "http://example.test/*",
+            "https://example.test/*",
+            "file:///*",
+            "ftp://example.test/*",
+            "ws://example.test/*",
+            "wss://example.test/*",
+            "uuid-in-package:abc",
+            "<all_urls>",
+            "*://*/*",
+        ];
+        for pattern in accepted {
+            assert!(
+                MatchPattern::parse(pattern)
+                    .expect("pattern")
+                    .is_valid_host_permission(),
+                "{pattern} should be a valid host permission"
+            );
+        }
+        let rejected = [
+            "chrome://settings/*",
+            "chrome-extension://abcdefghijklmnopabcdefghijklmnop/*",
+            "filesystem:foo",
+            "data:text/plain,hi",
+        ];
+        for pattern in rejected {
+            assert!(
+                !MatchPattern::parse(pattern)
+                    .expect("pattern")
+                    .is_valid_host_permission(),
+                "{pattern} should not be a valid host permission"
+            );
+        }
+        assert!(MatchPattern::parse("javascript:alert(1)").is_err());
+    }
 }

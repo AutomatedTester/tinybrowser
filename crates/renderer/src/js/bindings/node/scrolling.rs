@@ -289,26 +289,21 @@ crate::js::host_fn::host_fn!(wrap_convert_scroll_behavior = convert_scroll_behav
 
 pub(crate) fn install(ctx: &Ctx<'_>) -> Result<()> {
     let bridge = crate::js::bridge::object(ctx)?;
-    bridge.set(
-        "__tb_scroll_behavior",
-        crate::js::host_fn::function(bridge.ctx(), 1, wrap_convert_scroll_behavior)?,
-    )?;
-    bridge.set(
-        "__tb_viewport_scroll",
-        crate::js::host_fn::function(bridge.ctx(), 0, wrap_viewport_scroll_offset)?,
-    )?;
-    bridge.set(
-        "__tb_scroll_viewport",
-        crate::js::host_fn::function(bridge.ctx(), 3, wrap_scroll_viewport)?,
-    )?;
-    bridge.set(
-        "__tb_element_scroll_position",
-        crate::js::host_fn::function(bridge.ctx(), 2, wrap_host_element_scroll_position)?,
-    )?;
-    bridge.set(
-        "__tb_scroll_element",
-        crate::js::host_fn::function(bridge.ctx(), 4, wrap_host_scroll_element)?,
-    )?;
+    crate::js::host_fn::register_host_fns!(
+        bridge,
+        bridge.ctx(),
+        [
+            ("__tb_scroll_behavior", 1, wrap_convert_scroll_behavior),
+            ("__tb_viewport_scroll", 0, wrap_viewport_scroll_offset),
+            ("__tb_scroll_viewport", 3, wrap_scroll_viewport),
+            (
+                "__tb_element_scroll_position",
+                2,
+                wrap_host_element_scroll_position
+            ),
+            ("__tb_scroll_element", 4, wrap_host_scroll_element),
+        ],
+    );
     Ok(())
 }
 

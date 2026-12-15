@@ -4,8 +4,8 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::task::{Context, Poll, Waker};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 
 use bytes::Bytes;
 use net::{
@@ -18,38 +18,18 @@ use crate::bindings::tinybrowser::browser::types::{
     FetchError, FetchRequest, FetchResponse, Header, WebsocketMessage, WebsocketOpen,
     WebsocketRequest,
 };
+use crate::exchange::{Exchange, Slot, lock};
 
 pub(crate) type Answer = Result<FetchResponse, FetchError>;
 
-struct ExchangeState {
-    answer: Option<Answer>,
-    waker: Option<Waker>,
-}
-
-struct Exchange {
-    state: Mutex<ExchangeState>,
-}
-
-impl Exchange {
-    fn new() -> Self {
-        Self {
-            state: Mutex::new(ExchangeState {
-                answer: None,
-                waker: None,
-            }),
-        }
-    }
-}
-
 // https://websockets.spec.whatwg.org/#websocket-opening-handshake
 struct OpenState {
-    outcome: Option<Result<WebsocketOpen, FetchError>>,
-    waker: Option<Waker>,
+    open: Slot<Result<WebsocketOpen, FetchError>>,
     inbound: tokio::sync::mpsc::UnboundedSender<net::WireWebSocketReceived>,
 }
 
 pub(crate) struct HostTransport {
-    exchanges: Mutex<HashMap<u64, Arc<Exchange>>>,
+    exchanges: Mutex<HashMap<u64, Arc<Exchange<Answer>>>>,
     sockets: Mutex<HashMap<u64, OpenState>>,
     max_body_bytes: u64,
     next_id: AtomicU64,
@@ -69,14 +49,7 @@ impl HostTransport {
         let Some(exchange) = lock(&self.exchanges).remove(&id) else {
             return false;
         };
-        let waker = {
-            let mut state = lock(&exchange.state);
-            state.answer = Some(answer);
-            state.waker.take()
-        };
-        if let Some(waker) = waker {
-            waker.wake();
-        }
+        exchange.complete(answer);
         true
     }
 
@@ -99,8 +72,7 @@ impl HostTransport {
             let Some(state) = sockets.get_mut(&id) else {
                 return false;
             };
-            state.outcome = Some(outcome);
-            state.waker.take()
+            state.open.store(outcome)
         };
         if let Some(waker) = waker {
             waker.wake();
@@ -252,8 +224,7 @@ impl Transport for HostTransport {
             lock(&self.sockets).insert(
                 id,
                 OpenState {
-                    outcome: None,
-                    waker: None,
+                    open: Slot::new(),
                     inbound,
                 },
             );
@@ -332,13 +303,13 @@ impl Future for OpenSlot<'_> {
         let Some(state) = sockets.get_mut(&self.id) else {
             return Poll::Ready(Err(FetchError::Cancelled));
         };
-        if let Some(outcome) = state.outcome.take() {
-            drop(sockets);
-            self.done = true;
-            Poll::Ready(outcome)
-        } else {
-            state.waker = Some(cx.waker().clone());
-            Poll::Pending
+        match state.open.poll(cx) {
+            Poll::Ready(outcome) => {
+                drop(sockets);
+                self.done = true;
+                Poll::Ready(outcome)
+            }
+            Poll::Pending => Poll::Pending,
         }
     }
 }
@@ -354,7 +325,7 @@ impl Drop for OpenSlot<'_> {
 struct AnswerSlot<'a> {
     id: u64,
     transport: &'a HostTransport,
-    exchange: &'a Exchange,
+    exchange: &'a Exchange<Answer>,
     done: bool,
 }
 
@@ -362,14 +333,12 @@ impl Future for AnswerSlot<'_> {
     type Output = Answer;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Answer> {
-        let mut state = lock(&self.exchange.state);
-        if let Some(answer) = state.answer.take() {
-            drop(state);
-            self.done = true;
-            Poll::Ready(answer)
-        } else {
-            state.waker = Some(cx.waker().clone());
-            Poll::Pending
+        match self.exchange.poll(cx) {
+            Poll::Ready(answer) => {
+                self.done = true;
+                Poll::Ready(answer)
+            }
+            Poll::Pending => Poll::Pending,
         }
     }
 }
@@ -386,28 +355,12 @@ fn refused(reason: &str) -> NetError {
     NetError::Transport(TransportError::Connect(reason.into()))
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::AtomicBool;
-    use std::task::Wake;
+    use std::task::Waker;
 
     use super::*;
-
-    struct FlagWaker(AtomicBool);
-
-    impl Wake for FlagWaker {
-        fn wake(self: Arc<Self>) {
-            self.0.store(true, Ordering::SeqCst);
-        }
-
-        fn wake_by_ref(self: &Arc<Self>) {
-            self.0.store(true, Ordering::SeqCst);
-        }
-    }
+    use crate::exchange::FlagWaker;
 
     #[test]
     fn host_failures_map_to_transport_errors() {
@@ -435,7 +388,7 @@ mod tests {
         let exchange = Arc::new(Exchange::new());
         lock(&transport.exchanges).insert(7, Arc::clone(&exchange));
 
-        let flag = Arc::new(FlagWaker(AtomicBool::new(false)));
+        let flag = Arc::new(FlagWaker::new());
         let waker = Waker::from(Arc::clone(&flag));
         let mut cx = Context::from_waker(&waker);
         let mut slot = AnswerSlot {
@@ -445,10 +398,10 @@ mod tests {
             done: false,
         };
         assert!(Pin::new(&mut slot).poll(&mut cx).is_pending());
-        assert!(!flag.0.load(Ordering::SeqCst));
+        assert!(!flag.is_set());
 
         assert!(transport.complete(7, Err(FetchError::Timeout)));
-        assert!(flag.0.load(Ordering::SeqCst));
+        assert!(flag.is_set());
         assert!(matches!(
             Pin::new(&mut slot).poll(&mut cx),
             Poll::Ready(Err(FetchError::Timeout))
@@ -458,6 +411,6 @@ mod tests {
         lock(&transport.exchanges).insert(42, Arc::clone(&abandoned));
         assert!(transport.abandon(42));
         assert!(!transport.complete(42, Err(FetchError::Connect)));
-        assert!(lock(&abandoned.state).answer.is_none());
+        assert!(!abandoned.is_completed());
     }
 }

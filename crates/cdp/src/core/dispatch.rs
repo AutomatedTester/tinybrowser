@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -37,17 +38,6 @@ impl TargetClass {
             | (Self::Page, Target::Page(_))
             | (Self::Browser, Target::Browser) => true,
             (Self::Page, Target::Browser) | (Self::Browser, Target::Page(_)) => false,
-        }
-    }
-
-    #[cfg(test)]
-    fn overlaps(self, other: Self) -> bool {
-        match (self, other) {
-            (Self::Both, Self::Both | Self::Page | Self::Browser)
-            | (Self::Page | Self::Browser, Self::Both)
-            | (Self::Page, Self::Page)
-            | (Self::Browser, Self::Browser) => true,
-            (Self::Page, Self::Browser) | (Self::Browser, Self::Page) => false,
         }
     }
 }
@@ -206,684 +196,173 @@ struct Route {
     handler: Handler,
 }
 
-const ROUTES: &[Route] = &[
-    Route {
-        method: "Browser.getVersion",
-        target: TargetClass::Browser,
-        handler: Handler::Browser(BrowserHandler::GetVersion),
-    },
-    Route {
-        method: "Browser.close",
-        target: TargetClass::Browser,
-        handler: Handler::Browser(BrowserHandler::Close),
-    },
-    Route {
-        method: "Browser.setDownloadBehavior",
-        target: TargetClass::Browser,
-        handler: Handler::Accept(Accepted::NoDownloadPipeline),
-    },
-    Route {
-        method: "Target.setAutoAttach",
-        target: TargetClass::Browser,
-        handler: Handler::Browser(BrowserHandler::SetAutoAttach),
-    },
-    Route {
-        method: "Target.setAutoAttach",
-        target: TargetClass::Page,
-        handler: Handler::Accept(Accepted::PageHasNoChildTargets),
-    },
-    Route {
-        method: "Target.setDiscoverTargets",
-        target: TargetClass::Both,
-        handler: Handler::Browser(BrowserHandler::SetDiscoverTargets),
-    },
-    Route {
-        method: "Target.getTargetInfo",
-        target: TargetClass::Both,
-        handler: Handler::GetTargetInfo,
-    },
-    Route {
-        method: "Target.getTargets",
-        target: TargetClass::Both,
-        handler: Handler::Browser(BrowserHandler::GetTargets),
-    },
-    Route {
-        method: "Target.createTarget",
-        target: TargetClass::Both,
-        handler: Handler::Browser(BrowserHandler::CreateTarget),
-    },
-    Route {
-        method: "Target.closeTarget",
-        target: TargetClass::Both,
-        handler: Handler::Browser(BrowserHandler::CloseTarget),
-    },
-    Route {
-        method: "Target.createBrowserContext",
-        target: TargetClass::Browser,
-        handler: Handler::Browser(BrowserHandler::CreateBrowserContext),
-    },
-    Route {
-        method: "Target.disposeBrowserContext",
-        target: TargetClass::Browser,
-        handler: Handler::Browser(BrowserHandler::DisposeBrowserContext),
-    },
-    Route {
-        method: "Target.getBrowserContexts",
-        target: TargetClass::Browser,
-        handler: Handler::Browser(BrowserHandler::GetBrowserContexts),
-    },
-    Route {
-        method: "Target.attachToTarget",
-        target: TargetClass::Both,
-        handler: Handler::Browser(BrowserHandler::AttachToTarget),
-    },
-    Route {
-        method: "Target.attachToBrowserTarget",
-        target: TargetClass::Browser,
-        handler: Handler::Browser(BrowserHandler::AttachToBrowserTarget),
-    },
-    Route {
-        method: "Target.detachFromTarget",
-        target: TargetClass::Both,
-        handler: Handler::Browser(BrowserHandler::DetachFromTarget),
-    },
-    Route {
-        method: "Network.clearBrowserCookies",
-        target: TargetClass::Both,
-        handler: Handler::ClearBrowserCookies,
-    },
-    Route {
-        method: "Page.enable",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::Enable),
-    },
-    Route {
-        method: "Inspector.enable",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::InspectorEnable),
-    },
-    Route {
-        method: "Inspector.disable",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::InspectorDisable),
-    },
-    Route {
-        method: "Page.disable",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::Disable),
-    },
-    Route {
-        method: "Page.navigate",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::Navigate),
-    },
-    Route {
-        method: "Page.navigateToHistoryEntry",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::NavigateToHistoryEntry),
-    },
-    Route {
-        method: "Page.setDocumentContent",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::SetDocumentContent),
-    },
-    Route {
-        method: "Page.handleJavaScriptDialog",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::HandleJavaScriptDialog),
-    },
-    Route {
-        method: "Page.bringToFront",
-        target: TargetClass::Page,
-        handler: Handler::Accept(Accepted::FocusIsNotEngineState),
-    },
-    Route {
-        method: "Page.stopLoading",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::StopLoading),
-    },
-    Route {
-        method: "Page.captureScreenshot",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::CaptureScreenshot),
-    },
-    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-startScreencast
-    Route {
-        method: "Page.startScreencast",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::StartScreencast),
-    },
-    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-stopScreencast
-    Route {
-        method: "Page.stopScreencast",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::StopScreencast),
-    },
-    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-screencastFrameAck
-    Route {
-        method: "Page.screencastFrameAck",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::ScreencastFrameAck),
-    },
-    Route {
-        method: "Page.createIsolatedWorld",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::CreateIsolatedWorld),
-    },
-    Route {
-        method: "Page.setLifecycleEventsEnabled",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::SetLifecycleEventsEnabled),
-    },
-    Route {
-        method: "Page.getFrameTree",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::Script(ScriptMethod::GetFrameTree)),
-    },
-    Route {
-        method: "Page.getLayoutMetrics",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::Script(ScriptMethod::GetLayoutMetrics)),
-    },
-    Route {
-        method: "Page.getResourceTree",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::Script(ScriptMethod::GetResourceTree)),
-    },
-    Route {
-        method: "Page.reload",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::Script(ScriptMethod::Reload)),
-    },
-    Route {
-        method: "Page.addScriptToEvaluateOnNewDocument",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::Script(
-            ScriptMethod::AddScriptToEvaluateOnNewDocument,
-        )),
-    },
-    Route {
-        method: "Page.removeScriptToEvaluateOnNewDocument",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::Script(
-            ScriptMethod::RemoveScriptToEvaluateOnNewDocument,
-        )),
-    },
-    Route {
-        method: "Page.getNavigationHistory",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::Script(ScriptMethod::GetNavigationHistory)),
-    },
-    Route {
-        method: "Page.setFontFamilies",
-        target: TargetClass::Page,
-        handler: Handler::Accept(Accepted::RendererOwnsFonts),
-    },
-    Route {
-        method: "Runtime.enable",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::RuntimeEnable),
-    },
-    Route {
-        method: "Runtime.disable",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::RuntimeDisable),
-    },
-    Route {
-        method: "Runtime.evaluate",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::RuntimeEvaluate),
-    },
-    Route {
-        method: "Runtime.callFunctionOn",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::RuntimeCallFunctionOn),
-    },
-    Route {
-        method: "Runtime.compileScript",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::RuntimeCompileScript),
-    },
-    Route {
-        method: "Runtime.runScript",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::RuntimeRunScript),
-    },
-    Route {
-        method: "Emulation.setDefaultBackgroundColorOverride",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::SetDefaultBackgroundColorOverride),
-    },
-    Route {
-        method: "Network.getResponseBody",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::NetworkGetResponseBody),
-    },
-    Route {
-        method: "Network.setExtraHTTPHeaders",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::NetworkSetExtraHttpHeaders),
-    },
-    Route {
-        method: "Network.getCookies",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::NetworkGetCookies),
-    },
-    Route {
-        method: "Network.getAllCookies",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::NetworkGetAllCookies),
-    },
-    Route {
-        method: "Network.setCookie",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::NetworkSetCookie),
-    },
-    Route {
-        method: "Network.setCookies",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::NetworkSetCookies),
-    },
-    Route {
-        method: "Network.deleteCookies",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::NetworkDeleteCookies),
-    },
-    Route {
-        method: "Network.setBlockedURLs",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::NetworkSetBlockedUrls),
-    },
-    Route {
-        method: "Fetch.enable",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::FetchEnable),
-    },
-    Route {
-        method: "Fetch.disable",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::FetchDisable),
-    },
-    Route {
-        method: "Fetch.continueRequest",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::FetchContinueRequest),
-    },
-    Route {
-        method: "Fetch.continueResponse",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::FetchContinueResponse),
-    },
-    Route {
-        method: "Fetch.fulfillRequest",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::FetchFulfillRequest),
-    },
-    Route {
-        method: "Fetch.failRequest",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::FetchFailRequest),
-    },
-    Route {
-        method: "Runtime.getProperties",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::Script(ScriptMethod::GetProperties)),
-    },
-    Route {
-        method: "Runtime.addBinding",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::RuntimeAddBinding),
-    },
-    Route {
-        method: "Runtime.releaseObject",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::RuntimeReleaseObject),
-    },
-    Route {
-        method: "Runtime.releaseObjectGroup",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::RuntimeReleaseObjectGroup),
-    },
-    Route {
-        method: "Runtime.runIfWaitingForDebugger",
-        target: TargetClass::Page,
-        handler: Handler::Accept(Accepted::WaitingForDebugger),
-    },
-    Route {
-        method: "DOM.enable",
-        target: TargetClass::Page,
-        handler: Handler::Accept(Accepted::DomainWithoutEvents),
-    },
-    Route {
-        method: "DOM.disable",
-        target: TargetClass::Page,
-        handler: Handler::Accept(Accepted::DomainWithoutEvents),
-    },
-    Route {
-        method: "DOM.getDocument",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::Script(ScriptMethod::DomGetDocument)),
-    },
-    Route {
-        method: "DOM.querySelector",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::Script(ScriptMethod::DomQuerySelector)),
-    },
-    Route {
-        method: "DOM.querySelectorAll",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::Script(ScriptMethod::DomQuerySelectorAll)),
-    },
-    Route {
-        method: "DOM.describeNode",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::Script(ScriptMethod::DomDescribeNode)),
-    },
-    Route {
-        method: "DOM.getOuterHTML",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::Script(ScriptMethod::DomGetOuterHtml)),
-    },
-    Route {
-        method: "DOM.getAttributes",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::Script(ScriptMethod::DomGetAttributes)),
-    },
-    Route {
-        method: "DOM.resolveNode",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::Script(ScriptMethod::DomResolveNode)),
-    },
-    Route {
-        method: "DOM.getNodeForLocation",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::Script(ScriptMethod::DomGetNodeForLocation)),
-    },
-    Route {
-        method: "DOM.getBoxModel",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::Script(ScriptMethod::DomGetBoxModel)),
-    },
-    Route {
-        method: "DOM.getContentQuads",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::Script(ScriptMethod::DomGetContentQuads)),
-    },
-    Route {
-        method: "DOM.scrollIntoViewIfNeeded",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::Script(ScriptMethod::DomScrollIntoViewIfNeeded)),
-    },
-    Route {
-        method: "DOM.focus",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::Script(ScriptMethod::DomFocus)),
-    },
-    Route {
-        method: "DOM.setAttributeValue",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::Script(ScriptMethod::DomSetAttributeValue)),
-    },
-    Route {
-        method: "DOM.removeAttribute",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::Script(ScriptMethod::DomRemoveAttribute)),
-    },
-    Route {
-        method: "DOM.removeNode",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::Script(ScriptMethod::DomRemoveNode)),
-    },
-    Route {
-        method: "DOM.requestChildNodes",
-        target: TargetClass::Page,
-        handler: Handler::Accept(Accepted::DomainWithoutEvents),
-    },
-    Route {
-        method: "DOM.setFileInputFiles",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::Script(ScriptMethod::DomSetFileInputFiles)),
-    },
-    Route {
-        method: "Input.dispatchMouseEvent",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::Script(ScriptMethod::InputMouseEvent)),
-    },
-    Route {
-        method: "Input.dispatchKeyEvent",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::Script(ScriptMethod::InputKeyEvent)),
-    },
-    Route {
-        method: "Input.insertText",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::Script(ScriptMethod::InputInsertText)),
-    },
-    Route {
-        method: "Input.dispatchTouchEvent",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::Script(ScriptMethod::InputTouchEvent)),
-    },
-    Route {
-        method: "Input.emulateTouchFromMouseEvent",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::Script(
-            ScriptMethod::InputEmulateTouchFromMouse,
-        )),
-    },
-    Route {
-        method: "Input.setInterceptDrags",
-        target: TargetClass::Page,
-        handler: Handler::Accept(Accepted::DomainWithoutEvents),
-    },
-    Route {
-        method: "CSS.enable",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::CssEnable),
-    },
-    Route {
-        method: "CSS.disable",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::CssDisable),
-    },
-    Route {
-        method: "CSS.getComputedStyleForNode",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::Script(
-            ScriptMethod::CssGetComputedStyleForNode,
-        )),
-    },
-    Route {
-        method: "Accessibility.enable",
-        target: TargetClass::Page,
-        handler: Handler::Accept(Accepted::DomainWithoutEvents),
-    },
-    Route {
-        method: "Accessibility.disable",
-        target: TargetClass::Page,
-        handler: Handler::Accept(Accepted::DomainWithoutEvents),
-    },
-    Route {
-        method: "Accessibility.getFullAXTree",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::Script(
-            ScriptMethod::AccessibilityGetFullAxTree,
-        )),
-    },
-    Route {
-        method: "Tracing.end",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::TracingEnd),
-    },
-    Route {
-        method: "Storage.getStorageKey",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::Script(ScriptMethod::GetStorageKey)),
-    },
-    Route {
-        method: "Storage.getCookies",
-        target: TargetClass::Both,
-        handler: Handler::StorageGetCookies,
-    },
-    Route {
-        method: "Storage.setCookies",
-        target: TargetClass::Both,
-        handler: Handler::StorageSetCookies,
-    },
-    Route {
-        method: "Storage.clearCookies",
-        target: TargetClass::Both,
-        handler: Handler::StorageClearCookies,
-    },
-    Route {
-        method: "Log.enable",
-        target: TargetClass::Both,
-        handler: Handler::Accept(Accepted::DomainWithoutEvents),
-    },
-    Route {
-        method: "Log.disable",
-        target: TargetClass::Both,
-        handler: Handler::Accept(Accepted::DomainWithoutEvents),
-    },
-    Route {
-        method: "Network.enable",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::NetworkEnable),
-    },
-    Route {
-        method: "Network.enable",
-        target: TargetClass::Browser,
-        handler: Handler::Accept(Accepted::DomainWithoutEvents),
-    },
-    Route {
-        method: "Network.disable",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::NetworkDisable),
-    },
-    Route {
-        method: "Network.disable",
-        target: TargetClass::Browser,
-        handler: Handler::Accept(Accepted::DomainWithoutEvents),
-    },
-    Route {
-        method: "Network.clearBrowserCache",
-        target: TargetClass::Both,
-        handler: Handler::ClearBrowserCache,
-    },
-    Route {
-        method: "Network.setBypassServiceWorker",
-        target: TargetClass::Page,
-        handler: Handler::Accept(Accepted::NoServiceWorkerInterception),
-    },
-    Route {
-        method: "Network.setCacheDisabled",
-        target: TargetClass::Both,
-        handler: Handler::SetCacheDisabled,
-    },
-    Route {
-        method: "Network.setUserAgentOverride",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::Script(ScriptMethod::SetUserAgentOverride)),
-    },
-    Route {
-        method: "Emulation.setUserAgentOverride",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::Script(ScriptMethod::SetUserAgentOverride)),
-    },
-    Route {
-        method: "Emulation.setFocusEmulationEnabled",
-        target: TargetClass::Both,
-        handler: Handler::Accept(Accepted::FocusIsNotEngineState),
-    },
-    Route {
-        method: "Emulation.setEmulatedMedia",
-        target: TargetClass::Page,
-        handler: Handler::Accept(Accepted::DefaultEmulatedMedia),
-    },
-    Route {
-        method: "Emulation.setDeviceMetricsOverride",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::Script(ScriptMethod::SetDeviceMetricsOverride)),
-    },
-    Route {
-        method: "Emulation.clearDeviceMetricsOverride",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::Script(
-            ScriptMethod::ClearDeviceMetricsOverride,
-        )),
-    },
-    Route {
-        method: "Emulation.setTimezoneOverride",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::Script(ScriptMethod::SetTimezoneOverride)),
-    },
-    Route {
-        method: "Emulation.setLocaleOverride",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::Script(ScriptMethod::SetLocaleOverride)),
-    },
-    Route {
-        method: "Emulation.setGeolocationOverride",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::Script(ScriptMethod::SetGeolocationOverride)),
-    },
-    Route {
-        method: "Emulation.clearGeolocationOverride",
-        target: TargetClass::Page,
-        handler: Handler::Page(PageHandler::Script(ScriptMethod::ClearGeolocationOverride)),
-    },
-    // https://chromedevtools.github.io/devtools-protocol/tot/Extensions — Chrome exposes the domain only when an extension is loaded; we always route it so a client can install the first one
-    Route {
-        method: "Extensions.loadUnpacked",
-        target: TargetClass::Both,
-        handler: Handler::Extensions(ExtensionsHandler::LoadUnpacked),
-    },
-    Route {
-        method: "Extensions.uninstall",
-        target: TargetClass::Both,
-        handler: Handler::Extensions(ExtensionsHandler::Uninstall),
-    },
-    Route {
-        method: "Extensions.triggerAction",
-        target: TargetClass::Both,
-        handler: Handler::Extensions(ExtensionsHandler::TriggerAction),
-    },
-    Route {
-        method: "Extensions.getExtensions",
-        target: TargetClass::Both,
-        handler: Handler::Extensions(ExtensionsHandler::GetExtensions),
-    },
-    Route {
-        method: "Extensions.getStorageItems",
-        target: TargetClass::Both,
-        handler: Handler::Extensions(ExtensionsHandler::GetStorageItems),
-    },
-    Route {
-        method: "Extensions.setStorageItems",
-        target: TargetClass::Both,
-        handler: Handler::Extensions(ExtensionsHandler::SetStorageItems),
-    },
-    Route {
-        method: "Extensions.removeStorageItems",
-        target: TargetClass::Both,
-        handler: Handler::Extensions(ExtensionsHandler::RemoveStorageItems),
-    },
-    Route {
-        method: "Extensions.clearStorageItems",
-        target: TargetClass::Both,
-        handler: Handler::Extensions(ExtensionsHandler::ClearStorageItems),
-    },
-    Route {
-        method: "Overlay.enable",
-        target: TargetClass::Both,
-        handler: Handler::Accept(Accepted::DomainWithoutEvents),
-    },
-    Route {
-        method: "Overlay.disable",
-        target: TargetClass::Both,
-        handler: Handler::Accept(Accepted::DomainWithoutEvents),
-    },
-];
+macro_rules! route_handler {
+    (Browser($v:ident)) => {
+        Handler::Browser(BrowserHandler::$v)
+    };
+    (Accept($v:ident)) => {
+        Handler::Accept(Accepted::$v)
+    };
+    (Extensions($v:ident)) => {
+        Handler::Extensions(ExtensionsHandler::$v)
+    };
+    (Page($v:ident)) => {
+        Handler::Page(PageHandler::$v)
+    };
+    (Script($v:ident)) => {
+        Handler::Page(PageHandler::Script(ScriptMethod::$v))
+    };
+    ($v:ident) => {
+        Handler::$v
+    };
+}
+
+macro_rules! routes {
+    ($($method:literal => $target:ident : $kind:ident $(( $inner:ident ))?,)*) => {
+        &[
+            $(Route {
+                method: $method,
+                target: TargetClass::$target,
+                handler: route_handler!($kind $(( $inner ))?),
+            }),*
+        ]
+    };
+}
+
+const ROUTES: &[Route] = routes! {
+    "Browser.getVersion" => Browser: Browser(GetVersion),
+    "Browser.close" => Browser: Browser(Close),
+    "Browser.setDownloadBehavior" => Browser: Accept(NoDownloadPipeline),
+    "Target.setAutoAttach" => Browser: Browser(SetAutoAttach),
+    "Target.setAutoAttach" => Page: Accept(PageHasNoChildTargets),
+    "Target.setDiscoverTargets" => Both: Browser(SetDiscoverTargets),
+    "Target.getTargetInfo" => Both: GetTargetInfo,
+    "Target.getTargets" => Both: Browser(GetTargets),
+    "Target.createTarget" => Both: Browser(CreateTarget),
+    "Target.closeTarget" => Both: Browser(CloseTarget),
+    "Target.createBrowserContext" => Browser: Browser(CreateBrowserContext),
+    "Target.disposeBrowserContext" => Browser: Browser(DisposeBrowserContext),
+    "Target.getBrowserContexts" => Browser: Browser(GetBrowserContexts),
+    "Target.attachToTarget" => Both: Browser(AttachToTarget),
+    "Target.attachToBrowserTarget" => Browser: Browser(AttachToBrowserTarget),
+    "Target.detachFromTarget" => Both: Browser(DetachFromTarget),
+    "Network.clearBrowserCookies" => Both: ClearBrowserCookies,
+    "Page.enable" => Page: Page(Enable),
+    "Inspector.enable" => Page: Page(InspectorEnable),
+    "Inspector.disable" => Page: Page(InspectorDisable),
+    "Page.disable" => Page: Page(Disable),
+    "Page.navigate" => Page: Page(Navigate),
+    "Page.navigateToHistoryEntry" => Page: Page(NavigateToHistoryEntry),
+    "Page.setDocumentContent" => Page: Page(SetDocumentContent),
+    "Page.handleJavaScriptDialog" => Page: Page(HandleJavaScriptDialog),
+    "Page.bringToFront" => Page: Accept(FocusIsNotEngineState),
+    "Page.stopLoading" => Page: Page(StopLoading),
+    "Page.captureScreenshot" => Page: Page(CaptureScreenshot),
+    "Page.startScreencast" => Page: Page(StartScreencast),
+    "Page.stopScreencast" => Page: Page(StopScreencast),
+    "Page.screencastFrameAck" => Page: Page(ScreencastFrameAck),
+    "Page.createIsolatedWorld" => Page: Page(CreateIsolatedWorld),
+    "Page.setLifecycleEventsEnabled" => Page: Page(SetLifecycleEventsEnabled),
+    "Page.getFrameTree" => Page: Script(GetFrameTree),
+    "Page.getLayoutMetrics" => Page: Script(GetLayoutMetrics),
+    "Page.getResourceTree" => Page: Script(GetResourceTree),
+    "Page.reload" => Page: Script(Reload),
+    "Page.addScriptToEvaluateOnNewDocument" => Page: Script(AddScriptToEvaluateOnNewDocument),
+    "Page.removeScriptToEvaluateOnNewDocument" => Page: Script(RemoveScriptToEvaluateOnNewDocument),
+    "Page.getNavigationHistory" => Page: Script(GetNavigationHistory),
+    "Page.setFontFamilies" => Page: Accept(RendererOwnsFonts),
+    "Runtime.enable" => Page: Page(RuntimeEnable),
+    "Runtime.disable" => Page: Page(RuntimeDisable),
+    "Runtime.evaluate" => Page: Page(RuntimeEvaluate),
+    "Runtime.callFunctionOn" => Page: Page(RuntimeCallFunctionOn),
+    "Runtime.compileScript" => Page: Page(RuntimeCompileScript),
+    "Runtime.runScript" => Page: Page(RuntimeRunScript),
+    "Emulation.setDefaultBackgroundColorOverride" => Page: Page(SetDefaultBackgroundColorOverride),
+    "Network.getResponseBody" => Page: Page(NetworkGetResponseBody),
+    "Network.setExtraHTTPHeaders" => Page: Page(NetworkSetExtraHttpHeaders),
+    "Network.getCookies" => Page: Page(NetworkGetCookies),
+    "Network.getAllCookies" => Page: Page(NetworkGetAllCookies),
+    "Network.setCookie" => Page: Page(NetworkSetCookie),
+    "Network.setCookies" => Page: Page(NetworkSetCookies),
+    "Network.deleteCookies" => Page: Page(NetworkDeleteCookies),
+    "Network.setBlockedURLs" => Page: Page(NetworkSetBlockedUrls),
+    "Fetch.enable" => Page: Page(FetchEnable),
+    "Fetch.disable" => Page: Page(FetchDisable),
+    "Fetch.continueRequest" => Page: Page(FetchContinueRequest),
+    "Fetch.continueResponse" => Page: Page(FetchContinueResponse),
+    "Fetch.fulfillRequest" => Page: Page(FetchFulfillRequest),
+    "Fetch.failRequest" => Page: Page(FetchFailRequest),
+    "Runtime.getProperties" => Page: Script(GetProperties),
+    "Runtime.addBinding" => Page: Page(RuntimeAddBinding),
+    "Runtime.releaseObject" => Page: Page(RuntimeReleaseObject),
+    "Runtime.releaseObjectGroup" => Page: Page(RuntimeReleaseObjectGroup),
+    "Runtime.runIfWaitingForDebugger" => Page: Accept(WaitingForDebugger),
+    "DOM.enable" => Page: Accept(DomainWithoutEvents),
+    "DOM.disable" => Page: Accept(DomainWithoutEvents),
+    "DOM.getDocument" => Page: Script(DomGetDocument),
+    "DOM.querySelector" => Page: Script(DomQuerySelector),
+    "DOM.querySelectorAll" => Page: Script(DomQuerySelectorAll),
+    "DOM.describeNode" => Page: Script(DomDescribeNode),
+    "DOM.getOuterHTML" => Page: Script(DomGetOuterHtml),
+    "DOM.getAttributes" => Page: Script(DomGetAttributes),
+    "DOM.resolveNode" => Page: Script(DomResolveNode),
+    "DOM.getNodeForLocation" => Page: Script(DomGetNodeForLocation),
+    "DOM.getBoxModel" => Page: Script(DomGetBoxModel),
+    "DOM.getContentQuads" => Page: Script(DomGetContentQuads),
+    "DOM.scrollIntoViewIfNeeded" => Page: Script(DomScrollIntoViewIfNeeded),
+    "DOM.focus" => Page: Script(DomFocus),
+    "DOM.setAttributeValue" => Page: Script(DomSetAttributeValue),
+    "DOM.removeAttribute" => Page: Script(DomRemoveAttribute),
+    "DOM.removeNode" => Page: Script(DomRemoveNode),
+    "DOM.requestChildNodes" => Page: Accept(DomainWithoutEvents),
+    "DOM.setFileInputFiles" => Page: Script(DomSetFileInputFiles),
+    "Input.dispatchMouseEvent" => Page: Script(InputMouseEvent),
+    "Input.dispatchKeyEvent" => Page: Script(InputKeyEvent),
+    "Input.insertText" => Page: Script(InputInsertText),
+    "Input.dispatchTouchEvent" => Page: Script(InputTouchEvent),
+    "Input.emulateTouchFromMouseEvent" => Page: Script(InputEmulateTouchFromMouse),
+    "Input.setInterceptDrags" => Page: Accept(DomainWithoutEvents),
+    "CSS.enable" => Page: Page(CssEnable),
+    "CSS.disable" => Page: Page(CssDisable),
+    "CSS.getComputedStyleForNode" => Page: Script(CssGetComputedStyleForNode),
+    "Accessibility.enable" => Page: Accept(DomainWithoutEvents),
+    "Accessibility.disable" => Page: Accept(DomainWithoutEvents),
+    "Accessibility.getFullAXTree" => Page: Script(AccessibilityGetFullAxTree),
+    "Tracing.end" => Page: Page(TracingEnd),
+    "Storage.getStorageKey" => Page: Script(GetStorageKey),
+    "Storage.getCookies" => Both: StorageGetCookies,
+    "Storage.setCookies" => Both: StorageSetCookies,
+    "Storage.clearCookies" => Both: StorageClearCookies,
+    "Log.enable" => Both: Accept(DomainWithoutEvents),
+    "Log.disable" => Both: Accept(DomainWithoutEvents),
+    "Network.enable" => Page: Page(NetworkEnable),
+    "Network.enable" => Browser: Accept(DomainWithoutEvents),
+    "Network.disable" => Page: Page(NetworkDisable),
+    "Network.disable" => Browser: Accept(DomainWithoutEvents),
+    "Network.clearBrowserCache" => Both: ClearBrowserCache,
+    "Network.setBypassServiceWorker" => Page: Accept(NoServiceWorkerInterception),
+    "Network.setCacheDisabled" => Both: SetCacheDisabled,
+    "Network.setUserAgentOverride" => Page: Script(SetUserAgentOverride),
+    "Emulation.setUserAgentOverride" => Page: Script(SetUserAgentOverride),
+    "Emulation.setFocusEmulationEnabled" => Both: Accept(FocusIsNotEngineState),
+    "Emulation.setEmulatedMedia" => Page: Accept(DefaultEmulatedMedia),
+    "Emulation.setDeviceMetricsOverride" => Page: Script(SetDeviceMetricsOverride),
+    "Emulation.clearDeviceMetricsOverride" => Page: Script(ClearDeviceMetricsOverride),
+    "Emulation.setTimezoneOverride" => Page: Script(SetTimezoneOverride),
+    "Emulation.setLocaleOverride" => Page: Script(SetLocaleOverride),
+    "Emulation.setGeolocationOverride" => Page: Script(SetGeolocationOverride),
+    "Emulation.clearGeolocationOverride" => Page: Script(ClearGeolocationOverride),
+    "Extensions.loadUnpacked" => Both: Extensions(LoadUnpacked),
+    "Extensions.uninstall" => Both: Extensions(Uninstall),
+    "Extensions.triggerAction" => Both: Extensions(TriggerAction),
+    "Extensions.getExtensions" => Both: Extensions(GetExtensions),
+    "Extensions.getStorageItems" => Both: Extensions(GetStorageItems),
+    "Extensions.setStorageItems" => Both: Extensions(SetStorageItems),
+    "Extensions.removeStorageItems" => Both: Extensions(RemoveStorageItems),
+    "Extensions.clearStorageItems" => Both: Extensions(ClearStorageItems),
+    "Overlay.enable" => Both: Accept(DomainWithoutEvents),
+    "Overlay.disable" => Both: Accept(DomainWithoutEvents),
+};
 
 pub(crate) fn route(method: &str, target: &Target) -> Option<Handler> {
     ROUTES
@@ -1949,6 +1428,24 @@ async fn target_node(
     }
 }
 
+async fn with_target_node<T, F, Fut>(
+    tab: &TabHandle,
+    target: &crate::core::params::NodeTarget,
+    on_missing: impl FnOnce() -> Result<T, DispatchError>,
+    run: F,
+) -> Result<T, DispatchError>
+where
+    F: FnOnce(u64) -> Fut,
+    Fut: Future<Output = Result<T, DispatchError>>,
+{
+    let node = match target_node(tab, target).await? {
+        TargetNode::Default => 0,
+        TargetNode::Node(id) => id,
+        TargetNode::Missing => return on_missing(),
+    };
+    run(node).await
+}
+
 fn missing_node() -> DispatchError {
     DispatchError::Failed("Could not find node with given id".to_owned())
 }
@@ -2062,12 +1559,13 @@ pub(crate) async fn dom_describe_node(
     params: RawParams<'_>,
 ) -> Result<Value, DispatchError> {
     let target: crate::core::params::NodeTarget = params.parse()?;
-    let node = match target_node(tab, &target).await? {
-        TargetNode::Default => 0,
-        TargetNode::Node(id) => id,
-        TargetNode::Missing => return Err(missing_node()),
-    };
-    let reply = dom_request(tab, DomRequest::DescribeNode { node }).await?;
+    let reply = with_target_node(
+        tab,
+        &target,
+        || Err(missing_node()),
+        |node| dom_request(tab, DomRequest::DescribeNode { node }),
+    )
+    .await?;
     let DomReply::Described { node } = reply else {
         return Err(DispatchError::BadHelperReply("DOM.describeNode"));
     };
@@ -2087,11 +1585,13 @@ pub(crate) async fn dom_outer_html(
             "nodeId, backendNodeId, or objectId".to_owned(),
         ));
     }
-    let node = match target_node(tab, &target).await? {
-        TargetNode::Node(id) => id,
-        TargetNode::Default | TargetNode::Missing => return Err(missing_node()),
-    };
-    let reply = dom_request(tab, DomRequest::GetOuterHtml { node }).await?;
+    let reply = with_target_node(
+        tab,
+        &target,
+        || Err(missing_node()),
+        |node| dom_request(tab, DomRequest::GetOuterHtml { node }),
+    )
+    .await?;
     let DomReply::OuterHtml { outer_html } = reply else {
         return Err(DispatchError::BadHelperReply("DOM.getOuterHTML"));
     };
@@ -2108,11 +1608,13 @@ pub(crate) async fn dom_attributes(
             "nodeId, backendNodeId, or objectId".to_owned(),
         ));
     }
-    let node = match target_node(tab, &target).await? {
-        TargetNode::Node(id) => id,
-        TargetNode::Default | TargetNode::Missing => return Err(missing_node()),
-    };
-    let reply = dom_request(tab, DomRequest::GetAttributes { node }).await?;
+    let reply = with_target_node(
+        tab,
+        &target,
+        || Err(missing_node()),
+        |node| dom_request(tab, DomRequest::GetAttributes { node }),
+    )
+    .await?;
     let DomReply::Attributes { attributes } = reply else {
         return Err(DispatchError::BadHelperReply("DOM.getAttributes"));
     };
@@ -2125,34 +1627,37 @@ pub(crate) async fn dom_resolve_node(
     world: Option<&str>,
 ) -> Result<Value, DispatchError> {
     let target: crate::core::params::NodeTarget = params.parse()?;
-    let node = match target_node(tab, &target).await? {
-        TargetNode::Default => 0,
-        TargetNode::Node(id) => id,
-        TargetNode::Missing => return Ok(json!({"object": {"type": "undefined"}})),
-    };
-    let reply = dom_request(
+    with_target_node(
         tab,
-        DomRequest::ResolveNode {
-            node,
-            world: world.map(str::to_owned),
+        &target,
+        || Ok(json!({"object": {"type": "undefined"}})),
+        |node| async move {
+            let reply = dom_request(
+                tab,
+                DomRequest::ResolveNode {
+                    node,
+                    world: world.map(str::to_owned),
+                },
+            )
+            .await?;
+            let DomReply::Resolved { object } = reply else {
+                return Err(DispatchError::BadHelperReply("DOM.resolveNode"));
+            };
+            Ok(json!({
+                "object": object.map_or_else(
+                    || json!({"type": "undefined"}),
+                    |object| json!({
+                        "type": "object",
+                        "subtype": "node",
+                        "objectId": object.object_id,
+                        "className": object.class_name,
+                        "description": object.description,
+                    }),
+                ),
+            }))
         },
     )
-    .await?;
-    let DomReply::Resolved { object } = reply else {
-        return Err(DispatchError::BadHelperReply("DOM.resolveNode"));
-    };
-    Ok(json!({
-        "object": object.map_or_else(
-            || json!({"type": "undefined"}),
-            |object| json!({
-                "type": "object",
-                "subtype": "node",
-                "objectId": object.object_id,
-                "className": object.class_name,
-                "description": object.description,
-            }),
-        ),
-    }))
+    .await
 }
 
 // https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-getNodeForLocation
@@ -2189,14 +1694,13 @@ pub(crate) async fn dom_box_model(
     params: RawParams<'_>,
 ) -> Result<Value, DispatchError> {
     let target: crate::core::params::NodeTarget = params.parse()?;
-    let node = match target_node(tab, &target).await? {
-        TargetNode::Default => 0,
-        TargetNode::Node(id) => id,
-        TargetNode::Missing => {
-            return Err(DispatchError::Failed("Could not compute box model.".into()));
-        }
-    };
-    let reply = dom_request(tab, DomRequest::GetBoxModel { node }).await?;
+    let reply = with_target_node(
+        tab,
+        &target,
+        || Err(DispatchError::Failed("Could not compute box model.".into())),
+        |node| dom_request(tab, DomRequest::GetBoxModel { node }),
+    )
+    .await?;
     let DomReply::BoxModel { model } = reply else {
         return Err(DispatchError::BadHelperReply("DOM.getBoxModel"));
     };
@@ -2220,16 +1724,19 @@ pub(crate) async fn dom_content_quads(
     params: RawParams<'_>,
 ) -> Result<Value, DispatchError> {
     let target: crate::core::params::NodeTarget = params.parse()?;
-    let node = match target_node(tab, &target).await? {
-        TargetNode::Default => 0,
-        TargetNode::Node(id) => id,
-        TargetNode::Missing => return Ok(json!({"quads": []})),
-    };
-    let reply = dom_request(tab, DomRequest::GetContentQuads { node }).await?;
-    let DomReply::ContentQuads { quads } = reply else {
-        return Err(DispatchError::BadHelperReply("DOM.getContentQuads"));
-    };
-    Ok(json!({"quads": quads}))
+    with_target_node(
+        tab,
+        &target,
+        || Ok(json!({"quads": []})),
+        |node| async move {
+            let reply = dom_request(tab, DomRequest::GetContentQuads { node }).await?;
+            let DomReply::ContentQuads { quads } = reply else {
+                return Err(DispatchError::BadHelperReply("DOM.getContentQuads"));
+            };
+            Ok(json!({"quads": quads}))
+        },
+    )
+    .await
 }
 
 // https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-scrollIntoViewIfNeeded
@@ -2238,16 +1745,19 @@ pub(crate) async fn dom_scroll_into_view_if_needed(
     params: RawParams<'_>,
 ) -> Result<Value, DispatchError> {
     let target: crate::core::params::NodeTarget = params.parse()?;
-    let node = match target_node(tab, &target).await? {
-        TargetNode::Default => 0,
-        TargetNode::Node(id) => id,
-        TargetNode::Missing => return Ok(json!({})),
-    };
-    let reply = dom_request(tab, DomRequest::ScrollIntoViewIfNeeded { node }).await?;
-    let DomReply::Unit = reply else {
-        return Err(DispatchError::BadHelperReply("DOM.scrollIntoViewIfNeeded"));
-    };
-    Ok(json!({}))
+    with_target_node(
+        tab,
+        &target,
+        || Ok(json!({})),
+        |node| async move {
+            let reply = dom_request(tab, DomRequest::ScrollIntoViewIfNeeded { node }).await?;
+            let DomReply::Unit = reply else {
+                return Err(DispatchError::BadHelperReply("DOM.scrollIntoViewIfNeeded"));
+            };
+            Ok(json!({}))
+        },
+    )
+    .await
 }
 
 async fn resolve_target_object_id(
@@ -2257,11 +1767,13 @@ async fn resolve_target_object_id(
     if let Some(object_id) = &target.object {
         return Ok(object_id.clone());
     }
-    let node = match target_node(tab, target).await? {
-        TargetNode::Node(id) => id,
-        TargetNode::Default | TargetNode::Missing => return Err(missing_node()),
-    };
-    let reply = dom_request(tab, DomRequest::ResolveNode { node, world: None }).await?;
+    let reply = with_target_node(
+        tab,
+        target,
+        || Err(missing_node()),
+        |node| dom_request(tab, DomRequest::ResolveNode { node, world: None }),
+    )
+    .await?;
     let DomReply::Resolved { object } = reply else {
         return Err(DispatchError::BadHelperReply("DOM.resolveNode"));
     };
@@ -2850,15 +2362,7 @@ pub(crate) fn next_exception_id() -> u64 {
 }
 
 pub(crate) fn exception_reply(error: &TabError) -> Value {
-    json!({
-        "result": {"type": "undefined"},
-        "exceptionDetails": {
-            "exceptionId": next_exception_id(),
-            "text": error.to_string(),
-            "lineNumber": 0,
-            "columnNumber": 0,
-        },
-    })
+    exception_text_reply(&error.to_string())
 }
 
 pub(crate) fn exception_text_reply(text: &str) -> Value {
@@ -3057,10 +2561,23 @@ pub(crate) fn attach_session(reply: &mut Value, session: Option<&str>) {
 #[cfg(test)]
 mod tests {
     use super::{
-        ROUTES, arguments_expression, capture_side, get_properties_script, secure_context_type,
+        ROUTES, TargetClass, arguments_expression, capture_side, get_properties_script,
+        secure_context_type,
     };
     use crate::core::params::{CallArgument, GetProperties, RawParams, SetDeviceMetrics};
     use serde_json::json;
+
+    impl TargetClass {
+        fn overlaps(self, other: Self) -> bool {
+            match (self, other) {
+                (Self::Both, Self::Both | Self::Page | Self::Browser)
+                | (Self::Page | Self::Browser, Self::Both)
+                | (Self::Page, Self::Page)
+                | (Self::Browser, Self::Browser) => true,
+                (Self::Page, Self::Browser) | (Self::Browser, Self::Page) => false,
+            }
+        }
+    }
 
     #[test]
     fn device_metrics_require_integers_in_range() {

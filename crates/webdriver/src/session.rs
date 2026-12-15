@@ -26,6 +26,52 @@ pub(crate) fn is_safe_i64(n: i64) -> bool {
     n.unsigned_abs() <= MAX_SAFE_INT
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum IntegralFloat {
+    Accept,
+    Reject,
+}
+
+pub(crate) enum SafeIntegerError {
+    NotInteger,
+    OutOfRange { negative: bool },
+}
+
+pub(crate) fn parse_safe_integer(
+    value: &Value,
+    integral_float: IntegralFloat,
+) -> Result<i64, SafeIntegerError> {
+    if let Some(number) = value.as_i64() {
+        return if is_safe_i64(number) {
+            Ok(number)
+        } else {
+            Err(SafeIntegerError::OutOfRange {
+                negative: number < 0,
+            })
+        };
+    }
+    if let Some(number) = value.as_u64() {
+        return i64::try_from(number)
+            .ok()
+            .filter(|number| is_safe_i64(*number))
+            .ok_or(SafeIntegerError::OutOfRange { negative: false });
+    }
+    if matches!(integral_float, IntegralFloat::Accept)
+        && let Some(float) = value.as_f64()
+    {
+        #[expect(
+            clippy::cast_precision_loss,
+            clippy::cast_possible_truncation,
+            reason = "MAX_SAFE_INT (2^53 - 1) is exactly representable in f64"
+        )]
+        if float.is_finite() && float >= 0.0 && float.fract() == 0.0 && float <= MAX_SAFE_INT as f64
+        {
+            return Ok(float as i64);
+        }
+    }
+    Err(SafeIntegerError::NotInteger)
+}
+
 #[must_use]
 pub(crate) fn encode_base64(bytes: &[u8]) -> String {
     BASE64_STANDARD.encode(bytes)
@@ -533,29 +579,18 @@ pub(crate) fn parse_timeouts_object(value: &Value) -> Result<ParsedTimeouts, Cap
 }
 
 fn parse_timeout_ms(value: &Value) -> Result<u64, CapabilityError> {
-    if let Some(number) = value.as_u64() {
-        if number > MAX_SAFE_INT {
-            return Err(CapabilityError::InvalidArgument(
-                "timeout exceeds max safe integer".into(),
-            ));
+    match parse_safe_integer(value, IntegralFloat::Accept) {
+        Ok(number) if number >= 0 => Ok(number.unsigned_abs()),
+        Ok(_)
+        | Err(SafeIntegerError::NotInteger | SafeIntegerError::OutOfRange { negative: true }) => {
+            Err(CapabilityError::InvalidArgument(
+                "timeout must be a non-negative integer".into(),
+            ))
         }
-        return Ok(number);
+        Err(SafeIntegerError::OutOfRange { negative: false }) => Err(
+            CapabilityError::InvalidArgument("timeout exceeds max safe integer".into()),
+        ),
     }
-    if let Some(float) = value.as_f64() {
-        #[expect(
-            clippy::cast_precision_loss,
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "MAX_SAFE_INT (2^53 - 1) is exactly representable in f64"
-        )]
-        if float.is_finite() && float >= 0.0 && float.fract() == 0.0 && float <= MAX_SAFE_INT as f64
-        {
-            return Ok(float as u64);
-        }
-    }
-    Err(CapabilityError::InvalidArgument(
-        "timeout must be a non-negative integer".into(),
-    ))
 }
 
 // https://w3c.github.io/webdriver-bidi/#type-session-UserPromptHandler

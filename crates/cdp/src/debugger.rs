@@ -394,7 +394,7 @@ fn fail_outstanding(sink: &Arc<dyn DebuggerSink>, outstanding: &mut BTreeSet<u64
     }
 }
 
-struct NoFiles;
+pub(crate) struct NoFiles;
 
 impl FileReader for NoFiles {
     fn read_files(

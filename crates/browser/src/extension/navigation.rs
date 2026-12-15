@@ -9,6 +9,8 @@ use renderer::FrameId;
 
 use crate::actor::{NavigationFailure, SameDocumentKind, TabEvent, TabId};
 
+use super::wire_id;
+
 // https://source.chromium.org/chromium/chromium/src/+/main:chrome/browser/extensions/api/web_navigation/frame_navigation_state.cc — the browser keeps one frame tree per tab and gives every committed document an id the event and the query APIs share.
 #[derive(Default)]
 pub(crate) struct NavigationState {
@@ -406,11 +408,11 @@ fn frame_type(frame: FrameId) -> WebNavigationFrameType {
 }
 
 fn frame_id(frame: FrameId) -> i64 {
-    i64::try_from(frame.get()).unwrap_or(i64::MAX)
+    wire_id(frame.get())
 }
 
 fn tab_id(tab: TabId) -> i64 {
-    i64::try_from(tab.get()).unwrap_or(i64::MAX)
+    wire_id(tab.get())
 }
 
 fn transition_type(kind: SameDocumentKind) -> WebNavigationTransitionType {

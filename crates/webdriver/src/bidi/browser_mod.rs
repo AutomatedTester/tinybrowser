@@ -12,8 +12,8 @@ use crate::bidi::BidiState;
 use crate::bidi::protocol::{BidiError, BidiResult, optional_bool, require_object, require_str};
 use crate::lock;
 use crate::session::{
-    CapabilityError, SCREEN_SIZE, format_context_id, is_safe_i64, parse_bidi_prompt_handler,
-    parse_context_id, validate_proxy_object,
+    CapabilityError, IntegralFloat, SCREEN_SIZE, SafeIntegerError, format_context_id,
+    parse_bidi_prompt_handler, parse_context_id, parse_safe_integer, validate_proxy_object,
 };
 
 // https://w3c.github.io/webdriver-bidi/#command-browser-close
@@ -438,17 +438,15 @@ pub(crate) async fn get_client_windows(state: &Arc<BidiState>) -> BidiResult {
 }
 
 fn parse_js_int(val: &Value, field: &str, non_negative: bool) -> Result<i64, BidiError> {
-    let n = if let Some(v) = val.as_i64() {
-        v
-    } else if let Some(v) = val.as_u64() {
-        i64::try_from(v)
-            .map_err(|_| BidiError::invalid_argument(format!("{field} out of range")))?
-    } else {
-        return Err(BidiError::invalid_argument(format!(
-            "{field} must be an integer"
-        )));
-    };
-    if !is_safe_i64(n) || (non_negative && n < 0) {
+    let n = parse_safe_integer(val, IntegralFloat::Reject).map_err(|error| match error {
+        SafeIntegerError::NotInteger => {
+            BidiError::invalid_argument(format!("{field} must be an integer"))
+        }
+        SafeIntegerError::OutOfRange { .. } => {
+            BidiError::invalid_argument(format!("{field} out of range"))
+        }
+    })?;
+    if non_negative && n < 0 {
         return Err(BidiError::invalid_argument(format!("{field} out of range")));
     }
     Ok(n)

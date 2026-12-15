@@ -78,33 +78,27 @@
       });
     }
     get root() {
-      const state = __tbTraversalTreeWalker.get(this);
-      if (state === undefined) throw new TypeError('Illegal invocation');
+      const state = __tbBrand(this, __tbTraversalTreeWalker);
       return state.root;
     }
     get whatToShow() {
-      const state = __tbTraversalTreeWalker.get(this);
-      if (state === undefined) throw new TypeError('Illegal invocation');
+      const state = __tbBrand(this, __tbTraversalTreeWalker);
       return state.whatToShow;
     }
     get filter() {
-      const state = __tbTraversalTreeWalker.get(this);
-      if (state === undefined) throw new TypeError('Illegal invocation');
+      const state = __tbBrand(this, __tbTraversalTreeWalker);
       return state.filter;
     }
     get currentNode() {
-      const state = __tbTraversalTreeWalker.get(this);
-      if (state === undefined) throw new TypeError('Illegal invocation');
+      const state = __tbBrand(this, __tbTraversalTreeWalker);
       return state.current;
     }
     set currentNode(value) {
-      const state = __tbTraversalTreeWalker.get(this);
-      if (state === undefined) throw new TypeError('Illegal invocation');
+      const state = __tbBrand(this, __tbTraversalTreeWalker);
       state.current = __tbTraversalRoot(value);
     }
     parentNode() {
-      const state = __tbTraversalTreeWalker.get(this);
-      if (state === undefined) throw new TypeError('Illegal invocation');
+      const state = __tbBrand(this, __tbTraversalTreeWalker);
       let node = state.current;
       while (node !== null && node !== state.root) {
         node = node.parentNode;
@@ -128,8 +122,7 @@
       return __tbTraversalSiblings(this, 'next');
     }
     previousNode() {
-      const state = __tbTraversalTreeWalker.get(this);
-      if (state === undefined) throw new TypeError('Illegal invocation');
+      const state = __tbBrand(this, __tbTraversalTreeWalker);
       let node = state.current;
       while (node !== state.root) {
         let sibling = node.previousSibling;
@@ -156,8 +149,7 @@
       return null;
     }
     nextNode() {
-      const state = __tbTraversalTreeWalker.get(this);
-      if (state === undefined) throw new TypeError('Illegal invocation');
+      const state = __tbBrand(this, __tbTraversalTreeWalker);
       let node = state.current;
       let result = FILTER_ACCEPT;
       while (true) {
@@ -193,8 +185,7 @@
 
   // https://dom.spec.whatwg.org/#concept-traverse-children
   const __tbTraversalChildren = (walker, type) => {
-    const state = __tbTraversalTreeWalker.get(walker);
-    if (state === undefined) throw new TypeError('Illegal invocation');
+    const state = __tbBrand(walker, __tbTraversalTreeWalker);
     let node = type === 'first' ? state.current.firstChild : state.current.lastChild;
     while (node !== null) {
       const result = __tbTraversalFilter(state, node);
@@ -225,8 +216,7 @@
 
   // https://dom.spec.whatwg.org/#concept-traverse-siblings
   const __tbTraversalSiblings = (walker, type) => {
-    const state = __tbTraversalTreeWalker.get(walker);
-    if (state === undefined) throw new TypeError('Illegal invocation');
+    const state = __tbBrand(walker, __tbTraversalTreeWalker);
     let node = state.current;
     if (node === state.root) return null;
     while (true) {
@@ -269,28 +259,23 @@
       }
     }
     get root() {
-      const state = __tbTraversalNodeIterator.get(this);
-      if (state === undefined) throw new TypeError('Illegal invocation');
+      const state = __tbBrand(this, __tbTraversalNodeIterator);
       return state.root;
     }
     get referenceNode() {
-      const state = __tbTraversalNodeIterator.get(this);
-      if (state === undefined) throw new TypeError('Illegal invocation');
+      const state = __tbBrand(this, __tbTraversalNodeIterator);
       return state.reference;
     }
     get pointerBeforeReferenceNode() {
-      const state = __tbTraversalNodeIterator.get(this);
-      if (state === undefined) throw new TypeError('Illegal invocation');
+      const state = __tbBrand(this, __tbTraversalNodeIterator);
       return state.pointerBefore;
     }
     get whatToShow() {
-      const state = __tbTraversalNodeIterator.get(this);
-      if (state === undefined) throw new TypeError('Illegal invocation');
+      const state = __tbBrand(this, __tbTraversalNodeIterator);
       return state.whatToShow;
     }
     get filter() {
-      const state = __tbTraversalNodeIterator.get(this);
-      if (state === undefined) throw new TypeError('Illegal invocation');
+      const state = __tbBrand(this, __tbTraversalNodeIterator);
       return state.filter;
     }
     nextNode() {
@@ -311,8 +296,7 @@
 
   // https://dom.spec.whatwg.org/#concept-nodeiterator-traverse
   const __tbTraversalIterate = (iterator, type) => {
-    const state = __tbTraversalNodeIterator.get(iterator);
-    if (state === undefined) throw new TypeError('Illegal invocation');
+    const state = __tbBrand(iterator, __tbTraversalNodeIterator);
     let node = state.reference;
     let before = state.pointerBefore;
     while (true) {

@@ -29,6 +29,65 @@ const REPLY_WAIT: &str = "wait";
 const REPLY_STALE: &str = "stale";
 const REPLY_FAILED: &str = "failed";
 const REPLY_LOST: &str = "lost";
+const SESSION_SUBPATHS: &[&str] = &[
+    "timeouts", "url", "back", "forward", "refresh", "title", "source", "window", "frame",
+];
+const WINDOW_SUBPATHS: &[&str] = &[
+    "handles",
+    "new",
+    "rect",
+    "minimize",
+    "maximize",
+    "fullscreen",
+];
+const ELEMENT_SUBPATHS: &[&str] = &[
+    "element",
+    "elements",
+    "shadow",
+    "selected",
+    "text",
+    "name",
+    "rect",
+    "enabled",
+    "computedrole",
+    "computedlabel",
+    "click",
+    "clear",
+    "value",
+    "screenshot",
+];
+const ELEMENT_VALUE_SUBPATHS: &[&str] = &["attribute", "property", "css"];
+const MISC_SUBPATHS: &[&str] = &["cookie", "actions", "screenshot", "permissions"];
+const ALERT_SUBPATHS: &[&str] = &["dismiss", "accept", "text"];
+
+fn known_session_segments(segments: &[&str]) -> bool {
+    matches!(
+        segments,
+        ["status" | "session"] | ["session", _] | ["session", _, "frame", "parent"]
+    ) || matches!(segments, ["session", _, sub] if SESSION_SUBPATHS.contains(sub))
+        || matches!(segments, ["session", _, "window", sub] if WINDOW_SUBPATHS.contains(sub))
+}
+
+fn known_element_segments(segments: &[&str]) -> bool {
+    matches!(
+        segments,
+        ["session", _, "element" | "elements"]
+            | ["session", _, "element", "active"]
+            | ["session", _, "shadow", _, "element" | "elements"]
+    ) || matches!(segments, ["session", _, "element", _, sub] if ELEMENT_SUBPATHS.contains(sub))
+        || matches!(
+            segments,
+            ["session", _, "element", _, sub, _] if ELEMENT_VALUE_SUBPATHS.contains(sub)
+        )
+}
+
+fn known_misc_segments(segments: &[&str]) -> bool {
+    matches!(
+        segments,
+        ["session", _, "execute", "sync" | "async"] | ["session", _, "cookie", _]
+    ) || matches!(segments, ["session", _, sub] if MISC_SUBPATHS.contains(sub))
+        || matches!(segments, ["session", _, "alert", sub] if ALERT_SUBPATHS.contains(sub))
+}
 
 pub(crate) async fn dispatch(
     method: &str,
@@ -112,24 +171,7 @@ async fn dispatch_session_and_nav(
         ("POST", ["session", session, "frame", "parent"]) => {
             switch_to_parent_frame(sessions, session).await
         }
-        (
-            _,
-            ["status" | "session"]
-            | ["session", _]
-            | [
-                "session",
-                _,
-                "timeouts" | "url" | "back" | "forward" | "refresh" | "title" | "source" | "window"
-                | "frame",
-            ]
-            | [
-                "session",
-                _,
-                "window",
-                "handles" | "new" | "rect" | "minimize" | "maximize" | "fullscreen",
-            ]
-            | ["session", _, "frame", "parent"],
-        ) => method_not_allowed(),
+        (_, _) if known_session_segments(segments) => method_not_allowed(),
         _ => return None,
     };
     Some(reply)
@@ -209,29 +251,7 @@ async fn dispatch_elements(
         ("GET", ["session", session, "element", element, "screenshot"]) => {
             take_element_screenshot(sessions, session, element).await
         }
-        (
-            _,
-            ["session", _, "element" | "elements"]
-            | ["session", _, "element", "active"]
-            | [
-                "session",
-                _,
-                "element",
-                _,
-                "element" | "elements" | "shadow" | "selected" | "text" | "name" | "rect"
-                | "enabled" | "computedrole" | "computedlabel" | "click" | "clear" | "value"
-                | "screenshot",
-            ]
-            | [
-                "session",
-                _,
-                "element",
-                _,
-                "attribute" | "property" | "css",
-                _,
-            ]
-            | ["session", _, "shadow", _, "element" | "elements"],
-        ) => method_not_allowed(),
+        (_, _) if known_element_segments(segments) => method_not_allowed(),
         _ => return None,
     };
     Some(reply)
@@ -282,17 +302,7 @@ async fn dispatch_misc(
             })
             .await
         }
-        (
-            _,
-            ["session", _, "execute", "sync" | "async"]
-            | [
-                "session",
-                _,
-                "cookie" | "actions" | "screenshot" | "permissions",
-            ]
-            | ["session", _, "cookie", _]
-            | ["session", _, "alert", "dismiss" | "accept" | "text"],
-        ) => method_not_allowed(),
+        (_, _) if known_misc_segments(segments) => method_not_allowed(),
         _ => return None,
     };
     Some(reply)
@@ -660,19 +670,13 @@ async fn take_element_screenshot(
     session: &str,
     element: &str,
 ) -> (u16, Value) {
-    let snapshot = match snapshot_checking_alert(sessions, session).await {
-        Ok(snapshot) => snapshot,
+    let (snapshot, remote) = match locate_element(sessions, session, element).await {
+        Ok(found) => found,
         Err(reply) => return reply,
     };
-    let remote = match resolve_element_remote(&snapshot, element) {
-        Ok(remote) => remote,
-        Err(reply) => return reply,
-    };
-    let script = format!(
-        "(function(){{const el=host.__tb_webdriver_element({remote});\
-         if(el===null)return null;\
-         const r=el.getBoundingClientRect();\
-         return JSON.stringify({{x:r.x,y:r.y,width:r.width,height:r.height}});}})()"
+    let script = element_script(
+        remote,
+        "if(el===null)return null;const r=el.getBoundingClientRect();return JSON.stringify({x:r.x,y:r.y,width:r.width,height:r.height});",
     );
     let rect_val = match exec_in_frame(&snapshot, &script).await {
         Ok(RemoteValue::String(text)) => match serde_json::from_str::<Value>(&text) {
@@ -759,14 +763,9 @@ async fn switch_to_frame(sessions: &Mutex<Sessions>, session: &str, body: &str) 
             Ok(remote) => remote,
             Err(reply) => return reply,
         };
-        let script = format!(
-            "(function(){{\
-             const el=host.__tb_webdriver_element({remote});\
-             if(el===null)return -1;\
-             const tag=el.tagName?el.tagName.toUpperCase():'';\
-             if(tag!=='IFRAME'&&tag!=='FRAME')return -2;\
-             return host.__tbFrameOwner(el);\
-             }})()"
+        let script = element_script(
+            remote,
+            "if(el===null)return -1;const tag=el.tagName?el.tagName.toUpperCase():'';if(tag!=='IFRAME'&&tag!=='FRAME')return -2;return host.__tbFrameOwner(el);",
         );
         match exec_in_frame(&snapshot, &script).await {
             Ok(RemoteValue::Number(n)) => {
@@ -1620,27 +1619,45 @@ async fn get_active_element(sessions: &Mutex<Sessions>, session: &str) -> (u16, 
     }
 }
 
+async fn locate_element(
+    sessions: &Mutex<Sessions>,
+    session: &str,
+    element: &str,
+) -> Result<(WindowSnapshot, u64), (u16, Value)> {
+    let snapshot = snapshot_checking_alert(sessions, session).await?;
+    let remote = resolve_element_remote(&snapshot, element)?;
+    Ok((snapshot, remote))
+}
+
+fn element_script(remote: u64, body: &str) -> String {
+    format!("(function(){{const el=host.__tb_webdriver_element({remote});{body}}})()")
+}
+
+async fn element_script_until_prompt(
+    snapshot: &WindowSnapshot,
+    script: &str,
+) -> Option<Result<RemoteValue, TabError>> {
+    let mut prompt_rx = snapshot.browser.prompt_broker().subscribe();
+    let tab_id = snapshot.tab.id();
+    tokio::select! {
+        res = exec_in_frame(snapshot, script) => Some(res),
+        () = wait_for_prompt_opened(&mut prompt_rx, tab_id) => None,
+    }
+}
+
 // https://w3c.github.io/webdriver/#get-element-shadow-root
 async fn get_element_shadow_root(
     sessions: &Mutex<Sessions>,
     session: &str,
     element: &str,
 ) -> (u16, Value) {
-    let snapshot = match snapshot_checking_alert(sessions, session).await {
-        Ok(snapshot) => snapshot,
+    let (snapshot, remote) = match locate_element(sessions, session, element).await {
+        Ok(found) => found,
         Err(reply) => return reply,
     };
-    let remote = match resolve_element_remote(&snapshot, element) {
-        Ok(remote) => remote,
-        Err(reply) => return reply,
-    };
-    let script = format!(
-        "(function(){{\
-           const el=host.__tb_webdriver_element({remote});\
-           if(el===null)return '__tb_stale';\
-           if(!el.shadowRoot)return '__tb_no_shadow';\
-           return el.shadowRoot;\
-         }})()"
+    let script = element_script(
+        remote,
+        "if(el===null)return '__tb_stale';if(!el.shadowRoot)return '__tb_no_shadow';return el.shadowRoot;",
     );
     match exec_in_frame(&snapshot, &script).await {
         Ok(RemoteValue::Node(id)) => ok(json!({
@@ -1660,23 +1677,13 @@ async fn element_selected(
     session: &str,
     element: &str,
 ) -> (u16, Value) {
-    let snapshot = match snapshot_checking_alert(sessions, session).await {
-        Ok(snapshot) => snapshot,
+    let (snapshot, remote) = match locate_element(sessions, session, element).await {
+        Ok(found) => found,
         Err(reply) => return reply,
     };
-    let remote = match resolve_element_remote(&snapshot, element) {
-        Ok(remote) => remote,
-        Err(reply) => return reply,
-    };
-    let script = format!(
-        "(function(){{\
-           const el=host.__tb_webdriver_element({remote});\
-           if(el===null)return null;\
-           const tag=el.tagName?el.tagName.toUpperCase():'';\
-           if(tag==='INPUT'&&(el.type==='checkbox'||el.type==='radio'))return Boolean(el.checked);\
-           if(tag==='OPTION')return Boolean(el.selected);\
-           return false;\
-         }})()"
+    let script = element_script(
+        remote,
+        "if(el===null)return null;const tag=el.tagName?el.tagName.toUpperCase():'';if(tag==='INPUT'&&(el.type==='checkbox'||el.type==='radio'))return Boolean(el.checked);if(tag==='OPTION')return Boolean(el.selected);return false;",
     );
     match exec_in_frame(&snapshot, &script).await {
         Ok(RemoteValue::Bool(val)) => ok(json!(val)),
@@ -1692,27 +1699,15 @@ async fn element_attribute(
     element: &str,
     name: &str,
 ) -> (u16, Value) {
-    let snapshot = match snapshot_checking_alert(sessions, session).await {
-        Ok(snapshot) => snapshot,
-        Err(reply) => return reply,
-    };
-    let remote = match resolve_element_remote(&snapshot, element) {
-        Ok(remote) => remote,
+    let (snapshot, remote) = match locate_element(sessions, session, element).await {
+        Ok(found) => found,
         Err(reply) => return reply,
     };
     let name_json = json!(name);
-    let script = format!(
-        "(function(){{\
-           const el=host.__tb_webdriver_element({remote});\
-           if(el===null)return '__tb_stale';\
-           const n={name_json};\
-           const lower=n.toLowerCase();\
-           const boolAttrs=new Set(['async','autofocus','autoplay','checked','compact','complete','controls','declare','default','defaultchecked','defaultselected','defer','disabled','ended','formnovalidate','hidden','indeterminate','iscontenteditable','ismap','itemscope','loop','multiple','muted','nohref','noresize','noshade','novalidate','nowrap','open','paused','pubdate','readonly','required','reversed','scoped','seamless','seeking','selected','truespeed','willvalidate']);\
-           if(boolAttrs.has(lower)){{return el.hasAttribute(n)?'true':null;}}\
-           if(lower==='value'&&'value' in el)return String(el.value);\
-           return el.getAttribute(n);\
-         }})()"
+    let body = format!(
+        "if(el===null)return '__tb_stale';const n={name_json};const lower=n.toLowerCase();const boolAttrs=new Set(['async','autofocus','autoplay','checked','compact','complete','controls','declare','default','defaultchecked','defaultselected','defer','disabled','ended','formnovalidate','hidden','indeterminate','iscontenteditable','ismap','itemscope','loop','multiple','muted','nohref','noresize','noshade','novalidate','nowrap','open','paused','pubdate','readonly','required','reversed','scoped','seamless','seeking','selected','truespeed','willvalidate']);if(boolAttrs.has(lower)){{return el.hasAttribute(n)?'true':null;}}if(lower==='value'&&'value' in el)return String(el.value);return el.getAttribute(n);"
     );
+    let script = element_script(remote, &body);
     match exec_in_frame(&snapshot, &script).await {
         Ok(RemoteValue::String(text)) if text == "__tb_stale" => {
             error(404, "stale element reference", "element not found")
@@ -1729,23 +1724,15 @@ async fn element_property(
     element: &str,
     name: &str,
 ) -> (u16, Value) {
-    let snapshot = match snapshot_checking_alert(sessions, session).await {
-        Ok(snapshot) => snapshot,
-        Err(reply) => return reply,
-    };
-    let remote = match resolve_element_remote(&snapshot, element) {
-        Ok(remote) => remote,
+    let (snapshot, remote) = match locate_element(sessions, session, element).await {
+        Ok(found) => found,
         Err(reply) => return reply,
     };
     let name_json = json!(name);
-    let script = format!(
-        "(function(){{\
-           const el=host.__tb_webdriver_element({remote});\
-           if(el===null)return '__tb_stale';\
-           const v=el[{name_json}];\
-           return v===undefined?null:v;\
-         }})()"
+    let body = format!(
+        "if(el===null)return '__tb_stale';const v=el[{name_json}];return v===undefined?null:v;"
     );
+    let script = element_script(remote, &body);
     match exec_in_frame(&snapshot, &script).await {
         Ok(RemoteValue::String(text)) if text == "__tb_stale" => {
             error(404, "stale element reference", "element not found")
@@ -1762,23 +1749,15 @@ async fn element_css_value(
     element: &str,
     property: &str,
 ) -> (u16, Value) {
-    let snapshot = match snapshot_checking_alert(sessions, session).await {
-        Ok(snapshot) => snapshot,
-        Err(reply) => return reply,
-    };
-    let remote = match resolve_element_remote(&snapshot, element) {
-        Ok(remote) => remote,
+    let (snapshot, remote) = match locate_element(sessions, session, element).await {
+        Ok(found) => found,
         Err(reply) => return reply,
     };
     let prop_json = json!(property);
-    let script = format!(
-        "(function(){{\
-           const el=host.__tb_webdriver_element({remote});\
-           if(el===null)return '__tb_stale';\
-           const cs=getComputedStyle(el);\
-           return cs?cs.getPropertyValue({prop_json}):'';\
-         }})()"
+    let body = format!(
+        "if(el===null)return '__tb_stale';const cs=getComputedStyle(el);return cs?cs.getPropertyValue({prop_json}):'';"
     );
+    let script = element_script(remote, &body);
     match exec_in_frame(&snapshot, &script).await {
         Ok(RemoteValue::String(text)) if text == "__tb_stale" => {
             error(404, "stale element reference", "element not found")
@@ -1791,20 +1770,13 @@ async fn element_css_value(
 
 // https://w3c.github.io/webdriver/#get-element-text
 async fn element_text(sessions: &Mutex<Sessions>, session: &str, element: &str) -> (u16, Value) {
-    let snapshot = match snapshot_checking_alert(sessions, session).await {
-        Ok(snapshot) => snapshot,
+    let (snapshot, remote) = match locate_element(sessions, session, element).await {
+        Ok(found) => found,
         Err(reply) => return reply,
     };
-    let remote = match resolve_element_remote(&snapshot, element) {
-        Ok(remote) => remote,
-        Err(reply) => return reply,
-    };
-    let script = format!(
-        "(function(){{\
-           const el=host.__tb_webdriver_element({remote});\
-           if(el===null)return '__tb_stale';\
-           return (el.innerText!==undefined?el.innerText:(el.textContent||'')).trim();\
-         }})()"
+    let script = element_script(
+        remote,
+        "if(el===null)return '__tb_stale';return (el.innerText!==undefined?el.innerText:(el.textContent||'')).trim();",
     );
     match exec_in_frame(&snapshot, &script).await {
         Ok(RemoteValue::String(text)) if text == "__tb_stale" => {
@@ -1822,20 +1794,13 @@ async fn element_tag_name(
     session: &str,
     element: &str,
 ) -> (u16, Value) {
-    let snapshot = match snapshot_checking_alert(sessions, session).await {
-        Ok(snapshot) => snapshot,
+    let (snapshot, remote) = match locate_element(sessions, session, element).await {
+        Ok(found) => found,
         Err(reply) => return reply,
     };
-    let remote = match resolve_element_remote(&snapshot, element) {
-        Ok(remote) => remote,
-        Err(reply) => return reply,
-    };
-    let script = format!(
-        "(function(){{\
-           const el=host.__tb_webdriver_element({remote});\
-           if(el===null)return '__tb_stale';\
-           return String(el.tagName||'').toLowerCase();\
-         }})()"
+    let script = element_script(
+        remote,
+        "if(el===null)return '__tb_stale';return String(el.tagName||'').toLowerCase();",
     );
     match exec_in_frame(&snapshot, &script).await {
         Ok(RemoteValue::String(text)) if text == "__tb_stale" => {
@@ -1849,22 +1814,13 @@ async fn element_tag_name(
 
 // https://w3c.github.io/webdriver/#is-element-enabled
 async fn element_enabled(sessions: &Mutex<Sessions>, session: &str, element: &str) -> (u16, Value) {
-    let snapshot = match snapshot_checking_alert(sessions, session).await {
-        Ok(snapshot) => snapshot,
+    let (snapshot, remote) = match locate_element(sessions, session, element).await {
+        Ok(found) => found,
         Err(reply) => return reply,
     };
-    let remote = match resolve_element_remote(&snapshot, element) {
-        Ok(remote) => remote,
-        Err(reply) => return reply,
-    };
-    let script = format!(
-        "(function(){{\
-           const el=host.__tb_webdriver_element({remote});\
-           if(el===null)return null;\
-           const tag=el.tagName?el.tagName.toUpperCase():'';\
-           if(['BUTTON','INPUT','SELECT','TEXTAREA','OPTGROUP','OPTION','FIELDSET'].includes(tag))return !el.disabled;\
-           return true;\
-         }})()"
+    let script = element_script(
+        remote,
+        "if(el===null)return null;const tag=el.tagName?el.tagName.toUpperCase():'';if(['BUTTON','INPUT','SELECT','TEXTAREA','OPTGROUP','OPTION','FIELDSET'].includes(tag))return !el.disabled;return true;",
     );
     match exec_in_frame(&snapshot, &script).await {
         Ok(RemoteValue::Bool(val)) => ok(json!(val)),
@@ -1879,24 +1835,13 @@ async fn element_computed_role(
     session: &str,
     element: &str,
 ) -> (u16, Value) {
-    let snapshot = match snapshot_checking_alert(sessions, session).await {
-        Ok(snapshot) => snapshot,
+    let (snapshot, remote) = match locate_element(sessions, session, element).await {
+        Ok(found) => found,
         Err(reply) => return reply,
     };
-    let remote = match resolve_element_remote(&snapshot, element) {
-        Ok(remote) => remote,
-        Err(reply) => return reply,
-    };
-    let script = format!(
-        "(function(){{\
-           const el=host.__tb_webdriver_element({remote});\
-           if(el===null)return '__tb_stale';\
-           const explicit=el.getAttribute('role');\
-           if(explicit)return explicit.trim().split(/\\s+/)[0];\
-           const tag=(el.tagName||'').toLowerCase();\
-           const map={{a:el.hasAttribute('href')?'link':'generic',button:'button',input:el.type==='checkbox'?'checkbox':el.type==='radio'?'radio':'textbox',textarea:'textbox',select:'combobox',img:'img',nav:'navigation',main:'main',header:'banner',footer:'contentinfo',aside:'complementary',h1:'heading',h2:'heading',h3:'heading',h4:'heading',h5:'heading',h6:'heading',ul:'list',ol:'list',li:'listitem',table:'table',tr:'row',td:'cell',th:'columnheader',form:'form',dialog:'dialog'}};\
-           return map[tag]||'generic';\
-         }})()"
+    let script = element_script(
+        remote,
+        "if(el===null)return '__tb_stale';const explicit=el.getAttribute('role');if(explicit)return explicit.trim().split(/\\s+/)[0];const tag=(el.tagName||'').toLowerCase();const map={a:el.hasAttribute('href')?'link':'generic',button:'button',input:el.type==='checkbox'?'checkbox':el.type==='radio'?'radio':'textbox',textarea:'textbox',select:'combobox',img:'img',nav:'navigation',main:'main',header:'banner',footer:'contentinfo',aside:'complementary',h1:'heading',h2:'heading',h3:'heading',h4:'heading',h5:'heading',h6:'heading',ul:'list',ol:'list',li:'listitem',table:'table',tr:'row',td:'cell',th:'columnheader',form:'form',dialog:'dialog'};return map[tag]||'generic';",
     );
     match exec_in_frame(&snapshot, &script).await {
         Ok(RemoteValue::String(text)) if text == "__tb_stale" => {
@@ -1914,29 +1859,13 @@ async fn element_computed_label(
     session: &str,
     element: &str,
 ) -> (u16, Value) {
-    let snapshot = match snapshot_checking_alert(sessions, session).await {
-        Ok(snapshot) => snapshot,
+    let (snapshot, remote) = match locate_element(sessions, session, element).await {
+        Ok(found) => found,
         Err(reply) => return reply,
     };
-    let remote = match resolve_element_remote(&snapshot, element) {
-        Ok(remote) => remote,
-        Err(reply) => return reply,
-    };
-    let script = format!(
-        "(function(){{\
-           const el=host.__tb_webdriver_element({remote});\
-           if(el===null)return '__tb_stale';\
-           const aria=el.getAttribute('aria-label');\
-           if(aria)return aria;\
-           const labelledby=el.getAttribute('aria-labelledby');\
-           if(labelledby){{return labelledby.split(/\\s+/).map(id=>{{const t=document.getElementById(id);return t?(t.textContent||'').trim():'';}}).filter(Boolean).join(' ');}}\
-           if(el.id){{const lbl=document.querySelector('label[for=\"'+CSS.escape(el.id)+'\"]');if(lbl)return (lbl.textContent||'').trim();}}\
-           const alt=el.getAttribute('alt');\
-           if(alt)return alt;\
-           const title=el.getAttribute('title');\
-           if(title)return title;\
-           return (el.textContent||'').trim();\
-         }})()"
+    let script = element_script(
+        remote,
+        "if(el===null)return '__tb_stale';const aria=el.getAttribute('aria-label');if(aria)return aria;const labelledby=el.getAttribute('aria-labelledby');if(labelledby){return labelledby.split(/\\s+/).map(id=>{const t=document.getElementById(id);return t?(t.textContent||'').trim():'';}).filter(Boolean).join(' ');}if(el.id){const lbl=document.querySelector('label[for=\"'+CSS.escape(el.id)+'\"]');if(lbl)return (lbl.textContent||'').trim();}const alt=el.getAttribute('alt');if(alt)return alt;const title=el.getAttribute('title');if(title)return title;return (el.textContent||'').trim();",
     );
     match exec_in_frame(&snapshot, &script).await {
         Ok(RemoteValue::String(text)) if text == "__tb_stale" => {
@@ -1950,42 +1879,15 @@ async fn element_computed_label(
 
 // https://w3c.github.io/webdriver/#element-click
 async fn element_click(sessions: &Mutex<Sessions>, session: &str, element: &str) -> (u16, Value) {
-    let snapshot = match snapshot_checking_alert(sessions, session).await {
-        Ok(snapshot) => snapshot,
+    let (snapshot, remote) = match locate_element(sessions, session, element).await {
+        Ok(found) => found,
         Err(reply) => return reply,
     };
-    let remote = match resolve_element_remote(&snapshot, element) {
-        Ok(remote) => remote,
-        Err(reply) => return reply,
-    };
-    let script = format!(
-        "(function(){{\
-           const el=host.__tb_webdriver_element({remote});\
-           if(el===null)return 'stale';\
-           const tag=(el.tagName||'').toUpperCase();\
-           if(tag==='INPUT'&&el.type==='file')return 'file';\
-           if(tag==='OPTION'){{\
-             const sel=el.closest('select');\
-             if(sel&&!sel.disabled&&!el.disabled){{\
-               const prev=el.selected;\
-               el.selected=sel.multiple?!prev:true;\
-               if(el.selected!==prev){{\
-                 sel.dispatchEvent(new Event('input',{{bubbles:true}}));\
-                 sel.dispatchEvent(new Event('change',{{bubbles:true}}));\
-               }}\
-             }}\
-             return 'ok';\
-           }}\
-           return host.__tbWebDriverElementClick(el);\
-         }})()"
+    let script = element_script(
+        remote,
+        "if(el===null)return 'stale';const tag=(el.tagName||'').toUpperCase();if(tag==='INPUT'&&el.type==='file')return 'file';if(tag==='OPTION'){const sel=el.closest('select');if(sel&&!sel.disabled&&!el.disabled){const prev=el.selected;el.selected=sel.multiple?!prev:true;if(el.selected!==prev){sel.dispatchEvent(new Event('input',{bubbles:true}));sel.dispatchEvent(new Event('change',{bubbles:true}));}}return 'ok';}return host.__tbWebDriverElementClick(el);",
     );
-    let mut prompt_rx = snapshot.browser.prompt_broker().subscribe();
-    let tab_id = snapshot.tab.id();
-    let result = tokio::select! {
-        res = exec_in_frame(&snapshot, &script) => Some(res),
-        () = wait_for_prompt_opened(&mut prompt_rx, tab_id) => None,
-    };
-    let Some(result) = result else {
+    let Some(result) = element_script_until_prompt(&snapshot, &script).await else {
         return ok(Value::Null);
     };
     match result {
@@ -2010,43 +1912,13 @@ async fn element_click(sessions: &Mutex<Sessions>, session: &str, element: &str)
 
 // https://w3c.github.io/webdriver/#element-clear
 async fn element_clear(sessions: &Mutex<Sessions>, session: &str, element: &str) -> (u16, Value) {
-    let snapshot = match snapshot_checking_alert(sessions, session).await {
-        Ok(snapshot) => snapshot,
+    let (snapshot, remote) = match locate_element(sessions, session, element).await {
+        Ok(found) => found,
         Err(reply) => return reply,
     };
-    let remote = match resolve_element_remote(&snapshot, element) {
-        Ok(remote) => remote,
-        Err(reply) => return reply,
-    };
-    let script = format!(
-        "(function(){{\
-           const el=host.__tb_webdriver_element({remote});\
-           if(el===null)return 'stale';\
-           const tag=(el.tagName||'').toUpperCase();\
-           const cs=typeof getComputedStyle==='function'?getComputedStyle(el):null;\
-           const rect=el.getBoundingClientRect?el.getBoundingClientRect():{{width:0,height:0}};\
-           const hidden=(cs&&(cs.display==='none'||cs.visibility==='hidden'))||(rect.width===0&&rect.height===0);\
-           if(hidden)return 'not_interactable';\
-           if(tag==='INPUT'&&el.type==='file'){{el.files=host.__tbCreateFileList([]);return 'ok';}}\
-           if((tag==='INPUT'||tag==='TEXTAREA')&&(el.disabled||el.readOnly))return 'invalid';\
-           if(tag==='INPUT'||tag==='TEXTAREA'){{\
-             const nonClearable=new Set(['button','checkbox','hidden','image','radio','reset','submit']);\
-             if(tag==='INPUT'&&nonClearable.has((el.type||'text').toLowerCase()))return 'invalid';\
-             const had=el.value!=='';\
-             try{{el.focus();}}catch(_){{}}\
-             el.value='';\
-             if(had){{el.dispatchEvent(new Event('input',{{bubbles:true}}));el.dispatchEvent(new Event('change',{{bubbles:true}}));}}\
-             try{{el.blur();}}catch(_){{}}\
-             return 'ok';\
-           }}\
-           if(el.isContentEditable){{\
-             try{{el.focus();}}catch(_){{}}\
-             el.textContent='';\
-             try{{el.blur();}}catch(_){{}}\
-             return 'ok';\
-           }}\
-           return 'invalid';\
-         }})()"
+    let script = element_script(
+        remote,
+        "if(el===null)return 'stale';const tag=(el.tagName||'').toUpperCase();const cs=typeof getComputedStyle==='function'?getComputedStyle(el):null;const rect=el.getBoundingClientRect?el.getBoundingClientRect():{width:0,height:0};const hidden=(cs&&(cs.display==='none'||cs.visibility==='hidden'))||(rect.width===0&&rect.height===0);if(hidden)return 'not_interactable';if(tag==='INPUT'&&el.type==='file'){el.files=host.__tbCreateFileList([]);return 'ok';}if((tag==='INPUT'||tag==='TEXTAREA')&&(el.disabled||el.readOnly))return 'invalid';if(tag==='INPUT'||tag==='TEXTAREA'){const nonClearable=new Set(['button','checkbox','hidden','image','radio','reset','submit']);if(tag==='INPUT'&&nonClearable.has((el.type||'text').toLowerCase()))return 'invalid';const had=el.value!=='';try{el.focus();}catch(_){}el.value='';if(had){el.dispatchEvent(new Event('input',{bubbles:true}));el.dispatchEvent(new Event('change',{bubbles:true}));}try{el.blur();}catch(_){}return 'ok';}if(el.isContentEditable){try{el.focus();}catch(_){}el.textContent='';try{el.blur();}catch(_){}return 'ok';}return 'invalid';",
     );
     match exec_in_frame(&snapshot, &script).await {
         Ok(RemoteValue::String(s)) if s == "ok" => ok(Value::Null),
@@ -2078,19 +1950,13 @@ async fn element_send_keys(
         Some(Value::String(text)) => text.clone(),
         _ => return error(400, "invalid argument", "text must be a string"),
     };
-    let snapshot = match snapshot_checking_alert(sessions, session).await {
-        Ok(snapshot) => snapshot,
+    let (snapshot, remote) = match locate_element(sessions, session, element).await {
+        Ok(found) => found,
         Err(reply) => return reply,
     };
-    let remote = match resolve_element_remote(&snapshot, element) {
-        Ok(remote) => remote,
-        Err(reply) => return reply,
-    };
-    let probe = format!(
-        "(function(){{const el=host.__tb_webdriver_element({remote});\
-         if(el===null)return 'stale';\
-         if(el.tagName==='INPUT'&&el.type==='file')return el.multiple?'file-multiple':'file-single';\
-         return 'text';}})()"
+    let probe = element_script(
+        remote,
+        "if(el===null)return 'stale';if(el.tagName==='INPUT'&&el.type==='file')return el.multiple?'file-multiple':'file-single';return 'text';",
     );
     match exec_in_frame(&snapshot, &probe).await {
         Ok(RemoteValue::String(mode)) if mode == "file-single" => {
@@ -2103,18 +1969,12 @@ async fn element_send_keys(
         Ok(_) => return error(404, "stale element reference", "unknown element id"),
         Err(err) => return script_error(&err),
     }
-    let script = format!(
-        "(function(){{const el=host.__tb_webdriver_element({remote});\
-         if(el===null)return 'stale';return host.__tbWebDriverSendKeys(el, {});}})()",
+    let keys_body = format!(
+        "if(el===null)return 'stale';return host.__tbWebDriverSendKeys(el, {});",
         json!(text)
     );
-    let mut prompt_rx = snapshot.browser.prompt_broker().subscribe();
-    let tab_id = snapshot.tab.id();
-    let result = tokio::select! {
-        res = exec_in_frame(&snapshot, &script) => Some(res),
-        () = wait_for_prompt_opened(&mut prompt_rx, tab_id) => None,
-    };
-    let Some(result) = result else {
+    let script = element_script(remote, &keys_body);
+    let Some(result) = element_script_until_prompt(&snapshot, &script).await else {
         return ok(Value::Null);
     };
     match result {
@@ -2151,14 +2011,13 @@ async fn send_file_keys(
         Ok(files) => files,
         Err(message) => return error(400, "invalid argument", &message),
     };
-    let script = format!(
-        "(function(){{const el=host.__tb_webdriver_element({remote});\
-         if(el===null)return 'stale';\
-         return host.__tbWebDriverUpload(el, {}, {}, {});}})()",
+    let body = format!(
+        "if(el===null)return 'stale';return host.__tbWebDriverUpload(el, {}, {}, {});",
         serde_json::to_string(&Value::Array(files)).unwrap_or_else(|_| "[]".to_owned()),
         multiple,
         snapshot.strict_file_interactability,
     );
+    let script = element_script(remote, &body);
     match exec_in_frame(snapshot, &script).await {
         Ok(RemoteValue::String(s)) if s == "ok" => ok(Value::Null),
         Ok(RemoteValue::String(s)) if s == "not_interactable" => error(
@@ -2988,17 +2847,13 @@ async fn set_window_rect(sessions: &Mutex<Sessions>, session: &str, body: &str) 
 
 // https://w3c.github.io/webdriver/#get-element-rect
 async fn element_rect(sessions: &Mutex<Sessions>, session: &str, element: &str) -> (u16, Value) {
-    let snapshot = match snapshot_checking_alert(sessions, session).await {
-        Ok(snapshot) => snapshot,
+    let (snapshot, remote) = match locate_element(sessions, session, element).await {
+        Ok(found) => found,
         Err(reply) => return reply,
     };
-    let remote = match resolve_element_remote(&snapshot, element) {
-        Ok(remote) => remote,
-        Err(reply) => return reply,
-    };
-    let script = format!(
-        "(function(){{const el=host.__tb_webdriver_element({remote});\
-         if(el===null)return null;return JSON.stringify(el.getBoundingClientRect());}})()"
+    let script = element_script(
+        remote,
+        "if(el===null)return null;return JSON.stringify(el.getBoundingClientRect());",
     );
     match exec_in_frame(&snapshot, &script).await {
         Ok(RemoteValue::String(text)) => match serde_json::from_str::<Value>(&text) {

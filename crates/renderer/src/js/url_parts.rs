@@ -20,30 +20,18 @@ const HASH: u32 = 8;
 
 pub(super) fn install(ctx: &Ctx<'_>) -> Result<()> {
     let bridge = super::bridge::object(ctx)?;
-    bridge.set(
-        "__tbUrlParts",
-        crate::js::host_fn::function(ctx, 2, wrap_url_parts)?,
-    )?;
-    bridge.set(
-        "__tbUrlSetPart",
-        crate::js::host_fn::function(ctx, 4, wrap_url_set_part)?,
-    )?;
-    bridge.set(
-        "__tbElementUrlParts",
-        crate::js::host_fn::function(ctx, 2, wrap_element_url_parts)?,
-    )?;
-    bridge.set(
-        "__tbElementUrlSetPart",
-        crate::js::host_fn::function(ctx, 4, wrap_element_url_set_part)?,
-    )?;
-    bridge.set(
-        "__tbParseParams",
-        crate::js::host_fn::function(ctx, 1, wrap_url_parse_params)?,
-    )?;
-    bridge.set(
-        "__tbSerializeParams",
-        crate::js::host_fn::function(ctx, 1, wrap_url_serialize_params)?,
-    )?;
+    crate::js::host_fn::register_host_fns!(
+        bridge,
+        ctx,
+        [
+            ("__tbUrlParts", 2, wrap_url_parts),
+            ("__tbUrlSetPart", 4, wrap_url_set_part),
+            ("__tbElementUrlParts", 2, wrap_element_url_parts),
+            ("__tbElementUrlSetPart", 4, wrap_element_url_set_part),
+            ("__tbParseParams", 1, wrap_url_parse_params),
+            ("__tbSerializeParams", 1, wrap_url_serialize_params),
+        ],
+    );
     Ok(())
 }
 

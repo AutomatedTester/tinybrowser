@@ -14,6 +14,7 @@ use tokio::sync::Notify;
 use url::Url;
 
 use crate::exchange::{Frame, RequestId};
+use crate::extension::ExtensionApiReplyExt;
 use crate::wire::MAX_BODY_CHUNK_BYTES;
 use crate::wire::{
     BodyChunk, BrowserCall, BrowsingContextCall, Command, FromRenderer, HostNotice, MessagingCall,
@@ -114,6 +115,75 @@ impl HostServices {
     }
 }
 
+macro_rules! host_reply {
+    (
+        fn $name:ident(&self $(, $arg:ident: $ty:ty)*) -> $ret:ty,
+        $call:expr,
+        $reply:pat => $result:expr,
+        $default:expr
+    ) => {
+        fn $name(&self $(, $arg: $ty)*) -> $ret {
+            match self.call($call) {
+                $reply => $result,
+                _ => $default,
+            }
+        }
+    };
+}
+
+macro_rules! host_send {
+    (
+        fn $name:ident(&self $(, $arg:ident: $ty:ty)*),
+        $call:expr
+    ) => {
+        fn $name(&self $(, $arg: $ty)*) {
+            let _result = self.call($call);
+        }
+    };
+}
+
+macro_rules! host_bool {
+    (
+        fn $name:ident(&self $(, $arg:ident: $ty:ty)*) -> bool,
+        $call:expr,
+        $pattern:pat
+    ) => {
+        fn $name(&self $(, $arg: $ty)*) -> bool {
+            matches!(self.call($call), $pattern)
+        }
+    };
+}
+
+macro_rules! network {
+    ($call:expr) => {
+        ServiceCall::Network($call)
+    };
+}
+
+macro_rules! websocket {
+    ($call:expr) => {
+        ServiceCall::WebSocket($call)
+    };
+}
+
+macro_rules! storage {
+    ($call:expr) => {
+        ServiceCall::Storage($call)
+    };
+}
+
+macro_rules! browsing {
+    ($call:expr) => {
+        ServiceCall::BrowsingContext($call)
+    };
+}
+
+macro_rules! messaging {
+    ($call:expr) => {
+        ServiceCall::Messaging($call)
+    };
+}
+
 impl NetworkHost for HostServices {
     fn clock(&self) -> rt::Clock {
         self.client.clock()
@@ -131,75 +201,57 @@ impl NetworkHost for HostServices {
         self.client.dial_blocking(self.assignment, request, timeout)
     }
 
-    fn dial_read(
-        &self,
-        stream: renderer::StreamId,
-    ) -> Result<Option<Vec<u8>>, renderer::DialFailure> {
-        match self.call(ServiceCall::Network(NetworkCall::DialRead { id: stream })) {
-            Some(ServiceReply::StreamChunk(result)) => {
-                result.map(|chunk| chunk.map(BodyChunk::into_bytes))
-            }
-            _ => Err(renderer::DialFailure::Connect),
-        }
-    }
+    host_reply!(
+        fn dial_read(&self, stream: renderer::StreamId) -> Result<Option<Vec<u8>>, renderer::DialFailure>,
+        network!(NetworkCall::DialRead { id: stream }),
+        Some(ServiceReply::StreamChunk(result)) =>
+            result.map(|chunk| chunk.map(BodyChunk::into_bytes)),
+        Err(renderer::DialFailure::Connect)
+    );
 
-    fn cancel_stream(&self, stream: renderer::StreamId) {
-        let _result = self.call(ServiceCall::Network(NetworkCall::CancelStream {
-            id: stream,
-        }));
-    }
+    host_send!(
+        fn cancel_stream(&self, stream: renderer::StreamId),
+        network!(NetworkCall::CancelStream { id: stream })
+    );
 
-    fn dial_sync(
-        &self,
-        request: renderer::DialRequest,
-    ) -> Result<renderer::DialOutcome, renderer::DialFailure> {
-        match self.call(ServiceCall::Network(NetworkCall::Dial(Box::new(request)))) {
-            Some(ServiceReply::Dial(outcome)) => *outcome,
-            _ => Err(renderer::DialFailure::Connect),
-        }
-    }
+    host_reply!(
+        fn dial_sync(&self, request: renderer::DialRequest) -> Result<renderer::DialOutcome, renderer::DialFailure>,
+        network!(NetworkCall::Dial(Box::new(request))),
+        Some(ServiceReply::Dial(outcome)) => *outcome,
+        Err(renderer::DialFailure::Connect)
+    );
 
     // https://websockets.spec.whatwg.org/#concept-websocket-establish
-    fn websocket_open(&self, request: renderer::WebSocketOpenRequest) -> bool {
-        matches!(
-            self.call(ServiceCall::WebSocket(WebSocketCall::Open(Box::new(
-                WebSocketOpen {
-                    id: request.id,
-                    target: request.target,
-                    url: request.url,
-                    initiator: request.initiator,
-                    protocols: request.protocols,
-                },
-            )))),
-            Some(ServiceReply::Unit)
-        )
-    }
+    host_bool!(
+        fn websocket_open(&self, request: renderer::WebSocketOpenRequest) -> bool,
+        websocket!(WebSocketCall::Open(Box::new(WebSocketOpen {
+            id: request.id,
+            target: request.target,
+            url: request.url,
+            initiator: request.initiator,
+            protocols: request.protocols,
+        }))),
+        Some(ServiceReply::Unit)
+    );
 
     // https://websockets.spec.whatwg.org/#dom-websocket-send
-    fn websocket_send(
-        &self,
-        id: renderer::WebSocketId,
-        payload: renderer::WebSocketPayload,
-    ) -> bool {
-        matches!(
-            self.call(ServiceCall::WebSocket(WebSocketCall::Send { id, payload })),
-            Some(ServiceReply::Unit)
-        )
-    }
+    host_bool!(
+        fn websocket_send(&self, id: renderer::WebSocketId, payload: renderer::WebSocketPayload) -> bool,
+        websocket!(WebSocketCall::Send { id, payload }),
+        Some(ServiceReply::Unit)
+    );
 
     // https://websockets.spec.whatwg.org/#dom-websocket-close
-    fn websocket_close(&self, id: renderer::WebSocketId, code: u16, reason: &str) {
-        let _reply = self.call(ServiceCall::WebSocket(WebSocketCall::Close {
-            id,
-            code,
-            reason: reason.to_owned(),
-        }));
-    }
+    host_send!(
+        fn websocket_close(&self, id: renderer::WebSocketId, code: u16, reason: &str),
+        websocket!(WebSocketCall::Close { id, code, reason: reason.to_owned() })
+    );
 
     // https://websockets.spec.whatwg.org/#close-the-websocket
-    fn websocket_cancel(&self, id: renderer::WebSocketId) {
-        let _reply = self.call(ServiceCall::WebSocket(WebSocketCall::Cancel { id }));
-    }
+    host_send!(
+        fn websocket_cancel(&self, id: renderer::WebSocketId),
+        websocket!(WebSocketCall::Cancel { id })
+    );
 }
 
 fn claim(origin: &renderer::StorageKey) -> renderer::SerializedOrigin {
@@ -207,221 +259,163 @@ fn claim(origin: &renderer::StorageKey) -> renderer::SerializedOrigin {
 }
 
 impl StorageHost for HostServices {
-    fn cookies_for(&self, url: &Url, partition_key: Option<&str>) -> String {
-        match self.call(ServiceCall::Storage(StorageCall::CookieGet {
+    host_reply!(
+        fn cookies_for(&self, url: &Url, partition_key: Option<&str>) -> String,
+        storage!(StorageCall::CookieGet {
             url: url.to_string(),
             partition_key: partition_key.map(str::to_owned),
-        })) {
-            Some(ServiceReply::Cookie(value)) => value,
-            _ => String::new(),
-        }
-    }
+        }),
+        Some(ServiceReply::Cookie(value)) => value,
+        String::new()
+    );
 
-    fn set_cookie(&self, value: &str, url: &Url, partition_key: Option<&str>) {
-        let _result = self.call(ServiceCall::Storage(StorageCall::CookieSet {
+    host_send!(
+        fn set_cookie(&self, value: &str, url: &Url, partition_key: Option<&str>),
+        storage!(StorageCall::CookieSet {
             value: value.to_owned(),
             url: url.to_string(),
             partition_key: partition_key.map(str::to_owned),
-        }));
-    }
+        })
+    );
 
-    fn cookie_store_records(
-        &self,
-        url: &Url,
-        partition_key: Option<&str>,
-    ) -> Vec<renderer::ScriptCookie> {
-        match self.call(ServiceCall::Storage(StorageCall::CookieStoreGet {
+    host_reply!(
+        fn cookie_store_records(&self, url: &Url, partition_key: Option<&str>) -> Vec<renderer::ScriptCookie>,
+        storage!(StorageCall::CookieStoreGet {
             url: url.to_string(),
             partition_key: partition_key.map(str::to_owned),
-        })) {
-            Some(ServiceReply::CookieStore(records)) => records,
-            _ => Vec::new(),
-        }
-    }
+        }),
+        Some(ServiceReply::CookieStore(records)) => records,
+        Vec::new()
+    );
 
-    fn cookie_store_store(
-        &self,
-        write: &net::ScriptCookieWrite,
-        url: &Url,
-        partition_key: Option<&str>,
-    ) {
-        let _reply = self.call(ServiceCall::Storage(StorageCall::CookieStoreSet {
+    host_send!(
+        fn cookie_store_store(&self, write: &net::ScriptCookieWrite, url: &Url, partition_key: Option<&str>),
+        storage!(StorageCall::CookieStoreSet {
             write: write.clone(),
             url: url.to_string(),
             partition_key: partition_key.map(str::to_owned),
-        }));
-    }
+        })
+    );
 
-    fn remote_session_get(
-        &self,
-        window: WindowId,
-        origin: &renderer::StorageKey,
-        key: &str,
-    ) -> Option<String> {
-        match self.call(ServiceCall::Storage(StorageCall::RemoteSessionGet {
+    host_reply!(
+        fn remote_session_get(&self, window: WindowId, origin: &renderer::StorageKey, key: &str) -> Option<String>,
+        storage!(StorageCall::RemoteSessionGet {
             window,
             origin: claim(origin),
             key: key.to_owned(),
-        })) {
-            Some(ServiceReply::StorageValue(value)) => value,
-            _ => None,
-        }
-    }
-    fn storage_get(
-        &self,
-        kind: StorageKind,
-        origin: &renderer::StorageKey,
-        key: &str,
-    ) -> Option<String> {
-        match self.call(ServiceCall::Storage(StorageCall::Get {
+        }),
+        Some(ServiceReply::StorageValue(value)) => value,
+        None
+    );
+
+    host_reply!(
+        fn storage_get(&self, kind: StorageKind, origin: &renderer::StorageKey, key: &str) -> Option<String>,
+        storage!(StorageCall::Get {
             kind,
             origin: claim(origin),
             key: key.to_owned(),
-        })) {
-            Some(ServiceReply::StorageValue(value)) => value,
-            _ => None,
-        }
-    }
+        }),
+        Some(ServiceReply::StorageValue(value)) => value,
+        None
+    );
 
-    fn storage_keys(&self, kind: StorageKind, origin: &renderer::StorageKey) -> Vec<String> {
-        match self.call(ServiceCall::Storage(StorageCall::Keys {
-            kind,
-            origin: claim(origin),
-        })) {
-            Some(ServiceReply::StorageKeys(keys)) => keys,
-            _ => Vec::new(),
-        }
-    }
+    host_reply!(
+        fn storage_keys(&self, kind: StorageKind, origin: &renderer::StorageKey) -> Vec<String>,
+        storage!(StorageCall::Keys { kind, origin: claim(origin) }),
+        Some(ServiceReply::StorageKeys(keys)) => keys,
+        Vec::new()
+    );
 
-    fn storage_set(
-        &self,
-        kind: StorageKind,
-        origin: &renderer::StorageKey,
-        url: &str,
-        key: &str,
-        value: &str,
-        source: FrameId,
-    ) -> Result<Option<StorageChange>, StorageError> {
-        match self.call(ServiceCall::Storage(StorageCall::Set {
+    host_reply!(
+        fn storage_set(&self, kind: StorageKind, origin: &renderer::StorageKey, url: &str, key: &str, value: &str, source: FrameId) -> Result<Option<StorageChange>, StorageError>,
+        storage!(StorageCall::Set {
             kind,
             origin: claim(origin),
             url: url.to_owned(),
             key: key.to_owned(),
             value: value.to_owned(),
             source,
-        })) {
-            Some(ServiceReply::StorageChanged(change)) => change,
-            _ => Ok(None),
-        }
-    }
+        }),
+        Some(ServiceReply::StorageChanged(change)) => change,
+        Ok(None)
+    );
 
-    fn storage_remove(
-        &self,
-        kind: StorageKind,
-        origin: &renderer::StorageKey,
-        url: &str,
-        key: &str,
-        source: FrameId,
-    ) -> Option<StorageChange> {
-        match self.call(ServiceCall::Storage(StorageCall::Remove {
+    host_reply!(
+        fn storage_remove(&self, kind: StorageKind, origin: &renderer::StorageKey, url: &str, key: &str, source: FrameId) -> Option<StorageChange>,
+        storage!(StorageCall::Remove {
             kind,
             origin: claim(origin),
             url: url.to_owned(),
             key: key.to_owned(),
             source,
-        })) {
-            Some(ServiceReply::StorageChanged(Ok(change))) => change,
-            _ => None,
-        }
-    }
+        }),
+        Some(ServiceReply::StorageChanged(Ok(change))) => change,
+        None
+    );
 
-    fn storage_clear(
-        &self,
-        kind: StorageKind,
-        origin: &renderer::StorageKey,
-        url: &str,
-        source: FrameId,
-    ) -> Option<StorageChange> {
-        match self.call(ServiceCall::Storage(StorageCall::Clear {
+    host_reply!(
+        fn storage_clear(&self, kind: StorageKind, origin: &renderer::StorageKey, url: &str, source: FrameId) -> Option<StorageChange>,
+        storage!(StorageCall::Clear {
             kind,
             origin: claim(origin),
             url: url.to_owned(),
             source,
-        })) {
-            Some(ServiceReply::StorageChanged(Ok(change))) => change,
-            _ => None,
-        }
-    }
+        }),
+        Some(ServiceReply::StorageChanged(Ok(change))) => change,
+        None
+    );
 
-    fn create_object_url(
-        &self,
-        scope: u64,
-        origin: &renderer::SerializedOrigin,
-        contents: Vec<u8>,
-        content_type: String,
-    ) -> Option<String> {
-        match self.call(ServiceCall::Storage(StorageCall::BlobCreate {
+    host_reply!(
+        fn create_object_url(&self, scope: u64, origin: &renderer::SerializedOrigin, contents: Vec<u8>, content_type: String) -> Option<String>,
+        storage!(StorageCall::BlobCreate {
             scope,
             origin: origin.clone(),
             contents,
             content_type,
-        })) {
-            Some(ServiceReply::BlobUrl(url)) => url,
-            _ => None,
-        }
-    }
+        }),
+        Some(ServiceReply::BlobUrl(url)) => url,
+        None
+    );
 
-    fn resolve_object_url(
-        &self,
-        scope: u64,
-        origin: &renderer::SerializedOrigin,
-        url: &str,
-    ) -> Option<renderer::BlobRecord> {
-        match self.call(ServiceCall::Storage(StorageCall::BlobResolve {
+    host_reply!(
+        fn resolve_object_url(&self, scope: u64, origin: &renderer::SerializedOrigin, url: &str) -> Option<renderer::BlobRecord>,
+        storage!(StorageCall::BlobResolve {
             scope,
             origin: origin.clone(),
             url: url.to_owned(),
-        })) {
-            Some(ServiceReply::Blob(record)) => record,
-            _ => None,
-        }
-    }
+        }),
+        Some(ServiceReply::Blob(record)) => record,
+        None
+    );
 
-    fn revoke_object_url(&self, scope: u64, origin: &renderer::SerializedOrigin, url: &str) {
-        let _result = self.call(ServiceCall::Storage(StorageCall::BlobRevoke {
+    host_send!(
+        fn revoke_object_url(&self, scope: u64, origin: &renderer::SerializedOrigin, url: &str),
+        storage!(StorageCall::BlobRevoke {
             scope,
             origin: origin.clone(),
             url: url.to_owned(),
-        }));
-    }
+        })
+    );
 
-    fn unload_object_urls(&self, scope: u64) {
-        let _result = self.call(ServiceCall::Storage(StorageCall::BlobUnload { scope }));
-    }
+    host_send!(
+        fn unload_object_urls(&self, scope: u64),
+        storage!(StorageCall::BlobUnload { scope })
+    );
 }
 
 impl BrowsingContextHost for HostServices {
-    fn window_open(
-        &self,
-        url: Option<&Url>,
-        target: &renderer::TargetName,
-        opener: OpenerPolicy,
-        source: &renderer::NavigationSource,
-        payload: &renderer::NavigationPayload,
-    ) -> Option<renderer::OpenedWindow> {
-        match self.call(ServiceCall::BrowsingContext(
-            BrowsingContextCall::WindowOpen {
-                url: url.cloned(),
-                target: target.clone(),
-                opener,
-                source: source.clone(),
-                payload: payload.clone(),
-            },
-        )) {
-            Some(ServiceReply::OpenedWindow(window)) => window,
-            _ => None,
-        }
-    }
+    host_reply!(
+        fn window_open(&self, url: Option<&Url>, target: &renderer::TargetName, opener: OpenerPolicy, source: &renderer::NavigationSource, payload: &renderer::NavigationPayload) -> Option<renderer::OpenedWindow>,
+        browsing!(BrowsingContextCall::WindowOpen {
+            url: url.cloned(),
+            target: target.clone(),
+            opener,
+            source: source.clone(),
+            payload: payload.clone(),
+        }),
+        Some(ServiceReply::OpenedWindow(window)) => window,
+        None
+    );
 
     fn for_assignment(&self, assignment: u64) -> Option<Arc<dyn renderer::BrowserServices>> {
         Some(Arc::new(HostServices::new(
@@ -434,158 +428,111 @@ impl BrowsingContextHost for HostServices {
         renderer::protocol::NoBrowsingContextHost.opens_window_as_tab()
     }
 
-    fn navigate_named(
-        &self,
-        name: &renderer::ContextName,
-        url: Option<&Url>,
-        opener: OpenerPolicy,
-        source: &renderer::NavigationSource,
-        payload: &renderer::NavigationPayload,
-    ) -> Option<WindowId> {
-        match self.call(ServiceCall::BrowsingContext(
-            BrowsingContextCall::NavigateNamed {
-                name: name.clone(),
-                url: url.cloned(),
-                opener,
-                source: source.clone(),
-                payload: payload.clone(),
-            },
-        )) {
-            Some(ServiceReply::Window(tab)) => tab,
-            _ => None,
-        }
-    }
+    host_reply!(
+        fn navigate_named(&self, name: &renderer::ContextName, url: Option<&Url>, opener: OpenerPolicy, source: &renderer::NavigationSource, payload: &renderer::NavigationPayload) -> Option<WindowId>,
+        browsing!(BrowsingContextCall::NavigateNamed {
+            name: name.clone(),
+            url: url.cloned(),
+            opener,
+            source: source.clone(),
+            payload: payload.clone(),
+        }),
+        Some(ServiceReply::Window(tab)) => tab,
+        None
+    );
 
-    fn navigate_top_level(&self, url: &Url, source: &renderer::NavigationSource) -> bool {
-        matches!(
-            self.call(ServiceCall::BrowsingContext(
-                BrowsingContextCall::NavigateTopLevel {
-                    url: url.clone(),
-                    source: source.clone(),
-                },
-            )),
-            Some(ServiceReply::Unit)
-        )
-    }
+    host_bool!(
+        fn navigate_top_level(&self, url: &Url, source: &renderer::NavigationSource) -> bool,
+        browsing!(BrowsingContextCall::NavigateTopLevel {
+            url: url.clone(),
+            source: source.clone(),
+        }),
+        Some(ServiceReply::Unit)
+    );
 
-    fn frame_created(
-        &self,
-        frame: FrameId,
-        parent: FrameId,
-        kind: renderer::FrameKind,
-        sandbox: renderer::SandboxFlags,
-    ) {
-        let _result = self.call(ServiceCall::BrowsingContext(
-            BrowsingContextCall::FrameCreated {
-                frame,
-                parent,
-                kind,
-                sandbox,
-            },
-        ));
-    }
+    host_send!(
+        fn frame_created(&self, frame: FrameId, parent: FrameId, kind: renderer::FrameKind, sandbox: renderer::SandboxFlags),
+        browsing!(BrowsingContextCall::FrameCreated {
+            frame,
+            parent,
+            kind,
+            sandbox,
+        })
+    );
 
-    fn frame_destroyed(&self, frame: FrameId) {
-        let _result = self.call(ServiceCall::BrowsingContext(
-            BrowsingContextCall::FrameDestroyed { frame },
-        ));
-    }
+    host_send!(
+        fn frame_destroyed(&self, frame: FrameId),
+        browsing!(BrowsingContextCall::FrameDestroyed { frame })
+    );
 
-    fn set_window_name(&self, change: renderer::NameChange) {
-        let _result = self.call(ServiceCall::BrowsingContext(
-            BrowsingContextCall::WindowName { change },
-        ));
-    }
+    host_send!(
+        fn set_window_name(&self, change: renderer::NameChange),
+        browsing!(BrowsingContextCall::WindowName { change })
+    );
 
-    fn window_close(&self, window: WindowId) {
-        let _result = self.call(ServiceCall::BrowsingContext(
-            BrowsingContextCall::WindowClose { window },
-        ));
-    }
+    host_send!(
+        fn window_close(&self, window: WindowId),
+        browsing!(BrowsingContextCall::WindowClose { window })
+    );
 
-    fn window_opener(&self) -> Option<WindowId> {
-        match self.call(ServiceCall::BrowsingContext(BrowsingContextCall::Opener)) {
-            Some(ServiceReply::Window(tab)) => tab,
-            _ => None,
-        }
-    }
+    host_reply!(
+        fn window_opener(&self) -> Option<WindowId>,
+        browsing!(BrowsingContextCall::Opener),
+        Some(ServiceReply::Window(tab)) => tab,
+        None
+    );
 
-    fn window_post_message(&self, window: WindowId, message: renderer::PostedMessage) {
-        let _result = self.call(ServiceCall::BrowsingContext(
-            BrowsingContextCall::WindowMessage { window, message },
-        ));
-    }
+    host_send!(
+        fn window_post_message(&self, window: WindowId, message: renderer::PostedMessage),
+        browsing!(BrowsingContextCall::WindowMessage { window, message })
+    );
 
-    fn user_prompt(
-        &self,
-        frame: FrameId,
-        kind: renderer::PromptKind,
-        message: &str,
-        default_value: Option<&str>,
-    ) -> renderer::PromptOutcome {
-        match self.call(ServiceCall::BrowsingContext(
-            BrowsingContextCall::UserPrompt {
-                frame,
-                kind,
-                message: message.to_owned(),
-                default_value: default_value.map(str::to_owned),
-            },
-        )) {
-            Some(ServiceReply::Prompt(outcome)) => outcome,
-            _ => renderer::PromptOutcome::Dismissed,
-        }
-    }
+    host_reply!(
+        fn user_prompt(&self, frame: FrameId, kind: renderer::PromptKind, message: &str, default_value: Option<&str>) -> renderer::PromptOutcome,
+        browsing!(BrowsingContextCall::UserPrompt {
+            frame,
+            kind,
+            message: message.to_owned(),
+            default_value: default_value.map(str::to_owned),
+        }),
+        Some(ServiceReply::Prompt(outcome)) => outcome,
+        renderer::PromptOutcome::Dismissed
+    );
 }
 
 impl MessagingHost for HostServices {
-    fn broadcast_post(
-        &self,
-        origin: &renderer::StorageKey,
-        name: &str,
-        payload: &str,
-        channel: u64,
-    ) {
-        let _result = self.call(ServiceCall::Messaging(MessagingCall::BroadcastPost {
+    host_send!(
+        fn broadcast_post(&self, origin: &renderer::StorageKey, name: &str, payload: &str, channel: u64),
+        messaging!(MessagingCall::BroadcastPost {
             origin: claim(origin),
             name: name.to_owned(),
             payload: payload.to_owned(),
             channel,
-        }));
-    }
+        })
+    );
 }
 
 impl ExtensionHost for HostServices {
-    fn extension_call(
-        &self,
-        context: ExtensionContext,
-        frame: FrameId,
-        call: ExtensionApiCall,
-    ) -> ExtensionApiReply {
-        match self.call(ServiceCall::Extension {
+    host_reply!(
+        fn extension_call(&self, context: ExtensionContext, frame: FrameId, call: ExtensionApiCall) -> ExtensionApiReply,
+        ServiceCall::Extension {
             context,
             frame,
             call,
-        }) {
-            Some(ServiceReply::Extension(reply)) => reply,
-            _ => ExtensionApiReply::Error {
-                message: "extension APIs are unavailable".to_owned(),
-            },
-        }
-    }
+        },
+        Some(ServiceReply::Extension(reply)) => reply,
+        ExtensionApiReply::error("extension APIs are unavailable")
+    );
 
-    fn document_content_scripts(
-        &self,
-        frame: FrameId,
-        url: &url::Url,
-    ) -> Vec<::extensions::ContentScriptInjection> {
-        match self.call(ServiceCall::ContentScripts {
+    host_reply!(
+        fn document_content_scripts(&self, frame: FrameId, url: &url::Url) -> Vec<::extensions::ContentScriptInjection>,
+        ServiceCall::ContentScripts {
             frame,
             url: url.clone(),
-        }) {
-            Some(ServiceReply::ContentScripts(injections)) => injections,
-            _ => Vec::new(),
-        }
-    }
+        },
+        Some(ServiceReply::ContentScripts(injections)) => injections,
+        Vec::new()
+    );
 }
 
 impl ServiceWorkerHost for HostServices {

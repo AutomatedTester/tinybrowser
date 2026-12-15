@@ -1559,17 +1559,17 @@ impl Session {
         if !self.lifecycle_events {
             return;
         }
-        let mut lifecycle = json!({
-            "method": "Page.lifecycleEvent",
-            "params": {
+        push_cdp_event(
+            messages,
+            "Page.lifecycleEvent",
+            &json!({
                 "frameId": tab.to_string(),
                 "loaderId": self.current_loader(tab),
                 "name": name,
                 "timestamp": timestamp,
-            },
-        });
-        attach_session(&mut lifecycle, session);
-        messages.push(lifecycle);
+            }),
+            session,
+        );
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Network/#event-requestWillBeSent
@@ -1588,9 +1588,10 @@ impl Session {
             self.loader_ids.insert(tab, id.clone());
             id
         };
-        let mut sent = json!({
-            "method": "Network.requestWillBeSent",
-            "params": {
+        push_cdp_event(
+            messages,
+            "Network.requestWillBeSent",
+            &json!({
                 "requestId": loader_id,
                 "loaderId": loader_id,
                 "documentURL": url,
@@ -1607,10 +1608,9 @@ impl Session {
                 "frameId": tab.to_string(),
                 "initiator": {"type": "other"},
                 "redirectHasExtraInfo": false,
-            },
-        });
-        attach_session(&mut sent, session);
-        messages.push(sent);
+            }),
+            session,
+        );
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Network/#event-responseReceived
@@ -1646,9 +1646,10 @@ impl Session {
             header_map.insert(name, Value::String(value));
         }
         let headers = Value::Object(header_map);
-        let mut received = json!({
-            "method": "Network.responseReceived",
-            "params": {
+        push_cdp_event(
+            messages,
+            "Network.responseReceived",
+            &json!({
                 "requestId": request_id,
                 "loaderId": request_id,
                 "timestamp": timestamp,
@@ -1689,20 +1690,19 @@ impl Session {
                         "receiveHeadersEnd": 0,
                     },
                 },
-            },
-        });
-        attach_session(&mut received, session);
-        messages.push(received);
-        let mut finished = json!({
-            "method": "Network.loadingFinished",
-            "params": {
+            }),
+            session,
+        );
+        push_cdp_event(
+            messages,
+            "Network.loadingFinished",
+            &json!({
                 "requestId": request_id,
                 "timestamp": timestamp,
                 "encodedDataLength": encoded_len,
-            },
-        });
-        attach_session(&mut finished, session);
-        messages.push(finished);
+            }),
+            session,
+        );
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-consoleAPICalled
@@ -1719,17 +1719,17 @@ impl Session {
             return;
         };
         let context = self.default_contexts.get(&tab).copied().unwrap_or_default();
-        let mut called = json!({
-            "method": "Runtime.consoleAPICalled",
-            "params": {
+        push_cdp_event(
+            messages,
+            "Runtime.consoleAPICalled",
+            &json!({
                 "type": console_api_type(level),
                 "args": args,
                 "executionContextId": context,
                 "timestamp": timestamp,
-            },
-        });
-        attach_session(&mut called, session);
-        messages.push(called);
+            }),
+            session,
+        );
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-lifecycleEvent
@@ -1767,9 +1767,10 @@ impl Session {
         self.frame_urls
             .insert((tab_id, FrameId::MAIN), url.to_owned());
         self.push_execution_contexts(messages, tab, url, session);
-        let mut navigated = json!({
-            "method": "Page.frameNavigated",
-            "params": {
+        push_cdp_event(
+            messages,
+            "Page.frameNavigated",
+            &json!({
                 "frame": frame_object(
                     &frame_id,
                     None,
@@ -1778,10 +1779,9 @@ impl Session {
                     dispatch::secure_context_type(url, false),
                 ),
                 "type": "Navigation",
-            },
-        });
-        attach_session(&mut navigated, session);
-        messages.push(navigated);
+            }),
+            session,
+        );
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-documentOpened
@@ -1792,18 +1792,18 @@ impl Session {
         url: &str,
         session: Option<&str>,
     ) {
-        let mut opened = json!({
-            "method": "Page.documentOpened",
-            "params": {"frame": frame_object(
+        push_cdp_event(
+            messages,
+            "Page.documentOpened",
+            &json!({"frame": frame_object(
                 &tab_id.to_string(),
                 None,
                 &self.current_loader(tab_id),
                 url,
                 dispatch::secure_context_type(url, false),
-            )},
-        });
-        attach_session(&mut opened, session);
-        messages.push(opened);
+            )}),
+            session,
+        );
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-executionContextsCleared
@@ -1815,12 +1815,12 @@ impl Session {
         session: Option<&str>,
     ) {
         let tab_id = tab.id();
-        let mut cleared = json!({
-            "method": "Runtime.executionContextsCleared",
-            "params": {},
-        });
-        attach_session(&mut cleared, session);
-        messages.push(cleared);
+        push_cdp_event(
+            messages,
+            "Runtime.executionContextsCleared",
+            &json!({}),
+            session,
+        );
         self.frame_contexts.retain(|(owner, _), _| *owner != tab_id);
         self.isolated_contexts
             .retain(|_, (owner, _, _)| *owner != tab_id);
@@ -1923,9 +1923,10 @@ impl Session {
                 (tab_id, frame, world.unwrap_or_default().to_owned()),
             );
         }
-        let mut created = json!({
-            "method": "Runtime.executionContextCreated",
-            "params": {"context": {
+        push_cdp_event(
+            messages,
+            "Runtime.executionContextCreated",
+            &json!({"context": {
                 "id": context_id,
                 "origin": url_security_origin(url),
                 "name": world.unwrap_or_default(),
@@ -1935,10 +1936,9 @@ impl Session {
                     "type": if default { "default" } else { "isolated" },
                     "frameId": cdp_frame_id(tab_id, frame),
                 },
-            }},
-        });
-        attach_session(&mut created, session);
-        messages.push(created);
+            }}),
+            session,
+        );
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-executionContextDestroyed
@@ -1968,15 +1968,15 @@ impl Session {
             self.default_contexts.remove(&tab_id);
         }
         for context_id in destroyed {
-            let mut event = json!({
-                "method": "Runtime.executionContextDestroyed",
-                "params": {
+            push_cdp_event(
+                messages,
+                "Runtime.executionContextDestroyed",
+                &json!({
                     "executionContextId": context_id,
                     "executionContextUniqueId": format!("ctx-{context_id}"),
-                },
-            });
-            attach_session(&mut event, session);
-            messages.push(event);
+                }),
+                session,
+            );
         }
     }
 
@@ -3763,9 +3763,7 @@ impl Session {
     }
 
     fn push_session_event(&mut self, session: Option<&str>, method: &str, params: &Value) {
-        let mut message = json!({"method": method, "params": params});
-        attach_session(&mut message, session);
-        self.events.push(message);
+        push_cdp_event(&mut self.events, method, params, session);
     }
 
     fn resolve_runtime_target(
@@ -4412,10 +4410,14 @@ fn console_api_type(level: ConsoleLevel) -> &'static str {
     }
 }
 
-fn push_event(messages: &mut Vec<Value>, method: &str, params: &Value, session: Option<&str>) {
+fn push_cdp_event(messages: &mut Vec<Value>, method: &str, params: &Value, session: Option<&str>) {
     let mut message = json!({"method": method, "params": params});
     attach_session(&mut message, session);
     messages.push(message);
+}
+
+fn push_event(messages: &mut Vec<Value>, method: &str, params: &Value, session: Option<&str>) {
+    push_cdp_event(messages, method, params, session);
 }
 
 // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-startScreencast
@@ -4462,31 +4464,9 @@ mod tests {
     };
 
     use super::*;
-    use crate::core::files::FileReadError;
+    use crate::debugger::NoFiles;
 
     static TEST_DIR: AtomicU64 = AtomicU64::new(1);
-
-    struct NoFiles;
-
-    impl FileReader for NoFiles {
-        fn read_files(
-            &self,
-            _paths: Vec<String>,
-        ) -> BoxFuture<'_, Result<Vec<Value>, FileReadError>> {
-            Box::pin(async { Ok(Vec::new()) })
-        }
-
-        fn read_unpacked_extension(
-            &self,
-            _path: String,
-        ) -> BoxFuture<'_, Result<browser::ExtensionInstallSource, FileReadError>> {
-            Box::pin(async {
-                Err(FileReadError::Failed(
-                    "the test host cannot read a directory".to_owned(),
-                ))
-            })
-        }
-    }
 
     fn test_browser() -> (Browser, std::path::PathBuf) {
         let data_home = std::env::temp_dir().join(format!(

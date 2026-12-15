@@ -968,70 +968,36 @@ fn download_hyperlink(world: &World, spec: &str, filename: String) -> bool {
 
 pub(crate) fn install_webdriver_bridge(ctx: &Ctx<'_>) -> Result<()> {
     let globals = crate::js::bridge::object(ctx)?;
-    globals.set(
-        "__tb_webdriver_element",
-        crate::js::host_fn::function(globals.ctx(), 1, wrap_webdriver_element)?,
-    )?;
-    globals.set(
-        "__tb_webdriver_node_reference",
-        crate::js::host_fn::function(globals.ctx(), 1, wrap_webdriver_node_reference)?,
-    )?;
-    globals.set(
-        "__tb_webdriver_node",
-        crate::js::host_fn::function(globals.ctx(), 1, wrap_webdriver_node)?,
-    )?;
-    globals.set(
-        "__tbFrameContainer",
-        crate::js::host_fn::function(globals.ctx(), 1, wrap_frame_container)?,
-    )?;
-    globals.set(
-        "__tbShadowRootOf",
-        crate::js::host_fn::function(globals.ctx(), 1, wrap_webdriver_shadow_root)?,
-    )?;
-    globals.set(
-        "__tbFrameOwner",
-        crate::js::host_fn::function(globals.ctx(), 1, wrap_frame_owner)?,
-    )?;
-    globals.set(
-        "__tbSetNativeValue",
-        crate::js::host_fn::function(globals.ctx(), 2, wrap_set_native_value)?,
-    )?;
-    globals.set(
-        "__tbUserActivationActive",
-        crate::js::host_fn::function(globals.ctx(), 0, wrap_user_activation_active)?,
-    )?;
-    globals.set(
-        "__tbUserActivationSticky",
-        crate::js::host_fn::function(globals.ctx(), 0, wrap_user_activation_sticky)?,
-    )?;
-    globals.set(
-        "__tbConsumeUserActivation",
-        crate::js::host_fn::function(globals.ctx(), 0, wrap_consume_user_activation)?,
-    )?;
-    globals.set(
-        "__tbWebDriverActivateUser",
-        crate::js::host_fn::function(globals.ctx(), 0, wrap_webdriver_activate_user)?,
-    )?;
-    globals.set(
-        "__tbShowFilePicker",
-        crate::js::host_fn::function(globals.ctx(), 1, wrap_show_file_picker)?,
-    )?;
-    globals.set(
-        "__tbFilePickerElement",
-        crate::js::host_fn::function(globals.ctx(), 1, wrap_file_picker_element)?,
-    )?;
-    globals.set(
-        "__tbSetActive",
-        crate::js::host_fn::function(globals.ctx(), 2, wrap_set_active)?,
-    )?;
-    globals.set(
-        "__tbWebDriverSetActiveElement",
-        crate::js::host_fn::function(globals.ctx(), 1, wrap_webdriver_set_active_element)?,
-    )?;
-    globals.set(
-        "__tbFocusNext",
-        crate::js::host_fn::function(globals.ctx(), 1, wrap_focus_next)?,
-    )?;
+    crate::js::host_fn::register_host_fns!(
+        globals,
+        globals.ctx(),
+        [
+            ("__tb_webdriver_element", 1, wrap_webdriver_element),
+            (
+                "__tb_webdriver_node_reference",
+                1,
+                wrap_webdriver_node_reference
+            ),
+            ("__tb_webdriver_node", 1, wrap_webdriver_node),
+            ("__tbFrameContainer", 1, wrap_frame_container),
+            ("__tbShadowRootOf", 1, wrap_webdriver_shadow_root),
+            ("__tbFrameOwner", 1, wrap_frame_owner),
+            ("__tbSetNativeValue", 2, wrap_set_native_value),
+            ("__tbUserActivationActive", 0, wrap_user_activation_active),
+            ("__tbUserActivationSticky", 0, wrap_user_activation_sticky),
+            ("__tbConsumeUserActivation", 0, wrap_consume_user_activation),
+            ("__tbWebDriverActivateUser", 0, wrap_webdriver_activate_user),
+            ("__tbShowFilePicker", 1, wrap_show_file_picker),
+            ("__tbFilePickerElement", 1, wrap_file_picker_element),
+            ("__tbSetActive", 2, wrap_set_active),
+            (
+                "__tbWebDriverSetActiveElement",
+                1,
+                wrap_webdriver_set_active_element
+            ),
+            ("__tbFocusNext", 1, wrap_focus_next),
+        ],
+    );
     Ok(())
 }
 

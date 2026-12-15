@@ -50,10 +50,7 @@ pub(crate) fn install(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Result<()> {
     let table = Object::new(ctx.clone())?;
     table.set_prototype(None)?;
     bridge.set("__tb_handles", table)?;
-    bridge.set(
-        "evaluatePage",
-        crate::js::host_fn::function(ctx, 1, wrap_evaluate_page)?,
-    )?;
+    crate::js::host_fn::register_host_fns!(bridge, ctx, [("evaluatePage", 1, wrap_evaluate_page)]);
     let isolated_world = Rc::clone(world);
     bridge.set(
         "__tb_mint",
@@ -64,15 +61,13 @@ pub(crate) fn install(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Result<()> {
     let cross_origin_isolated = world.borrow().is_cross_origin_isolated();
     bridge.set("__tbCrossOriginIsolated", cross_origin_isolated)?;
     // https://w3c.github.io/hr-time/#dfn-current-high-resolution-time
-    bridge.set(
-        "__tbPerformanceNow",
-        crate::js::host_fn::function(ctx, 0, wrap_performance_now)?,
-    )?;
+    crate::js::host_fn::register_host_fns!(
+        bridge,
+        ctx,
+        [("__tbPerformanceNow", 0, wrap_performance_now)]
+    );
     // https://w3c.github.io/hr-time/#dfn-time-origin
-    bridge.set(
-        "__tbWallNow",
-        crate::js::host_fn::function(ctx, 0, wrap_wall_now)?,
-    )?;
+    crate::js::host_fn::register_host_fns!(bridge, ctx, [("__tbWallNow", 0, wrap_wall_now)]);
     // https://cookiestore.spec.whatwg.org/#dom-cookiestore-get
     let opaque_origin = matches!(world.borrow().doc().origin, url::Origin::Opaque(_));
     bridge.set("__tbOpaqueOrigin", opaque_origin)?;

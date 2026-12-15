@@ -2196,9 +2196,18 @@ impl<T> BrowserServices for T where
 }
 
 #[cfg(test)]
-mod request_policy_tests {
-    use super::{CorsMode, CorsRequest, RequestPolicy};
+mod tests {
+    use super::{
+        ContextName, CorsMode, CorsRequest, DeviceScaleFactor, FiniteF64, HistoryHandling,
+        HistorySnapshot, PolicyContainer, RequestPolicy, ResponseHead, SerializedOrigin,
+        TargetName, Viewport,
+    };
     use net::cors::{CredentialsMode, CrossOrigin, RedirectMode, RequestMode};
+    use url::Url;
+
+    fn url(spec: &str) -> Url {
+        Url::parse(spec).expect("URL")
+    }
 
     fn fetch(mode: CorsMode) -> RequestPolicy {
         RequestPolicy::Fetch(CorsRequest {
@@ -2360,16 +2369,6 @@ mod request_policy_tests {
         );
         assert_eq!(CorsMode::from_idl("cors "), None);
     }
-}
-
-#[cfg(test)]
-mod response_head_tests {
-    use super::{PolicyContainer, ResponseHead};
-    use url::Url;
-
-    fn url(spec: &str) -> Url {
-        Url::parse(spec).expect("URL")
-    }
 
     #[test]
     fn a_local_head_has_no_http_state() {
@@ -2447,16 +2446,6 @@ mod response_head_tests {
             "the header's policy is enforced, parsed at the head"
         );
     }
-}
-
-#[cfg(test)]
-mod serialized_origin_tests {
-    use super::SerializedOrigin;
-    use url::Url;
-
-    fn url(spec: &str) -> Url {
-        Url::parse(spec).expect("URL")
-    }
 
     // https://html.spec.whatwg.org/multipage/browsers.html#serialized-origins
     // https://fetch.spec.whatwg.org/#concept-request-origin
@@ -2484,11 +2473,6 @@ mod serialized_origin_tests {
         assert!(opaque.is_opaque());
         assert_eq!(opaque.to_url(), None);
     }
-}
-
-#[cfg(test)]
-mod target_name_tests {
-    use super::{ContextName, TargetName};
 
     fn name(raw: &str) -> ContextName {
         ContextName::parse(raw).expect("a test name is non-empty")
@@ -2553,11 +2537,6 @@ mod target_name_tests {
         assert!(TargetName::parse("_self").is_canonical());
         assert!(TargetName::Named(name("frame")).is_canonical());
     }
-}
-
-#[cfg(test)]
-mod geolocation_coordinate_tests {
-    use super::FiniteF64;
 
     // https://w3c.github.io/geolocation/#coordinates-interface
     #[test]
@@ -2579,11 +2558,6 @@ mod geolocation_coordinate_tests {
             "the renderer wire carries a raw f64, so decoding must reject a non-finite value"
         );
     }
-}
-
-#[cfg(test)]
-mod history_snapshot_tests {
-    use super::{HistoryHandling, HistorySnapshot};
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#url-and-history-update-steps
     #[test]
@@ -2615,11 +2589,6 @@ mod history_snapshot_tests {
         snapshot.apply(Some("{}".to_owned()), HistoryHandling::Replace);
         assert_eq!((snapshot.length, snapshot.index), (4, 2));
     }
-}
-
-#[cfg(test)]
-mod viewport_tests {
-    use super::{DeviceScaleFactor, Viewport};
 
     #[test]
     fn physical_size_rounds_each_side_like_chromium() {

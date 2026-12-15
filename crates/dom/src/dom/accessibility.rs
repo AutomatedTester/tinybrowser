@@ -9,7 +9,7 @@ use blitz_dom::{BaseDocument, CopyStyleGetters, NodeData};
 use style::properties::generated::longhands::visibility::computed_value::T as StyloVisibility;
 
 use crate::Parsed;
-use crate::dom::forms;
+use crate::dom::forms::{self, collapse_whitespace};
 use crate::dom::input::{self, InputType};
 use crate::dom::text;
 use crate::dom::tree::{BlitzId, NodeId, attr, html_namespace};
@@ -168,7 +168,7 @@ impl AxBuilder<'_> {
                 out.push(ax_id);
             }
             Kind::Text(content) => {
-                let collapsed = collapse_ws(&content);
+                let collapsed = collapse_whitespace(&content);
                 if collapsed.is_empty() || !self.include_text {
                     return;
                 }
@@ -300,7 +300,7 @@ impl AxBuilder<'_> {
             }
         }
         if let Some(label) = attr(base, node, "aria-label") {
-            let label = collapse_ws(label);
+            let label = collapse_whitespace(label);
             if !label.is_empty() {
                 return Some(label);
             }
@@ -315,7 +315,7 @@ impl AxBuilder<'_> {
             }
         }
         if let Some(title) = attr(base, node, "title") {
-            let title = collapse_ws(title);
+            let title = collapse_whitespace(title);
             if !title.is_empty() {
                 return Some(title);
             }
@@ -323,7 +323,7 @@ impl AxBuilder<'_> {
         if matches!(role, "textbox" | "searchbox")
             && let Some(placeholder) = attr(base, node, "placeholder")
         {
-            let placeholder = collapse_ws(placeholder);
+            let placeholder = collapse_whitespace(placeholder);
             if !placeholder.is_empty() {
                 return Some(placeholder);
             }
@@ -352,7 +352,7 @@ impl AxBuilder<'_> {
             }
         }
         if let Some(label) = attr(base, target, "aria-label") {
-            let label = collapse_ws(label);
+            let label = collapse_whitespace(label);
             if !label.is_empty() {
                 return Some(label);
             }
@@ -366,7 +366,7 @@ impl AxBuilder<'_> {
             return Some(text);
         }
         attr(base, target, "title")
-            .map(collapse_ws)
+            .map(collapse_whitespace)
             .filter(|title| !title.is_empty())
     }
 
@@ -388,7 +388,7 @@ impl AxBuilder<'_> {
             }
         }
         attr(base, node, "aria-description")
-            .map(collapse_ws)
+            .map(collapse_whitespace)
             .filter(|description| !description.is_empty())
     }
 
@@ -430,26 +430,26 @@ impl AxBuilder<'_> {
             "table" => first_child_text(self, base, node, "caption"),
             "option" => {
                 if let Some(label) = attr(base, node, "label")
-                    && !collapse_ws(label).is_empty()
+                    && !collapse_whitespace(label).is_empty()
                 {
-                    return Some(collapse_ws(label));
+                    return Some(collapse_whitespace(label));
                 }
                 let text = forms::option_text(base, node);
                 (!text.is_empty()).then_some(text)
             }
             "img" | "area" => attr(base, node, "alt")
-                .map(collapse_ws)
+                .map(collapse_whitespace)
                 .filter(|alt| !alt.is_empty()),
             "input" => {
                 let kind = input::input_type(base, node).unwrap_or(InputType::Text);
                 match kind {
                     InputType::Image => attr(base, node, "alt")
-                        .map(collapse_ws)
+                        .map(collapse_whitespace)
                         .filter(|alt| !alt.is_empty()),
                     InputType::Submit => Some(input_label(base, node, "Submit")),
                     InputType::Reset => Some(input_label(base, node, "Reset")),
                     InputType::Button => attr(base, node, "value")
-                        .map(collapse_ws)
+                        .map(collapse_whitespace)
                         .filter(|value| !value.is_empty()),
                     InputType::Hidden
                     | InputType::Text
@@ -587,7 +587,7 @@ impl AxBuilder<'_> {
                 _ => {}
             }
         }
-        collapse_ws(&out)
+        collapse_whitespace(&out)
     }
 
     // https://www.w3.org/TR/core-aam-1.2/#state_prop_def
@@ -624,13 +624,13 @@ impl AxBuilder<'_> {
     ) {
         if let Some(autocomplete) = attr(base, node, "aria-autocomplete")
             .map(str::to_owned)
-            .or_else(|| attr(base, node, "autocomplete").map(collapse_ws))
+            .or_else(|| attr(base, node, "autocomplete").map(collapse_whitespace))
             && !autocomplete.is_empty()
         {
             push_string(props, "autocomplete", autocomplete);
         }
         if let Some(popup) = attr(base, node, "aria-haspopup")
-            .map(collapse_ws)
+            .map(collapse_whitespace)
             .filter(|popup| !popup.is_empty())
         {
             push_string(props, "haspopup", popup);
@@ -643,7 +643,7 @@ impl AxBuilder<'_> {
             push_bool(props, "multiselectable", true);
         }
         if let Some(orientation) = attr(base, node, "aria-orientation")
-            .map(collapse_ws)
+            .map(collapse_whitespace)
             .filter(|orientation| !orientation.is_empty())
         {
             push_string(props, "orientation", orientation);
@@ -652,13 +652,13 @@ impl AxBuilder<'_> {
             push_bool(props, "modal", true);
         }
         if let Some(live) = attr(base, node, "aria-live")
-            .map(collapse_ws)
+            .map(collapse_whitespace)
             .filter(|live| !live.is_empty())
         {
             push_string(props, "live", live);
         }
         if let Some(invalid) = attr(base, node, "aria-invalid")
-            .map(collapse_ws)
+            .map(collapse_whitespace)
             .filter(|invalid| !invalid.eq_ignore_ascii_case("false") && !invalid.is_empty())
         {
             push_bool(props, "invalid", !invalid.is_empty());
@@ -791,7 +791,7 @@ fn live_value_impl(parsed: &mut Parsed, node: BlitzId, html: bool, local: &str) 
                         node,
                     },
                 );
-                let text = collapse_ws(&text);
+                let text = collapse_whitespace(&text);
                 return (!text.is_empty()).then_some(text);
             }
             None
@@ -1261,9 +1261,9 @@ fn has_global_aria(base: &BaseDocument, node: BlitzId) -> bool {
 }
 
 fn named(base: &BaseDocument, node: BlitzId) -> bool {
-    attr(base, node, "aria-label").is_some_and(|value| !collapse_ws(value).is_empty())
+    attr(base, node, "aria-label").is_some_and(|value| !collapse_whitespace(value).is_empty())
         || attr(base, node, "aria-labelledby").is_some_and(|value| !value.trim().is_empty())
-        || attr(base, node, "title").is_some_and(|value| !collapse_ws(value).is_empty())
+        || attr(base, node, "title").is_some_and(|value| !collapse_whitespace(value).is_empty())
 }
 
 // https://html.spec.whatwg.org/multipage/sections.html#sectioning-content
@@ -1416,7 +1416,7 @@ fn push_string(props: &mut Vec<AxProperty>, name: &str, value: String) {
 }
 
 fn input_label(base: &BaseDocument, node: BlitzId, default: &str) -> String {
-    attr(base, node, "value").map_or_else(|| default.to_owned(), collapse_ws)
+    attr(base, node, "value").map_or_else(|| default.to_owned(), collapse_whitespace)
 }
 
 fn first_child_text(
@@ -1586,7 +1586,7 @@ fn document_title(base: &BaseDocument, root: BlitzId) -> Option<String> {
             match element.name.local.as_str() {
                 "template" => continue,
                 "title" => {
-                    let text = collapse_ws(&raw_text(base, current));
+                    let text = collapse_whitespace(&raw_text(base, current));
                     return (!text.is_empty()).then_some(text);
                 }
                 _ => {}
@@ -1618,26 +1618,9 @@ fn raw_text(base: &BaseDocument, root: BlitzId) -> String {
     text
 }
 
-fn collapse_ws(input: &str) -> String {
-    let mut out = String::new();
-    let mut pending_space = false;
-    for character in input.chars() {
-        if matches!(character, ' ' | '\t' | '\n' | '\r' | '\u{c}') {
-            pending_space = !out.is_empty();
-        } else {
-            if pending_space {
-                out.push(' ');
-                pending_space = false;
-            }
-            out.push(character);
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{AxTreeOptions, BuiltAxTree, NodeId, build_ax_tree, collapse_ws};
+    use super::{AxTreeOptions, BuiltAxTree, NodeId, build_ax_tree, collapse_whitespace};
     use crate::Parsed;
     use crate::protocol::{AxNode, AxPropertyValue};
 
@@ -1957,7 +1940,7 @@ mod tests {
 
     #[test]
     fn whitespace_collapsing_keeps_no_break_spaces() {
-        assert_eq!(collapse_ws("  a\t b\n c  "), "a b c");
-        assert_eq!(collapse_ws("a\u{a0}b"), "a\u{a0}b");
+        assert_eq!(collapse_whitespace("  a\t b\n c  "), "a b c");
+        assert_eq!(collapse_whitespace("a\u{a0}b"), "a\u{a0}b");
     }
 }

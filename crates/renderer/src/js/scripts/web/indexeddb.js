@@ -43,18 +43,25 @@ const __tbIdbConstruct = constructor => {
   return __tbConstruct(parent, [], constructor);
 };
 
-const __tbIdbSecurityError = () => new globalThis.DOMException(
-  'access to the Indexed Database API is denied in this context.',
-  'SecurityError',
-);
-const __tbIdbDataError = () => new globalThis.DOMException(
-  'The parameter is not a valid key.',
-  'DataError',
-);
-const __tbIdbStateError = () => new globalThis.DOMException(
-  'The database is not running a version change transaction.',
-  'InvalidStateError',
-);
+const __tbIdbError = (message, name) => new globalThis.DOMException(message, name);
+
+const __tbIdbDefineEventHandlers = (prototype, state, names) => {
+  for (let index = 0; index < names.length; index++) {
+    const name = names[index];
+    const get = function () { return state.get(this)?.[name] ?? null; };
+    const set = function (value) {
+      const data = state.get(this);
+      if (data !== undefined) data[name] = __tbEventHandler(value);
+    };
+    __tbDefineProperty(get, 'name', { value: `get ${name}`, configurable: true });
+    __tbDefineProperty(set, 'name', { value: `set ${name}`, configurable: true });
+    __tbDefineProperty(prototype, name, { configurable: true, get, set });
+  }
+};
+
+const __tbIdbSecurityError = () => __tbIdbError('access to the Indexed Database API is denied in this context.', 'SecurityError');
+const __tbIdbDataError = () => __tbIdbError('The parameter is not a valid key.', 'DataError');
+const __tbIdbStateError = () => __tbIdbError('The database is not running a version change transaction.', 'InvalidStateError');
 
 // https://w3c.github.io/IndexedDB/#dom-idbfactory-open
 const __tbIdbOpaque = () => {
@@ -385,10 +392,7 @@ const __tbIdbCheckUnique = (state, value, primaryKey) => {
         const entry = entries[entryIndex];
         if (__tbIdbCompare(entry.primaryKey, primaryKey) === 0) continue;
         if (__tbIdbCompare(entry.key, candidate) !== 0) continue;
-        throw new globalThis.DOMException(
-          'The index already contains a record with that key.',
-          'ConstraintError',
-        );
+        throw __tbIdbError('The index already contains a record with that key.', 'ConstraintError');
       }
     }
   }
@@ -482,7 +486,7 @@ const __tbIdbNewTransaction = (db, names, mode) => {
     const name = names[index];
     const storeMeta = __tbArray.find(allMeta.stores, store => store.name === name);
     if (storeMeta === undefined) {
-      throw new globalThis.DOMException(`The object store '${name}' does not exist.`, 'NotFoundError');
+      throw __tbIdbError(`The object store '${name}' does not exist.`, 'NotFoundError');
     }
     if (__tbArray.indexOf(scope, name) !== -1) continue;
     __tbArray.push(scope, name);
@@ -755,46 +759,29 @@ const __tbIdbRequest = (data, source, operation) => {
 // https://w3c.github.io/IndexedDB/#add-or-put-operation
 // https://w3c.github.io/IndexedDB/#delete-records-operation
 const __tbIdbCheckStore = (store, what, write) => {
-  const state = __tbIdbObjectStoreState.get(store);
-  if (state === undefined) throw new TypeError('Illegal invocation');
+  const state = __tbBrand(store, __tbIdbObjectStoreState);
   const data = state.transaction;
   if (state.deleted) {
-    throw new globalThis.DOMException(
-      `The ${what} request was not allowed on a deleted object store.`,
-      'InvalidStateError',
-    );
+    throw __tbIdbError(`The ${what} request was not allowed on a deleted object store.`, 'InvalidStateError');
   }
   if (data.finished || data.aborted || data.committing) {
-    throw new globalThis.DOMException(
-      `The ${what} request was not allowed on this transaction.`,
-      'TransactionInactiveError',
-    );
+    throw __tbIdbError(`The ${what} request was not allowed on this transaction.`, 'TransactionInactiveError');
   }
   if (write && data.mode === 'readonly') {
-    throw new globalThis.DOMException(
-      `The ${what} request was not allowed on a read-only transaction.`,
-      'ReadOnlyError',
-    );
+    throw __tbIdbError(`The ${what} request was not allowed on a read-only transaction.`, 'ReadOnlyError');
   }
   return state;
 };
 
 // https://w3c.github.io/IndexedDB/#dom-idbindex-get
 const __tbIdbCheckIndex = (index, what) => {
-  const state = __tbIdbIndexState.get(index);
-  if (state === undefined) throw new TypeError('Illegal invocation');
+  const state = __tbBrand(index, __tbIdbIndexState);
   const data = state.transaction;
   if (state.deleted || state.store.deleted) {
-    throw new globalThis.DOMException(
-      `The ${what} request was not allowed on a deleted index.`,
-      'InvalidStateError',
-    );
+    throw __tbIdbError(`The ${what} request was not allowed on a deleted index.`, 'InvalidStateError');
   }
   if (data.finished || data.aborted || data.committing) {
-    throw new globalThis.DOMException(
-      `The ${what} request was not allowed on this transaction.`,
-      'TransactionInactiveError',
-    );
+    throw __tbIdbError(`The ${what} request was not allowed on this transaction.`, 'TransactionInactiveError');
   }
   return state;
 };
@@ -919,10 +906,7 @@ const __tbIdbPut = (store, value, key, add) => {
       if (recordKey === null) {
         recordKey = __tbIdbGenerateKey(state);
         if (recordKey === null) {
-          throw new globalThis.DOMException(
-            'The key generator has no keys left.',
-            'ConstraintError',
-          );
+          throw __tbIdbError('The key generator has no keys left.', 'ConstraintError');
         }
         if (state.meta.keyPath !== null) {
           __tbIdbInjectKey(clone, state.meta.keyPath, __tbIdbKeyValue(recordKey));
@@ -933,7 +917,7 @@ const __tbIdbPut = (store, value, key, add) => {
       const payload = __tbIdbStoreValue(clone);
       const encoded = __tbIdbEncodeKey(recordKey);
       if (add && state.rows.has(encoded)) {
-        throw new globalThis.DOMException('The key already exists in the object store.', 'ConstraintError');
+        throw __tbIdbError('The key already exists in the object store.', 'ConstraintError');
       }
       __tbIdbCheckUnique(state, clone, recordKey);
       state.rows.set(encoded, { __proto__: null, key: recordKey, value: payload });
@@ -1126,10 +1110,7 @@ const __tbIdbValidateIndex = (state, indexMeta) => {
   const entries = __tbIdbIndexEntries(state, indexMeta);
   for (let index = 1; index < entries.length; index++) {
     if (__tbIdbCompare(entries[index - 1].key, entries[index].key) !== 0) continue;
-    throw new globalThis.DOMException(
-      `The index '${indexMeta.name}' already contains duplicate keys.`,
-      'ConstraintError',
-    );
+    throw __tbIdbError(`The index '${indexMeta.name}' already contains duplicate keys.`, 'ConstraintError');
   }
 };
 
@@ -1152,44 +1133,25 @@ const __tbIdbCreateIndex = (store, name, keyPath, options) => {
   const indexName = String(name);
   const indexKeyPath = __tbIdbConvertKeyPath(keyPath);
   const parameters = __tbIdbIndexParameters(options);
-  const state = __tbIdbObjectStoreState.get(store);
-  if (state === undefined) throw new TypeError('Illegal invocation');
+  const state = __tbBrand(store, __tbIdbObjectStoreState);
   const data = state.transaction;
   if (!data.versionChange) {
-    throw new globalThis.DOMException(
-      'An index can only be created inside a version change transaction.',
-      'InvalidStateError',
-    );
+    throw __tbIdbError('An index can only be created inside a version change transaction.', 'InvalidStateError');
   }
   if (state.deleted) {
-    throw new globalThis.DOMException(
-      'The index cannot be created on a deleted object store.',
-      'InvalidStateError',
-    );
+    throw __tbIdbError('The index cannot be created on a deleted object store.', 'InvalidStateError');
   }
   if (data.finished || data.aborted || data.committing) {
-    throw new globalThis.DOMException(
-      'The index cannot be created on an inactive transaction.',
-      'TransactionInactiveError',
-    );
+    throw __tbIdbError('The index cannot be created on an inactive transaction.', 'TransactionInactiveError');
   }
   if (__tbArray.find(state.meta.indexes, index => index.name === indexName) !== undefined) {
-    throw new globalThis.DOMException(
-      `An index named '${indexName}' already exists.`,
-      'ConstraintError',
-    );
+    throw __tbIdbError(`An index named '${indexName}' already exists.`, 'ConstraintError');
   }
   if (indexKeyPath === null || !__tbIdbValidKeyPath(indexKeyPath)) {
-    throw new globalThis.DOMException(
-      `The key path '${indexKeyPath}' is not a valid key path.`,
-      'SyntaxError',
-    );
+    throw __tbIdbError(`The key path '${indexKeyPath}' is not a valid key path.`, 'SyntaxError');
   }
   if (parameters.multiEntry && __tbIsArray(indexKeyPath)) {
-    throw new globalThis.DOMException(
-      'A multiEntry index cannot use a sequence key path.',
-      'InvalidAccessError',
-    );
+    throw __tbIdbError('A multiEntry index cannot use a sequence key path.', 'InvalidAccessError');
   }
   const meta = {
     __proto__: null,
@@ -1211,45 +1173,37 @@ const __tbIdbCreateIndex = (store, name, keyPath, options) => {
 };
 
 const __tbIdbStoreIndex = (store, name) => {
-  const state = __tbIdbObjectStoreState.get(store);
-  if (state === undefined) throw new TypeError('Illegal invocation');
+  const state = __tbBrand(store, __tbIdbObjectStoreState);
   if (state.deleted) {
-    throw new globalThis.DOMException('The object store has been deleted.', 'InvalidStateError');
+    throw __tbIdbError('The object store has been deleted.', 'InvalidStateError');
   }
   if (state.transaction.finished) {
-    throw new globalThis.DOMException('The transaction has finished.', 'InvalidStateError');
+    throw __tbIdbError('The transaction has finished.', 'InvalidStateError');
   }
   const indexName = String(name);
   const meta = __tbArray.find(state.meta.indexes, index => index.name === indexName);
   if (meta === undefined) {
-    throw new globalThis.DOMException(`The index '${indexName}' does not exist.`, 'NotFoundError');
+    throw __tbIdbError(`The index '${indexName}' does not exist.`, 'NotFoundError');
   }
   return __tbIdbIndexHandle(state, store, meta);
 };
 
 const __tbIdbDeleteIndex = (store, name) => {
-  const state = __tbIdbObjectStoreState.get(store);
-  if (state === undefined) throw new TypeError('Illegal invocation');
+  const state = __tbBrand(store, __tbIdbObjectStoreState);
   const data = state.transaction;
   if (!data.versionChange) {
-    throw new globalThis.DOMException(
-      'An index can only be deleted inside a version change transaction.',
-      'InvalidStateError',
-    );
+    throw __tbIdbError('An index can only be deleted inside a version change transaction.', 'InvalidStateError');
   }
   if (state.deleted) {
-    throw new globalThis.DOMException('The object store has been deleted.', 'InvalidStateError');
+    throw __tbIdbError('The object store has been deleted.', 'InvalidStateError');
   }
   if (data.finished || data.aborted || data.committing) {
-    throw new globalThis.DOMException(
-      'The index cannot be deleted on an inactive transaction.',
-      'TransactionInactiveError',
-    );
+    throw __tbIdbError('The index cannot be deleted on an inactive transaction.', 'TransactionInactiveError');
   }
   const indexName = String(name);
   const index = __tbArray.findIndex(state.meta.indexes, entry => entry.name === indexName);
   if (index === -1) {
-    throw new globalThis.DOMException(`The index '${indexName}' does not exist.`, 'NotFoundError');
+    throw __tbIdbError(`The index '${indexName}' does not exist.`, 'NotFoundError');
   }
   __tbArray.splice(state.meta.indexes, index, 1);
   const handle = state.indexHandles.get(indexName);
@@ -1459,28 +1413,21 @@ const __tbIdbCursorQueue = (state, operation) => {
 };
 
 const __tbIdbCursorStateOf = cursor => {
-  const state = __tbIdbCursorState.get(cursor);
-  if (state === undefined) throw new TypeError('Illegal invocation');
+  const state = __tbBrand(cursor, __tbIdbCursorState);
   return state;
 };
 
 const __tbIdbCursorCheck = (state, what, readOnly) => {
   const data = state.transaction;
   if (data.finished || data.aborted || data.committing) {
-    throw new globalThis.DOMException(
-      `The ${what} request was not allowed on this transaction.`,
-      'TransactionInactiveError',
-    );
+    throw __tbIdbError(`The ${what} request was not allowed on this transaction.`, 'TransactionInactiveError');
   }
   if (readOnly && data.mode === 'readonly') {
-    throw new globalThis.DOMException(
-      `The ${what} request was not allowed on a read-only transaction.`,
-      'ReadOnlyError',
-    );
+    throw __tbIdbError(`The ${what} request was not allowed on a read-only transaction.`, 'ReadOnlyError');
   }
   if (state.store.deleted || state.indexMeta !== null
     && __tbArray.indexOf(state.store.meta.indexes, state.indexMeta) === -1) {
-    throw new globalThis.DOMException('The cursor source has been deleted.', 'InvalidStateError');
+    throw __tbIdbError('The cursor source has been deleted.', 'InvalidStateError');
   }
 };
 
@@ -1495,7 +1442,7 @@ const __tbIdbCursorAdvance = (cursor, count) => {
   }
   __tbIdbCursorCheck(state, 'advance');
   if (!state.gotValue) {
-    throw new globalThis.DOMException('The cursor is not positioned on a record.', 'InvalidStateError');
+    throw __tbIdbError('The cursor is not positioned on a record.', 'InvalidStateError');
   }
   const steps = __tbIdbTrunc(number);
   __tbIdbCursorQueue(state, () => __tbIdbIterateCursor(state, undefined, undefined, steps));
@@ -1505,7 +1452,7 @@ const __tbIdbCursorContinue = (cursor, key) => {
   const state = __tbIdbCursorStateOf(cursor);
   __tbIdbCursorCheck(state, 'continue');
   if (!state.gotValue) {
-    throw new globalThis.DOMException('The cursor is not positioned on a record.', 'InvalidStateError');
+    throw __tbIdbError('The cursor is not positioned on a record.', 'InvalidStateError');
   }
   let target;
   if (key !== undefined) {
@@ -1513,10 +1460,7 @@ const __tbIdbCursorContinue = (cursor, key) => {
     if (target === undefined) throw __tbIdbDataError();
     const order = __tbIdbCompare(target, state.position);
     if (__tbIdbCursorForward(state.direction) ? order <= 0 : order >= 0) {
-      throw new globalThis.DOMException(
-        'The key is not beyond the cursor position.',
-        'DataError',
-      );
+      throw __tbIdbError('The key is not beyond the cursor position.', 'DataError');
     }
   }
   __tbIdbCursorQueue(state, () => __tbIdbIterateCursor(state, target, undefined, 1));
@@ -1526,19 +1470,13 @@ const __tbIdbCursorContinuePrimaryKey = (cursor, key, primaryKey) => {
   const state = __tbIdbCursorStateOf(cursor);
   __tbIdbCursorCheck(state, 'continuePrimaryKey');
   if (state.indexMeta === null) {
-    throw new globalThis.DOMException(
-      'continuePrimaryKey is only allowed on an index cursor.',
-      'InvalidAccessError',
-    );
+    throw __tbIdbError('continuePrimaryKey is only allowed on an index cursor.', 'InvalidAccessError');
   }
   if (state.direction !== 'next' && state.direction !== 'prev') {
-    throw new globalThis.DOMException(
-      'continuePrimaryKey is not allowed on a unique cursor.',
-      'InvalidAccessError',
-    );
+    throw __tbIdbError('continuePrimaryKey is not allowed on a unique cursor.', 'InvalidAccessError');
   }
   if (!state.gotValue) {
-    throw new globalThis.DOMException('The cursor is not positioned on a record.', 'InvalidStateError');
+    throw __tbIdbError('The cursor is not positioned on a record.', 'InvalidStateError');
   }
   const target = __tbIdbToKey(key, __tbPrivateSet());
   if (target === undefined) throw __tbIdbDataError();
@@ -1547,15 +1485,12 @@ const __tbIdbCursorContinuePrimaryKey = (cursor, key, primaryKey) => {
   const forward = state.direction === 'next';
   const order = __tbIdbCompare(target, state.position);
   if (forward ? order < 0 : order > 0) {
-    throw new globalThis.DOMException('The key is not beyond the cursor position.', 'DataError');
+    throw __tbIdbError('The key is not beyond the cursor position.', 'DataError');
   }
   if (order === 0) {
     const primaryOrder = __tbIdbCompare(targetPrimary, state.objectStorePosition);
     if (forward ? primaryOrder <= 0 : primaryOrder >= 0) {
-      throw new globalThis.DOMException(
-        'The primary key is not beyond the cursor position.',
-        'DataError',
-      );
+      throw __tbIdbError('The primary key is not beyond the cursor position.', 'DataError');
     }
   }
   __tbIdbCursorQueue(state, () => __tbIdbIterateCursor(state, target, targetPrimary, 1));
@@ -1566,13 +1501,10 @@ const __tbIdbCursorUpdate = (cursor, value) => {
   const data = state.transaction;
   __tbIdbCursorCheck(state, 'update', true);
   if (!state.gotValue) {
-    throw new globalThis.DOMException('The cursor is not positioned on a record.', 'InvalidStateError');
+    throw __tbIdbError('The cursor is not positioned on a record.', 'InvalidStateError');
   }
   if (state.keyOnly) {
-    throw new globalThis.DOMException(
-      'A key-only cursor cannot update a record.',
-      'InvalidStateError',
-    );
+    throw __tbIdbError('A key-only cursor cannot update a record.', 'InvalidStateError');
   }
   const clone = __tbIdbReadValue(__tbIdbStoreValue(value));
   const keyPath = state.store.meta.keyPath;
@@ -1598,13 +1530,10 @@ const __tbIdbCursorDelete = cursor => {
   const data = state.transaction;
   __tbIdbCursorCheck(state, 'delete', true);
   if (!state.gotValue) {
-    throw new globalThis.DOMException('The cursor is not positioned on a record.', 'InvalidStateError');
+    throw __tbIdbError('The cursor is not positioned on a record.', 'InvalidStateError');
   }
   if (state.keyOnly) {
-    throw new globalThis.DOMException(
-      'A key-only cursor cannot delete a record.',
-      'InvalidStateError',
-    );
+    throw __tbIdbError('A key-only cursor cannot delete a record.', 'InvalidStateError');
   }
   return __tbIdbRequest(data, cursor, () => {
     state.store.rows.delete(__tbIdbEncodeKey(state.primaryKey));
@@ -1618,24 +1547,20 @@ const __tbIdbStringListState = host.slots('tinybrowser.indexeddb.stringlist');
 const __tbDOMStringListConstructor = globalThis.DOMStringList = class DOMStringList {
   constructor() { throw new TypeError('Illegal constructor'); }
   get length() {
-    const state = __tbIdbStringListState.get(this);
-    if (state === undefined) throw new TypeError('Illegal invocation');
+    const state = __tbBrand(this, __tbIdbStringListState);
     return state.length;
   }
   item(index) {
-    const state = __tbIdbStringListState.get(this);
-    if (state === undefined) throw new TypeError('Illegal invocation');
+    const state = __tbBrand(this, __tbIdbStringListState);
     const at = __tbIdbTrunc(Number(index));
     return at >= 0 && at < state.length ? state[at] : null;
   }
   contains(value) {
-    const state = __tbIdbStringListState.get(this);
-    if (state === undefined) throw new TypeError('Illegal invocation');
+    const state = __tbBrand(this, __tbIdbStringListState);
     return __tbArray.indexOf(state, String(value)) !== -1;
   }
   [__tbIteratorSymbol]() {
-    const state = __tbIdbStringListState.get(this);
-    if (state === undefined) throw new TypeError('Illegal invocation');
+    const state = __tbBrand(this, __tbIdbStringListState);
     return __tbArray.iterator(state);
   }
 };
@@ -1699,10 +1624,7 @@ const __tbIdbOpen = (request, name, version) => {
       return;
     }
     if (version !== undefined && version < meta.version) {
-      __tbIdbOpenFailure(request, new globalThis.DOMException(
-        'The requested version is lower than the existing database version.',
-        'VersionError',
-      ));
+      __tbIdbOpenFailure(request, __tbIdbError('The requested version is lower than the existing database version.', 'VersionError'));
       return;
     }
     if (version === undefined || version === meta.version) {
@@ -1736,7 +1658,7 @@ const __tbIdbUpgrade = (request, name, oldMeta, version) => {
   data.onAbort = () => {
     __tbIdbRequestTransaction(request, null);
     __tbIdbOpenFailure(request, data.error === null
-      ? new globalThis.DOMException('The version change transaction was aborted.', 'AbortError')
+      ? __tbIdbError('The version change transaction was aborted.', 'AbortError')
       : data.error);
   };
   __tbIdbTask(() => {
@@ -1777,59 +1699,36 @@ const __tbIdbDeleteDatabase = (request, name) => {
 const __tbIdbRequestConstructor = globalThis.IDBRequest = class IDBRequest extends EventTarget {
   constructor() { throw new TypeError('Illegal constructor'); }
   get result() {
-    const data = __tbIdbRequestState.get(this);
-    if (data === undefined) throw new TypeError('Illegal invocation');
-    if (!data.done) throw new globalThis.DOMException('The request has not finished.', 'InvalidStateError');
+    const data = __tbBrand(this, __tbIdbRequestState);
+    if (!data.done) throw __tbIdbError('The request has not finished.', 'InvalidStateError');
     return data.result;
   }
   get error() {
-    const data = __tbIdbRequestState.get(this);
-    if (data === undefined) throw new TypeError('Illegal invocation');
-    if (!data.done) throw new globalThis.DOMException('The request has not finished.', 'InvalidStateError');
+    const data = __tbBrand(this, __tbIdbRequestState);
+    if (!data.done) throw __tbIdbError('The request has not finished.', 'InvalidStateError');
     return data.error;
   }
   get source() {
-    const data = __tbIdbRequestState.get(this);
-    if (data === undefined) throw new TypeError('Illegal invocation');
+    const data = __tbBrand(this, __tbIdbRequestState);
     return data.source;
   }
   get transaction() {
-    const data = __tbIdbRequestState.get(this);
-    if (data === undefined) throw new TypeError('Illegal invocation');
+    const data = __tbBrand(this, __tbIdbRequestState);
     return data.transaction === null ? null : data.transaction.transaction;
   }
   get readyState() {
-    const data = __tbIdbRequestState.get(this);
-    if (data === undefined) throw new TypeError('Illegal invocation');
+    const data = __tbBrand(this, __tbIdbRequestState);
     return data.done ? 'done' : 'pending';
   }
-  get onsuccess() { return __tbIdbRequestState.get(this)?.onsuccess ?? null; }
-  set onsuccess(value) {
-    const data = __tbIdbRequestState.get(this);
-    if (data !== undefined) data.onsuccess = __tbEventHandler(value);
-  }
-  get onerror() { return __tbIdbRequestState.get(this)?.onerror ?? null; }
-  set onerror(value) {
-    const data = __tbIdbRequestState.get(this);
-    if (data !== undefined) data.onerror = __tbEventHandler(value);
-  }
 };
+__tbIdbDefineEventHandlers(globalThis.IDBRequest.prototype, __tbIdbRequestState, ['onsuccess', 'onerror']);
 Object.defineProperty(globalThis.IDBRequest.prototype, Symbol.toStringTag, { value: 'IDBRequest', configurable: true });
 
 // https://w3c.github.io/IndexedDB/#idbopendbrequest
 globalThis.IDBOpenDBRequest = class IDBOpenDBRequest extends globalThis.IDBRequest {
   constructor() { throw new TypeError('Illegal constructor'); }
-  get onblocked() { return __tbIdbRequestState.get(this)?.onblocked ?? null; }
-  set onblocked(value) {
-    const data = __tbIdbRequestState.get(this);
-    if (data !== undefined) data.onblocked = __tbEventHandler(value);
-  }
-  get onupgradeneeded() { return __tbIdbRequestState.get(this)?.onupgradeneeded ?? null; }
-  set onupgradeneeded(value) {
-    const data = __tbIdbRequestState.get(this);
-    if (data !== undefined) data.onupgradeneeded = __tbEventHandler(value);
-  }
 };
+__tbIdbDefineEventHandlers(globalThis.IDBOpenDBRequest.prototype, __tbIdbRequestState, ['onblocked', 'onupgradeneeded']);
 Object.defineProperty(globalThis.IDBOpenDBRequest.prototype, Symbol.toStringTag, { value: 'IDBOpenDBRequest', configurable: true });
 
 // https://w3c.github.io/IndexedDB/#idbversionchangeevent
@@ -1905,23 +1804,19 @@ const __tbIdbKeyRangeConstructor = globalThis.IDBKeyRange = class IDBKeyRange {
     return range;
   }
   get lower() {
-    const range = __tbIdbKeyRangeState.get(this);
-    if (range === undefined) throw new TypeError('Illegal invocation');
+    const range = __tbBrand(this, __tbIdbKeyRangeState);
     return range.lower === null ? undefined : __tbIdbKeyValue(range.lower);
   }
   get upper() {
-    const range = __tbIdbKeyRangeState.get(this);
-    if (range === undefined) throw new TypeError('Illegal invocation');
+    const range = __tbBrand(this, __tbIdbKeyRangeState);
     return range.upper === null ? undefined : __tbIdbKeyValue(range.upper);
   }
   get lowerOpen() {
-    const range = __tbIdbKeyRangeState.get(this);
-    if (range === undefined) throw new TypeError('Illegal invocation');
+    const range = __tbBrand(this, __tbIdbKeyRangeState);
     return range.lowerOpen;
   }
   get upperOpen() {
-    const range = __tbIdbKeyRangeState.get(this);
-    if (range === undefined) throw new TypeError('Illegal invocation');
+    const range = __tbBrand(this, __tbIdbKeyRangeState);
     return range.upperOpen;
   }
   includes(key) {
@@ -1930,8 +1825,7 @@ const __tbIdbKeyRangeConstructor = globalThis.IDBKeyRange = class IDBKeyRange {
         "Failed to execute 'includes' on 'IDBKeyRange': 1 argument required, but only 0 present.",
       );
     }
-    const range = __tbIdbKeyRangeState.get(this);
-    if (range === undefined) throw new TypeError('Illegal invocation');
+    const range = __tbBrand(this, __tbIdbKeyRangeState);
     const candidate = __tbIdbToKey(key, __tbPrivateSet());
     if (candidate === undefined) throw __tbIdbDataError();
     return __tbIdbRangeIncludes(range, candidate);
@@ -1943,18 +1837,15 @@ Object.defineProperty(globalThis.IDBKeyRange.prototype, Symbol.toStringTag, { va
 const __tbIdbRecordConstructor = globalThis.IDBRecord = class IDBRecord {
   constructor() { throw new TypeError('Illegal constructor'); }
   get key() {
-    const state = __tbIdbRecordState.get(this);
-    if (state === undefined) throw new TypeError('Illegal invocation');
+    const state = __tbBrand(this, __tbIdbRecordState);
     return state.keyValue;
   }
   get primaryKey() {
-    const state = __tbIdbRecordState.get(this);
-    if (state === undefined) throw new TypeError('Illegal invocation');
+    const state = __tbBrand(this, __tbIdbRecordState);
     return state.primaryKeyValue;
   }
   get value() {
-    const state = __tbIdbRecordState.get(this);
-    if (state === undefined) throw new TypeError('Illegal invocation');
+    const state = __tbBrand(this, __tbIdbRecordState);
     return state.value;
   }
 };
@@ -1975,37 +1866,26 @@ const __tbIdbRecordSnapshot = record => {
 const __tbIdbIndexConstructor = globalThis.IDBIndex = class IDBIndex {
   constructor() { throw new TypeError('Illegal constructor'); }
   get name() {
-    const state = __tbIdbIndexState.get(this);
-    if (state === undefined) throw new TypeError('Illegal invocation');
+    const state = __tbBrand(this, __tbIdbIndexState);
     return state.meta.name;
   }
   set name(value) {
-    const state = __tbIdbIndexState.get(this);
-    if (state === undefined) throw new TypeError('Illegal invocation');
+    const state = __tbBrand(this, __tbIdbIndexState);
     const data = state.transaction;
     if (!data.versionChange) {
-      throw new globalThis.DOMException(
-        'An index can only be renamed inside a version change transaction.',
-        'InvalidStateError',
-      );
+      throw __tbIdbError('An index can only be renamed inside a version change transaction.', 'InvalidStateError');
     }
     if (data.finished || data.aborted || data.committing) {
-      throw new globalThis.DOMException(
-        'The index cannot be renamed on an inactive transaction.',
-        'TransactionInactiveError',
-      );
+      throw __tbIdbError('The index cannot be renamed on an inactive transaction.', 'TransactionInactiveError');
     }
     if (state.deleted || state.store.deleted) {
-      throw new globalThis.DOMException('The index has been deleted.', 'InvalidStateError');
+      throw __tbIdbError('The index has been deleted.', 'InvalidStateError');
     }
     const newName = String(value);
     const oldName = state.meta.name;
     if (newName === oldName) return;
     if (__tbArray.find(state.store.meta.indexes, index => index.name === newName) !== undefined) {
-      throw new globalThis.DOMException(
-        `An index named '${newName}' already exists.`,
-        'ConstraintError',
-      );
+      throw __tbIdbError(`An index named '${newName}' already exists.`, 'ConstraintError');
     }
     state.meta.name = newName;
     if (state.originalName === undefined) state.originalName = oldName;
@@ -2016,13 +1896,11 @@ const __tbIdbIndexConstructor = globalThis.IDBIndex = class IDBIndex {
     }
   }
   get objectStore() {
-    const state = __tbIdbIndexState.get(this);
-    if (state === undefined) throw new TypeError('Illegal invocation');
+    const state = __tbBrand(this, __tbIdbIndexState);
     return state.storeHandle;
   }
   get keyPath() {
-    const state = __tbIdbIndexState.get(this);
-    if (state === undefined) throw new TypeError('Illegal invocation');
+    const state = __tbBrand(this, __tbIdbIndexState);
     if (state.keyPathValue === null) {
       state.keyPathValue = typeof state.meta.keyPath === 'string'
         ? state.meta.keyPath
@@ -2031,13 +1909,11 @@ const __tbIdbIndexConstructor = globalThis.IDBIndex = class IDBIndex {
     return state.keyPathValue;
   }
   get multiEntry() {
-    const state = __tbIdbIndexState.get(this);
-    if (state === undefined) throw new TypeError('Illegal invocation');
+    const state = __tbBrand(this, __tbIdbIndexState);
     return state.meta.multiEntry;
   }
   get unique() {
-    const state = __tbIdbIndexState.get(this);
-    if (state === undefined) throw new TypeError('Illegal invocation');
+    const state = __tbBrand(this, __tbIdbIndexState);
     return state.meta.unique;
   }
   get(query) {
@@ -2056,15 +1932,13 @@ const __tbIdbIndexConstructor = globalThis.IDBIndex = class IDBIndex {
   }
   count(query) { return __tbIdbIndexCount(this, query); }
   openCursor(query, direction) {
-    const state = __tbIdbIndexState.get(this);
-    if (state === undefined) throw new TypeError('Illegal invocation');
+    const state = __tbBrand(this, __tbIdbIndexState);
     const dir = __tbIdbDirection(direction);
     __tbIdbCheckIndex(this, 'openCursor');
     return __tbIdbOpenCursor(this, state.store, state.meta, query, dir, false);
   }
   openKeyCursor(query, direction) {
-    const state = __tbIdbIndexState.get(this);
-    if (state === undefined) throw new TypeError('Illegal invocation');
+    const state = __tbBrand(this, __tbIdbIndexState);
     const dir = __tbIdbDirection(direction);
     __tbIdbCheckIndex(this, 'openKeyCursor');
     return __tbIdbOpenCursor(this, state.store, state.meta, query, dir, true);
@@ -2124,38 +1998,27 @@ Object.defineProperty(globalThis.IDBCursorWithValue.prototype, Symbol.toStringTa
 const __tbIdbObjectStoreConstructor = globalThis.IDBObjectStore = class IDBObjectStore {
   constructor() { throw new TypeError('Illegal constructor'); }
   get name() {
-    const state = __tbIdbObjectStoreState.get(this);
-    if (state === undefined) throw new TypeError('Illegal invocation');
+    const state = __tbBrand(this, __tbIdbObjectStoreState);
     return state.meta.name;
   }
   set name(value) {
-    const state = __tbIdbObjectStoreState.get(this);
-    if (state === undefined) throw new TypeError('Illegal invocation');
+    const state = __tbBrand(this, __tbIdbObjectStoreState);
     const data = state.transaction;
     if (!data.versionChange) {
-      throw new globalThis.DOMException(
-        'An object store can only be renamed inside a version change transaction.',
-        'InvalidStateError',
-      );
+      throw __tbIdbError('An object store can only be renamed inside a version change transaction.', 'InvalidStateError');
     }
     if (data.finished || data.aborted || data.committing) {
-      throw new globalThis.DOMException(
-        'The object store cannot be renamed on an inactive transaction.',
-        'TransactionInactiveError',
-      );
+      throw __tbIdbError('The object store cannot be renamed on an inactive transaction.', 'TransactionInactiveError');
     }
     if (state.deleted) {
-      throw new globalThis.DOMException('The object store has been deleted.', 'InvalidStateError');
+      throw __tbIdbError('The object store has been deleted.', 'InvalidStateError');
     }
     const newName = String(value);
     const oldName = state.meta.name;
     if (newName === oldName) return;
     const dbState = __tbIdbDatabaseState.get(data.db);
     if (__tbArray.find(dbState.meta.stores, store => store.name === newName) !== undefined) {
-      throw new globalThis.DOMException(
-        `An object store named '${newName}' already exists.`,
-        'ConstraintError',
-      );
+      throw __tbIdbError(`An object store named '${newName}' already exists.`, 'ConstraintError');
     }
     state.meta.name = newName;
     state.renamed = true;
@@ -2177,23 +2040,19 @@ const __tbIdbObjectStoreConstructor = globalThis.IDBObjectStore = class IDBObjec
     __tbArray.push(data.removedStores, oldName);
   }
   get keyPath() {
-    const state = __tbIdbObjectStoreState.get(this);
-    if (state === undefined) throw new TypeError('Illegal invocation');
+    const state = __tbBrand(this, __tbIdbObjectStoreState);
     return state.meta.keyPath;
   }
   get autoIncrement() {
-    const state = __tbIdbObjectStoreState.get(this);
-    if (state === undefined) throw new TypeError('Illegal invocation');
+    const state = __tbBrand(this, __tbIdbObjectStoreState);
     return state.meta.autoIncrement;
   }
   get transaction() {
-    const state = __tbIdbObjectStoreState.get(this);
-    if (state === undefined) throw new TypeError('Illegal invocation');
+    const state = __tbBrand(this, __tbIdbObjectStoreState);
     return state.transaction.transaction;
   }
   get indexNames() {
-    const state = __tbIdbObjectStoreState.get(this);
-    if (state === undefined) throw new TypeError('Illegal invocation');
+    const state = __tbBrand(this, __tbIdbObjectStoreState);
     return __tbIdbNames(__tbArray.map(state.meta.indexes, index => index.name));
   }
   createIndex(name, keyPath, options) {
@@ -2209,15 +2068,13 @@ const __tbIdbObjectStoreConstructor = globalThis.IDBObjectStore = class IDBObjec
     __tbIdbDeleteIndex(this, name);
   }
   openCursor(query, direction) {
-    const state = __tbIdbObjectStoreState.get(this);
-    if (state === undefined) throw new TypeError('Illegal invocation');
+    const state = __tbBrand(this, __tbIdbObjectStoreState);
     const dir = __tbIdbDirection(direction);
     __tbIdbCheckStore(this, 'openCursor', false);
     return __tbIdbOpenCursor(this, state, null, query, dir, false);
   }
   openKeyCursor(query, direction) {
-    const state = __tbIdbObjectStoreState.get(this);
-    if (state === undefined) throw new TypeError('Illegal invocation');
+    const state = __tbBrand(this, __tbIdbObjectStoreState);
     const dir = __tbIdbDirection(direction);
     __tbIdbCheckStore(this, 'openKeyCursor', false);
     return __tbIdbOpenCursor(this, state, null, query, dir, true);
@@ -2257,37 +2114,31 @@ Object.defineProperty(globalThis.IDBObjectStore.prototype, Symbol.toStringTag, {
 const __tbIdbTransactionConstructor = globalThis.IDBTransaction = class IDBTransaction extends EventTarget {
   constructor() { throw new TypeError('Illegal constructor'); }
   get db() {
-    const data = __tbIdbTransactionState.get(this);
-    if (data === undefined) throw new TypeError('Illegal invocation');
+    const data = __tbBrand(this, __tbIdbTransactionState);
     return data.db;
   }
   get mode() {
-    const data = __tbIdbTransactionState.get(this);
-    if (data === undefined) throw new TypeError('Illegal invocation');
+    const data = __tbBrand(this, __tbIdbTransactionState);
     return data.mode;
   }
   get durability() {
-    const data = __tbIdbTransactionState.get(this);
-    if (data === undefined) throw new TypeError('Illegal invocation');
+    __tbBrand(this, __tbIdbTransactionState);
     return 'default';
   }
   get objectStoreNames() {
-    const data = __tbIdbTransactionState.get(this);
-    if (data === undefined) throw new TypeError('Illegal invocation');
+    const data = __tbBrand(this, __tbIdbTransactionState);
     return __tbIdbNames(data.scope);
   }
   get error() {
-    const data = __tbIdbTransactionState.get(this);
-    if (data === undefined) throw new TypeError('Illegal invocation');
+    const data = __tbBrand(this, __tbIdbTransactionState);
     return data.error;
   }
   objectStore(name) {
-    const data = __tbIdbTransactionState.get(this);
-    if (data === undefined) throw new TypeError('Illegal invocation');
+    const data = __tbBrand(this, __tbIdbTransactionState);
     const storeName = String(name);
     const state = data.stores.get(storeName);
     if (state === undefined) {
-      throw new globalThis.DOMException(`The object store '${storeName}' is not in this transaction's scope.`, 'NotFoundError');
+      throw __tbIdbError(`The object store '${storeName}' is not in this transaction's scope.`, 'NotFoundError');
     }
     let store = data.handles.get(storeName);
     if (store === undefined || store === null) {
@@ -2298,69 +2149,43 @@ const __tbIdbTransactionConstructor = globalThis.IDBTransaction = class IDBTrans
     return store;
   }
   abort() {
-    const data = __tbIdbTransactionState.get(this);
-    if (data === undefined) throw new TypeError('Illegal invocation');
+    const data = __tbBrand(this, __tbIdbTransactionState);
     if (data.finished || data.committing) {
-      throw new globalThis.DOMException(
-        'The transaction is committing or has finished.',
-        'InvalidStateError',
-      );
+      throw __tbIdbError('The transaction is committing or has finished.', 'InvalidStateError');
     }
     __tbIdbAbort(data, null);
   }
   commit() {
-    const data = __tbIdbTransactionState.get(this);
-    if (data === undefined) throw new TypeError('Illegal invocation');
+    const data = __tbBrand(this, __tbIdbTransactionState);
     if (data.finished || data.committing) {
-      throw new globalThis.DOMException(
-        'The transaction is committing or has finished.',
-        'InvalidStateError',
-      );
+      throw __tbIdbError('The transaction is committing or has finished.', 'InvalidStateError');
     }
     data.committing = true;
     data.explicitCommit = true;
     if (!data.running && data.queue.length === 0) __tbIdbCommit(data);
     else __tbIdbSchedule(data);
   }
-  get oncomplete() { return __tbIdbTransactionState.get(this)?.oncomplete ?? null; }
-  set oncomplete(value) {
-    const data = __tbIdbTransactionState.get(this);
-    if (data !== undefined) data.oncomplete = __tbEventHandler(value);
-  }
-  get onabort() { return __tbIdbTransactionState.get(this)?.onabort ?? null; }
-  set onabort(value) {
-    const data = __tbIdbTransactionState.get(this);
-    if (data !== undefined) data.onabort = __tbEventHandler(value);
-  }
-  get onerror() { return __tbIdbTransactionState.get(this)?.onerror ?? null; }
-  set onerror(value) {
-    const data = __tbIdbTransactionState.get(this);
-    if (data !== undefined) data.onerror = __tbEventHandler(value);
-  }
 };
+__tbIdbDefineEventHandlers(globalThis.IDBTransaction.prototype, __tbIdbTransactionState, ['oncomplete', 'onabort', 'onerror']);
 Object.defineProperty(globalThis.IDBTransaction.prototype, Symbol.toStringTag, { value: 'IDBTransaction', configurable: true });
 
 // https://w3c.github.io/IndexedDB/#idbdatabase
 const __tbIdbDatabaseConstructor = globalThis.IDBDatabase = class IDBDatabase extends EventTarget {
   constructor() { throw new TypeError('Illegal constructor'); }
   get name() {
-    const data = __tbIdbDatabaseState.get(this);
-    if (data === undefined) throw new TypeError('Illegal invocation');
+    const data = __tbBrand(this, __tbIdbDatabaseState);
     return data.name;
   }
   get version() {
-    const data = __tbIdbDatabaseState.get(this);
-    if (data === undefined) throw new TypeError('Illegal invocation');
+    const data = __tbBrand(this, __tbIdbDatabaseState);
     return data.version;
   }
   get objectStoreNames() {
-    const data = __tbIdbDatabaseState.get(this);
-    if (data === undefined) throw new TypeError('Illegal invocation');
+    const data = __tbBrand(this, __tbIdbDatabaseState);
     return __tbIdbNames(__tbArray.map(data.meta.stores, store => store.name));
   }
   createObjectStore(name, options) {
-    const data = __tbIdbDatabaseState.get(this);
-    if (data === undefined) throw new TypeError('Illegal invocation');
+    const data = __tbBrand(this, __tbIdbDatabaseState);
     const transaction = data.transaction;
     if (transaction === null || transaction.finished || transaction.aborted) throw __tbIdbStateError();
     const storeName = String(name);
@@ -2371,17 +2196,14 @@ const __tbIdbDatabaseConstructor = globalThis.IDBDatabase = class IDBDatabase ex
       ? Boolean(options.autoIncrement)
       : false;
     if (__tbArray.find(data.meta.stores, store => store.name === storeName) !== undefined) {
-      throw new globalThis.DOMException(`An object store named '${storeName}' already exists.`, 'ConstraintError');
+      throw __tbIdbError(`An object store named '${storeName}' already exists.`, 'ConstraintError');
     }
     if (keyPath !== null && !__tbIdbValidKeyPath(keyPath)) {
-      throw new globalThis.DOMException(`The key path '${keyPath}' is not a valid key path.`, 'SyntaxError');
+      throw __tbIdbError(`The key path '${keyPath}' is not a valid key path.`, 'SyntaxError');
     }
     // https://w3c.github.io/IndexedDB/#dom-idbdatabase-createobjectstore
     if (autoIncrement && (keyPath === '' || __tbIsArray(keyPath))) {
-      throw new globalThis.DOMException(
-        'A key generator cannot be used with an empty key path or a sequence key path.',
-        'InvalidAccessError',
-      );
+      throw __tbIdbError('A key generator cannot be used with an empty key path or a sequence key path.', 'InvalidAccessError');
     }
     const storeMeta = {
       __proto__: null,
@@ -2402,13 +2224,12 @@ const __tbIdbDatabaseConstructor = globalThis.IDBDatabase = class IDBDatabase ex
     return store;
   }
   deleteObjectStore(name) {
-    const data = __tbIdbDatabaseState.get(this);
-    if (data === undefined) throw new TypeError('Illegal invocation');
+    const data = __tbBrand(this, __tbIdbDatabaseState);
     const transaction = data.transaction;
     if (transaction === null || transaction.finished || transaction.aborted) throw __tbIdbStateError();
     const storeName = String(name);
     const index = __tbArray.findIndex(data.meta.stores, store => store.name === storeName);
-    if (index === -1) throw new globalThis.DOMException(`The object store '${storeName}' does not exist.`, 'NotFoundError');
+    if (index === -1) throw __tbIdbError(`The object store '${storeName}' does not exist.`, 'NotFoundError');
     __tbArray.splice(data.meta.stores, index, 1);
     const removed = transaction.stores.get(storeName);
     if (removed !== undefined) removed.deleted = true;
@@ -2417,9 +2238,8 @@ const __tbIdbDatabaseConstructor = globalThis.IDBDatabase = class IDBDatabase ex
     transaction.scope = __tbArray.filter(transaction.scope, entry => entry !== storeName);
   }
   transaction(names, mode) {
-    const data = __tbIdbDatabaseState.get(this);
-    if (data === undefined) throw new TypeError('Illegal invocation');
-    if (data.closed) throw new globalThis.DOMException('The database connection is closing.', 'InvalidStateError');
+    const data = __tbBrand(this, __tbIdbDatabaseState);
+    if (data.closed) throw __tbIdbError('The database connection is closing.', 'InvalidStateError');
     if (data.transaction !== null) throw __tbIdbStateError();
     if (names === undefined) {
       throw new TypeError("Failed to execute 'transaction' on 'IDBDatabase': 1 argument required, but only 0 present.");
@@ -2427,7 +2247,7 @@ const __tbIdbDatabaseConstructor = globalThis.IDBDatabase = class IDBDatabase ex
     const list = typeof names === 'string' ? [names] : names;
     const copies = [];
     for (let index = 0; index < list.length; index++) __tbArray.push(copies, String(list[index]));
-    if (copies.length === 0) throw new globalThis.DOMException('The scope cannot be empty.', 'InvalidAccessError');
+    if (copies.length === 0) throw __tbIdbError('The scope cannot be empty.', 'InvalidAccessError');
     const requestedMode = mode === undefined ? 'readonly' : String(mode);
     if (requestedMode !== 'readonly' && requestedMode !== 'readwrite') {
       throw new TypeError(`The provided value '${requestedMode}' is not a valid enum value of type IDBTransactionMode.`);
@@ -2435,32 +2255,12 @@ const __tbIdbDatabaseConstructor = globalThis.IDBDatabase = class IDBDatabase ex
     return __tbIdbNewTransaction(this, copies, requestedMode);
   }
   close() {
-    const data = __tbIdbDatabaseState.get(this);
-    if (data === undefined) throw new TypeError('Illegal invocation');
+    const data = __tbBrand(this, __tbIdbDatabaseState);
     // https://w3c.github.io/IndexedDB/#dom-idbdatabase-close
     data.closed = true;
   }
-  get onabort() { return __tbIdbDatabaseState.get(this)?.onabort ?? null; }
-  set onabort(value) {
-    const data = __tbIdbDatabaseState.get(this);
-    if (data !== undefined) data.onabort = __tbEventHandler(value);
-  }
-  get onclose() { return __tbIdbDatabaseState.get(this)?.onclose ?? null; }
-  set onclose(value) {
-    const data = __tbIdbDatabaseState.get(this);
-    if (data !== undefined) data.onclose = __tbEventHandler(value);
-  }
-  get onerror() { return __tbIdbDatabaseState.get(this)?.onerror ?? null; }
-  set onerror(value) {
-    const data = __tbIdbDatabaseState.get(this);
-    if (data !== undefined) data.onerror = __tbEventHandler(value);
-  }
-  get onversionchange() { return __tbIdbDatabaseState.get(this)?.onversionchange ?? null; }
-  set onversionchange(value) {
-    const data = __tbIdbDatabaseState.get(this);
-    if (data !== undefined) data.onversionchange = __tbEventHandler(value);
-  }
 };
+__tbIdbDefineEventHandlers(globalThis.IDBDatabase.prototype, __tbIdbDatabaseState, ['onabort', 'onclose', 'onerror', 'onversionchange']);
 Object.defineProperty(globalThis.IDBDatabase.prototype, Symbol.toStringTag, { value: 'IDBDatabase', configurable: true });
 
 // https://w3c.github.io/IndexedDB/#idbfactory

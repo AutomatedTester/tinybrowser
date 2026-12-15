@@ -384,6 +384,18 @@ pub(crate) enum RendererAdoption {
     Navigating,
 }
 
+macro_rules! replies_closed {
+    ($self:expr, $($variant:ident),+ $(,)?) => {
+        replies_closed!($self, { }, $($variant),+)
+    };
+    ($self:expr, { $($special:pat => $special_expr:expr),* $(,)? }, $($variant:ident),+ $(,)?) => {
+        match $self {
+            $($special => $special_expr,)*
+            $(Self::$variant { reply, .. } => reply.is_closed(),)+
+        }
+    };
+}
+
 // https://w3c.github.io/webdriver-bidi/#module-emulation
 enum EmulationCommand {
     SetIdentity {
@@ -405,12 +417,7 @@ enum EmulationCommand {
 
 impl EmulationCommand {
     fn abandoned(&self) -> bool {
-        match self {
-            Self::SetIdentity { reply, .. }
-            | Self::SetTimeZone { reply, .. }
-            | Self::SyncIdentity { reply }
-            | Self::SyncEmulation { reply } => reply.is_closed(),
-        }
+        replies_closed!(self, SetIdentity, SetTimeZone, SyncIdentity, SyncEmulation)
     }
 }
 
@@ -432,9 +439,7 @@ enum CssCommand {
 
 impl CssCommand {
     fn abandoned(&self) -> bool {
-        match self {
-            Self::Insert { reply, .. } | Self::Remove { reply, .. } => reply.is_closed(),
-        }
+        replies_closed!(self, Insert, Remove)
     }
 
     async fn serve(self, tab: &mut Tab) {
@@ -472,11 +477,7 @@ enum ScreencastCommand {
 
 impl ScreencastCommand {
     fn abandoned(&self) -> bool {
-        match self {
-            Self::Start { reply, .. } | Self::Stop { reply } | Self::FrameAck { reply, .. } => {
-                reply.is_closed()
-            }
-        }
+        replies_closed!(self, Start, Stop, FrameAck)
     }
 }
 
@@ -532,21 +533,22 @@ enum InspectionCommand {
 
 impl InspectionCommand {
     fn abandoned(&self) -> bool {
-        match self {
-            Self::Reload { reply, .. }
-            | Self::NavigateFrame { reply, .. }
-            | Self::StopLoading { reply }
-            | Self::TraverseHistory { reply, .. } => reply.is_closed(),
-            Self::DocumentUrl { reply, .. } | Self::DocumentTitle { reply, .. } => {
-                reply.is_closed()
-            }
-            Self::DocumentOrigin { reply, .. } => reply.is_closed(),
-            Self::Frames { reply } => reply.is_closed(),
-            Self::Opener { reply } => reply.is_closed(),
-            Self::History { reply } => reply.is_closed(),
-            Self::IsCrashed { reply } | Self::LastNavigationFailed { reply } => reply.is_closed(),
-            Self::PromptToUnload { reply, .. } => reply.is_closed(),
-        }
+        replies_closed!(
+            self,
+            DocumentUrl,
+            DocumentTitle,
+            DocumentOrigin,
+            Frames,
+            IsCrashed,
+            Reload,
+            StopLoading,
+            Opener,
+            History,
+            TraverseHistory,
+            LastNavigationFailed,
+            PromptToUnload,
+            NavigateFrame
+        )
     }
 }
 
@@ -4249,39 +4251,21 @@ async fn handle_command(
 
 impl Command {
     fn abandoned(&self) -> bool {
-        match self {
-            Command::Shutdown { .. } => false,
-            Command::LoadHtml { reply, .. }
-            | Command::LoadHtmlAt { reply, .. }
-            | Command::ImportHistory { reply, .. }
-            | Command::RemoveInitScript { reply, .. }
-            | Command::MountInitScript { reply, .. }
-            | Command::ReleaseHeldBindings { reply }
-            | Command::SetViewport { reply, .. }
-            | Command::SetExtraHeaders { reply, .. }
-            | Command::AddBinding { reply, .. } => reply.is_closed(),
-            Command::Goto { reply, .. } => reply.is_closed(),
-            Command::AdoptRenderer { reply, .. } => reply.is_closed(),
-            Command::Execute { reply, .. } => reply.is_closed(),
-            Command::Css(css) => css.abandoned(),
-            Command::Evaluate(evaluate) => evaluate.abandoned(),
-            Command::AddInitScript { reply, .. } | Command::DocumentGeneration { reply, .. } => {
-                reply.is_closed()
-            }
-            Command::Identity { reply } => reply.is_closed(),
-            Command::Viewport { reply } => reply.is_closed(),
-            Command::ContentSize { reply, .. } => reply.is_closed(),
-            Command::ScheduleState { reply } => reply.is_closed(),
-            Command::Dom { reply, .. } => reply.is_closed(),
-            Command::Screenshot { reply, .. } => reply.is_closed(),
-            Command::Render { reply, .. } => reply.is_closed(),
-            Command::RunUntilLoadTimeout { reply, .. } | Command::RunUntilJsTrue { reply, .. } => {
-                reply.is_closed()
-            }
-            Command::Inspect(inspect) => inspect.abandoned(),
-            Command::Emulate(emulate) => emulate.abandoned(),
-            Command::Screencast(screencast) => screencast.abandoned(),
-        }
+        replies_closed!(
+            self,
+            {
+                Self::Shutdown { .. } => false,
+                Self::Css(css) => css.abandoned(),
+                Self::Evaluate(evaluate) => evaluate.abandoned(),
+                Self::Inspect(inspect) => inspect.abandoned(),
+                Self::Emulate(emulate) => emulate.abandoned(),
+                Self::Screencast(screencast) => screencast.abandoned(),
+            },
+            LoadHtml, LoadHtmlAt, ImportHistory, Goto, Execute, AddInitScript, MountInitScript,
+            ReleaseHeldBindings, AddBinding, RemoveInitScript, SetViewport, Identity,
+            SetExtraHeaders, Viewport, ContentSize, ScheduleState, Dom, Screenshot, Render,
+            DocumentGeneration, RunUntilLoadTimeout, RunUntilJsTrue, AdoptRenderer
+        )
     }
 
     async fn serve(self, ctx: ServeContext<'_>) -> TabOutcome {
@@ -4977,53 +4961,56 @@ fn answer<T>(reply: ReplySender<T>, result: Result<T, TabError>) {
     let _result = reply.send(result);
 }
 
-fn reply_unit(reply: Reply) -> Result<(), TabError> {
-    match reply {
-        Reply::Unit(result) => result,
-        Reply::Value(_)
-        | Reply::Text(_)
-        | Reply::Screenshot { .. }
-        | Reply::Rgba { .. }
-        | Reply::Generation(_)
-        | Reply::ContentSize(_)
-        | Reply::DocumentState(_)
-        | Reply::ScheduleState(_)
-        | Reply::UnloadCheck(_)
-        | Reply::Dom(_) => Err(TabError::ActorStopped),
-    }
+macro_rules! reply_other {
+    ($reply:expr) => {
+        match $reply {
+            Reply::Unit(_)
+            | Reply::Value(_)
+            | Reply::Text(_)
+            | Reply::Screenshot { .. }
+            | Reply::Rgba { .. }
+            | Reply::Generation(_)
+            | Reply::ContentSize(_)
+            | Reply::DocumentState(_)
+            | Reply::ScheduleState(_)
+            | Reply::UnloadCheck(_)
+            | Reply::Dom(_) => Err(TabError::ActorStopped),
+        }
+    };
 }
 
-fn reply_value(reply: Reply) -> Result<RemoteValue, TabError> {
-    match reply {
-        Reply::Value(result) => result,
-        Reply::Unit(_)
-        | Reply::Text(_)
-        | Reply::Screenshot { .. }
-        | Reply::Rgba { .. }
-        | Reply::Generation(_)
-        | Reply::ContentSize(_)
-        | Reply::DocumentState(_)
-        | Reply::ScheduleState(_)
-        | Reply::UnloadCheck(_)
-        | Reply::Dom(_) => Err(TabError::ActorStopped),
-    }
+macro_rules! reply_fn {
+    ($name:ident, $variant:ident, $result:ty) => {
+        fn $name(reply: Reply) -> Result<$result, TabError> {
+            match reply {
+                Reply::$variant(result) => result,
+                other => reply_other!(other),
+            }
+        }
+    };
+    ($name:ident, $variant:ident, $result:ty, $map:expr) => {
+        fn $name(reply: Reply) -> Result<$result, TabError> {
+            match reply {
+                Reply::$variant(result) => result.map($map),
+                other => reply_other!(other),
+            }
+        }
+    };
 }
 
-fn reply_text(reply: Reply) -> Result<String, TabError> {
-    match reply {
-        Reply::Text(result) => result,
-        Reply::Unit(_)
-        | Reply::Value(_)
-        | Reply::Screenshot { .. }
-        | Reply::Rgba { .. }
-        | Reply::Generation(_)
-        | Reply::ContentSize(_)
-        | Reply::DocumentState(_)
-        | Reply::ScheduleState(_)
-        | Reply::UnloadCheck(_)
-        | Reply::Dom(_) => Err(TabError::ActorStopped),
-    }
-}
+reply_fn!(reply_unit, Unit, ());
+reply_fn!(reply_value, Value, RemoteValue);
+reply_fn!(reply_text, Text, String);
+reply_fn!(reply_generation, Generation, u64);
+reply_fn!(reply_content_size, ContentSize, (f32, f32));
+reply_fn!(reply_schedule_state, ScheduleState, renderer::ScheduleState);
+reply_fn!(
+    reply_document_state,
+    DocumentState,
+    renderer::DocumentLoadState
+);
+reply_fn!(reply_dom, Dom, renderer::DomReply, |reply| *reply);
+reply_fn!(reply_unload_check, UnloadCheck, UnloadCheck);
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-to-a-fragment — a fragment navigation does not create a new document, so a URL that differs only by its fragment names the document the browser already has.
 fn same_document(expected: &Url, reported: &str) -> bool {
@@ -5034,70 +5021,6 @@ fn same_document(expected: &Url, reported: &str) -> bool {
     expected.set_fragment(None);
     reported.set_fragment(None);
     expected == reported
-}
-
-fn reply_generation(reply: Reply) -> Result<u64, TabError> {
-    match reply {
-        Reply::Generation(result) => result,
-        Reply::Unit(_)
-        | Reply::Value(_)
-        | Reply::Text(_)
-        | Reply::Screenshot { .. }
-        | Reply::Rgba { .. }
-        | Reply::ContentSize(_)
-        | Reply::DocumentState(_)
-        | Reply::ScheduleState(_)
-        | Reply::UnloadCheck(_)
-        | Reply::Dom(_) => Err(TabError::ActorStopped),
-    }
-}
-
-fn reply_content_size(reply: Reply) -> Result<(f32, f32), TabError> {
-    match reply {
-        Reply::ContentSize(result) => result,
-        Reply::Unit(_)
-        | Reply::Value(_)
-        | Reply::Text(_)
-        | Reply::Screenshot { .. }
-        | Reply::Rgba { .. }
-        | Reply::Generation(_)
-        | Reply::DocumentState(_)
-        | Reply::ScheduleState(_)
-        | Reply::UnloadCheck(_)
-        | Reply::Dom(_) => Err(TabError::ActorStopped),
-    }
-}
-
-fn reply_schedule_state(reply: Reply) -> Result<renderer::ScheduleState, TabError> {
-    match reply {
-        Reply::ScheduleState(result) => result,
-        Reply::Unit(_)
-        | Reply::Value(_)
-        | Reply::Text(_)
-        | Reply::Screenshot { .. }
-        | Reply::Rgba { .. }
-        | Reply::Generation(_)
-        | Reply::ContentSize(_)
-        | Reply::DocumentState(_)
-        | Reply::UnloadCheck(_)
-        | Reply::Dom(_) => Err(TabError::ActorStopped),
-    }
-}
-
-fn reply_document_state(reply: Reply) -> Result<renderer::DocumentLoadState, TabError> {
-    match reply {
-        Reply::DocumentState(result) => result,
-        Reply::Unit(_)
-        | Reply::Value(_)
-        | Reply::Text(_)
-        | Reply::Screenshot { .. }
-        | Reply::Rgba { .. }
-        | Reply::Generation(_)
-        | Reply::ContentSize(_)
-        | Reply::ScheduleState(_)
-        | Reply::UnloadCheck(_)
-        | Reply::Dom(_) => Err(TabError::ActorStopped),
-    }
 }
 
 // https://html.spec.whatwg.org/multipage/document-sequences.html#create-a-new-child-navigable — the frame registered with the initial about:blank document, and a network commit may already have replaced its URL by the time this event arrives.
@@ -5168,38 +5091,6 @@ fn unmounted_document_origin(
         return Ok(renderer::SerializedOrigin::Opaque);
     }
     Ok(renderer::SerializedOrigin::from(document_origin))
-}
-
-fn reply_dom(reply: Reply) -> Result<renderer::DomReply, TabError> {
-    match reply {
-        Reply::Dom(result) => result.map(|reply| *reply),
-        Reply::Unit(_)
-        | Reply::Value(_)
-        | Reply::Text(_)
-        | Reply::Screenshot { .. }
-        | Reply::Rgba { .. }
-        | Reply::Generation(_)
-        | Reply::ContentSize(_)
-        | Reply::DocumentState(_)
-        | Reply::ScheduleState(_)
-        | Reply::UnloadCheck(_) => Err(TabError::ActorStopped),
-    }
-}
-
-fn reply_unload_check(reply: Reply) -> Result<UnloadCheck, TabError> {
-    match reply {
-        Reply::UnloadCheck(result) => result,
-        Reply::Unit(_)
-        | Reply::Value(_)
-        | Reply::Text(_)
-        | Reply::Screenshot { .. }
-        | Reply::Rgba { .. }
-        | Reply::Generation(_)
-        | Reply::ContentSize(_)
-        | Reply::DocumentState(_)
-        | Reply::ScheduleState(_)
-        | Reply::Dom(_) => Err(TabError::ActorStopped),
-    }
 }
 
 fn millis(duration: Duration) -> u64 {

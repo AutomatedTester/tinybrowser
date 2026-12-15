@@ -304,18 +304,17 @@ fn parse_declarative_net_request(
 }
 
 fn update_rule_options(value: Option<&Value>) -> Option<UpdateRuleOptions> {
-    let object = match value {
-        None | Some(Value::Null) => return Some(UpdateRuleOptions::default()),
-        Some(Value::Object(object)) => object,
-        Some(_) => return None,
-    };
-    Some(UpdateRuleOptions {
-        remove_rule_ids: u32_list(object.get("removeRuleIds"))?,
-        add_rules: match object.get("addRules") {
-            None | Some(Value::Null) => Vec::new(),
-            Some(Value::Array(values)) => values.iter().map(StructuredValue::from_json).collect(),
-            Some(_) => return None,
-        },
+    object_or_default(value, |object| {
+        Some(UpdateRuleOptions {
+            remove_rule_ids: u32_list(object.get("removeRuleIds"))?,
+            add_rules: match object.get("addRules") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::Array(values)) => {
+                    values.iter().map(StructuredValue::from_json).collect()
+                }
+                Some(_) => return None,
+            },
+        })
     })
 }
 
@@ -449,48 +448,34 @@ fn window_types(value: Option<&Value>) -> Option<Vec<WindowType>> {
 }
 
 fn window_create_data(value: Option<&Value>) -> Option<WindowCreateData> {
-    let object = match value {
-        None | Some(Value::Null) => return Some(WindowCreateData::default()),
-        Some(Value::Object(object)) => object,
-        Some(_) => return None,
-    };
-    Some(WindowCreateData {
-        tab_id: optional_i64(object.get("tabId")),
-        kind: optional_name(object.get("type"), WindowType::parse)?,
-        url: match object.get("url") {
-            None | Some(Value::Null) => Vec::new(),
-            Some(Value::String(url)) => vec![url.clone()],
-            Some(Value::Array(values)) => values
-                .iter()
-                .map(|value| value.as_str().map(str::to_owned))
-                .collect::<Option<Vec<_>>>()?,
-            Some(_) => return None,
-        },
-        focused: optional_bool(object.get("focused")),
-        incognito: optional_bool(object.get("incognito")),
-        left: optional_i64(object.get("left")),
-        top: optional_i64(object.get("top")),
-        width: optional_i64(object.get("width")),
-        height: optional_i64(object.get("height")),
-        state: optional_name(object.get("state"), WindowState::parse)?,
-        set_self_as_opener: optional_bool(object.get("setSelfAsOpener")),
+    object_or_default(value, |object| {
+        Some(WindowCreateData {
+            tab_id: optional_i64(object.get("tabId")),
+            kind: optional_name(object.get("type"), WindowType::parse)?,
+            url: url_list(object.get("url"))?,
+            focused: optional_bool(object.get("focused")),
+            incognito: optional_bool(object.get("incognito")),
+            left: optional_i64(object.get("left")),
+            top: optional_i64(object.get("top")),
+            width: optional_i64(object.get("width")),
+            height: optional_i64(object.get("height")),
+            state: optional_name(object.get("state"), WindowState::parse)?,
+            set_self_as_opener: optional_bool(object.get("setSelfAsOpener")),
+        })
     })
 }
 
 fn window_update_info(value: Option<&Value>) -> Option<WindowUpdateInfo> {
-    let object = match value {
-        None | Some(Value::Null) => return Some(WindowUpdateInfo::default()),
-        Some(Value::Object(object)) => object,
-        Some(_) => return None,
-    };
-    Some(WindowUpdateInfo {
-        focused: optional_bool(object.get("focused")),
-        draw_attention: optional_bool(object.get("drawAttention")),
-        state: optional_name(object.get("state"), WindowState::parse)?,
-        left: optional_i64(object.get("left")),
-        top: optional_i64(object.get("top")),
-        width: optional_i64(object.get("width")),
-        height: optional_i64(object.get("height")),
+    object_or_default(value, |object| {
+        Some(WindowUpdateInfo {
+            focused: optional_bool(object.get("focused")),
+            draw_attention: optional_bool(object.get("drawAttention")),
+            state: optional_name(object.get("state"), WindowState::parse)?,
+            left: optional_i64(object.get("left")),
+            top: optional_i64(object.get("top")),
+            width: optional_i64(object.get("width")),
+            height: optional_i64(object.get("height")),
+        })
     })
 }
 
@@ -649,71 +634,54 @@ fn tab_status(value: Option<&Value>) -> Option<Option<TabStatus>> {
 }
 
 fn tab_query(value: Option<&Value>) -> Option<TabQuery> {
-    let object = match value {
-        None | Some(Value::Null) => return Some(TabQuery::default()),
-        Some(Value::Object(object)) => object,
-        Some(_) => return None,
-    };
-    Some(TabQuery {
-        active: optional_bool(object.get("active")),
-        pinned: optional_bool(object.get("pinned")),
-        audible: optional_bool(object.get("audible")),
-        muted: optional_bool(object.get("muted")),
-        highlighted: optional_bool(object.get("highlighted")),
-        frozen: optional_bool(object.get("frozen")),
-        discarded: optional_bool(object.get("discarded")),
-        auto_discardable: optional_bool(object.get("autoDiscardable")),
-        current_window: optional_bool(object.get("currentWindow")),
-        last_focused_window: optional_bool(object.get("lastFocusedWindow")),
-        status: tab_status(object.get("status"))?,
-        title: optional_string(object.get("title")),
-        url: match object.get("url") {
-            None | Some(Value::Null) => Vec::new(),
-            Some(Value::String(url)) => vec![url.clone()],
-            Some(Value::Array(values)) => values
-                .iter()
-                .map(|value| value.as_str().map(str::to_owned))
-                .collect::<Option<Vec<_>>>()?,
-            Some(_) => return None,
-        },
-        group_id: optional_i64(object.get("groupId")),
-        split_view_id: optional_i64(object.get("splitViewId")),
-        window_id: optional_i64(object.get("windowId")),
-        window_type: optional_string(object.get("windowType")),
-        index: optional_i64(object.get("index")),
+    object_or_default(value, |object| {
+        Some(TabQuery {
+            active: optional_bool(object.get("active")),
+            pinned: optional_bool(object.get("pinned")),
+            audible: optional_bool(object.get("audible")),
+            muted: optional_bool(object.get("muted")),
+            highlighted: optional_bool(object.get("highlighted")),
+            frozen: optional_bool(object.get("frozen")),
+            discarded: optional_bool(object.get("discarded")),
+            auto_discardable: optional_bool(object.get("autoDiscardable")),
+            current_window: optional_bool(object.get("currentWindow")),
+            last_focused_window: optional_bool(object.get("lastFocusedWindow")),
+            status: tab_status(object.get("status"))?,
+            title: optional_string(object.get("title")),
+            url: url_list(object.get("url"))?,
+            group_id: optional_i64(object.get("groupId")),
+            split_view_id: optional_i64(object.get("splitViewId")),
+            window_id: optional_i64(object.get("windowId")),
+            window_type: optional_string(object.get("windowType")),
+            index: optional_i64(object.get("index")),
+        })
     })
 }
 
 fn tab_create_properties(value: Option<&Value>) -> Option<TabCreateProperties> {
-    let object = match value {
-        None | Some(Value::Null) => return Some(TabCreateProperties::default()),
-        Some(Value::Object(object)) => object,
-        Some(_) => return None,
-    };
-    Some(TabCreateProperties {
-        window_id: optional_i64(object.get("windowId")),
-        index: optional_i64(object.get("index")),
-        url: optional_string(object.get("url")),
-        active: optional_bool(object.get("active")),
-        pinned: optional_bool(object.get("pinned")),
-        opener_tab_id: optional_i64(object.get("openerTabId")),
+    object_or_default(value, |object| {
+        Some(TabCreateProperties {
+            window_id: optional_i64(object.get("windowId")),
+            index: optional_i64(object.get("index")),
+            url: optional_string(object.get("url")),
+            active: optional_bool(object.get("active")),
+            pinned: optional_bool(object.get("pinned")),
+            opener_tab_id: optional_i64(object.get("openerTabId")),
+        })
     })
 }
 
 fn tab_update_properties(value: Option<&Value>) -> Option<TabUpdateProperties> {
-    let object = match value {
-        None | Some(Value::Null) => return Some(TabUpdateProperties::default()),
-        Some(Value::Object(object)) => object,
-        Some(_) => return None,
-    };
-    Some(TabUpdateProperties {
-        url: optional_string(object.get("url")),
-        active: optional_bool(object.get("active")),
-        highlighted: optional_bool(object.get("highlighted")),
-        pinned: optional_bool(object.get("pinned")),
-        muted: optional_bool(object.get("muted")),
-        opener_tab_id: optional_i64(object.get("openerTabId")),
-        auto_discardable: optional_bool(object.get("autoDiscardable")),
+    object_or_default(value, |object| {
+        Some(TabUpdateProperties {
+            url: optional_string(object.get("url")),
+            active: optional_bool(object.get("active")),
+            highlighted: optional_bool(object.get("highlighted")),
+            pinned: optional_bool(object.get("pinned")),
+            muted: optional_bool(object.get("muted")),
+            opener_tab_id: optional_i64(object.get("openerTabId")),
+            auto_discardable: optional_bool(object.get("autoDiscardable")),
+        })
     })
 }
 
@@ -829,28 +797,22 @@ struct GetRulesFilter {
 }
 
 fn get_rules_filter(value: Option<&Value>) -> Option<GetRulesFilter> {
-    let object = match value {
-        None | Some(Value::Null) => return Some(GetRulesFilter::default()),
-        Some(Value::Object(object)) => object,
-        Some(_) => return None,
-    };
-    Some(GetRulesFilter {
-        rule_ids: match object.get("ruleIds") {
-            None | Some(Value::Null) => None,
-            Some(value) => Some(u32_list(Some(value))?),
-        },
+    object_or_default(value, |object| {
+        Some(GetRulesFilter {
+            rule_ids: match object.get("ruleIds") {
+                None | Some(Value::Null) => None,
+                Some(value) => Some(u32_list(Some(value))?),
+            },
+        })
     })
 }
 
 fn update_ruleset_options(value: Option<&Value>) -> Option<UpdateRulesetOptions> {
-    let object = match value {
-        None | Some(Value::Null) => return Some(UpdateRulesetOptions::default()),
-        Some(Value::Object(object)) => object,
-        Some(_) => return None,
-    };
-    Some(UpdateRulesetOptions {
-        disable_ruleset_ids: string_list(object.get("disableRulesetIds"))?,
-        enable_ruleset_ids: string_list(object.get("enableRulesetIds"))?,
+    object_or_default(value, |object| {
+        Some(UpdateRulesetOptions {
+            disable_ruleset_ids: string_list(object.get("disableRulesetIds"))?,
+            enable_ruleset_ids: string_list(object.get("enableRulesetIds"))?,
+        })
     })
 }
 
@@ -963,6 +925,15 @@ fn string_list(value: Option<&Value>) -> Option<Vec<String>> {
             .iter()
             .map(|value| value.as_str().map(ToOwned::to_owned))
             .collect(),
+        Some(_) => None,
+    }
+}
+
+fn url_list(value: Option<&Value>) -> Option<Vec<String>> {
+    match value {
+        None | Some(Value::Null) => Some(Vec::new()),
+        Some(Value::String(url)) => Some(vec![url.clone()]),
+        Some(Value::Array(_)) => string_list(value),
         Some(_) => None,
     }
 }
@@ -1176,7 +1147,10 @@ fn content_script_filter(value: Option<&Value>) -> Option<Option<Vec<String>>> {
     }
 }
 
-fn registered_content_scripts(value: Option<&Value>) -> Option<Vec<RegisteredContentScript>> {
+fn registered_scripts<T>(
+    value: Option<&Value>,
+    parse: impl Fn(&serde_json::Map<String, Value>) -> Option<T>,
+) -> Option<Vec<T>> {
     let Value::Array(values) = value? else {
         return None;
     };
@@ -1186,86 +1160,69 @@ fn registered_content_scripts(value: Option<&Value>) -> Option<Vec<RegisteredCon
             let Value::Object(object) = value else {
                 return None;
             };
-            Some(RegisteredContentScript {
-                id: object.get("id")?.as_str()?.to_owned(),
-                matches: string_list_opt(object.get("matches"))?,
-                exclude_matches: string_list_opt(object.get("excludeMatches"))?,
-                include_globs: string_list_opt(object.get("includeGlobs"))?,
-                exclude_globs: string_list_opt(object.get("excludeGlobs"))?,
-                js: string_list_opt(object.get("js"))?,
-                css: string_list_opt(object.get("css"))?,
-                all_frames: optional_bool(object.get("allFrames")),
-                match_origin_as_fallback: optional_bool(object.get("matchOriginAsFallback")),
-                run_at: match object.get("runAt") {
-                    None | Some(Value::Null) => None,
-                    Some(Value::String(run_at)) if run_at == "document_start" => {
-                        Some(RunAt::DocumentStart)
-                    }
-                    Some(Value::String(run_at)) if run_at == "document_end" => {
-                        Some(RunAt::DocumentEnd)
-                    }
-                    Some(Value::String(run_at)) if run_at == "document_idle" => {
-                        Some(RunAt::DocumentIdle)
-                    }
-                    Some(_) => return None,
-                },
-                world: match object.get("world") {
-                    None | Some(Value::Null) => None,
-                    Some(Value::String(world)) if world == "ISOLATED" => Some(World::Isolated),
-                    Some(Value::String(world)) if world == "MAIN" => Some(World::Main),
-                    Some(_) => return None,
-                },
-                persist_across_sessions: optional_bool(object.get("persistAcrossSessions")),
-            })
+            parse(object)
         })
         .collect()
 }
 
-fn registered_user_scripts(value: Option<&Value>) -> Option<Vec<RegisteredUserScript>> {
-    let Value::Array(values) = value? else {
-        return None;
-    };
-    values
-        .iter()
-        .map(|value| {
-            let Value::Object(object) = value else {
-                return None;
-            };
-            Some(RegisteredUserScript {
-                id: object.get("id")?.as_str()?.to_owned(),
-                matches: string_list_opt(object.get("matches"))?,
-                exclude_matches: string_list_opt(object.get("excludeMatches"))?,
-                include_globs: string_list_opt(object.get("includeGlobs"))?,
-                exclude_globs: string_list_opt(object.get("excludeGlobs"))?,
-                js: user_script_sources(object.get("js"))?,
-                css: string_list_opt(object.get("css"))?,
-                all_frames: optional_bool(object.get("allFrames")),
-                match_origin_as_fallback: optional_bool(object.get("matchOriginAsFallback")),
-                run_at: match object.get("runAt") {
-                    None | Some(Value::Null) => None,
-                    Some(Value::String(run_at)) if run_at == "document_start" => {
-                        Some(RunAt::DocumentStart)
-                    }
-                    Some(Value::String(run_at)) if run_at == "document_end" => {
-                        Some(RunAt::DocumentEnd)
-                    }
-                    Some(Value::String(run_at)) if run_at == "document_idle" => {
-                        Some(RunAt::DocumentIdle)
-                    }
-                    Some(_) => return None,
-                },
-                world: match object.get("world") {
-                    None | Some(Value::Null) => None,
-                    Some(Value::String(world)) if world == "MAIN" => Some(UserScriptWorld::Main),
-                    Some(Value::String(world)) if world == "USER_SCRIPT" => {
-                        Some(UserScriptWorld::UserScript)
-                    }
-                    Some(_) => return None,
-                },
-                world_id: optional_string(object.get("worldId")),
-            })
+fn registered_run_at(value: Option<&Value>) -> std::result::Result<Option<RunAt>, ()> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(run_at)) if run_at == "document_start" => Ok(Some(RunAt::DocumentStart)),
+        Some(Value::String(run_at)) if run_at == "document_end" => Ok(Some(RunAt::DocumentEnd)),
+        Some(Value::String(run_at)) if run_at == "document_idle" => Ok(Some(RunAt::DocumentIdle)),
+        Some(_) => Err(()),
+    }
+}
+
+fn registered_content_scripts(value: Option<&Value>) -> Option<Vec<RegisteredContentScript>> {
+    registered_scripts(value, |object| {
+        Some(RegisteredContentScript {
+            id: object.get("id")?.as_str()?.to_owned(),
+            matches: string_list_opt(object.get("matches"))?,
+            exclude_matches: string_list_opt(object.get("excludeMatches"))?,
+            include_globs: string_list_opt(object.get("includeGlobs"))?,
+            exclude_globs: string_list_opt(object.get("excludeGlobs"))?,
+            js: string_list_opt(object.get("js"))?,
+            css: string_list_opt(object.get("css"))?,
+            all_frames: optional_bool(object.get("allFrames")),
+            match_origin_as_fallback: optional_bool(object.get("matchOriginAsFallback")),
+            run_at: registered_run_at(object.get("runAt")).ok()?,
+            world: match object.get("world") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(world)) if world == "ISOLATED" => Some(World::Isolated),
+                Some(Value::String(world)) if world == "MAIN" => Some(World::Main),
+                Some(_) => return None,
+            },
+            persist_across_sessions: optional_bool(object.get("persistAcrossSessions")),
         })
-        .collect()
+    })
+}
+
+fn registered_user_scripts(value: Option<&Value>) -> Option<Vec<RegisteredUserScript>> {
+    registered_scripts(value, |object| {
+        Some(RegisteredUserScript {
+            id: object.get("id")?.as_str()?.to_owned(),
+            matches: string_list_opt(object.get("matches"))?,
+            exclude_matches: string_list_opt(object.get("excludeMatches"))?,
+            include_globs: string_list_opt(object.get("includeGlobs"))?,
+            exclude_globs: string_list_opt(object.get("excludeGlobs"))?,
+            js: user_script_sources(object.get("js"))?,
+            css: string_list_opt(object.get("css"))?,
+            all_frames: optional_bool(object.get("allFrames")),
+            match_origin_as_fallback: optional_bool(object.get("matchOriginAsFallback")),
+            run_at: registered_run_at(object.get("runAt")).ok()?,
+            world: match object.get("world") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(world)) if world == "MAIN" => Some(UserScriptWorld::Main),
+                Some(Value::String(world)) if world == "USER_SCRIPT" => {
+                    Some(UserScriptWorld::UserScript)
+                }
+                Some(_) => return None,
+            },
+            world_id: optional_string(object.get("worldId")),
+        })
+    })
 }
 
 #[expect(
@@ -1579,6 +1536,17 @@ fn parse_tab_groups(
     Ok(ExtensionApiCall::TabGroups(call))
 }
 
+fn object_or_default<'a, T: Default>(
+    value: Option<&'a Value>,
+    parse: impl FnOnce(&'a serde_json::Map<String, Value>) -> Option<T>,
+) -> Option<T> {
+    match value {
+        None | Some(Value::Null) => Some(T::default()),
+        Some(Value::Object(object)) => parse(object),
+        Some(_) => None,
+    }
+}
+
 fn object_fields(value: Option<&Value>) -> Option<&serde_json::Map<String, Value>> {
     match value? {
         Value::Object(object) => Some(object),
@@ -1597,53 +1565,42 @@ fn required_i64(value: Option<&Value>) -> Option<i64> {
     value?.as_i64()
 }
 
-#[expect(
-    clippy::option_option,
-    reason = "the outer Option marks a supplied argument; the inner one a set field, so omitted and null both read as absent while a wrong type is a signature error"
-)]
-fn optional_string_field(value: Option<&Value>) -> Option<Option<String>> {
-    match value {
-        None | Some(Value::Null) => Some(None),
-        Some(Value::String(value)) => Some(Some(value.clone())),
-        Some(_) => None,
-    }
+macro_rules! optional_field {
+    ($name:ident, $ty:ty, $pattern:pat, $body:expr) => {
+        fn $name(value: Option<&Value>) -> Option<Option<$ty>> {
+            match value {
+                None | Some(Value::Null) => Some(None),
+                $pattern => $body,
+                Some(_) => None,
+            }
+        }
+    };
 }
 
-#[expect(
-    clippy::option_option,
-    reason = "the outer Option marks a supplied argument; the inner one a set field, so omitted and null both read as absent while a wrong type is a signature error"
-)]
-fn optional_i64_field(value: Option<&Value>) -> Option<Option<i64>> {
-    match value {
-        None | Some(Value::Null) => Some(None),
-        Some(Value::Number(value)) => value.as_i64().map(Some),
-        Some(_) => None,
-    }
-}
-
-#[expect(
-    clippy::option_option,
-    reason = "the outer Option marks a supplied argument; the inner one a set field, so omitted and null both read as absent while a wrong type is a signature error"
-)]
-fn optional_number(value: Option<&Value>) -> Option<Option<f64>> {
-    match value {
-        None | Some(Value::Null) => Some(None),
-        Some(Value::Number(value)) => value.as_f64().map(Some),
-        Some(_) => None,
-    }
-}
-
-#[expect(
-    clippy::option_option,
-    reason = "the outer Option marks a supplied argument; the inner one a set field, so omitted and null both read as absent while a wrong type is a signature error"
-)]
-fn optional_bool_field(value: Option<&Value>) -> Option<Option<bool>> {
-    match value {
-        None | Some(Value::Null) => Some(None),
-        Some(Value::Bool(value)) => Some(Some(*value)),
-        Some(_) => None,
-    }
-}
+optional_field!(
+    optional_string_field,
+    String,
+    Some(Value::String(value)),
+    Some(Some(value.clone()))
+);
+optional_field!(
+    optional_i64_field,
+    i64,
+    Some(Value::Number(value)),
+    value.as_i64().map(Some)
+);
+optional_field!(
+    optional_number,
+    f64,
+    Some(Value::Number(value)),
+    value.as_f64().map(Some)
+);
+optional_field!(
+    optional_bool_field,
+    bool,
+    Some(Value::Bool(value)),
+    Some(Some(*value))
+);
 
 #[expect(
     clippy::option_option,

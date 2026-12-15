@@ -92,6 +92,13 @@ pub struct RequestOverrides {
 }
 
 impl RequestOverrides {
+    fn selected_identity<'a>(
+        &'a self,
+        default: &'a crate::ValidIdentity,
+    ) -> &'a crate::ValidIdentity {
+        self.identity.as_ref().unwrap_or(default)
+    }
+
     pub fn parse_extra_headers(
         headers: &[(String, String)],
     ) -> Result<Vec<(HeaderName, HeaderValue)>, crate::HeaderError> {
@@ -474,6 +481,21 @@ impl Agent {
         Ok(())
     }
 
+    fn finish_outbound_headers(
+        &self,
+        dial: &Dial<'_>,
+        url: &Url,
+        credentials: Option<&BasicCredentials>,
+        cookie_override: Option<String>,
+        headers: &mut HeaderMap,
+        operation: &CookieOp<'_>,
+    ) -> Result<(), NetError> {
+        self.prepare_outbound(dial.identity, headers, operation)?;
+        apply_cookie_override(headers, cookie_override)?;
+        let cross_origin = dial.cors.origin != url.origin();
+        prepare_credentials(dial, url, cross_origin, credentials, headers)
+    }
+
     // https://fetch.spec.whatwg.org/#cors-preflight-fetch
     async fn cors_preflight(
         &self,
@@ -576,11 +598,8 @@ impl Agent {
     // https://w3c.github.io/webdriver-bidi/#type-network-RequestData
     #[must_use]
     pub fn preview_request_headers(&self, request: &Request) -> Option<Vec<(String, String)>> {
-        let identity = request
-            .overrides
-            .identity
-            .as_ref()
-            .unwrap_or(&self.identity);
+        let identity = request.overrides.selected_identity(&self.identity);
+        let empty_body = request.body.as_ref().is_none_or(Vec::is_empty);
         let mut hop = hop(
             request.method.clone(),
             request.headers.clone(),
@@ -588,21 +607,7 @@ impl Agent {
             request.referrer_policy,
             request.cookie_header.clone(),
         );
-        layer_standard_headers(
-            identity,
-            &mut hop.headers,
-            &request.method,
-            request.body.as_ref().is_none_or(Vec::is_empty),
-            &request.overrides.extra_headers,
-        );
-        layer_metadata_headers(
-            &mut hop.headers,
-            request.initiator.as_ref(),
-            &request.url,
-            &request.referrer,
-            request.referrer_policy,
-        )
-        .ok()?;
+        layer_initial_headers(identity, request, &mut hop, empty_body).ok()?;
         let dial = Dial {
             cors: &request.cors,
             identity,
@@ -617,9 +622,7 @@ impl Agent {
         };
         apply_tainting(&dial, &request.url, &mut hop).ok()?;
         let mut headers = hop.headers.clone();
-        let mut wire = request.url.clone();
-        wire.set_fragment(None);
-        let cross_origin = dial.cors.origin != wire.origin();
+        let wire = wire_url(&request.url);
         let operation = self.cookie_operation(&CookieContext {
             url: &request.url,
             method: &hop.method,
@@ -630,15 +633,13 @@ impl Agent {
             cross_site_redirect: false,
         });
         Self::apply_origin(&dial, &hop, &wire, &mut headers).ok()?;
-        self.prepare_outbound(identity, &mut headers, &operation)
-            .ok()?;
-        apply_cookie_override(&mut headers, hop.cookie_override.take()).ok()?;
-        prepare_credentials(
+        self.finish_outbound_headers(
             &dial,
             &wire,
-            cross_origin,
             request.credentials.as_ref(),
+            hop.cookie_override.take(),
             &mut headers,
+            &operation,
         )
         .ok()?;
         Some(
@@ -711,11 +712,7 @@ impl Agent {
         &self,
         request: &mut Request,
     ) -> Result<(Hop, Option<FetchSite>, FetchMetadata, Option<Url>), NetError> {
-        let identity = request
-            .overrides
-            .identity
-            .as_ref()
-            .unwrap_or(&self.identity);
+        let empty_body = request.body.as_ref().is_none_or(Vec::is_empty);
         let mut hop = hop(
             request.method.clone(),
             std::mem::take(&mut request.headers),
@@ -723,20 +720,9 @@ impl Agent {
             request.referrer_policy,
             request.cookie_header.take(),
         );
-        layer_standard_headers(
-            identity,
-            &mut hop.headers,
-            &hop.method,
-            hop.body.as_ref().is_none_or(Bytes::is_empty),
-            &request.overrides.extra_headers,
-        );
-        let (fetch_site, fetch_metadata, determined) = layer_metadata_headers(
-            &mut hop.headers,
-            request.initiator.as_ref(),
-            &request.url,
-            &request.referrer,
-            request.referrer_policy,
-        )?;
+        let identity = request.overrides.selected_identity(&self.identity);
+        let (fetch_site, fetch_metadata, determined) =
+            layer_initial_headers(identity, request, &mut hop, empty_body)?;
         Ok((hop, fetch_site, fetch_metadata, determined))
     }
 
@@ -747,11 +733,7 @@ impl Agent {
         }
         let (mut hop, mut fetch_site, fetch_metadata, mut determined) =
             self.start_hop(&mut request)?;
-        let identity = request
-            .overrides
-            .identity
-            .as_ref()
-            .unwrap_or(&self.identity);
+        let identity = request.overrides.selected_identity(&self.identity);
         let dial = Dial {
             cors: &request.cors,
             identity,
@@ -876,8 +858,7 @@ impl Agent {
             )));
         }
         let budget = budget.start_hop();
-        let mut wire = url.clone();
-        wire.set_fragment(None);
+        let wire = wire_url(url);
         let cross_origin = dial.cors.origin != wire.origin();
         let operation = self.cookie_operation(&CookieContext {
             url,
@@ -891,9 +872,14 @@ impl Agent {
         let mut hop_headers = hop.headers.clone();
         self.apply_cors_request(dial, hop, &wire, &mut hop_headers, budget.clone())
             .await?;
-        self.prepare_outbound(dial.identity, &mut hop_headers, &operation)?;
-        apply_cookie_override(&mut hop_headers, hop.cookie_override.take())?;
-        prepare_credentials(dial, url, cross_origin, credentials, &mut hop_headers)?;
+        self.finish_outbound_headers(
+            dial,
+            url,
+            credentials,
+            hop.cookie_override.take(),
+            &mut hop_headers,
+            &operation,
+        )?;
         let send_credentials =
             crate::cors::credentials_admitted(dial.cors.credentials, cross_origin);
         let mut retried = false;
@@ -975,6 +961,34 @@ pub enum RedirectDecision {
 pub type RedirectGate = Arc<dyn Fn(&Url, u32, u16) -> RedirectDecision + Send + Sync>;
 
 // https://fetch.spec.whatwg.org/#http-network-or-cache-fetch
+fn layer_initial_headers(
+    identity: &crate::ValidIdentity,
+    request: &Request,
+    hop: &mut Hop,
+    empty_body: bool,
+) -> Result<(Option<FetchSite>, FetchMetadata, Option<Url>), NetError> {
+    layer_standard_headers(
+        identity,
+        &mut hop.headers,
+        &hop.method,
+        empty_body,
+        &request.overrides.extra_headers,
+    );
+    layer_metadata_headers(
+        &mut hop.headers,
+        request.initiator.as_ref(),
+        &request.url,
+        &request.referrer,
+        request.referrer_policy,
+    )
+}
+
+fn wire_url(url: &Url) -> Url {
+    let mut wire = url.clone();
+    wire.set_fragment(None);
+    wire
+}
+
 fn layer_standard_headers(
     identity: &crate::ValidIdentity,
     headers: &mut HeaderMap,

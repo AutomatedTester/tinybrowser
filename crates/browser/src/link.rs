@@ -15,8 +15,8 @@ use crate::carrier::{FRAME_CAPACITY, RendererCarrier};
 use crate::context::{PartitionServices, UserContextId};
 use crate::exchange::{self, Frame, Queue, RequestId, ServerInput};
 use crate::extension::{
-    ExtensionCaller, ExtensionContextKind, TabsService, WindowsService, extension_url,
-    validate_world_id,
+    ExtensionApiReplyExt, ExtensionCaller, ExtensionContextKind, TabsService, WindowsService,
+    extension_url, validate_world_id,
 };
 use crate::manager::RendererId;
 use crate::renderer_session::{BrowserToRenderer, RendererToBrowser, SyncServiceHost};
@@ -1122,7 +1122,7 @@ impl AccessKind {
 }
 
 fn api_error(message: String) -> ExtensionApiReply {
-    ExtensionApiReply::Error { message }
+    ExtensionApiReply::error(message)
 }
 
 fn content_script_unavailable() -> ExtensionApiReply {
@@ -2851,9 +2851,7 @@ impl ServiceContext {
             | ExtensionApiCall::Action(_)
                 if kind == ExtensionContextKind::ContentScript =>
             {
-                ExtensionApiReply::Error {
-                    message: "This API is not available to content scripts.".to_owned(),
-                }
+                ExtensionApiReply::error("This API is not available to content scripts.")
             }
             ExtensionApiCall::Tabs(call) => TabsService {
                 registry: &self.tabs,
@@ -2901,9 +2899,7 @@ impl ServiceContext {
         let (extension, kind, url, sender_frame) = match context {
             ExtensionContext::Page => {
                 let Site::Extension(extension) = assignment.site else {
-                    return Err(ExtensionApiReply::Error {
-                        message: "Extension context invalidated.".to_owned(),
-                    });
+                    return Err(ExtensionApiReply::error("Extension context invalidated."));
                 };
                 // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — a worker owns no frame, and the browser knows which assignment it is.
                 if assignment
@@ -2919,15 +2915,11 @@ impl ServiceContext {
                     )
                 } else {
                     let Some(tab) = tab else {
-                        return Err(ExtensionApiReply::Error {
-                            message: "Extension context invalidated.".to_owned(),
-                        });
+                        return Err(ExtensionApiReply::error("Extension context invalidated."));
                     };
                     // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks — a renderer may only speak for a frame it committed in this tab.
                     let Some(hosted) = self.tabs.hosted_frame(tab, assignment.id(), frame) else {
-                        return Err(ExtensionApiReply::Error {
-                            message: "Extension context invalidated.".to_owned(),
-                        });
+                        return Err(ExtensionApiReply::error("Extension context invalidated."));
                     };
                     // https://developer.chrome.com/docs/extensions/reference/api/runtime#type-MessageSender — a document sender names the tab, not a subframe.
                     (extension, ExtensionContextKind::Document, hosted.url, None)
@@ -2936,23 +2928,17 @@ impl ServiceContext {
             // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts — a web-page renderer may only speak for an extension this frame actually hosts.
             ExtensionContext::ContentScript { extension } => {
                 let Some(tab) = tab else {
-                    return Err(ExtensionApiReply::Error {
-                        message: "Extension context invalidated.".to_owned(),
-                    });
+                    return Err(ExtensionApiReply::error("Extension context invalidated."));
                 };
                 let Some(hosted) = self.tabs.hosted_frame(tab, assignment.id(), frame) else {
-                    return Err(ExtensionApiReply::Error {
-                        message: "Extension context invalidated.".to_owned(),
-                    });
+                    return Err(ExtensionApiReply::error("Extension context invalidated."));
                 };
                 let hosted_here = hosted
                     .content_scripts
                     .iter()
                     .any(|world| world.extension == extension);
                 if !hosted_here {
-                    return Err(ExtensionApiReply::Error {
-                        message: "Extension context invalidated.".to_owned(),
-                    });
+                    return Err(ExtensionApiReply::error("Extension context invalidated."));
                 }
                 // https://developer.chrome.com/docs/extensions/reference/api/runtime#type-MessageSender — only a content script sender names its frame.
                 (
@@ -2964,9 +2950,7 @@ impl ServiceContext {
             }
         };
         if kind == ExtensionContextKind::Document && frame != FrameId::MAIN {
-            return Err(ExtensionApiReply::Error {
-                message: "Extension context invalidated.".to_owned(),
-            });
+            return Err(ExtensionApiReply::error("Extension context invalidated."));
         }
         Ok(ExtensionCaller {
             extension,
@@ -3521,9 +3505,7 @@ impl ServiceContext {
             Some(window_id) => match self.tabs.window_context(window_id) {
                 Some(context) => context,
                 None => {
-                    return ExtensionApiReply::Error {
-                        message: format!("No window with id: {window_id}."),
-                    };
+                    return ExtensionApiReply::error(format!("No window with id: {window_id}."));
                 }
             },
             None => caller
@@ -3531,9 +3513,7 @@ impl ServiceContext {
                 .map_or_default(|tab| self.tabs.user_context(TabId::new(tab))),
         };
         let Some(tab) = self.tabs.active_tab(&context) else {
-            return ExtensionApiReply::Error {
-                message: "Could not find an active browser window.".to_owned(),
-            };
+            return ExtensionApiReply::error("Could not find an active browser window.");
         };
         if self
             .extension_api
@@ -3541,9 +3521,7 @@ impl ServiceContext {
             .popup
             .is_none()
         {
-            return ExtensionApiReply::Error {
-                message: "Extension does not have a popup on the active tab.".to_owned(),
-            };
+            return ExtensionApiReply::error("Extension does not have a popup on the active tab.");
         }
         let browser = self.browser.clone();
         let api = std::sync::Arc::clone(&self.extension_api);
@@ -3551,12 +3529,13 @@ impl ServiceContext {
         let assignment = caller.assignment;
         let request_id = api.next_id();
         rt::spawn(async move {
-            let reply = match browser.trigger_extension_action(extension, tab).await {
-                Ok(_) => ExtensionApiReply::Value(::extensions::StructuredValue::Null),
-                Err(error) => ExtensionApiReply::Error {
-                    message: error.to_string(),
-                },
-            };
+            let reply = ExtensionApiReply::from_result(
+                browser
+                    .trigger_extension_action(extension, tab)
+                    .await
+                    .map(|_| ::extensions::StructuredValue::Null)
+                    .map_err(|error| error.to_string()),
+            );
             api.respond(extension, assignment, request_id, reply);
         });
         ExtensionApiReply::Pending(request_id)
@@ -3569,9 +3548,7 @@ impl ServiceContext {
         assignment: &Assignment,
     ) -> ExtensionApiReply {
         let Some(page) = self.extension_api.options_page(extension) else {
-            return ExtensionApiReply::Error {
-                message: "Could not create an options page.".to_owned(),
-            };
+            return ExtensionApiReply::error("Could not create an options page.");
         };
         let url = extension_url(extension, &page);
         let user_context = assignment

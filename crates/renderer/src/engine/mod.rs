@@ -191,6 +191,44 @@ impl Engine {
         Self::in_group(&group, services, stop, wake, identity)
     }
 
+    fn with_main(
+        runtime: FrameRuntime,
+        js_runtime: Rc<SharedJsRuntime>,
+        init_scripts: Rc<RefCell<Vec<(u64, crate::ScriptSource)>>>,
+        bindings: Rc<RefCell<Vec<String>>>,
+        main: Document,
+        last_rendering: Instant,
+    ) -> Self {
+        let mut frames = BTreeMap::new();
+        frames.insert(FrameId::MAIN, main);
+        Self {
+            runtime,
+            frames,
+            js_runtime,
+            init_scripts,
+            bindings,
+            entry_cache: HashMap::new(),
+            pending_entries: HashMap::new(),
+            pending_unloads: Vec::new(),
+            next_history_entry: 1,
+            pending_events: Vec::new(),
+            deferred_events: Vec::new(),
+            js_waiters: Vec::new(),
+            shared_workers: HashMap::new(),
+            worker_documents: HashMap::new(),
+            worker_event_frames: HashMap::new(),
+            service_workers: HashMap::new(),
+            pending_worker_scripts: BTreeMap::new(),
+            worker_script_results: Vec::new(),
+            worker_waiters_settled: Vec::new(),
+            inline_workers: BTreeMap::new(),
+            last_stepped_inline_worker: None,
+            scene: crate::render::ScenePainter::new(),
+            screencast: None,
+            last_rendering,
+        }
+    }
+
     #[must_use]
     pub fn in_group(
         group: &EngineGroup,
@@ -232,34 +270,14 @@ impl Engine {
         };
         let last_rendering = runtime.now();
         let main = Document::with_shared(FrameId::MAIN, &runtime, &init_scripts, &bindings);
-        let mut frames = BTreeMap::new();
-        frames.insert(FrameId::MAIN, main);
-        Self {
+        Self::with_main(
             runtime,
-            frames,
-            js_runtime: Rc::clone(&group.js_runtime),
+            Rc::clone(&group.js_runtime),
             init_scripts,
             bindings,
-            entry_cache: HashMap::new(),
-            pending_entries: HashMap::new(),
-            pending_unloads: Vec::new(),
-            next_history_entry: 1,
-            pending_events: Vec::new(),
-            deferred_events: Vec::new(),
-            js_waiters: Vec::new(),
-            shared_workers: HashMap::new(),
-            worker_documents: HashMap::new(),
-            worker_event_frames: HashMap::new(),
-            service_workers: HashMap::new(),
-            pending_worker_scripts: BTreeMap::new(),
-            worker_script_results: Vec::new(),
-            worker_waiters_settled: Vec::new(),
-            inline_workers: BTreeMap::new(),
-            last_stepped_inline_worker: None,
-            scene: crate::render::ScenePainter::new(),
-            screencast: None,
+            main,
             last_rendering,
-        }
+        )
     }
 
     // https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-auxiliary-browsing-context
@@ -341,34 +359,14 @@ impl Engine {
             // https://html.spec.whatwg.org/multipage/browsers.html#creating-a-new-browsing-context
             let _ = main.take_events();
         }
-        let mut frames = BTreeMap::new();
-        frames.insert(FrameId::MAIN, main);
-        Self {
+        Self::with_main(
             runtime,
-            frames,
-            js_runtime: Rc::new(shared_js),
+            Rc::new(shared_js),
             init_scripts,
             bindings,
-            entry_cache: HashMap::new(),
-            pending_entries: HashMap::new(),
-            pending_unloads: Vec::new(),
-            next_history_entry: 1,
-            pending_events: Vec::new(),
-            deferred_events: Vec::new(),
-            js_waiters: Vec::new(),
-            shared_workers: HashMap::new(),
-            worker_documents: HashMap::new(),
-            worker_event_frames: HashMap::new(),
-            service_workers: HashMap::new(),
-            pending_worker_scripts: BTreeMap::new(),
-            worker_script_results: Vec::new(),
-            worker_waiters_settled: Vec::new(),
-            inline_workers: BTreeMap::new(),
-            last_stepped_inline_worker: None,
-            scene: crate::render::ScenePainter::new(),
-            screencast: None,
+            main,
             last_rendering,
-        }
+        )
     }
 
     #[must_use]

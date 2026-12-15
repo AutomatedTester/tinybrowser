@@ -326,8 +326,7 @@ function __tbFontParseSource(source) {
 }
 
 function __tbFontFaceState(face) {
-  const state = __tbFontFaceSlots.get(face);
-  if (state === undefined) throw new TypeError('Illegal invocation');
+  const state = __tbBrand(face, __tbFontFaceSlots);
   return state;
 }
 
@@ -716,8 +715,7 @@ host.__tbFontFaceSettled = function (id, loaded) {
 };
 
 function __tbFontSetState(set) {
-  const state = __tbFontSetSlots.get(set);
-  if (state === undefined) throw new TypeError('Illegal invocation');
+  const state = __tbBrand(set, __tbFontSetSlots);
   return state;
 }
 

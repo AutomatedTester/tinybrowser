@@ -911,8 +911,8 @@ impl Canvas2D {
         StyleValue::from_style(&self.state.fill)
     }
 
-    pub(crate) fn set_fill_style(&mut self, value: StyleValue) {
-        let style = match value {
+    fn style_from_value(&mut self, value: StyleValue) -> Style {
+        match value {
             StyleValue::Color(color) => Style::Color(CanvasColor::new(color)),
             StyleValue::ColorExact(color, text) => Style::Color(CanvasColor::exact(color, text)),
             StyleValue::Gradient(id) => Style::Gradient(id),
@@ -926,8 +926,11 @@ impl Canvas2D {
                 }
                 Style::Pattern(id)
             }
-        };
-        self.state.fill = style;
+        }
+    }
+
+    pub(crate) fn set_fill_style(&mut self, value: StyleValue) {
+        self.state.fill = self.style_from_value(value);
     }
 
     pub(crate) fn stroke_style(&self) -> StyleValue {
@@ -935,22 +938,7 @@ impl Canvas2D {
     }
 
     pub(crate) fn set_stroke_style(&mut self, value: StyleValue) {
-        let style = match value {
-            StyleValue::Color(color) => Style::Color(CanvasColor::new(color)),
-            StyleValue::ColorExact(color, text) => Style::Color(CanvasColor::exact(color, text)),
-            StyleValue::Gradient(id) => Style::Gradient(id),
-            StyleValue::Pattern(id) => {
-                if self
-                    .patterns
-                    .get(&id)
-                    .is_some_and(|pattern| !pattern.origin_clean)
-                {
-                    self.taint();
-                }
-                Style::Pattern(id)
-            }
-        };
-        self.state.stroke = style;
+        self.state.stroke = self.style_from_value(value);
     }
 
     pub(crate) fn line_width(&self) -> f32 {

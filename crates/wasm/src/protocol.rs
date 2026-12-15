@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use browser::{BrowserHandle, TabHandle, TabId};
@@ -12,16 +12,13 @@ use crate::bindings::exports::tinybrowser::browser::engine::{
     GuestCdpSession, GuestWebdriverCore, WebdriverClassicResult, WebdriverHttpReply,
     WebdriverOutbound,
 };
+use crate::exchange::lock;
 use crate::host_files::HostFiles;
 use crate::host_transport::HostTransport;
 use crate::runtime;
 
 // https://w3c.github.io/webdriver/#nodes — the core answers pending Classic commands, so poll while a host exchange is outstanding.
 const PENDING_POLL_MILLIS: u64 = 20;
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
 
 fn deadline_with_pending(outbound_pending: bool, transport: &HostTransport) -> Option<u64> {
     if outbound_pending {

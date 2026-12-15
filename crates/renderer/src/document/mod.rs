@@ -2099,15 +2099,27 @@ impl Document {
         self.isolated_js.get(realm_id).map(|(_, realm)| realm)
     }
 
-    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-createIsolatedWorld
-    fn ensure_isolated(&mut self, name: &str) -> Result<(), TabError> {
-        if self.isolated_names.contains_key(name) {
-            return Ok(());
-        }
+    fn create_isolated(
+        &self,
+        name: &str,
+        extension: Option<::extensions::ExtensionId>,
+    ) -> Result<
+        (
+            crate::task_queue::RealmId,
+            Rc<RefCell<World>>,
+            crate::js::JsRealm,
+        ),
+        TabError,
+    > {
         let isolated_world = Rc::new(RefCell::new(World::new_isolated(
             &self.world.borrow(),
             name.to_owned(),
         )));
+        if let Some(extension) = extension {
+            isolated_world
+                .borrow_mut()
+                .set_isolated_extension(extension);
+        }
         let realm_id = isolated_world.borrow().realm_id();
         let realm = crate::js::JsRealm::new(
             &self.js_runtime,
@@ -2115,6 +2127,15 @@ impl Document {
             Arc::clone(&self.stop),
         )
         .map_err(TabError::from)?;
+        Ok((realm_id, isolated_world, realm))
+    }
+
+    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-createIsolatedWorld
+    fn ensure_isolated(&mut self, name: &str) -> Result<(), TabError> {
+        if self.isolated_names.contains_key(name) {
+            return Ok(());
+        }
+        let (realm_id, isolated_world, realm) = self.create_isolated(name, None)?;
         self.isolated_names.insert(name.to_owned(), realm_id);
         self.isolated_js.insert(realm_id, (isolated_world, realm));
         Ok(())
@@ -2150,20 +2171,7 @@ impl Document {
                 return Ok(realm);
             }
         }
-        let isolated_world = Rc::new(RefCell::new(World::new_isolated(
-            &self.world.borrow(),
-            name.to_owned(),
-        )));
-        isolated_world
-            .borrow_mut()
-            .set_isolated_extension(extension);
-        let realm_id = isolated_world.borrow().realm_id();
-        let realm = crate::js::JsRealm::new(
-            &self.js_runtime,
-            Rc::clone(&isolated_world),
-            Arc::clone(&self.stop),
-        )
-        .map_err(TabError::from)?;
+        let (realm_id, isolated_world, realm) = self.create_isolated(name, Some(extension))?;
         self.isolated_names
             .entry(name.to_owned())
             .or_insert(realm_id);
@@ -2792,12 +2800,7 @@ impl Document {
         self.drive_parser(document, ParserDrive::Continue);
     }
 
-    pub(crate) fn end_body(&mut self) {
-        if let Some(decoder) = self.decoder.take() {
-            let (text, encoding) = decoder.finish();
-            self.set_character_set(encoding);
-            self.write_text(&text);
-        }
+    fn finish_input(&mut self) {
         self.parser_eof = true;
         if let Some(document) = self.streaming_document() {
             if self::parser::network_open(&self.world, document) {
@@ -2808,16 +2811,18 @@ impl Document {
         }
     }
 
+    pub(crate) fn end_body(&mut self) {
+        if let Some(decoder) = self.decoder.take() {
+            let (text, encoding) = decoder.finish();
+            self.set_character_set(encoding);
+            self.write_text(&text);
+        }
+        self.finish_input();
+    }
+
     pub(crate) fn abort_body(&mut self) {
         self.decoder = None;
-        self.parser_eof = true;
-        if let Some(document) = self.streaming_document() {
-            if self::parser::network_open(&self.world, document) {
-                self.drive_parser(document, ParserDrive::FinishInput);
-            }
-        } else {
-            self.finish_parse();
-        }
+        self.finish_input();
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#stop-document-loading

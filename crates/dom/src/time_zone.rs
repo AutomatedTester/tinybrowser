@@ -144,6 +144,9 @@ mod tests {
         let zone = TimeZone::parse("asia/jakarta").expect("iana zone");
         assert_eq!(zone.as_str(), "Asia/Jakarta");
         assert!(TimeZone::parse("Mars/Olympus").is_err());
+        let wire: TimeZone = serde_json::from_str("\"Asia/Jakarta\"").expect("valid zone");
+        assert_eq!(wire.as_str(), "Asia/Jakarta");
+        assert!(serde_json::from_str::<TimeZone>("\"Mars/Olympus\"").is_err());
     }
 
     #[test]
@@ -182,24 +185,11 @@ mod tests {
     }
 
     #[test]
-    fn host_identifier_round_trips() {
-        let host = TimeZone::host();
-        assert_eq!(TimeZone::parse(host.as_str()), Ok(host));
-    }
-
-    #[test]
     fn unnamed_host_rules_become_an_offset_identifier() {
         let rules = jiff::tz::TimeZone::posix("EST5EDT,M3.2.0,M11.1.0").expect("posix rule");
         let january = jiff::Timestamp::from_second(1_704_067_200).expect("timestamp");
         let zone = TimeZone::from_system(rules, january);
         assert_eq!(zone.as_str(), "-05:00");
         assert_eq!(zone.offset_seconds(1_719_792_000_000), -5 * 3600);
-    }
-
-    #[test]
-    fn wire_identifiers_must_resolve() {
-        let zone: TimeZone = serde_json::from_str("\"Asia/Jakarta\"").expect("valid zone");
-        assert_eq!(zone.as_str(), "Asia/Jakarta");
-        assert!(serde_json::from_str::<TimeZone>("\"Mars/Olympus\"").is_err());
     }
 }

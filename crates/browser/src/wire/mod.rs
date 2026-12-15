@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::exchange::{Frame, RequestId};
+use crate::extension::ExtensionApiReplyExt;
 use renderer::{
     DialFailure, DialOutcome, DialRequest, EntryId, FrameId, NavigationPayload, NavigationSource,
     OpenerPolicy, PostedMessage, RemoteValue, RendererEvent, SerializedOrigin, StorageChange,
@@ -681,11 +682,9 @@ impl ServiceReply {
             ServiceCall::BrowsingContext(BrowsingContextCall::UserPrompt { .. }) => {
                 ServiceReply::Prompt(renderer::PromptOutcome::Dismissed)
             }
-            ServiceCall::Extension { .. } => {
-                ServiceReply::Extension(::extensions::ExtensionApiReply::Error {
-                    message: "extension APIs are unavailable".to_owned(),
-                })
-            }
+            ServiceCall::Extension { .. } => ServiceReply::Extension(
+                ::extensions::ExtensionApiReply::error("extension APIs are unavailable"),
+            ),
             ServiceCall::ContentScripts { .. } => ServiceReply::ContentScripts(Vec::new()),
             ServiceCall::ServiceWorker(
                 ServiceWorkerCall::GetRegistration { .. } | ServiceWorkerCall::PostMessage { .. },

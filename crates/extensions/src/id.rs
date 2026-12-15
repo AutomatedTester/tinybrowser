@@ -64,6 +64,11 @@ impl ExtensionId {
     pub fn host(&self) -> String {
         format!("chrome-extension://{self}")
     }
+
+    #[must_use]
+    pub fn base_url(&self) -> url::Url {
+        url::Url::parse(&format!("{}/", self.host())).expect("an extension host is a valid URL")
+    }
 }
 
 fn alphabet(nibble: u8) -> char {
@@ -109,6 +114,10 @@ mod tests {
     fn id_uses_the_a_to_p_alphabet() {
         let id = ExtensionId::parse("abcdefghijklmnopabcdefghijklmnop").expect("id");
         assert_eq!(id.to_string(), "abcdefghijklmnopabcdefghijklmnop");
+        assert_eq!(
+            id.base_url().as_str(),
+            "chrome-extension://abcdefghijklmnopabcdefghijklmnop/"
+        );
         assert_eq!(id.as_bytes()[0], 0x01);
         assert_eq!(id.as_bytes()[7], 0xef);
     }
@@ -133,15 +142,6 @@ mod tests {
         assert_eq!(
             ExtensionId::from_digest(&digest).to_string(),
             "klklklklklklklklklklklklklklklkl"
-        );
-    }
-
-    #[test]
-    fn id_host_is_the_extension_scheme() {
-        let id = ExtensionId::parse("abcdefghijklmnopabcdefghijklmnop").expect("id");
-        assert_eq!(
-            id.host(),
-            "chrome-extension://abcdefghijklmnopabcdefghijklmnop"
         );
     }
 }

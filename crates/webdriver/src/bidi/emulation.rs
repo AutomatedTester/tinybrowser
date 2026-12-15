@@ -1,5 +1,6 @@
 // https://w3c.github.io/webdriver-bidi/#module-emulation
 
+use std::future::Future;
 use std::sync::Arc;
 
 use browser::{
@@ -131,8 +132,18 @@ fn all_tabs(state: &Arc<BidiState>) -> Vec<TabHandle> {
         .collect()
 }
 
-fn first_failure(results: Vec<Result<(), browser::TabError>>) -> BidiResult {
-    match results.into_iter().find_map(Result::err) {
+async fn apply_tabs<F, Fut>(tabs: impl IntoIterator<Item = TabHandle>, mut apply: F) -> BidiResult
+where
+    F: FnMut(TabHandle) -> Fut,
+    Fut: Future<Output = Result<(), browser::TabError>>,
+{
+    let mut failure = None;
+    for tab in tabs {
+        if let Err(error) = apply(tab).await {
+            failure.get_or_insert(error);
+        }
+    }
+    match failure {
         Some(error) => Err(BidiError::unknown_error(error.to_string())),
         None => Ok(json!({})),
     }
@@ -198,11 +209,11 @@ pub(crate) async fn store_configuration(
             affected = all_tabs(state);
         }
     }
-    let mut results = Vec::with_capacity(affected.len());
-    for tab in affected {
-        results.push(configuration.sync(tab).await);
-    }
-    first_failure(results)
+    apply_tabs(affected, |tab| {
+        let configuration = configuration.clone();
+        async move { configuration.sync(tab).await }
+    })
+    .await
 }
 
 // https://w3c.github.io/webdriver-bidi/#webdriver-configuration-global — each connection owns its session, so a global value is cleared by the session that stored it
@@ -346,11 +357,11 @@ pub(crate) async fn set_user_agent_override(state: &Arc<BidiState>, params: &Val
                 .set_global_identity_override(identity.map_or(Override::Clear, Override::Set))
                 .map_err(|error| BidiError::unknown_error(error.to_string()))?;
             record_global_user_agent(state).await;
-            let mut results = Vec::new();
-            for tab in all_tabs(state) {
-                results.push(tab.sync_identity().await);
-            }
-            return first_failure(results);
+            return apply_tabs(
+                all_tabs(state),
+                |tab| async move { tab.sync_identity().await },
+            )
+            .await;
         }
     }
     Ok(json!({}))
@@ -442,19 +453,11 @@ pub(crate) async fn set_timezone_override(state: &Arc<BidiState>, params: &Value
             tabs
         }
     };
-    let mut failure = None;
-    for tab in tabs {
-        if let Err(error) = tab
-            .set_time_zone(time_zone.clone().map_or(Override::Clear, Override::Set))
-            .await
-        {
-            failure.get_or_insert(error);
-        }
-    }
-    match failure {
-        Some(error) => Err(BidiError::unknown_error(error.to_string())),
-        None => Ok(json!({})),
-    }
+    apply_tabs(tabs, |tab| {
+        let value = time_zone.clone().map_or(Override::Clear, Override::Set);
+        async move { tab.set_time_zone(value).await }
+    })
+    .await
 }
 
 // https://w3c.github.io/webdriver-bidi/#command-emulation-setLocaleOverride

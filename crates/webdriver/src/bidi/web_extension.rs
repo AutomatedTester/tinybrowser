@@ -65,6 +65,12 @@ fn parse_params<T: DeserializeOwned>(params: &Value) -> Result<T, BidiError> {
         .map_err(|error| BidiError::invalid_argument(format!("params: {error}")))
 }
 
+fn decode_archive(value: &str) -> Result<browser::ExtensionInstallSource, base64::DecodeError> {
+    BASE64_STANDARD
+        .decode(value)
+        .map(|bytes| browser::ExtensionInstallSource::Archive { bytes })
+}
+
 // https://w3c.github.io/webdriver-bidi/#command-webExtension-install — "declared" grants the whole manifest; an object grants exactly the named permissions
 fn parse_grant(value: &Value) -> Result<VendorGrant, BidiError> {
     if let Some(name) = value.as_str() {
@@ -139,13 +145,9 @@ pub(crate) async fn install(state: &Arc<BidiState>, params: &Value) -> BidiResul
             )
             .await?
         }
-        "base64" => {
-            let value = require_str(data, "value")?;
-            let bytes = BASE64_STANDARD.decode(value).map_err(|error| {
-                BidiError::invalid_web_extension(format!("value is not base64: {error}"))
-            })?;
-            browser::ExtensionInstallSource::Archive { bytes }
-        }
+        "base64" => decode_archive(require_str(data, "value")?).map_err(|error| {
+            BidiError::invalid_web_extension(format!("value is not base64: {error}"))
+        })?,
         other => {
             return Err(BidiError::invalid_argument(format!(
                 "extensionData type {other:?} is not valid"
@@ -190,12 +192,9 @@ pub(crate) async fn vendor_install(state: &Arc<BidiState>, params: &Value) -> Bi
         ExtensionData::ArchivePath { path } => {
             read(&state.extension_sources, ExtensionSource::Archive(&path)).await?
         }
-        ExtensionData::Base64 { value } => {
-            let bytes = BASE64_STANDARD.decode(value).map_err(|error| {
-                BidiError::invalid_argument(format!("extensionData.value is not base64: {error}"))
-            })?;
-            browser::ExtensionInstallSource::Archive { bytes }
-        }
+        ExtensionData::Base64 { value } => decode_archive(&value).map_err(|error| {
+            BidiError::invalid_argument(format!("extensionData.value is not base64: {error}"))
+        })?,
         ExtensionData::WebStore { id } => {
             read(&state.extension_sources, ExtensionSource::WebStore(&id)).await?
         }

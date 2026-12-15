@@ -28,167 +28,88 @@ pub(crate) fn install_messaging(ctx: &Ctx<'_>) -> Result<()> {
         crate::js::js_number(u64::try_from(MAX_FRAMES).unwrap_or(u64::MAX)),
     )?;
 
-    globals.set(
-        "__tbPostWindowMessage",
-        crate::js::host_fn::function(globals.ctx(), 4, wrap_post_window_message)?,
-    )?;
-    globals.set(
-        "__tbValidateTargetOrigin",
-        crate::js::host_fn::function(globals.ctx(), 1, wrap_validate_target_origin)?,
-    )?;
-    globals.set(
-        "__tbPortNew",
-        crate::js::host_fn::function(globals.ctx(), 0, wrap_port_new)?,
-    )?;
-    globals.set(
-        "__tbPortPost",
-        crate::js::host_fn::function(globals.ctx(), 3, wrap_port_post)?,
-    )?;
-    globals.set(
-        "__tbPortStart",
-        crate::js::host_fn::function(globals.ctx(), 1, wrap_port_start)?,
-    )?;
-    globals.set(
-        "__tbPortClose",
-        crate::js::host_fn::function(globals.ctx(), 1, wrap_port_close)?,
-    )?;
-    globals.set(
-        "__tbPortDetach",
-        crate::js::host_fn::function(globals.ctx(), 1, wrap_port_detach)?,
-    )?;
-    globals.set(
-        "__tbPortAdopt",
-        crate::js::host_fn::function(globals.ctx(), 1, wrap_port_adopt)?,
-    )?;
-    globals.set(
-        "__tbPortPeer",
-        crate::js::host_fn::function(globals.ctx(), 1, wrap_port_peer)?,
-    )?;
+    crate::js::host_fn::register_host_fns!(
+        globals,
+        globals.ctx(),
+        [
+            ("__tbPostWindowMessage", 4, wrap_post_window_message),
+            ("__tbValidateTargetOrigin", 1, wrap_validate_target_origin),
+            ("__tbPortNew", 0, wrap_port_new),
+            ("__tbPortPost", 3, wrap_port_post),
+            ("__tbPortStart", 1, wrap_port_start),
+            ("__tbPortClose", 1, wrap_port_close),
+            ("__tbPortDetach", 1, wrap_port_detach),
+            ("__tbPortAdopt", 1, wrap_port_adopt),
+            ("__tbPortPeer", 1, wrap_port_peer),
+        ],
+    );
     install_frame_functions(&globals)?;
-    globals.set(
-        "__tbRegisterSharedBuffer",
-        crate::js::host_fn::function(globals.ctx(), 1, wrap_register_shared_buffer)?,
-    )?;
-    globals.set(
-        "__tbCreateSharedBuffer",
-        crate::js::host_fn::function(globals.ctx(), 4, wrap_create_shared_buffer)?,
-    )?;
-    globals.set(
-        "__tbBeginSharedSerialization",
-        crate::js::host_fn::function(globals.ctx(), 0, wrap_begin_shared_serialization)?,
-    )?;
-    globals.set(
-        "__tbFinishSharedSerialization",
-        crate::js::host_fn::function(globals.ctx(), 0, wrap_finish_shared_serialization)?,
-    )?;
-    globals.set(
-        "__tbAbortSharedSerialization",
-        crate::js::host_fn::function(globals.ctx(), 0, wrap_abort_shared_serialization)?,
-    )?;
-    globals.set(
-        "__tbClearSharedBuffers",
-        crate::js::host_fn::function(globals.ctx(), 0, wrap_clear_shared_buffers)?,
-    )?;
+    crate::js::host_fn::register_host_fns!(
+        globals,
+        globals.ctx(),
+        [
+            ("__tbRegisterSharedBuffer", 1, wrap_register_shared_buffer),
+            ("__tbCreateSharedBuffer", 4, wrap_create_shared_buffer),
+            (
+                "__tbBeginSharedSerialization",
+                0,
+                wrap_begin_shared_serialization
+            ),
+            (
+                "__tbFinishSharedSerialization",
+                0,
+                wrap_finish_shared_serialization
+            ),
+            (
+                "__tbAbortSharedSerialization",
+                0,
+                wrap_abort_shared_serialization
+            ),
+            ("__tbClearSharedBuffers", 0, wrap_clear_shared_buffers),
+        ],
+    );
     Ok(())
 }
 
 fn install_frame_functions(globals: &Object<'_>) -> Result<()> {
-    globals.set(
-        "__tbFrameParent",
-        crate::js::host_fn::function(globals.ctx(), 1, wrap_frame_parent)?,
-    )?;
-    globals.set(
-        "__tbFrameTop",
-        crate::js::host_fn::function(globals.ctx(), 1, wrap_frame_top)?,
-    )?;
-    globals.set(
-        "__tbFrameChildCount",
-        crate::js::host_fn::function(globals.ctx(), 1, wrap_frame_child_count)?,
-    )?;
-    globals.set(
-        "__tbFrameChild",
-        crate::js::host_fn::function(globals.ctx(), 2, wrap_frame_child)?,
-    )?;
-    globals.set(
-        "__tbFrameGlobal",
-        crate::js::host_fn::function(globals.ctx(), 1, wrap_frame_global)?,
-    )?;
-    globals.set(
-        "__tbFrameDocument",
-        crate::js::host_fn::function(globals.ctx(), 1, wrap_frame_document)?,
-    )?;
-    globals.set(
-        "__tbFrameRegistered",
-        crate::js::host_fn::function(globals.ctx(), 1, wrap_frame_registered)?,
-    )?;
-    globals.set(
-        "__tbFrameName",
-        crate::js::host_fn::function(globals.ctx(), 1, wrap_frame_name)?,
-    )?;
-    globals.set(
-        "__tbFrameSameOrigin",
-        crate::js::host_fn::function(globals.ctx(), 1, wrap_frame_same_origin)?,
-    )?;
-    globals.set(
-        "__tbFrameLocation",
-        crate::js::host_fn::function(globals.ctx(), 1, wrap_frame_location)?,
-    )?;
-    globals.set(
-        "__tbFrameSetLocation",
-        crate::js::host_fn::function(globals.ctx(), 2, wrap_frame_set_location)?,
-    )?;
-    globals.set(
-        "__tbSetFrameName",
-        crate::js::host_fn::function(globals.ctx(), 2, wrap_set_frame_name)?,
-    )?;
-    globals.set(
-        "__tbBroadcastChannelId",
-        crate::js::host_fn::function(globals.ctx(), 0, wrap_broadcast_channel_id)?,
-    )?;
-    globals.set(
-        "__tbBroadcastPost",
-        crate::js::host_fn::function(globals.ctx(), 3, wrap_broadcast_post)?,
-    )?;
-    globals.set(
-        "__tbIsOutOfBoundsView",
-        crate::js::host_fn::function(globals.ctx(), 1, wrap_is_out_of_bounds_view)?,
-    )?;
-    globals.set(
-        "__tbCloseFrame",
-        crate::js::host_fn::function(globals.ctx(), 1, wrap_close_frame)?,
-    )?;
-    globals.set(
-        "__tbFrameAwaitingReplay",
-        crate::js::host_fn::function(globals.ctx(), 1, wrap_frame_awaiting_replay)?,
-    )?;
-    globals.set(
-        "__tbFrameAddEventListener",
-        crate::js::host_fn::function(globals.ctx(), 3, wrap_frame_add_event_listener)?,
-    )?;
-    globals.set(
-        "__tbFrameRemoveEventListener",
-        crate::js::host_fn::function(globals.ctx(), 3, wrap_frame_remove_event_listener)?,
-    )?;
-    globals.set(
-        "__tbFrameDispatchEvent",
-        crate::js::host_fn::function(globals.ctx(), 2, wrap_frame_dispatch_event)?,
-    )?;
-    globals.set(
-        "__tbFrameElement",
-        crate::js::host_fn::function(globals.ctx(), 0, wrap_frame_element)?,
-    )?;
-    globals.set(
-        "__tbFrameViewportSize",
-        crate::js::host_fn::function(globals.ctx(), 1, wrap_frame_viewport_size)?,
-    )?;
-    globals.set(
-        "__tbFrameViewportScroll",
-        crate::js::host_fn::function(globals.ctx(), 1, wrap_frame_viewport_scroll)?,
-    )?;
-    globals.set(
-        "__tbFrameScrollViewport",
-        crate::js::host_fn::function(globals.ctx(), 4, wrap_frame_scroll_viewport)?,
-    )?;
+    crate::js::host_fn::register_host_fns!(
+        globals,
+        globals.ctx(),
+        [
+            ("__tbFrameParent", 1, wrap_frame_parent),
+            ("__tbFrameTop", 1, wrap_frame_top),
+            ("__tbFrameChildCount", 1, wrap_frame_child_count),
+            ("__tbFrameChild", 2, wrap_frame_child),
+            ("__tbFrameGlobal", 1, wrap_frame_global),
+            ("__tbFrameDocument", 1, wrap_frame_document),
+            ("__tbFrameRegistered", 1, wrap_frame_registered),
+            ("__tbFrameName", 1, wrap_frame_name),
+            ("__tbFrameSameOrigin", 1, wrap_frame_same_origin),
+            ("__tbFrameLocation", 1, wrap_frame_location),
+            ("__tbFrameSetLocation", 2, wrap_frame_set_location),
+            ("__tbSetFrameName", 2, wrap_set_frame_name),
+            ("__tbBroadcastChannelId", 0, wrap_broadcast_channel_id),
+            ("__tbBroadcastPost", 3, wrap_broadcast_post),
+            ("__tbIsOutOfBoundsView", 1, wrap_is_out_of_bounds_view),
+            ("__tbCloseFrame", 1, wrap_close_frame),
+            ("__tbFrameAwaitingReplay", 1, wrap_frame_awaiting_replay),
+            (
+                "__tbFrameAddEventListener",
+                3,
+                wrap_frame_add_event_listener
+            ),
+            (
+                "__tbFrameRemoveEventListener",
+                3,
+                wrap_frame_remove_event_listener
+            ),
+            ("__tbFrameDispatchEvent", 2, wrap_frame_dispatch_event),
+            ("__tbFrameElement", 0, wrap_frame_element),
+            ("__tbFrameViewportSize", 1, wrap_frame_viewport_size),
+            ("__tbFrameViewportScroll", 1, wrap_frame_viewport_scroll),
+            ("__tbFrameScrollViewport", 4, wrap_frame_scroll_viewport),
+        ],
+    );
     Ok(())
 }
 

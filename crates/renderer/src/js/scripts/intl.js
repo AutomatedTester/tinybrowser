@@ -173,6 +173,16 @@
     return result;
   }
 
+  function supportedLocalesOfDescriptor() {
+    return {
+      value: function supportedLocalesOf(locales) {
+        return supportedLocales(locales, arguments[1]);
+      },
+      writable: true,
+      configurable: true,
+    };
+  }
+
   function optionsObject(options) {
     if (options === undefined) return objectCreate(null);
     if (options === null) throw new TypeError('options must be an object');
@@ -204,6 +214,93 @@
       throw new RangeError('invalid ' + name);
     }
     return integer;
+  }
+
+  function readDigitOptions(options) {
+    return {
+      minimumIntegerDigits: digitOption(options, 'minimumIntegerDigits', 1, 1, 21),
+      minimumFractionDigits: options.minimumFractionDigits,
+      maximumFractionDigits: options.maximumFractionDigits,
+      minimumSignificantDigits: options.minimumSignificantDigits,
+      maximumSignificantDigits: options.maximumSignificantDigits,
+    };
+  }
+
+  function resolveDigitOptions(raw, defaultMinimum, defaultMaximum) {
+    let minimumFractionDigits = 0;
+    let maximumFractionDigits = 0;
+    let minimumSignificantDigits = 0;
+    let maximumSignificantDigits = 0;
+    if (raw.minimumSignificantDigits !== undefined || raw.maximumSignificantDigits !== undefined) {
+      minimumSignificantDigits = raw.minimumSignificantDigits === undefined
+        ? 1
+        : digitOption(
+          { minimumSignificantDigits: raw.minimumSignificantDigits },
+          'minimumSignificantDigits', 1, 1, 21
+        );
+      maximumSignificantDigits = raw.maximumSignificantDigits === undefined
+        ? 21
+        : digitOption(
+          { maximumSignificantDigits: raw.maximumSignificantDigits },
+          'maximumSignificantDigits', 21, minimumSignificantDigits, 21
+        );
+    } else {
+      const specifiedMinimum = raw.minimumFractionDigits === undefined
+        ? undefined
+        : digitOption(
+          { minimumFractionDigits: raw.minimumFractionDigits },
+          'minimumFractionDigits', defaultMinimum, 0, 100
+        );
+      const specifiedMaximum = raw.maximumFractionDigits === undefined
+        ? undefined
+        : digitOption(
+          { maximumFractionDigits: raw.maximumFractionDigits },
+          'maximumFractionDigits', defaultMaximum, 0, 100
+        );
+      minimumFractionDigits = specifiedMinimum === undefined
+        ? specifiedMaximum === undefined ? defaultMinimum : mathMin(defaultMinimum, specifiedMaximum)
+        : specifiedMinimum;
+      maximumFractionDigits = specifiedMaximum === undefined
+        ? mathMax(defaultMaximum, minimumFractionDigits)
+        : specifiedMaximum;
+      if (minimumFractionDigits > maximumFractionDigits) {
+        throw new RangeError('minimumFractionDigits exceeds maximumFractionDigits');
+      }
+    }
+    return {
+      minimumIntegerDigits: raw.minimumIntegerDigits,
+      minimumFractionDigits, maximumFractionDigits,
+      minimumSignificantDigits, maximumSignificantDigits,
+    };
+  }
+
+  function roundingOptions(options, requireHalfExpand) {
+    const roundingIncrement = digitOption(options, 'roundingIncrement', 1, 1, 5000);
+    if (roundingIncrement !== 1) {
+      throw new RangeError('roundingIncrement is not currently supported');
+    }
+    const roundingMode = stringOption(
+      options, 'roundingMode',
+      ['ceil', 'floor', 'expand', 'trunc', 'halfCeil', 'halfFloor', 'halfExpand',
+       'halfTrunc', 'halfEven'],
+      'halfExpand'
+    );
+    if (requireHalfExpand && roundingMode !== 'halfExpand') {
+      throw new RangeError('roundingMode is not currently supported');
+    }
+    const roundingPriority = stringOption(
+      options, 'roundingPriority', ['auto', 'morePrecision', 'lessPrecision'], 'auto'
+    );
+    if (roundingPriority !== 'auto') {
+      throw new RangeError('roundingPriority is not currently supported');
+    }
+    const trailingZeroDisplay = stringOption(
+      options, 'trailingZeroDisplay', ['auto', 'stripIfInteger'], 'auto'
+    );
+    if (trailingZeroDisplay !== 'auto') {
+      throw new RangeError('trailingZeroDisplay is not currently supported');
+    }
+    return { roundingIncrement, roundingMode, roundingPriority, trailingZeroDisplay };
   }
 
   function primitiveNumberHint(value) {
@@ -355,77 +452,12 @@
       : 0;
     const defaultMaximum = style === 'percent' ? 0 : style === 'currency' ? currencyDigits : 3;
     const defaultMinimum = style === 'currency' ? defaultMaximum : 0;
-    const minimumIntegerDigits = digitOption(options, 'minimumIntegerDigits', 1, 1, 21);
-    const minimumFractionOption = options.minimumFractionDigits;
-    const maximumFractionOption = options.maximumFractionDigits;
-    const minimumSignificantOption = options.minimumSignificantDigits;
-    const maximumSignificantOption = options.maximumSignificantDigits;
-    const roundingIncrement = digitOption(options, 'roundingIncrement', 1, 1, 5000);
-    if (roundingIncrement !== 1) {
-      throw new RangeError('roundingIncrement is not currently supported');
-    }
-    const roundingMode = stringOption(
-      options, 'roundingMode',
-      ['ceil', 'floor', 'expand', 'trunc', 'halfCeil', 'halfFloor', 'halfExpand',
-       'halfTrunc', 'halfEven'],
-      'halfExpand'
-    );
-    if (roundingMode !== 'halfExpand') {
-      throw new RangeError('roundingMode is not currently supported');
-    }
-    const roundingPriority = stringOption(
-      options, 'roundingPriority', ['auto', 'morePrecision', 'lessPrecision'], 'auto'
-    );
-    if (roundingPriority !== 'auto') {
-      throw new RangeError('roundingPriority is not currently supported');
-    }
-    const trailingZeroDisplay = stringOption(
-      options, 'trailingZeroDisplay', ['auto', 'stripIfInteger'], 'auto'
-    );
-    if (trailingZeroDisplay !== 'auto') {
-      throw new RangeError('trailingZeroDisplay is not currently supported');
-    }
-
-    let minimumFractionDigits = 0;
-    let maximumFractionDigits = 0;
-    let minimumSignificantDigits = 0;
-    let maximumSignificantDigits = 0;
-    if (minimumSignificantOption !== undefined || maximumSignificantOption !== undefined) {
-      minimumSignificantDigits = minimumSignificantOption === undefined
-        ? 1
-        : digitOption(
-          { minimumSignificantDigits: minimumSignificantOption },
-          'minimumSignificantDigits', 1, 1, 21
-        );
-      maximumSignificantDigits = maximumSignificantOption === undefined
-        ? 21
-        : digitOption(
-          { maximumSignificantDigits: maximumSignificantOption },
-          'maximumSignificantDigits', 21, minimumSignificantDigits, 21
-        );
-    } else {
-      const specifiedMinimum = minimumFractionOption === undefined
-        ? undefined
-        : digitOption(
-          { minimumFractionDigits: minimumFractionOption },
-          'minimumFractionDigits', defaultMinimum, 0, 100
-        );
-      const specifiedMaximum = maximumFractionOption === undefined
-        ? undefined
-        : digitOption(
-          { maximumFractionDigits: maximumFractionOption },
-          'maximumFractionDigits', defaultMaximum, 0, 100
-        );
-      minimumFractionDigits = specifiedMinimum === undefined
-        ? specifiedMaximum === undefined ? defaultMinimum : mathMin(defaultMinimum, specifiedMaximum)
-        : specifiedMinimum;
-      maximumFractionDigits = specifiedMaximum === undefined
-        ? mathMax(defaultMaximum, minimumFractionDigits)
-        : specifiedMaximum;
-      if (minimumFractionDigits > maximumFractionDigits) {
-        throw new RangeError('minimumFractionDigits exceeds maximumFractionDigits');
-      }
-    }
+    const rawDigits = readDigitOptions(options);
+    roundingOptions(options, true);
+    const {
+      minimumIntegerDigits, minimumFractionDigits, maximumFractionDigits,
+      minimumSignificantDigits, maximumSignificantDigits,
+    } = resolveDigitOptions(rawDigits, defaultMinimum, defaultMaximum);
 
     stringOption(options, 'compactDisplay', ['short', 'long'], 'short');
     const groupingOption = options.useGrouping;
@@ -528,13 +560,7 @@
     writable: true,
     configurable: true,
   });
-  Object.defineProperty(NumberFormat, 'supportedLocalesOf', {
-    value: function supportedLocalesOf(locales) {
-      return supportedLocales(locales, arguments[1]);
-    },
-    writable: true,
-    configurable: true,
-  });
+  Object.defineProperty(NumberFormat, 'supportedLocalesOf', supportedLocalesOfDescriptor());
   Object.defineProperty(NumberFormat.prototype, Symbol.toStringTag, {
     value: 'Intl.NumberFormat',
     configurable: true,
@@ -617,13 +643,7 @@
     writable: true,
     configurable: true,
   });
-  Object.defineProperty(Collator, 'supportedLocalesOf', {
-    value: function supportedLocalesOf(locales) {
-      return supportedLocales(locales, arguments[1]);
-    },
-    writable: true,
-    configurable: true,
-  });
+  Object.defineProperty(Collator, 'supportedLocalesOf', supportedLocalesOfDescriptor());
   Object.defineProperty(Collator.prototype, Symbol.toStringTag, {
     value: 'Intl.Collator',
     configurable: true,
@@ -940,13 +960,7 @@
     writable: true,
     configurable: true,
   });
-  Object.defineProperty(DateTimeFormat, 'supportedLocalesOf', {
-    value: function supportedLocalesOf(locales) {
-      return supportedLocales(locales, arguments[1]);
-    },
-    writable: true,
-    configurable: true,
-  });
+  Object.defineProperty(DateTimeFormat, 'supportedLocalesOf', supportedLocalesOfDescriptor());
   Object.defineProperty(DateTimeFormat.prototype, Symbol.toStringTag, {
     value: 'Intl.DateTimeFormat',
     configurable: true,
@@ -954,58 +968,6 @@
   Object.defineProperty(DateTimeFormat, 'prototype', { writable: false });
 
   // https://tc39.es/ecma402/#sec-intl.pluralrules
-  function pluralDigitOptions(options) {
-    const minimumIntegerDigits = digitOption(options, 'minimumIntegerDigits', 1, 1, 21);
-    const minimumFractionOption = options.minimumFractionDigits;
-    const maximumFractionOption = options.maximumFractionDigits;
-    const minimumSignificantOption = options.minimumSignificantDigits;
-    const maximumSignificantOption = options.maximumSignificantDigits;
-    let minimumFractionDigits = 0;
-    let maximumFractionDigits = 0;
-    let minimumSignificantDigits = 0;
-    let maximumSignificantDigits = 0;
-    if (minimumSignificantOption !== undefined || maximumSignificantOption !== undefined) {
-      minimumSignificantDigits = minimumSignificantOption === undefined
-        ? 1
-        : digitOption(
-          { minimumSignificantDigits: minimumSignificantOption },
-          'minimumSignificantDigits', 1, 1, 21
-        );
-      maximumSignificantDigits = maximumSignificantOption === undefined
-        ? 21
-        : digitOption(
-          { maximumSignificantDigits: maximumSignificantOption },
-          'maximumSignificantDigits', 21, minimumSignificantDigits, 21
-        );
-    } else {
-      const specifiedMinimum = minimumFractionOption === undefined
-        ? undefined
-        : digitOption(
-          { minimumFractionDigits: minimumFractionOption },
-          'minimumFractionDigits', 0, 0, 100
-        );
-      const specifiedMaximum = maximumFractionOption === undefined
-        ? undefined
-        : digitOption(
-          { maximumFractionDigits: maximumFractionOption },
-          'maximumFractionDigits', 3, 0, 100
-        );
-      minimumFractionDigits = specifiedMinimum === undefined
-        ? specifiedMaximum === undefined ? 0 : mathMin(0, specifiedMaximum)
-        : specifiedMinimum;
-      maximumFractionDigits = specifiedMaximum === undefined
-        ? mathMax(3, minimumFractionDigits)
-        : specifiedMaximum;
-      if (minimumFractionDigits > maximumFractionDigits) {
-        throw new RangeError('minimumFractionDigits exceeds maximumFractionDigits');
-      }
-    }
-    return {
-      minimumIntegerDigits, minimumFractionDigits, maximumFractionDigits,
-      minimumSignificantDigits, maximumSignificantDigits,
-    };
-  }
-
   function PluralRules(locales, options) {
     if (!new.target) throw new TypeError("Constructor Intl.PluralRules requires 'new'");
     const locale = resolveLocale(locales);
@@ -1016,32 +978,14 @@
       options, 'notation', ['standard', 'scientific', 'engineering', 'compact'], 'standard'
     );
     if (notation !== 'standard') throw new RangeError('notation is not currently supported');
-    const digits = pluralDigitOptions(options);
-    const roundingIncrement = digitOption(options, 'roundingIncrement', 1, 1, 5000);
-    if (roundingIncrement !== 1) {
-      throw new RangeError('roundingIncrement is not currently supported');
-    }
-    const roundingMode = stringOption(
-      options, 'roundingMode',
-      ['ceil', 'floor', 'expand', 'trunc', 'halfCeil', 'halfFloor', 'halfExpand',
-       'halfTrunc', 'halfEven'],
-      'halfExpand'
-    );
-    const roundingPriority = stringOption(
-      options, 'roundingPriority', ['auto', 'morePrecision', 'lessPrecision'], 'auto'
-    );
-    if (roundingPriority !== 'auto') {
-      throw new RangeError('roundingPriority is not currently supported');
-    }
-    const trailingZeroDisplay = stringOption(
-      options, 'trailingZeroDisplay', ['auto', 'stripIfInteger'], 'auto'
-    );
-    if (trailingZeroDisplay !== 'auto') {
-      throw new RangeError('trailingZeroDisplay is not currently supported');
-    }
+    const digits = resolveDigitOptions(readDigitOptions(options), 0, 3);
+    const rounding = roundingOptions(options, false);
     pluralSlotsSet(this, {
-      locale, type, notation, digits, roundingIncrement, roundingMode,
-      roundingPriority, trailingZeroDisplay,
+      locale, type, notation, digits,
+      roundingIncrement: rounding.roundingIncrement,
+      roundingMode: rounding.roundingMode,
+      roundingPriority: rounding.roundingPriority,
+      trailingZeroDisplay: rounding.trailingZeroDisplay,
     });
   }
   Object.defineProperty(PluralRules, 'length', { value: 0 });
@@ -1124,13 +1068,7 @@
     writable: true,
     configurable: true,
   });
-  Object.defineProperty(PluralRules, 'supportedLocalesOf', {
-    value: function supportedLocalesOf(locales) {
-      return supportedLocales(locales, arguments[1]);
-    },
-    writable: true,
-    configurable: true,
-  });
+  Object.defineProperty(PluralRules, 'supportedLocalesOf', supportedLocalesOfDescriptor());
   Object.defineProperty(PluralRules.prototype, Symbol.toStringTag, {
     value: 'Intl.PluralRules',
     configurable: true,
@@ -1240,13 +1178,7 @@
     writable: true,
     configurable: true,
   });
-  Object.defineProperty(RelativeTimeFormat, 'supportedLocalesOf', {
-    value: function supportedLocalesOf(locales) {
-      return supportedLocales(locales, arguments[1]);
-    },
-    writable: true,
-    configurable: true,
-  });
+  Object.defineProperty(RelativeTimeFormat, 'supportedLocalesOf', supportedLocalesOfDescriptor());
   Object.defineProperty(RelativeTimeFormat.prototype, Symbol.toStringTag, {
     value: 'Intl.RelativeTimeFormat',
     configurable: true,
@@ -1341,13 +1273,7 @@
     writable: true,
     configurable: true,
   });
-  Object.defineProperty(ListFormat, 'supportedLocalesOf', {
-    value: function supportedLocalesOf(locales) {
-      return supportedLocales(locales, arguments[1]);
-    },
-    writable: true,
-    configurable: true,
-  });
+  Object.defineProperty(ListFormat, 'supportedLocalesOf', supportedLocalesOfDescriptor());
   Object.defineProperty(ListFormat.prototype, Symbol.toStringTag, {
     value: 'Intl.ListFormat',
     configurable: true,
@@ -1440,13 +1366,7 @@
   Object.defineProperty(Segmenter, 'length', { value: 0 });
   Object.defineProperty(Segmenter, 'prototype', { writable: false });
 
-  Object.defineProperty(Segmenter, 'supportedLocalesOf', {
-    value: function supportedLocalesOf(locales) {
-      return supportedLocales(locales, arguments[1]);
-    },
-    writable: true,
-    configurable: true,
-  });
+  Object.defineProperty(Segmenter, 'supportedLocalesOf', supportedLocalesOfDescriptor());
 
   Object.defineProperties(Segmenter.prototype, {
     segment: {

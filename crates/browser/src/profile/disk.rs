@@ -552,6 +552,11 @@ fn encode_extension_meta(extension: &PersistentExtension) -> String {
     out
 }
 
+fn dnr_bytes(extension: &PersistentExtension) -> Vec<u8> {
+    serde_json::to_vec(&extension.dnr.persisted())
+        .expect("the declarative net request state serializes")
+}
+
 fn write_extension(
     root: &std::path::Path,
     extension: &PersistentExtension,
@@ -573,8 +578,7 @@ fn write_extension(
         }
         write_package_file(&target, bytes)?;
     }
-    let dnr = serde_json::to_vec(&extension.dnr.persisted())
-        .expect("the declarative net request state serializes");
+    let dnr = dnr_bytes(extension);
     write_private(&temporary.join("dnr"), &dnr)?;
     write_private(
         &temporary.join("meta"),
@@ -619,9 +623,13 @@ fn write_extension_state(
     }
     let meta = encode_extension_meta(extension);
     private_fs::write_atomically(&directory, "meta", seq, &meta)?;
-    let dnr = serde_json::to_string(&extension.dnr.persisted())
-        .expect("the declarative net request state serializes");
-    private_fs::write_atomically(&directory, "dnr", seq, &dnr)
+    let dnr = dnr_bytes(extension);
+    private_fs::write_atomically(
+        &directory,
+        "dnr",
+        seq,
+        std::str::from_utf8(&dnr).expect("the declarative net request state is UTF-8"),
+    )
 }
 
 fn read_extension_files(root: &std::path::Path) -> io::Result<::extensions::FileMap> {

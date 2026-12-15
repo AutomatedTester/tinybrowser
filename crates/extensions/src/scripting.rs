@@ -1,8 +1,6 @@
-use std::collections::BTreeMap;
-
 use serde::{Deserialize, Serialize};
 
-use crate::api::StructuredValue;
+use crate::api::{StructuredObject, StructuredValue};
 use crate::manifest::{RunAt, World};
 
 // https://developer.chrome.com/docs/extensions/reference/api/scripting
@@ -57,19 +55,11 @@ pub struct CssInjection {
 }
 
 // https://developer.chrome.com/docs/extensions/reference/api/scripting#type-StyleOrigin
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum StyleOrigin {
-    Author,
-    User,
-}
-
-impl StyleOrigin {
-    #[must_use]
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Author => "AUTHOR",
-            Self::User => "USER",
-        }
+wire_enum! {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum StyleOrigin preserve_serde_names {
+        Author => "AUTHOR",
+        User => "USER",
     }
 }
 
@@ -90,64 +80,69 @@ pub struct RegisteredContentScript {
     pub persist_across_sessions: Option<bool>,
 }
 
+struct RegisteredScriptFields<'a> {
+    id: &'a str,
+    matches: Option<&'a [String]>,
+    exclude_matches: Option<&'a [String]>,
+    include_globs: Option<&'a [String]>,
+    exclude_globs: Option<&'a [String]>,
+    css: Option<&'a [String]>,
+    all_frames: Option<bool>,
+    run_at: Option<RunAt>,
+}
+
+impl RegisteredScriptFields<'_> {
+    fn insert_into(&self, object: &mut StructuredObject) {
+        object.set("id", self.id);
+        object.set("matches", self.matches.unwrap_or_default().to_vec());
+        for (key, values) in [
+            ("excludeMatches", self.exclude_matches),
+            ("includeGlobs", self.include_globs),
+            ("excludeGlobs", self.exclude_globs),
+            ("css", self.css),
+        ] {
+            if let Some(values) = values.filter(|values| !values.is_empty()) {
+                object.set(key, values.to_vec());
+            }
+        }
+        object.set("allFrames", self.all_frames.unwrap_or(false));
+        object.set(
+            "runAt",
+            run_at_name(self.run_at.unwrap_or(RunAt::DocumentIdle)),
+        );
+    }
+}
+
 impl RegisteredContentScript {
     // https://developer.chrome.com/docs/extensions/reference/api/scripting#method-getRegisteredContentScripts
     #[must_use]
     pub fn to_structured(&self) -> StructuredValue {
-        let mut object = BTreeMap::new();
-        object.insert("id".to_owned(), self.id.as_str().into());
-        let matches = self.matches.clone().unwrap_or_default();
-        object.insert("matches".to_owned(), StructuredValue::from(matches));
-        let exclude_matches = self.exclude_matches.clone().unwrap_or_default();
-        if !exclude_matches.is_empty() {
-            object.insert(
-                "excludeMatches".to_owned(),
-                StructuredValue::from(exclude_matches),
-            );
+        let mut object = StructuredObject::new();
+        RegisteredScriptFields {
+            id: self.id.as_str(),
+            matches: self.matches.as_deref(),
+            exclude_matches: self.exclude_matches.as_deref(),
+            include_globs: self.include_globs.as_deref(),
+            exclude_globs: self.exclude_globs.as_deref(),
+            css: self.css.as_deref(),
+            all_frames: self.all_frames,
+            run_at: self.run_at,
         }
-        let include_globs = self.include_globs.clone().unwrap_or_default();
-        if !include_globs.is_empty() {
-            object.insert(
-                "includeGlobs".to_owned(),
-                StructuredValue::from(include_globs),
-            );
-        }
-        let exclude_globs = self.exclude_globs.clone().unwrap_or_default();
-        if !exclude_globs.is_empty() {
-            object.insert(
-                "excludeGlobs".to_owned(),
-                StructuredValue::from(exclude_globs),
-            );
-        }
+        .insert_into(&mut object);
         let js = self.js.clone().unwrap_or_default();
         if !js.is_empty() {
-            object.insert("js".to_owned(), StructuredValue::from(js));
+            object.set("js", js);
         }
-        let css = self.css.clone().unwrap_or_default();
-        if !css.is_empty() {
-            object.insert("css".to_owned(), StructuredValue::from(css));
-        }
-        object.insert(
-            "allFrames".to_owned(),
-            self.all_frames.unwrap_or(false).into(),
+        object.set(
+            "matchOriginAsFallback",
+            self.match_origin_as_fallback.unwrap_or(false),
         );
-        object.insert(
-            "matchOriginAsFallback".to_owned(),
-            self.match_origin_as_fallback.unwrap_or(false).into(),
+        object.set("world", world_name(self.world.unwrap_or(World::Isolated)));
+        object.set(
+            "persistAcrossSessions",
+            self.persist_across_sessions.unwrap_or(true),
         );
-        object.insert(
-            "runAt".to_owned(),
-            run_at_name(self.run_at.unwrap_or(RunAt::DocumentIdle)).into(),
-        );
-        object.insert(
-            "world".to_owned(),
-            world_name(self.world.unwrap_or(World::Isolated)).into(),
-        );
-        object.insert(
-            "persistAcrossSessions".to_owned(),
-            self.persist_across_sessions.unwrap_or(true).into(),
-        );
-        StructuredValue::Object(object)
+        object.build()
     }
 }
 
@@ -172,19 +167,11 @@ pub struct UserScriptSource {
 }
 
 // https://developer.chrome.com/docs/extensions/reference/api/userScripts#type-ExecutionWorld
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum UserScriptWorld {
-    Main,
-    UserScript,
-}
-
-impl UserScriptWorld {
-    #[must_use]
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Main => "MAIN",
-            Self::UserScript => "USER_SCRIPT",
-        }
+wire_enum! {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum UserScriptWorld preserve_serde_names {
+        Main => "MAIN",
+        UserScript => "USER_SCRIPT",
     }
 }
 
@@ -209,78 +196,44 @@ impl RegisteredUserScript {
     // https://developer.chrome.com/docs/extensions/reference/api/userScripts#method-getScripts
     #[must_use]
     pub fn to_structured(&self) -> StructuredValue {
-        let mut object = BTreeMap::new();
-        object.insert("id".to_owned(), self.id.as_str().into());
-        let matches = self.matches.clone().unwrap_or_default();
-        object.insert("matches".to_owned(), StructuredValue::from(matches));
-        let exclude_matches = self.exclude_matches.clone().unwrap_or_default();
-        if !exclude_matches.is_empty() {
-            object.insert(
-                "excludeMatches".to_owned(),
-                StructuredValue::from(exclude_matches),
-            );
+        let mut object = StructuredObject::new();
+        RegisteredScriptFields {
+            id: self.id.as_str(),
+            matches: self.matches.as_deref(),
+            exclude_matches: self.exclude_matches.as_deref(),
+            include_globs: self.include_globs.as_deref(),
+            exclude_globs: self.exclude_globs.as_deref(),
+            css: self.css.as_deref(),
+            all_frames: self.all_frames,
+            run_at: self.run_at,
         }
-        let include_globs = self.include_globs.clone().unwrap_or_default();
-        if !include_globs.is_empty() {
-            object.insert(
-                "includeGlobs".to_owned(),
-                StructuredValue::from(include_globs),
-            );
-        }
-        let exclude_globs = self.exclude_globs.clone().unwrap_or_default();
-        if !exclude_globs.is_empty() {
-            object.insert(
-                "excludeGlobs".to_owned(),
-                StructuredValue::from(exclude_globs),
-            );
-        }
+        .insert_into(&mut object);
         let js = self.js.clone().unwrap_or_default();
         if !js.is_empty() {
-            object.insert(
-                "js".to_owned(),
+            object.set(
+                "js",
                 StructuredValue::Array(js.iter().map(UserScriptSource::to_structured).collect()),
             );
         }
-        let css = self.css.clone().unwrap_or_default();
-        if !css.is_empty() {
-            object.insert("css".to_owned(), StructuredValue::from(css));
-        }
-        object.insert(
-            "allFrames".to_owned(),
-            self.all_frames.unwrap_or(false).into(),
+        object.set(
+            "world",
+            self.world.unwrap_or(UserScriptWorld::UserScript).name(),
         );
-        object.insert(
-            "runAt".to_owned(),
-            run_at_name(self.run_at.unwrap_or(RunAt::DocumentIdle)).into(),
-        );
-        object.insert(
-            "world".to_owned(),
-            self.world
-                .unwrap_or(UserScriptWorld::UserScript)
-                .name()
-                .into(),
-        );
-        if let Some(world_id) = &self.world_id {
-            object.insert("worldId".to_owned(), world_id.as_str().into());
-        }
+        object.set_optional("worldId", self.world_id.as_deref());
         if self.match_origin_as_fallback.unwrap_or(false) {
-            object.insert("matchOriginAsFallback".to_owned(), true.into());
+            object.set("matchOriginAsFallback", true);
         }
-        StructuredValue::Object(object)
+        object.build()
     }
 }
 
 impl UserScriptSource {
     #[must_use]
     pub fn to_structured(&self) -> StructuredValue {
-        let mut object = BTreeMap::new();
-        if let Some(code) = &self.code {
-            object.insert("code".to_owned(), code.as_str().into());
-        }
-        if let Some(file) = &self.file {
-            object.insert("file".to_owned(), file.as_str().into());
-        }
-        StructuredValue::Object(object)
+        let mut object = StructuredObject::new();
+        object.set_optional("code", self.code.as_deref());
+        object.set_optional("file", self.file.as_deref());
+        object.build()
     }
 }
 
@@ -304,15 +257,11 @@ pub struct WorldProperties {
 impl WorldProperties {
     #[must_use]
     pub fn to_structured(&self) -> StructuredValue {
-        let mut object = BTreeMap::new();
-        if let Some(csp) = &self.csp {
-            object.insert("csp".to_owned(), csp.as_str().into());
-        }
-        object.insert("messaging".to_owned(), self.messaging.into());
-        if let Some(world_id) = &self.world_id {
-            object.insert("worldId".to_owned(), world_id.as_str().into());
-        }
-        StructuredValue::Object(object)
+        let mut object = StructuredObject::new();
+        object.set_optional("csp", self.csp.as_deref());
+        object.set("messaging", self.messaging);
+        object.set_optional("worldId", self.world_id.as_deref());
+        object.build()
     }
 }
 
@@ -328,19 +277,15 @@ pub struct InjectionResult {
 impl InjectionResult {
     #[must_use]
     pub fn to_structured(&self) -> StructuredValue {
-        let mut object = BTreeMap::new();
-        object.insert("documentId".to_owned(), self.document_id.as_str().into());
-        object.insert("frameId".to_owned(), self.frame_id.into());
+        let mut object = StructuredObject::new();
+        object.set("documentId", self.document_id.as_str());
+        object.set("frameId", self.frame_id);
         match (&self.result, &self.error) {
-            (_, Some(error)) => {
-                object.insert("error".to_owned(), error.as_str().into());
-            }
-            (Some(result), None) => {
-                object.insert("result".to_owned(), result.clone());
-            }
+            (_, Some(error)) => object.set("error", error.as_str()),
+            (Some(result), None) => object.set("result", result.clone()),
             (None, None) => {}
         }
-        StructuredValue::Object(object)
+        object.build()
     }
 }
 

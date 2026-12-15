@@ -108,8 +108,6 @@
     "__tbSetConstructor": "readonly",
     "__tbSetHas": "readonly",
     "__tbSetPrototypeOf": "readonly",
-    "__tbStreamBrand": "readonly",
-    "__tbStreamData": "readonly",
     "__tbStreamDisturbed": "readonly",
     "__tbStreamFromPort": "readonly",
     "__tbStringCtor": "readonly",
@@ -124,7 +122,6 @@
     "__tbToDOMString": "readonly",
     "__tbToLatin1": "readonly",
     "__tbUint8Array": "readonly",
-    "__tbUtf8Decode": "readonly",
     "__tbUtf8Encode": "readonly"
   },
   "rules": {

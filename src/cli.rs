@@ -1631,28 +1631,48 @@ fn service_worker_idle_timeout_from_env() -> Result<ServiceWorkerIdleTimeout, Cl
     )
 }
 
+fn parse_positive_value<T>(
+    value: &OsStr,
+    parse: impl FnOnce(u64) -> Option<T>,
+    error: impl FnOnce(String) -> CliError,
+) -> Result<T, CliError> {
+    let text = value.to_string_lossy();
+    text.parse::<u64>()
+        .ok()
+        .and_then(parse)
+        .ok_or_else(|| error(text.into_owned()))
+}
+
+fn parse_positive_option<T>(
+    value: Option<&OsStr>,
+    default: T,
+    parse: impl FnOnce(u64) -> Option<T>,
+    error: impl FnOnce(String) -> CliError,
+) -> Result<T, CliError> {
+    let Some(value) = value else {
+        return Ok(default);
+    };
+    parse_positive_value(value, parse, error)
+}
+
 fn parse_service_worker_idle_timeout(
     value: Option<&OsStr>,
 ) -> Result<ServiceWorkerIdleTimeout, CliError> {
-    let Some(value) = value else {
-        return Ok(ServiceWorkerIdleTimeout::default());
-    };
-    let text = value.to_string_lossy();
-    text.parse::<u64>()
-        .ok()
-        .and_then(|millis| ServiceWorkerIdleTimeout::with_millis(millis).ok())
-        .ok_or_else(|| CliError::InvalidServiceWorkerIdleTimeout(text.into_owned()))
+    parse_positive_option(
+        value,
+        ServiceWorkerIdleTimeout::default(),
+        |millis| ServiceWorkerIdleTimeout::with_millis(millis).ok(),
+        CliError::InvalidServiceWorkerIdleTimeout,
+    )
 }
 
 fn parse_renderer_call_policy(value: Option<&OsStr>) -> Result<RendererCallPolicy, CliError> {
-    let Some(value) = value else {
-        return Ok(RendererCallPolicy::default());
-    };
-    let text = value.to_string_lossy();
-    text.parse::<u64>()
-        .ok()
-        .and_then(|millis| RendererCallPolicy::with_request_timeout_millis(millis).ok())
-        .ok_or_else(|| CliError::InvalidRendererRequestTimeout(text.into_owned()))
+    parse_positive_option(
+        value,
+        RendererCallPolicy::default(),
+        |millis| RendererCallPolicy::with_request_timeout_millis(millis).ok(),
+        CliError::InvalidRendererRequestTimeout,
+    )
 }
 
 fn process_limit_from_env() -> Result<usize, CliError> {
@@ -1663,11 +1683,11 @@ fn process_limit_from_env() -> Result<usize, CliError> {
 }
 
 fn parse_process_limit(value: &OsStr) -> Result<usize, CliError> {
-    let text = value.to_string_lossy();
-    match text.parse::<usize>() {
-        Ok(limit) if limit > 0 => Ok(limit),
-        Ok(_) | Err(_) => Err(CliError::InvalidRendererProcessLimit(text.into_owned())),
-    }
+    parse_positive_value(
+        value,
+        |limit| usize::try_from(limit).ok().filter(|limit| *limit > 0),
+        CliError::InvalidRendererProcessLimit,
+    )
 }
 
 fn default_process_limit() -> usize {
@@ -1988,88 +2008,60 @@ mod tests {
     }
 
     #[test]
-    fn an_unset_renderer_request_timeout_uses_the_default() {
+    fn timeout_and_limit_options_default_when_unset() {
         assert_eq!(
             parse_renderer_call_policy(None).unwrap().request_timeout(),
             DEFAULT_RENDERER_REQUEST_TIMEOUT
         );
+        assert_eq!(
+            parse_service_worker_idle_timeout(None).unwrap(),
+            browser::ServiceWorkerIdleTimeout::default()
+        );
+        assert!((1..=128).contains(&default_process_limit()));
     }
 
     #[test]
-    fn a_positive_renderer_request_timeout_is_milliseconds() {
+    fn positive_timeout_and_limit_values_are_used() {
         assert_eq!(
             parse_renderer_call_policy(Some(OsStr::new("2500")))
                 .unwrap()
                 .request_timeout(),
             Duration::from_millis(2_500)
         );
-    }
-
-    #[test]
-    fn an_invalid_renderer_request_timeout_is_an_error() {
-        for value in ["0", "-1", "abc", ""] {
-            assert!(
-                matches!(
-                    parse_renderer_call_policy(Some(OsStr::new(value))),
-                    Err(CliError::InvalidRendererRequestTimeout(ref text)) if text == value
-                ),
-                "{value:?} must be rejected"
-            );
-        }
-    }
-
-    #[test]
-    fn an_unset_service_worker_idle_timeout_uses_the_default() {
-        assert_eq!(
-            parse_service_worker_idle_timeout(None).unwrap(),
-            browser::ServiceWorkerIdleTimeout::default()
-        );
-    }
-
-    #[test]
-    fn a_positive_service_worker_idle_timeout_is_milliseconds() {
         assert_eq!(
             parse_service_worker_idle_timeout(Some(OsStr::new("2500")))
                 .unwrap()
                 .duration(),
             Duration::from_millis(2_500)
         );
+        assert_eq!(parse_process_limit(OsStr::new("3")).unwrap(), 3);
     }
 
     #[test]
-    fn an_invalid_service_worker_idle_timeout_is_an_error() {
-        for value in ["0", "-1", "abc", ""] {
+    fn invalid_timeout_and_limit_values_are_errors() {
+        for value in ["0", "-1", "many", ""] {
+            assert!(
+                matches!(
+                    parse_renderer_call_policy(Some(OsStr::new(value))),
+                    Err(CliError::InvalidRendererRequestTimeout(ref text)) if text == value
+                ),
+                "{value:?} must be rejected as a renderer timeout"
+            );
             assert!(
                 matches!(
                     parse_service_worker_idle_timeout(Some(OsStr::new(value))),
                     Err(CliError::InvalidServiceWorkerIdleTimeout(ref text)) if text == value
                 ),
-                "{value:?} must be rejected"
+                "{value:?} must be rejected as a service worker timeout"
             );
-        }
-    }
-
-    #[test]
-    fn a_positive_renderer_process_limit_is_used() {
-        assert_eq!(parse_process_limit(OsStr::new("3")).unwrap(), 3);
-    }
-
-    #[test]
-    fn an_invalid_renderer_process_limit_is_an_error() {
-        for value in ["0", "-1", "many", ""] {
             assert!(
                 matches!(
                     parse_process_limit(OsStr::new(value)),
                     Err(CliError::InvalidRendererProcessLimit(ref text)) if text == value
                 ),
-                "{value:?} must be rejected"
+                "{value:?} must be rejected as a process limit"
             );
         }
-    }
-
-    #[test]
-    fn the_default_renderer_process_limit_stays_bounded() {
-        assert!((1..=128).contains(&default_process_limit()));
     }
 
     fn extension_mode(args: &[&str]) -> ExtensionMode {

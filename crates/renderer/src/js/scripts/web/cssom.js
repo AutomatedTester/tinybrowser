@@ -62,8 +62,7 @@
       value: 'ScreenOrientation', writable: false, enumerable: false, configurable: true,
     });
     const orientationState = (receiver) => {
-      const state = orientationBrand.get(receiver);
-      if (state === undefined) throw new TypeError('Illegal invocation');
+      const state = __tbBrand(receiver, orientationBrand);
       return state;
     };
     // https://w3c.github.io/screen-orientation/#dfn-screen-orientation-values-lists — UA-defined default: a landscape-natural desktop screen at angle 0, as Chromium reports.
@@ -1251,12 +1250,11 @@ let __tbCssomRuleAddress;
     }
     return value;
   }
-  function __tbStyleSheetList(document) {
-    __tbCssomDocumentBrand(document);
-    let list = __tbStyleSheetLists.get(document);
+  function __tbStyleSheetListFor(owner) {
+    let list = __tbStyleSheetLists.get(owner);
     if (list !== undefined) return list;
     const target = Object.create(StyleSheetList.prototype, {
-      __tbDocument: { value: document, writable: false, enumerable: false, configurable: false },
+      __tbDocument: { value: owner, writable: false, enumerable: false, configurable: false },
     });
     list = new Proxy(target, {
       get(targetList, property, receiver) {
@@ -1268,8 +1266,12 @@ let __tbCssomRuleAddress;
         return typeof value === 'function' ? __tbApply(__tbBind, value, [targetList]) : value;
       },
     });
-    __tbStyleSheetLists.set(document, list);
+    __tbStyleSheetLists.set(owner, list);
     return list;
+  }
+  function __tbStyleSheetList(document) {
+    __tbCssomDocumentBrand(document);
+    return __tbStyleSheetListFor(document);
   }
   Object.defineProperty(globalThis.Document.prototype, 'styleSheets', {
     get() { return __tbStyleSheetList(this); },
@@ -1350,27 +1352,32 @@ let __tbCssomRuleAddress;
     });
   };
   const __tbAdoptedSheetArrays = new WeakMap();
-  const __tbAdoptedStyleSheets = document => {
-    __tbCssomDocumentBrand(document);
-    let list = __tbAdoptedSheetArrays.get(document);
+  const __tbAdoptedStyleSheetsFor = owner => {
+    let list = __tbAdoptedSheetArrays.get(owner);
     if (list !== undefined) return list;
     list = __tbObservableSheetArray(sheets => host.__tb_set_adopted_sheets(
-      document, sheets.map(sheet => sheet.__tbId),
+      owner, sheets.map(sheet => sheet.__tbId),
     ));
-    __tbAdoptedSheetArrays.set(document, list);
+    __tbAdoptedSheetArrays.set(owner, list);
     return list;
+  };
+  const __tbAdoptedStyleSheets = document => {
+    __tbCssomDocumentBrand(document);
+    return __tbAdoptedStyleSheetsFor(document);
+  };
+  const __tbSetAdoptedStyleSheets = (list, value) => {
+    const sheets = [];
+    if (value !== null && value !== undefined) {
+      for (const sheet of __tbArrayFrom(value)) sheets.push(__tbAdoptedSheet(sheet));
+    }
+    list.length = 0;
+    if (sheets.length !== 0) list.push(...sheets);
   };
   Object.defineProperty(globalThis.Document.prototype, 'adoptedStyleSheets', {
     get() { return __tbAdoptedStyleSheets(this); },
     set(value) {
       // https://drafts.csswg.org/cssom/#dom-document-adoptedstylesheets
-      const list = __tbAdoptedStyleSheets(this);
-      const sheets = [];
-      if (value !== null && value !== undefined) {
-        for (const sheet of __tbArrayFrom(value)) sheets.push(__tbAdoptedSheet(sheet));
-      }
-      list.length = 0;
-      if (sheets.length !== 0) list.push(...sheets);
+      __tbSetAdoptedStyleSheets(__tbAdoptedStyleSheets(this), value);
     },
     enumerable: true,
     configurable: true,
@@ -1380,23 +1387,7 @@ let __tbCssomRuleAddress;
       if (!(shadow instanceof globalThis.ShadowRoot)) {
         throw new TypeError('Illegal invocation');
       }
-      let list = __tbStyleSheetLists.get(shadow);
-      if (list !== undefined) return list;
-      const target = Object.create(StyleSheetList.prototype, {
-        __tbDocument: { value: shadow, writable: false, enumerable: false, configurable: false },
-      });
-      list = new Proxy(target, {
-        get(targetList, property, receiver) {
-          if (__tbCanonicalIndex(property)) {
-            const item = targetList.item(property >>> 0);
-            return item === null ? undefined : item;
-          }
-          const value = __tbApply(__tbReflectGet, Reflect, [targetList, property, receiver]);
-          return typeof value === 'function' ? __tbApply(__tbBind, value, [targetList]) : value;
-        },
-      });
-      __tbStyleSheetLists.set(shadow, list);
-      return list;
+      return __tbStyleSheetListFor(shadow);
     };
     Object.defineProperty(globalThis.ShadowRoot.prototype, 'styleSheets', {
       get() { return __tbShadowStyleSheetList(this); },
@@ -1407,25 +1398,13 @@ let __tbCssomRuleAddress;
       if (!(shadow instanceof globalThis.ShadowRoot)) {
         throw new TypeError('Illegal invocation');
       }
-      let list = __tbAdoptedSheetArrays.get(shadow);
-      if (list !== undefined) return list;
-      list = __tbObservableSheetArray(sheets => host.__tb_set_adopted_sheets(
-        shadow, sheets.map(sheet => sheet.__tbId),
-      ));
-      __tbAdoptedSheetArrays.set(shadow, list);
-      return list;
+      return __tbAdoptedStyleSheetsFor(shadow);
     };
     Object.defineProperty(globalThis.ShadowRoot.prototype, 'adoptedStyleSheets', {
       get() { return __tbShadowAdoptedStyleSheets(this); },
       set(value) {
         // https://drafts.csswg.org/cssom/#dom-documentorshadowroot-adoptedstylesheets
-        const list = __tbShadowAdoptedStyleSheets(this);
-        const sheets = [];
-        if (value !== null && value !== undefined) {
-          for (const sheet of __tbArrayFrom(value)) sheets.push(__tbAdoptedSheet(sheet));
-        }
-        list.length = 0;
-        if (sheets.length !== 0) list.push(...sheets);
+        __tbSetAdoptedStyleSheets(__tbShadowAdoptedStyleSheets(this), value);
       },
       enumerable: true,
       configurable: true,
