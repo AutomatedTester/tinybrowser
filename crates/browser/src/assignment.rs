@@ -193,7 +193,7 @@ impl Assignment {
             id,
             crate::extension::ExtensionListenerKind::ContentScript { tab },
             Box::new(move |event, frame| {
-                process.notify_lossy(HostNotice::ExtensionEvent {
+                process.notify_reliable(HostNotice::ExtensionEvent {
                     extension,
                     target: id,
                     frame,
@@ -458,7 +458,7 @@ impl AssignmentRegistry {
                             id,
                             crate::extension::ExtensionListenerKind::ExtensionContext,
                             Box::new(move |event, frame| {
-                                process.notify_lossy(HostNotice::ExtensionEvent {
+                                process.notify_reliable(HostNotice::ExtensionEvent {
                                     extension,
                                     target: id,
                                     frame,

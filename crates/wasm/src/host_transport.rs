@@ -98,17 +98,21 @@ impl HostTransport {
 
     // https://websockets.spec.whatwg.org/#close-handshake
     pub(crate) fn closed_websocket(&self, id: u64, clean: bool, code: u16, reason: String) -> bool {
-        let Some(state) = lock(&self.sockets).remove(&id) else {
+        let Some(mut state) = lock(&self.sockets).remove(&id) else {
             return false;
         };
-        state
+        let sent = state
             .inbound
             .send(net::WireWebSocketReceived::Close {
                 code,
                 reason,
                 clean,
             })
-            .is_ok()
+            .is_ok();
+        if let Some(waker) = state.open.store_if_empty(Err(FetchError::Cancelled)) {
+            waker.wake();
+        }
+        sent
     }
 
     fn exchange_for(

@@ -327,6 +327,11 @@ impl RendererHandle {
         self.client.try_notify_lossy(notice, Queue::Data).is_ok()
     }
 
+    // https://developer.chrome.com/docs/extensions/reference/api — an event a context waits on must not be dropped when the bounded queue is full, so delivery waits for room instead.
+    pub(crate) fn notify_reliable(&self, notice: HostNotice) -> bool {
+        notify_reliable_client(&self.client, notice)
+    }
+
     // https://websockets.spec.whatwg.org/#feedback-from-the-protocol — an event a page waits on must not be dropped when the bounded queue is full, so the driver waits for room.
     pub(crate) async fn notify(&self, notice: HostNotice) -> bool {
         self.client.notify(notice, Queue::Data).await.is_ok()
@@ -3976,6 +3981,25 @@ struct LinkServiceWorkerPort {
     client: RendererClient,
 }
 
+// https://developer.chrome.com/docs/extensions/reference/api — an event a context waits on must not be dropped when the bounded queue is full, so delivery waits for room instead.
+fn notify_reliable_client(client: &RendererClient, notice: HostNotice) -> bool {
+    match client.try_notify_or_back(notice, Queue::Data) {
+        Ok(None) => true,
+        Ok(Some(notice)) => {
+            if rt::available() {
+                let client = client.clone();
+                rt::spawn(async move {
+                    let _result = client.notify(notice, Queue::Data).await;
+                });
+                true
+            } else {
+                false
+            }
+        }
+        Err(_) => false,
+    }
+}
+
 // https://w3c.github.io/ServiceWorker/#service-worker-registration-lifetime — a closed link is a renderer that can no longer run or reach its workers.
 impl crate::service_worker::ServiceWorkerPort for LinkServiceWorkerPort {
     fn worker_event(
@@ -3984,15 +4008,13 @@ impl crate::service_worker::ServiceWorkerPort for LinkServiceWorkerPort {
         frame: Option<renderer::FrameId>,
         event: service_workers::ServiceWorkerEvent,
     ) -> bool {
-        self.client
-            .try_notify_lossy(
-                HostNotice::ServiceWorker(ServiceWorkerNotice {
-                    target: ServiceWorkerTarget::Worker { assignment, frame },
-                    event,
-                }),
-                Queue::Data,
-            )
-            .is_ok()
+        notify_reliable_client(
+            &self.client,
+            HostNotice::ServiceWorker(ServiceWorkerNotice {
+                target: ServiceWorkerTarget::Worker { assignment, frame },
+                event,
+            }),
+        )
     }
 
     // https://developer.chrome.com/docs/extensions/reference/api — an extension event reaches the worker global exactly as it reaches an extension page.
@@ -4002,30 +4024,26 @@ impl crate::service_worker::ServiceWorkerPort for LinkServiceWorkerPort {
         extension: ::extensions::ExtensionId,
         event: ::extensions::ExtensionApiEvent,
     ) -> bool {
-        self.client
-            .try_notify_lossy(
-                HostNotice::ExtensionEvent {
-                    extension,
-                    target: assignment,
-                    frame: None,
-                    event,
-                },
-                Queue::Data,
-            )
-            .is_ok()
+        notify_reliable_client(
+            &self.client,
+            HostNotice::ExtensionEvent {
+                extension,
+                target: assignment,
+                frame: None,
+                event,
+            },
+        )
     }
 
     // https://w3c.github.io/ServiceWorker/#update-worker-state-algorithm
     fn registration_event(&self, event: service_workers::ServiceWorkerEvent) -> bool {
-        self.client
-            .try_notify_lossy(
-                HostNotice::ServiceWorker(ServiceWorkerNotice {
-                    target: ServiceWorkerTarget::Registration,
-                    event,
-                }),
-                Queue::Data,
-            )
-            .is_ok()
+        notify_reliable_client(
+            &self.client,
+            HostNotice::ServiceWorker(ServiceWorkerNotice {
+                target: ServiceWorkerTarget::Registration,
+                event,
+            }),
+        )
     }
 
     // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — the worker's renderer evaluates a devtools expression in the global it hosts

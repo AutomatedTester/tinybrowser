@@ -6074,6 +6074,8 @@ struct BrowseLines {
     lines: std::sync::mpsc::Receiver<String>,
     stdout_tail: Arc<Mutex<VecDeque<String>>>,
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
+    stdout_reader: Option<std::thread::JoinHandle<()>>,
+    stderr_reader: Option<std::thread::JoinHandle<()>>,
     relay_log: PathBuf,
 }
 
@@ -6129,7 +6131,7 @@ impl BrowseLines {
         let (sender, lines) = std::sync::mpsc::channel();
         let stdout_tail = Arc::new(Mutex::new(VecDeque::new()));
         let reader_tail = Arc::clone(&stdout_tail);
-        std::thread::spawn(move || {
+        let stdout_reader = std::thread::spawn(move || {
             use std::io::BufRead as _;
             for line in std::io::BufReader::new(stdout)
                 .lines()
@@ -6143,7 +6145,7 @@ impl BrowseLines {
         });
         let stderr_tail = Arc::new(Mutex::new(VecDeque::new()));
         let writer_tail = Arc::clone(&stderr_tail);
-        std::thread::spawn(move || {
+        let stderr_reader = std::thread::spawn(move || {
             use std::io::BufRead as _;
             for line in std::io::BufReader::new(stderr)
                 .lines()
@@ -6157,6 +6159,8 @@ impl BrowseLines {
             lines,
             stdout_tail,
             stderr_tail,
+            stdout_reader: Some(stdout_reader),
+            stderr_reader: Some(stderr_reader),
             relay_log: home.join("browse/logs/relay.log"),
         }
     }
@@ -6196,11 +6200,24 @@ impl BrowseLines {
     }
 
     fn fail(&mut self, why: &str, context: &str) -> ! {
-        let status = match self.child.try_wait() {
-            Ok(Some(status)) => format!("{status}"),
-            Ok(None) => "still running".to_owned(),
+        let _killed = self.child.kill();
+        let status = match self.child.wait() {
+            Ok(status) => format!("{status}"),
             Err(error) => format!("<could not read: {error}>"),
         };
+        for reader in [&mut self.stdout_reader, &mut self.stderr_reader] {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while reader.as_ref().is_some_and(|handle| !handle.is_finished())
+                && Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if let Some(handle) = reader.take()
+                && handle.is_finished()
+            {
+                let _joined = handle.join();
+            }
+        }
         let stdout = tail_lines(&self.stdout_tail);
         let stderr = tail_lines(&self.stderr_tail);
         let mut message = format!(
