@@ -1017,6 +1017,17 @@ pub fn diff_history(
             None => newly_measured.push((*entry).clone()),
             Some(seq) if seq.last().is_some_and(|last| last == &entry.status) => {}
             Some(seq)
+                if seq.last().is_some_and(|last| is_timeout_status(last))
+                    && !is_timeout_status(&entry.status)
+                    && entry.status != "CRASH"
+                    && !seq.iter().any(|status| status == "PASS") =>
+            {
+                let last_measured = seq.iter().rev().find(|status| !is_timeout_status(status));
+                if last_measured.is_none_or(|status| status != &entry.status) {
+                    newly_measured.push((*entry).clone());
+                }
+            }
+            Some(seq)
                 if seq
                     .iter()
                     .any(|status| is_flaky_status(status) || status == &entry.status) =>
@@ -2367,5 +2378,64 @@ mod tests {
         assert!(report.regressions.is_empty(), "{report:?}");
         assert!(!report.failed(true, false, false));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn timeout_to_error_without_prior_pass_is_newly_measured_not_a_regression() {
+        let history = vec![
+            history_run(
+                "one",
+                "2026-12-01T00:00:00Z",
+                &["/a.html"],
+                vec![failure("/a.html", "TIMEOUT")],
+            ),
+            history_run(
+                "two",
+                "2026-12-02T00:00:00Z",
+                &["/a.html"],
+                vec![failure("/a.html", "TIMEOUT")],
+            ),
+        ];
+        let diff = diff_history(
+            &history,
+            &[failure("/a.html", "ERROR")],
+            &["/a.html".to_owned()],
+            true,
+        );
+        assert!(diff.regressions.is_empty(), "{diff:?}");
+        assert!(diff.flaky.is_empty(), "{diff:?}");
+        assert_eq!(diff.newly_measured.len(), 1, "{diff:?}");
+
+        let crash_diff = diff_history(
+            &history,
+            &[failure("/a.html", "CRASH")],
+            &["/a.html".to_owned()],
+            true,
+        );
+        assert_eq!(crash_diff.regressions.len(), 1, "{crash_diff:?}");
+
+        let recovered_history = vec![
+            history_run(
+                "one",
+                "2026-12-01T00:00:00Z",
+                &["/a.html"],
+                vec![failure("/a.html", "ERROR")],
+            ),
+            history_run(
+                "two",
+                "2026-12-02T00:00:00Z",
+                &["/a.html"],
+                vec![failure("/a.html", "TIMEOUT")],
+            ),
+        ];
+        let recovered = diff_history(
+            &recovered_history,
+            &[failure("/a.html", "ERROR")],
+            &["/a.html".to_owned()],
+            true,
+        );
+        assert!(recovered.regressions.is_empty(), "{recovered:?}");
+        assert!(recovered.flaky.is_empty(), "{recovered:?}");
+        assert!(recovered.newly_measured.is_empty(), "{recovered:?}");
     }
 }

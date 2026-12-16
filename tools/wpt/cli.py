@@ -3686,7 +3686,13 @@ def _selftest_publish() -> None:
         "time_end": 1_800_000_000,
         "totals": {"tests": 3, "subtests": 10},
         "areas": {},
-        "measured": ["/dom/a.html", "/dom/b.html", "/dom/c.html", "/dom/d.html"],
+        "measured": [
+            "/dom/a.html",
+            "/dom/b.html",
+            "/dom/c.html",
+            "/dom/d.html",
+            "/dom/e.html",
+        ],
         "failures": [
             {"test": "/dom/a.html", "subtest": "", "status": "TIMEOUT"},
             {"test": "/dom/b.html", "subtest": "", "status": "FAIL"},
@@ -3754,12 +3760,14 @@ def _selftest_publish() -> None:
             "/dom/b.html",
             "/dom/c.html",
             "/dom/d.html",
+            "/dom/e.html",
         ]
         updated["failures"] = [
             {"test": "/dom/b.html", "subtest": "", "status": "TIMEOUT"},
             {"test": "/dom/c.html", "subtest": "s", "status": "FAIL"},
             {"test": "/dom/d.html", "subtest": "x", "status": "FAIL"},
             {"test": "/dom/d.html", "subtest": "y", "status": "FAIL"},
+            {"test": "/dom/e.html", "subtest": "", "status": "FAIL"},
         ]
         second.write_text(json.dumps(updated))
         with (
@@ -3770,10 +3778,11 @@ def _selftest_publish() -> None:
         diff = json.loads((data / "regressions.json").read_text())
         assert diff["previous_sha"] == "aaa" and diff["comparable"]
         assert [(e["test"], e["status"]) for e in diff["regressions"]] == [
-            ("/dom/c.html", "FAIL")
+            ("/dom/e.html", "FAIL")
         ]
         assert [e["test"] for e in diff["new_timeouts"]] == ["/dom/b.html"]
         assert [(e["test"], e.get("subtest")) for e in diff["newly_measured"]] == [
+            ("/dom/c.html", "s"),
             ("/dom/d.html", "x"),
             ("/dom/d.html", "y"),
         ]
