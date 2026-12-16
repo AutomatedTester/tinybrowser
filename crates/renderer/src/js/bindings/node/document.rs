@@ -2314,6 +2314,18 @@ fn record_script_fetch_options(ctx: &Ctx<'_>, id: NodeId, name: &str) -> Result<
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#prepare-the-script-element
 pub(crate) fn prepare_classic_script(ctx: &Ctx<'_>, id: NodeId) -> Result<()> {
+    prepare_classic_script_inner(ctx, id, false)
+}
+
+pub(crate) fn prepare_parked_classic_script(ctx: &Ctx<'_>, id: NodeId) -> Result<()> {
+    prepare_classic_script_inner(ctx, id, true)
+}
+
+fn prepare_classic_script_inner(
+    ctx: &Ctx<'_>,
+    id: NodeId,
+    already_started_by_parser: bool,
+) -> Result<()> {
     enum Kind {
         Inline(String, u32),
         External,
@@ -2325,7 +2337,7 @@ pub(crate) fn prepare_classic_script(ctx: &Ctx<'_>, id: NodeId) -> Result<()> {
         let Some(parsed) = world.document(id) else {
             return Ok(());
         };
-        if parsed.document.script_already_started(id.node) {
+        if !already_started_by_parser && parsed.document.script_already_started(id.node) {
             return Ok(());
         }
         if !crate::dom::tree::is_connected(&parsed.document.base, id.node) {

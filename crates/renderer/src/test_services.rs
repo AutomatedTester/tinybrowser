@@ -134,6 +134,7 @@ impl HeldScripts {
                 cookies_stored: false,
                 referrer: None,
                 address_space: net::AddressSpace::Public,
+                upgraded_redirect: None,
             }));
         }
     }

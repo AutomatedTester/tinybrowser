@@ -24,8 +24,7 @@ pub fn watch_redirects(
     let csp = request.csp.clone();
     let redirect = redirect.cloned();
     // https://www.w3.org/TR/mixed-content/#should-block-response — dials carry Destination::Document only for top-level navigations, which the algorithm exempts.
-    let mixed_prohibits = secure_context::is_potentially_trustworthy_origin(initiator)
-        && !matches!(request.destination, Destination::Document { .. });
+    let mixed_prohibits = request_restricts_mixed_content(request, initiator);
     // https://www.w3.org/TR/upgrade-insecure-requests/#upgrade-request — an upgradeable image or a UIR-upgraded request rewrites its insecure redirect hops instead of blocking them.
     let upgrade_redirects = (request.policy.kind() == DialKind::Image
         && !request.image_initiator.is_imageset())
@@ -87,6 +86,7 @@ pub struct DialHead {
     address_space: net::AddressSpace,
     // https://fetch.spec.whatwg.org/#concept-filtered-response-opaque
     null_body: bool,
+    upgraded_redirect: Option<Url>,
 }
 
 impl DialHead {
@@ -107,6 +107,7 @@ impl DialHead {
             cookies_stored: response.cookies_stored(),
             address_space: response.address_space(),
             null_body: false,
+            upgraded_redirect: response.upgraded_redirect().cloned(),
         }
     }
 
@@ -138,6 +139,7 @@ impl DialHead {
             cookies_stored: response.cookies_stored(),
             address_space: response.address_space(),
             null_body: filtered.response_type().is_opaque(),
+            upgraded_redirect: response.upgraded_redirect().cloned(),
         }
     }
 
@@ -207,6 +209,7 @@ impl DialHead {
             cookies_stored: self.cookies_stored,
             referrer: self.referrer,
             address_space: self.address_space,
+            upgraded_redirect: self.upgraded_redirect,
         }
     }
 }
@@ -222,13 +225,29 @@ pub struct Initiator<'a> {
 
 // https://www.w3.org/TR/mixed-content/#upgrade-algorithm — an upgradeable image request rewrites an http URL to https unless its host is an IP address.
 // https://www.w3.org/TR/mixed-content/#should-block-fetch — dials carry Destination::Document only for top-level navigations, which the algorithm exempts; ancestor navigables are not consulted.
+// https://www.w3.org/TR/mixed-content/#categorize-settings-object — only an https initiator restricts mixed content; http://127.0.0.1 and http://localhost are potentially trustworthy for secure contexts, not mixed-content-prohibiting contexts.
+fn initiator_restricts_mixed_content(initiator: &url::Origin) -> bool {
+    matches!(initiator, url::Origin::Tuple(scheme, _, _) if scheme == "https")
+}
+
+fn request_restricts_mixed_content(request: &DialRequest, initiator: &url::Origin) -> bool {
+    if matches!(request.destination, Destination::Document { .. }) {
+        return false;
+    }
+    if matches!(request.destination, Destination::Iframe)
+        && let Some(ancestor) = request.ancestor_restricts_mixed_content
+    {
+        return ancestor;
+    }
+    initiator_restricts_mixed_content(initiator)
+}
+
 fn mixed_content_url(
     request: &DialRequest,
     initiator: &url::Origin,
     mut url: Url,
 ) -> Result<Url, DialFailure> {
-    if !secure_context::is_potentially_trustworthy_origin(initiator)
-        || matches!(request.destination, Destination::Document { .. })
+    if !request_restricts_mixed_content(request, initiator)
         || secure_context::is_potentially_trustworthy(&url)
     {
         return Ok(url);

@@ -331,7 +331,14 @@ fn subresource_request(
             crate::protocol::RequestPolicy::Font,
             Some(crate::csp::Destination::Font),
         ),
-        RequestKind::Other => (crate::protocol::RequestPolicy::Image { crossorigin }, None),
+        RequestKind::Other => (
+            crate::protocol::RequestPolicy::Fetch(net::CorsRequest {
+                mode: net::CorsMode::NoCors,
+                credentials: net::cors::CredentialsMode::Include,
+                redirect: net::cors::RedirectMode::Follow,
+            }),
+            None,
+        ),
     }
 }
 
@@ -749,22 +756,26 @@ impl Drop for Document {
 // https://html.spec.whatwg.org/multipage/semantics.html#has-a-style-sheet-that-is-blocking-scripts — media is evaluated by media type only; feature conditions assume a match.
 pub(super) fn script_blocking_stylesheet_pending(world: &RefCell<World>) -> bool {
     let world = world.borrow();
-    if world
-        .doc()
-        .state
-        .pending_stylesheets
-        .values()
-        .any(|pending| pending.blocks)
-    {
-        return true;
-    }
     let Some(parsed) = world.main_document() else {
         return false;
     };
     let base = &parsed.document.base;
+    let connected = |node: crate::dom::tree::NodeId| {
+        node.document == parsed.id && crate::dom::tree::is_connected(base, node.node)
+    };
+    if world
+        .doc()
+        .state
+        .pending_stylesheets
+        .iter()
+        .any(|(key, pending)| pending.blocks && key.1.is_none_or(connected))
+    {
+        return true;
+    }
     let env_type = stylesheet_env_type(base);
     if base.pending_critical_resource_nodes().any(|node| {
-        crate::dom::tree::is_html_element(base, node, "link")
+        crate::dom::tree::is_connected(base, node)
+            && crate::dom::tree::is_html_element(base, node, "link")
             && crate::dom::tree::attr(base, node, "rel").is_some_and(|rels| {
                 rels.split_ascii_whitespace()
                     .any(|rel| rel.eq_ignore_ascii_case("stylesheet"))
@@ -781,7 +792,7 @@ pub(super) fn script_blocking_stylesheet_pending(world: &RefCell<World>) -> bool
     let owners: HashSet<blitz_traits::node_id::NodeId> = base.stylesheet_owner_nodes().collect();
     let doc = world.doc();
     doc.state.parser_inserted.iter().any(|id| {
-        id.document == parsed.id
+        connected(*id)
             && crate::dom::tree::is_html_element(base, id.node, "link")
             && crate::dom::tree::attr(base, id.node, "rel").is_some_and(|rels| {
                 rels.split_ascii_whitespace()
@@ -2973,7 +2984,9 @@ impl Document {
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
     pub(crate) fn fire_beforeunload(&mut self) -> bool {
+        self.world.borrow().doc_mut().state.unload_counter += 1;
         let canceled = self.fire_js_bool(crate::js::JsRealm::fire_beforeunload);
+        self.world.borrow().doc_mut().state.unload_counter -= 1;
         let world = self.world.borrow();
         canceled
             && world.user_activation_sticky()
@@ -3101,7 +3114,7 @@ impl Document {
             .doc()
             .state
             .pending_parser_script
-            .is_some_and(|(pending, _)| pending == document);
+            .is_some_and(|(pending, _, _)| pending == document);
         if !parked {
             return false;
         }
@@ -4684,7 +4697,8 @@ impl Document {
                     && world
                         .with_document(node, |parsed| {
                             let base = &parsed.document.base;
-                            crate::dom::tree::is_html_element(base, node.node, "link")
+                            crate::dom::tree::is_connected(base, node.node)
+                                && crate::dom::tree::is_html_element(base, node.node, "link")
                                 && crate::dom::tree::attr(base, node.node, "rel").is_some_and(
                                     |rels| {
                                         rels.split_ascii_whitespace()
@@ -4743,6 +4757,9 @@ impl Document {
         timing: DialTiming,
     ) {
         let destination = request.destination;
+        if let (Some(pre_upgrade), Some(destination)) = (&outcome.upgraded_redirect, destination) {
+            self.report_upgraded_redirect_violations(pre_upgrade, &request.key.url, destination);
+        }
         let blocked = redirected
             && destination.is_some_and(|destination| {
                 self.response_url_blocked(&outcome.final_url, &request.key.url, destination, None)
@@ -5301,7 +5318,7 @@ impl Document {
                 .doc()
                 .state
                 .pending_parser_script
-                .is_some_and(|(pending_document, _)| pending_document == document);
+                .is_some_and(|(pending_document, _, _)| pending_document == document);
             if waiting {
                 self.drive_streaming_parser(document);
                 return;
@@ -5831,6 +5848,7 @@ impl Document {
                 LoadCheck::EndOfTask => {
                     self.blitz_shell.take_redraw();
                     self.drain_image_settlements();
+                    self.drain_font_face_settlements();
                 }
             }
             self.drain_blitz_fetches();
@@ -5910,6 +5928,11 @@ impl Document {
     fn drain_blitz_fetches(&mut self) {
         while let Ok((fetch, handler)) = self.blitz_fetch_rx.try_recv() {
             let incoming = fetch.request;
+            let element = self.subresource_element(incoming.node);
+            let (policy, destination) = subresource_request(
+                incoming.kind,
+                crate::protocol::cross_origin(incoming.crossorigin),
+            );
             // https://w3c.github.io/FileAPI/#blob-url-entry — a blob URL names bytes the document already holds, so it never reaches the network.
             if incoming.url.scheme() == "blob"
                 && let Some(bytes) = self.world.borrow().object_url_bytes(incoming.url.as_str())
@@ -5919,18 +5942,20 @@ impl Document {
                     incoming.url.to_string(),
                     blitz_traits::net::Bytes::from(bytes),
                 );
+                if destination == Some(crate::csp::Destination::StyleSheet) {
+                    self.untrack_pending_stylesheet(incoming.url.as_str(), element);
+                    self.tasks.push(
+                        crate::task_queue::TaskSource::Networking,
+                        Task::StylesheetSettled,
+                    );
+                }
                 continue;
             }
             let key = blitz_dom::ImageKey {
                 url: incoming.url.clone(),
                 crossorigin: incoming.crossorigin,
             };
-            let element = self.subresource_element(incoming.node);
             let image_initiator = self.image_initiator(element);
-            let (policy, destination) = subresource_request(
-                incoming.kind,
-                crate::protocol::cross_origin(incoming.crossorigin),
-            );
             if !destination.is_some_and(crate::csp::Destination::is_image)
                 && let Some(cached) = self
                     .subresource_bytes
@@ -5938,6 +5963,13 @@ impl Document {
             {
                 self.blitz_response_pending = true;
                 handler.bytes(incoming.url.to_string(), cached);
+                if destination == Some(crate::csp::Destination::StyleSheet) {
+                    self.untrack_pending_stylesheet(incoming.url.as_str(), element);
+                    self.tasks.push(
+                        crate::task_queue::TaskSource::Networking,
+                        Task::StylesheetSettled,
+                    );
+                }
                 continue;
             }
             let request = BlitzRequest {
@@ -6138,6 +6170,36 @@ impl Document {
         &mut self,
     ) -> Vec<(FrameId, Vec<crate::csp::Violation>)> {
         std::mem::take(&mut self.csp.embedder_reports)
+    }
+
+    // https://www.w3.org/TR/upgrade-insecure-requests/#upgrade-request
+    fn report_upgraded_redirect_violations(
+        &mut self,
+        pre_upgrade_url: &Url,
+        request_url: &Url,
+        destination: crate::csp::Destination,
+    ) {
+        let violations: Vec<_> = {
+            let world = self.world.borrow();
+            let doc = world.doc();
+            doc.policy
+                .csp
+                .check_redirected_request(
+                    &doc.origin,
+                    &doc.document_url,
+                    pre_upgrade_url,
+                    request_url,
+                    destination,
+                )
+                .into_iter()
+                .filter(|v| v.disposition == crate::csp::Disposition::Report)
+                .collect()
+        };
+        if !violations.is_empty()
+            && let Some(target) = self.document_node()
+        {
+            self.fire_csp_violations(target, &violations);
+        }
     }
 
     // https://w3c.github.io/webappsec-csp/#should-block-response

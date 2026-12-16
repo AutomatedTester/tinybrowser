@@ -3128,6 +3128,13 @@ impl Engine {
     }
 
     // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#process-the-iframe-attributes
+    fn ancestor_restricts_mixed_content(&self, child: FrameId) -> bool {
+        let parent = self.runtime.shared.lock().tree.parent(child);
+        self.ancestor_urls(parent)
+            .iter()
+            .any(|ancestor| ancestor.scheme() == "https")
+    }
+
     fn load_frame_url(
         &mut self,
         child: FrameId,
@@ -3168,70 +3175,14 @@ impl Engine {
                 self.load_blob_frame(child, initiator, url, navigation, required_csp);
             }
             "http" | "https" | web_origin::EXTENSION_SCHEME => {
-                // https://github.com/privacycg/CHIPS#computing-the-cookie-partition-key
-                let top_level_navigation = {
-                    let shared = self.runtime.shared.lock();
-                    shared.tree.top_level(child) == child
-                };
-                if top_level_navigation
-                    && self.delegate_cross_site_navigation(child, initiator, url, navigation)
-                {
-                    return false;
-                }
-                // https://html.spec.whatwg.org/multipage/browsers.html#concept-origin
-                let origin = self
-                    .frames
-                    .get(&initiator)
-                    .map_or_else(|| web_origin::from_url(url), Document::dial_initiator);
-                // https://w3c.github.io/webappsec-referrer-policy/#determine-requests-referrer
-                let (referrer, referrer_policy) = self.navigation_referrer(initiator, navigation);
-                // https://w3c.github.io/webappsec-csp/#frame-ancestors-navigation-response
-                let (embedder, gate, ancestors) =
-                    if let (Some(embedder), Some(gate)) = (embedder, frame_gate) {
-                        (
-                            Some(embedder),
-                            Some(gate),
-                            self.ancestor_urls(Some(embedder)),
-                        )
-                    } else {
-                        (None, None, Vec::new())
-                    };
-                // https://html.spec.whatwg.org/multipage/webappapis.html#secure-contexts
-                let creator_secure = self
-                    .frames
-                    .get(&initiator)
-                    .map(|document| document.world().borrow().doc().policy.secure_context);
-                // https://html.spec.whatwg.org/multipage/webappapis.html#concept-settings-object-cross-origin-isolated-capability
-                let creator_isolated = self
-                    .frames
-                    .get(&initiator)
-                    .map(|document| document.world().borrow().doc().policy.cross_origin_isolated);
-                let partition_key =
-                    self.navigation_partition_key(initiator, url, top_level_navigation);
-                if let Some(document) = self.frames.get_mut(&child) {
-                    document.set_creator_secure_context(creator_secure);
-                    document.set_creator_cross_origin_isolated(creator_isolated);
-                    let mut request = crate::protocol::DialRequest::new(
-                        crate::protocol::RequestPolicy::FrameLoad,
-                        url,
-                        &origin,
-                    );
-                    request.frame = Some(child);
-                    request.partition_key = partition_key;
-                    if top_level_navigation {
-                        request.destination = net::Destination::Document {
-                            user_activated: navigation.user_activated,
-                        };
-                    }
-                    request.referrer = referrer;
-                    request.method.clone_from(&navigation.method);
-                    request.body.clone_from(&navigation.body);
-                    request.content_type.clone_from(&navigation.content_type);
-                    request.csp = gate.map(Box::new);
-                    request.referrer_policy = referrer_policy;
-                    request.required_csp.clone_from(&required_csp);
-                    document.navigate(embedder, request, ancestors, navigation.sandbox);
-                }
+                return self.load_network_frame_url(
+                    child,
+                    url,
+                    initiator,
+                    navigation,
+                    embedder.zip(frame_gate),
+                    required_csp,
+                );
             }
             _ => {
                 if let Some(document) = self.frames.get_mut(&child) {
@@ -3241,6 +3192,84 @@ impl Engine {
                 let origin = self.frame_origin(initiator);
                 self.apply_required_to_local(child, required_csp.as_deref(), &origin);
             }
+        }
+        true
+    }
+
+    fn load_network_frame_url(
+        &mut self,
+        child: FrameId,
+        url: &Url,
+        initiator: FrameId,
+        navigation: &FrameNavigation,
+        embedder_gate: Option<(FrameId, crate::csp::RedirectGate)>,
+        required_csp: Option<String>,
+    ) -> bool {
+        // https://github.com/privacycg/CHIPS#computing-the-cookie-partition-key
+        let top_level_navigation = {
+            let shared = self.runtime.shared.lock();
+            shared.tree.top_level(child) == child
+        };
+        if top_level_navigation
+            && self.delegate_cross_site_navigation(child, initiator, url, navigation)
+        {
+            return false;
+        }
+        // https://html.spec.whatwg.org/multipage/browsers.html#concept-origin
+        let origin = self
+            .frames
+            .get(&initiator)
+            .map_or_else(|| web_origin::from_url(url), Document::dial_initiator);
+        // https://w3c.github.io/webappsec-referrer-policy/#determine-requests-referrer
+        let (referrer, referrer_policy) = self.navigation_referrer(initiator, navigation);
+        // https://w3c.github.io/webappsec-csp/#frame-ancestors-navigation-response
+        let (embedder, gate, ancestors) = if let Some((embedder, gate)) = embedder_gate {
+            (
+                Some(embedder),
+                Some(gate),
+                self.ancestor_urls(Some(embedder)),
+            )
+        } else {
+            (None, None, Vec::new())
+        };
+        // https://html.spec.whatwg.org/multipage/webappapis.html#secure-contexts
+        let creator_secure = self
+            .frames
+            .get(&initiator)
+            .map(|document| document.world().borrow().doc().policy.secure_context);
+        // https://html.spec.whatwg.org/multipage/webappapis.html#concept-settings-object-cross-origin-isolated-capability
+        let creator_isolated = self
+            .frames
+            .get(&initiator)
+            .map(|document| document.world().borrow().doc().policy.cross_origin_isolated);
+        let partition_key = self.navigation_partition_key(initiator, url, top_level_navigation);
+        let ancestor_restricts_mixed_content =
+            (!top_level_navigation).then(|| self.ancestor_restricts_mixed_content(child));
+        let mut request = crate::protocol::DialRequest::new(
+            crate::protocol::RequestPolicy::FrameLoad,
+            url,
+            &origin,
+        );
+        request.frame = Some(child);
+        request.partition_key = partition_key;
+        if top_level_navigation {
+            request.destination = net::Destination::Document {
+                user_activated: navigation.user_activated,
+            };
+        } else {
+            request.ancestor_restricts_mixed_content = ancestor_restricts_mixed_content;
+        }
+        request.referrer = referrer;
+        request.method.clone_from(&navigation.method);
+        request.body.clone_from(&navigation.body);
+        request.content_type.clone_from(&navigation.content_type);
+        request.csp = gate.map(Box::new);
+        request.referrer_policy = referrer_policy;
+        request.required_csp = required_csp;
+        if let Some(document) = self.frames.get_mut(&child) {
+            document.set_creator_secure_context(creator_secure);
+            document.set_creator_cross_origin_isolated(creator_isolated);
+            document.navigate(embedder, request, ancestors, navigation.sandbox);
         }
         true
     }

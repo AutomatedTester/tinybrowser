@@ -4923,6 +4923,7 @@ mod tests {
             cookies_stored: false,
             referrer: None,
             address_space: space,
+            upgraded_redirect: None,
         }
     }
 

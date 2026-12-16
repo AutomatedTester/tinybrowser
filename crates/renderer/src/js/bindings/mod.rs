@@ -27,7 +27,7 @@ mod mutation;
 mod node;
 mod origin;
 mod performance;
-pub(crate) use node::document::prepare_classic_script;
+pub(crate) use node::document::{prepare_classic_script, prepare_parked_classic_script};
 mod parsing;
 mod range;
 mod selection;

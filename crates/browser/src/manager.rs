@@ -143,11 +143,8 @@ struct ManagerInner {
 
 struct ManagerState {
     spare: Spare,
-    locks: HashMap<RendererLock, Vec<Arc<RendererHandle>>>,
+    locks: HashMap<RendererLock, Vec<Weak<RendererHandle>>>,
 }
-
-// https://source.chromium.org/chromium/chromium/src/+/main:content/browser/renderer_host/render_process_host_impl.cc — a released process stays in the idle pool for reuse by the next page on its lock instead of exiting at once; the pool is bounded so idle renderers cannot hold the whole process budget.
-const IDLE_RENDERER_LIMIT: usize = 4;
 
 impl Default for ManagerState {
     fn default() -> Self {
@@ -315,7 +312,9 @@ impl RendererProcessManager {
             let mut live = Vec::new();
             for processes in state.locks.values() {
                 for candidate in processes {
-                    live.push(Arc::clone(candidate));
+                    if let Some(handle) = candidate.upgrade() {
+                        live.push(handle);
+                    }
                 }
             }
             state.locks.clear();
@@ -389,51 +388,41 @@ impl RendererProcessManager {
             site: site.clone(),
             group,
         };
-        // https://html.spec.whatwg.org/multipage/document-sequences.html#browsing-context-group — a live process already serving this lock takes the assignment before a spare is bound or a process is spawned.
-        'select: loop {
-            let process = match self.reusable_process(&lock).await {
-                Some(process) => process,
-                None => match self.take_spare().await? {
+        let process = match self.take_spare().await? {
+            Some(spare) => {
+                spare.bind(&lock, &partition, &self.inner.registry)?;
+                spare
+            }
+            None => match self.acquire_process(lock.clone(), partition.clone()).await {
+                Ok(process) => process,
+                // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/renderer_host/render_process_host_impl.cc — a spare that finished spawning while this page waited for a slot is the budget the page was waiting for, so the page adopts it instead of failing.
+                Err(error) if is_budget_exhausted(&error) => match self.take_spare().await? {
                     Some(spare) => {
                         spare.bind(&lock, &partition, &self.inner.registry)?;
                         spare
                     }
-                    None => match self.acquire_process(lock.clone(), partition.clone()).await {
-                        Ok(process) => process,
-                        // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/renderer_host/render_process_host_impl.cc — a spare that finished spawning while this page waited for a slot is the budget the page was waiting for, so the page adopts it instead of failing.
-                        Err(error) if is_budget_exhausted(&error) => match self.take_spare().await?
-                        {
-                            Some(spare) => {
-                                spare.bind(&lock, &partition, &self.inner.registry)?;
-                                spare
-                            }
-                            None => return Err(error),
-                        },
-                        Err(error) => return Err(error),
-                    },
+                    None => return Err(error),
                 },
-            };
-            let mut state = self.inner.state.lock().await;
-            if !process.alive.load(Ordering::Relaxed) {
-                drop(state);
-                continue 'select;
-            }
-            if matches!(state.spare, Spare::Failed(_)) {
-                state.spare = Spare::Empty;
-            }
-            let processes = state.locks.entry(lock.clone()).or_default();
-            if !processes
-                .iter()
-                .any(|candidate| Arc::ptr_eq(candidate, &process))
-            {
-                processes.push(Arc::clone(&process));
-            }
-            let assignment =
-                self.inner
-                    .registry
-                    .reserve(Arc::clone(&process), client, site, network, partition);
-            return Ok((process, assignment));
+                Err(error) => return Err(error),
+            },
+        };
+        let mut state = self.inner.state.lock().await;
+        if matches!(state.spare, Spare::Failed(_)) {
+            state.spare = Spare::Empty;
         }
+        let processes = state.locks.entry(lock).or_default();
+        if !processes.iter().any(|candidate| {
+            candidate
+                .upgrade()
+                .is_some_and(|candidate| Arc::ptr_eq(&candidate, &process))
+        }) {
+            processes.push(Arc::downgrade(&process));
+        }
+        let assignment =
+            self.inner
+                .registry
+                .reserve(Arc::clone(&process), client, site, network, partition);
+        Ok((process, assignment))
     }
 
     async fn take_spare(&self) -> io::Result<Option<Arc<RendererHandle>>> {
@@ -475,11 +464,7 @@ impl RendererProcessManager {
                         if !starting {
                             match released.has_changed() {
                                 Ok(true) => continue,
-                                Ok(false) => {
-                                    if !self.evict_idle_process().await {
-                                        return Err(SpawnError::BudgetExhausted.into());
-                                    }
-                                }
+                                Ok(false) => return Err(SpawnError::BudgetExhausted.into()),
                                 Err(_) => return Err(SpawnError::Stopped.into()),
                             }
                         }
@@ -503,36 +488,12 @@ impl RendererProcessManager {
     async fn reusable_process(&self, lock: &RendererLock) -> Option<Arc<RendererHandle>> {
         let mut state = self.inner.state.lock().await;
         let candidates = state.locks.entry(lock.clone()).or_default();
-        candidates.retain(|candidate| candidate.alive.load(Ordering::Relaxed));
-        candidates.first().cloned()
-    }
-
-    async fn evict_idle_process(&self) -> bool {
-        let evicted = {
-            let mut state = self.inner.state.lock().await;
-            let mut found = None;
-            for processes in state.locks.values_mut() {
-                if let Some(position) = processes.iter().position(|candidate| {
-                    candidate.alive.load(Ordering::Relaxed)
-                        && candidate.assignments.load(Ordering::Relaxed) == 0
-                }) {
-                    let evicted = processes.remove(position);
-                    evicted.alive.store(false, Ordering::Relaxed);
-                    found = Some(evicted);
-                    break;
-                }
-            }
-            found
-        };
-        match evicted {
-            Some(process) => {
-                rt::spawn(async move {
-                    process.shutdown().await;
-                });
-                true
-            }
-            None => false,
-        }
+        candidates.retain(|candidate| {
+            candidate
+                .upgrade()
+                .is_some_and(|process| process.alive.load(Ordering::Relaxed))
+        });
+        candidates.iter().find_map(Weak::upgrade)
     }
 }
 
@@ -554,30 +515,19 @@ async fn release_loop(
             let shutting_down = matches!(state.spare, Spare::ShuttingDown);
             let mut shutdown = false;
             if process.assignments.load(Ordering::Relaxed) == 0 {
-                // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/renderer_host/render_process_host_impl.cc — a released process joins the idle pool for its lock; only a full pool lets it exit.
-                let idle = state
-                    .locks
-                    .values()
-                    .flat_map(|processes| processes.iter())
-                    .filter(|candidate| {
-                        candidate.alive.load(Ordering::Relaxed)
-                            && candidate.assignments.load(Ordering::Relaxed) == 0
-                            && !Arc::ptr_eq(candidate, &process)
-                    })
-                    .count();
-                let retain = !shutting_down && lock.is_some() && idle < IDLE_RENDERER_LIMIT;
-                if !retain {
-                    process.alive.store(false, Ordering::Relaxed);
-                    if let Some(lock) = &lock
-                        && let Some(processes) = state.locks.get_mut(lock)
-                    {
-                        processes.retain(|candidate| !Arc::ptr_eq(candidate, &process));
-                        if processes.is_empty() {
-                            state.locks.remove(lock);
-                        }
+                if let Some(lock) = &lock
+                    && let Some(processes) = state.locks.get_mut(lock)
+                {
+                    processes.retain(|candidate| {
+                        candidate
+                            .upgrade()
+                            .is_some_and(|candidate| !Arc::ptr_eq(&candidate, &process))
+                    });
+                    if processes.is_empty() {
+                        state.locks.remove(lock);
                     }
-                    shutdown = true;
                 }
+                shutdown = true;
             }
             (shutdown, !shutting_down)
         };
@@ -600,9 +550,11 @@ async fn release_loop(
 fn has_live_renderer(state: &ManagerState) -> bool {
     matches!(&state.spare, Spare::Ready(spare) if spare.alive.load(Ordering::Relaxed))
         || state.locks.values().any(|processes| {
-            processes
-                .iter()
-                .any(|process| process.alive.load(Ordering::Relaxed))
+            processes.iter().any(|candidate| {
+                candidate
+                    .upgrade()
+                    .is_some_and(|process| process.alive.load(Ordering::Relaxed))
+            })
         })
 }
 

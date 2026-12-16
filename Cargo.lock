@@ -4965,8 +4965,6 @@ version = "0.0.24"
 dependencies = [
  "browser",
  "bytes",
- "futures-util",
- "http-body",
  "http-body-util",
  "net",
  "percent-encoding",

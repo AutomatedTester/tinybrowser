@@ -488,7 +488,8 @@ class FontFace {
           this._complete();
           return state.status !== 'error';
         }
-        return fetch(source.value)
+        const resolvedUrl = state.baseUrl ? host.__tbResolveUrl(source.value, state.baseUrl) : source.value;
+        return fetch(resolvedUrl || source.value)
           .then(response => {
             if (!response.ok) return false;
             return response.arrayBuffer();
@@ -620,9 +621,14 @@ function __tbFontCollectRules(list, output) {
 // https://drafts.csswg.org/css-font-loading/#dom-fontface-status
 function __tbFontSyncCss(face) {
   const state = __tbFontFaceState(face);
-  if (!state.cssConnected || state.ruleId === 0 || state.status !== 'unloaded') return;
-  if (host.__tbFontFaceStatus(state.ruleId) === 'loading') {
+  if (!state.cssConnected || state.ruleId === 0 || state.status === 'loaded' || state.status === 'error') return;
+  const status = host.__tbFontFaceStatus(state.ruleId);
+  if (status === 'loading') {
     state.status = 'loading';
+  } else if (status === 'loaded') {
+    face._complete();
+  } else if (status === 'error') {
+    face._fail(__tbFontError('font source failed to load', 'NetworkError'));
   }
 }
 
@@ -687,6 +693,7 @@ function __tbFontFromRule(rule) {
   const face = new FontFace(read('font-family'), source, descriptors);
   const state = __tbFontFaceState(face);
   state.cssConnected = true;
+  state.baseUrl = rule.parentStyleSheet && rule.parentStyleSheet.href ? rule.parentStyleSheet.href : null;
   __tbCssFontFaces.set(rule, face);
   // https://drafts.csswg.org/css-font-loading/#font-face-constructor
   // https://drafts.csswg.org/css-font-loading/#dom-fontface-status

@@ -3,12 +3,9 @@ use std::future::Future;
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
 
 use bytes::Bytes;
-use futures_util::stream;
-use http_body::Frame;
-use http_body_util::{BodyExt, StreamBody};
+use http_body_util::BodyExt;
 use net::{NetError, TransportError, WireRequest, WireResponse};
 use url::Url;
 
@@ -150,118 +147,6 @@ struct Served {
     status: u16,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
-    trickle: Vec<TrickleStep>,
-}
-
-// https://github.com/web-platform-tests/wpt/blob/master/tools/wptserve/wptserve/pipes.py — delays capped at the default file timeout (tools/wpt/timeouts.py) so a trickle cannot outrun the file budget.
-const MAX_TRICKLE_DELAY: Duration = Duration::from_secs(3);
-
-// https://github.com/web-platform-tests/wpt/blob/master/tools/wptserve/wptserve/pipes.py
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum TrickleStep {
-    Delay(Duration),
-    Bytes(usize),
-    Repeat(usize),
-}
-
-// https://github.com/web-platform-tests/wpt/blob/master/tools/wptserve/wptserve/pipes.py
-fn parse_trickle(spec: &str) -> Vec<TrickleStep> {
-    let mut steps: Vec<TrickleStep> = Vec::new();
-    for item in spec.split(':') {
-        let item = item.trim();
-        if item.is_empty() {
-            continue;
-        }
-        let step = if let Some(delay) = item.strip_prefix('d') {
-            let Ok(secs) = delay.parse::<f64>() else {
-                return Vec::new();
-            };
-            if !secs.is_finite() || secs < 0.0 {
-                return Vec::new();
-            }
-            TrickleStep::Delay(Duration::from_secs_f64(secs))
-        } else if let Some(repeat) = item.strip_prefix('r') {
-            let Ok(count) = repeat.parse::<usize>() else {
-                return Vec::new();
-            };
-            TrickleStep::Repeat(count)
-        } else {
-            let Ok(count) = item.parse::<usize>() else {
-                return Vec::new();
-            };
-            TrickleStep::Bytes(count)
-        };
-        match (steps.last_mut(), &step) {
-            (Some(TrickleStep::Delay(previous)), TrickleStep::Delay(delay)) => {
-                *previous += *delay;
-            }
-            (Some(TrickleStep::Bytes(previous)), TrickleStep::Bytes(count)) => {
-                *previous += *count;
-            }
-            _ => steps.push(step),
-        }
-    }
-    steps
-}
-
-struct TrickleState {
-    body: Vec<u8>,
-    steps: Vec<TrickleStep>,
-    offset: usize,
-    index: usize,
-    slept: Duration,
-}
-
-// https://github.com/web-platform-tests/wpt/blob/master/tools/wptserve/wptserve/pipes.py
-fn trickle_body(body: Vec<u8>, steps: Vec<TrickleStep>) -> net::WireBody {
-    let stream = stream::unfold(
-        TrickleState {
-            body,
-            steps,
-            offset: 0,
-            index: 0,
-            slept: Duration::ZERO,
-        },
-        |mut state: TrickleState| async move {
-            loop {
-                let Some(step) = state.steps.get(state.index).cloned() else {
-                    if state.offset >= state.body.len() {
-                        return None;
-                    }
-                    let chunk = Bytes::copy_from_slice(&state.body[state.offset..]);
-                    state.offset = state.body.len();
-                    return Some((Ok(Frame::data(chunk)), state));
-                };
-                match step {
-                    TrickleStep::Delay(delay) => {
-                        state.index += 1;
-                        let remaining = MAX_TRICKLE_DELAY.saturating_sub(state.slept);
-                        let delay = delay.min(remaining);
-                        state.slept += delay;
-                        tokio::time::sleep(delay).await;
-                    }
-                    TrickleStep::Bytes(count) => {
-                        state.index += 1;
-                        let end = (state.offset + count).min(state.body.len());
-                        let chunk = Bytes::copy_from_slice(&state.body[state.offset..end]);
-                        state.offset = end;
-                        return Some((Ok(Frame::data(chunk)), state));
-                    }
-                    TrickleStep::Repeat(count) => {
-                        if state.index + 1 != state.steps.len() || count == 0 {
-                            state.index += 1;
-                            continue;
-                        }
-                        if state.offset >= state.body.len() {
-                            return None;
-                        }
-                        state.index = state.index.saturating_sub(count);
-                    }
-                }
-            }
-        },
-    );
-    StreamBody::new(stream).boxed_unsync()
 }
 
 pub(crate) struct Origin {
@@ -348,7 +233,6 @@ impl Origin {
                 status: 200,
                 headers: vec![("content-type".to_owned(), "text/javascript".to_owned())],
                 body: REPORT.as_bytes().to_vec(),
-                trickle: Vec::new(),
             });
         }
         if path == "/resources/testdriver-vendor.js" {
@@ -356,7 +240,6 @@ impl Origin {
                 status: 200,
                 headers: vec![("content-type".to_owned(), "text/javascript".to_owned())],
                 body: TESTDRIVER_VENDOR.as_bytes().to_vec(),
-                trickle: Vec::new(),
             });
         }
         let relative = Path::new(path.trim_start_matches('/'));
@@ -393,7 +276,6 @@ impl Origin {
                 status: 200,
                 headers: with_content_type(headers.list, content_type),
                 body: html.into_bytes(),
-                trickle: pipes.trickle.clone(),
             });
         }
         let file = self.root.join(relative);
@@ -425,7 +307,6 @@ impl Origin {
                         status: 500,
                         headers: with_content_type(headers.list, content_type),
                         body: error.into_bytes(),
-                        trickle: pipes.trickle.clone(),
                     });
                 }
             }
@@ -436,7 +317,6 @@ impl Origin {
             status: 200,
             headers: with_content_type(headers.list, content_type),
             body,
-            trickle: pipes.trickle.clone(),
         })
     }
 }
@@ -444,7 +324,6 @@ impl Origin {
 struct Pipes {
     headers: Vec<(String, String)>,
     substitute: bool,
-    trickle: Vec<TrickleStep>,
 }
 
 impl Pipes {
@@ -452,7 +331,6 @@ impl Pipes {
         let mut pipes = Self {
             headers: Vec::new(),
             substitute: false,
-            trickle: Vec::new(),
         };
         for (key, value) in url.query_pairs() {
             if key != "pipe" {
@@ -469,11 +347,6 @@ impl Pipes {
                     pipes
                         .headers
                         .push((name.trim().to_owned(), value.trim().to_owned()));
-                } else if let Some(spec) = pipe
-                    .strip_prefix("trickle(")
-                    .and_then(|rest| rest.strip_suffix(')'))
-                {
-                    pipes.trickle = parse_trickle(spec);
                 }
             }
         }
@@ -482,12 +355,6 @@ impl Pipes {
 
     fn apply(&self, list: &mut Vec<(String, String)>) -> bool {
         list.extend(self.headers.iter().cloned());
-        // https://github.com/web-platform-tests/wpt/blob/master/tools/wptserve/wptserve/pipes.py
-        if !self.trickle.is_empty() {
-            set_header(list, "Cache-Control", "no-cache, no-store, must-revalidate");
-            set_header(list, "Pragma", "no-cache");
-            set_header(list, "Expires", "0");
-        }
         self.substitute
     }
 }
@@ -552,13 +419,9 @@ impl net::Transport for FrameTransport {
                     .append(&name, value)
                     .map_err(|_| connect("invalid response header"))?;
             }
-            let body = if served.trickle.is_empty() {
-                http_body_util::Full::new(Bytes::from(served.body))
-                    .map_err(|infallible| match infallible {})
-                    .boxed_unsync()
-            } else {
-                trickle_body(served.body, served.trickle)
-            };
+            let body = http_body_util::Full::new(Bytes::from(served.body))
+                .map_err(|infallible| match infallible {})
+                .boxed_unsync();
             Ok(WireResponse {
                 status: served.status,
                 headers: mapped,
@@ -748,53 +611,6 @@ mod tests {
             base_for("dom/nodes/thing.any.html?wpt_flags=https"),
             HTTPS_BASE
         );
-    }
-
-    #[test]
-    fn a_trickle_spec_parses_delays_bytes_and_repeats() {
-        use std::time::Duration;
-
-        use super::{TrickleStep, parse_trickle};
-
-        assert_eq!(
-            parse_trickle("d1:100:d2:r2"),
-            vec![
-                TrickleStep::Delay(Duration::from_secs(1)),
-                TrickleStep::Bytes(100),
-                TrickleStep::Delay(Duration::from_secs(2)),
-                TrickleStep::Repeat(2),
-            ]
-        );
-        assert_eq!(
-            parse_trickle("d1:d2"),
-            vec![TrickleStep::Delay(Duration::from_secs(3))]
-        );
-        assert_eq!(parse_trickle("bogus"), Vec::new());
-    }
-
-    #[test]
-    fn a_trickle_body_replays_segments_and_repeats() {
-        use http_body_util::BodyExt;
-
-        use super::parse_trickle;
-
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()
-            .expect("runtime");
-        let chunks: Vec<Vec<u8>> = runtime.block_on(async {
-            let mut body = super::trickle_body(b"abcdef".to_vec(), parse_trickle("2:d0.01:2:r2"));
-            let mut chunks = Vec::new();
-            while let Some(frame) = body.frame().await {
-                let frame = frame.expect("frame");
-                chunks.push(match frame.into_data() {
-                    Ok(data) => data.to_vec(),
-                    Err(_) => Vec::new(),
-                });
-            }
-            chunks
-        });
-        assert_eq!(chunks, vec![b"ab".to_vec(), b"cd".to_vec(), b"ef".to_vec()]);
     }
 
     #[test]

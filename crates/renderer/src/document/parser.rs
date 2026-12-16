@@ -329,8 +329,8 @@ fn drive_input(
     loop {
         // https://html.spec.whatwg.org/multipage/parsing.html#creating-and-inserting-nodes — handlers, base, meta and option selectedness must exist before a parser-inserted script runs.
         drain_inserted(world, document);
-        if let Some(pending) = take_pending_parser_script(world, document) {
-            if !prepare(world, document, pending) {
+        if let Some((pending, started)) = take_pending_parser_script(world, document) {
+            if !prepare(world, document, pending, started) {
                 return Drive::Blocked;
             }
             continue;
@@ -364,10 +364,11 @@ fn drive_input(
             ParseChunk::Script(node) => {
                 if document_start_pending {
                     // https://html.spec.whatwg.org/multipage/parsing.html#the-input-stream — the page script waits one drive so document_start scripts run before it.
-                    world.borrow().doc_mut().state.pending_parser_script = Some((document, node));
+                    world.borrow().doc_mut().state.pending_parser_script =
+                        Some((document, node, false));
                     return Drive::DocumentElement;
                 }
-                if !prepare(world, document, node) {
+                if !prepare(world, document, node, false) {
                     return Drive::Blocked;
                 }
             }
@@ -385,13 +386,13 @@ fn drive_input(
 fn take_pending_parser_script(
     world: &Rc<RefCell<World>>,
     document: u32,
-) -> Option<blitz_traits::node_id::NodeId> {
+) -> Option<(blitz_traits::node_id::NodeId, bool)> {
     let world_ref = world.borrow();
     let mut doc = world_ref.doc_mut();
     match doc.state.pending_parser_script {
-        Some((pending_document, node)) if pending_document == document => {
+        Some((pending_document, node, started)) if pending_document == document => {
             doc.state.pending_parser_script = None;
-            Some(node)
+            Some((node, started))
         }
         _ => None,
     }
@@ -419,7 +420,44 @@ fn inline_module_blocked(world: &Rc<RefCell<World>>, node: NodeId, source: &str)
 }
 
 // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element
-fn prepare(world: &Rc<RefCell<World>>, document: u32, node: blitz_traits::node_id::NodeId) -> bool {
+fn prepare_inline_classic_script(
+    world: &Rc<RefCell<World>>,
+    document: u32,
+    node: NodeId,
+    already_started_by_parser: bool,
+) -> bool {
+    let nesting_level = world.borrow().doc().state.script_nesting_level;
+    if nesting_level <= 1 && super::script_blocking_stylesheet_pending(world) {
+        let world_ref = world.borrow();
+        if let Some(mut parsed) = world_ref.document_mut(node) {
+            parsed.document.mark_script_started(node.node);
+        }
+        world_ref.doc_mut().state.pending_parser_script = Some((document, node.node, true));
+        return false;
+    }
+    let Some(realm_context) = world.borrow().realm_context.clone() else {
+        world.borrow().doc_mut().state.pending_parser_script =
+            Some((document, node.node, already_started_by_parser));
+        return false;
+    };
+    // https://html.spec.whatwg.org/multipage/webappapis.html#run-a-classic-script
+    realm_context.with(|ctx| {
+        if already_started_by_parser {
+            let _ = crate::js::prepare_parked_classic_script(&ctx, node);
+        } else {
+            let _ = crate::js::prepare_classic_script(&ctx, node);
+        }
+    });
+    true
+}
+
+// https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element
+fn prepare(
+    world: &Rc<RefCell<World>>,
+    document: u32,
+    node: blitz_traits::node_id::NodeId,
+    already_started_by_parser: bool,
+) -> bool {
     // https://html.spec.whatwg.org/multipage/document-lifecycle.html#the-document-object — inert documents never run scripts.
     if world.borrow().main_document_id() != Some(document) {
         return true;
@@ -439,21 +477,7 @@ fn prepare(world: &Rc<RefCell<World>>, document: u32, node: blitz_traits::node_i
     };
     match script {
         Script::Classic(ScriptElementSource::Inline { .. }) => {
-            // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element
-            let nesting_level = world.borrow().doc().state.script_nesting_level;
-            if nesting_level <= 1 && super::script_blocking_stylesheet_pending(world) {
-                world.borrow().doc_mut().state.pending_parser_script = Some((document, node.node));
-                return false;
-            }
-            let Some(realm_context) = world.borrow().realm_context.clone() else {
-                world.borrow().doc_mut().state.pending_parser_script = Some((document, node.node));
-                return false;
-            };
-            // https://html.spec.whatwg.org/multipage/webappapis.html#run-a-classic-script
-            realm_context.with(|ctx| {
-                let _ = crate::js::prepare_classic_script(&ctx, node);
-            });
-            true
+            prepare_inline_classic_script(world, document, node, already_started_by_parser)
         }
         script @ Script::Classic(ScriptElementSource::Src(_)) => {
             let mode = crate::js::parser_script_mode(&world.borrow(), node);
@@ -615,6 +639,10 @@ struct InsertedNode {
 
 // https://html.spec.whatwg.org/multipage/parsing.html#parser-inserted
 fn parser_blocking(base: &blitz_dom::BaseDocument, node: blitz_traits::node_id::NodeId) -> bool {
+    // https://html.spec.whatwg.org/multipage/semantics.html#contributes-a-script-blocking-style-sheet
+    if !crate::dom::tree::is_connected(base, node) {
+        return false;
+    }
     // https://html.spec.whatwg.org/multipage/semantics.html#the-style-element
     // https://html.spec.whatwg.org/multipage/semantics.html#the-link-element
     crate::dom::tree::is_html_element(base, node, "style")

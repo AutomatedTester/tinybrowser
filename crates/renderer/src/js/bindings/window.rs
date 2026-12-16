@@ -285,6 +285,10 @@ fn navigate_to_fragment(
     url: &url::Url,
     force_replace: bool,
 ) {
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
+    if owner.borrow().is_unloading() {
+        return;
+    }
     let (old_url, handling) = owner.borrow_mut().apply_fragment_url(url, force_replace);
     sync_fragment_state(ctx, caller, owner);
     owner.borrow_mut().outbox.borrow_mut().push_back(

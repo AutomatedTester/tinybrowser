@@ -637,6 +637,9 @@ pub struct DialRequest {
     // https://w3c.github.io/webappsec-cspee/#set-the-sec-required-csp-header
     #[serde(default)]
     pub required_csp: Option<String>,
+    // https://www.w3.org/TR/mixed-content/#categorize-settings-object — for Destination::Iframe, whether any ancestor navigable restricts mixed content.
+    #[serde(default)]
+    pub ancestor_restricts_mixed_content: Option<bool>,
 }
 
 enumerated::enumerated! {
@@ -730,6 +733,7 @@ impl DialRequest {
             image_initiator: ImageInitiator::Standard,
             header_modifications: Vec::new(),
             required_csp: None,
+            ancestor_restricts_mixed_content: None,
         }
     }
 }
@@ -999,6 +1003,9 @@ pub struct DialOutcome {
     pub referrer: Option<Url>,
     // https://wicg.github.io/private-network-access/#ip-address-space
     pub address_space: AddressSpace,
+    // https://www.w3.org/TR/upgrade-insecure-requests/#upgrade-request
+    #[serde(default)]
+    pub upgraded_redirect: Option<Url>,
 }
 
 impl DialOutcome {
@@ -1019,6 +1026,7 @@ impl DialOutcome {
             cookies_stored: false,
             referrer: None,
             address_space: AddressSpace::Public,
+            upgraded_redirect: None,
         }
     }
 
@@ -1039,6 +1047,7 @@ impl DialOutcome {
             cookies_stored: false,
             referrer: None,
             address_space: AddressSpace::Public,
+            upgraded_redirect: None,
         }
     }
 }
@@ -1205,6 +1214,7 @@ mod body_wire_tests {
             cookies_stored: false,
             referrer: None,
             address_space: AddressSpace::Public,
+            upgraded_redirect: None,
         }
     }
 

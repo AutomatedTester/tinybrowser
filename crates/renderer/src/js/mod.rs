@@ -27,9 +27,9 @@ mod reactions;
 
 pub(crate) use bindings::ResourceTiming;
 pub(crate) use bindings::install_parsed_handlers;
-pub(crate) use bindings::prepare_classic_script;
 pub(crate) use bindings::selector_matching_elements;
 pub(crate) use bindings::{bounding_rect, element_at_point, element_client_rects};
+pub(crate) use bindings::{prepare_classic_script, prepare_parked_classic_script};
 pub(crate) use bridge::js_number;
 pub use runtime::Stop;
 pub(crate) use runtime::{FrameRuntime, SharedRuntime};
@@ -4155,6 +4155,23 @@ fn install_header_policy_host_functions(ctx: &Ctx<'_>) -> Result<(), JsError> {
 }
 
 fn install_stream_host_functions(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Result<(), JsError> {
+    let beacon_world = world.clone();
+    bridge::object(ctx)?.set(
+        "__tbBeaconBlockedByMixedContent",
+        Func::from(move |url: String| -> bool {
+            let world = beacon_world.borrow();
+            let doc = world.doc();
+            let https_initiator = matches!(
+                &doc.origin,
+                url::Origin::Tuple(scheme, _, _) if scheme == "https"
+            );
+            if !https_initiator || doc.policy.csp.upgrades_insecure_requests() {
+                return false;
+            }
+            url::Url::parse(&url)
+                .is_ok_and(|parsed| !secure_context::is_potentially_trustworthy(&parsed))
+        }),
+    )?;
     let read_world = world.clone();
     bridge::object(ctx)?.set(
         "__tbFetchRead",
