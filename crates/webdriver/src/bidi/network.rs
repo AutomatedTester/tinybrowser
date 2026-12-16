@@ -1066,7 +1066,8 @@ mod tests {
     use super::*;
 
     fn parse(val: &Value) -> Result<UrlPattern, BidiError> {
-        let pattern: BidiUrlPattern = serde_json::from_value(val.clone()).expect("urlPattern");
+        let pattern: BidiUrlPattern =
+            bidi_protocol::FromValue::from_value(val).expect("urlPattern");
         parse_url_pattern(&pattern)
     }
 

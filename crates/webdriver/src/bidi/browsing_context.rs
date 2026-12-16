@@ -829,10 +829,8 @@ pub(crate) async fn locate_nodes(
         "maxDomDepth": max_dom_depth,
         "includeShadowTree": include_shadow,
     });
-    let locator = serde_json::to_value(&params.locator)
-        .map_err(|err| BidiError::unknown_error(err.to_string()))?;
-    let start_nodes = serde_json::to_value(&params.start_nodes)
-        .map_err(|err| BidiError::unknown_error(err.to_string()))?;
+    let locator = bidi_protocol::ToValue::to_value(&params.locator);
+    let start_nodes = bidi_protocol::ToValue::to_value(&params.start_nodes);
     let script = build_locate_nodes_script(
         ctx,
         &locator,
@@ -866,7 +864,7 @@ pub(crate) async fn locate_nodes(
                 return Err(BidiError::new(code, msg));
             }
             let nodes_value = parsed.get("nodes").cloned().unwrap_or(Value::Null);
-            let nodes: Vec<NodeRemoteValue> = serde_json::from_value(nodes_value)
+            let nodes: Vec<NodeRemoteValue> = bidi_protocol::FromValue::from_value(&nodes_value)
                 .map_err(|err| BidiError::unknown_error(err.to_string()))?;
             Ok(LocateNodesResult { nodes })
         }
@@ -967,7 +965,7 @@ mod tests {
         assert_eq!(grandchildren[0].url, "https://c.test/");
 
         let shallow = navigable_info(tab, &user_context, opener, &frames[1], &frames, Some(0), 0);
-        assert_eq!(shallow.children, Nullable::Null);
+        assert!(matches!(shallow.children, Nullable::Null));
         assert_eq!(
             shallow.parent,
             Some(Nullable::Value(

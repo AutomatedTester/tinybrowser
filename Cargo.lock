@@ -429,7 +429,6 @@ dependencies = [
  "percent-encoding",
  "rt",
  "secure-context",
- "serde",
  "serde_json",
  "server",
  "tokio",
@@ -441,7 +440,6 @@ dependencies = [
 name = "cdp-protocol"
 version = "0.0.24"
 dependencies = [
- "serde",
  "serde_json",
 ]
 

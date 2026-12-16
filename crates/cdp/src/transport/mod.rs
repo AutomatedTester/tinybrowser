@@ -260,7 +260,8 @@ impl Client {
             params: Some(params),
             session_id: session_id.map(str::to_owned),
         };
-        let text = serde_json::to_string(&message).map_err(json_io)?;
+        let text =
+            serde_json::to_string(&cdp_protocol::ToValue::to_value(&message)).map_err(json_io)?;
         self.socket
             .send(Message::Text(text.into()))
             .map_err(ws_io)?;

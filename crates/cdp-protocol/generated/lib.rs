@@ -1,342 +1,511 @@
 // https://chromedevtools.github.io/devtools-protocol/tot/
 
+#[rustfmt::skip]
 pub mod accessibility {
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Accessibility/#method-disable>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct DisableParams {}
 
+    impl crate::FromValue for DisableParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let _ = crate::as_object(value)?;
+            Ok(Self {})
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Accessibility/#method-disable>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct DisableResult {}
 
+    impl crate::ToValue for DisableResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Accessibility/#method-enable>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct EnableParams {}
 
+    impl crate::FromValue for EnableParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let _ = crate::as_object(value)?;
+            Ok(Self {})
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Accessibility/#method-enable>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct EnableResult {}
 
-    /// <https://chromedevtools.github.io/devtools-protocol/tot/Accessibility/#method-getFullAXTree>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
-    pub struct GetFullAxTreeParams {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub depth: Option<i64>,
-        #[serde(rename = "frameId")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub frame_id: Option<super::page::FrameId>,
+    impl crate::ToValue for EnableResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
     }
 
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Accessibility/#method-getFullAXTree>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
+    pub struct GetFullAxTreeParams {
+        pub depth: Option<i64>,
+        pub frame_id: Option<super::page::FrameId>,
+    }
+
+    impl crate::FromValue for GetFullAxTreeParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                depth: crate::opt_parse(map, "depth")?,
+                frame_id: crate::opt_parse(map, "frameId")?,
+            })
+        }
+    }
+
+    /// <https://chromedevtools.github.io/devtools-protocol/tot/Accessibility/#method-getFullAXTree>
+    #[derive(Clone)]
     pub struct GetFullAxTreeResult {
         pub nodes: Vec<AxNode>,
     }
 
+    impl crate::ToValue for GetFullAxTreeResult {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "nodes", &self.nodes);
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Accessibility/#type-AXNode>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct AxNode {
-        #[serde(rename = "nodeId")]
         pub node_id: AxNodeId,
         pub ignored: bool,
-        #[serde(rename = "ignoredReasons")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub ignored_reasons: Option<Vec<AxProperty>>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub role: Option<AxValue>,
-        #[serde(rename = "chromeRole")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub chrome_role: Option<AxValue>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub name: Option<AxValue>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub description: Option<AxValue>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub value: Option<AxValue>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub properties: Option<Vec<AxProperty>>,
-        #[serde(rename = "parentId")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub parent_id: Option<AxNodeId>,
-        #[serde(rename = "childIds")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub child_ids: Option<Vec<AxNodeId>>,
-        #[serde(rename = "backendDOMNodeId")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub backend_dom_node_id: Option<super::dom::BackendNodeId>,
-        #[serde(rename = "frameId")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub frame_id: Option<super::page::FrameId>,
     }
 
+    impl crate::ToValue for AxNode {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "nodeId", &self.node_id);
+            crate::put_val(&mut map, "ignored", &self.ignored);
+            crate::put_opt(&mut map, "ignoredReasons", self.ignored_reasons.as_ref());
+            crate::put_opt(&mut map, "role", self.role.as_ref());
+            crate::put_opt(&mut map, "chromeRole", self.chrome_role.as_ref());
+            crate::put_opt(&mut map, "name", self.name.as_ref());
+            crate::put_opt(&mut map, "description", self.description.as_ref());
+            crate::put_opt(&mut map, "value", self.value.as_ref());
+            crate::put_opt(&mut map, "properties", self.properties.as_ref());
+            crate::put_opt(&mut map, "parentId", self.parent_id.as_ref());
+            crate::put_opt(&mut map, "childIds", self.child_ids.as_ref());
+            crate::put_opt(&mut map, "backendDOMNodeId", self.backend_dom_node_id.as_ref());
+            crate::put_opt(&mut map, "frameId", self.frame_id.as_ref());
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Accessibility/#type-AXNodeId>
-    #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
-    #[serde(transparent)]
+    #[derive(Clone, Debug, Eq, Hash, PartialEq)]
     pub struct AxNodeId(pub String);
 
+    impl crate::ToValue for AxNodeId {
+        fn to_value(&self) -> serde_json::Value {
+            self.0.to_value()
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Accessibility/#type-AXProperty>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct AxProperty {
         pub name: AxPropertyName,
         pub value: AxValue,
     }
 
+    impl crate::ToValue for AxProperty {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "name", &self.name);
+            crate::put_val(&mut map, "value", &self.value);
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Accessibility/#type-AXPropertyName>
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum AxPropertyName {
-        #[serde(rename = "actions")]
         Actions,
-        #[serde(rename = "busy")]
         Busy,
-        #[serde(rename = "disabled")]
         Disabled,
-        #[serde(rename = "editable")]
         Editable,
-        #[serde(rename = "focusable")]
         Focusable,
-        #[serde(rename = "focused")]
         Focused,
-        #[serde(rename = "hidden")]
         Hidden,
-        #[serde(rename = "hiddenRoot")]
         HiddenRoot,
-        #[serde(rename = "invalid")]
         Invalid,
-        #[serde(rename = "keyshortcuts")]
         Keyshortcuts,
-        #[serde(rename = "settable")]
         Settable,
-        #[serde(rename = "roledescription")]
         Roledescription,
-        #[serde(rename = "live")]
         Live,
-        #[serde(rename = "atomic")]
         Atomic,
-        #[serde(rename = "relevant")]
         Relevant,
-        #[serde(rename = "root")]
         Root,
-        #[serde(rename = "autocomplete")]
         Autocomplete,
-        #[serde(rename = "hasPopup")]
         HasPopup,
-        #[serde(rename = "level")]
         Level,
-        #[serde(rename = "multiselectable")]
         Multiselectable,
-        #[serde(rename = "orientation")]
         Orientation,
-        #[serde(rename = "multiline")]
         Multiline,
-        #[serde(rename = "readonly")]
         Readonly,
-        #[serde(rename = "required")]
         Required,
-        #[serde(rename = "valuemin")]
         Valuemin,
-        #[serde(rename = "valuemax")]
         Valuemax,
-        #[serde(rename = "valuetext")]
         Valuetext,
-        #[serde(rename = "checked")]
         Checked,
-        #[serde(rename = "expanded")]
         Expanded,
-        #[serde(rename = "modal")]
         Modal,
-        #[serde(rename = "pressed")]
         Pressed,
-        #[serde(rename = "selected")]
         Selected,
-        #[serde(rename = "activedescendant")]
         Activedescendant,
-        #[serde(rename = "controls")]
         Controls,
-        #[serde(rename = "describedby")]
         Describedby,
-        #[serde(rename = "details")]
         Details,
-        #[serde(rename = "errormessage")]
         Errormessage,
-        #[serde(rename = "flowto")]
         Flowto,
-        #[serde(rename = "labelledby")]
         Labelledby,
-        #[serde(rename = "owns")]
         Owns,
-        #[serde(rename = "url")]
         Url,
-        #[serde(rename = "activeFullscreenElement")]
         ActiveFullscreenElement,
-        #[serde(rename = "activeModalDialog")]
         ActiveModalDialog,
-        #[serde(rename = "activeAriaModalDialog")]
         ActiveAriaModalDialog,
-        #[serde(rename = "ariaHiddenElement")]
         AriaHiddenElement,
-        #[serde(rename = "ariaHiddenSubtree")]
         AriaHiddenSubtree,
-        #[serde(rename = "emptyAlt")]
         EmptyAlt,
-        #[serde(rename = "emptyText")]
         EmptyText,
-        #[serde(rename = "inertElement")]
         InertElement,
-        #[serde(rename = "inertSubtree")]
         InertSubtree,
-        #[serde(rename = "labelContainer")]
         LabelContainer,
-        #[serde(rename = "labelFor")]
         LabelFor,
-        #[serde(rename = "notRendered")]
         NotRendered,
-        #[serde(rename = "notVisible")]
         NotVisible,
-        #[serde(rename = "presentationalRole")]
         PresentationalRole,
-        #[serde(rename = "probablyPresentational")]
         ProbablyPresentational,
-        #[serde(rename = "inactiveCarouselTabContent")]
         InactiveCarouselTabContent,
-        #[serde(rename = "uninteresting")]
         Uninteresting,
     }
 
+    impl crate::FromValue for AxPropertyName {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            match crate::as_str(value)? {
+                "actions" => Ok(Self::Actions),
+                "busy" => Ok(Self::Busy),
+                "disabled" => Ok(Self::Disabled),
+                "editable" => Ok(Self::Editable),
+                "focusable" => Ok(Self::Focusable),
+                "focused" => Ok(Self::Focused),
+                "hidden" => Ok(Self::Hidden),
+                "hiddenRoot" => Ok(Self::HiddenRoot),
+                "invalid" => Ok(Self::Invalid),
+                "keyshortcuts" => Ok(Self::Keyshortcuts),
+                "settable" => Ok(Self::Settable),
+                "roledescription" => Ok(Self::Roledescription),
+                "live" => Ok(Self::Live),
+                "atomic" => Ok(Self::Atomic),
+                "relevant" => Ok(Self::Relevant),
+                "root" => Ok(Self::Root),
+                "autocomplete" => Ok(Self::Autocomplete),
+                "hasPopup" => Ok(Self::HasPopup),
+                "level" => Ok(Self::Level),
+                "multiselectable" => Ok(Self::Multiselectable),
+                "orientation" => Ok(Self::Orientation),
+                "multiline" => Ok(Self::Multiline),
+                "readonly" => Ok(Self::Readonly),
+                "required" => Ok(Self::Required),
+                "valuemin" => Ok(Self::Valuemin),
+                "valuemax" => Ok(Self::Valuemax),
+                "valuetext" => Ok(Self::Valuetext),
+                "checked" => Ok(Self::Checked),
+                "expanded" => Ok(Self::Expanded),
+                "modal" => Ok(Self::Modal),
+                "pressed" => Ok(Self::Pressed),
+                "selected" => Ok(Self::Selected),
+                "activedescendant" => Ok(Self::Activedescendant),
+                "controls" => Ok(Self::Controls),
+                "describedby" => Ok(Self::Describedby),
+                "details" => Ok(Self::Details),
+                "errormessage" => Ok(Self::Errormessage),
+                "flowto" => Ok(Self::Flowto),
+                "labelledby" => Ok(Self::Labelledby),
+                "owns" => Ok(Self::Owns),
+                "url" => Ok(Self::Url),
+                "activeFullscreenElement" => Ok(Self::ActiveFullscreenElement),
+                "activeModalDialog" => Ok(Self::ActiveModalDialog),
+                "activeAriaModalDialog" => Ok(Self::ActiveAriaModalDialog),
+                "ariaHiddenElement" => Ok(Self::AriaHiddenElement),
+                "ariaHiddenSubtree" => Ok(Self::AriaHiddenSubtree),
+                "emptyAlt" => Ok(Self::EmptyAlt),
+                "emptyText" => Ok(Self::EmptyText),
+                "inertElement" => Ok(Self::InertElement),
+                "inertSubtree" => Ok(Self::InertSubtree),
+                "labelContainer" => Ok(Self::LabelContainer),
+                "labelFor" => Ok(Self::LabelFor),
+                "notRendered" => Ok(Self::NotRendered),
+                "notVisible" => Ok(Self::NotVisible),
+                "presentationalRole" => Ok(Self::PresentationalRole),
+                "probablyPresentational" => Ok(Self::ProbablyPresentational),
+                "inactiveCarouselTabContent" => Ok(Self::InactiveCarouselTabContent),
+                "uninteresting" => Ok(Self::Uninteresting),
+                _ => Err(crate::err("invalid AxPropertyName")),
+            }
+        }
+    }
+
+    impl crate::ToValue for AxPropertyName {
+        fn to_value(&self) -> serde_json::Value {
+            crate::str_value(match self {
+                Self::Actions => "actions",
+                Self::Busy => "busy",
+                Self::Disabled => "disabled",
+                Self::Editable => "editable",
+                Self::Focusable => "focusable",
+                Self::Focused => "focused",
+                Self::Hidden => "hidden",
+                Self::HiddenRoot => "hiddenRoot",
+                Self::Invalid => "invalid",
+                Self::Keyshortcuts => "keyshortcuts",
+                Self::Settable => "settable",
+                Self::Roledescription => "roledescription",
+                Self::Live => "live",
+                Self::Atomic => "atomic",
+                Self::Relevant => "relevant",
+                Self::Root => "root",
+                Self::Autocomplete => "autocomplete",
+                Self::HasPopup => "hasPopup",
+                Self::Level => "level",
+                Self::Multiselectable => "multiselectable",
+                Self::Orientation => "orientation",
+                Self::Multiline => "multiline",
+                Self::Readonly => "readonly",
+                Self::Required => "required",
+                Self::Valuemin => "valuemin",
+                Self::Valuemax => "valuemax",
+                Self::Valuetext => "valuetext",
+                Self::Checked => "checked",
+                Self::Expanded => "expanded",
+                Self::Modal => "modal",
+                Self::Pressed => "pressed",
+                Self::Selected => "selected",
+                Self::Activedescendant => "activedescendant",
+                Self::Controls => "controls",
+                Self::Describedby => "describedby",
+                Self::Details => "details",
+                Self::Errormessage => "errormessage",
+                Self::Flowto => "flowto",
+                Self::Labelledby => "labelledby",
+                Self::Owns => "owns",
+                Self::Url => "url",
+                Self::ActiveFullscreenElement => "activeFullscreenElement",
+                Self::ActiveModalDialog => "activeModalDialog",
+                Self::ActiveAriaModalDialog => "activeAriaModalDialog",
+                Self::AriaHiddenElement => "ariaHiddenElement",
+                Self::AriaHiddenSubtree => "ariaHiddenSubtree",
+                Self::EmptyAlt => "emptyAlt",
+                Self::EmptyText => "emptyText",
+                Self::InertElement => "inertElement",
+                Self::InertSubtree => "inertSubtree",
+                Self::LabelContainer => "labelContainer",
+                Self::LabelFor => "labelFor",
+                Self::NotRendered => "notRendered",
+                Self::NotVisible => "notVisible",
+                Self::PresentationalRole => "presentationalRole",
+                Self::ProbablyPresentational => "probablyPresentational",
+                Self::InactiveCarouselTabContent => "inactiveCarouselTabContent",
+                Self::Uninteresting => "uninteresting",
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Accessibility/#type-AXValue>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct AxValue {
         pub r#type: AxValueType,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[serde(deserialize_with = "crate::present")]
         pub value: Option<serde_json::Value>,
-        #[serde(rename = "relatedNodes")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub related_nodes: Option<Vec<AxRelatedNode>>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub sources: Option<Vec<AxValueSource>>,
     }
 
+    impl crate::ToValue for AxValue {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "type", &self.r#type);
+            crate::put_opt(&mut map, "value", self.value.as_ref());
+            crate::put_opt(&mut map, "relatedNodes", self.related_nodes.as_ref());
+            crate::put_opt(&mut map, "sources", self.sources.as_ref());
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Accessibility/#type-AXValueType>
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum AxValueType {
-        #[serde(rename = "boolean")]
         Boolean,
-        #[serde(rename = "tristate")]
         Tristate,
-        #[serde(rename = "booleanOrUndefined")]
         BooleanOrUndefined,
-        #[serde(rename = "idref")]
         Idref,
-        #[serde(rename = "idrefList")]
         IdrefList,
-        #[serde(rename = "integer")]
         Integer,
-        #[serde(rename = "node")]
         Node,
-        #[serde(rename = "nodeList")]
         NodeList,
-        #[serde(rename = "number")]
         Number,
-        #[serde(rename = "string")]
         String,
-        #[serde(rename = "computedString")]
         ComputedString,
-        #[serde(rename = "token")]
         Token,
-        #[serde(rename = "tokenList")]
         TokenList,
-        #[serde(rename = "domRelation")]
         DomRelation,
-        #[serde(rename = "role")]
         Role,
-        #[serde(rename = "internalRole")]
         InternalRole,
-        #[serde(rename = "valueUndefined")]
         ValueUndefined,
     }
 
+    impl crate::ToValue for AxValueType {
+        fn to_value(&self) -> serde_json::Value {
+            crate::str_value(match self {
+                Self::Boolean => "boolean",
+                Self::Tristate => "tristate",
+                Self::BooleanOrUndefined => "booleanOrUndefined",
+                Self::Idref => "idref",
+                Self::IdrefList => "idrefList",
+                Self::Integer => "integer",
+                Self::Node => "node",
+                Self::NodeList => "nodeList",
+                Self::Number => "number",
+                Self::String => "string",
+                Self::ComputedString => "computedString",
+                Self::Token => "token",
+                Self::TokenList => "tokenList",
+                Self::DomRelation => "domRelation",
+                Self::Role => "role",
+                Self::InternalRole => "internalRole",
+                Self::ValueUndefined => "valueUndefined",
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Accessibility/#type-AXRelatedNode>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct AxRelatedNode {
-        #[serde(rename = "backendDOMNodeId")]
         pub backend_dom_node_id: super::dom::BackendNodeId,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub idref: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub text: Option<String>,
     }
 
+    impl crate::ToValue for AxRelatedNode {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "backendDOMNodeId", &self.backend_dom_node_id);
+            crate::put_opt(&mut map, "idref", self.idref.as_ref());
+            crate::put_opt(&mut map, "text", self.text.as_ref());
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Accessibility/#type-AXValueSource>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct AxValueSource {
         pub r#type: AxValueSourceType,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub value: Option<AxValue>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub attribute: Option<String>,
-        #[serde(rename = "attributeValue")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub attribute_value: Option<AxValue>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub superseded: Option<bool>,
-        #[serde(rename = "nativeSource")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub native_source: Option<AxValueNativeSourceType>,
-        #[serde(rename = "nativeSourceValue")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub native_source_value: Option<AxValue>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub invalid: Option<bool>,
-        #[serde(rename = "invalidReason")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub invalid_reason: Option<String>,
     }
 
+    impl crate::ToValue for AxValueSource {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "type", &self.r#type);
+            crate::put_opt(&mut map, "value", self.value.as_ref());
+            crate::put_opt(&mut map, "attribute", self.attribute.as_ref());
+            crate::put_opt(&mut map, "attributeValue", self.attribute_value.as_ref());
+            crate::put_opt(&mut map, "superseded", self.superseded.as_ref());
+            crate::put_opt(&mut map, "nativeSource", self.native_source.as_ref());
+            crate::put_opt(&mut map, "nativeSourceValue", self.native_source_value.as_ref());
+            crate::put_opt(&mut map, "invalid", self.invalid.as_ref());
+            crate::put_opt(&mut map, "invalidReason", self.invalid_reason.as_ref());
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Accessibility/#type-AXValueSourceType>
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum AxValueSourceType {
-        #[serde(rename = "attribute")]
         Attribute,
-        #[serde(rename = "implicit")]
         Implicit,
-        #[serde(rename = "style")]
         Style,
-        #[serde(rename = "contents")]
         Contents,
-        #[serde(rename = "placeholder")]
         Placeholder,
-        #[serde(rename = "relatedElement")]
         RelatedElement,
     }
 
+    impl crate::ToValue for AxValueSourceType {
+        fn to_value(&self) -> serde_json::Value {
+            crate::str_value(match self {
+                Self::Attribute => "attribute",
+                Self::Implicit => "implicit",
+                Self::Style => "style",
+                Self::Contents => "contents",
+                Self::Placeholder => "placeholder",
+                Self::RelatedElement => "relatedElement",
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Accessibility/#type-AXValueNativeSourceType>
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum AxValueNativeSourceType {
-        #[serde(rename = "description")]
         Description,
-        #[serde(rename = "figcaption")]
         Figcaption,
-        #[serde(rename = "label")]
         Label,
-        #[serde(rename = "labelfor")]
         Labelfor,
-        #[serde(rename = "labelwrapped")]
         Labelwrapped,
-        #[serde(rename = "legend")]
         Legend,
-        #[serde(rename = "rubyannotation")]
         Rubyannotation,
-        #[serde(rename = "tablecaption")]
         Tablecaption,
-        #[serde(rename = "title")]
         Title,
-        #[serde(rename = "other")]
         Other,
+    }
+
+    impl crate::ToValue for AxValueNativeSourceType {
+        fn to_value(&self) -> serde_json::Value {
+            crate::str_value(match self {
+                Self::Description => "description",
+                Self::Figcaption => "figcaption",
+                Self::Label => "label",
+                Self::Labelfor => "labelfor",
+                Self::Labelwrapped => "labelwrapped",
+                Self::Legend => "legend",
+                Self::Rubyannotation => "rubyannotation",
+                Self::Tablecaption => "tablecaption",
+                Self::Title => "title",
+                Self::Other => "other",
+            })
+        }
     }
 
     use super::{CommandError, params_of};
 
-    #[derive(Clone, Debug, PartialEq)]
+    #[derive(Clone)]
     pub enum Command {
         /// <https://chromedevtools.github.io/devtools-protocol/tot/Accessibility/#method-disable>
         Disable(DisableParams),
@@ -361,71 +530,132 @@ pub mod accessibility {
     }
 }
 
+#[rustfmt::skip]
 pub mod browser {
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Browser/#method-close>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct CloseParams {}
 
+    impl crate::FromValue for CloseParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let _ = crate::as_object(value)?;
+            Ok(Self {})
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Browser/#method-close>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct CloseResult {}
 
-    /// <https://chromedevtools.github.io/devtools-protocol/tot/Browser/#method-getVersion>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
-    pub struct GetVersionParams {}
+    impl crate::ToValue for CloseResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
 
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Browser/#method-getVersion>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
+    pub struct GetVersionParams {}
+
+    impl crate::FromValue for GetVersionParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let _ = crate::as_object(value)?;
+            Ok(Self {})
+        }
+    }
+
+    /// <https://chromedevtools.github.io/devtools-protocol/tot/Browser/#method-getVersion>
+    #[derive(Clone)]
     pub struct GetVersionResult {
-        #[serde(rename = "protocolVersion")]
         pub protocol_version: String,
         pub product: String,
         pub revision: String,
-        #[serde(rename = "userAgent")]
         pub user_agent: String,
-        #[serde(rename = "jsVersion")]
         pub js_version: String,
     }
 
+    impl crate::ToValue for GetVersionResult {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "protocolVersion", &self.protocol_version);
+            crate::put_val(&mut map, "product", &self.product);
+            crate::put_val(&mut map, "revision", &self.revision);
+            crate::put_val(&mut map, "userAgent", &self.user_agent);
+            crate::put_val(&mut map, "jsVersion", &self.js_version);
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Browser/#method-setDownloadBehavior>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct SetDownloadBehaviorParams {
         pub behavior: SetDownloadBehaviorBehavior,
-        #[serde(rename = "browserContextId")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub browser_context_id: Option<BrowserContextId>,
-        #[serde(rename = "downloadPath")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub download_path: Option<String>,
-        #[serde(rename = "eventsEnabled")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub events_enabled: Option<bool>,
     }
 
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    impl crate::FromValue for SetDownloadBehaviorParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                behavior: crate::req_parse(map, "behavior")?,
+                browser_context_id: crate::opt_parse(map, "browserContextId")?,
+                download_path: crate::opt_parse(map, "downloadPath")?,
+                events_enabled: crate::opt_parse(map, "eventsEnabled")?,
+            })
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum SetDownloadBehaviorBehavior {
-        #[serde(rename = "deny")]
         Deny,
-        #[serde(rename = "allow")]
         Allow,
-        #[serde(rename = "allowAndName")]
         AllowAndName,
-        #[serde(rename = "default")]
         Default,
     }
 
+    impl crate::FromValue for SetDownloadBehaviorBehavior {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            match crate::as_str(value)? {
+                "deny" => Ok(Self::Deny),
+                "allow" => Ok(Self::Allow),
+                "allowAndName" => Ok(Self::AllowAndName),
+                "default" => Ok(Self::Default),
+                _ => Err(crate::err("invalid SetDownloadBehaviorBehavior")),
+            }
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Browser/#type-BrowserContextID>
-    #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
-    #[serde(transparent)]
+    #[derive(Clone, Debug, Eq, Hash, PartialEq)]
     pub struct BrowserContextId(pub String);
 
+    impl crate::FromValue for BrowserContextId {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            crate::FromValue::from_value(value).map(Self)
+        }
+    }
+
+    impl crate::ToValue for BrowserContextId {
+        fn to_value(&self) -> serde_json::Value {
+            self.0.to_value()
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Browser/#method-setDownloadBehavior>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct SetDownloadBehaviorResult {}
+
+    impl crate::ToValue for SetDownloadBehaviorResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
 
     use super::{CommandError, params_of};
 
-    #[derive(Clone, Debug, PartialEq)]
+    #[derive(Clone)]
     pub enum Command {
         /// <https://chromedevtools.github.io/devtools-protocol/tot/Browser/#method-close>
         Close(CloseParams),
@@ -450,116 +680,196 @@ pub mod browser {
     }
 }
 
+#[rustfmt::skip]
 pub mod css {
     /// <https://chromedevtools.github.io/devtools-protocol/tot/CSS/#method-disable>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct DisableParams {}
 
+    impl crate::FromValue for DisableParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let _ = crate::as_object(value)?;
+            Ok(Self {})
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/CSS/#method-disable>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct DisableResult {}
 
+    impl crate::ToValue for DisableResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/CSS/#method-enable>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct EnableParams {}
 
+    impl crate::FromValue for EnableParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let _ = crate::as_object(value)?;
+            Ok(Self {})
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/CSS/#method-enable>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct EnableResult {}
 
+    impl crate::ToValue for EnableResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/CSS/#method-getComputedStyleForNode>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct GetComputedStyleForNodeParams {
-        #[serde(rename = "nodeId")]
         pub node_id: super::dom::NodeId,
     }
 
+    impl crate::FromValue for GetComputedStyleForNodeParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                node_id: crate::req_parse(map, "nodeId")?,
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/CSS/#method-getComputedStyleForNode>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct GetComputedStyleForNodeResult {
-        #[serde(rename = "computedStyle")]
         pub computed_style: Vec<CssComputedStyleProperty>,
-        #[serde(rename = "extraFields")]
         pub extra_fields: ComputedStyleExtraFields,
     }
 
+    impl crate::ToValue for GetComputedStyleForNodeResult {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "computedStyle", &self.computed_style);
+            crate::put_val(&mut map, "extraFields", &self.extra_fields);
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/CSS/#type-CSSComputedStyleProperty>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct CssComputedStyleProperty {
         pub name: String,
         pub value: String,
     }
 
+    impl crate::ToValue for CssComputedStyleProperty {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "name", &self.name);
+            crate::put_val(&mut map, "value", &self.value);
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/CSS/#type-ComputedStyleExtraFields>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct ComputedStyleExtraFields {
-        #[serde(rename = "isAppearanceBase")]
         pub is_appearance_base: bool,
     }
 
+    impl crate::ToValue for ComputedStyleExtraFields {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "isAppearanceBase", &self.is_appearance_base);
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/CSS/#event-styleSheetAdded>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct StyleSheetAddedEvent {
         pub header: CssStyleSheetHeader,
     }
 
+    impl crate::ToValue for StyleSheetAddedEvent {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "header", &self.header);
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/CSS/#type-CSSStyleSheetHeader>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct CssStyleSheetHeader {
-        #[serde(rename = "styleSheetId")]
         pub style_sheet_id: super::dom::StyleSheetId,
-        #[serde(rename = "frameId")]
         pub frame_id: super::page::FrameId,
-        #[serde(rename = "sourceURL")]
         pub source_url: String,
-        #[serde(rename = "sourceMapURL")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub source_map_url: Option<String>,
         pub origin: StyleSheetOrigin,
         pub title: String,
-        #[serde(rename = "ownerNode")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub owner_node: Option<super::dom::BackendNodeId>,
         pub disabled: bool,
-        #[serde(rename = "hasSourceURL")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub has_source_url: Option<bool>,
-        #[serde(rename = "isInline")]
         pub is_inline: bool,
-        #[serde(rename = "isMutable")]
         pub is_mutable: bool,
-        #[serde(rename = "isConstructed")]
         pub is_constructed: bool,
-        #[serde(rename = "startLine")]
         pub start_line: f64,
-        #[serde(rename = "startColumn")]
         pub start_column: f64,
         pub length: f64,
-        #[serde(rename = "endLine")]
         pub end_line: f64,
-        #[serde(rename = "endColumn")]
         pub end_column: f64,
-        #[serde(rename = "loadingFailed")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub loading_failed: Option<bool>,
     }
 
+    impl crate::ToValue for CssStyleSheetHeader {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "styleSheetId", &self.style_sheet_id);
+            crate::put_val(&mut map, "frameId", &self.frame_id);
+            crate::put_val(&mut map, "sourceURL", &self.source_url);
+            crate::put_opt(&mut map, "sourceMapURL", self.source_map_url.as_ref());
+            crate::put_val(&mut map, "origin", &self.origin);
+            crate::put_val(&mut map, "title", &self.title);
+            crate::put_opt(&mut map, "ownerNode", self.owner_node.as_ref());
+            crate::put_val(&mut map, "disabled", &self.disabled);
+            crate::put_opt(&mut map, "hasSourceURL", self.has_source_url.as_ref());
+            crate::put_val(&mut map, "isInline", &self.is_inline);
+            crate::put_val(&mut map, "isMutable", &self.is_mutable);
+            crate::put_val(&mut map, "isConstructed", &self.is_constructed);
+            crate::put_val(&mut map, "startLine", &self.start_line);
+            crate::put_val(&mut map, "startColumn", &self.start_column);
+            crate::put_val(&mut map, "length", &self.length);
+            crate::put_val(&mut map, "endLine", &self.end_line);
+            crate::put_val(&mut map, "endColumn", &self.end_column);
+            crate::put_opt(&mut map, "loadingFailed", self.loading_failed.as_ref());
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/CSS/#type-StyleSheetOrigin>
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum StyleSheetOrigin {
-        #[serde(rename = "injected")]
         Injected,
-        #[serde(rename = "user-agent")]
         UserAgent,
-        #[serde(rename = "inspector")]
         Inspector,
-        #[serde(rename = "regular")]
         Regular,
+    }
+
+    impl crate::ToValue for StyleSheetOrigin {
+        fn to_value(&self) -> serde_json::Value {
+            crate::str_value(match self {
+                Self::Injected => "injected",
+                Self::UserAgent => "user-agent",
+                Self::Inspector => "inspector",
+                Self::Regular => "regular",
+            })
+        }
     }
 
     use super::{CommandError, params_of};
 
-    #[derive(Clone, Debug, PartialEq)]
+    #[derive(Clone)]
     pub enum Command {
         /// <https://chromedevtools.github.io/devtools-protocol/tot/CSS/#method-disable>
         Disable(DisableParams),
@@ -584,351 +894,476 @@ pub mod css {
     }
 }
 
+#[rustfmt::skip]
 pub mod dom {
     /// <https://chromedevtools.github.io/devtools-protocol/tot/DOM/#type-BackendNodeId>
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
-    #[serde(transparent)]
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub struct BackendNodeId(pub i64);
 
+    impl crate::FromValue for BackendNodeId {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            crate::FromValue::from_value(value).map(Self)
+        }
+    }
+
+    impl crate::ToValue for BackendNodeId {
+        fn to_value(&self) -> serde_json::Value {
+            self.0.to_value()
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/DOM/#type-NodeId>
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
-    #[serde(transparent)]
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub struct NodeId(pub i64);
 
-    /// <https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-describeNode>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
-    pub struct DescribeNodeParams {
-        #[serde(rename = "nodeId")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub node_id: Option<NodeId>,
-        #[serde(rename = "backendNodeId")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub backend_node_id: Option<BackendNodeId>,
-        #[serde(rename = "objectId")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub object_id: Option<super::runtime::RemoteObjectId>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub depth: Option<i64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub pierce: Option<bool>,
+    impl crate::FromValue for NodeId {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            crate::FromValue::from_value(value).map(Self)
+        }
+    }
+
+    impl crate::ToValue for NodeId {
+        fn to_value(&self) -> serde_json::Value {
+            self.0.to_value()
+        }
     }
 
     /// <https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-describeNode>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
+    pub struct DescribeNodeParams {
+        pub node_id: Option<NodeId>,
+        pub backend_node_id: Option<BackendNodeId>,
+        pub object_id: Option<super::runtime::RemoteObjectId>,
+        pub depth: Option<i64>,
+        pub pierce: Option<bool>,
+    }
+
+    impl crate::FromValue for DescribeNodeParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                node_id: crate::opt_parse(map, "nodeId")?,
+                backend_node_id: crate::opt_parse(map, "backendNodeId")?,
+                object_id: crate::opt_parse(map, "objectId")?,
+                depth: crate::opt_parse(map, "depth")?,
+                pierce: crate::opt_parse(map, "pierce")?,
+            })
+        }
+    }
+
+    /// <https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-describeNode>
+    #[derive(Clone)]
     pub struct DescribeNodeResult {
         pub node: Node,
     }
 
+    impl crate::ToValue for DescribeNodeResult {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "node", &self.node);
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/DOM/#type-Node>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct Node {
-        #[serde(rename = "nodeId")]
         pub node_id: NodeId,
-        #[serde(rename = "parentId")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub parent_id: Option<NodeId>,
-        #[serde(rename = "backendNodeId")]
         pub backend_node_id: BackendNodeId,
-        #[serde(rename = "nodeType")]
         pub node_type: i64,
-        #[serde(rename = "nodeName")]
         pub node_name: String,
-        #[serde(rename = "localName")]
         pub local_name: String,
-        #[serde(rename = "nodeValue")]
         pub node_value: String,
-        #[serde(rename = "childNodeCount")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub child_node_count: Option<i64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub children: Option<Vec<Node>>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub attributes: Option<Vec<String>>,
-        #[serde(rename = "documentURL")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub document_url: Option<String>,
-        #[serde(rename = "baseURL")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub base_url: Option<String>,
-        #[serde(rename = "publicId")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub public_id: Option<String>,
-        #[serde(rename = "systemId")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub system_id: Option<String>,
-        #[serde(rename = "internalSubset")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub internal_subset: Option<String>,
-        #[serde(rename = "xmlVersion")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub xml_version: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub name: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub value: Option<String>,
-        #[serde(rename = "pseudoType")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub pseudo_type: Option<PseudoType>,
-        #[serde(rename = "pseudoIdentifier")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub pseudo_identifier: Option<String>,
-        #[serde(rename = "shadowRootType")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub shadow_root_type: Option<ShadowRootType>,
-        #[serde(rename = "frameId")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub frame_id: Option<super::page::FrameId>,
-        #[serde(rename = "contentDocument")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub content_document: Option<Box<Node>>,
-        #[serde(rename = "shadowRoots")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub shadow_roots: Option<Vec<Node>>,
-        #[serde(rename = "templateContent")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub template_content: Option<Box<Node>>,
-        #[serde(rename = "pseudoElements")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub pseudo_elements: Option<Vec<Node>>,
-        #[serde(rename = "importedDocument")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub imported_document: Option<Box<Node>>,
-        #[serde(rename = "distributedNodes")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub distributed_nodes: Option<Vec<BackendNode>>,
-        #[serde(rename = "isSVG")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub is_svg: Option<bool>,
-        #[serde(rename = "compatibilityMode")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub compatibility_mode: Option<CompatibilityMode>,
-        #[serde(rename = "assignedSlot")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub assigned_slot: Option<BackendNode>,
-        #[serde(rename = "isScrollable")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub is_scrollable: Option<bool>,
-        #[serde(rename = "affectedByStartingStyles")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub affected_by_starting_styles: Option<bool>,
-        #[serde(rename = "adoptedStyleSheets")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub adopted_style_sheets: Option<Vec<StyleSheetId>>,
-        #[serde(rename = "adProvenance")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub ad_provenance: Option<super::network::AdProvenance>,
     }
 
+    impl crate::ToValue for Node {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "nodeId", &self.node_id);
+            crate::put_opt(&mut map, "parentId", self.parent_id.as_ref());
+            crate::put_val(&mut map, "backendNodeId", &self.backend_node_id);
+            crate::put_val(&mut map, "nodeType", &self.node_type);
+            crate::put_val(&mut map, "nodeName", &self.node_name);
+            crate::put_val(&mut map, "localName", &self.local_name);
+            crate::put_val(&mut map, "nodeValue", &self.node_value);
+            crate::put_opt(&mut map, "childNodeCount", self.child_node_count.as_ref());
+            crate::put_opt(&mut map, "children", self.children.as_ref());
+            crate::put_opt(&mut map, "attributes", self.attributes.as_ref());
+            crate::put_opt(&mut map, "documentURL", self.document_url.as_ref());
+            crate::put_opt(&mut map, "baseURL", self.base_url.as_ref());
+            crate::put_opt(&mut map, "publicId", self.public_id.as_ref());
+            crate::put_opt(&mut map, "systemId", self.system_id.as_ref());
+            crate::put_opt(&mut map, "internalSubset", self.internal_subset.as_ref());
+            crate::put_opt(&mut map, "xmlVersion", self.xml_version.as_ref());
+            crate::put_opt(&mut map, "name", self.name.as_ref());
+            crate::put_opt(&mut map, "value", self.value.as_ref());
+            crate::put_opt(&mut map, "pseudoType", self.pseudo_type.as_ref());
+            crate::put_opt(&mut map, "pseudoIdentifier", self.pseudo_identifier.as_ref());
+            crate::put_opt(&mut map, "shadowRootType", self.shadow_root_type.as_ref());
+            crate::put_opt(&mut map, "frameId", self.frame_id.as_ref());
+            crate::put_opt(&mut map, "contentDocument", self.content_document.as_ref());
+            crate::put_opt(&mut map, "shadowRoots", self.shadow_roots.as_ref());
+            crate::put_opt(&mut map, "templateContent", self.template_content.as_ref());
+            crate::put_opt(&mut map, "pseudoElements", self.pseudo_elements.as_ref());
+            crate::put_opt(&mut map, "importedDocument", self.imported_document.as_ref());
+            crate::put_opt(&mut map, "distributedNodes", self.distributed_nodes.as_ref());
+            crate::put_opt(&mut map, "isSVG", self.is_svg.as_ref());
+            crate::put_opt(&mut map, "compatibilityMode", self.compatibility_mode.as_ref());
+            crate::put_opt(&mut map, "assignedSlot", self.assigned_slot.as_ref());
+            crate::put_opt(&mut map, "isScrollable", self.is_scrollable.as_ref());
+            crate::put_opt(&mut map, "affectedByStartingStyles", self.affected_by_starting_styles.as_ref());
+            crate::put_opt(&mut map, "adoptedStyleSheets", self.adopted_style_sheets.as_ref());
+            crate::put_opt(&mut map, "adProvenance", self.ad_provenance.as_ref());
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/DOM/#type-PseudoType>
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum PseudoType {
-        #[serde(rename = "first-line")]
         FirstLine,
-        #[serde(rename = "first-letter")]
         FirstLetter,
-        #[serde(rename = "checkmark")]
         Checkmark,
-        #[serde(rename = "before")]
         Before,
-        #[serde(rename = "after")]
         After,
-        #[serde(rename = "expand-icon")]
         ExpandIcon,
-        #[serde(rename = "picker-icon")]
         PickerIcon,
-        #[serde(rename = "interest-button")]
         InterestButton,
-        #[serde(rename = "marker")]
         Marker,
-        #[serde(rename = "backdrop")]
         Backdrop,
-        #[serde(rename = "column")]
         Column,
-        #[serde(rename = "selection")]
         Selection,
-        #[serde(rename = "search-text")]
         SearchText,
-        #[serde(rename = "target-text")]
         TargetText,
-        #[serde(rename = "spelling-error")]
         SpellingError,
-        #[serde(rename = "grammar-error")]
         GrammarError,
-        #[serde(rename = "highlight")]
         Highlight,
-        #[serde(rename = "first-line-inherited")]
         FirstLineInherited,
-        #[serde(rename = "scroll-marker")]
         ScrollMarker,
-        #[serde(rename = "scroll-marker-group")]
         ScrollMarkerGroup,
-        #[serde(rename = "scroll-button")]
         ScrollButton,
-        #[serde(rename = "scrollbar")]
         Scrollbar,
-        #[serde(rename = "scrollbar-thumb")]
         ScrollbarThumb,
-        #[serde(rename = "scrollbar-button")]
         ScrollbarButton,
-        #[serde(rename = "scrollbar-track")]
         ScrollbarTrack,
-        #[serde(rename = "scrollbar-track-piece")]
         ScrollbarTrackPiece,
-        #[serde(rename = "scrollbar-corner")]
         ScrollbarCorner,
-        #[serde(rename = "resizer")]
         Resizer,
-        #[serde(rename = "input-list-button")]
         InputListButton,
-        #[serde(rename = "view-transition")]
         ViewTransition,
-        #[serde(rename = "view-transition-group")]
         ViewTransitionGroup,
-        #[serde(rename = "view-transition-image-pair")]
         ViewTransitionImagePair,
-        #[serde(rename = "view-transition-group-children")]
         ViewTransitionGroupChildren,
-        #[serde(rename = "view-transition-old")]
         ViewTransitionOld,
-        #[serde(rename = "view-transition-new")]
         ViewTransitionNew,
-        #[serde(rename = "placeholder")]
         Placeholder,
-        #[serde(rename = "file-selector-button")]
         FileSelectorButton,
-        #[serde(rename = "details-content")]
         DetailsContent,
-        #[serde(rename = "picker")]
         Picker,
-        #[serde(rename = "select-listbox")]
         SelectListbox,
-        #[serde(rename = "permission-icon")]
         PermissionIcon,
-        #[serde(rename = "overscroll-area-parent")]
         OverscrollAreaParent,
-        #[serde(rename = "skeleton")]
         Skeleton,
     }
 
+    impl crate::ToValue for PseudoType {
+        fn to_value(&self) -> serde_json::Value {
+            crate::str_value(match self {
+                Self::FirstLine => "first-line",
+                Self::FirstLetter => "first-letter",
+                Self::Checkmark => "checkmark",
+                Self::Before => "before",
+                Self::After => "after",
+                Self::ExpandIcon => "expand-icon",
+                Self::PickerIcon => "picker-icon",
+                Self::InterestButton => "interest-button",
+                Self::Marker => "marker",
+                Self::Backdrop => "backdrop",
+                Self::Column => "column",
+                Self::Selection => "selection",
+                Self::SearchText => "search-text",
+                Self::TargetText => "target-text",
+                Self::SpellingError => "spelling-error",
+                Self::GrammarError => "grammar-error",
+                Self::Highlight => "highlight",
+                Self::FirstLineInherited => "first-line-inherited",
+                Self::ScrollMarker => "scroll-marker",
+                Self::ScrollMarkerGroup => "scroll-marker-group",
+                Self::ScrollButton => "scroll-button",
+                Self::Scrollbar => "scrollbar",
+                Self::ScrollbarThumb => "scrollbar-thumb",
+                Self::ScrollbarButton => "scrollbar-button",
+                Self::ScrollbarTrack => "scrollbar-track",
+                Self::ScrollbarTrackPiece => "scrollbar-track-piece",
+                Self::ScrollbarCorner => "scrollbar-corner",
+                Self::Resizer => "resizer",
+                Self::InputListButton => "input-list-button",
+                Self::ViewTransition => "view-transition",
+                Self::ViewTransitionGroup => "view-transition-group",
+                Self::ViewTransitionImagePair => "view-transition-image-pair",
+                Self::ViewTransitionGroupChildren => "view-transition-group-children",
+                Self::ViewTransitionOld => "view-transition-old",
+                Self::ViewTransitionNew => "view-transition-new",
+                Self::Placeholder => "placeholder",
+                Self::FileSelectorButton => "file-selector-button",
+                Self::DetailsContent => "details-content",
+                Self::Picker => "picker",
+                Self::SelectListbox => "select-listbox",
+                Self::PermissionIcon => "permission-icon",
+                Self::OverscrollAreaParent => "overscroll-area-parent",
+                Self::Skeleton => "skeleton",
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/DOM/#type-ShadowRootType>
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum ShadowRootType {
-        #[serde(rename = "user-agent")]
         UserAgent,
-        #[serde(rename = "open")]
         Open,
-        #[serde(rename = "closed")]
         Closed,
     }
 
+    impl crate::ToValue for ShadowRootType {
+        fn to_value(&self) -> serde_json::Value {
+            crate::str_value(match self {
+                Self::UserAgent => "user-agent",
+                Self::Open => "open",
+                Self::Closed => "closed",
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/DOM/#type-BackendNode>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct BackendNode {
-        #[serde(rename = "nodeType")]
         pub node_type: i64,
-        #[serde(rename = "nodeName")]
         pub node_name: String,
-        #[serde(rename = "backendNodeId")]
         pub backend_node_id: BackendNodeId,
     }
 
+    impl crate::ToValue for BackendNode {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "nodeType", &self.node_type);
+            crate::put_val(&mut map, "nodeName", &self.node_name);
+            crate::put_val(&mut map, "backendNodeId", &self.backend_node_id);
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/DOM/#type-CompatibilityMode>
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum CompatibilityMode {
-        #[serde(rename = "QuirksMode")]
         QuirksMode,
-        #[serde(rename = "LimitedQuirksMode")]
         LimitedQuirksMode,
-        #[serde(rename = "NoQuirksMode")]
         NoQuirksMode,
     }
 
+    impl crate::ToValue for CompatibilityMode {
+        fn to_value(&self) -> serde_json::Value {
+            crate::str_value(match self {
+                Self::QuirksMode => "QuirksMode",
+                Self::LimitedQuirksMode => "LimitedQuirksMode",
+                Self::NoQuirksMode => "NoQuirksMode",
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/DOM/#type-StyleSheetId>
-    #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
-    #[serde(transparent)]
+    #[derive(Clone, Debug, Eq, Hash, PartialEq)]
     pub struct StyleSheetId(pub String);
 
+    impl crate::ToValue for StyleSheetId {
+        fn to_value(&self) -> serde_json::Value {
+            self.0.to_value()
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-disable>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct DisableParams {}
 
+    impl crate::FromValue for DisableParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let _ = crate::as_object(value)?;
+            Ok(Self {})
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-disable>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct DisableResult {}
 
+    impl crate::ToValue for DisableResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-enable>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct EnableParams {
-        #[serde(rename = "includeWhitespace")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub include_whitespace: Option<EnableIncludeWhitespace>,
     }
 
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    impl crate::FromValue for EnableParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                include_whitespace: crate::opt_parse(map, "includeWhitespace")?,
+            })
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum EnableIncludeWhitespace {
-        #[serde(rename = "none")]
         None,
-        #[serde(rename = "all")]
         All,
     }
 
+    impl crate::FromValue for EnableIncludeWhitespace {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            match crate::as_str(value)? {
+                "none" => Ok(Self::None),
+                "all" => Ok(Self::All),
+                _ => Err(crate::err("invalid EnableIncludeWhitespace")),
+            }
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-enable>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct EnableResult {}
 
+    impl crate::ToValue for EnableResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-focus>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct FocusParams {
-        #[serde(rename = "nodeId")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub node_id: Option<NodeId>,
-        #[serde(rename = "backendNodeId")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub backend_node_id: Option<BackendNodeId>,
-        #[serde(rename = "objectId")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub object_id: Option<super::runtime::RemoteObjectId>,
     }
 
+    impl crate::FromValue for FocusParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                node_id: crate::opt_parse(map, "nodeId")?,
+                backend_node_id: crate::opt_parse(map, "backendNodeId")?,
+                object_id: crate::opt_parse(map, "objectId")?,
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-focus>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct FocusResult {}
 
-    /// <https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-getAttributes>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
-    pub struct GetAttributesParams {
-        #[serde(rename = "nodeId")]
-        pub node_id: NodeId,
+    impl crate::ToValue for FocusResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
     }
 
     /// <https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-getAttributes>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
+    pub struct GetAttributesParams {
+        pub node_id: NodeId,
+    }
+
+    impl crate::FromValue for GetAttributesParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                node_id: crate::req_parse(map, "nodeId")?,
+            })
+        }
+    }
+
+    /// <https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-getAttributes>
+    #[derive(Clone)]
     pub struct GetAttributesResult {
         pub attributes: Vec<String>,
     }
 
-    /// <https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-getBoxModel>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
-    pub struct GetBoxModelParams {
-        #[serde(rename = "nodeId")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub node_id: Option<NodeId>,
-        #[serde(rename = "backendNodeId")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub backend_node_id: Option<BackendNodeId>,
-        #[serde(rename = "objectId")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub object_id: Option<super::runtime::RemoteObjectId>,
+    impl crate::ToValue for GetAttributesResult {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "attributes", &self.attributes);
+            serde_json::Value::Object(map)
+        }
     }
 
     /// <https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-getBoxModel>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
+    pub struct GetBoxModelParams {
+        pub node_id: Option<NodeId>,
+        pub backend_node_id: Option<BackendNodeId>,
+        pub object_id: Option<super::runtime::RemoteObjectId>,
+    }
+
+    impl crate::FromValue for GetBoxModelParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                node_id: crate::opt_parse(map, "nodeId")?,
+                backend_node_id: crate::opt_parse(map, "backendNodeId")?,
+                object_id: crate::opt_parse(map, "objectId")?,
+            })
+        }
+    }
+
+    /// <https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-getBoxModel>
+    #[derive(Clone)]
     pub struct GetBoxModelResult {
         pub model: BoxModel,
     }
 
+    impl crate::ToValue for GetBoxModelResult {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "model", &self.model);
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/DOM/#type-BoxModel>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct BoxModel {
         pub content: Quad,
         pub padding: Quad,
@@ -936,216 +1371,383 @@ pub mod dom {
         pub margin: Quad,
         pub width: i64,
         pub height: i64,
-        #[serde(rename = "shapeOutside")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub shape_outside: Option<ShapeOutsideInfo>,
+    }
+
+    impl crate::ToValue for BoxModel {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "content", &self.content);
+            crate::put_val(&mut map, "padding", &self.padding);
+            crate::put_val(&mut map, "border", &self.border);
+            crate::put_val(&mut map, "margin", &self.margin);
+            crate::put_val(&mut map, "width", &self.width);
+            crate::put_val(&mut map, "height", &self.height);
+            crate::put_opt(&mut map, "shapeOutside", self.shape_outside.as_ref());
+            serde_json::Value::Object(map)
+        }
     }
 
     /// <https://chromedevtools.github.io/devtools-protocol/tot/DOM/#type-Quad>
     pub type Quad = Vec<f64>;
 
     /// <https://chromedevtools.github.io/devtools-protocol/tot/DOM/#type-ShapeOutsideInfo>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct ShapeOutsideInfo {
         pub bounds: Quad,
         pub shape: Vec<serde_json::Value>,
-        #[serde(rename = "marginShape")]
         pub margin_shape: Vec<serde_json::Value>,
     }
 
-    /// <https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-getContentQuads>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
-    pub struct GetContentQuadsParams {
-        #[serde(rename = "nodeId")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub node_id: Option<NodeId>,
-        #[serde(rename = "backendNodeId")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub backend_node_id: Option<BackendNodeId>,
-        #[serde(rename = "objectId")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub object_id: Option<super::runtime::RemoteObjectId>,
+    impl crate::ToValue for ShapeOutsideInfo {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "bounds", &self.bounds);
+            crate::put_val(&mut map, "shape", &self.shape);
+            crate::put_val(&mut map, "marginShape", &self.margin_shape);
+            serde_json::Value::Object(map)
+        }
     }
 
     /// <https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-getContentQuads>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
+    pub struct GetContentQuadsParams {
+        pub node_id: Option<NodeId>,
+        pub backend_node_id: Option<BackendNodeId>,
+        pub object_id: Option<super::runtime::RemoteObjectId>,
+    }
+
+    impl crate::FromValue for GetContentQuadsParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                node_id: crate::opt_parse(map, "nodeId")?,
+                backend_node_id: crate::opt_parse(map, "backendNodeId")?,
+                object_id: crate::opt_parse(map, "objectId")?,
+            })
+        }
+    }
+
+    /// <https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-getContentQuads>
+    #[derive(Clone)]
     pub struct GetContentQuadsResult {
         pub quads: Vec<Quad>,
     }
 
-    /// <https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-getDocument>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
-    pub struct GetDocumentParams {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub depth: Option<i64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub pierce: Option<bool>,
+    impl crate::ToValue for GetContentQuadsResult {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "quads", &self.quads);
+            serde_json::Value::Object(map)
+        }
     }
 
     /// <https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-getDocument>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
+    pub struct GetDocumentParams {
+        pub depth: Option<i64>,
+        pub pierce: Option<bool>,
+    }
+
+    impl crate::FromValue for GetDocumentParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                depth: crate::opt_parse(map, "depth")?,
+                pierce: crate::opt_parse(map, "pierce")?,
+            })
+        }
+    }
+
+    /// <https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-getDocument>
+    #[derive(Clone)]
     pub struct GetDocumentResult {
         pub root: Node,
     }
 
+    impl crate::ToValue for GetDocumentResult {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "root", &self.root);
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-getNodeForLocation>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct GetNodeForLocationParams {
         pub x: i64,
         pub y: i64,
-        #[serde(rename = "includeUserAgentShadowDOM")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub include_user_agent_shadow_dom: Option<bool>,
-        #[serde(rename = "ignorePointerEventsNone")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub ignore_pointer_events_none: Option<bool>,
     }
 
+    impl crate::FromValue for GetNodeForLocationParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                x: crate::req_parse(map, "x")?,
+                y: crate::req_parse(map, "y")?,
+                include_user_agent_shadow_dom: crate::opt_parse(map, "includeUserAgentShadowDOM")?,
+                ignore_pointer_events_none: crate::opt_parse(map, "ignorePointerEventsNone")?,
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-getNodeForLocation>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct GetNodeForLocationResult {
-        #[serde(rename = "backendNodeId")]
         pub backend_node_id: BackendNodeId,
-        #[serde(rename = "frameId")]
         pub frame_id: super::page::FrameId,
-        #[serde(rename = "nodeId")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub node_id: Option<NodeId>,
     }
 
+    impl crate::ToValue for GetNodeForLocationResult {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "backendNodeId", &self.backend_node_id);
+            crate::put_val(&mut map, "frameId", &self.frame_id);
+            crate::put_opt(&mut map, "nodeId", self.node_id.as_ref());
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-getOuterHTML>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct GetOuterHtmlParams {
-        #[serde(rename = "nodeId")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub node_id: Option<NodeId>,
-        #[serde(rename = "backendNodeId")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub backend_node_id: Option<BackendNodeId>,
-        #[serde(rename = "objectId")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub object_id: Option<super::runtime::RemoteObjectId>,
-        #[serde(rename = "includeShadowDOM")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub include_shadow_dom: Option<bool>,
     }
 
+    impl crate::FromValue for GetOuterHtmlParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                node_id: crate::opt_parse(map, "nodeId")?,
+                backend_node_id: crate::opt_parse(map, "backendNodeId")?,
+                object_id: crate::opt_parse(map, "objectId")?,
+                include_shadow_dom: crate::opt_parse(map, "includeShadowDOM")?,
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-getOuterHTML>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct GetOuterHtmlResult {
-        #[serde(rename = "outerHTML")]
         pub outer_html: String,
     }
 
+    impl crate::ToValue for GetOuterHtmlResult {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "outerHTML", &self.outer_html);
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-querySelector>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct QuerySelectorParams {
-        #[serde(rename = "nodeId")]
         pub node_id: NodeId,
         pub selector: String,
+    }
+
+    impl crate::FromValue for QuerySelectorParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                node_id: crate::req_parse(map, "nodeId")?,
+                selector: crate::req_parse(map, "selector")?,
+            })
+        }
     }
 
     /// <https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-querySelector>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct QuerySelectorResult {
-        #[serde(rename = "nodeId")]
         pub node_id: NodeId,
     }
 
+    impl crate::ToValue for QuerySelectorResult {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "nodeId", &self.node_id);
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-querySelectorAll>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct QuerySelectorAllParams {
-        #[serde(rename = "nodeId")]
         pub node_id: NodeId,
         pub selector: String,
     }
 
+    impl crate::FromValue for QuerySelectorAllParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                node_id: crate::req_parse(map, "nodeId")?,
+                selector: crate::req_parse(map, "selector")?,
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-querySelectorAll>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct QuerySelectorAllResult {
-        #[serde(rename = "nodeIds")]
         pub node_ids: Vec<NodeId>,
     }
 
+    impl crate::ToValue for QuerySelectorAllResult {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "nodeIds", &self.node_ids);
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-removeAttribute>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct RemoveAttributeParams {
-        #[serde(rename = "nodeId")]
         pub node_id: NodeId,
         pub name: String,
     }
 
+    impl crate::FromValue for RemoveAttributeParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                node_id: crate::req_parse(map, "nodeId")?,
+                name: crate::req_parse(map, "name")?,
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-removeAttribute>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct RemoveAttributeResult {}
 
-    /// <https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-removeNode>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
-    pub struct RemoveNodeParams {
-        #[serde(rename = "nodeId")]
-        pub node_id: NodeId,
+    impl crate::ToValue for RemoveAttributeResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
     }
 
     /// <https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-removeNode>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
+    pub struct RemoveNodeParams {
+        pub node_id: NodeId,
+    }
+
+    impl crate::FromValue for RemoveNodeParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                node_id: crate::req_parse(map, "nodeId")?,
+            })
+        }
+    }
+
+    /// <https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-removeNode>
+    #[derive(Clone)]
     pub struct RemoveNodeResult {}
 
+    impl crate::ToValue for RemoveNodeResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-requestChildNodes>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct RequestChildNodesParams {
-        #[serde(rename = "nodeId")]
         pub node_id: NodeId,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub depth: Option<i64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub pierce: Option<bool>,
     }
 
+    impl crate::FromValue for RequestChildNodesParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                node_id: crate::req_parse(map, "nodeId")?,
+                depth: crate::opt_parse(map, "depth")?,
+                pierce: crate::opt_parse(map, "pierce")?,
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-requestChildNodes>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct RequestChildNodesResult {}
 
-    /// <https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-resolveNode>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
-    pub struct ResolveNodeParams {
-        #[serde(rename = "nodeId")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub node_id: Option<NodeId>,
-        #[serde(rename = "backendNodeId")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub backend_node_id: Option<BackendNodeId>,
-        #[serde(rename = "objectGroup")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub object_group: Option<String>,
-        #[serde(rename = "executionContextId")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub execution_context_id: Option<super::runtime::ExecutionContextId>,
+    impl crate::ToValue for RequestChildNodesResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
     }
 
     /// <https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-resolveNode>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
+    pub struct ResolveNodeParams {
+        pub node_id: Option<NodeId>,
+        pub backend_node_id: Option<BackendNodeId>,
+        pub object_group: Option<String>,
+        pub execution_context_id: Option<super::runtime::ExecutionContextId>,
+    }
+
+    impl crate::FromValue for ResolveNodeParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                node_id: crate::opt_parse(map, "nodeId")?,
+                backend_node_id: crate::opt_parse(map, "backendNodeId")?,
+                object_group: crate::opt_parse(map, "objectGroup")?,
+                execution_context_id: crate::opt_parse(map, "executionContextId")?,
+            })
+        }
+    }
+
+    /// <https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-resolveNode>
+    #[derive(Clone)]
     pub struct ResolveNodeResult {
         pub object: super::runtime::RemoteObject,
     }
 
+    impl crate::ToValue for ResolveNodeResult {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "object", &self.object);
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-scrollIntoViewIfNeeded>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct ScrollIntoViewIfNeededParams {
-        #[serde(rename = "nodeId")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub node_id: Option<NodeId>,
-        #[serde(rename = "backendNodeId")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub backend_node_id: Option<BackendNodeId>,
-        #[serde(rename = "objectId")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub object_id: Option<super::runtime::RemoteObjectId>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub rect: Option<Rect>,
     }
 
+    impl crate::FromValue for ScrollIntoViewIfNeededParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                node_id: crate::opt_parse(map, "nodeId")?,
+                backend_node_id: crate::opt_parse(map, "backendNodeId")?,
+                object_id: crate::opt_parse(map, "objectId")?,
+                rect: crate::opt_parse(map, "rect")?,
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/DOM/#type-Rect>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct Rect {
         pub x: f64,
         pub y: f64,
@@ -1153,55 +1755,123 @@ pub mod dom {
         pub height: f64,
     }
 
+    impl crate::FromValue for Rect {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                x: crate::req_parse(map, "x")?,
+                y: crate::req_parse(map, "y")?,
+                width: crate::req_parse(map, "width")?,
+                height: crate::req_parse(map, "height")?,
+            })
+        }
+    }
+
+    impl crate::ToValue for Rect {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "x", &self.x);
+            crate::put_val(&mut map, "y", &self.y);
+            crate::put_val(&mut map, "width", &self.width);
+            crate::put_val(&mut map, "height", &self.height);
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-scrollIntoViewIfNeeded>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct ScrollIntoViewIfNeededResult {}
 
+    impl crate::ToValue for ScrollIntoViewIfNeededResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-setAttributeValue>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct SetAttributeValueParams {
-        #[serde(rename = "nodeId")]
         pub node_id: NodeId,
         pub name: String,
         pub value: String,
     }
 
+    impl crate::FromValue for SetAttributeValueParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                node_id: crate::req_parse(map, "nodeId")?,
+                name: crate::req_parse(map, "name")?,
+                value: crate::req_parse(map, "value")?,
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-setAttributeValue>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct SetAttributeValueResult {}
 
-    /// <https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-setFileInputFiles>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
-    pub struct SetFileInputFilesParams {
-        pub files: Vec<String>,
-        #[serde(rename = "nodeId")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub node_id: Option<NodeId>,
-        #[serde(rename = "backendNodeId")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub backend_node_id: Option<BackendNodeId>,
-        #[serde(rename = "objectId")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub object_id: Option<super::runtime::RemoteObjectId>,
+    impl crate::ToValue for SetAttributeValueResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
     }
 
     /// <https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-setFileInputFiles>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
+    pub struct SetFileInputFilesParams {
+        pub files: Vec<String>,
+        pub node_id: Option<NodeId>,
+        pub backend_node_id: Option<BackendNodeId>,
+        pub object_id: Option<super::runtime::RemoteObjectId>,
+    }
+
+    impl crate::FromValue for SetFileInputFilesParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                files: crate::req_parse(map, "files")?,
+                node_id: crate::opt_parse(map, "nodeId")?,
+                backend_node_id: crate::opt_parse(map, "backendNodeId")?,
+                object_id: crate::opt_parse(map, "objectId")?,
+            })
+        }
+    }
+
+    /// <https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-setFileInputFiles>
+    #[derive(Clone)]
     pub struct SetFileInputFilesResult {}
 
+    impl crate::ToValue for SetFileInputFilesResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/DOM/#type-RGBA>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct Rgba {
         pub r: i64,
         pub g: i64,
         pub b: i64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub a: Option<f64>,
+    }
+
+    impl crate::FromValue for Rgba {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                r: crate::req_parse(map, "r")?,
+                g: crate::req_parse(map, "g")?,
+                b: crate::req_parse(map, "b")?,
+                a: crate::opt_parse(map, "a")?,
+            })
+        }
     }
 
     use super::{CommandError, params_of};
 
-    #[derive(Clone, Debug, PartialEq)]
+    #[derive(Clone)]
     pub enum Command {
         /// <https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-describeNode>
         DescribeNode(DescribeNodeParams),
@@ -1274,296 +1944,529 @@ pub mod dom {
     }
 }
 
+#[rustfmt::skip]
 pub mod emulation {
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-clearDeviceMetricsOverride>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct ClearDeviceMetricsOverrideParams {}
 
+    impl crate::FromValue for ClearDeviceMetricsOverrideParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let _ = crate::as_object(value)?;
+            Ok(Self {})
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-clearDeviceMetricsOverride>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct ClearDeviceMetricsOverrideResult {}
 
+    impl crate::ToValue for ClearDeviceMetricsOverrideResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-clearGeolocationOverride>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct ClearGeolocationOverrideParams {}
 
+    impl crate::FromValue for ClearGeolocationOverrideParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let _ = crate::as_object(value)?;
+            Ok(Self {})
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-clearGeolocationOverride>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct ClearGeolocationOverrideResult {}
 
+    impl crate::ToValue for ClearGeolocationOverrideResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setDefaultBackgroundColorOverride>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct SetDefaultBackgroundColorOverrideParams {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub color: Option<super::dom::Rgba>,
     }
 
+    impl crate::FromValue for SetDefaultBackgroundColorOverrideParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                color: crate::opt_parse(map, "color")?,
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setDefaultBackgroundColorOverride>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct SetDefaultBackgroundColorOverrideResult {}
 
+    impl crate::ToValue for SetDefaultBackgroundColorOverrideResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setDeviceMetricsOverride>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct SetDeviceMetricsOverrideParams {
         pub width: i64,
         pub height: i64,
-        #[serde(rename = "deviceScaleFactor")]
         pub device_scale_factor: f64,
         pub mobile: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub scale: Option<f64>,
-        #[serde(rename = "screenWidth")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub screen_width: Option<i64>,
-        #[serde(rename = "screenHeight")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub screen_height: Option<i64>,
-        #[serde(rename = "positionX")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub position_x: Option<i64>,
-        #[serde(rename = "positionY")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub position_y: Option<i64>,
-        #[serde(rename = "dontSetVisibleSize")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub dont_set_visible_size: Option<bool>,
-        #[serde(rename = "screenOrientation")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub screen_orientation: Option<ScreenOrientation>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub viewport: Option<super::page::Viewport>,
-        #[serde(rename = "displayFeature")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub display_feature: Option<DisplayFeature>,
-        #[serde(rename = "devicePosture")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub device_posture: Option<DevicePosture>,
-        #[serde(rename = "scrollbarType")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub scrollbar_type: Option<SetDeviceMetricsOverrideScrollbarType>,
-        #[serde(rename = "screenOrientationLockEmulation")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub screen_orientation_lock_emulation: Option<bool>,
-        #[serde(rename = "viewportMeta")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub viewport_meta: Option<SetDeviceMetricsOverrideViewportMeta>,
-        #[serde(rename = "textLayoutMode")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub text_layout_mode: Option<SetDeviceMetricsOverrideTextLayoutMode>,
     }
 
+    impl crate::FromValue for SetDeviceMetricsOverrideParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                width: crate::req_parse(map, "width")?,
+                height: crate::req_parse(map, "height")?,
+                device_scale_factor: crate::req_parse(map, "deviceScaleFactor")?,
+                mobile: crate::req_parse(map, "mobile")?,
+                scale: crate::opt_parse(map, "scale")?,
+                screen_width: crate::opt_parse(map, "screenWidth")?,
+                screen_height: crate::opt_parse(map, "screenHeight")?,
+                position_x: crate::opt_parse(map, "positionX")?,
+                position_y: crate::opt_parse(map, "positionY")?,
+                dont_set_visible_size: crate::opt_parse(map, "dontSetVisibleSize")?,
+                screen_orientation: crate::opt_parse(map, "screenOrientation")?,
+                viewport: crate::opt_parse(map, "viewport")?,
+                display_feature: crate::opt_parse(map, "displayFeature")?,
+                device_posture: crate::opt_parse(map, "devicePosture")?,
+                scrollbar_type: crate::opt_parse(map, "scrollbarType")?,
+                screen_orientation_lock_emulation: crate::opt_parse(map, "screenOrientationLockEmulation")?,
+                viewport_meta: crate::opt_parse(map, "viewportMeta")?,
+                text_layout_mode: crate::opt_parse(map, "textLayoutMode")?,
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#type-ScreenOrientation>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct ScreenOrientation {
         pub r#type: ScreenOrientationType,
         pub angle: i64,
     }
 
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    impl crate::FromValue for ScreenOrientation {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                r#type: crate::req_parse(map, "type")?,
+                angle: crate::req_parse(map, "angle")?,
+            })
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum ScreenOrientationType {
-        #[serde(rename = "portraitPrimary")]
         PortraitPrimary,
-        #[serde(rename = "portraitSecondary")]
         PortraitSecondary,
-        #[serde(rename = "landscapePrimary")]
         LandscapePrimary,
-        #[serde(rename = "landscapeSecondary")]
         LandscapeSecondary,
     }
 
+    impl crate::FromValue for ScreenOrientationType {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            match crate::as_str(value)? {
+                "portraitPrimary" => Ok(Self::PortraitPrimary),
+                "portraitSecondary" => Ok(Self::PortraitSecondary),
+                "landscapePrimary" => Ok(Self::LandscapePrimary),
+                "landscapeSecondary" => Ok(Self::LandscapeSecondary),
+                _ => Err(crate::err("invalid ScreenOrientationType")),
+            }
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#type-DisplayFeature>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct DisplayFeature {
         pub orientation: DisplayFeatureOrientation,
         pub offset: i64,
-        #[serde(rename = "maskLength")]
         pub mask_length: i64,
     }
 
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    impl crate::FromValue for DisplayFeature {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                orientation: crate::req_parse(map, "orientation")?,
+                offset: crate::req_parse(map, "offset")?,
+                mask_length: crate::req_parse(map, "maskLength")?,
+            })
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum DisplayFeatureOrientation {
-        #[serde(rename = "vertical")]
         Vertical,
-        #[serde(rename = "horizontal")]
         Horizontal,
     }
 
+    impl crate::FromValue for DisplayFeatureOrientation {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            match crate::as_str(value)? {
+                "vertical" => Ok(Self::Vertical),
+                "horizontal" => Ok(Self::Horizontal),
+                _ => Err(crate::err("invalid DisplayFeatureOrientation")),
+            }
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#type-DevicePosture>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct DevicePosture {
         pub r#type: DevicePostureType,
     }
 
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    impl crate::FromValue for DevicePosture {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                r#type: crate::req_parse(map, "type")?,
+            })
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum DevicePostureType {
-        #[serde(rename = "continuous")]
         Continuous,
-        #[serde(rename = "folded")]
         Folded,
     }
 
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    impl crate::FromValue for DevicePostureType {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            match crate::as_str(value)? {
+                "continuous" => Ok(Self::Continuous),
+                "folded" => Ok(Self::Folded),
+                _ => Err(crate::err("invalid DevicePostureType")),
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum SetDeviceMetricsOverrideScrollbarType {
-        #[serde(rename = "overlay")]
         Overlay,
-        #[serde(rename = "classic")]
         Classic,
-        #[serde(rename = "default")]
         Default,
     }
 
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    impl crate::FromValue for SetDeviceMetricsOverrideScrollbarType {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            match crate::as_str(value)? {
+                "overlay" => Ok(Self::Overlay),
+                "classic" => Ok(Self::Classic),
+                "default" => Ok(Self::Default),
+                _ => Err(crate::err("invalid SetDeviceMetricsOverrideScrollbarType")),
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum SetDeviceMetricsOverrideViewportMeta {
-        #[serde(rename = "enable")]
         Enable,
-        #[serde(rename = "default")]
         Default,
     }
 
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    impl crate::FromValue for SetDeviceMetricsOverrideViewportMeta {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            match crate::as_str(value)? {
+                "enable" => Ok(Self::Enable),
+                "default" => Ok(Self::Default),
+                _ => Err(crate::err("invalid SetDeviceMetricsOverrideViewportMeta")),
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum SetDeviceMetricsOverrideTextLayoutMode {
-        #[serde(rename = "mobile")]
         Mobile,
-        #[serde(rename = "default")]
         Default,
+    }
+
+    impl crate::FromValue for SetDeviceMetricsOverrideTextLayoutMode {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            match crate::as_str(value)? {
+                "mobile" => Ok(Self::Mobile),
+                "default" => Ok(Self::Default),
+                _ => Err(crate::err("invalid SetDeviceMetricsOverrideTextLayoutMode")),
+            }
+        }
     }
 
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setDeviceMetricsOverride>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct SetDeviceMetricsOverrideResult {}
 
+    impl crate::ToValue for SetDeviceMetricsOverrideResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setEmulatedMedia>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct SetEmulatedMediaParams {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub media: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub features: Option<Vec<MediaFeature>>,
     }
 
+    impl crate::FromValue for SetEmulatedMediaParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                media: crate::opt_parse(map, "media")?,
+                features: crate::opt_parse(map, "features")?,
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#type-MediaFeature>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct MediaFeature {
         pub name: String,
         pub value: String,
     }
 
+    impl crate::FromValue for MediaFeature {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                name: crate::req_parse(map, "name")?,
+                value: crate::req_parse(map, "value")?,
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setEmulatedMedia>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct SetEmulatedMediaResult {}
 
+    impl crate::ToValue for SetEmulatedMediaResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setFocusEmulationEnabled>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct SetFocusEmulationEnabledParams {
         pub enabled: bool,
     }
 
+    impl crate::FromValue for SetFocusEmulationEnabledParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                enabled: crate::req_parse(map, "enabled")?,
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setFocusEmulationEnabled>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct SetFocusEmulationEnabledResult {}
 
+    impl crate::ToValue for SetFocusEmulationEnabledResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setGeolocationOverride>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct SetGeolocationOverrideParams {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub latitude: Option<f64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub longitude: Option<f64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub accuracy: Option<f64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub altitude: Option<f64>,
-        #[serde(rename = "altitudeAccuracy")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub altitude_accuracy: Option<f64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub heading: Option<f64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub speed: Option<f64>,
     }
 
+    impl crate::FromValue for SetGeolocationOverrideParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                latitude: crate::opt_parse(map, "latitude")?,
+                longitude: crate::opt_parse(map, "longitude")?,
+                accuracy: crate::opt_parse(map, "accuracy")?,
+                altitude: crate::opt_parse(map, "altitude")?,
+                altitude_accuracy: crate::opt_parse(map, "altitudeAccuracy")?,
+                heading: crate::opt_parse(map, "heading")?,
+                speed: crate::opt_parse(map, "speed")?,
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setGeolocationOverride>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct SetGeolocationOverrideResult {}
 
+    impl crate::ToValue for SetGeolocationOverrideResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setLocaleOverride>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct SetLocaleOverrideParams {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub locale: Option<String>,
     }
 
+    impl crate::FromValue for SetLocaleOverrideParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                locale: crate::opt_parse(map, "locale")?,
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setLocaleOverride>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct SetLocaleOverrideResult {}
 
+    impl crate::ToValue for SetLocaleOverrideResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setTimezoneOverride>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct SetTimezoneOverrideParams {
-        #[serde(rename = "timezoneId")]
         pub timezone_id: String,
     }
 
+    impl crate::FromValue for SetTimezoneOverrideParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                timezone_id: crate::req_parse(map, "timezoneId")?,
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setTimezoneOverride>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct SetTimezoneOverrideResult {}
 
+    impl crate::ToValue for SetTimezoneOverrideResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setUserAgentOverride>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct SetUserAgentOverrideParams {
-        #[serde(rename = "userAgent")]
         pub user_agent: String,
-        #[serde(rename = "acceptLanguage")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub accept_language: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub platform: Option<String>,
-        #[serde(rename = "userAgentMetadata")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub user_agent_metadata: Option<UserAgentMetadata>,
     }
 
+    impl crate::FromValue for SetUserAgentOverrideParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                user_agent: crate::req_parse(map, "userAgent")?,
+                accept_language: crate::opt_parse(map, "acceptLanguage")?,
+                platform: crate::opt_parse(map, "platform")?,
+                user_agent_metadata: crate::opt_parse(map, "userAgentMetadata")?,
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#type-UserAgentMetadata>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct UserAgentMetadata {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub brands: Option<Vec<UserAgentBrandVersion>>,
-        #[serde(rename = "fullVersionList")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub full_version_list: Option<Vec<UserAgentBrandVersion>>,
-        #[serde(rename = "fullVersion")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub full_version: Option<String>,
         pub platform: String,
-        #[serde(rename = "platformVersion")]
         pub platform_version: String,
         pub architecture: String,
         pub model: String,
         pub mobile: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub bitness: Option<String>,
-        #[serde(rename = "wow64")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub wow_64: Option<bool>,
-        #[serde(rename = "formFactors")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub form_factors: Option<Vec<String>>,
     }
 
+    impl crate::FromValue for UserAgentMetadata {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                brands: crate::opt_parse(map, "brands")?,
+                full_version_list: crate::opt_parse(map, "fullVersionList")?,
+                full_version: crate::opt_parse(map, "fullVersion")?,
+                platform: crate::req_parse(map, "platform")?,
+                platform_version: crate::req_parse(map, "platformVersion")?,
+                architecture: crate::req_parse(map, "architecture")?,
+                model: crate::req_parse(map, "model")?,
+                mobile: crate::req_parse(map, "mobile")?,
+                bitness: crate::opt_parse(map, "bitness")?,
+                wow_64: crate::opt_parse(map, "wow64")?,
+                form_factors: crate::opt_parse(map, "formFactors")?,
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#type-UserAgentBrandVersion>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct UserAgentBrandVersion {
         pub brand: String,
         pub version: String,
     }
 
+    impl crate::FromValue for UserAgentBrandVersion {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                brand: crate::req_parse(map, "brand")?,
+                version: crate::req_parse(map, "version")?,
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setUserAgentOverride>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct SetUserAgentOverrideResult {}
+
+    impl crate::ToValue for SetUserAgentOverrideResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
 
     use super::{CommandError, params_of};
 
-    #[derive(Clone, Debug, PartialEq)]
+    #[derive(Clone)]
     pub enum Command {
         /// <https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-clearDeviceMetricsOverride>
         ClearDeviceMetricsOverride(ClearDeviceMetricsOverrideParams),
@@ -1613,44 +2516,83 @@ pub mod emulation {
     }
 }
 
+#[rustfmt::skip]
 pub mod extensions {
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Extensions/#method-clearStorageItems>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct ClearStorageItemsParams {
         pub id: String,
-        #[serde(rename = "storageArea")]
         pub storage_area: StorageArea,
     }
 
+    impl crate::FromValue for ClearStorageItemsParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                id: crate::req_parse(map, "id")?,
+                storage_area: crate::req_parse(map, "storageArea")?,
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Extensions/#type-StorageArea>
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum StorageArea {
-        #[serde(rename = "session")]
         Session,
-        #[serde(rename = "local")]
         Local,
-        #[serde(rename = "sync")]
         Sync,
-        #[serde(rename = "managed")]
         Managed,
     }
 
+    impl crate::FromValue for StorageArea {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            match crate::as_str(value)? {
+                "session" => Ok(Self::Session),
+                "local" => Ok(Self::Local),
+                "sync" => Ok(Self::Sync),
+                "managed" => Ok(Self::Managed),
+                _ => Err(crate::err("invalid StorageArea")),
+            }
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Extensions/#method-clearStorageItems>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct ClearStorageItemsResult {}
 
-    /// <https://chromedevtools.github.io/devtools-protocol/tot/Extensions/#method-getExtensions>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
-    pub struct GetExtensionsParams {}
+    impl crate::ToValue for ClearStorageItemsResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
 
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Extensions/#method-getExtensions>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
+    pub struct GetExtensionsParams {}
+
+    impl crate::FromValue for GetExtensionsParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let _ = crate::as_object(value)?;
+            Ok(Self {})
+        }
+    }
+
+    /// <https://chromedevtools.github.io/devtools-protocol/tot/Extensions/#method-getExtensions>
+    #[derive(Clone)]
     pub struct GetExtensionsResult {
         pub extensions: Vec<ExtensionInfo>,
     }
 
+    impl crate::ToValue for GetExtensionsResult {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "extensions", &self.extensions);
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Extensions/#type-ExtensionInfo>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct ExtensionInfo {
         pub id: String,
         pub name: String,
@@ -1659,88 +2601,195 @@ pub mod extensions {
         pub enabled: bool,
     }
 
-    /// <https://chromedevtools.github.io/devtools-protocol/tot/Extensions/#method-getStorageItems>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
-    pub struct GetStorageItemsParams {
-        pub id: String,
-        #[serde(rename = "storageArea")]
-        pub storage_area: StorageArea,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub keys: Option<Vec<String>>,
+    impl crate::ToValue for ExtensionInfo {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "id", &self.id);
+            crate::put_val(&mut map, "name", &self.name);
+            crate::put_val(&mut map, "version", &self.version);
+            crate::put_val(&mut map, "path", &self.path);
+            crate::put_val(&mut map, "enabled", &self.enabled);
+            serde_json::Value::Object(map)
+        }
     }
 
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Extensions/#method-getStorageItems>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
+    pub struct GetStorageItemsParams {
+        pub id: String,
+        pub storage_area: StorageArea,
+        pub keys: Option<Vec<String>>,
+    }
+
+    impl crate::FromValue for GetStorageItemsParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                id: crate::req_parse(map, "id")?,
+                storage_area: crate::req_parse(map, "storageArea")?,
+                keys: crate::opt_parse(map, "keys")?,
+            })
+        }
+    }
+
+    /// <https://chromedevtools.github.io/devtools-protocol/tot/Extensions/#method-getStorageItems>
+    #[derive(Clone)]
     pub struct GetStorageItemsResult {
         pub data: serde_json::Map<String, serde_json::Value>,
     }
 
-    /// <https://chromedevtools.github.io/devtools-protocol/tot/Extensions/#method-loadUnpacked>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
-    pub struct LoadUnpackedParams {
-        pub path: String,
-        #[serde(rename = "enableInIncognito")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub enable_in_incognito: Option<bool>,
+    impl crate::ToValue for GetStorageItemsResult {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "data", &self.data);
+            serde_json::Value::Object(map)
+        }
     }
 
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Extensions/#method-loadUnpacked>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
+    pub struct LoadUnpackedParams {
+        pub path: String,
+        pub enable_in_incognito: Option<bool>,
+    }
+
+    impl crate::FromValue for LoadUnpackedParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                path: crate::req_parse(map, "path")?,
+                enable_in_incognito: crate::opt_parse(map, "enableInIncognito")?,
+            })
+        }
+    }
+
+    /// <https://chromedevtools.github.io/devtools-protocol/tot/Extensions/#method-loadUnpacked>
+    #[derive(Clone)]
     pub struct LoadUnpackedResult {
         pub id: String,
     }
 
+    impl crate::ToValue for LoadUnpackedResult {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "id", &self.id);
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Extensions/#method-removeStorageItems>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct RemoveStorageItemsParams {
         pub id: String,
-        #[serde(rename = "storageArea")]
         pub storage_area: StorageArea,
         pub keys: Vec<String>,
     }
 
+    impl crate::FromValue for RemoveStorageItemsParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                id: crate::req_parse(map, "id")?,
+                storage_area: crate::req_parse(map, "storageArea")?,
+                keys: crate::req_parse(map, "keys")?,
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Extensions/#method-removeStorageItems>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct RemoveStorageItemsResult {}
 
+    impl crate::ToValue for RemoveStorageItemsResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Extensions/#method-setStorageItems>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct SetStorageItemsParams {
         pub id: String,
-        #[serde(rename = "storageArea")]
         pub storage_area: StorageArea,
         pub values: serde_json::Map<String, serde_json::Value>,
     }
 
+    impl crate::FromValue for SetStorageItemsParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                id: crate::req_parse(map, "id")?,
+                storage_area: crate::req_parse(map, "storageArea")?,
+                values: crate::req_parse(map, "values")?,
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Extensions/#method-setStorageItems>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct SetStorageItemsResult {}
 
-    /// <https://chromedevtools.github.io/devtools-protocol/tot/Extensions/#method-triggerAction>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
-    pub struct TriggerActionParams {
-        pub id: String,
-        #[serde(rename = "targetId")]
-        pub target_id: String,
+    impl crate::ToValue for SetStorageItemsResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
     }
 
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Extensions/#method-triggerAction>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
+    pub struct TriggerActionParams {
+        pub id: String,
+        pub target_id: String,
+    }
+
+    impl crate::FromValue for TriggerActionParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                id: crate::req_parse(map, "id")?,
+                target_id: crate::req_parse(map, "targetId")?,
+            })
+        }
+    }
+
+    /// <https://chromedevtools.github.io/devtools-protocol/tot/Extensions/#method-triggerAction>
+    #[derive(Clone)]
     pub struct TriggerActionResult {}
 
+    impl crate::ToValue for TriggerActionResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Extensions/#method-uninstall>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct UninstallParams {
         pub id: String,
     }
 
+    impl crate::FromValue for UninstallParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                id: crate::req_parse(map, "id")?,
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Extensions/#method-uninstall>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct UninstallResult {}
+
+    impl crate::ToValue for UninstallResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
 
     use super::{CommandError, params_of};
 
-    #[derive(Clone, Debug, PartialEq)]
+    #[derive(Clone)]
     pub enum Command {
         /// <https://chromedevtools.github.io/devtools-protocol/tot/Extensions/#method-clearStorageItems>
         ClearStorageItems(ClearStorageItemsParams),
@@ -1780,180 +2829,299 @@ pub mod extensions {
     }
 }
 
+#[rustfmt::skip]
 pub mod fetch {
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Fetch/#method-continueRequest>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct ContinueRequestParams {
-        #[serde(rename = "requestId")]
         pub request_id: RequestId,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub url: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub method: Option<String>,
-        #[serde(rename = "postData")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub post_data: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub headers: Option<Vec<HeaderEntry>>,
-        #[serde(rename = "interceptResponse")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub intercept_response: Option<bool>,
     }
 
+    impl crate::FromValue for ContinueRequestParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                request_id: crate::req_parse(map, "requestId")?,
+                url: crate::opt_parse(map, "url")?,
+                method: crate::opt_parse(map, "method")?,
+                post_data: crate::opt_parse(map, "postData")?,
+                headers: crate::opt_parse(map, "headers")?,
+                intercept_response: crate::opt_parse(map, "interceptResponse")?,
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Fetch/#type-RequestId>
-    #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
-    #[serde(transparent)]
+    #[derive(Clone, Debug, Eq, Hash, PartialEq)]
     pub struct RequestId(pub String);
 
+    impl crate::FromValue for RequestId {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            crate::FromValue::from_value(value).map(Self)
+        }
+    }
+
+    impl crate::ToValue for RequestId {
+        fn to_value(&self) -> serde_json::Value {
+            self.0.to_value()
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Fetch/#type-HeaderEntry>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct HeaderEntry {
         pub name: String,
         pub value: String,
     }
 
+    impl crate::FromValue for HeaderEntry {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                name: crate::req_parse(map, "name")?,
+                value: crate::req_parse(map, "value")?,
+            })
+        }
+    }
+
+    impl crate::ToValue for HeaderEntry {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "name", &self.name);
+            crate::put_val(&mut map, "value", &self.value);
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Fetch/#method-continueRequest>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct ContinueRequestResult {}
 
-    /// <https://chromedevtools.github.io/devtools-protocol/tot/Fetch/#method-continueResponse>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
-    pub struct ContinueResponseParams {
-        #[serde(rename = "requestId")]
-        pub request_id: RequestId,
-        #[serde(rename = "responseCode")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub response_code: Option<i64>,
-        #[serde(rename = "responsePhrase")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub response_phrase: Option<String>,
-        #[serde(rename = "responseHeaders")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub response_headers: Option<Vec<HeaderEntry>>,
-        #[serde(rename = "binaryResponseHeaders")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub binary_response_headers: Option<String>,
+    impl crate::ToValue for ContinueRequestResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
     }
 
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Fetch/#method-continueResponse>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
+    pub struct ContinueResponseParams {
+        pub request_id: RequestId,
+        pub response_code: Option<i64>,
+        pub response_phrase: Option<String>,
+        pub response_headers: Option<Vec<HeaderEntry>>,
+        pub binary_response_headers: Option<String>,
+    }
+
+    impl crate::FromValue for ContinueResponseParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                request_id: crate::req_parse(map, "requestId")?,
+                response_code: crate::opt_parse(map, "responseCode")?,
+                response_phrase: crate::opt_parse(map, "responsePhrase")?,
+                response_headers: crate::opt_parse(map, "responseHeaders")?,
+                binary_response_headers: crate::opt_parse(map, "binaryResponseHeaders")?,
+            })
+        }
+    }
+
+    /// <https://chromedevtools.github.io/devtools-protocol/tot/Fetch/#method-continueResponse>
+    #[derive(Clone)]
     pub struct ContinueResponseResult {}
 
+    impl crate::ToValue for ContinueResponseResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Fetch/#method-disable>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct DisableParams {}
 
+    impl crate::FromValue for DisableParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let _ = crate::as_object(value)?;
+            Ok(Self {})
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Fetch/#method-disable>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct DisableResult {}
 
+    impl crate::ToValue for DisableResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Fetch/#method-enable>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct EnableParams {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub patterns: Option<Vec<RequestPattern>>,
-        #[serde(rename = "handleAuthRequests")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub handle_auth_requests: Option<bool>,
     }
 
+    impl crate::FromValue for EnableParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                patterns: crate::opt_parse(map, "patterns")?,
+                handle_auth_requests: crate::opt_parse(map, "handleAuthRequests")?,
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Fetch/#type-RequestPattern>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct RequestPattern {
-        #[serde(rename = "urlPattern")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub url_pattern: Option<String>,
-        #[serde(rename = "resourceType")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub resource_type: Option<super::network::ResourceType>,
-        #[serde(rename = "requestStage")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub request_stage: Option<RequestStage>,
     }
 
+    impl crate::FromValue for RequestPattern {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                url_pattern: crate::opt_parse(map, "urlPattern")?,
+                resource_type: crate::opt_parse(map, "resourceType")?,
+                request_stage: crate::opt_parse(map, "requestStage")?,
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Fetch/#type-RequestStage>
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum RequestStage {
-        #[serde(rename = "Request")]
         Request,
-        #[serde(rename = "Response")]
         Response,
     }
 
+    impl crate::FromValue for RequestStage {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            match crate::as_str(value)? {
+                "Request" => Ok(Self::Request),
+                "Response" => Ok(Self::Response),
+                _ => Err(crate::err("invalid RequestStage")),
+            }
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Fetch/#method-enable>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct EnableResult {}
 
+    impl crate::ToValue for EnableResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Fetch/#method-failRequest>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct FailRequestParams {
-        #[serde(rename = "requestId")]
         pub request_id: RequestId,
-        #[serde(rename = "errorReason")]
         pub error_reason: super::network::ErrorReason,
     }
 
+    impl crate::FromValue for FailRequestParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                request_id: crate::req_parse(map, "requestId")?,
+                error_reason: crate::req_parse(map, "errorReason")?,
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Fetch/#method-failRequest>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct FailRequestResult {}
 
-    /// <https://chromedevtools.github.io/devtools-protocol/tot/Fetch/#method-fulfillRequest>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
-    pub struct FulfillRequestParams {
-        #[serde(rename = "requestId")]
-        pub request_id: RequestId,
-        #[serde(rename = "responseCode")]
-        pub response_code: i64,
-        #[serde(rename = "responseHeaders")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub response_headers: Option<Vec<HeaderEntry>>,
-        #[serde(rename = "binaryResponseHeaders")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub binary_response_headers: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub body: Option<String>,
-        #[serde(rename = "responsePhrase")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub response_phrase: Option<String>,
+    impl crate::ToValue for FailRequestResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
     }
 
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Fetch/#method-fulfillRequest>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
+    pub struct FulfillRequestParams {
+        pub request_id: RequestId,
+        pub response_code: i64,
+        pub response_headers: Option<Vec<HeaderEntry>>,
+        pub binary_response_headers: Option<String>,
+        pub body: Option<String>,
+        pub response_phrase: Option<String>,
+    }
+
+    impl crate::FromValue for FulfillRequestParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                request_id: crate::req_parse(map, "requestId")?,
+                response_code: crate::req_parse(map, "responseCode")?,
+                response_headers: crate::opt_parse(map, "responseHeaders")?,
+                binary_response_headers: crate::opt_parse(map, "binaryResponseHeaders")?,
+                body: crate::opt_parse(map, "body")?,
+                response_phrase: crate::opt_parse(map, "responsePhrase")?,
+            })
+        }
+    }
+
+    /// <https://chromedevtools.github.io/devtools-protocol/tot/Fetch/#method-fulfillRequest>
+    #[derive(Clone)]
     pub struct FulfillRequestResult {}
 
+    impl crate::ToValue for FulfillRequestResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Fetch/#event-requestPaused>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct RequestPausedEvent {
-        #[serde(rename = "requestId")]
         pub request_id: RequestId,
         pub request: super::network::Request,
-        #[serde(rename = "frameId")]
         pub frame_id: super::page::FrameId,
-        #[serde(rename = "resourceType")]
         pub resource_type: super::network::ResourceType,
-        #[serde(rename = "responseErrorReason")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub response_error_reason: Option<super::network::ErrorReason>,
-        #[serde(rename = "responseStatusCode")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub response_status_code: Option<i64>,
-        #[serde(rename = "responseStatusText")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub response_status_text: Option<String>,
-        #[serde(rename = "responseHeaders")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub response_headers: Option<Vec<HeaderEntry>>,
-        #[serde(rename = "networkId")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub network_id: Option<super::network::RequestId>,
-        #[serde(rename = "redirectedRequestId")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub redirected_request_id: Option<RequestId>,
+    }
+
+    impl crate::ToValue for RequestPausedEvent {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "requestId", &self.request_id);
+            crate::put_val(&mut map, "request", &self.request);
+            crate::put_val(&mut map, "frameId", &self.frame_id);
+            crate::put_val(&mut map, "resourceType", &self.resource_type);
+            crate::put_opt(&mut map, "responseErrorReason", self.response_error_reason.as_ref());
+            crate::put_opt(&mut map, "responseStatusCode", self.response_status_code.as_ref());
+            crate::put_opt(&mut map, "responseStatusText", self.response_status_text.as_ref());
+            crate::put_opt(&mut map, "responseHeaders", self.response_headers.as_ref());
+            crate::put_opt(&mut map, "networkId", self.network_id.as_ref());
+            crate::put_opt(&mut map, "redirectedRequestId", self.redirected_request_id.as_ref());
+            serde_json::Value::Object(map)
+        }
     }
 
     use super::{CommandError, params_of};
 
-    #[derive(Clone, Debug, PartialEq)]
+    #[derive(Clone)]
     pub enum Command {
         /// <https://chromedevtools.github.io/devtools-protocol/tot/Fetch/#method-continueRequest>
         ContinueRequest(ContinueRequestParams),
@@ -1987,271 +3155,407 @@ pub mod fetch {
     }
 }
 
+#[rustfmt::skip]
 pub mod input {
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Input/#method-dispatchKeyEvent>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct DispatchKeyEventParams {
         pub r#type: DispatchKeyEventType,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub modifiers: Option<i64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub timestamp: Option<TimeSinceEpoch>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub text: Option<String>,
-        #[serde(rename = "unmodifiedText")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub unmodified_text: Option<String>,
-        #[serde(rename = "keyIdentifier")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub key_identifier: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub code: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub key: Option<String>,
-        #[serde(rename = "windowsVirtualKeyCode")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub windows_virtual_key_code: Option<i64>,
-        #[serde(rename = "nativeVirtualKeyCode")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub native_virtual_key_code: Option<i64>,
-        #[serde(rename = "autoRepeat")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub auto_repeat: Option<bool>,
-        #[serde(rename = "isKeypad")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub is_keypad: Option<bool>,
-        #[serde(rename = "isSystemKey")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub is_system_key: Option<bool>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub location: Option<i64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub commands: Option<Vec<String>>,
     }
 
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    impl crate::FromValue for DispatchKeyEventParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                r#type: crate::req_parse(map, "type")?,
+                modifiers: crate::opt_parse(map, "modifiers")?,
+                timestamp: crate::opt_parse(map, "timestamp")?,
+                text: crate::opt_parse(map, "text")?,
+                unmodified_text: crate::opt_parse(map, "unmodifiedText")?,
+                key_identifier: crate::opt_parse(map, "keyIdentifier")?,
+                code: crate::opt_parse(map, "code")?,
+                key: crate::opt_parse(map, "key")?,
+                windows_virtual_key_code: crate::opt_parse(map, "windowsVirtualKeyCode")?,
+                native_virtual_key_code: crate::opt_parse(map, "nativeVirtualKeyCode")?,
+                auto_repeat: crate::opt_parse(map, "autoRepeat")?,
+                is_keypad: crate::opt_parse(map, "isKeypad")?,
+                is_system_key: crate::opt_parse(map, "isSystemKey")?,
+                location: crate::opt_parse(map, "location")?,
+                commands: crate::opt_parse(map, "commands")?,
+            })
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum DispatchKeyEventType {
-        #[serde(rename = "keyDown")]
         KeyDown,
-        #[serde(rename = "keyUp")]
         KeyUp,
-        #[serde(rename = "rawKeyDown")]
         RawKeyDown,
-        #[serde(rename = "char")]
         Char,
     }
 
+    impl crate::FromValue for DispatchKeyEventType {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            match crate::as_str(value)? {
+                "keyDown" => Ok(Self::KeyDown),
+                "keyUp" => Ok(Self::KeyUp),
+                "rawKeyDown" => Ok(Self::RawKeyDown),
+                "char" => Ok(Self::Char),
+                _ => Err(crate::err("invalid DispatchKeyEventType")),
+            }
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Input/#type-TimeSinceEpoch>
-    #[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
-    #[serde(transparent)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
     pub struct TimeSinceEpoch(pub f64);
 
+    impl crate::FromValue for TimeSinceEpoch {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            crate::FromValue::from_value(value).map(Self)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Input/#method-dispatchKeyEvent>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct DispatchKeyEventResult {}
 
+    impl crate::ToValue for DispatchKeyEventResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Input/#method-dispatchMouseEvent>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct DispatchMouseEventParams {
         pub r#type: DispatchMouseEventType,
         pub x: f64,
         pub y: f64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub modifiers: Option<i64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub timestamp: Option<TimeSinceEpoch>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub button: Option<MouseButton>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub buttons: Option<i64>,
-        #[serde(rename = "clickCount")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub click_count: Option<i64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub force: Option<f64>,
-        #[serde(rename = "tangentialPressure")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub tangential_pressure: Option<f64>,
-        #[serde(rename = "tiltX")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub tilt_x: Option<f64>,
-        #[serde(rename = "tiltY")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub tilt_y: Option<f64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub twist: Option<i64>,
-        #[serde(rename = "deltaX")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub delta_x: Option<f64>,
-        #[serde(rename = "deltaY")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub delta_y: Option<f64>,
-        #[serde(rename = "pointerType")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub pointer_type: Option<DispatchMouseEventPointerType>,
     }
 
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    impl crate::FromValue for DispatchMouseEventParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                r#type: crate::req_parse(map, "type")?,
+                x: crate::req_parse(map, "x")?,
+                y: crate::req_parse(map, "y")?,
+                modifiers: crate::opt_parse(map, "modifiers")?,
+                timestamp: crate::opt_parse(map, "timestamp")?,
+                button: crate::opt_parse(map, "button")?,
+                buttons: crate::opt_parse(map, "buttons")?,
+                click_count: crate::opt_parse(map, "clickCount")?,
+                force: crate::opt_parse(map, "force")?,
+                tangential_pressure: crate::opt_parse(map, "tangentialPressure")?,
+                tilt_x: crate::opt_parse(map, "tiltX")?,
+                tilt_y: crate::opt_parse(map, "tiltY")?,
+                twist: crate::opt_parse(map, "twist")?,
+                delta_x: crate::opt_parse(map, "deltaX")?,
+                delta_y: crate::opt_parse(map, "deltaY")?,
+                pointer_type: crate::opt_parse(map, "pointerType")?,
+            })
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum DispatchMouseEventType {
-        #[serde(rename = "mousePressed")]
         MousePressed,
-        #[serde(rename = "mouseReleased")]
         MouseReleased,
-        #[serde(rename = "mouseMoved")]
         MouseMoved,
-        #[serde(rename = "mouseWheel")]
         MouseWheel,
     }
 
+    impl crate::FromValue for DispatchMouseEventType {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            match crate::as_str(value)? {
+                "mousePressed" => Ok(Self::MousePressed),
+                "mouseReleased" => Ok(Self::MouseReleased),
+                "mouseMoved" => Ok(Self::MouseMoved),
+                "mouseWheel" => Ok(Self::MouseWheel),
+                _ => Err(crate::err("invalid DispatchMouseEventType")),
+            }
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Input/#type-MouseButton>
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum MouseButton {
-        #[serde(rename = "none")]
         None,
-        #[serde(rename = "left")]
         Left,
-        #[serde(rename = "middle")]
         Middle,
-        #[serde(rename = "right")]
         Right,
-        #[serde(rename = "back")]
         Back,
-        #[serde(rename = "forward")]
         Forward,
     }
 
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    impl crate::FromValue for MouseButton {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            match crate::as_str(value)? {
+                "none" => Ok(Self::None),
+                "left" => Ok(Self::Left),
+                "middle" => Ok(Self::Middle),
+                "right" => Ok(Self::Right),
+                "back" => Ok(Self::Back),
+                "forward" => Ok(Self::Forward),
+                _ => Err(crate::err("invalid MouseButton")),
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum DispatchMouseEventPointerType {
-        #[serde(rename = "mouse")]
         Mouse,
-        #[serde(rename = "pen")]
         Pen,
     }
 
+    impl crate::FromValue for DispatchMouseEventPointerType {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            match crate::as_str(value)? {
+                "mouse" => Ok(Self::Mouse),
+                "pen" => Ok(Self::Pen),
+                _ => Err(crate::err("invalid DispatchMouseEventPointerType")),
+            }
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Input/#method-dispatchMouseEvent>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct DispatchMouseEventResult {}
 
+    impl crate::ToValue for DispatchMouseEventResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Input/#method-dispatchTouchEvent>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct DispatchTouchEventParams {
         pub r#type: DispatchTouchEventType,
-        #[serde(rename = "touchPoints")]
         pub touch_points: Vec<TouchPoint>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub modifiers: Option<i64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub timestamp: Option<TimeSinceEpoch>,
     }
 
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    impl crate::FromValue for DispatchTouchEventParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                r#type: crate::req_parse(map, "type")?,
+                touch_points: crate::req_parse(map, "touchPoints")?,
+                modifiers: crate::opt_parse(map, "modifiers")?,
+                timestamp: crate::opt_parse(map, "timestamp")?,
+            })
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum DispatchTouchEventType {
-        #[serde(rename = "touchStart")]
         TouchStart,
-        #[serde(rename = "touchEnd")]
         TouchEnd,
-        #[serde(rename = "touchMove")]
         TouchMove,
-        #[serde(rename = "touchCancel")]
         TouchCancel,
     }
 
+    impl crate::FromValue for DispatchTouchEventType {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            match crate::as_str(value)? {
+                "touchStart" => Ok(Self::TouchStart),
+                "touchEnd" => Ok(Self::TouchEnd),
+                "touchMove" => Ok(Self::TouchMove),
+                "touchCancel" => Ok(Self::TouchCancel),
+                _ => Err(crate::err("invalid DispatchTouchEventType")),
+            }
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Input/#type-TouchPoint>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct TouchPoint {
         pub x: f64,
         pub y: f64,
-        #[serde(rename = "radiusX")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub radius_x: Option<f64>,
-        #[serde(rename = "radiusY")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub radius_y: Option<f64>,
-        #[serde(rename = "rotationAngle")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub rotation_angle: Option<f64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub force: Option<f64>,
-        #[serde(rename = "tangentialPressure")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub tangential_pressure: Option<f64>,
-        #[serde(rename = "tiltX")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub tilt_x: Option<f64>,
-        #[serde(rename = "tiltY")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub tilt_y: Option<f64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub twist: Option<i64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub id: Option<f64>,
     }
 
+    impl crate::FromValue for TouchPoint {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                x: crate::req_parse(map, "x")?,
+                y: crate::req_parse(map, "y")?,
+                radius_x: crate::opt_parse(map, "radiusX")?,
+                radius_y: crate::opt_parse(map, "radiusY")?,
+                rotation_angle: crate::opt_parse(map, "rotationAngle")?,
+                force: crate::opt_parse(map, "force")?,
+                tangential_pressure: crate::opt_parse(map, "tangentialPressure")?,
+                tilt_x: crate::opt_parse(map, "tiltX")?,
+                tilt_y: crate::opt_parse(map, "tiltY")?,
+                twist: crate::opt_parse(map, "twist")?,
+                id: crate::opt_parse(map, "id")?,
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Input/#method-dispatchTouchEvent>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct DispatchTouchEventResult {}
 
+    impl crate::ToValue for DispatchTouchEventResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Input/#method-emulateTouchFromMouseEvent>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct EmulateTouchFromMouseEventParams {
         pub r#type: EmulateTouchFromMouseEventType,
         pub x: i64,
         pub y: i64,
         pub button: MouseButton,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub timestamp: Option<TimeSinceEpoch>,
-        #[serde(rename = "deltaX")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub delta_x: Option<f64>,
-        #[serde(rename = "deltaY")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub delta_y: Option<f64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub modifiers: Option<i64>,
-        #[serde(rename = "clickCount")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub click_count: Option<i64>,
     }
 
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    impl crate::FromValue for EmulateTouchFromMouseEventParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                r#type: crate::req_parse(map, "type")?,
+                x: crate::req_parse(map, "x")?,
+                y: crate::req_parse(map, "y")?,
+                button: crate::req_parse(map, "button")?,
+                timestamp: crate::opt_parse(map, "timestamp")?,
+                delta_x: crate::opt_parse(map, "deltaX")?,
+                delta_y: crate::opt_parse(map, "deltaY")?,
+                modifiers: crate::opt_parse(map, "modifiers")?,
+                click_count: crate::opt_parse(map, "clickCount")?,
+            })
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum EmulateTouchFromMouseEventType {
-        #[serde(rename = "mousePressed")]
         MousePressed,
-        #[serde(rename = "mouseReleased")]
         MouseReleased,
-        #[serde(rename = "mouseMoved")]
         MouseMoved,
-        #[serde(rename = "mouseWheel")]
         MouseWheel,
     }
 
+    impl crate::FromValue for EmulateTouchFromMouseEventType {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            match crate::as_str(value)? {
+                "mousePressed" => Ok(Self::MousePressed),
+                "mouseReleased" => Ok(Self::MouseReleased),
+                "mouseMoved" => Ok(Self::MouseMoved),
+                "mouseWheel" => Ok(Self::MouseWheel),
+                _ => Err(crate::err("invalid EmulateTouchFromMouseEventType")),
+            }
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Input/#method-emulateTouchFromMouseEvent>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct EmulateTouchFromMouseEventResult {}
 
+    impl crate::ToValue for EmulateTouchFromMouseEventResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Input/#method-insertText>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct InsertTextParams {
         pub text: String,
     }
 
+    impl crate::FromValue for InsertTextParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                text: crate::req_parse(map, "text")?,
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Input/#method-insertText>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct InsertTextResult {}
 
+    impl crate::ToValue for InsertTextResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Input/#method-setInterceptDrags>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct SetInterceptDragsParams {
         pub enabled: bool,
     }
 
+    impl crate::FromValue for SetInterceptDragsParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                enabled: crate::req_parse(map, "enabled")?,
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Input/#method-setInterceptDrags>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct SetInterceptDragsResult {}
+
+    impl crate::ToValue for SetInterceptDragsResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
 
     use super::{CommandError, params_of};
 
-    #[derive(Clone, Debug, PartialEq)]
+    #[derive(Clone)]
     pub enum Command {
         /// <https://chromedevtools.github.io/devtools-protocol/tot/Input/#method-dispatchKeyEvent>
         DispatchKeyEvent(DispatchKeyEventParams),
@@ -2287,34 +3591,73 @@ pub mod input {
     }
 }
 
+#[rustfmt::skip]
 pub mod inspector {
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Inspector/#method-disable>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct DisableParams {}
 
+    impl crate::FromValue for DisableParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let _ = crate::as_object(value)?;
+            Ok(Self {})
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Inspector/#method-disable>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct DisableResult {}
 
+    impl crate::ToValue for DisableResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Inspector/#method-enable>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct EnableParams {}
 
+    impl crate::FromValue for EnableParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let _ = crate::as_object(value)?;
+            Ok(Self {})
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Inspector/#method-enable>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct EnableResult {}
 
+    impl crate::ToValue for EnableResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Inspector/#event-targetCrashed>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct TargetCrashedEvent {}
 
+    impl crate::ToValue for TargetCrashedEvent {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Inspector/#event-targetReloadedAfterCrash>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct TargetReloadedAfterCrashEvent {}
+
+    impl crate::ToValue for TargetReloadedAfterCrashEvent {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
 
     use super::{CommandError, params_of};
 
-    #[derive(Clone, Debug, PartialEq)]
+    #[derive(Clone)]
     pub enum Command {
         /// <https://chromedevtools.github.io/devtools-protocol/tot/Inspector/#method-disable>
         Disable(DisableParams),
@@ -2336,33 +3679,66 @@ pub mod inspector {
     }
 }
 
+#[rustfmt::skip]
 pub mod io {
     /// <https://chromedevtools.github.io/devtools-protocol/tot/IO/#type-StreamHandle>
-    #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
-    #[serde(transparent)]
+    #[derive(Clone, Debug, Eq, Hash, PartialEq)]
     pub struct StreamHandle(pub String);
+
+    impl crate::ToValue for StreamHandle {
+        fn to_value(&self) -> serde_json::Value {
+            self.0.to_value()
+        }
+    }
 }
 
+#[rustfmt::skip]
 pub mod log {
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Log/#method-disable>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct DisableParams {}
 
+    impl crate::FromValue for DisableParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let _ = crate::as_object(value)?;
+            Ok(Self {})
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Log/#method-disable>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct DisableResult {}
 
-    /// <https://chromedevtools.github.io/devtools-protocol/tot/Log/#method-enable>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
-    pub struct EnableParams {}
+    impl crate::ToValue for DisableResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
 
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Log/#method-enable>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
+    pub struct EnableParams {}
+
+    impl crate::FromValue for EnableParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let _ = crate::as_object(value)?;
+            Ok(Self {})
+        }
+    }
+
+    /// <https://chromedevtools.github.io/devtools-protocol/tot/Log/#method-enable>
+    #[derive(Clone)]
     pub struct EnableResult {}
+
+    impl crate::ToValue for EnableResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
 
     use super::{CommandError, params_of};
 
-    #[derive(Clone, Debug, PartialEq)]
+    #[derive(Clone)]
     pub enum Command {
         /// <https://chromedevtools.github.io/devtools-protocol/tot/Log/#method-disable>
         Disable(DisableParams),
@@ -2384,204 +3760,382 @@ pub mod log {
     }
 }
 
+#[rustfmt::skip]
 pub mod network {
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#type-AdProvenance>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct AdProvenance {
-        #[serde(rename = "filterlistRule")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub filterlist_rule: Option<String>,
-        #[serde(rename = "adScriptAncestry")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub ad_script_ancestry: Option<AdAncestry>,
     }
 
+    impl crate::ToValue for AdProvenance {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_opt(&mut map, "filterlistRule", self.filterlist_rule.as_ref());
+            crate::put_opt(&mut map, "adScriptAncestry", self.ad_script_ancestry.as_ref());
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#type-AdAncestry>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct AdAncestry {
-        #[serde(rename = "ancestryChain")]
         pub ancestry_chain: Vec<AdScriptIdentifier>,
-        #[serde(rename = "rootScriptFilterlistRule")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub root_script_filterlist_rule: Option<String>,
     }
 
+    impl crate::ToValue for AdAncestry {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "ancestryChain", &self.ancestry_chain);
+            crate::put_opt(&mut map, "rootScriptFilterlistRule", self.root_script_filterlist_rule.as_ref());
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#type-AdScriptIdentifier>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct AdScriptIdentifier {
-        #[serde(rename = "scriptId")]
         pub script_id: super::runtime::ScriptId,
-        #[serde(rename = "debuggerId")]
         pub debugger_id: super::runtime::UniqueDebuggerId,
         pub name: String,
     }
 
+    impl crate::ToValue for AdScriptIdentifier {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "scriptId", &self.script_id);
+            crate::put_val(&mut map, "debuggerId", &self.debugger_id);
+            crate::put_val(&mut map, "name", &self.name);
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#type-ResourceType>
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum ResourceType {
-        #[serde(rename = "Document")]
         Document,
-        #[serde(rename = "Stylesheet")]
         Stylesheet,
-        #[serde(rename = "Image")]
         Image,
-        #[serde(rename = "Media")]
         Media,
-        #[serde(rename = "Font")]
         Font,
-        #[serde(rename = "Script")]
         Script,
-        #[serde(rename = "TextTrack")]
         TextTrack,
-        #[serde(rename = "XHR")]
         Xhr,
-        #[serde(rename = "Fetch")]
         Fetch,
-        #[serde(rename = "Prefetch")]
         Prefetch,
-        #[serde(rename = "EventSource")]
         EventSource,
-        #[serde(rename = "WebSocket")]
         WebSocket,
-        #[serde(rename = "Manifest")]
         Manifest,
-        #[serde(rename = "SignedExchange")]
         SignedExchange,
-        #[serde(rename = "Ping")]
         Ping,
-        #[serde(rename = "CSPViolationReport")]
         CspViolationReport,
-        #[serde(rename = "Preflight")]
         Preflight,
-        #[serde(rename = "FedCM")]
         FedCm,
-        #[serde(rename = "EmailVerification")]
         EmailVerification,
-        #[serde(rename = "Other")]
         Other,
     }
 
+    impl crate::FromValue for ResourceType {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            match crate::as_str(value)? {
+                "Document" => Ok(Self::Document),
+                "Stylesheet" => Ok(Self::Stylesheet),
+                "Image" => Ok(Self::Image),
+                "Media" => Ok(Self::Media),
+                "Font" => Ok(Self::Font),
+                "Script" => Ok(Self::Script),
+                "TextTrack" => Ok(Self::TextTrack),
+                "XHR" => Ok(Self::Xhr),
+                "Fetch" => Ok(Self::Fetch),
+                "Prefetch" => Ok(Self::Prefetch),
+                "EventSource" => Ok(Self::EventSource),
+                "WebSocket" => Ok(Self::WebSocket),
+                "Manifest" => Ok(Self::Manifest),
+                "SignedExchange" => Ok(Self::SignedExchange),
+                "Ping" => Ok(Self::Ping),
+                "CSPViolationReport" => Ok(Self::CspViolationReport),
+                "Preflight" => Ok(Self::Preflight),
+                "FedCM" => Ok(Self::FedCm),
+                "EmailVerification" => Ok(Self::EmailVerification),
+                "Other" => Ok(Self::Other),
+                _ => Err(crate::err("invalid ResourceType")),
+            }
+        }
+    }
+
+    impl crate::ToValue for ResourceType {
+        fn to_value(&self) -> serde_json::Value {
+            crate::str_value(match self {
+                Self::Document => "Document",
+                Self::Stylesheet => "Stylesheet",
+                Self::Image => "Image",
+                Self::Media => "Media",
+                Self::Font => "Font",
+                Self::Script => "Script",
+                Self::TextTrack => "TextTrack",
+                Self::Xhr => "XHR",
+                Self::Fetch => "Fetch",
+                Self::Prefetch => "Prefetch",
+                Self::EventSource => "EventSource",
+                Self::WebSocket => "WebSocket",
+                Self::Manifest => "Manifest",
+                Self::SignedExchange => "SignedExchange",
+                Self::Ping => "Ping",
+                Self::CspViolationReport => "CSPViolationReport",
+                Self::Preflight => "Preflight",
+                Self::FedCm => "FedCM",
+                Self::EmailVerification => "EmailVerification",
+                Self::Other => "Other",
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#type-ErrorReason>
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum ErrorReason {
-        #[serde(rename = "Failed")]
         Failed,
-        #[serde(rename = "Aborted")]
         Aborted,
-        #[serde(rename = "TimedOut")]
         TimedOut,
-        #[serde(rename = "AccessDenied")]
         AccessDenied,
-        #[serde(rename = "ConnectionClosed")]
         ConnectionClosed,
-        #[serde(rename = "ConnectionReset")]
         ConnectionReset,
-        #[serde(rename = "ConnectionRefused")]
         ConnectionRefused,
-        #[serde(rename = "ConnectionAborted")]
         ConnectionAborted,
-        #[serde(rename = "ConnectionFailed")]
         ConnectionFailed,
-        #[serde(rename = "NameNotResolved")]
         NameNotResolved,
-        #[serde(rename = "InternetDisconnected")]
         InternetDisconnected,
-        #[serde(rename = "AddressUnreachable")]
         AddressUnreachable,
-        #[serde(rename = "BlockedByClient")]
         BlockedByClient,
-        #[serde(rename = "BlockedByResponse")]
         BlockedByResponse,
     }
 
+    impl crate::FromValue for ErrorReason {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            match crate::as_str(value)? {
+                "Failed" => Ok(Self::Failed),
+                "Aborted" => Ok(Self::Aborted),
+                "TimedOut" => Ok(Self::TimedOut),
+                "AccessDenied" => Ok(Self::AccessDenied),
+                "ConnectionClosed" => Ok(Self::ConnectionClosed),
+                "ConnectionReset" => Ok(Self::ConnectionReset),
+                "ConnectionRefused" => Ok(Self::ConnectionRefused),
+                "ConnectionAborted" => Ok(Self::ConnectionAborted),
+                "ConnectionFailed" => Ok(Self::ConnectionFailed),
+                "NameNotResolved" => Ok(Self::NameNotResolved),
+                "InternetDisconnected" => Ok(Self::InternetDisconnected),
+                "AddressUnreachable" => Ok(Self::AddressUnreachable),
+                "BlockedByClient" => Ok(Self::BlockedByClient),
+                "BlockedByResponse" => Ok(Self::BlockedByResponse),
+                _ => Err(crate::err("invalid ErrorReason")),
+            }
+        }
+    }
+
+    impl crate::ToValue for ErrorReason {
+        fn to_value(&self) -> serde_json::Value {
+            crate::str_value(match self {
+                Self::Failed => "Failed",
+                Self::Aborted => "Aborted",
+                Self::TimedOut => "TimedOut",
+                Self::AccessDenied => "AccessDenied",
+                Self::ConnectionClosed => "ConnectionClosed",
+                Self::ConnectionReset => "ConnectionReset",
+                Self::ConnectionRefused => "ConnectionRefused",
+                Self::ConnectionAborted => "ConnectionAborted",
+                Self::ConnectionFailed => "ConnectionFailed",
+                Self::NameNotResolved => "NameNotResolved",
+                Self::InternetDisconnected => "InternetDisconnected",
+                Self::AddressUnreachable => "AddressUnreachable",
+                Self::BlockedByClient => "BlockedByClient",
+                Self::BlockedByResponse => "BlockedByResponse",
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-clearBrowserCache>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct ClearBrowserCacheParams {}
 
+    impl crate::FromValue for ClearBrowserCacheParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let _ = crate::as_object(value)?;
+            Ok(Self {})
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-clearBrowserCache>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct ClearBrowserCacheResult {}
 
+    impl crate::ToValue for ClearBrowserCacheResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-clearBrowserCookies>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct ClearBrowserCookiesParams {}
 
+    impl crate::FromValue for ClearBrowserCookiesParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let _ = crate::as_object(value)?;
+            Ok(Self {})
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-clearBrowserCookies>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct ClearBrowserCookiesResult {}
 
+    impl crate::ToValue for ClearBrowserCookiesResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-deleteCookies>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct DeleteCookiesParams {
         pub name: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub url: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub domain: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub path: Option<String>,
-        #[serde(rename = "partitionKey")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub partition_key: Option<CookiePartitionKey>,
     }
 
+    impl crate::FromValue for DeleteCookiesParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                name: crate::req_parse(map, "name")?,
+                url: crate::opt_parse(map, "url")?,
+                domain: crate::opt_parse(map, "domain")?,
+                path: crate::opt_parse(map, "path")?,
+                partition_key: crate::opt_parse(map, "partitionKey")?,
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#type-CookiePartitionKey>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct CookiePartitionKey {
-        #[serde(rename = "topLevelSite")]
         pub top_level_site: String,
-        #[serde(rename = "hasCrossSiteAncestor")]
         pub has_cross_site_ancestor: bool,
     }
 
+    impl crate::FromValue for CookiePartitionKey {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                top_level_site: crate::req_parse(map, "topLevelSite")?,
+                has_cross_site_ancestor: crate::req_parse(map, "hasCrossSiteAncestor")?,
+            })
+        }
+    }
+
+    impl crate::ToValue for CookiePartitionKey {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "topLevelSite", &self.top_level_site);
+            crate::put_val(&mut map, "hasCrossSiteAncestor", &self.has_cross_site_ancestor);
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-deleteCookies>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct DeleteCookiesResult {}
 
+    impl crate::ToValue for DeleteCookiesResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-disable>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct DisableParams {}
 
+    impl crate::FromValue for DisableParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let _ = crate::as_object(value)?;
+            Ok(Self {})
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-disable>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct DisableResult {}
 
-    /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-enable>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
-    pub struct EnableParams {
-        #[serde(rename = "maxTotalBufferSize")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub max_total_buffer_size: Option<i64>,
-        #[serde(rename = "maxResourceBufferSize")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub max_resource_buffer_size: Option<i64>,
-        #[serde(rename = "maxPostDataSize")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub max_post_data_size: Option<i64>,
-        #[serde(rename = "reportDirectSocketTraffic")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub report_direct_socket_traffic: Option<bool>,
-        #[serde(rename = "enableDurableMessages")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub enable_durable_messages: Option<bool>,
+    impl crate::ToValue for DisableResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
     }
 
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-enable>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
+    pub struct EnableParams {
+        pub max_total_buffer_size: Option<i64>,
+        pub max_resource_buffer_size: Option<i64>,
+        pub max_post_data_size: Option<i64>,
+        pub report_direct_socket_traffic: Option<bool>,
+        pub enable_durable_messages: Option<bool>,
+    }
+
+    impl crate::FromValue for EnableParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                max_total_buffer_size: crate::opt_parse(map, "maxTotalBufferSize")?,
+                max_resource_buffer_size: crate::opt_parse(map, "maxResourceBufferSize")?,
+                max_post_data_size: crate::opt_parse(map, "maxPostDataSize")?,
+                report_direct_socket_traffic: crate::opt_parse(map, "reportDirectSocketTraffic")?,
+                enable_durable_messages: crate::opt_parse(map, "enableDurableMessages")?,
+            })
+        }
+    }
+
+    /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-enable>
+    #[derive(Clone)]
     pub struct EnableResult {}
 
-    /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-getAllCookies>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
-    pub struct GetAllCookiesParams {}
+    impl crate::ToValue for EnableResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
 
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-getAllCookies>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
+    pub struct GetAllCookiesParams {}
+
+    impl crate::FromValue for GetAllCookiesParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let _ = crate::as_object(value)?;
+            Ok(Self {})
+        }
+    }
+
+    /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-getAllCookies>
+    #[derive(Clone)]
     pub struct GetAllCookiesResult {
         pub cookies: Vec<Cookie>,
     }
 
+    impl crate::ToValue for GetAllCookiesResult {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "cookies", &self.cookies);
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#type-Cookie>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct Cookie {
         pub name: String,
         pub value: String,
@@ -2589,869 +4143,1280 @@ pub mod network {
         pub path: String,
         pub expires: f64,
         pub size: i64,
-        #[serde(rename = "httpOnly")]
         pub http_only: bool,
         pub secure: bool,
         pub session: bool,
-        #[serde(rename = "sameSite")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub same_site: Option<CookieSameSite>,
         pub priority: CookiePriority,
-        #[serde(rename = "sourceScheme")]
         pub source_scheme: CookieSourceScheme,
-        #[serde(rename = "sourcePort")]
         pub source_port: i64,
-        #[serde(rename = "partitionKey")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub partition_key: Option<CookiePartitionKey>,
-        #[serde(rename = "partitionKeyOpaque")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub partition_key_opaque: Option<bool>,
     }
 
+    impl crate::ToValue for Cookie {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "name", &self.name);
+            crate::put_val(&mut map, "value", &self.value);
+            crate::put_val(&mut map, "domain", &self.domain);
+            crate::put_val(&mut map, "path", &self.path);
+            crate::put_val(&mut map, "expires", &self.expires);
+            crate::put_val(&mut map, "size", &self.size);
+            crate::put_val(&mut map, "httpOnly", &self.http_only);
+            crate::put_val(&mut map, "secure", &self.secure);
+            crate::put_val(&mut map, "session", &self.session);
+            crate::put_opt(&mut map, "sameSite", self.same_site.as_ref());
+            crate::put_val(&mut map, "priority", &self.priority);
+            crate::put_val(&mut map, "sourceScheme", &self.source_scheme);
+            crate::put_val(&mut map, "sourcePort", &self.source_port);
+            crate::put_opt(&mut map, "partitionKey", self.partition_key.as_ref());
+            crate::put_opt(&mut map, "partitionKeyOpaque", self.partition_key_opaque.as_ref());
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#type-CookieSameSite>
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum CookieSameSite {
-        #[serde(rename = "Strict")]
         Strict,
-        #[serde(rename = "Lax")]
         Lax,
-        #[serde(rename = "None")]
         None,
     }
 
+    impl crate::FromValue for CookieSameSite {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            match crate::as_str(value)? {
+                "Strict" => Ok(Self::Strict),
+                "Lax" => Ok(Self::Lax),
+                "None" => Ok(Self::None),
+                _ => Err(crate::err("invalid CookieSameSite")),
+            }
+        }
+    }
+
+    impl crate::ToValue for CookieSameSite {
+        fn to_value(&self) -> serde_json::Value {
+            crate::str_value(match self {
+                Self::Strict => "Strict",
+                Self::Lax => "Lax",
+                Self::None => "None",
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#type-CookiePriority>
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum CookiePriority {
-        #[serde(rename = "Low")]
         Low,
-        #[serde(rename = "Medium")]
         Medium,
-        #[serde(rename = "High")]
         High,
     }
 
+    impl crate::FromValue for CookiePriority {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            match crate::as_str(value)? {
+                "Low" => Ok(Self::Low),
+                "Medium" => Ok(Self::Medium),
+                "High" => Ok(Self::High),
+                _ => Err(crate::err("invalid CookiePriority")),
+            }
+        }
+    }
+
+    impl crate::ToValue for CookiePriority {
+        fn to_value(&self) -> serde_json::Value {
+            crate::str_value(match self {
+                Self::Low => "Low",
+                Self::Medium => "Medium",
+                Self::High => "High",
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#type-CookieSourceScheme>
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum CookieSourceScheme {
-        #[serde(rename = "Unset")]
         Unset,
-        #[serde(rename = "NonSecure")]
         NonSecure,
-        #[serde(rename = "Secure")]
         Secure,
     }
 
-    /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-getCookies>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
-    pub struct GetCookiesParams {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub urls: Option<Vec<String>>,
+    impl crate::FromValue for CookieSourceScheme {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            match crate::as_str(value)? {
+                "Unset" => Ok(Self::Unset),
+                "NonSecure" => Ok(Self::NonSecure),
+                "Secure" => Ok(Self::Secure),
+                _ => Err(crate::err("invalid CookieSourceScheme")),
+            }
+        }
+    }
+
+    impl crate::ToValue for CookieSourceScheme {
+        fn to_value(&self) -> serde_json::Value {
+            crate::str_value(match self {
+                Self::Unset => "Unset",
+                Self::NonSecure => "NonSecure",
+                Self::Secure => "Secure",
+            })
+        }
     }
 
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-getCookies>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
+    pub struct GetCookiesParams {
+        pub urls: Option<Vec<String>>,
+    }
+
+    impl crate::FromValue for GetCookiesParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                urls: crate::opt_parse(map, "urls")?,
+            })
+        }
+    }
+
+    /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-getCookies>
+    #[derive(Clone)]
     pub struct GetCookiesResult {
         pub cookies: Vec<Cookie>,
     }
 
+    impl crate::ToValue for GetCookiesResult {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "cookies", &self.cookies);
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-getResponseBody>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct GetResponseBodyParams {
-        #[serde(rename = "requestId")]
         pub request_id: RequestId,
     }
 
+    impl crate::FromValue for GetResponseBodyParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                request_id: crate::req_parse(map, "requestId")?,
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#type-RequestId>
-    #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
-    #[serde(transparent)]
+    #[derive(Clone, Debug, Eq, Hash, PartialEq)]
     pub struct RequestId(pub String);
 
+    impl crate::FromValue for RequestId {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            crate::FromValue::from_value(value).map(Self)
+        }
+    }
+
+    impl crate::ToValue for RequestId {
+        fn to_value(&self) -> serde_json::Value {
+            self.0.to_value()
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-getResponseBody>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct GetResponseBodyResult {
         pub body: String,
-        #[serde(rename = "base64Encoded")]
         pub base_64_encoded: bool,
     }
 
+    impl crate::ToValue for GetResponseBodyResult {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "body", &self.body);
+            crate::put_val(&mut map, "base64Encoded", &self.base_64_encoded);
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-setBlockedURLs>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct SetBlockedUrLsParams {
-        #[serde(rename = "urlPatterns")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub url_patterns: Option<Vec<BlockPattern>>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub urls: Option<Vec<String>>,
     }
 
+    impl crate::FromValue for SetBlockedUrLsParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                url_patterns: crate::opt_parse(map, "urlPatterns")?,
+                urls: crate::opt_parse(map, "urls")?,
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#type-BlockPattern>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct BlockPattern {
-        #[serde(rename = "urlPattern")]
         pub url_pattern: String,
         pub block: bool,
     }
 
+    impl crate::FromValue for BlockPattern {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                url_pattern: crate::req_parse(map, "urlPattern")?,
+                block: crate::req_parse(map, "block")?,
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-setBlockedURLs>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct SetBlockedUrLsResult {}
 
+    impl crate::ToValue for SetBlockedUrLsResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-setBypassServiceWorker>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct SetBypassServiceWorkerParams {
         pub bypass: bool,
     }
 
+    impl crate::FromValue for SetBypassServiceWorkerParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                bypass: crate::req_parse(map, "bypass")?,
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-setBypassServiceWorker>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct SetBypassServiceWorkerResult {}
 
+    impl crate::ToValue for SetBypassServiceWorkerResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-setCacheDisabled>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct SetCacheDisabledParams {
-        #[serde(rename = "cacheDisabled")]
         pub cache_disabled: bool,
     }
 
+    impl crate::FromValue for SetCacheDisabledParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                cache_disabled: crate::req_parse(map, "cacheDisabled")?,
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-setCacheDisabled>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct SetCacheDisabledResult {}
 
+    impl crate::ToValue for SetCacheDisabledResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-setCookie>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct SetCookieParams {
         pub name: String,
         pub value: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub url: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub domain: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub path: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub secure: Option<bool>,
-        #[serde(rename = "httpOnly")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub http_only: Option<bool>,
-        #[serde(rename = "sameSite")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub same_site: Option<CookieSameSite>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub expires: Option<TimeSinceEpoch>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub priority: Option<CookiePriority>,
-        #[serde(rename = "sourceScheme")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub source_scheme: Option<CookieSourceScheme>,
-        #[serde(rename = "sourcePort")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub source_port: Option<i64>,
-        #[serde(rename = "partitionKey")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub partition_key: Option<CookiePartitionKey>,
     }
 
+    impl crate::FromValue for SetCookieParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                name: crate::req_parse(map, "name")?,
+                value: crate::req_parse(map, "value")?,
+                url: crate::opt_parse(map, "url")?,
+                domain: crate::opt_parse(map, "domain")?,
+                path: crate::opt_parse(map, "path")?,
+                secure: crate::opt_parse(map, "secure")?,
+                http_only: crate::opt_parse(map, "httpOnly")?,
+                same_site: crate::opt_parse(map, "sameSite")?,
+                expires: crate::opt_parse(map, "expires")?,
+                priority: crate::opt_parse(map, "priority")?,
+                source_scheme: crate::opt_parse(map, "sourceScheme")?,
+                source_port: crate::opt_parse(map, "sourcePort")?,
+                partition_key: crate::opt_parse(map, "partitionKey")?,
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#type-TimeSinceEpoch>
-    #[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
-    #[serde(transparent)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
     pub struct TimeSinceEpoch(pub f64);
 
+    impl crate::FromValue for TimeSinceEpoch {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            crate::FromValue::from_value(value).map(Self)
+        }
+    }
+
+    impl crate::ToValue for TimeSinceEpoch {
+        fn to_value(&self) -> serde_json::Value {
+            self.0.to_value()
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-setCookie>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct SetCookieResult {
         pub success: bool,
     }
 
+    impl crate::ToValue for SetCookieResult {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "success", &self.success);
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-setCookies>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct SetCookiesParams {
         pub cookies: Vec<CookieParam>,
     }
 
+    impl crate::FromValue for SetCookiesParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                cookies: crate::req_parse(map, "cookies")?,
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#type-CookieParam>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct CookieParam {
         pub name: String,
         pub value: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub url: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub domain: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub path: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub secure: Option<bool>,
-        #[serde(rename = "httpOnly")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub http_only: Option<bool>,
-        #[serde(rename = "sameSite")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub same_site: Option<CookieSameSite>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub expires: Option<TimeSinceEpoch>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub priority: Option<CookiePriority>,
-        #[serde(rename = "sourceScheme")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub source_scheme: Option<CookieSourceScheme>,
-        #[serde(rename = "sourcePort")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub source_port: Option<i64>,
-        #[serde(rename = "partitionKey")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub partition_key: Option<CookiePartitionKey>,
     }
 
+    impl crate::FromValue for CookieParam {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                name: crate::req_parse(map, "name")?,
+                value: crate::req_parse(map, "value")?,
+                url: crate::opt_parse(map, "url")?,
+                domain: crate::opt_parse(map, "domain")?,
+                path: crate::opt_parse(map, "path")?,
+                secure: crate::opt_parse(map, "secure")?,
+                http_only: crate::opt_parse(map, "httpOnly")?,
+                same_site: crate::opt_parse(map, "sameSite")?,
+                expires: crate::opt_parse(map, "expires")?,
+                priority: crate::opt_parse(map, "priority")?,
+                source_scheme: crate::opt_parse(map, "sourceScheme")?,
+                source_port: crate::opt_parse(map, "sourcePort")?,
+                partition_key: crate::opt_parse(map, "partitionKey")?,
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-setCookies>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct SetCookiesResult {}
 
+    impl crate::ToValue for SetCookiesResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-setExtraHTTPHeaders>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct SetExtraHttpHeadersParams {
         pub headers: Headers,
+    }
+
+    impl crate::FromValue for SetExtraHttpHeadersParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                headers: crate::req_parse(map, "headers")?,
+            })
+        }
     }
 
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#type-Headers>
     pub type Headers = serde_json::Map<String, serde_json::Value>;
 
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-setExtraHTTPHeaders>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct SetExtraHttpHeadersResult {}
 
+    impl crate::ToValue for SetExtraHttpHeadersResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-setUserAgentOverride>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct SetUserAgentOverrideParams {
-        #[serde(rename = "userAgent")]
         pub user_agent: String,
-        #[serde(rename = "acceptLanguage")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub accept_language: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub platform: Option<String>,
-        #[serde(rename = "userAgentMetadata")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub user_agent_metadata: Option<super::emulation::UserAgentMetadata>,
     }
 
+    impl crate::FromValue for SetUserAgentOverrideParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                user_agent: crate::req_parse(map, "userAgent")?,
+                accept_language: crate::opt_parse(map, "acceptLanguage")?,
+                platform: crate::opt_parse(map, "platform")?,
+                user_agent_metadata: crate::opt_parse(map, "userAgentMetadata")?,
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-setUserAgentOverride>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct SetUserAgentOverrideResult {}
 
+    impl crate::ToValue for SetUserAgentOverrideResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#type-LoaderId>
-    #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
-    #[serde(transparent)]
+    #[derive(Clone, Debug, Eq, Hash, PartialEq)]
     pub struct LoaderId(pub String);
 
+    impl crate::FromValue for LoaderId {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            crate::FromValue::from_value(value).map(Self)
+        }
+    }
+
+    impl crate::ToValue for LoaderId {
+        fn to_value(&self) -> serde_json::Value {
+            self.0.to_value()
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#type-Request>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct Request {
         pub url: String,
-        #[serde(rename = "urlFragment")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub url_fragment: Option<String>,
         pub method: String,
         pub headers: Headers,
-        #[serde(rename = "postData")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub post_data: Option<String>,
-        #[serde(rename = "hasPostData")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub has_post_data: Option<bool>,
-        #[serde(rename = "postDataEntries")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub post_data_entries: Option<Vec<PostDataEntry>>,
-        #[serde(rename = "mixedContentType")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub mixed_content_type: Option<super::security::MixedContentType>,
-        #[serde(rename = "initialPriority")]
         pub initial_priority: ResourcePriority,
-        #[serde(rename = "referrerPolicy")]
         pub referrer_policy: RequestReferrerPolicy,
-        #[serde(rename = "isLinkPreload")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub is_link_preload: Option<bool>,
-        #[serde(rename = "trustTokenParams")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub trust_token_params: Option<TrustTokenParams>,
-        #[serde(rename = "isSameSite")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub is_same_site: Option<bool>,
-        #[serde(rename = "isAdRelated")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub is_ad_related: Option<bool>,
-        #[serde(rename = "adProvenance")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub ad_provenance: Option<AdProvenance>,
     }
 
+    impl crate::ToValue for Request {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "url", &self.url);
+            crate::put_opt(&mut map, "urlFragment", self.url_fragment.as_ref());
+            crate::put_val(&mut map, "method", &self.method);
+            crate::put_val(&mut map, "headers", &self.headers);
+            crate::put_opt(&mut map, "postData", self.post_data.as_ref());
+            crate::put_opt(&mut map, "hasPostData", self.has_post_data.as_ref());
+            crate::put_opt(&mut map, "postDataEntries", self.post_data_entries.as_ref());
+            crate::put_opt(&mut map, "mixedContentType", self.mixed_content_type.as_ref());
+            crate::put_val(&mut map, "initialPriority", &self.initial_priority);
+            crate::put_val(&mut map, "referrerPolicy", &self.referrer_policy);
+            crate::put_opt(&mut map, "isLinkPreload", self.is_link_preload.as_ref());
+            crate::put_opt(&mut map, "trustTokenParams", self.trust_token_params.as_ref());
+            crate::put_opt(&mut map, "isSameSite", self.is_same_site.as_ref());
+            crate::put_opt(&mut map, "isAdRelated", self.is_ad_related.as_ref());
+            crate::put_opt(&mut map, "adProvenance", self.ad_provenance.as_ref());
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#type-PostDataEntry>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct PostDataEntry {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub bytes: Option<String>,
     }
 
+    impl crate::ToValue for PostDataEntry {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_opt(&mut map, "bytes", self.bytes.as_ref());
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#type-ResourcePriority>
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum ResourcePriority {
-        #[serde(rename = "VeryLow")]
         VeryLow,
-        #[serde(rename = "Low")]
         Low,
-        #[serde(rename = "Medium")]
         Medium,
-        #[serde(rename = "High")]
         High,
-        #[serde(rename = "VeryHigh")]
         VeryHigh,
     }
 
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    impl crate::ToValue for ResourcePriority {
+        fn to_value(&self) -> serde_json::Value {
+            crate::str_value(match self {
+                Self::VeryLow => "VeryLow",
+                Self::Low => "Low",
+                Self::Medium => "Medium",
+                Self::High => "High",
+                Self::VeryHigh => "VeryHigh",
+            })
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum RequestReferrerPolicy {
-        #[serde(rename = "unsafe-url")]
         UnsafeUrl,
-        #[serde(rename = "no-referrer-when-downgrade")]
         NoReferrerWhenDowngrade,
-        #[serde(rename = "no-referrer")]
         NoReferrer,
-        #[serde(rename = "origin")]
         Origin,
-        #[serde(rename = "origin-when-cross-origin")]
         OriginWhenCrossOrigin,
-        #[serde(rename = "same-origin")]
         SameOrigin,
-        #[serde(rename = "strict-origin")]
         StrictOrigin,
-        #[serde(rename = "strict-origin-when-cross-origin")]
         StrictOriginWhenCrossOrigin,
     }
 
+    impl crate::ToValue for RequestReferrerPolicy {
+        fn to_value(&self) -> serde_json::Value {
+            crate::str_value(match self {
+                Self::UnsafeUrl => "unsafe-url",
+                Self::NoReferrerWhenDowngrade => "no-referrer-when-downgrade",
+                Self::NoReferrer => "no-referrer",
+                Self::Origin => "origin",
+                Self::OriginWhenCrossOrigin => "origin-when-cross-origin",
+                Self::SameOrigin => "same-origin",
+                Self::StrictOrigin => "strict-origin",
+                Self::StrictOriginWhenCrossOrigin => "strict-origin-when-cross-origin",
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#type-TrustTokenParams>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct TrustTokenParams {
         pub operation: TrustTokenOperationType,
-        #[serde(rename = "refreshPolicy")]
         pub refresh_policy: TrustTokenParamsRefreshPolicy,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub issuers: Option<Vec<String>>,
     }
 
+    impl crate::ToValue for TrustTokenParams {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "operation", &self.operation);
+            crate::put_val(&mut map, "refreshPolicy", &self.refresh_policy);
+            crate::put_opt(&mut map, "issuers", self.issuers.as_ref());
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#type-TrustTokenOperationType>
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum TrustTokenOperationType {
-        #[serde(rename = "Issuance")]
         Issuance,
-        #[serde(rename = "Redemption")]
         Redemption,
-        #[serde(rename = "Signing")]
         Signing,
     }
 
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    impl crate::ToValue for TrustTokenOperationType {
+        fn to_value(&self) -> serde_json::Value {
+            crate::str_value(match self {
+                Self::Issuance => "Issuance",
+                Self::Redemption => "Redemption",
+                Self::Signing => "Signing",
+            })
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum TrustTokenParamsRefreshPolicy {
-        #[serde(rename = "UseCached")]
         UseCached,
-        #[serde(rename = "Refresh")]
         Refresh,
     }
 
+    impl crate::ToValue for TrustTokenParamsRefreshPolicy {
+        fn to_value(&self) -> serde_json::Value {
+            crate::str_value(match self {
+                Self::UseCached => "UseCached",
+                Self::Refresh => "Refresh",
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#event-loadingFailed>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct LoadingFailedEvent {
-        #[serde(rename = "requestId")]
         pub request_id: RequestId,
         pub timestamp: MonotonicTime,
         pub r#type: ResourceType,
-        #[serde(rename = "errorText")]
         pub error_text: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub canceled: Option<bool>,
-        #[serde(rename = "blockedReason")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub blocked_reason: Option<BlockedReason>,
-        #[serde(rename = "corsErrorStatus")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub cors_error_status: Option<CorsErrorStatus>,
     }
 
+    impl crate::ToValue for LoadingFailedEvent {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "requestId", &self.request_id);
+            crate::put_val(&mut map, "timestamp", &self.timestamp);
+            crate::put_val(&mut map, "type", &self.r#type);
+            crate::put_val(&mut map, "errorText", &self.error_text);
+            crate::put_opt(&mut map, "canceled", self.canceled.as_ref());
+            crate::put_opt(&mut map, "blockedReason", self.blocked_reason.as_ref());
+            crate::put_opt(&mut map, "corsErrorStatus", self.cors_error_status.as_ref());
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#type-MonotonicTime>
-    #[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
-    #[serde(transparent)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
     pub struct MonotonicTime(pub f64);
 
+    impl crate::ToValue for MonotonicTime {
+        fn to_value(&self) -> serde_json::Value {
+            self.0.to_value()
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#type-BlockedReason>
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum BlockedReason {
-        #[serde(rename = "other")]
         Other,
-        #[serde(rename = "csp")]
         Csp,
-        #[serde(rename = "mixed-content")]
         MixedContent,
-        #[serde(rename = "origin")]
         Origin,
-        #[serde(rename = "inspector")]
         Inspector,
-        #[serde(rename = "integrity")]
         Integrity,
-        #[serde(rename = "subresource-filter")]
         SubresourceFilter,
-        #[serde(rename = "content-type")]
         ContentType,
-        #[serde(rename = "coep-frame-resource-needs-coep-header")]
         CoepFrameResourceNeedsCoepHeader,
-        #[serde(rename = "coop-sandboxed-iframe-cannot-navigate-to-coop-page")]
         CoopSandboxedIframeCannotNavigateToCoopPage,
-        #[serde(rename = "corp-not-same-origin")]
         CorpNotSameOrigin,
-        #[serde(rename = "corp-not-same-origin-after-defaulted-to-same-origin-by-coep")]
         CorpNotSameOriginAfterDefaultedToSameOriginByCoep,
-        #[serde(rename = "corp-not-same-origin-after-defaulted-to-same-origin-by-dip")]
         CorpNotSameOriginAfterDefaultedToSameOriginByDip,
-        #[serde(rename = "corp-not-same-origin-after-defaulted-to-same-origin-by-coep-and-dip")]
         CorpNotSameOriginAfterDefaultedToSameOriginByCoepAndDip,
-        #[serde(rename = "corp-not-same-site")]
         CorpNotSameSite,
-        #[serde(rename = "sri-message-signature-mismatch")]
         SriMessageSignatureMismatch,
     }
 
+    impl crate::ToValue for BlockedReason {
+        fn to_value(&self) -> serde_json::Value {
+            crate::str_value(match self {
+                Self::Other => "other",
+                Self::Csp => "csp",
+                Self::MixedContent => "mixed-content",
+                Self::Origin => "origin",
+                Self::Inspector => "inspector",
+                Self::Integrity => "integrity",
+                Self::SubresourceFilter => "subresource-filter",
+                Self::ContentType => "content-type",
+                Self::CoepFrameResourceNeedsCoepHeader => "coep-frame-resource-needs-coep-header",
+                Self::CoopSandboxedIframeCannotNavigateToCoopPage => "coop-sandboxed-iframe-cannot-navigate-to-coop-page",
+                Self::CorpNotSameOrigin => "corp-not-same-origin",
+                Self::CorpNotSameOriginAfterDefaultedToSameOriginByCoep => "corp-not-same-origin-after-defaulted-to-same-origin-by-coep",
+                Self::CorpNotSameOriginAfterDefaultedToSameOriginByDip => "corp-not-same-origin-after-defaulted-to-same-origin-by-dip",
+                Self::CorpNotSameOriginAfterDefaultedToSameOriginByCoepAndDip => "corp-not-same-origin-after-defaulted-to-same-origin-by-coep-and-dip",
+                Self::CorpNotSameSite => "corp-not-same-site",
+                Self::SriMessageSignatureMismatch => "sri-message-signature-mismatch",
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#type-CorsErrorStatus>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct CorsErrorStatus {
-        #[serde(rename = "corsError")]
         pub cors_error: CorsError,
-        #[serde(rename = "failedParameter")]
         pub failed_parameter: String,
     }
 
+    impl crate::ToValue for CorsErrorStatus {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "corsError", &self.cors_error);
+            crate::put_val(&mut map, "failedParameter", &self.failed_parameter);
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#type-CorsError>
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum CorsError {
-        #[serde(rename = "DisallowedByMode")]
         DisallowedByMode,
-        #[serde(rename = "InvalidResponse")]
         InvalidResponse,
-        #[serde(rename = "WildcardOriginNotAllowed")]
         WildcardOriginNotAllowed,
-        #[serde(rename = "MissingAllowOriginHeader")]
         MissingAllowOriginHeader,
-        #[serde(rename = "MultipleAllowOriginValues")]
         MultipleAllowOriginValues,
-        #[serde(rename = "InvalidAllowOriginValue")]
         InvalidAllowOriginValue,
-        #[serde(rename = "AllowOriginMismatch")]
         AllowOriginMismatch,
-        #[serde(rename = "InvalidAllowCredentials")]
         InvalidAllowCredentials,
-        #[serde(rename = "CorsDisabledScheme")]
         CorsDisabledScheme,
-        #[serde(rename = "PreflightInvalidStatus")]
         PreflightInvalidStatus,
-        #[serde(rename = "PreflightDisallowedRedirect")]
         PreflightDisallowedRedirect,
-        #[serde(rename = "PreflightWildcardOriginNotAllowed")]
         PreflightWildcardOriginNotAllowed,
-        #[serde(rename = "PreflightMissingAllowOriginHeader")]
         PreflightMissingAllowOriginHeader,
-        #[serde(rename = "PreflightMultipleAllowOriginValues")]
         PreflightMultipleAllowOriginValues,
-        #[serde(rename = "PreflightInvalidAllowOriginValue")]
         PreflightInvalidAllowOriginValue,
-        #[serde(rename = "PreflightAllowOriginMismatch")]
         PreflightAllowOriginMismatch,
-        #[serde(rename = "PreflightInvalidAllowCredentials")]
         PreflightInvalidAllowCredentials,
-        #[serde(rename = "PreflightMissingAllowExternal")]
         PreflightMissingAllowExternal,
-        #[serde(rename = "PreflightInvalidAllowExternal")]
         PreflightInvalidAllowExternal,
-        #[serde(rename = "InvalidAllowMethodsPreflightResponse")]
         InvalidAllowMethodsPreflightResponse,
-        #[serde(rename = "InvalidAllowHeadersPreflightResponse")]
         InvalidAllowHeadersPreflightResponse,
-        #[serde(rename = "MethodDisallowedByPreflightResponse")]
         MethodDisallowedByPreflightResponse,
-        #[serde(rename = "HeaderDisallowedByPreflightResponse")]
         HeaderDisallowedByPreflightResponse,
-        #[serde(rename = "RedirectContainsCredentials")]
         RedirectContainsCredentials,
-        #[serde(rename = "InsecureLocalNetwork")]
         InsecureLocalNetwork,
-        #[serde(rename = "InvalidLocalNetworkAccess")]
         InvalidLocalNetworkAccess,
-        #[serde(rename = "NoCorsRedirectModeNotFollow")]
         NoCorsRedirectModeNotFollow,
-        #[serde(rename = "LocalNetworkAccessPermissionDenied")]
         LocalNetworkAccessPermissionDenied,
     }
 
+    impl crate::ToValue for CorsError {
+        fn to_value(&self) -> serde_json::Value {
+            crate::str_value(match self {
+                Self::DisallowedByMode => "DisallowedByMode",
+                Self::InvalidResponse => "InvalidResponse",
+                Self::WildcardOriginNotAllowed => "WildcardOriginNotAllowed",
+                Self::MissingAllowOriginHeader => "MissingAllowOriginHeader",
+                Self::MultipleAllowOriginValues => "MultipleAllowOriginValues",
+                Self::InvalidAllowOriginValue => "InvalidAllowOriginValue",
+                Self::AllowOriginMismatch => "AllowOriginMismatch",
+                Self::InvalidAllowCredentials => "InvalidAllowCredentials",
+                Self::CorsDisabledScheme => "CorsDisabledScheme",
+                Self::PreflightInvalidStatus => "PreflightInvalidStatus",
+                Self::PreflightDisallowedRedirect => "PreflightDisallowedRedirect",
+                Self::PreflightWildcardOriginNotAllowed => "PreflightWildcardOriginNotAllowed",
+                Self::PreflightMissingAllowOriginHeader => "PreflightMissingAllowOriginHeader",
+                Self::PreflightMultipleAllowOriginValues => "PreflightMultipleAllowOriginValues",
+                Self::PreflightInvalidAllowOriginValue => "PreflightInvalidAllowOriginValue",
+                Self::PreflightAllowOriginMismatch => "PreflightAllowOriginMismatch",
+                Self::PreflightInvalidAllowCredentials => "PreflightInvalidAllowCredentials",
+                Self::PreflightMissingAllowExternal => "PreflightMissingAllowExternal",
+                Self::PreflightInvalidAllowExternal => "PreflightInvalidAllowExternal",
+                Self::InvalidAllowMethodsPreflightResponse => "InvalidAllowMethodsPreflightResponse",
+                Self::InvalidAllowHeadersPreflightResponse => "InvalidAllowHeadersPreflightResponse",
+                Self::MethodDisallowedByPreflightResponse => "MethodDisallowedByPreflightResponse",
+                Self::HeaderDisallowedByPreflightResponse => "HeaderDisallowedByPreflightResponse",
+                Self::RedirectContainsCredentials => "RedirectContainsCredentials",
+                Self::InsecureLocalNetwork => "InsecureLocalNetwork",
+                Self::InvalidLocalNetworkAccess => "InvalidLocalNetworkAccess",
+                Self::NoCorsRedirectModeNotFollow => "NoCorsRedirectModeNotFollow",
+                Self::LocalNetworkAccessPermissionDenied => "LocalNetworkAccessPermissionDenied",
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#event-loadingFinished>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct LoadingFinishedEvent {
-        #[serde(rename = "requestId")]
         pub request_id: RequestId,
         pub timestamp: MonotonicTime,
-        #[serde(rename = "encodedDataLength")]
         pub encoded_data_length: f64,
-        #[serde(rename = "encodedBodyLength")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub encoded_body_length: Option<f64>,
     }
 
+    impl crate::ToValue for LoadingFinishedEvent {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "requestId", &self.request_id);
+            crate::put_val(&mut map, "timestamp", &self.timestamp);
+            crate::put_val(&mut map, "encodedDataLength", &self.encoded_data_length);
+            crate::put_opt(&mut map, "encodedBodyLength", self.encoded_body_length.as_ref());
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#event-requestWillBeSent>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct RequestWillBeSentEvent {
-        #[serde(rename = "requestId")]
         pub request_id: RequestId,
-        #[serde(rename = "loaderId")]
         pub loader_id: LoaderId,
-        #[serde(rename = "documentURL")]
         pub document_url: String,
         pub request: Request,
         pub timestamp: MonotonicTime,
-        #[serde(rename = "wallTime")]
         pub wall_time: TimeSinceEpoch,
         pub initiator: Initiator,
-        #[serde(rename = "redirectHasExtraInfo")]
         pub redirect_has_extra_info: bool,
-        #[serde(rename = "redirectResponse")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub redirect_response: Option<Response>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub r#type: Option<ResourceType>,
-        #[serde(rename = "frameId")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub frame_id: Option<super::page::FrameId>,
-        #[serde(rename = "hasUserGesture")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub has_user_gesture: Option<bool>,
-        #[serde(rename = "renderBlockingBehavior")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub render_blocking_behavior: Option<RenderBlockingBehavior>,
     }
 
+    impl crate::ToValue for RequestWillBeSentEvent {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "requestId", &self.request_id);
+            crate::put_val(&mut map, "loaderId", &self.loader_id);
+            crate::put_val(&mut map, "documentURL", &self.document_url);
+            crate::put_val(&mut map, "request", &self.request);
+            crate::put_val(&mut map, "timestamp", &self.timestamp);
+            crate::put_val(&mut map, "wallTime", &self.wall_time);
+            crate::put_val(&mut map, "initiator", &self.initiator);
+            crate::put_val(&mut map, "redirectHasExtraInfo", &self.redirect_has_extra_info);
+            crate::put_opt(&mut map, "redirectResponse", self.redirect_response.as_ref());
+            crate::put_opt(&mut map, "type", self.r#type.as_ref());
+            crate::put_opt(&mut map, "frameId", self.frame_id.as_ref());
+            crate::put_opt(&mut map, "hasUserGesture", self.has_user_gesture.as_ref());
+            crate::put_opt(&mut map, "renderBlockingBehavior", self.render_blocking_behavior.as_ref());
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#type-Initiator>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct Initiator {
         pub r#type: InitiatorType,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub stack: Option<super::runtime::StackTrace>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub url: Option<String>,
-        #[serde(rename = "lineNumber")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub line_number: Option<f64>,
-        #[serde(rename = "columnNumber")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub column_number: Option<f64>,
-        #[serde(rename = "requestId")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub request_id: Option<RequestId>,
     }
 
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    impl crate::ToValue for Initiator {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "type", &self.r#type);
+            crate::put_opt(&mut map, "stack", self.stack.as_ref());
+            crate::put_opt(&mut map, "url", self.url.as_ref());
+            crate::put_opt(&mut map, "lineNumber", self.line_number.as_ref());
+            crate::put_opt(&mut map, "columnNumber", self.column_number.as_ref());
+            crate::put_opt(&mut map, "requestId", self.request_id.as_ref());
+            serde_json::Value::Object(map)
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum InitiatorType {
-        #[serde(rename = "parser")]
         Parser,
-        #[serde(rename = "script")]
         Script,
-        #[serde(rename = "preload")]
         Preload,
-        #[serde(rename = "SignedExchange")]
         SignedExchange,
-        #[serde(rename = "preflight")]
         Preflight,
-        #[serde(rename = "FedCM")]
         FedCm,
-        #[serde(rename = "EmailVerification")]
         EmailVerification,
-        #[serde(rename = "other")]
         Other,
     }
 
+    impl crate::ToValue for InitiatorType {
+        fn to_value(&self) -> serde_json::Value {
+            crate::str_value(match self {
+                Self::Parser => "parser",
+                Self::Script => "script",
+                Self::Preload => "preload",
+                Self::SignedExchange => "SignedExchange",
+                Self::Preflight => "preflight",
+                Self::FedCm => "FedCM",
+                Self::EmailVerification => "EmailVerification",
+                Self::Other => "other",
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#type-Response>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct Response {
         pub url: String,
         pub status: i64,
-        #[serde(rename = "statusText")]
         pub status_text: String,
         pub headers: Headers,
-        #[serde(rename = "headersText")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub headers_text: Option<String>,
-        #[serde(rename = "mimeType")]
         pub mime_type: String,
         pub charset: String,
-        #[serde(rename = "requestHeaders")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub request_headers: Option<Headers>,
-        #[serde(rename = "requestHeadersText")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub request_headers_text: Option<String>,
-        #[serde(rename = "connectionReused")]
         pub connection_reused: bool,
-        #[serde(rename = "connectionId")]
         pub connection_id: f64,
-        #[serde(rename = "remoteIPAddress")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub remote_ip_address: Option<String>,
-        #[serde(rename = "remotePort")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub remote_port: Option<i64>,
-        #[serde(rename = "fromDiskCache")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub from_disk_cache: Option<bool>,
-        #[serde(rename = "fromServiceWorker")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub from_service_worker: Option<bool>,
-        #[serde(rename = "fromPrefetchCache")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub from_prefetch_cache: Option<bool>,
-        #[serde(rename = "fromEarlyHints")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub from_early_hints: Option<bool>,
-        #[serde(rename = "serviceWorkerRouterInfo")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub service_worker_router_info: Option<ServiceWorkerRouterInfo>,
-        #[serde(rename = "encodedDataLength")]
         pub encoded_data_length: f64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub timing: Option<ResourceTiming>,
-        #[serde(rename = "serviceWorkerResponseSource")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub service_worker_response_source: Option<ServiceWorkerResponseSource>,
-        #[serde(rename = "responseTime")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub response_time: Option<TimeSinceEpoch>,
-        #[serde(rename = "cacheStorageCacheName")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub cache_storage_cache_name: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub protocol: Option<String>,
-        #[serde(rename = "alternateProtocolUsage")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub alternate_protocol_usage: Option<AlternateProtocolUsage>,
-        #[serde(rename = "securityState")]
         pub security_state: super::security::SecurityState,
-        #[serde(rename = "securityDetails")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub security_details: Option<SecurityDetails>,
     }
 
+    impl crate::ToValue for Response {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "url", &self.url);
+            crate::put_val(&mut map, "status", &self.status);
+            crate::put_val(&mut map, "statusText", &self.status_text);
+            crate::put_val(&mut map, "headers", &self.headers);
+            crate::put_opt(&mut map, "headersText", self.headers_text.as_ref());
+            crate::put_val(&mut map, "mimeType", &self.mime_type);
+            crate::put_val(&mut map, "charset", &self.charset);
+            crate::put_opt(&mut map, "requestHeaders", self.request_headers.as_ref());
+            crate::put_opt(&mut map, "requestHeadersText", self.request_headers_text.as_ref());
+            crate::put_val(&mut map, "connectionReused", &self.connection_reused);
+            crate::put_val(&mut map, "connectionId", &self.connection_id);
+            crate::put_opt(&mut map, "remoteIPAddress", self.remote_ip_address.as_ref());
+            crate::put_opt(&mut map, "remotePort", self.remote_port.as_ref());
+            crate::put_opt(&mut map, "fromDiskCache", self.from_disk_cache.as_ref());
+            crate::put_opt(&mut map, "fromServiceWorker", self.from_service_worker.as_ref());
+            crate::put_opt(&mut map, "fromPrefetchCache", self.from_prefetch_cache.as_ref());
+            crate::put_opt(&mut map, "fromEarlyHints", self.from_early_hints.as_ref());
+            crate::put_opt(&mut map, "serviceWorkerRouterInfo", self.service_worker_router_info.as_ref());
+            crate::put_val(&mut map, "encodedDataLength", &self.encoded_data_length);
+            crate::put_opt(&mut map, "timing", self.timing.as_ref());
+            crate::put_opt(&mut map, "serviceWorkerResponseSource", self.service_worker_response_source.as_ref());
+            crate::put_opt(&mut map, "responseTime", self.response_time.as_ref());
+            crate::put_opt(&mut map, "cacheStorageCacheName", self.cache_storage_cache_name.as_ref());
+            crate::put_opt(&mut map, "protocol", self.protocol.as_ref());
+            crate::put_opt(&mut map, "alternateProtocolUsage", self.alternate_protocol_usage.as_ref());
+            crate::put_val(&mut map, "securityState", &self.security_state);
+            crate::put_opt(&mut map, "securityDetails", self.security_details.as_ref());
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#type-ServiceWorkerRouterInfo>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct ServiceWorkerRouterInfo {
-        #[serde(rename = "ruleIdMatched")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub rule_id_matched: Option<i64>,
-        #[serde(rename = "matchedSourceType")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub matched_source_type: Option<ServiceWorkerRouterSource>,
-        #[serde(rename = "actualSourceType")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub actual_source_type: Option<ServiceWorkerRouterSource>,
     }
 
+    impl crate::ToValue for ServiceWorkerRouterInfo {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_opt(&mut map, "ruleIdMatched", self.rule_id_matched.as_ref());
+            crate::put_opt(&mut map, "matchedSourceType", self.matched_source_type.as_ref());
+            crate::put_opt(&mut map, "actualSourceType", self.actual_source_type.as_ref());
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#type-ServiceWorkerRouterSource>
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum ServiceWorkerRouterSource {
-        #[serde(rename = "network")]
         Network,
-        #[serde(rename = "cache")]
         Cache,
-        #[serde(rename = "fetch-event")]
         FetchEvent,
-        #[serde(rename = "race-network-and-fetch-handler")]
         RaceNetworkAndFetchHandler,
-        #[serde(rename = "race-network-and-cache")]
         RaceNetworkAndCache,
     }
 
+    impl crate::ToValue for ServiceWorkerRouterSource {
+        fn to_value(&self) -> serde_json::Value {
+            crate::str_value(match self {
+                Self::Network => "network",
+                Self::Cache => "cache",
+                Self::FetchEvent => "fetch-event",
+                Self::RaceNetworkAndFetchHandler => "race-network-and-fetch-handler",
+                Self::RaceNetworkAndCache => "race-network-and-cache",
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#type-ResourceTiming>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct ResourceTiming {
-        #[serde(rename = "requestTime")]
         pub request_time: f64,
-        #[serde(rename = "proxyStart")]
         pub proxy_start: f64,
-        #[serde(rename = "proxyEnd")]
         pub proxy_end: f64,
-        #[serde(rename = "dnsStart")]
         pub dns_start: f64,
-        #[serde(rename = "dnsEnd")]
         pub dns_end: f64,
-        #[serde(rename = "connectStart")]
         pub connect_start: f64,
-        #[serde(rename = "connectEnd")]
         pub connect_end: f64,
-        #[serde(rename = "sslStart")]
         pub ssl_start: f64,
-        #[serde(rename = "sslEnd")]
         pub ssl_end: f64,
-        #[serde(rename = "workerStart")]
         pub worker_start: f64,
-        #[serde(rename = "workerReady")]
         pub worker_ready: f64,
-        #[serde(rename = "workerFetchStart")]
         pub worker_fetch_start: f64,
-        #[serde(rename = "workerRespondWithSettled")]
         pub worker_respond_with_settled: f64,
-        #[serde(rename = "workerRouterEvaluationStart")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub worker_router_evaluation_start: Option<f64>,
-        #[serde(rename = "workerCacheLookupStart")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub worker_cache_lookup_start: Option<f64>,
-        #[serde(rename = "sendStart")]
         pub send_start: f64,
-        #[serde(rename = "sendEnd")]
         pub send_end: f64,
-        #[serde(rename = "pushStart")]
         pub push_start: f64,
-        #[serde(rename = "pushEnd")]
         pub push_end: f64,
-        #[serde(rename = "receiveHeadersStart")]
         pub receive_headers_start: f64,
-        #[serde(rename = "receiveHeadersEnd")]
         pub receive_headers_end: f64,
     }
 
+    impl crate::ToValue for ResourceTiming {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "requestTime", &self.request_time);
+            crate::put_val(&mut map, "proxyStart", &self.proxy_start);
+            crate::put_val(&mut map, "proxyEnd", &self.proxy_end);
+            crate::put_val(&mut map, "dnsStart", &self.dns_start);
+            crate::put_val(&mut map, "dnsEnd", &self.dns_end);
+            crate::put_val(&mut map, "connectStart", &self.connect_start);
+            crate::put_val(&mut map, "connectEnd", &self.connect_end);
+            crate::put_val(&mut map, "sslStart", &self.ssl_start);
+            crate::put_val(&mut map, "sslEnd", &self.ssl_end);
+            crate::put_val(&mut map, "workerStart", &self.worker_start);
+            crate::put_val(&mut map, "workerReady", &self.worker_ready);
+            crate::put_val(&mut map, "workerFetchStart", &self.worker_fetch_start);
+            crate::put_val(&mut map, "workerRespondWithSettled", &self.worker_respond_with_settled);
+            crate::put_opt(&mut map, "workerRouterEvaluationStart", self.worker_router_evaluation_start.as_ref());
+            crate::put_opt(&mut map, "workerCacheLookupStart", self.worker_cache_lookup_start.as_ref());
+            crate::put_val(&mut map, "sendStart", &self.send_start);
+            crate::put_val(&mut map, "sendEnd", &self.send_end);
+            crate::put_val(&mut map, "pushStart", &self.push_start);
+            crate::put_val(&mut map, "pushEnd", &self.push_end);
+            crate::put_val(&mut map, "receiveHeadersStart", &self.receive_headers_start);
+            crate::put_val(&mut map, "receiveHeadersEnd", &self.receive_headers_end);
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#type-ServiceWorkerResponseSource>
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum ServiceWorkerResponseSource {
-        #[serde(rename = "cache-storage")]
         CacheStorage,
-        #[serde(rename = "http-cache")]
         HttpCache,
-        #[serde(rename = "fallback-code")]
         FallbackCode,
-        #[serde(rename = "network")]
         Network,
     }
 
+    impl crate::ToValue for ServiceWorkerResponseSource {
+        fn to_value(&self) -> serde_json::Value {
+            crate::str_value(match self {
+                Self::CacheStorage => "cache-storage",
+                Self::HttpCache => "http-cache",
+                Self::FallbackCode => "fallback-code",
+                Self::Network => "network",
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#type-AlternateProtocolUsage>
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum AlternateProtocolUsage {
-        #[serde(rename = "alternativeJobWonWithoutRace")]
         AlternativeJobWonWithoutRace,
-        #[serde(rename = "alternativeJobWonRace")]
         AlternativeJobWonRace,
-        #[serde(rename = "mainJobWonRace")]
         MainJobWonRace,
-        #[serde(rename = "mappingMissing")]
         MappingMissing,
-        #[serde(rename = "broken")]
         Broken,
-        #[serde(rename = "dnsAlpnH3JobWonWithoutRace")]
         DnsAlpnH3JobWonWithoutRace,
-        #[serde(rename = "dnsAlpnH3JobWonRace")]
         DnsAlpnH3JobWonRace,
-        #[serde(rename = "unspecifiedReason")]
         UnspecifiedReason,
     }
 
+    impl crate::ToValue for AlternateProtocolUsage {
+        fn to_value(&self) -> serde_json::Value {
+            crate::str_value(match self {
+                Self::AlternativeJobWonWithoutRace => "alternativeJobWonWithoutRace",
+                Self::AlternativeJobWonRace => "alternativeJobWonRace",
+                Self::MainJobWonRace => "mainJobWonRace",
+                Self::MappingMissing => "mappingMissing",
+                Self::Broken => "broken",
+                Self::DnsAlpnH3JobWonWithoutRace => "dnsAlpnH3JobWonWithoutRace",
+                Self::DnsAlpnH3JobWonRace => "dnsAlpnH3JobWonRace",
+                Self::UnspecifiedReason => "unspecifiedReason",
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#type-SecurityDetails>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct SecurityDetails {
         pub protocol: String,
-        #[serde(rename = "keyExchange")]
         pub key_exchange: String,
-        #[serde(rename = "keyExchangeGroup")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub key_exchange_group: Option<String>,
         pub cipher: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub mac: Option<String>,
-        #[serde(rename = "certificateId")]
         pub certificate_id: super::security::CertificateId,
-        #[serde(rename = "subjectName")]
         pub subject_name: String,
-        #[serde(rename = "sanList")]
         pub san_list: Vec<String>,
         pub issuer: String,
-        #[serde(rename = "validFrom")]
         pub valid_from: TimeSinceEpoch,
-        #[serde(rename = "validTo")]
         pub valid_to: TimeSinceEpoch,
-        #[serde(rename = "signedCertificateTimestampList")]
         pub signed_certificate_timestamp_list: Vec<SignedCertificateTimestamp>,
-        #[serde(rename = "certificateTransparencyCompliance")]
         pub certificate_transparency_compliance: CertificateTransparencyCompliance,
-        #[serde(rename = "serverSignatureAlgorithm")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub server_signature_algorithm: Option<i64>,
-        #[serde(rename = "encryptedClientHello")]
         pub encrypted_client_hello: bool,
     }
 
+    impl crate::ToValue for SecurityDetails {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "protocol", &self.protocol);
+            crate::put_val(&mut map, "keyExchange", &self.key_exchange);
+            crate::put_opt(&mut map, "keyExchangeGroup", self.key_exchange_group.as_ref());
+            crate::put_val(&mut map, "cipher", &self.cipher);
+            crate::put_opt(&mut map, "mac", self.mac.as_ref());
+            crate::put_val(&mut map, "certificateId", &self.certificate_id);
+            crate::put_val(&mut map, "subjectName", &self.subject_name);
+            crate::put_val(&mut map, "sanList", &self.san_list);
+            crate::put_val(&mut map, "issuer", &self.issuer);
+            crate::put_val(&mut map, "validFrom", &self.valid_from);
+            crate::put_val(&mut map, "validTo", &self.valid_to);
+            crate::put_val(&mut map, "signedCertificateTimestampList", &self.signed_certificate_timestamp_list);
+            crate::put_val(&mut map, "certificateTransparencyCompliance", &self.certificate_transparency_compliance);
+            crate::put_opt(&mut map, "serverSignatureAlgorithm", self.server_signature_algorithm.as_ref());
+            crate::put_val(&mut map, "encryptedClientHello", &self.encrypted_client_hello);
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#type-SignedCertificateTimestamp>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct SignedCertificateTimestamp {
         pub status: String,
         pub origin: String,
-        #[serde(rename = "logDescription")]
         pub log_description: String,
-        #[serde(rename = "logId")]
         pub log_id: String,
         pub timestamp: f64,
-        #[serde(rename = "hashAlgorithm")]
         pub hash_algorithm: String,
-        #[serde(rename = "signatureAlgorithm")]
         pub signature_algorithm: String,
-        #[serde(rename = "signatureData")]
         pub signature_data: String,
     }
 
+    impl crate::ToValue for SignedCertificateTimestamp {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "status", &self.status);
+            crate::put_val(&mut map, "origin", &self.origin);
+            crate::put_val(&mut map, "logDescription", &self.log_description);
+            crate::put_val(&mut map, "logId", &self.log_id);
+            crate::put_val(&mut map, "timestamp", &self.timestamp);
+            crate::put_val(&mut map, "hashAlgorithm", &self.hash_algorithm);
+            crate::put_val(&mut map, "signatureAlgorithm", &self.signature_algorithm);
+            crate::put_val(&mut map, "signatureData", &self.signature_data);
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#type-CertificateTransparencyCompliance>
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum CertificateTransparencyCompliance {
-        #[serde(rename = "unknown")]
         Unknown,
-        #[serde(rename = "not-compliant")]
         NotCompliant,
-        #[serde(rename = "compliant")]
         Compliant,
     }
 
+    impl crate::ToValue for CertificateTransparencyCompliance {
+        fn to_value(&self) -> serde_json::Value {
+            crate::str_value(match self {
+                Self::Unknown => "unknown",
+                Self::NotCompliant => "not-compliant",
+                Self::Compliant => "compliant",
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#type-RenderBlockingBehavior>
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum RenderBlockingBehavior {
-        #[serde(rename = "Blocking")]
         Blocking,
-        #[serde(rename = "InBodyParserBlocking")]
         InBodyParserBlocking,
-        #[serde(rename = "NonBlocking")]
         NonBlocking,
-        #[serde(rename = "NonBlockingDynamic")]
         NonBlockingDynamic,
-        #[serde(rename = "PotentiallyBlocking")]
         PotentiallyBlocking,
     }
 
+    impl crate::ToValue for RenderBlockingBehavior {
+        fn to_value(&self) -> serde_json::Value {
+            crate::str_value(match self {
+                Self::Blocking => "Blocking",
+                Self::InBodyParserBlocking => "InBodyParserBlocking",
+                Self::NonBlocking => "NonBlocking",
+                Self::NonBlockingDynamic => "NonBlockingDynamic",
+                Self::PotentiallyBlocking => "PotentiallyBlocking",
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#event-responseReceived>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct ResponseReceivedEvent {
-        #[serde(rename = "requestId")]
         pub request_id: RequestId,
-        #[serde(rename = "loaderId")]
         pub loader_id: LoaderId,
         pub timestamp: MonotonicTime,
         pub r#type: ResourceType,
         pub response: Response,
-        #[serde(rename = "hasExtraInfo")]
         pub has_extra_info: bool,
-        #[serde(rename = "frameId")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub frame_id: Option<super::page::FrameId>,
+    }
+
+    impl crate::ToValue for ResponseReceivedEvent {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "requestId", &self.request_id);
+            crate::put_val(&mut map, "loaderId", &self.loader_id);
+            crate::put_val(&mut map, "timestamp", &self.timestamp);
+            crate::put_val(&mut map, "type", &self.r#type);
+            crate::put_val(&mut map, "response", &self.response);
+            crate::put_val(&mut map, "hasExtraInfo", &self.has_extra_info);
+            crate::put_opt(&mut map, "frameId", self.frame_id.as_ref());
+            serde_json::Value::Object(map)
+        }
     }
 
     use super::{CommandError, params_of};
 
-    #[derive(Clone, Debug, PartialEq)]
+    #[derive(Clone)]
     pub enum Command {
         /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-clearBrowserCache>
         ClearBrowserCache(ClearBrowserCacheParams),
@@ -3512,26 +5477,53 @@ pub mod network {
     }
 }
 
+#[rustfmt::skip]
 pub mod overlay {
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Overlay/#method-disable>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct DisableParams {}
 
+    impl crate::FromValue for DisableParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let _ = crate::as_object(value)?;
+            Ok(Self {})
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Overlay/#method-disable>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct DisableResult {}
 
-    /// <https://chromedevtools.github.io/devtools-protocol/tot/Overlay/#method-enable>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
-    pub struct EnableParams {}
+    impl crate::ToValue for DisableResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
 
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Overlay/#method-enable>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
+    pub struct EnableParams {}
+
+    impl crate::FromValue for EnableParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let _ = crate::as_object(value)?;
+            Ok(Self {})
+        }
+    }
+
+    /// <https://chromedevtools.github.io/devtools-protocol/tot/Overlay/#method-enable>
+    #[derive(Clone)]
     pub struct EnableResult {}
+
+    impl crate::ToValue for EnableResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
 
     use super::{CommandError, params_of};
 
-    #[derive(Clone, Debug, PartialEq)]
+    #[derive(Clone)]
     pub enum Command {
         /// <https://chromedevtools.github.io/devtools-protocol/tot/Overlay/#method-disable>
         Disable(DisableParams),
@@ -3553,14 +5545,26 @@ pub mod overlay {
     }
 }
 
+#[rustfmt::skip]
 pub mod page {
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#type-FrameId>
-    #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
-    #[serde(transparent)]
+    #[derive(Clone, Debug, Eq, Hash, PartialEq)]
     pub struct FrameId(pub String);
 
+    impl crate::FromValue for FrameId {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            crate::FromValue::from_value(value).map(Self)
+        }
+    }
+
+    impl crate::ToValue for FrameId {
+        fn to_value(&self) -> serde_json::Value {
+            self.0.to_value()
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#type-Viewport>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct Viewport {
         pub x: f64,
         pub y: f64,
@@ -3569,801 +5573,1408 @@ pub mod page {
         pub scale: f64,
     }
 
-    /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-addScriptToEvaluateOnNewDocument>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
-    pub struct AddScriptToEvaluateOnNewDocumentParams {
-        pub source: String,
-        #[serde(rename = "worldName")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub world_name: Option<String>,
-        #[serde(rename = "includeCommandLineAPI")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub include_command_line_api: Option<bool>,
-        #[serde(rename = "runImmediately")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub run_immediately: Option<bool>,
+    impl crate::FromValue for Viewport {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                x: crate::req_parse(map, "x")?,
+                y: crate::req_parse(map, "y")?,
+                width: crate::req_parse(map, "width")?,
+                height: crate::req_parse(map, "height")?,
+                scale: crate::req_parse(map, "scale")?,
+            })
+        }
     }
 
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-addScriptToEvaluateOnNewDocument>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
+    pub struct AddScriptToEvaluateOnNewDocumentParams {
+        pub source: String,
+        pub world_name: Option<String>,
+        pub include_command_line_api: Option<bool>,
+        pub run_immediately: Option<bool>,
+    }
+
+    impl crate::FromValue for AddScriptToEvaluateOnNewDocumentParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                source: crate::req_parse(map, "source")?,
+                world_name: crate::opt_parse(map, "worldName")?,
+                include_command_line_api: crate::opt_parse(map, "includeCommandLineAPI")?,
+                run_immediately: crate::opt_parse(map, "runImmediately")?,
+            })
+        }
+    }
+
+    /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-addScriptToEvaluateOnNewDocument>
+    #[derive(Clone)]
     pub struct AddScriptToEvaluateOnNewDocumentResult {
         pub identifier: ScriptIdentifier,
     }
 
+    impl crate::ToValue for AddScriptToEvaluateOnNewDocumentResult {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "identifier", &self.identifier);
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#type-ScriptIdentifier>
-    #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
-    #[serde(transparent)]
+    #[derive(Clone, Debug, Eq, Hash, PartialEq)]
     pub struct ScriptIdentifier(pub String);
 
+    impl crate::FromValue for ScriptIdentifier {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            crate::FromValue::from_value(value).map(Self)
+        }
+    }
+
+    impl crate::ToValue for ScriptIdentifier {
+        fn to_value(&self) -> serde_json::Value {
+            self.0.to_value()
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-bringToFront>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct BringToFrontParams {}
 
+    impl crate::FromValue for BringToFrontParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let _ = crate::as_object(value)?;
+            Ok(Self {})
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-bringToFront>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct BringToFrontResult {}
 
+    impl crate::ToValue for BringToFrontResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-captureScreenshot>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct CaptureScreenshotParams {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub format: Option<CaptureScreenshotFormat>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub quality: Option<i64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub clip: Option<Viewport>,
-        #[serde(rename = "fromSurface")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub from_surface: Option<bool>,
-        #[serde(rename = "captureBeyondViewport")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub capture_beyond_viewport: Option<bool>,
-        #[serde(rename = "optimizeForSpeed")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub optimize_for_speed: Option<bool>,
     }
 
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    impl crate::FromValue for CaptureScreenshotParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                format: crate::opt_parse(map, "format")?,
+                quality: crate::opt_parse(map, "quality")?,
+                clip: crate::opt_parse(map, "clip")?,
+                from_surface: crate::opt_parse(map, "fromSurface")?,
+                capture_beyond_viewport: crate::opt_parse(map, "captureBeyondViewport")?,
+                optimize_for_speed: crate::opt_parse(map, "optimizeForSpeed")?,
+            })
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum CaptureScreenshotFormat {
-        #[serde(rename = "jpeg")]
         Jpeg,
-        #[serde(rename = "png")]
         Png,
-        #[serde(rename = "webp")]
         Webp,
     }
 
+    impl crate::FromValue for CaptureScreenshotFormat {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            match crate::as_str(value)? {
+                "jpeg" => Ok(Self::Jpeg),
+                "png" => Ok(Self::Png),
+                "webp" => Ok(Self::Webp),
+                _ => Err(crate::err("invalid CaptureScreenshotFormat")),
+            }
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-captureScreenshot>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct CaptureScreenshotResult {
         pub data: String,
     }
 
+    impl crate::ToValue for CaptureScreenshotResult {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "data", &self.data);
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-createIsolatedWorld>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct CreateIsolatedWorldParams {
-        #[serde(rename = "frameId")]
         pub frame_id: FrameId,
-        #[serde(rename = "worldName")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub world_name: Option<String>,
-        #[serde(rename = "grantUniveralAccess")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub grant_univeral_access: Option<bool>,
-        #[serde(rename = "contentSecurityPolicy")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub content_security_policy: Option<String>,
     }
 
+    impl crate::FromValue for CreateIsolatedWorldParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                frame_id: crate::req_parse(map, "frameId")?,
+                world_name: crate::opt_parse(map, "worldName")?,
+                grant_univeral_access: crate::opt_parse(map, "grantUniveralAccess")?,
+                content_security_policy: crate::opt_parse(map, "contentSecurityPolicy")?,
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-createIsolatedWorld>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct CreateIsolatedWorldResult {
-        #[serde(rename = "executionContextId")]
         pub execution_context_id: super::runtime::ExecutionContextId,
     }
 
+    impl crate::ToValue for CreateIsolatedWorldResult {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "executionContextId", &self.execution_context_id);
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-disable>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct DisableParams {}
 
+    impl crate::FromValue for DisableParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let _ = crate::as_object(value)?;
+            Ok(Self {})
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-disable>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct DisableResult {}
 
+    impl crate::ToValue for DisableResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-enable>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct EnableParams {
-        #[serde(rename = "enableFileChooserOpenedEvent")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub enable_file_chooser_opened_event: Option<bool>,
     }
 
+    impl crate::FromValue for EnableParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                enable_file_chooser_opened_event: crate::opt_parse(map, "enableFileChooserOpenedEvent")?,
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-enable>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct EnableResult {}
 
-    /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-getFrameTree>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
-    pub struct GetFrameTreeParams {}
+    impl crate::ToValue for EnableResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
 
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-getFrameTree>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
+    pub struct GetFrameTreeParams {}
+
+    impl crate::FromValue for GetFrameTreeParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let _ = crate::as_object(value)?;
+            Ok(Self {})
+        }
+    }
+
+    /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-getFrameTree>
+    #[derive(Clone)]
     pub struct GetFrameTreeResult {
-        #[serde(rename = "frameTree")]
         pub frame_tree: FrameTree,
     }
 
+    impl crate::ToValue for GetFrameTreeResult {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "frameTree", &self.frame_tree);
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#type-FrameTree>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct FrameTree {
         pub frame: Frame,
-        #[serde(rename = "childFrames")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub child_frames: Option<Vec<FrameTree>>,
     }
 
+    impl crate::ToValue for FrameTree {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "frame", &self.frame);
+            crate::put_opt(&mut map, "childFrames", self.child_frames.as_ref());
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#type-Frame>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct Frame {
         pub id: FrameId,
-        #[serde(rename = "parentId")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub parent_id: Option<FrameId>,
-        #[serde(rename = "loaderId")]
         pub loader_id: super::network::LoaderId,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub name: Option<String>,
         pub url: String,
-        #[serde(rename = "urlFragment")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub url_fragment: Option<String>,
-        #[serde(rename = "domainAndRegistry")]
         pub domain_and_registry: String,
-        #[serde(rename = "securityOrigin")]
         pub security_origin: String,
-        #[serde(rename = "securityOriginDetails")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub security_origin_details: Option<SecurityOriginDetails>,
-        #[serde(rename = "mimeType")]
         pub mime_type: String,
-        #[serde(rename = "unreachableUrl")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub unreachable_url: Option<String>,
-        #[serde(rename = "adFrameStatus")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub ad_frame_status: Option<AdFrameStatus>,
-        #[serde(rename = "secureContextType")]
         pub secure_context_type: SecureContextType,
-        #[serde(rename = "crossOriginIsolatedContextType")]
         pub cross_origin_isolated_context_type: CrossOriginIsolatedContextType,
-        #[serde(rename = "gatedAPIFeatures")]
         pub gated_api_features: Vec<GatedApiFeatures>,
     }
 
+    impl crate::ToValue for Frame {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "id", &self.id);
+            crate::put_opt(&mut map, "parentId", self.parent_id.as_ref());
+            crate::put_val(&mut map, "loaderId", &self.loader_id);
+            crate::put_opt(&mut map, "name", self.name.as_ref());
+            crate::put_val(&mut map, "url", &self.url);
+            crate::put_opt(&mut map, "urlFragment", self.url_fragment.as_ref());
+            crate::put_val(&mut map, "domainAndRegistry", &self.domain_and_registry);
+            crate::put_val(&mut map, "securityOrigin", &self.security_origin);
+            crate::put_opt(&mut map, "securityOriginDetails", self.security_origin_details.as_ref());
+            crate::put_val(&mut map, "mimeType", &self.mime_type);
+            crate::put_opt(&mut map, "unreachableUrl", self.unreachable_url.as_ref());
+            crate::put_opt(&mut map, "adFrameStatus", self.ad_frame_status.as_ref());
+            crate::put_val(&mut map, "secureContextType", &self.secure_context_type);
+            crate::put_val(&mut map, "crossOriginIsolatedContextType", &self.cross_origin_isolated_context_type);
+            crate::put_val(&mut map, "gatedAPIFeatures", &self.gated_api_features);
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#type-SecurityOriginDetails>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct SecurityOriginDetails {
-        #[serde(rename = "isLocalhost")]
         pub is_localhost: bool,
     }
 
+    impl crate::ToValue for SecurityOriginDetails {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "isLocalhost", &self.is_localhost);
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#type-AdFrameStatus>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct AdFrameStatus {
-        #[serde(rename = "adFrameType")]
         pub ad_frame_type: AdFrameType,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub explanations: Option<Vec<AdFrameExplanation>>,
     }
 
+    impl crate::ToValue for AdFrameStatus {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "adFrameType", &self.ad_frame_type);
+            crate::put_opt(&mut map, "explanations", self.explanations.as_ref());
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#type-AdFrameType>
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum AdFrameType {
-        #[serde(rename = "none")]
         None,
-        #[serde(rename = "child")]
         Child,
-        #[serde(rename = "root")]
         Root,
     }
 
+    impl crate::ToValue for AdFrameType {
+        fn to_value(&self) -> serde_json::Value {
+            crate::str_value(match self {
+                Self::None => "none",
+                Self::Child => "child",
+                Self::Root => "root",
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#type-AdFrameExplanation>
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum AdFrameExplanation {
-        #[serde(rename = "ParentIsAd")]
         ParentIsAd,
-        #[serde(rename = "CreatedByAdScript")]
         CreatedByAdScript,
-        #[serde(rename = "MatchedBlockingRule")]
         MatchedBlockingRule,
     }
 
+    impl crate::ToValue for AdFrameExplanation {
+        fn to_value(&self) -> serde_json::Value {
+            crate::str_value(match self {
+                Self::ParentIsAd => "ParentIsAd",
+                Self::CreatedByAdScript => "CreatedByAdScript",
+                Self::MatchedBlockingRule => "MatchedBlockingRule",
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#type-SecureContextType>
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum SecureContextType {
-        #[serde(rename = "Secure")]
         Secure,
-        #[serde(rename = "SecureLocalhost")]
         SecureLocalhost,
-        #[serde(rename = "InsecureScheme")]
         InsecureScheme,
-        #[serde(rename = "InsecureAncestor")]
         InsecureAncestor,
     }
 
+    impl crate::ToValue for SecureContextType {
+        fn to_value(&self) -> serde_json::Value {
+            crate::str_value(match self {
+                Self::Secure => "Secure",
+                Self::SecureLocalhost => "SecureLocalhost",
+                Self::InsecureScheme => "InsecureScheme",
+                Self::InsecureAncestor => "InsecureAncestor",
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#type-CrossOriginIsolatedContextType>
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum CrossOriginIsolatedContextType {
-        #[serde(rename = "Isolated")]
         Isolated,
-        #[serde(rename = "NotIsolated")]
         NotIsolated,
-        #[serde(rename = "NotIsolatedFeatureDisabled")]
         NotIsolatedFeatureDisabled,
     }
 
+    impl crate::ToValue for CrossOriginIsolatedContextType {
+        fn to_value(&self) -> serde_json::Value {
+            crate::str_value(match self {
+                Self::Isolated => "Isolated",
+                Self::NotIsolated => "NotIsolated",
+                Self::NotIsolatedFeatureDisabled => "NotIsolatedFeatureDisabled",
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#type-GatedAPIFeatures>
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum GatedApiFeatures {
-        #[serde(rename = "SharedArrayBuffers")]
         SharedArrayBuffers,
-        #[serde(rename = "SharedArrayBuffersTransferAllowed")]
         SharedArrayBuffersTransferAllowed,
-        #[serde(rename = "PerformanceMeasureMemory")]
         PerformanceMeasureMemory,
-        #[serde(rename = "PerformanceProfile")]
         PerformanceProfile,
     }
 
-    /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-getLayoutMetrics>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
-    pub struct GetLayoutMetricsParams {}
+    impl crate::ToValue for GatedApiFeatures {
+        fn to_value(&self) -> serde_json::Value {
+            crate::str_value(match self {
+                Self::SharedArrayBuffers => "SharedArrayBuffers",
+                Self::SharedArrayBuffersTransferAllowed => "SharedArrayBuffersTransferAllowed",
+                Self::PerformanceMeasureMemory => "PerformanceMeasureMemory",
+                Self::PerformanceProfile => "PerformanceProfile",
+            })
+        }
+    }
 
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-getLayoutMetrics>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
+    pub struct GetLayoutMetricsParams {}
+
+    impl crate::FromValue for GetLayoutMetricsParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let _ = crate::as_object(value)?;
+            Ok(Self {})
+        }
+    }
+
+    /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-getLayoutMetrics>
+    #[derive(Clone)]
     pub struct GetLayoutMetricsResult {
-        #[serde(rename = "layoutViewport")]
         pub layout_viewport: LayoutViewport,
-        #[serde(rename = "visualViewport")]
         pub visual_viewport: VisualViewport,
-        #[serde(rename = "contentSize")]
         pub content_size: super::dom::Rect,
-        #[serde(rename = "cssLayoutViewport")]
         pub css_layout_viewport: LayoutViewport,
-        #[serde(rename = "cssVisualViewport")]
         pub css_visual_viewport: VisualViewport,
-        #[serde(rename = "cssContentSize")]
         pub css_content_size: super::dom::Rect,
     }
 
+    impl crate::ToValue for GetLayoutMetricsResult {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "layoutViewport", &self.layout_viewport);
+            crate::put_val(&mut map, "visualViewport", &self.visual_viewport);
+            crate::put_val(&mut map, "contentSize", &self.content_size);
+            crate::put_val(&mut map, "cssLayoutViewport", &self.css_layout_viewport);
+            crate::put_val(&mut map, "cssVisualViewport", &self.css_visual_viewport);
+            crate::put_val(&mut map, "cssContentSize", &self.css_content_size);
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#type-LayoutViewport>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct LayoutViewport {
-        #[serde(rename = "pageX")]
         pub page_x: i64,
-        #[serde(rename = "pageY")]
         pub page_y: i64,
-        #[serde(rename = "clientWidth")]
         pub client_width: i64,
-        #[serde(rename = "clientHeight")]
         pub client_height: i64,
     }
 
+    impl crate::ToValue for LayoutViewport {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "pageX", &self.page_x);
+            crate::put_val(&mut map, "pageY", &self.page_y);
+            crate::put_val(&mut map, "clientWidth", &self.client_width);
+            crate::put_val(&mut map, "clientHeight", &self.client_height);
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#type-VisualViewport>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct VisualViewport {
-        #[serde(rename = "offsetX")]
         pub offset_x: f64,
-        #[serde(rename = "offsetY")]
         pub offset_y: f64,
-        #[serde(rename = "pageX")]
         pub page_x: f64,
-        #[serde(rename = "pageY")]
         pub page_y: f64,
-        #[serde(rename = "clientWidth")]
         pub client_width: f64,
-        #[serde(rename = "clientHeight")]
         pub client_height: f64,
         pub scale: f64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub zoom: Option<f64>,
     }
 
-    /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-getNavigationHistory>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
-    pub struct GetNavigationHistoryParams {}
+    impl crate::ToValue for VisualViewport {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "offsetX", &self.offset_x);
+            crate::put_val(&mut map, "offsetY", &self.offset_y);
+            crate::put_val(&mut map, "pageX", &self.page_x);
+            crate::put_val(&mut map, "pageY", &self.page_y);
+            crate::put_val(&mut map, "clientWidth", &self.client_width);
+            crate::put_val(&mut map, "clientHeight", &self.client_height);
+            crate::put_val(&mut map, "scale", &self.scale);
+            crate::put_opt(&mut map, "zoom", self.zoom.as_ref());
+            serde_json::Value::Object(map)
+        }
+    }
 
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-getNavigationHistory>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
+    pub struct GetNavigationHistoryParams {}
+
+    impl crate::FromValue for GetNavigationHistoryParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let _ = crate::as_object(value)?;
+            Ok(Self {})
+        }
+    }
+
+    /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-getNavigationHistory>
+    #[derive(Clone)]
     pub struct GetNavigationHistoryResult {
-        #[serde(rename = "currentIndex")]
         pub current_index: i64,
         pub entries: Vec<NavigationEntry>,
     }
 
+    impl crate::ToValue for GetNavigationHistoryResult {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "currentIndex", &self.current_index);
+            crate::put_val(&mut map, "entries", &self.entries);
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#type-NavigationEntry>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct NavigationEntry {
         pub id: i64,
         pub url: String,
-        #[serde(rename = "userTypedURL")]
         pub user_typed_url: String,
         pub title: String,
-        #[serde(rename = "transitionType")]
         pub transition_type: TransitionType,
     }
 
+    impl crate::ToValue for NavigationEntry {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "id", &self.id);
+            crate::put_val(&mut map, "url", &self.url);
+            crate::put_val(&mut map, "userTypedURL", &self.user_typed_url);
+            crate::put_val(&mut map, "title", &self.title);
+            crate::put_val(&mut map, "transitionType", &self.transition_type);
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#type-TransitionType>
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum TransitionType {
-        #[serde(rename = "link")]
         Link,
-        #[serde(rename = "typed")]
         Typed,
-        #[serde(rename = "address_bar")]
         AddressBar,
-        #[serde(rename = "auto_bookmark")]
         AutoBookmark,
-        #[serde(rename = "auto_subframe")]
         AutoSubframe,
-        #[serde(rename = "manual_subframe")]
         ManualSubframe,
-        #[serde(rename = "generated")]
         Generated,
-        #[serde(rename = "auto_toplevel")]
         AutoToplevel,
-        #[serde(rename = "form_submit")]
         FormSubmit,
-        #[serde(rename = "reload")]
         Reload,
-        #[serde(rename = "keyword")]
         Keyword,
-        #[serde(rename = "keyword_generated")]
         KeywordGenerated,
-        #[serde(rename = "other")]
         Other,
     }
 
-    /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-getResourceTree>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
-    pub struct GetResourceTreeParams {}
+    impl crate::FromValue for TransitionType {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            match crate::as_str(value)? {
+                "link" => Ok(Self::Link),
+                "typed" => Ok(Self::Typed),
+                "address_bar" => Ok(Self::AddressBar),
+                "auto_bookmark" => Ok(Self::AutoBookmark),
+                "auto_subframe" => Ok(Self::AutoSubframe),
+                "manual_subframe" => Ok(Self::ManualSubframe),
+                "generated" => Ok(Self::Generated),
+                "auto_toplevel" => Ok(Self::AutoToplevel),
+                "form_submit" => Ok(Self::FormSubmit),
+                "reload" => Ok(Self::Reload),
+                "keyword" => Ok(Self::Keyword),
+                "keyword_generated" => Ok(Self::KeywordGenerated),
+                "other" => Ok(Self::Other),
+                _ => Err(crate::err("invalid TransitionType")),
+            }
+        }
+    }
+
+    impl crate::ToValue for TransitionType {
+        fn to_value(&self) -> serde_json::Value {
+            crate::str_value(match self {
+                Self::Link => "link",
+                Self::Typed => "typed",
+                Self::AddressBar => "address_bar",
+                Self::AutoBookmark => "auto_bookmark",
+                Self::AutoSubframe => "auto_subframe",
+                Self::ManualSubframe => "manual_subframe",
+                Self::Generated => "generated",
+                Self::AutoToplevel => "auto_toplevel",
+                Self::FormSubmit => "form_submit",
+                Self::Reload => "reload",
+                Self::Keyword => "keyword",
+                Self::KeywordGenerated => "keyword_generated",
+                Self::Other => "other",
+            })
+        }
+    }
 
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-getResourceTree>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
+    pub struct GetResourceTreeParams {}
+
+    impl crate::FromValue for GetResourceTreeParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let _ = crate::as_object(value)?;
+            Ok(Self {})
+        }
+    }
+
+    /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-getResourceTree>
+    #[derive(Clone)]
     pub struct GetResourceTreeResult {
-        #[serde(rename = "frameTree")]
         pub frame_tree: FrameResourceTree,
     }
 
+    impl crate::ToValue for GetResourceTreeResult {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "frameTree", &self.frame_tree);
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#type-FrameResourceTree>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct FrameResourceTree {
         pub frame: Frame,
-        #[serde(rename = "childFrames")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub child_frames: Option<Vec<FrameResourceTree>>,
         pub resources: Vec<FrameResource>,
     }
 
+    impl crate::ToValue for FrameResourceTree {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "frame", &self.frame);
+            crate::put_opt(&mut map, "childFrames", self.child_frames.as_ref());
+            crate::put_val(&mut map, "resources", &self.resources);
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#type-FrameResource>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct FrameResource {
         pub url: String,
         pub r#type: super::network::ResourceType,
-        #[serde(rename = "mimeType")]
         pub mime_type: String,
-        #[serde(rename = "lastModified")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub last_modified: Option<super::network::TimeSinceEpoch>,
-        #[serde(rename = "contentSize")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub content_size: Option<f64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub failed: Option<bool>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub canceled: Option<bool>,
     }
 
+    impl crate::ToValue for FrameResource {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "url", &self.url);
+            crate::put_val(&mut map, "type", &self.r#type);
+            crate::put_val(&mut map, "mimeType", &self.mime_type);
+            crate::put_opt(&mut map, "lastModified", self.last_modified.as_ref());
+            crate::put_opt(&mut map, "contentSize", self.content_size.as_ref());
+            crate::put_opt(&mut map, "failed", self.failed.as_ref());
+            crate::put_opt(&mut map, "canceled", self.canceled.as_ref());
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-handleJavaScriptDialog>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct HandleJavaScriptDialogParams {
         pub accept: bool,
-        #[serde(rename = "promptText")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub prompt_text: Option<String>,
     }
 
+    impl crate::FromValue for HandleJavaScriptDialogParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                accept: crate::req_parse(map, "accept")?,
+                prompt_text: crate::opt_parse(map, "promptText")?,
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-handleJavaScriptDialog>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct HandleJavaScriptDialogResult {}
 
+    impl crate::ToValue for HandleJavaScriptDialogResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-navigate>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct NavigateParams {
         pub url: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub referrer: Option<String>,
-        #[serde(rename = "transitionType")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub transition_type: Option<TransitionType>,
-        #[serde(rename = "frameId")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub frame_id: Option<FrameId>,
-        #[serde(rename = "referrerPolicy")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub referrer_policy: Option<ReferrerPolicy>,
     }
 
+    impl crate::FromValue for NavigateParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                url: crate::req_parse(map, "url")?,
+                referrer: crate::opt_parse(map, "referrer")?,
+                transition_type: crate::opt_parse(map, "transitionType")?,
+                frame_id: crate::opt_parse(map, "frameId")?,
+                referrer_policy: crate::opt_parse(map, "referrerPolicy")?,
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#type-ReferrerPolicy>
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum ReferrerPolicy {
-        #[serde(rename = "noReferrer")]
         NoReferrer,
-        #[serde(rename = "noReferrerWhenDowngrade")]
         NoReferrerWhenDowngrade,
-        #[serde(rename = "origin")]
         Origin,
-        #[serde(rename = "originWhenCrossOrigin")]
         OriginWhenCrossOrigin,
-        #[serde(rename = "sameOrigin")]
         SameOrigin,
-        #[serde(rename = "strictOrigin")]
         StrictOrigin,
-        #[serde(rename = "strictOriginWhenCrossOrigin")]
         StrictOriginWhenCrossOrigin,
-        #[serde(rename = "unsafeUrl")]
         UnsafeUrl,
     }
 
+    impl crate::FromValue for ReferrerPolicy {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            match crate::as_str(value)? {
+                "noReferrer" => Ok(Self::NoReferrer),
+                "noReferrerWhenDowngrade" => Ok(Self::NoReferrerWhenDowngrade),
+                "origin" => Ok(Self::Origin),
+                "originWhenCrossOrigin" => Ok(Self::OriginWhenCrossOrigin),
+                "sameOrigin" => Ok(Self::SameOrigin),
+                "strictOrigin" => Ok(Self::StrictOrigin),
+                "strictOriginWhenCrossOrigin" => Ok(Self::StrictOriginWhenCrossOrigin),
+                "unsafeUrl" => Ok(Self::UnsafeUrl),
+                _ => Err(crate::err("invalid ReferrerPolicy")),
+            }
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-navigate>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct NavigateResult {
-        #[serde(rename = "frameId")]
         pub frame_id: FrameId,
-        #[serde(rename = "loaderId")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub loader_id: Option<super::network::LoaderId>,
-        #[serde(rename = "errorText")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub error_text: Option<String>,
-        #[serde(rename = "isDownload")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub is_download: Option<bool>,
     }
 
+    impl crate::ToValue for NavigateResult {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "frameId", &self.frame_id);
+            crate::put_opt(&mut map, "loaderId", self.loader_id.as_ref());
+            crate::put_opt(&mut map, "errorText", self.error_text.as_ref());
+            crate::put_opt(&mut map, "isDownload", self.is_download.as_ref());
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-navigateToHistoryEntry>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct NavigateToHistoryEntryParams {
-        #[serde(rename = "entryId")]
         pub entry_id: i64,
     }
 
+    impl crate::FromValue for NavigateToHistoryEntryParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                entry_id: crate::req_parse(map, "entryId")?,
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-navigateToHistoryEntry>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct NavigateToHistoryEntryResult {}
 
-    /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-reload>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
-    pub struct ReloadParams {
-        #[serde(rename = "ignoreCache")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub ignore_cache: Option<bool>,
-        #[serde(rename = "scriptToEvaluateOnLoad")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub script_to_evaluate_on_load: Option<String>,
-        #[serde(rename = "loaderId")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub loader_id: Option<super::network::LoaderId>,
-        #[serde(rename = "checkForRepost")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub check_for_repost: Option<bool>,
+    impl crate::ToValue for NavigateToHistoryEntryResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
     }
 
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-reload>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
+    pub struct ReloadParams {
+        pub ignore_cache: Option<bool>,
+        pub script_to_evaluate_on_load: Option<String>,
+        pub loader_id: Option<super::network::LoaderId>,
+        pub check_for_repost: Option<bool>,
+    }
+
+    impl crate::FromValue for ReloadParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                ignore_cache: crate::opt_parse(map, "ignoreCache")?,
+                script_to_evaluate_on_load: crate::opt_parse(map, "scriptToEvaluateOnLoad")?,
+                loader_id: crate::opt_parse(map, "loaderId")?,
+                check_for_repost: crate::opt_parse(map, "checkForRepost")?,
+            })
+        }
+    }
+
+    /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-reload>
+    #[derive(Clone)]
     pub struct ReloadResult {}
 
+    impl crate::ToValue for ReloadResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-removeScriptToEvaluateOnNewDocument>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct RemoveScriptToEvaluateOnNewDocumentParams {
         pub identifier: ScriptIdentifier,
     }
 
+    impl crate::FromValue for RemoveScriptToEvaluateOnNewDocumentParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                identifier: crate::req_parse(map, "identifier")?,
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-removeScriptToEvaluateOnNewDocument>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct RemoveScriptToEvaluateOnNewDocumentResult {}
 
-    /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-screencastFrameAck>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
-    pub struct ScreencastFrameAckParams {
-        #[serde(rename = "sessionId")]
-        pub session_id: i64,
+    impl crate::ToValue for RemoveScriptToEvaluateOnNewDocumentResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
     }
 
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-screencastFrameAck>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
+    pub struct ScreencastFrameAckParams {
+        pub session_id: i64,
+    }
+
+    impl crate::FromValue for ScreencastFrameAckParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                session_id: crate::req_parse(map, "sessionId")?,
+            })
+        }
+    }
+
+    /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-screencastFrameAck>
+    #[derive(Clone)]
     pub struct ScreencastFrameAckResult {}
 
+    impl crate::ToValue for ScreencastFrameAckResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-setDocumentContent>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct SetDocumentContentParams {
-        #[serde(rename = "frameId")]
         pub frame_id: FrameId,
         pub html: String,
     }
 
+    impl crate::FromValue for SetDocumentContentParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                frame_id: crate::req_parse(map, "frameId")?,
+                html: crate::req_parse(map, "html")?,
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-setDocumentContent>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct SetDocumentContentResult {}
 
+    impl crate::ToValue for SetDocumentContentResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-setFontFamilies>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct SetFontFamiliesParams {
-        #[serde(rename = "fontFamilies")]
         pub font_families: FontFamilies,
-        #[serde(rename = "forScripts")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub for_scripts: Option<Vec<ScriptFontFamilies>>,
     }
 
+    impl crate::FromValue for SetFontFamiliesParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                font_families: crate::req_parse(map, "fontFamilies")?,
+                for_scripts: crate::opt_parse(map, "forScripts")?,
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#type-FontFamilies>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct FontFamilies {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub standard: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub fixed: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub serif: Option<String>,
-        #[serde(rename = "sansSerif")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub sans_serif: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub cursive: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub fantasy: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub math: Option<String>,
     }
 
+    impl crate::FromValue for FontFamilies {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                standard: crate::opt_parse(map, "standard")?,
+                fixed: crate::opt_parse(map, "fixed")?,
+                serif: crate::opt_parse(map, "serif")?,
+                sans_serif: crate::opt_parse(map, "sansSerif")?,
+                cursive: crate::opt_parse(map, "cursive")?,
+                fantasy: crate::opt_parse(map, "fantasy")?,
+                math: crate::opt_parse(map, "math")?,
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#type-ScriptFontFamilies>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct ScriptFontFamilies {
         pub script: String,
-        #[serde(rename = "fontFamilies")]
         pub font_families: FontFamilies,
     }
 
+    impl crate::FromValue for ScriptFontFamilies {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                script: crate::req_parse(map, "script")?,
+                font_families: crate::req_parse(map, "fontFamilies")?,
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-setFontFamilies>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct SetFontFamiliesResult {}
 
+    impl crate::ToValue for SetFontFamiliesResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-setLifecycleEventsEnabled>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct SetLifecycleEventsEnabledParams {
         pub enabled: bool,
     }
 
+    impl crate::FromValue for SetLifecycleEventsEnabledParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                enabled: crate::req_parse(map, "enabled")?,
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-setLifecycleEventsEnabled>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct SetLifecycleEventsEnabledResult {}
 
+    impl crate::ToValue for SetLifecycleEventsEnabledResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-startScreencast>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct StartScreencastParams {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub format: Option<StartScreencastFormat>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub quality: Option<i64>,
-        #[serde(rename = "maxWidth")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub max_width: Option<i64>,
-        #[serde(rename = "maxHeight")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub max_height: Option<i64>,
-        #[serde(rename = "everyNthFrame")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub every_nth_frame: Option<i64>,
-        #[serde(rename = "maxFramesInFlight")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub max_frames_in_flight: Option<i64>,
-        #[serde(rename = "sendLastFrame")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub send_last_frame: Option<bool>,
     }
 
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    impl crate::FromValue for StartScreencastParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                format: crate::opt_parse(map, "format")?,
+                quality: crate::opt_parse(map, "quality")?,
+                max_width: crate::opt_parse(map, "maxWidth")?,
+                max_height: crate::opt_parse(map, "maxHeight")?,
+                every_nth_frame: crate::opt_parse(map, "everyNthFrame")?,
+                max_frames_in_flight: crate::opt_parse(map, "maxFramesInFlight")?,
+                send_last_frame: crate::opt_parse(map, "sendLastFrame")?,
+            })
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum StartScreencastFormat {
-        #[serde(rename = "jpeg")]
         Jpeg,
-        #[serde(rename = "png")]
         Png,
     }
 
+    impl crate::FromValue for StartScreencastFormat {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            match crate::as_str(value)? {
+                "jpeg" => Ok(Self::Jpeg),
+                "png" => Ok(Self::Png),
+                _ => Err(crate::err("invalid StartScreencastFormat")),
+            }
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-startScreencast>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct StartScreencastResult {}
 
+    impl crate::ToValue for StartScreencastResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-stopLoading>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct StopLoadingParams {}
 
+    impl crate::FromValue for StopLoadingParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let _ = crate::as_object(value)?;
+            Ok(Self {})
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-stopLoading>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct StopLoadingResult {}
 
+    impl crate::ToValue for StopLoadingResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-stopScreencast>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct StopScreencastParams {}
 
+    impl crate::FromValue for StopScreencastParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let _ = crate::as_object(value)?;
+            Ok(Self {})
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-stopScreencast>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct StopScreencastResult {}
 
+    impl crate::ToValue for StopScreencastResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-documentOpened>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct DocumentOpenedEvent {
         pub frame: Frame,
     }
 
+    impl crate::ToValue for DocumentOpenedEvent {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "frame", &self.frame);
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-domContentEventFired>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct DomContentEventFiredEvent {
         pub timestamp: super::network::MonotonicTime,
     }
 
+    impl crate::ToValue for DomContentEventFiredEvent {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "timestamp", &self.timestamp);
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-frameAttached>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct FrameAttachedEvent {
-        #[serde(rename = "frameId")]
         pub frame_id: FrameId,
-        #[serde(rename = "parentFrameId")]
         pub parent_frame_id: FrameId,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub stack: Option<super::runtime::StackTrace>,
     }
 
+    impl crate::ToValue for FrameAttachedEvent {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "frameId", &self.frame_id);
+            crate::put_val(&mut map, "parentFrameId", &self.parent_frame_id);
+            crate::put_opt(&mut map, "stack", self.stack.as_ref());
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-frameDetached>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct FrameDetachedEvent {
-        #[serde(rename = "frameId")]
         pub frame_id: FrameId,
         pub reason: FrameDetachedReason,
     }
 
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    impl crate::ToValue for FrameDetachedEvent {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "frameId", &self.frame_id);
+            crate::put_val(&mut map, "reason", &self.reason);
+            serde_json::Value::Object(map)
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum FrameDetachedReason {
-        #[serde(rename = "remove")]
         Remove,
-        #[serde(rename = "swap")]
         Swap,
     }
 
+    impl crate::ToValue for FrameDetachedReason {
+        fn to_value(&self) -> serde_json::Value {
+            crate::str_value(match self {
+                Self::Remove => "remove",
+                Self::Swap => "swap",
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-frameNavigated>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct FrameNavigatedEvent {
         pub frame: Frame,
         pub r#type: NavigationType,
     }
 
+    impl crate::ToValue for FrameNavigatedEvent {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "frame", &self.frame);
+            crate::put_val(&mut map, "type", &self.r#type);
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#type-NavigationType>
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum NavigationType {
-        #[serde(rename = "Navigation")]
         Navigation,
-        #[serde(rename = "BackForwardCacheRestore")]
         BackForwardCacheRestore,
     }
 
+    impl crate::ToValue for NavigationType {
+        fn to_value(&self) -> serde_json::Value {
+            crate::str_value(match self {
+                Self::Navigation => "Navigation",
+                Self::BackForwardCacheRestore => "BackForwardCacheRestore",
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-javascriptDialogClosed>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct JavascriptDialogClosedEvent {
-        #[serde(rename = "frameId")]
         pub frame_id: FrameId,
         pub result: bool,
-        #[serde(rename = "userInput")]
         pub user_input: String,
     }
 
+    impl crate::ToValue for JavascriptDialogClosedEvent {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "frameId", &self.frame_id);
+            crate::put_val(&mut map, "result", &self.result);
+            crate::put_val(&mut map, "userInput", &self.user_input);
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-javascriptDialogOpening>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct JavascriptDialogOpeningEvent {
         pub url: String,
-        #[serde(rename = "frameId")]
         pub frame_id: FrameId,
         pub message: String,
         pub r#type: DialogType,
-        #[serde(rename = "hasBrowserHandler")]
         pub has_browser_handler: bool,
-        #[serde(rename = "defaultPrompt")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub default_prompt: Option<String>,
     }
 
+    impl crate::ToValue for JavascriptDialogOpeningEvent {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "url", &self.url);
+            crate::put_val(&mut map, "frameId", &self.frame_id);
+            crate::put_val(&mut map, "message", &self.message);
+            crate::put_val(&mut map, "type", &self.r#type);
+            crate::put_val(&mut map, "hasBrowserHandler", &self.has_browser_handler);
+            crate::put_opt(&mut map, "defaultPrompt", self.default_prompt.as_ref());
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#type-DialogType>
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum DialogType {
-        #[serde(rename = "alert")]
         Alert,
-        #[serde(rename = "confirm")]
         Confirm,
-        #[serde(rename = "prompt")]
         Prompt,
-        #[serde(rename = "beforeunload")]
         Beforeunload,
     }
 
+    impl crate::ToValue for DialogType {
+        fn to_value(&self) -> serde_json::Value {
+            crate::str_value(match self {
+                Self::Alert => "alert",
+                Self::Confirm => "confirm",
+                Self::Prompt => "prompt",
+                Self::Beforeunload => "beforeunload",
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-lifecycleEvent>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct LifecycleEventEvent {
-        #[serde(rename = "frameId")]
         pub frame_id: FrameId,
-        #[serde(rename = "loaderId")]
         pub loader_id: super::network::LoaderId,
         pub name: String,
         pub timestamp: super::network::MonotonicTime,
     }
 
+    impl crate::ToValue for LifecycleEventEvent {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "frameId", &self.frame_id);
+            crate::put_val(&mut map, "loaderId", &self.loader_id);
+            crate::put_val(&mut map, "name", &self.name);
+            crate::put_val(&mut map, "timestamp", &self.timestamp);
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-loadEventFired>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct LoadEventFiredEvent {
         pub timestamp: super::network::MonotonicTime,
     }
 
+    impl crate::ToValue for LoadEventFiredEvent {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "timestamp", &self.timestamp);
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-navigatedWithinDocument>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct NavigatedWithinDocumentEvent {
-        #[serde(rename = "frameId")]
         pub frame_id: FrameId,
         pub url: String,
-        #[serde(rename = "navigationType")]
         pub navigation_type: NavigatedWithinDocumentNavigationType,
     }
 
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    impl crate::ToValue for NavigatedWithinDocumentEvent {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "frameId", &self.frame_id);
+            crate::put_val(&mut map, "url", &self.url);
+            crate::put_val(&mut map, "navigationType", &self.navigation_type);
+            serde_json::Value::Object(map)
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum NavigatedWithinDocumentNavigationType {
-        #[serde(rename = "fragment")]
         Fragment,
-        #[serde(rename = "historyApi")]
         HistoryApi,
-        #[serde(rename = "other")]
         Other,
     }
 
+    impl crate::ToValue for NavigatedWithinDocumentNavigationType {
+        fn to_value(&self) -> serde_json::Value {
+            crate::str_value(match self {
+                Self::Fragment => "fragment",
+                Self::HistoryApi => "historyApi",
+                Self::Other => "other",
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-screencastFrame>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct ScreencastFrameEvent {
         pub data: String,
         pub metadata: ScreencastFrameMetadata,
-        #[serde(rename = "sessionId")]
         pub session_id: i64,
     }
 
+    impl crate::ToValue for ScreencastFrameEvent {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "data", &self.data);
+            crate::put_val(&mut map, "metadata", &self.metadata);
+            crate::put_val(&mut map, "sessionId", &self.session_id);
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#type-ScreencastFrameMetadata>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct ScreencastFrameMetadata {
-        #[serde(rename = "offsetTop")]
         pub offset_top: f64,
-        #[serde(rename = "pageScaleFactor")]
         pub page_scale_factor: f64,
-        #[serde(rename = "deviceWidth")]
         pub device_width: f64,
-        #[serde(rename = "deviceHeight")]
         pub device_height: f64,
-        #[serde(rename = "scrollOffsetX")]
         pub scroll_offset_x: f64,
-        #[serde(rename = "scrollOffsetY")]
         pub scroll_offset_y: f64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub timestamp: Option<super::network::TimeSinceEpoch>,
-        #[serde(rename = "monotonicTimestamp")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub monotonic_timestamp: Option<super::network::MonotonicTime>,
+    }
+
+    impl crate::ToValue for ScreencastFrameMetadata {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "offsetTop", &self.offset_top);
+            crate::put_val(&mut map, "pageScaleFactor", &self.page_scale_factor);
+            crate::put_val(&mut map, "deviceWidth", &self.device_width);
+            crate::put_val(&mut map, "deviceHeight", &self.device_height);
+            crate::put_val(&mut map, "scrollOffsetX", &self.scroll_offset_x);
+            crate::put_val(&mut map, "scrollOffsetY", &self.scroll_offset_y);
+            crate::put_opt(&mut map, "timestamp", self.timestamp.as_ref());
+            crate::put_opt(&mut map, "monotonicTimestamp", self.monotonic_timestamp.as_ref());
+            serde_json::Value::Object(map)
+        }
     }
 
     use super::{CommandError, params_of};
 
-    #[derive(Clone, Debug, PartialEq)]
+    #[derive(Clone)]
     pub enum Command {
         /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-addScriptToEvaluateOnNewDocument>
         AddScriptToEvaluateOnNewDocument(AddScriptToEvaluateOnNewDocumentParams),
@@ -4451,900 +7062,1656 @@ pub mod page {
     }
 }
 
+#[rustfmt::skip]
 pub mod runtime {
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#type-RemoteObjectId>
-    #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
-    #[serde(transparent)]
+    #[derive(Clone, Debug, Eq, Hash, PartialEq)]
     pub struct RemoteObjectId(pub String);
 
+    impl crate::FromValue for RemoteObjectId {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            crate::FromValue::from_value(value).map(Self)
+        }
+    }
+
+    impl crate::ToValue for RemoteObjectId {
+        fn to_value(&self) -> serde_json::Value {
+            self.0.to_value()
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#type-ScriptId>
-    #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
-    #[serde(transparent)]
+    #[derive(Clone, Debug, Eq, Hash, PartialEq)]
     pub struct ScriptId(pub String);
 
+    impl crate::FromValue for ScriptId {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            crate::FromValue::from_value(value).map(Self)
+        }
+    }
+
+    impl crate::ToValue for ScriptId {
+        fn to_value(&self) -> serde_json::Value {
+            self.0.to_value()
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#type-UniqueDebuggerId>
-    #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
-    #[serde(transparent)]
+    #[derive(Clone, Debug, Eq, Hash, PartialEq)]
     pub struct UniqueDebuggerId(pub String);
 
+    impl crate::FromValue for UniqueDebuggerId {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            crate::FromValue::from_value(value).map(Self)
+        }
+    }
+
+    impl crate::ToValue for UniqueDebuggerId {
+        fn to_value(&self) -> serde_json::Value {
+            self.0.to_value()
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#type-ExecutionContextId>
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
-    #[serde(transparent)]
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub struct ExecutionContextId(pub i64);
 
+    impl crate::FromValue for ExecutionContextId {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            crate::FromValue::from_value(value).map(Self)
+        }
+    }
+
+    impl crate::ToValue for ExecutionContextId {
+        fn to_value(&self) -> serde_json::Value {
+            self.0.to_value()
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#type-RemoteObject>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct RemoteObject {
         pub r#type: RemoteObjectType,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub subtype: Option<RemoteObjectSubtype>,
-        #[serde(rename = "className")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub class_name: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[serde(deserialize_with = "crate::present")]
         pub value: Option<serde_json::Value>,
-        #[serde(rename = "unserializableValue")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub unserializable_value: Option<UnserializableValue>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub description: Option<String>,
-        #[serde(rename = "deepSerializedValue")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub deep_serialized_value: Option<DeepSerializedValue>,
-        #[serde(rename = "objectId")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub object_id: Option<RemoteObjectId>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub preview: Option<ObjectPreview>,
-        #[serde(rename = "customPreview")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub custom_preview: Option<CustomPreview>,
     }
 
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    impl crate::FromValue for RemoteObject {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                r#type: crate::req_parse(map, "type")?,
+                subtype: crate::opt_parse(map, "subtype")?,
+                class_name: crate::opt_parse(map, "className")?,
+                value: crate::opt_present(map, "value").cloned(),
+                unserializable_value: crate::opt_parse(map, "unserializableValue")?,
+                description: crate::opt_parse(map, "description")?,
+                deep_serialized_value: crate::opt_parse(map, "deepSerializedValue")?,
+                object_id: crate::opt_parse(map, "objectId")?,
+                preview: crate::opt_parse(map, "preview")?,
+                custom_preview: crate::opt_parse(map, "customPreview")?,
+            })
+        }
+    }
+
+    impl crate::ToValue for RemoteObject {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "type", &self.r#type);
+            crate::put_opt(&mut map, "subtype", self.subtype.as_ref());
+            crate::put_opt(&mut map, "className", self.class_name.as_ref());
+            crate::put_opt(&mut map, "value", self.value.as_ref());
+            crate::put_opt(&mut map, "unserializableValue", self.unserializable_value.as_ref());
+            crate::put_opt(&mut map, "description", self.description.as_ref());
+            crate::put_opt(&mut map, "deepSerializedValue", self.deep_serialized_value.as_ref());
+            crate::put_opt(&mut map, "objectId", self.object_id.as_ref());
+            crate::put_opt(&mut map, "preview", self.preview.as_ref());
+            crate::put_opt(&mut map, "customPreview", self.custom_preview.as_ref());
+            serde_json::Value::Object(map)
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum RemoteObjectType {
-        #[serde(rename = "object")]
         Object,
-        #[serde(rename = "function")]
         Function,
-        #[serde(rename = "undefined")]
         Undefined,
-        #[serde(rename = "string")]
         String,
-        #[serde(rename = "number")]
         Number,
-        #[serde(rename = "boolean")]
         Boolean,
-        #[serde(rename = "symbol")]
         Symbol,
-        #[serde(rename = "bigint")]
         Bigint,
     }
 
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    impl crate::FromValue for RemoteObjectType {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            match crate::as_str(value)? {
+                "object" => Ok(Self::Object),
+                "function" => Ok(Self::Function),
+                "undefined" => Ok(Self::Undefined),
+                "string" => Ok(Self::String),
+                "number" => Ok(Self::Number),
+                "boolean" => Ok(Self::Boolean),
+                "symbol" => Ok(Self::Symbol),
+                "bigint" => Ok(Self::Bigint),
+                _ => Err(crate::err("invalid RemoteObjectType")),
+            }
+        }
+    }
+
+    impl crate::ToValue for RemoteObjectType {
+        fn to_value(&self) -> serde_json::Value {
+            crate::str_value(match self {
+                Self::Object => "object",
+                Self::Function => "function",
+                Self::Undefined => "undefined",
+                Self::String => "string",
+                Self::Number => "number",
+                Self::Boolean => "boolean",
+                Self::Symbol => "symbol",
+                Self::Bigint => "bigint",
+            })
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum RemoteObjectSubtype {
-        #[serde(rename = "array")]
         Array,
-        #[serde(rename = "null")]
         Null,
-        #[serde(rename = "node")]
         Node,
-        #[serde(rename = "regexp")]
         Regexp,
-        #[serde(rename = "date")]
         Date,
-        #[serde(rename = "map")]
         Map,
-        #[serde(rename = "set")]
         Set,
-        #[serde(rename = "weakmap")]
         Weakmap,
-        #[serde(rename = "weakset")]
         Weakset,
-        #[serde(rename = "iterator")]
         Iterator,
-        #[serde(rename = "generator")]
         Generator,
-        #[serde(rename = "error")]
         Error,
-        #[serde(rename = "proxy")]
         Proxy,
-        #[serde(rename = "promise")]
         Promise,
-        #[serde(rename = "typedarray")]
         Typedarray,
-        #[serde(rename = "arraybuffer")]
         Arraybuffer,
-        #[serde(rename = "dataview")]
         Dataview,
-        #[serde(rename = "webassemblymemory")]
         Webassemblymemory,
-        #[serde(rename = "wasmvalue")]
         Wasmvalue,
-        #[serde(rename = "deferredmodule")]
         Deferredmodule,
-        #[serde(rename = "trustedtype")]
         Trustedtype,
+    }
+
+    impl crate::FromValue for RemoteObjectSubtype {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            match crate::as_str(value)? {
+                "array" => Ok(Self::Array),
+                "null" => Ok(Self::Null),
+                "node" => Ok(Self::Node),
+                "regexp" => Ok(Self::Regexp),
+                "date" => Ok(Self::Date),
+                "map" => Ok(Self::Map),
+                "set" => Ok(Self::Set),
+                "weakmap" => Ok(Self::Weakmap),
+                "weakset" => Ok(Self::Weakset),
+                "iterator" => Ok(Self::Iterator),
+                "generator" => Ok(Self::Generator),
+                "error" => Ok(Self::Error),
+                "proxy" => Ok(Self::Proxy),
+                "promise" => Ok(Self::Promise),
+                "typedarray" => Ok(Self::Typedarray),
+                "arraybuffer" => Ok(Self::Arraybuffer),
+                "dataview" => Ok(Self::Dataview),
+                "webassemblymemory" => Ok(Self::Webassemblymemory),
+                "wasmvalue" => Ok(Self::Wasmvalue),
+                "deferredmodule" => Ok(Self::Deferredmodule),
+                "trustedtype" => Ok(Self::Trustedtype),
+                _ => Err(crate::err("invalid RemoteObjectSubtype")),
+            }
+        }
+    }
+
+    impl crate::ToValue for RemoteObjectSubtype {
+        fn to_value(&self) -> serde_json::Value {
+            crate::str_value(match self {
+                Self::Array => "array",
+                Self::Null => "null",
+                Self::Node => "node",
+                Self::Regexp => "regexp",
+                Self::Date => "date",
+                Self::Map => "map",
+                Self::Set => "set",
+                Self::Weakmap => "weakmap",
+                Self::Weakset => "weakset",
+                Self::Iterator => "iterator",
+                Self::Generator => "generator",
+                Self::Error => "error",
+                Self::Proxy => "proxy",
+                Self::Promise => "promise",
+                Self::Typedarray => "typedarray",
+                Self::Arraybuffer => "arraybuffer",
+                Self::Dataview => "dataview",
+                Self::Webassemblymemory => "webassemblymemory",
+                Self::Wasmvalue => "wasmvalue",
+                Self::Deferredmodule => "deferredmodule",
+                Self::Trustedtype => "trustedtype",
+            })
+        }
     }
 
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#type-UnserializableValue>
-    #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
-    #[serde(transparent)]
+    #[derive(Clone, Debug, Eq, Hash, PartialEq)]
     pub struct UnserializableValue(pub String);
 
+    impl crate::FromValue for UnserializableValue {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            crate::FromValue::from_value(value).map(Self)
+        }
+    }
+
+    impl crate::ToValue for UnserializableValue {
+        fn to_value(&self) -> serde_json::Value {
+            self.0.to_value()
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#type-DeepSerializedValue>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct DeepSerializedValue {
         pub r#type: DeepSerializedValueType,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[serde(deserialize_with = "crate::present")]
         pub value: Option<serde_json::Value>,
-        #[serde(rename = "objectId")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub object_id: Option<String>,
-        #[serde(rename = "weakLocalObjectReference")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub weak_local_object_reference: Option<i64>,
     }
 
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    impl crate::FromValue for DeepSerializedValue {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                r#type: crate::req_parse(map, "type")?,
+                value: crate::opt_present(map, "value").cloned(),
+                object_id: crate::opt_parse(map, "objectId")?,
+                weak_local_object_reference: crate::opt_parse(map, "weakLocalObjectReference")?,
+            })
+        }
+    }
+
+    impl crate::ToValue for DeepSerializedValue {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "type", &self.r#type);
+            crate::put_opt(&mut map, "value", self.value.as_ref());
+            crate::put_opt(&mut map, "objectId", self.object_id.as_ref());
+            crate::put_opt(&mut map, "weakLocalObjectReference", self.weak_local_object_reference.as_ref());
+            serde_json::Value::Object(map)
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum DeepSerializedValueType {
-        #[serde(rename = "undefined")]
         Undefined,
-        #[serde(rename = "null")]
         Null,
-        #[serde(rename = "string")]
         String,
-        #[serde(rename = "number")]
         Number,
-        #[serde(rename = "boolean")]
         Boolean,
-        #[serde(rename = "bigint")]
         Bigint,
-        #[serde(rename = "regexp")]
         Regexp,
-        #[serde(rename = "date")]
         Date,
-        #[serde(rename = "symbol")]
         Symbol,
-        #[serde(rename = "array")]
         Array,
-        #[serde(rename = "object")]
         Object,
-        #[serde(rename = "function")]
         Function,
-        #[serde(rename = "map")]
         Map,
-        #[serde(rename = "set")]
         Set,
-        #[serde(rename = "weakmap")]
         Weakmap,
-        #[serde(rename = "weakset")]
         Weakset,
-        #[serde(rename = "error")]
         Error,
-        #[serde(rename = "proxy")]
         Proxy,
-        #[serde(rename = "promise")]
         Promise,
-        #[serde(rename = "typedarray")]
         Typedarray,
-        #[serde(rename = "arraybuffer")]
         Arraybuffer,
-        #[serde(rename = "node")]
         Node,
-        #[serde(rename = "window")]
         Window,
-        #[serde(rename = "generator")]
         Generator,
+    }
+
+    impl crate::FromValue for DeepSerializedValueType {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            match crate::as_str(value)? {
+                "undefined" => Ok(Self::Undefined),
+                "null" => Ok(Self::Null),
+                "string" => Ok(Self::String),
+                "number" => Ok(Self::Number),
+                "boolean" => Ok(Self::Boolean),
+                "bigint" => Ok(Self::Bigint),
+                "regexp" => Ok(Self::Regexp),
+                "date" => Ok(Self::Date),
+                "symbol" => Ok(Self::Symbol),
+                "array" => Ok(Self::Array),
+                "object" => Ok(Self::Object),
+                "function" => Ok(Self::Function),
+                "map" => Ok(Self::Map),
+                "set" => Ok(Self::Set),
+                "weakmap" => Ok(Self::Weakmap),
+                "weakset" => Ok(Self::Weakset),
+                "error" => Ok(Self::Error),
+                "proxy" => Ok(Self::Proxy),
+                "promise" => Ok(Self::Promise),
+                "typedarray" => Ok(Self::Typedarray),
+                "arraybuffer" => Ok(Self::Arraybuffer),
+                "node" => Ok(Self::Node),
+                "window" => Ok(Self::Window),
+                "generator" => Ok(Self::Generator),
+                _ => Err(crate::err("invalid DeepSerializedValueType")),
+            }
+        }
+    }
+
+    impl crate::ToValue for DeepSerializedValueType {
+        fn to_value(&self) -> serde_json::Value {
+            crate::str_value(match self {
+                Self::Undefined => "undefined",
+                Self::Null => "null",
+                Self::String => "string",
+                Self::Number => "number",
+                Self::Boolean => "boolean",
+                Self::Bigint => "bigint",
+                Self::Regexp => "regexp",
+                Self::Date => "date",
+                Self::Symbol => "symbol",
+                Self::Array => "array",
+                Self::Object => "object",
+                Self::Function => "function",
+                Self::Map => "map",
+                Self::Set => "set",
+                Self::Weakmap => "weakmap",
+                Self::Weakset => "weakset",
+                Self::Error => "error",
+                Self::Proxy => "proxy",
+                Self::Promise => "promise",
+                Self::Typedarray => "typedarray",
+                Self::Arraybuffer => "arraybuffer",
+                Self::Node => "node",
+                Self::Window => "window",
+                Self::Generator => "generator",
+            })
+        }
     }
 
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#type-ObjectPreview>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct ObjectPreview {
         pub r#type: ObjectPreviewType,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub subtype: Option<ObjectPreviewSubtype>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub description: Option<String>,
         pub overflow: bool,
         pub properties: Vec<PropertyPreview>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub entries: Option<Vec<EntryPreview>>,
     }
 
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    impl crate::FromValue for ObjectPreview {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                r#type: crate::req_parse(map, "type")?,
+                subtype: crate::opt_parse(map, "subtype")?,
+                description: crate::opt_parse(map, "description")?,
+                overflow: crate::req_parse(map, "overflow")?,
+                properties: crate::req_parse(map, "properties")?,
+                entries: crate::opt_parse(map, "entries")?,
+            })
+        }
+    }
+
+    impl crate::ToValue for ObjectPreview {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "type", &self.r#type);
+            crate::put_opt(&mut map, "subtype", self.subtype.as_ref());
+            crate::put_opt(&mut map, "description", self.description.as_ref());
+            crate::put_val(&mut map, "overflow", &self.overflow);
+            crate::put_val(&mut map, "properties", &self.properties);
+            crate::put_opt(&mut map, "entries", self.entries.as_ref());
+            serde_json::Value::Object(map)
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum ObjectPreviewType {
-        #[serde(rename = "object")]
         Object,
-        #[serde(rename = "function")]
         Function,
-        #[serde(rename = "undefined")]
         Undefined,
-        #[serde(rename = "string")]
         String,
-        #[serde(rename = "number")]
         Number,
-        #[serde(rename = "boolean")]
         Boolean,
-        #[serde(rename = "symbol")]
         Symbol,
-        #[serde(rename = "bigint")]
         Bigint,
     }
 
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    impl crate::FromValue for ObjectPreviewType {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            match crate::as_str(value)? {
+                "object" => Ok(Self::Object),
+                "function" => Ok(Self::Function),
+                "undefined" => Ok(Self::Undefined),
+                "string" => Ok(Self::String),
+                "number" => Ok(Self::Number),
+                "boolean" => Ok(Self::Boolean),
+                "symbol" => Ok(Self::Symbol),
+                "bigint" => Ok(Self::Bigint),
+                _ => Err(crate::err("invalid ObjectPreviewType")),
+            }
+        }
+    }
+
+    impl crate::ToValue for ObjectPreviewType {
+        fn to_value(&self) -> serde_json::Value {
+            crate::str_value(match self {
+                Self::Object => "object",
+                Self::Function => "function",
+                Self::Undefined => "undefined",
+                Self::String => "string",
+                Self::Number => "number",
+                Self::Boolean => "boolean",
+                Self::Symbol => "symbol",
+                Self::Bigint => "bigint",
+            })
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum ObjectPreviewSubtype {
-        #[serde(rename = "array")]
         Array,
-        #[serde(rename = "null")]
         Null,
-        #[serde(rename = "node")]
         Node,
-        #[serde(rename = "regexp")]
         Regexp,
-        #[serde(rename = "date")]
         Date,
-        #[serde(rename = "map")]
         Map,
-        #[serde(rename = "set")]
         Set,
-        #[serde(rename = "weakmap")]
         Weakmap,
-        #[serde(rename = "weakset")]
         Weakset,
-        #[serde(rename = "iterator")]
         Iterator,
-        #[serde(rename = "generator")]
         Generator,
-        #[serde(rename = "error")]
         Error,
-        #[serde(rename = "proxy")]
         Proxy,
-        #[serde(rename = "promise")]
         Promise,
-        #[serde(rename = "typedarray")]
         Typedarray,
-        #[serde(rename = "arraybuffer")]
         Arraybuffer,
-        #[serde(rename = "dataview")]
         Dataview,
-        #[serde(rename = "webassemblymemory")]
         Webassemblymemory,
-        #[serde(rename = "wasmvalue")]
         Wasmvalue,
-        #[serde(rename = "deferredmodule")]
         Deferredmodule,
-        #[serde(rename = "trustedtype")]
         Trustedtype,
+    }
+
+    impl crate::FromValue for ObjectPreviewSubtype {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            match crate::as_str(value)? {
+                "array" => Ok(Self::Array),
+                "null" => Ok(Self::Null),
+                "node" => Ok(Self::Node),
+                "regexp" => Ok(Self::Regexp),
+                "date" => Ok(Self::Date),
+                "map" => Ok(Self::Map),
+                "set" => Ok(Self::Set),
+                "weakmap" => Ok(Self::Weakmap),
+                "weakset" => Ok(Self::Weakset),
+                "iterator" => Ok(Self::Iterator),
+                "generator" => Ok(Self::Generator),
+                "error" => Ok(Self::Error),
+                "proxy" => Ok(Self::Proxy),
+                "promise" => Ok(Self::Promise),
+                "typedarray" => Ok(Self::Typedarray),
+                "arraybuffer" => Ok(Self::Arraybuffer),
+                "dataview" => Ok(Self::Dataview),
+                "webassemblymemory" => Ok(Self::Webassemblymemory),
+                "wasmvalue" => Ok(Self::Wasmvalue),
+                "deferredmodule" => Ok(Self::Deferredmodule),
+                "trustedtype" => Ok(Self::Trustedtype),
+                _ => Err(crate::err("invalid ObjectPreviewSubtype")),
+            }
+        }
+    }
+
+    impl crate::ToValue for ObjectPreviewSubtype {
+        fn to_value(&self) -> serde_json::Value {
+            crate::str_value(match self {
+                Self::Array => "array",
+                Self::Null => "null",
+                Self::Node => "node",
+                Self::Regexp => "regexp",
+                Self::Date => "date",
+                Self::Map => "map",
+                Self::Set => "set",
+                Self::Weakmap => "weakmap",
+                Self::Weakset => "weakset",
+                Self::Iterator => "iterator",
+                Self::Generator => "generator",
+                Self::Error => "error",
+                Self::Proxy => "proxy",
+                Self::Promise => "promise",
+                Self::Typedarray => "typedarray",
+                Self::Arraybuffer => "arraybuffer",
+                Self::Dataview => "dataview",
+                Self::Webassemblymemory => "webassemblymemory",
+                Self::Wasmvalue => "wasmvalue",
+                Self::Deferredmodule => "deferredmodule",
+                Self::Trustedtype => "trustedtype",
+            })
+        }
     }
 
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#type-PropertyPreview>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct PropertyPreview {
         pub name: String,
         pub r#type: PropertyPreviewType,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub value: Option<String>,
-        #[serde(rename = "valuePreview")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub value_preview: Option<ObjectPreview>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub subtype: Option<PropertyPreviewSubtype>,
     }
 
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    impl crate::FromValue for PropertyPreview {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                name: crate::req_parse(map, "name")?,
+                r#type: crate::req_parse(map, "type")?,
+                value: crate::opt_parse(map, "value")?,
+                value_preview: crate::opt_parse(map, "valuePreview")?,
+                subtype: crate::opt_parse(map, "subtype")?,
+            })
+        }
+    }
+
+    impl crate::ToValue for PropertyPreview {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "name", &self.name);
+            crate::put_val(&mut map, "type", &self.r#type);
+            crate::put_opt(&mut map, "value", self.value.as_ref());
+            crate::put_opt(&mut map, "valuePreview", self.value_preview.as_ref());
+            crate::put_opt(&mut map, "subtype", self.subtype.as_ref());
+            serde_json::Value::Object(map)
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum PropertyPreviewType {
-        #[serde(rename = "object")]
         Object,
-        #[serde(rename = "function")]
         Function,
-        #[serde(rename = "undefined")]
         Undefined,
-        #[serde(rename = "string")]
         String,
-        #[serde(rename = "number")]
         Number,
-        #[serde(rename = "boolean")]
         Boolean,
-        #[serde(rename = "symbol")]
         Symbol,
-        #[serde(rename = "accessor")]
         Accessor,
-        #[serde(rename = "bigint")]
         Bigint,
     }
 
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    impl crate::FromValue for PropertyPreviewType {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            match crate::as_str(value)? {
+                "object" => Ok(Self::Object),
+                "function" => Ok(Self::Function),
+                "undefined" => Ok(Self::Undefined),
+                "string" => Ok(Self::String),
+                "number" => Ok(Self::Number),
+                "boolean" => Ok(Self::Boolean),
+                "symbol" => Ok(Self::Symbol),
+                "accessor" => Ok(Self::Accessor),
+                "bigint" => Ok(Self::Bigint),
+                _ => Err(crate::err("invalid PropertyPreviewType")),
+            }
+        }
+    }
+
+    impl crate::ToValue for PropertyPreviewType {
+        fn to_value(&self) -> serde_json::Value {
+            crate::str_value(match self {
+                Self::Object => "object",
+                Self::Function => "function",
+                Self::Undefined => "undefined",
+                Self::String => "string",
+                Self::Number => "number",
+                Self::Boolean => "boolean",
+                Self::Symbol => "symbol",
+                Self::Accessor => "accessor",
+                Self::Bigint => "bigint",
+            })
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum PropertyPreviewSubtype {
-        #[serde(rename = "array")]
         Array,
-        #[serde(rename = "null")]
         Null,
-        #[serde(rename = "node")]
         Node,
-        #[serde(rename = "regexp")]
         Regexp,
-        #[serde(rename = "date")]
         Date,
-        #[serde(rename = "map")]
         Map,
-        #[serde(rename = "set")]
         Set,
-        #[serde(rename = "weakmap")]
         Weakmap,
-        #[serde(rename = "weakset")]
         Weakset,
-        #[serde(rename = "iterator")]
         Iterator,
-        #[serde(rename = "generator")]
         Generator,
-        #[serde(rename = "error")]
         Error,
-        #[serde(rename = "proxy")]
         Proxy,
-        #[serde(rename = "promise")]
         Promise,
-        #[serde(rename = "typedarray")]
         Typedarray,
-        #[serde(rename = "arraybuffer")]
         Arraybuffer,
-        #[serde(rename = "dataview")]
         Dataview,
-        #[serde(rename = "webassemblymemory")]
         Webassemblymemory,
-        #[serde(rename = "wasmvalue")]
         Wasmvalue,
-        #[serde(rename = "deferredmodule")]
         Deferredmodule,
-        #[serde(rename = "trustedtype")]
         Trustedtype,
     }
 
+    impl crate::FromValue for PropertyPreviewSubtype {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            match crate::as_str(value)? {
+                "array" => Ok(Self::Array),
+                "null" => Ok(Self::Null),
+                "node" => Ok(Self::Node),
+                "regexp" => Ok(Self::Regexp),
+                "date" => Ok(Self::Date),
+                "map" => Ok(Self::Map),
+                "set" => Ok(Self::Set),
+                "weakmap" => Ok(Self::Weakmap),
+                "weakset" => Ok(Self::Weakset),
+                "iterator" => Ok(Self::Iterator),
+                "generator" => Ok(Self::Generator),
+                "error" => Ok(Self::Error),
+                "proxy" => Ok(Self::Proxy),
+                "promise" => Ok(Self::Promise),
+                "typedarray" => Ok(Self::Typedarray),
+                "arraybuffer" => Ok(Self::Arraybuffer),
+                "dataview" => Ok(Self::Dataview),
+                "webassemblymemory" => Ok(Self::Webassemblymemory),
+                "wasmvalue" => Ok(Self::Wasmvalue),
+                "deferredmodule" => Ok(Self::Deferredmodule),
+                "trustedtype" => Ok(Self::Trustedtype),
+                _ => Err(crate::err("invalid PropertyPreviewSubtype")),
+            }
+        }
+    }
+
+    impl crate::ToValue for PropertyPreviewSubtype {
+        fn to_value(&self) -> serde_json::Value {
+            crate::str_value(match self {
+                Self::Array => "array",
+                Self::Null => "null",
+                Self::Node => "node",
+                Self::Regexp => "regexp",
+                Self::Date => "date",
+                Self::Map => "map",
+                Self::Set => "set",
+                Self::Weakmap => "weakmap",
+                Self::Weakset => "weakset",
+                Self::Iterator => "iterator",
+                Self::Generator => "generator",
+                Self::Error => "error",
+                Self::Proxy => "proxy",
+                Self::Promise => "promise",
+                Self::Typedarray => "typedarray",
+                Self::Arraybuffer => "arraybuffer",
+                Self::Dataview => "dataview",
+                Self::Webassemblymemory => "webassemblymemory",
+                Self::Wasmvalue => "wasmvalue",
+                Self::Deferredmodule => "deferredmodule",
+                Self::Trustedtype => "trustedtype",
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#type-EntryPreview>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct EntryPreview {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub key: Option<ObjectPreview>,
         pub value: ObjectPreview,
     }
 
+    impl crate::FromValue for EntryPreview {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                key: crate::opt_parse(map, "key")?,
+                value: crate::req_parse(map, "value")?,
+            })
+        }
+    }
+
+    impl crate::ToValue for EntryPreview {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_opt(&mut map, "key", self.key.as_ref());
+            crate::put_val(&mut map, "value", &self.value);
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#type-CustomPreview>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct CustomPreview {
         pub header: String,
-        #[serde(rename = "bodyGetterId")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub body_getter_id: Option<RemoteObjectId>,
     }
 
+    impl crate::FromValue for CustomPreview {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                header: crate::req_parse(map, "header")?,
+                body_getter_id: crate::opt_parse(map, "bodyGetterId")?,
+            })
+        }
+    }
+
+    impl crate::ToValue for CustomPreview {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "header", &self.header);
+            crate::put_opt(&mut map, "bodyGetterId", self.body_getter_id.as_ref());
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-addBinding>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct AddBindingParams {
         pub name: String,
-        #[serde(rename = "executionContextId")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub execution_context_id: Option<ExecutionContextId>,
-        #[serde(rename = "executionContextName")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub execution_context_name: Option<String>,
     }
 
+    impl crate::FromValue for AddBindingParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                name: crate::req_parse(map, "name")?,
+                execution_context_id: crate::opt_parse(map, "executionContextId")?,
+                execution_context_name: crate::opt_parse(map, "executionContextName")?,
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-addBinding>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct AddBindingResult {}
 
+    impl crate::ToValue for AddBindingResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-callFunctionOn>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct CallFunctionOnParams {
-        #[serde(rename = "functionDeclaration")]
         pub function_declaration: String,
-        #[serde(rename = "objectId")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub object_id: Option<RemoteObjectId>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub arguments: Option<Vec<CallArgument>>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub silent: Option<bool>,
-        #[serde(rename = "returnByValue")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub return_by_value: Option<bool>,
-        #[serde(rename = "generatePreview")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub generate_preview: Option<bool>,
-        #[serde(rename = "userGesture")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub user_gesture: Option<bool>,
-        #[serde(rename = "awaitPromise")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub await_promise: Option<bool>,
-        #[serde(rename = "executionContextId")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub execution_context_id: Option<ExecutionContextId>,
-        #[serde(rename = "objectGroup")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub object_group: Option<String>,
-        #[serde(rename = "throwOnSideEffect")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub throw_on_side_effect: Option<bool>,
-        #[serde(rename = "uniqueContextId")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub unique_context_id: Option<String>,
-        #[serde(rename = "serializationOptions")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub serialization_options: Option<SerializationOptions>,
+    }
+
+    impl crate::FromValue for CallFunctionOnParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                function_declaration: crate::req_parse(map, "functionDeclaration")?,
+                object_id: crate::opt_parse(map, "objectId")?,
+                arguments: crate::opt_parse(map, "arguments")?,
+                silent: crate::opt_parse(map, "silent")?,
+                return_by_value: crate::opt_parse(map, "returnByValue")?,
+                generate_preview: crate::opt_parse(map, "generatePreview")?,
+                user_gesture: crate::opt_parse(map, "userGesture")?,
+                await_promise: crate::opt_parse(map, "awaitPromise")?,
+                execution_context_id: crate::opt_parse(map, "executionContextId")?,
+                object_group: crate::opt_parse(map, "objectGroup")?,
+                throw_on_side_effect: crate::opt_parse(map, "throwOnSideEffect")?,
+                unique_context_id: crate::opt_parse(map, "uniqueContextId")?,
+                serialization_options: crate::opt_parse(map, "serializationOptions")?,
+            })
+        }
     }
 
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#type-CallArgument>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct CallArgument {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[serde(deserialize_with = "crate::present")]
         pub value: Option<serde_json::Value>,
-        #[serde(rename = "unserializableValue")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub unserializable_value: Option<UnserializableValue>,
-        #[serde(rename = "objectId")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub object_id: Option<RemoteObjectId>,
     }
 
+    impl crate::FromValue for CallArgument {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                value: crate::opt_present(map, "value").cloned(),
+                unserializable_value: crate::opt_parse(map, "unserializableValue")?,
+                object_id: crate::opt_parse(map, "objectId")?,
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#type-SerializationOptions>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct SerializationOptions {
         pub serialization: SerializationOptionsSerialization,
-        #[serde(rename = "maxDepth")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub max_depth: Option<i64>,
-        #[serde(rename = "additionalParameters")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub additional_parameters: Option<serde_json::Map<String, serde_json::Value>>,
     }
 
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    impl crate::FromValue for SerializationOptions {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                serialization: crate::req_parse(map, "serialization")?,
+                max_depth: crate::opt_parse(map, "maxDepth")?,
+                additional_parameters: crate::opt_parse(map, "additionalParameters")?,
+            })
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum SerializationOptionsSerialization {
-        #[serde(rename = "deep")]
         Deep,
-        #[serde(rename = "json")]
         Json,
-        #[serde(rename = "idOnly")]
         IdOnly,
     }
 
+    impl crate::FromValue for SerializationOptionsSerialization {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            match crate::as_str(value)? {
+                "deep" => Ok(Self::Deep),
+                "json" => Ok(Self::Json),
+                "idOnly" => Ok(Self::IdOnly),
+                _ => Err(crate::err("invalid SerializationOptionsSerialization")),
+            }
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-callFunctionOn>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct CallFunctionOnResult {
         pub result: RemoteObject,
-        #[serde(rename = "exceptionDetails")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub exception_details: Option<ExceptionDetails>,
+    }
+
+    impl crate::ToValue for CallFunctionOnResult {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "result", &self.result);
+            crate::put_opt(&mut map, "exceptionDetails", self.exception_details.as_ref());
+            serde_json::Value::Object(map)
+        }
     }
 
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#type-ExceptionDetails>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct ExceptionDetails {
-        #[serde(rename = "exceptionId")]
         pub exception_id: i64,
         pub text: String,
-        #[serde(rename = "lineNumber")]
         pub line_number: i64,
-        #[serde(rename = "columnNumber")]
         pub column_number: i64,
-        #[serde(rename = "scriptId")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub script_id: Option<ScriptId>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub url: Option<String>,
-        #[serde(rename = "stackTrace")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub stack_trace: Option<StackTrace>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub exception: Option<RemoteObject>,
-        #[serde(rename = "executionContextId")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub execution_context_id: Option<ExecutionContextId>,
-        #[serde(rename = "exceptionMetaData")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub exception_meta_data: Option<serde_json::Map<String, serde_json::Value>>,
     }
 
+    impl crate::FromValue for ExceptionDetails {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                exception_id: crate::req_parse(map, "exceptionId")?,
+                text: crate::req_parse(map, "text")?,
+                line_number: crate::req_parse(map, "lineNumber")?,
+                column_number: crate::req_parse(map, "columnNumber")?,
+                script_id: crate::opt_parse(map, "scriptId")?,
+                url: crate::opt_parse(map, "url")?,
+                stack_trace: crate::opt_parse(map, "stackTrace")?,
+                exception: crate::opt_parse(map, "exception")?,
+                execution_context_id: crate::opt_parse(map, "executionContextId")?,
+                exception_meta_data: crate::opt_parse(map, "exceptionMetaData")?,
+            })
+        }
+    }
+
+    impl crate::ToValue for ExceptionDetails {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "exceptionId", &self.exception_id);
+            crate::put_val(&mut map, "text", &self.text);
+            crate::put_val(&mut map, "lineNumber", &self.line_number);
+            crate::put_val(&mut map, "columnNumber", &self.column_number);
+            crate::put_opt(&mut map, "scriptId", self.script_id.as_ref());
+            crate::put_opt(&mut map, "url", self.url.as_ref());
+            crate::put_opt(&mut map, "stackTrace", self.stack_trace.as_ref());
+            crate::put_opt(&mut map, "exception", self.exception.as_ref());
+            crate::put_opt(&mut map, "executionContextId", self.execution_context_id.as_ref());
+            crate::put_opt(&mut map, "exceptionMetaData", self.exception_meta_data.as_ref());
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#type-StackTrace>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct StackTrace {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub description: Option<String>,
-        #[serde(rename = "callFrames")]
         pub call_frames: Vec<CallFrame>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub parent: Option<Box<StackTrace>>,
-        #[serde(rename = "parentId")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub parent_id: Option<StackTraceId>,
     }
 
+    impl crate::FromValue for StackTrace {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                description: crate::opt_parse(map, "description")?,
+                call_frames: crate::req_parse(map, "callFrames")?,
+                parent: crate::opt_parse(map, "parent")?,
+                parent_id: crate::opt_parse(map, "parentId")?,
+            })
+        }
+    }
+
+    impl crate::ToValue for StackTrace {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_opt(&mut map, "description", self.description.as_ref());
+            crate::put_val(&mut map, "callFrames", &self.call_frames);
+            crate::put_opt(&mut map, "parent", self.parent.as_ref());
+            crate::put_opt(&mut map, "parentId", self.parent_id.as_ref());
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#type-CallFrame>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct CallFrame {
-        #[serde(rename = "functionName")]
         pub function_name: String,
-        #[serde(rename = "scriptId")]
         pub script_id: ScriptId,
         pub url: String,
-        #[serde(rename = "lineNumber")]
         pub line_number: i64,
-        #[serde(rename = "columnNumber")]
         pub column_number: i64,
     }
 
+    impl crate::FromValue for CallFrame {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                function_name: crate::req_parse(map, "functionName")?,
+                script_id: crate::req_parse(map, "scriptId")?,
+                url: crate::req_parse(map, "url")?,
+                line_number: crate::req_parse(map, "lineNumber")?,
+                column_number: crate::req_parse(map, "columnNumber")?,
+            })
+        }
+    }
+
+    impl crate::ToValue for CallFrame {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "functionName", &self.function_name);
+            crate::put_val(&mut map, "scriptId", &self.script_id);
+            crate::put_val(&mut map, "url", &self.url);
+            crate::put_val(&mut map, "lineNumber", &self.line_number);
+            crate::put_val(&mut map, "columnNumber", &self.column_number);
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#type-StackTraceId>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct StackTraceId {
         pub id: String,
-        #[serde(rename = "debuggerId")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub debugger_id: Option<UniqueDebuggerId>,
     }
 
+    impl crate::FromValue for StackTraceId {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                id: crate::req_parse(map, "id")?,
+                debugger_id: crate::opt_parse(map, "debuggerId")?,
+            })
+        }
+    }
+
+    impl crate::ToValue for StackTraceId {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "id", &self.id);
+            crate::put_opt(&mut map, "debuggerId", self.debugger_id.as_ref());
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-compileScript>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct CompileScriptParams {
         pub expression: String,
-        #[serde(rename = "sourceURL")]
         pub source_url: String,
-        #[serde(rename = "persistScript")]
         pub persist_script: bool,
-        #[serde(rename = "executionContextId")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub execution_context_id: Option<ExecutionContextId>,
     }
 
+    impl crate::FromValue for CompileScriptParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                expression: crate::req_parse(map, "expression")?,
+                source_url: crate::req_parse(map, "sourceURL")?,
+                persist_script: crate::req_parse(map, "persistScript")?,
+                execution_context_id: crate::opt_parse(map, "executionContextId")?,
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-compileScript>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct CompileScriptResult {
-        #[serde(rename = "scriptId")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub script_id: Option<ScriptId>,
-        #[serde(rename = "exceptionDetails")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub exception_details: Option<ExceptionDetails>,
     }
 
+    impl crate::ToValue for CompileScriptResult {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_opt(&mut map, "scriptId", self.script_id.as_ref());
+            crate::put_opt(&mut map, "exceptionDetails", self.exception_details.as_ref());
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-disable>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct DisableParams {}
 
+    impl crate::FromValue for DisableParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let _ = crate::as_object(value)?;
+            Ok(Self {})
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-disable>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct DisableResult {}
 
+    impl crate::ToValue for DisableResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-enable>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct EnableParams {}
 
+    impl crate::FromValue for EnableParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let _ = crate::as_object(value)?;
+            Ok(Self {})
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-enable>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct EnableResult {}
 
+    impl crate::ToValue for EnableResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-evaluate>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct EvaluateParams {
         pub expression: String,
-        #[serde(rename = "objectGroup")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub object_group: Option<String>,
-        #[serde(rename = "includeCommandLineAPI")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub include_command_line_api: Option<bool>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub silent: Option<bool>,
-        #[serde(rename = "contextId")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub context_id: Option<ExecutionContextId>,
-        #[serde(rename = "returnByValue")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub return_by_value: Option<bool>,
-        #[serde(rename = "generatePreview")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub generate_preview: Option<bool>,
-        #[serde(rename = "userGesture")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub user_gesture: Option<bool>,
-        #[serde(rename = "awaitPromise")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub await_promise: Option<bool>,
-        #[serde(rename = "throwOnSideEffect")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub throw_on_side_effect: Option<bool>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub timeout: Option<TimeDelta>,
-        #[serde(rename = "disableBreaks")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub disable_breaks: Option<bool>,
-        #[serde(rename = "replMode")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub repl_mode: Option<bool>,
-        #[serde(rename = "allowUnsafeEvalBlockedByCSP")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub allow_unsafe_eval_blocked_by_csp: Option<bool>,
-        #[serde(rename = "uniqueContextId")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub unique_context_id: Option<String>,
-        #[serde(rename = "serializationOptions")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub serialization_options: Option<SerializationOptions>,
     }
 
+    impl crate::FromValue for EvaluateParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                expression: crate::req_parse(map, "expression")?,
+                object_group: crate::opt_parse(map, "objectGroup")?,
+                include_command_line_api: crate::opt_parse(map, "includeCommandLineAPI")?,
+                silent: crate::opt_parse(map, "silent")?,
+                context_id: crate::opt_parse(map, "contextId")?,
+                return_by_value: crate::opt_parse(map, "returnByValue")?,
+                generate_preview: crate::opt_parse(map, "generatePreview")?,
+                user_gesture: crate::opt_parse(map, "userGesture")?,
+                await_promise: crate::opt_parse(map, "awaitPromise")?,
+                throw_on_side_effect: crate::opt_parse(map, "throwOnSideEffect")?,
+                timeout: crate::opt_parse(map, "timeout")?,
+                disable_breaks: crate::opt_parse(map, "disableBreaks")?,
+                repl_mode: crate::opt_parse(map, "replMode")?,
+                allow_unsafe_eval_blocked_by_csp: crate::opt_parse(map, "allowUnsafeEvalBlockedByCSP")?,
+                unique_context_id: crate::opt_parse(map, "uniqueContextId")?,
+                serialization_options: crate::opt_parse(map, "serializationOptions")?,
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#type-TimeDelta>
-    #[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
-    #[serde(transparent)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
     pub struct TimeDelta(pub f64);
 
+    impl crate::FromValue for TimeDelta {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            crate::FromValue::from_value(value).map(Self)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-evaluate>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct EvaluateResult {
         pub result: RemoteObject,
-        #[serde(rename = "exceptionDetails")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub exception_details: Option<ExceptionDetails>,
     }
 
+    impl crate::ToValue for EvaluateResult {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "result", &self.result);
+            crate::put_opt(&mut map, "exceptionDetails", self.exception_details.as_ref());
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-getProperties>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct GetPropertiesParams {
-        #[serde(rename = "objectId")]
         pub object_id: RemoteObjectId,
-        #[serde(rename = "ownProperties")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub own_properties: Option<bool>,
-        #[serde(rename = "accessorPropertiesOnly")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub accessor_properties_only: Option<bool>,
-        #[serde(rename = "generatePreview")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub generate_preview: Option<bool>,
-        #[serde(rename = "nonIndexedPropertiesOnly")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub non_indexed_properties_only: Option<bool>,
     }
 
+    impl crate::FromValue for GetPropertiesParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                object_id: crate::req_parse(map, "objectId")?,
+                own_properties: crate::opt_parse(map, "ownProperties")?,
+                accessor_properties_only: crate::opt_parse(map, "accessorPropertiesOnly")?,
+                generate_preview: crate::opt_parse(map, "generatePreview")?,
+                non_indexed_properties_only: crate::opt_parse(map, "nonIndexedPropertiesOnly")?,
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-getProperties>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct GetPropertiesResult {
         pub result: Vec<PropertyDescriptor>,
-        #[serde(rename = "internalProperties")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub internal_properties: Option<Vec<InternalPropertyDescriptor>>,
-        #[serde(rename = "privateProperties")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub private_properties: Option<Vec<PrivatePropertyDescriptor>>,
-        #[serde(rename = "exceptionDetails")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub exception_details: Option<ExceptionDetails>,
+    }
+
+    impl crate::FromValue for GetPropertiesResult {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                result: crate::req_parse(map, "result")?,
+                internal_properties: crate::opt_parse(map, "internalProperties")?,
+                private_properties: crate::opt_parse(map, "privateProperties")?,
+                exception_details: crate::opt_parse(map, "exceptionDetails")?,
+            })
+        }
+    }
+
+    impl crate::ToValue for GetPropertiesResult {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "result", &self.result);
+            crate::put_opt(&mut map, "internalProperties", self.internal_properties.as_ref());
+            crate::put_opt(&mut map, "privateProperties", self.private_properties.as_ref());
+            crate::put_opt(&mut map, "exceptionDetails", self.exception_details.as_ref());
+            serde_json::Value::Object(map)
+        }
     }
 
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#type-PropertyDescriptor>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct PropertyDescriptor {
         pub name: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub value: Option<RemoteObject>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub writable: Option<bool>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub get: Option<RemoteObject>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub set: Option<RemoteObject>,
         pub configurable: bool,
         pub enumerable: bool,
-        #[serde(rename = "wasThrown")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub was_thrown: Option<bool>,
-        #[serde(rename = "isOwn")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub is_own: Option<bool>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub symbol: Option<RemoteObject>,
     }
 
+    impl crate::FromValue for PropertyDescriptor {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                name: crate::req_parse(map, "name")?,
+                value: crate::opt_parse(map, "value")?,
+                writable: crate::opt_parse(map, "writable")?,
+                get: crate::opt_parse(map, "get")?,
+                set: crate::opt_parse(map, "set")?,
+                configurable: crate::req_parse(map, "configurable")?,
+                enumerable: crate::req_parse(map, "enumerable")?,
+                was_thrown: crate::opt_parse(map, "wasThrown")?,
+                is_own: crate::opt_parse(map, "isOwn")?,
+                symbol: crate::opt_parse(map, "symbol")?,
+            })
+        }
+    }
+
+    impl crate::ToValue for PropertyDescriptor {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "name", &self.name);
+            crate::put_opt(&mut map, "value", self.value.as_ref());
+            crate::put_opt(&mut map, "writable", self.writable.as_ref());
+            crate::put_opt(&mut map, "get", self.get.as_ref());
+            crate::put_opt(&mut map, "set", self.set.as_ref());
+            crate::put_val(&mut map, "configurable", &self.configurable);
+            crate::put_val(&mut map, "enumerable", &self.enumerable);
+            crate::put_opt(&mut map, "wasThrown", self.was_thrown.as_ref());
+            crate::put_opt(&mut map, "isOwn", self.is_own.as_ref());
+            crate::put_opt(&mut map, "symbol", self.symbol.as_ref());
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#type-InternalPropertyDescriptor>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct InternalPropertyDescriptor {
         pub name: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub value: Option<RemoteObject>,
+    }
+
+    impl crate::FromValue for InternalPropertyDescriptor {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                name: crate::req_parse(map, "name")?,
+                value: crate::opt_parse(map, "value")?,
+            })
+        }
+    }
+
+    impl crate::ToValue for InternalPropertyDescriptor {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "name", &self.name);
+            crate::put_opt(&mut map, "value", self.value.as_ref());
+            serde_json::Value::Object(map)
+        }
     }
 
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#type-PrivatePropertyDescriptor>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct PrivatePropertyDescriptor {
         pub name: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub value: Option<RemoteObject>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub get: Option<RemoteObject>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub set: Option<RemoteObject>,
     }
 
+    impl crate::FromValue for PrivatePropertyDescriptor {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                name: crate::req_parse(map, "name")?,
+                value: crate::opt_parse(map, "value")?,
+                get: crate::opt_parse(map, "get")?,
+                set: crate::opt_parse(map, "set")?,
+            })
+        }
+    }
+
+    impl crate::ToValue for PrivatePropertyDescriptor {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "name", &self.name);
+            crate::put_opt(&mut map, "value", self.value.as_ref());
+            crate::put_opt(&mut map, "get", self.get.as_ref());
+            crate::put_opt(&mut map, "set", self.set.as_ref());
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-releaseObject>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct ReleaseObjectParams {
-        #[serde(rename = "objectId")]
         pub object_id: RemoteObjectId,
     }
 
+    impl crate::FromValue for ReleaseObjectParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                object_id: crate::req_parse(map, "objectId")?,
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-releaseObject>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct ReleaseObjectResult {}
 
+    impl crate::ToValue for ReleaseObjectResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-releaseObjectGroup>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct ReleaseObjectGroupParams {
-        #[serde(rename = "objectGroup")]
         pub object_group: String,
     }
 
+    impl crate::FromValue for ReleaseObjectGroupParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                object_group: crate::req_parse(map, "objectGroup")?,
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-releaseObjectGroup>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct ReleaseObjectGroupResult {}
 
+    impl crate::ToValue for ReleaseObjectGroupResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-runIfWaitingForDebugger>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct RunIfWaitingForDebuggerParams {}
 
+    impl crate::FromValue for RunIfWaitingForDebuggerParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let _ = crate::as_object(value)?;
+            Ok(Self {})
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-runIfWaitingForDebugger>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct RunIfWaitingForDebuggerResult {}
 
+    impl crate::ToValue for RunIfWaitingForDebuggerResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-runScript>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct RunScriptParams {
-        #[serde(rename = "scriptId")]
         pub script_id: ScriptId,
-        #[serde(rename = "executionContextId")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub execution_context_id: Option<ExecutionContextId>,
-        #[serde(rename = "objectGroup")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub object_group: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub silent: Option<bool>,
-        #[serde(rename = "includeCommandLineAPI")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub include_command_line_api: Option<bool>,
-        #[serde(rename = "returnByValue")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub return_by_value: Option<bool>,
-        #[serde(rename = "generatePreview")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub generate_preview: Option<bool>,
-        #[serde(rename = "awaitPromise")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub await_promise: Option<bool>,
     }
 
+    impl crate::FromValue for RunScriptParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                script_id: crate::req_parse(map, "scriptId")?,
+                execution_context_id: crate::opt_parse(map, "executionContextId")?,
+                object_group: crate::opt_parse(map, "objectGroup")?,
+                silent: crate::opt_parse(map, "silent")?,
+                include_command_line_api: crate::opt_parse(map, "includeCommandLineAPI")?,
+                return_by_value: crate::opt_parse(map, "returnByValue")?,
+                generate_preview: crate::opt_parse(map, "generatePreview")?,
+                await_promise: crate::opt_parse(map, "awaitPromise")?,
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-runScript>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct RunScriptResult {
         pub result: RemoteObject,
-        #[serde(rename = "exceptionDetails")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub exception_details: Option<ExceptionDetails>,
     }
 
+    impl crate::ToValue for RunScriptResult {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "result", &self.result);
+            crate::put_opt(&mut map, "exceptionDetails", self.exception_details.as_ref());
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-bindingCalled>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct BindingCalledEvent {
         pub name: String,
         pub payload: String,
-        #[serde(rename = "executionContextId")]
         pub execution_context_id: ExecutionContextId,
+    }
+
+    impl crate::ToValue for BindingCalledEvent {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "name", &self.name);
+            crate::put_val(&mut map, "payload", &self.payload);
+            crate::put_val(&mut map, "executionContextId", &self.execution_context_id);
+            serde_json::Value::Object(map)
+        }
     }
 
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-consoleAPICalled>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct ConsoleApiCalledEvent {
         pub r#type: ConsoleApiCalledType,
         pub args: Vec<RemoteObject>,
-        #[serde(rename = "executionContextId")]
         pub execution_context_id: ExecutionContextId,
         pub timestamp: Timestamp,
-        #[serde(rename = "stackTrace")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub stack_trace: Option<StackTrace>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub context: Option<String>,
     }
 
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    impl crate::ToValue for ConsoleApiCalledEvent {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "type", &self.r#type);
+            crate::put_val(&mut map, "args", &self.args);
+            crate::put_val(&mut map, "executionContextId", &self.execution_context_id);
+            crate::put_val(&mut map, "timestamp", &self.timestamp);
+            crate::put_opt(&mut map, "stackTrace", self.stack_trace.as_ref());
+            crate::put_opt(&mut map, "context", self.context.as_ref());
+            serde_json::Value::Object(map)
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum ConsoleApiCalledType {
-        #[serde(rename = "log")]
         Log,
-        #[serde(rename = "debug")]
         Debug,
-        #[serde(rename = "info")]
         Info,
-        #[serde(rename = "error")]
         Error,
-        #[serde(rename = "warning")]
         Warning,
-        #[serde(rename = "dir")]
         Dir,
-        #[serde(rename = "dirxml")]
         Dirxml,
-        #[serde(rename = "table")]
         Table,
-        #[serde(rename = "trace")]
         Trace,
-        #[serde(rename = "clear")]
         Clear,
-        #[serde(rename = "startGroup")]
         StartGroup,
-        #[serde(rename = "startGroupCollapsed")]
         StartGroupCollapsed,
-        #[serde(rename = "endGroup")]
         EndGroup,
-        #[serde(rename = "assert")]
         Assert,
-        #[serde(rename = "profile")]
         Profile,
-        #[serde(rename = "profileEnd")]
         ProfileEnd,
-        #[serde(rename = "count")]
         Count,
-        #[serde(rename = "timeEnd")]
         TimeEnd,
     }
 
+    impl crate::ToValue for ConsoleApiCalledType {
+        fn to_value(&self) -> serde_json::Value {
+            crate::str_value(match self {
+                Self::Log => "log",
+                Self::Debug => "debug",
+                Self::Info => "info",
+                Self::Error => "error",
+                Self::Warning => "warning",
+                Self::Dir => "dir",
+                Self::Dirxml => "dirxml",
+                Self::Table => "table",
+                Self::Trace => "trace",
+                Self::Clear => "clear",
+                Self::StartGroup => "startGroup",
+                Self::StartGroupCollapsed => "startGroupCollapsed",
+                Self::EndGroup => "endGroup",
+                Self::Assert => "assert",
+                Self::Profile => "profile",
+                Self::ProfileEnd => "profileEnd",
+                Self::Count => "count",
+                Self::TimeEnd => "timeEnd",
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#type-Timestamp>
-    #[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
-    #[serde(transparent)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
     pub struct Timestamp(pub f64);
 
+    impl crate::ToValue for Timestamp {
+        fn to_value(&self) -> serde_json::Value {
+            self.0.to_value()
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-exceptionThrown>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct ExceptionThrownEvent {
         pub timestamp: Timestamp,
-        #[serde(rename = "exceptionDetails")]
         pub exception_details: ExceptionDetails,
     }
 
+    impl crate::ToValue for ExceptionThrownEvent {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "timestamp", &self.timestamp);
+            crate::put_val(&mut map, "exceptionDetails", &self.exception_details);
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-executionContextCreated>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct ExecutionContextCreatedEvent {
         pub context: ExecutionContextDescription,
     }
 
+    impl crate::ToValue for ExecutionContextCreatedEvent {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "context", &self.context);
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#type-ExecutionContextDescription>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct ExecutionContextDescription {
         pub id: ExecutionContextId,
         pub origin: String,
         pub name: String,
-        #[serde(rename = "uniqueId")]
         pub unique_id: String,
-        #[serde(rename = "auxData")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub aux_data: Option<serde_json::Map<String, serde_json::Value>>,
     }
 
+    impl crate::ToValue for ExecutionContextDescription {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "id", &self.id);
+            crate::put_val(&mut map, "origin", &self.origin);
+            crate::put_val(&mut map, "name", &self.name);
+            crate::put_val(&mut map, "uniqueId", &self.unique_id);
+            crate::put_opt(&mut map, "auxData", self.aux_data.as_ref());
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-executionContextDestroyed>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct ExecutionContextDestroyedEvent {
-        #[serde(rename = "executionContextId")]
         pub execution_context_id: ExecutionContextId,
-        #[serde(rename = "executionContextUniqueId")]
         pub execution_context_unique_id: String,
     }
 
+    impl crate::ToValue for ExecutionContextDestroyedEvent {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "executionContextId", &self.execution_context_id);
+            crate::put_val(&mut map, "executionContextUniqueId", &self.execution_context_unique_id);
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-executionContextsCleared>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct ExecutionContextsClearedEvent {}
+
+    impl crate::ToValue for ExecutionContextsClearedEvent {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
 
     use super::{CommandError, params_of};
 
-    #[derive(Clone, Debug, PartialEq)]
+    #[derive(Clone)]
     pub enum Command {
         /// <https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-addBinding>
         AddBinding(AddBindingParams),
@@ -5393,104 +8760,186 @@ pub mod runtime {
     }
 }
 
+#[rustfmt::skip]
 pub mod security {
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Security/#type-MixedContentType>
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum MixedContentType {
-        #[serde(rename = "blockable")]
         Blockable,
-        #[serde(rename = "optionally-blockable")]
         OptionallyBlockable,
-        #[serde(rename = "none")]
         None,
     }
 
+    impl crate::ToValue for MixedContentType {
+        fn to_value(&self) -> serde_json::Value {
+            crate::str_value(match self {
+                Self::Blockable => "blockable",
+                Self::OptionallyBlockable => "optionally-blockable",
+                Self::None => "none",
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Security/#type-SecurityState>
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum SecurityState {
-        #[serde(rename = "unknown")]
         Unknown,
-        #[serde(rename = "neutral")]
         Neutral,
-        #[serde(rename = "insecure")]
         Insecure,
-        #[serde(rename = "secure")]
         Secure,
-        #[serde(rename = "info")]
         Info,
-        #[serde(rename = "insecure-broken")]
         InsecureBroken,
     }
 
+    impl crate::ToValue for SecurityState {
+        fn to_value(&self) -> serde_json::Value {
+            crate::str_value(match self {
+                Self::Unknown => "unknown",
+                Self::Neutral => "neutral",
+                Self::Insecure => "insecure",
+                Self::Secure => "secure",
+                Self::Info => "info",
+                Self::InsecureBroken => "insecure-broken",
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Security/#type-CertificateId>
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
-    #[serde(transparent)]
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub struct CertificateId(pub i64);
+
+    impl crate::ToValue for CertificateId {
+        fn to_value(&self) -> serde_json::Value {
+            self.0.to_value()
+        }
+    }
 }
 
+#[rustfmt::skip]
 pub mod storage {
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Storage/#method-clearCookies>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct ClearCookiesParams {
-        #[serde(rename = "browserContextId")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub browser_context_id: Option<super::browser::BrowserContextId>,
+    }
+
+    impl crate::FromValue for ClearCookiesParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                browser_context_id: crate::opt_parse(map, "browserContextId")?,
+            })
+        }
     }
 
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Storage/#method-clearCookies>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct ClearCookiesResult {}
 
-    /// <https://chromedevtools.github.io/devtools-protocol/tot/Storage/#method-getCookies>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
-    pub struct GetCookiesParams {
-        #[serde(rename = "browserContextId")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub browser_context_id: Option<super::browser::BrowserContextId>,
+    impl crate::ToValue for ClearCookiesResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
     }
 
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Storage/#method-getCookies>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
+    pub struct GetCookiesParams {
+        pub browser_context_id: Option<super::browser::BrowserContextId>,
+    }
+
+    impl crate::FromValue for GetCookiesParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                browser_context_id: crate::opt_parse(map, "browserContextId")?,
+            })
+        }
+    }
+
+    /// <https://chromedevtools.github.io/devtools-protocol/tot/Storage/#method-getCookies>
+    #[derive(Clone)]
     pub struct GetCookiesResult {
         pub cookies: Vec<super::network::Cookie>,
     }
 
+    impl crate::ToValue for GetCookiesResult {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "cookies", &self.cookies);
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Storage/#method-getStorageKey>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct GetStorageKeyParams {
-        #[serde(rename = "frameId")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub frame_id: Option<super::page::FrameId>,
     }
 
+    impl crate::FromValue for GetStorageKeyParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                frame_id: crate::opt_parse(map, "frameId")?,
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Storage/#method-getStorageKey>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct GetStorageKeyResult {
-        #[serde(rename = "storageKey")]
         pub storage_key: SerializedStorageKey,
     }
 
+    impl crate::ToValue for GetStorageKeyResult {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "storageKey", &self.storage_key);
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Storage/#type-SerializedStorageKey>
-    #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
-    #[serde(transparent)]
+    #[derive(Clone, Debug, Eq, Hash, PartialEq)]
     pub struct SerializedStorageKey(pub String);
 
-    /// <https://chromedevtools.github.io/devtools-protocol/tot/Storage/#method-setCookies>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
-    pub struct SetCookiesParams {
-        pub cookies: Vec<super::network::CookieParam>,
-        #[serde(rename = "browserContextId")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub browser_context_id: Option<super::browser::BrowserContextId>,
+    impl crate::ToValue for SerializedStorageKey {
+        fn to_value(&self) -> serde_json::Value {
+            self.0.to_value()
+        }
     }
 
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Storage/#method-setCookies>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
+    pub struct SetCookiesParams {
+        pub cookies: Vec<super::network::CookieParam>,
+        pub browser_context_id: Option<super::browser::BrowserContextId>,
+    }
+
+    impl crate::FromValue for SetCookiesParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                cookies: crate::req_parse(map, "cookies")?,
+                browser_context_id: crate::opt_parse(map, "browserContextId")?,
+            })
+        }
+    }
+
+    /// <https://chromedevtools.github.io/devtools-protocol/tot/Storage/#method-setCookies>
+    #[derive(Clone)]
     pub struct SetCookiesResult {}
+
+    impl crate::ToValue for SetCookiesResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
 
     use super::{CommandError, params_of};
 
-    #[derive(Clone, Debug, PartialEq)]
+    #[derive(Clone)]
     pub enum Command {
         /// <https://chromedevtools.github.io/devtools-protocol/tot/Storage/#method-clearCookies>
         ClearCookies(ClearCookiesParams),
@@ -5518,327 +8967,570 @@ pub mod storage {
     }
 }
 
+#[rustfmt::skip]
 pub mod target {
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Target/#method-attachToBrowserTarget>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct AttachToBrowserTargetParams {}
 
+    impl crate::FromValue for AttachToBrowserTargetParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let _ = crate::as_object(value)?;
+            Ok(Self {})
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Target/#method-attachToBrowserTarget>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct AttachToBrowserTargetResult {
-        #[serde(rename = "sessionId")]
         pub session_id: SessionId,
+    }
+
+    impl crate::ToValue for AttachToBrowserTargetResult {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "sessionId", &self.session_id);
+            serde_json::Value::Object(map)
+        }
     }
 
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Target/#type-SessionID>
-    #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
-    #[serde(transparent)]
+    #[derive(Clone, Debug, Eq, Hash, PartialEq)]
     pub struct SessionId(pub String);
 
+    impl crate::FromValue for SessionId {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            crate::FromValue::from_value(value).map(Self)
+        }
+    }
+
+    impl crate::ToValue for SessionId {
+        fn to_value(&self) -> serde_json::Value {
+            self.0.to_value()
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Target/#method-attachToTarget>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct AttachToTargetParams {
-        #[serde(rename = "targetId")]
         pub target_id: TargetId,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub flatten: Option<bool>,
     }
 
+    impl crate::FromValue for AttachToTargetParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                target_id: crate::req_parse(map, "targetId")?,
+                flatten: crate::opt_parse(map, "flatten")?,
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Target/#type-TargetID>
-    #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
-    #[serde(transparent)]
+    #[derive(Clone, Debug, Eq, Hash, PartialEq)]
     pub struct TargetId(pub String);
 
+    impl crate::FromValue for TargetId {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            crate::FromValue::from_value(value).map(Self)
+        }
+    }
+
+    impl crate::ToValue for TargetId {
+        fn to_value(&self) -> serde_json::Value {
+            self.0.to_value()
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Target/#method-attachToTarget>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct AttachToTargetResult {
-        #[serde(rename = "sessionId")]
         pub session_id: SessionId,
     }
 
-    /// <https://chromedevtools.github.io/devtools-protocol/tot/Target/#method-closeTarget>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
-    pub struct CloseTargetParams {
-        #[serde(rename = "targetId")]
-        pub target_id: TargetId,
+    impl crate::ToValue for AttachToTargetResult {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "sessionId", &self.session_id);
+            serde_json::Value::Object(map)
+        }
     }
 
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Target/#method-closeTarget>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
+    pub struct CloseTargetParams {
+        pub target_id: TargetId,
+    }
+
+    impl crate::FromValue for CloseTargetParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                target_id: crate::req_parse(map, "targetId")?,
+            })
+        }
+    }
+
+    /// <https://chromedevtools.github.io/devtools-protocol/tot/Target/#method-closeTarget>
+    #[derive(Clone)]
     pub struct CloseTargetResult {
         pub success: bool,
     }
 
+    impl crate::ToValue for CloseTargetResult {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "success", &self.success);
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Target/#method-createBrowserContext>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct CreateBrowserContextParams {
-        #[serde(rename = "disposeOnDetach")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub dispose_on_detach: Option<bool>,
-        #[serde(rename = "proxyServer")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub proxy_server: Option<String>,
-        #[serde(rename = "proxyBypassList")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub proxy_bypass_list: Option<String>,
-        #[serde(rename = "originsWithUniversalNetworkAccess")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub origins_with_universal_network_access: Option<Vec<String>>,
     }
 
+    impl crate::FromValue for CreateBrowserContextParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                dispose_on_detach: crate::opt_parse(map, "disposeOnDetach")?,
+                proxy_server: crate::opt_parse(map, "proxyServer")?,
+                proxy_bypass_list: crate::opt_parse(map, "proxyBypassList")?,
+                origins_with_universal_network_access: crate::opt_parse(map, "originsWithUniversalNetworkAccess")?,
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Target/#method-createBrowserContext>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct CreateBrowserContextResult {
-        #[serde(rename = "browserContextId")]
         pub browser_context_id: super::browser::BrowserContextId,
     }
 
+    impl crate::ToValue for CreateBrowserContextResult {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "browserContextId", &self.browser_context_id);
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Target/#method-createTarget>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct CreateTargetParams {
         pub url: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub left: Option<i64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub top: Option<i64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub width: Option<i64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub height: Option<i64>,
-        #[serde(rename = "windowState")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub window_state: Option<WindowState>,
-        #[serde(rename = "browserContextId")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub browser_context_id: Option<super::browser::BrowserContextId>,
-        #[serde(rename = "enableBeginFrameControl")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub enable_begin_frame_control: Option<bool>,
-        #[serde(rename = "newWindow")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub new_window: Option<bool>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub background: Option<bool>,
-        #[serde(rename = "forTab")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub for_tab: Option<bool>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub hidden: Option<bool>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub focus: Option<bool>,
     }
 
+    impl crate::FromValue for CreateTargetParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                url: crate::req_parse(map, "url")?,
+                left: crate::opt_parse(map, "left")?,
+                top: crate::opt_parse(map, "top")?,
+                width: crate::opt_parse(map, "width")?,
+                height: crate::opt_parse(map, "height")?,
+                window_state: crate::opt_parse(map, "windowState")?,
+                browser_context_id: crate::opt_parse(map, "browserContextId")?,
+                enable_begin_frame_control: crate::opt_parse(map, "enableBeginFrameControl")?,
+                new_window: crate::opt_parse(map, "newWindow")?,
+                background: crate::opt_parse(map, "background")?,
+                for_tab: crate::opt_parse(map, "forTab")?,
+                hidden: crate::opt_parse(map, "hidden")?,
+                focus: crate::opt_parse(map, "focus")?,
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Target/#type-WindowState>
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum WindowState {
-        #[serde(rename = "normal")]
         Normal,
-        #[serde(rename = "minimized")]
         Minimized,
-        #[serde(rename = "maximized")]
         Maximized,
-        #[serde(rename = "fullscreen")]
         Fullscreen,
     }
 
+    impl crate::FromValue for WindowState {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            match crate::as_str(value)? {
+                "normal" => Ok(Self::Normal),
+                "minimized" => Ok(Self::Minimized),
+                "maximized" => Ok(Self::Maximized),
+                "fullscreen" => Ok(Self::Fullscreen),
+                _ => Err(crate::err("invalid WindowState")),
+            }
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Target/#method-createTarget>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct CreateTargetResult {
-        #[serde(rename = "targetId")]
         pub target_id: TargetId,
     }
 
-    /// <https://chromedevtools.github.io/devtools-protocol/tot/Target/#method-detachFromTarget>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
-    pub struct DetachFromTargetParams {
-        #[serde(rename = "sessionId")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub session_id: Option<SessionId>,
-        #[serde(rename = "targetId")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub target_id: Option<TargetId>,
+    impl crate::ToValue for CreateTargetResult {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "targetId", &self.target_id);
+            serde_json::Value::Object(map)
+        }
     }
 
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Target/#method-detachFromTarget>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
+    pub struct DetachFromTargetParams {
+        pub session_id: Option<SessionId>,
+        pub target_id: Option<TargetId>,
+    }
+
+    impl crate::FromValue for DetachFromTargetParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                session_id: crate::opt_parse(map, "sessionId")?,
+                target_id: crate::opt_parse(map, "targetId")?,
+            })
+        }
+    }
+
+    /// <https://chromedevtools.github.io/devtools-protocol/tot/Target/#method-detachFromTarget>
+    #[derive(Clone)]
     pub struct DetachFromTargetResult {}
 
+    impl crate::ToValue for DetachFromTargetResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Target/#method-disposeBrowserContext>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct DisposeBrowserContextParams {
-        #[serde(rename = "browserContextId")]
         pub browser_context_id: super::browser::BrowserContextId,
     }
 
+    impl crate::FromValue for DisposeBrowserContextParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                browser_context_id: crate::req_parse(map, "browserContextId")?,
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Target/#method-disposeBrowserContext>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct DisposeBrowserContextResult {}
 
-    /// <https://chromedevtools.github.io/devtools-protocol/tot/Target/#method-getBrowserContexts>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
-    pub struct GetBrowserContextsParams {}
+    impl crate::ToValue for DisposeBrowserContextResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
 
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Target/#method-getBrowserContexts>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
+    pub struct GetBrowserContextsParams {}
+
+    impl crate::FromValue for GetBrowserContextsParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let _ = crate::as_object(value)?;
+            Ok(Self {})
+        }
+    }
+
+    /// <https://chromedevtools.github.io/devtools-protocol/tot/Target/#method-getBrowserContexts>
+    #[derive(Clone)]
     pub struct GetBrowserContextsResult {
-        #[serde(rename = "browserContextIds")]
         pub browser_context_ids: Vec<super::browser::BrowserContextId>,
-        #[serde(rename = "defaultBrowserContextId")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub default_browser_context_id: Option<super::browser::BrowserContextId>,
     }
 
+    impl crate::ToValue for GetBrowserContextsResult {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "browserContextIds", &self.browser_context_ids);
+            crate::put_opt(&mut map, "defaultBrowserContextId", self.default_browser_context_id.as_ref());
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Target/#method-getTargetInfo>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct GetTargetInfoParams {
-        #[serde(rename = "targetId")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub target_id: Option<TargetId>,
     }
 
+    impl crate::FromValue for GetTargetInfoParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                target_id: crate::opt_parse(map, "targetId")?,
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Target/#method-getTargetInfo>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct GetTargetInfoResult {
-        #[serde(rename = "targetInfo")]
         pub target_info: TargetInfo,
     }
 
+    impl crate::ToValue for GetTargetInfoResult {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "targetInfo", &self.target_info);
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Target/#type-TargetInfo>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct TargetInfo {
-        #[serde(rename = "targetId")]
         pub target_id: TargetId,
         pub r#type: String,
         pub title: String,
         pub url: String,
         pub attached: bool,
-        #[serde(rename = "parentId")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub parent_id: Option<TargetId>,
-        #[serde(rename = "openerId")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub opener_id: Option<TargetId>,
-        #[serde(rename = "canAccessOpener")]
         pub can_access_opener: bool,
-        #[serde(rename = "openerFrameId")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub opener_frame_id: Option<super::page::FrameId>,
-        #[serde(rename = "parentFrameId")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub parent_frame_id: Option<super::page::FrameId>,
-        #[serde(rename = "browserContextId")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub browser_context_id: Option<super::browser::BrowserContextId>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub subtype: Option<String>,
-        #[serde(rename = "embedderData")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub embedder_data: Option<serde_json::Map<String, serde_json::Value>>,
     }
 
+    impl crate::ToValue for TargetInfo {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "targetId", &self.target_id);
+            crate::put_val(&mut map, "type", &self.r#type);
+            crate::put_val(&mut map, "title", &self.title);
+            crate::put_val(&mut map, "url", &self.url);
+            crate::put_val(&mut map, "attached", &self.attached);
+            crate::put_opt(&mut map, "parentId", self.parent_id.as_ref());
+            crate::put_opt(&mut map, "openerId", self.opener_id.as_ref());
+            crate::put_val(&mut map, "canAccessOpener", &self.can_access_opener);
+            crate::put_opt(&mut map, "openerFrameId", self.opener_frame_id.as_ref());
+            crate::put_opt(&mut map, "parentFrameId", self.parent_frame_id.as_ref());
+            crate::put_opt(&mut map, "browserContextId", self.browser_context_id.as_ref());
+            crate::put_opt(&mut map, "subtype", self.subtype.as_ref());
+            crate::put_opt(&mut map, "embedderData", self.embedder_data.as_ref());
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Target/#method-getTargets>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct GetTargetsParams {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub filter: Option<TargetFilter>,
+    }
+
+    impl crate::FromValue for GetTargetsParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                filter: crate::opt_parse(map, "filter")?,
+            })
+        }
     }
 
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Target/#type-TargetFilter>
     pub type TargetFilter = Vec<FilterEntry>;
 
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Target/#type-FilterEntry>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct FilterEntry {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub exclude: Option<bool>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub r#type: Option<String>,
     }
 
+    impl crate::FromValue for FilterEntry {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                exclude: crate::opt_parse(map, "exclude")?,
+                r#type: crate::opt_parse(map, "type")?,
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Target/#method-getTargets>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct GetTargetsResult {
-        #[serde(rename = "targetInfos")]
         pub target_infos: Vec<TargetInfo>,
     }
 
-    /// <https://chromedevtools.github.io/devtools-protocol/tot/Target/#method-setAutoAttach>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
-    pub struct SetAutoAttachParams {
-        #[serde(rename = "autoAttach")]
-        pub auto_attach: bool,
-        #[serde(rename = "waitForDebuggerOnStart")]
-        pub wait_for_debugger_on_start: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub flatten: Option<bool>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub filter: Option<TargetFilter>,
+    impl crate::ToValue for GetTargetsResult {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "targetInfos", &self.target_infos);
+            serde_json::Value::Object(map)
+        }
     }
 
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Target/#method-setAutoAttach>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
+    pub struct SetAutoAttachParams {
+        pub auto_attach: bool,
+        pub wait_for_debugger_on_start: bool,
+        pub flatten: Option<bool>,
+        pub filter: Option<TargetFilter>,
+    }
+
+    impl crate::FromValue for SetAutoAttachParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                auto_attach: crate::req_parse(map, "autoAttach")?,
+                wait_for_debugger_on_start: crate::req_parse(map, "waitForDebuggerOnStart")?,
+                flatten: crate::opt_parse(map, "flatten")?,
+                filter: crate::opt_parse(map, "filter")?,
+            })
+        }
+    }
+
+    /// <https://chromedevtools.github.io/devtools-protocol/tot/Target/#method-setAutoAttach>
+    #[derive(Clone)]
     pub struct SetAutoAttachResult {}
 
-    /// <https://chromedevtools.github.io/devtools-protocol/tot/Target/#method-setDiscoverTargets>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
-    pub struct SetDiscoverTargetsParams {
-        pub discover: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub filter: Option<TargetFilter>,
+    impl crate::ToValue for SetAutoAttachResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
     }
 
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Target/#method-setDiscoverTargets>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
+    pub struct SetDiscoverTargetsParams {
+        pub discover: bool,
+        pub filter: Option<TargetFilter>,
+    }
+
+    impl crate::FromValue for SetDiscoverTargetsParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                discover: crate::req_parse(map, "discover")?,
+                filter: crate::opt_parse(map, "filter")?,
+            })
+        }
+    }
+
+    /// <https://chromedevtools.github.io/devtools-protocol/tot/Target/#method-setDiscoverTargets>
+    #[derive(Clone)]
     pub struct SetDiscoverTargetsResult {}
 
+    impl crate::ToValue for SetDiscoverTargetsResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Target/#event-attachedToTarget>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct AttachedToTargetEvent {
-        #[serde(rename = "sessionId")]
         pub session_id: SessionId,
-        #[serde(rename = "targetInfo")]
         pub target_info: TargetInfo,
-        #[serde(rename = "waitingForDebugger")]
         pub waiting_for_debugger: bool,
     }
 
+    impl crate::ToValue for AttachedToTargetEvent {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "sessionId", &self.session_id);
+            crate::put_val(&mut map, "targetInfo", &self.target_info);
+            crate::put_val(&mut map, "waitingForDebugger", &self.waiting_for_debugger);
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Target/#event-detachedFromTarget>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct DetachedFromTargetEvent {
-        #[serde(rename = "sessionId")]
         pub session_id: SessionId,
-        #[serde(rename = "targetId")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub target_id: Option<TargetId>,
     }
 
+    impl crate::ToValue for DetachedFromTargetEvent {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "sessionId", &self.session_id);
+            crate::put_opt(&mut map, "targetId", self.target_id.as_ref());
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Target/#event-targetCrashed>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct TargetCrashedEvent {
-        #[serde(rename = "targetId")]
         pub target_id: TargetId,
         pub status: String,
-        #[serde(rename = "errorCode")]
         pub error_code: i64,
     }
 
+    impl crate::ToValue for TargetCrashedEvent {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "targetId", &self.target_id);
+            crate::put_val(&mut map, "status", &self.status);
+            crate::put_val(&mut map, "errorCode", &self.error_code);
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Target/#event-targetCreated>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct TargetCreatedEvent {
-        #[serde(rename = "targetInfo")]
         pub target_info: TargetInfo,
     }
 
+    impl crate::ToValue for TargetCreatedEvent {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "targetInfo", &self.target_info);
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Target/#event-targetDestroyed>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct TargetDestroyedEvent {
-        #[serde(rename = "targetId")]
         pub target_id: TargetId,
+    }
+
+    impl crate::ToValue for TargetDestroyedEvent {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "targetId", &self.target_id);
+            serde_json::Value::Object(map)
+        }
     }
 
     use super::{CommandError, params_of};
 
-    #[derive(Clone, Debug, PartialEq)]
+    #[derive(Clone)]
     pub enum Command {
         /// <https://chromedevtools.github.io/devtools-protocol/tot/Target/#method-attachToBrowserTarget>
         AttachToBrowserTarget(AttachToBrowserTargetParams),
@@ -5890,57 +9582,98 @@ pub mod target {
     }
 }
 
+#[rustfmt::skip]
 pub mod tracing {
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Tracing/#method-end>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct EndParams {}
 
+    impl crate::FromValue for EndParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let _ = crate::as_object(value)?;
+            Ok(Self {})
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Tracing/#method-end>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct EndResult {}
 
+    impl crate::ToValue for EndResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Tracing/#event-dataCollected>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct DataCollectedEvent {
         pub value: Vec<serde_json::Map<String, serde_json::Value>>,
     }
 
+    impl crate::ToValue for DataCollectedEvent {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "value", &self.value);
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Tracing/#event-tracingComplete>
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone)]
     pub struct TracingCompleteEvent {
-        #[serde(rename = "dataLossOccurred")]
         pub data_loss_occurred: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub stream: Option<super::io::StreamHandle>,
-        #[serde(rename = "traceFormat")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub trace_format: Option<StreamFormat>,
-        #[serde(rename = "streamCompression")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub stream_compression: Option<StreamCompression>,
     }
 
+    impl crate::ToValue for TracingCompleteEvent {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "dataLossOccurred", &self.data_loss_occurred);
+            crate::put_opt(&mut map, "stream", self.stream.as_ref());
+            crate::put_opt(&mut map, "traceFormat", self.trace_format.as_ref());
+            crate::put_opt(&mut map, "streamCompression", self.stream_compression.as_ref());
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Tracing/#type-StreamFormat>
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum StreamFormat {
-        #[serde(rename = "json")]
         Json,
-        #[serde(rename = "proto")]
         Proto,
     }
 
+    impl crate::ToValue for StreamFormat {
+        fn to_value(&self) -> serde_json::Value {
+            crate::str_value(match self {
+                Self::Json => "json",
+                Self::Proto => "proto",
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Tracing/#type-StreamCompression>
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum StreamCompression {
-        #[serde(rename = "none")]
         None,
-        #[serde(rename = "gzip")]
         Gzip,
+    }
+
+    impl crate::ToValue for StreamCompression {
+        fn to_value(&self) -> serde_json::Value {
+            crate::str_value(match self {
+                Self::None => "none",
+                Self::Gzip => "gzip",
+            })
+        }
     }
 
     use super::{CommandError, params_of};
 
-    #[derive(Clone, Debug, PartialEq)]
+    #[derive(Clone)]
     pub enum Command {
         /// <https://chromedevtools.github.io/devtools-protocol/tot/Tracing/#method-end>
         End(EndParams),
@@ -5959,7 +9692,8 @@ pub mod tracing {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[rustfmt::skip]
+#[derive(Clone)]
 pub enum Command {
     Accessibility(accessibility::Command),
     Browser(browser::Command),
@@ -5980,6 +9714,7 @@ pub enum Command {
     Tracing(tracing::Command),
 }
 
+#[rustfmt::skip]
 impl Command {
     pub fn parse(method: &str, params: Option<&serde_json::Value>) -> Result<Self, CommandError> {
         match method.split_once('.') {
@@ -6786,67 +10521,150 @@ impl Event for tracing::TracingCompleteEvent {
     const METHOD: &'static str = "Tracing.tracingComplete";
 }
 
-pub trait Method {
-    const NAME: &'static str;
-    type Result: serde::Serialize;
+pub trait FromValue: Sized {
+    fn from_value(value: &serde_json::Value) -> Result<Self, ParseError>;
 }
 
-pub trait Event: serde::Serialize {
+pub trait ToValue {
+    #[must_use]
+    fn to_value(&self) -> serde_json::Value;
+}
+
+pub trait Method {
+    const NAME: &'static str;
+    type Result: ToValue;
+}
+
+pub trait Event: ToValue {
     const METHOD: &'static str;
 }
 
 // https://chromedevtools.github.io/devtools-protocol/tot/ — a command carries an id, a method and its params; a reply carries the id and either the result or an error; an event carries a method and its params; sessionId scopes a message to a flattened session
-#[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+#[derive(Clone)]
 pub struct CommandMessage<P> {
     pub id: serde_json::Value,
     pub method: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub params: Option<P>,
-    #[serde(rename = "sessionId", default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
 }
 
+impl<P: ToValue> ToValue for CommandMessage<P> {
+    fn to_value(&self) -> serde_json::Value {
+        let mut map = serde_json::Map::new();
+        put(&mut map, "id", self.id.clone());
+        put(&mut map, "method", self.method.to_value());
+        if let Some(params) = &self.params {
+            put(&mut map, "params", params.to_value());
+        }
+        if let Some(session_id) = &self.session_id {
+            put(&mut map, "sessionId", session_id.to_value());
+        }
+        serde_json::Value::Object(map)
+    }
+}
+
 // https://chromedevtools.github.io/devtools-protocol/tot/
-#[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
-#[serde(untagged)]
+#[derive(Clone)]
 pub enum Reply<R> {
     Success {
         id: serde_json::Value,
         result: R,
-        #[serde(rename = "sessionId", default, skip_serializing_if = "Option::is_none")]
         session_id: Option<String>,
     },
     Error {
         id: serde_json::Value,
         error: Error,
-        #[serde(rename = "sessionId", default, skip_serializing_if = "Option::is_none")]
         session_id: Option<String>,
     },
 }
 
+impl<R: ToValue> ToValue for Reply<R> {
+    fn to_value(&self) -> serde_json::Value {
+        let mut map = serde_json::Map::new();
+        match self {
+            Self::Success {
+                id,
+                result,
+                session_id,
+            } => {
+                put(&mut map, "id", id.clone());
+                put(&mut map, "result", result.to_value());
+                if let Some(session_id) = session_id {
+                    put(&mut map, "sessionId", session_id.to_value());
+                }
+            }
+            Self::Error {
+                id,
+                error,
+                session_id,
+            } => {
+                put(&mut map, "id", id.clone());
+                put(&mut map, "error", error.to_value());
+                if let Some(session_id) = session_id {
+                    put(&mut map, "sessionId", session_id.to_value());
+                }
+            }
+        }
+        serde_json::Value::Object(map)
+    }
+}
+
 // https://www.jsonrpc.org/specification#error-object
-#[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+#[derive(Clone)]
 pub struct Error {
     pub code: i64,
     pub message: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data: Option<serde_json::Value>,
 }
 
+impl ToValue for Error {
+    fn to_value(&self) -> serde_json::Value {
+        let mut map = serde_json::Map::new();
+        put(&mut map, "code", self.code.to_value());
+        put(&mut map, "message", self.message.to_value());
+        if let Some(data) = &self.data {
+            put(&mut map, "data", data.clone());
+        }
+        serde_json::Value::Object(map)
+    }
+}
+
 // https://chromedevtools.github.io/devtools-protocol/tot/
-#[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+#[derive(Clone)]
 pub struct EventMessage<P> {
     pub method: String,
     pub params: P,
-    #[serde(rename = "sessionId", default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
 }
+
+impl<P: ToValue> ToValue for EventMessage<P> {
+    fn to_value(&self) -> serde_json::Value {
+        let mut map = serde_json::Map::new();
+        put(&mut map, "method", self.method.to_value());
+        put(&mut map, "params", self.params.to_value());
+        if let Some(session_id) = &self.session_id {
+            put(&mut map, "sessionId", session_id.to_value());
+        }
+        serde_json::Value::Object(map)
+    }
+}
+
+#[derive(Debug)]
+pub struct ParseError(String);
+
+impl std::fmt::Display for ParseError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ParseError {}
 
 #[derive(Debug)]
 pub enum CommandError {
     MethodNotFound,
     ParamsNotObject,
-    InvalidParams(serde_json::Error),
+    InvalidParams(ParseError),
 }
 
 impl std::fmt::Display for CommandError {
@@ -6868,21 +10686,199 @@ impl std::error::Error for CommandError {
     }
 }
 
-// https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#type-CallArgument — a present null is a value, not a missing field
-fn present<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<serde_json::Value>, D::Error> {
-    <serde_json::Value as serde::Deserialize>::deserialize(deserializer).map(Some)
+impl FromValue for String {
+    fn from_value(value: &serde_json::Value) -> Result<Self, ParseError> {
+        as_str(value).map(str::to_owned)
+    }
 }
 
-fn params_of<T: serde::de::DeserializeOwned>(
-    params: Option<&serde_json::Value>,
-) -> Result<T, CommandError> {
+impl FromValue for bool {
+    fn from_value(value: &serde_json::Value) -> Result<Self, ParseError> {
+        value.as_bool().ok_or_else(|| err("expected a boolean"))
+    }
+}
+
+impl FromValue for i64 {
+    fn from_value(value: &serde_json::Value) -> Result<Self, ParseError> {
+        value.as_i64().ok_or_else(|| err("expected an integer"))
+    }
+}
+
+impl FromValue for f64 {
+    fn from_value(value: &serde_json::Value) -> Result<Self, ParseError> {
+        value.as_f64().ok_or_else(|| err("expected a number"))
+    }
+}
+
+impl FromValue for serde_json::Value {
+    fn from_value(value: &serde_json::Value) -> Result<Self, ParseError> {
+        Ok(value.clone())
+    }
+}
+
+impl FromValue for serde_json::Map<String, serde_json::Value> {
+    fn from_value(value: &serde_json::Value) -> Result<Self, ParseError> {
+        as_object(value).cloned()
+    }
+}
+
+impl<T: FromValue> FromValue for Vec<T> {
+    fn from_value(value: &serde_json::Value) -> Result<Self, ParseError> {
+        let items = value.as_array().ok_or_else(|| err("expected an array"))?;
+        let mut out = Self::with_capacity(items.len());
+        for item in items {
+            out.push(T::from_value(item)?);
+        }
+        Ok(out)
+    }
+}
+
+impl<T: FromValue> FromValue for Box<T> {
+    fn from_value(value: &serde_json::Value) -> Result<Self, ParseError> {
+        T::from_value(value).map(Self::new)
+    }
+}
+
+impl ToValue for String {
+    fn to_value(&self) -> serde_json::Value {
+        serde_json::Value::String(self.clone())
+    }
+}
+
+impl ToValue for bool {
+    fn to_value(&self) -> serde_json::Value {
+        serde_json::Value::Bool(*self)
+    }
+}
+
+impl ToValue for i64 {
+    fn to_value(&self) -> serde_json::Value {
+        serde_json::Value::Number(serde_json::Number::from(*self))
+    }
+}
+
+impl ToValue for f64 {
+    fn to_value(&self) -> serde_json::Value {
+        serde_json::Number::from_f64(*self)
+            .map_or(serde_json::Value::Null, serde_json::Value::Number)
+    }
+}
+
+impl ToValue for serde_json::Value {
+    fn to_value(&self) -> serde_json::Value {
+        self.clone()
+    }
+}
+
+impl ToValue for serde_json::Map<String, serde_json::Value> {
+    fn to_value(&self) -> serde_json::Value {
+        serde_json::Value::Object(self.clone())
+    }
+}
+
+impl<T: ToValue> ToValue for Vec<T> {
+    fn to_value(&self) -> serde_json::Value {
+        serde_json::Value::Array(self.iter().map(ToValue::to_value).collect())
+    }
+}
+
+impl<T: ToValue> ToValue for Box<T> {
+    fn to_value(&self) -> serde_json::Value {
+        (**self).to_value()
+    }
+}
+
+impl<T: ToValue + ?Sized> ToValue for &T {
+    fn to_value(&self) -> serde_json::Value {
+        (**self).to_value()
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn err(message: &str) -> ParseError {
+    ParseError(message.to_owned())
+}
+
+#[cold]
+#[inline(never)]
+fn missing_field(name: &str) -> ParseError {
+    ParseError(format!("missing field `{name}`"))
+}
+
+#[inline(never)]
+fn as_object(
+    value: &serde_json::Value,
+) -> Result<&serde_json::Map<String, serde_json::Value>, ParseError> {
+    value.as_object().ok_or_else(|| err("expected an object"))
+}
+
+#[inline(never)]
+fn as_str(value: &serde_json::Value) -> Result<&str, ParseError> {
+    value.as_str().ok_or_else(|| err("expected a string"))
+}
+
+#[inline(never)]
+fn req_parse<T: FromValue>(
+    map: &serde_json::Map<String, serde_json::Value>,
+    name: &str,
+) -> Result<T, ParseError> {
+    let value = map.get(name).ok_or_else(|| missing_field(name))?;
+    T::from_value(value)
+}
+
+#[inline(never)]
+fn opt_parse<T: FromValue>(
+    map: &serde_json::Map<String, serde_json::Value>,
+    name: &str,
+) -> Result<Option<T>, ParseError> {
+    match map.get(name) {
+        Some(value) if !value.is_null() => T::from_value(value).map(Some),
+        _ => Ok(None),
+    }
+}
+
+// https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#type-CallArgument — a present null is a value, not a missing field
+#[inline(never)]
+fn opt_present<'a>(
+    map: &'a serde_json::Map<String, serde_json::Value>,
+    name: &str,
+) -> Option<&'a serde_json::Value> {
+    map.get(name)
+}
+
+#[inline(never)]
+fn put(map: &mut serde_json::Map<String, serde_json::Value>, key: &str, value: serde_json::Value) {
+    map.insert(key.to_owned(), value);
+}
+
+#[inline(never)]
+fn put_val<T: ToValue>(map: &mut serde_json::Map<String, serde_json::Value>, key: &str, value: &T) {
+    put(map, key, value.to_value());
+}
+
+#[inline(never)]
+fn put_opt<T: ToValue>(
+    map: &mut serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    value: Option<&T>,
+) {
+    if let Some(value) = value {
+        put(map, key, value.to_value());
+    }
+}
+
+#[inline(never)]
+fn str_value(value: &str) -> serde_json::Value {
+    serde_json::Value::String(value.to_owned())
+}
+
+fn params_of<T: FromValue>(params: Option<&serde_json::Value>) -> Result<T, CommandError> {
     match params {
-        None => T::deserialize(serde_json::Value::Object(serde_json::Map::new()))
+        None => T::from_value(&serde_json::Value::Object(serde_json::Map::new()))
             .map_err(CommandError::InvalidParams),
         Some(object @ serde_json::Value::Object(_)) => {
-            T::deserialize(object).map_err(CommandError::InvalidParams)
+            T::from_value(object).map_err(CommandError::InvalidParams)
         }
         Some(_) => Err(CommandError::ParamsNotObject),
     }

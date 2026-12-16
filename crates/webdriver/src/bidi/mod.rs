@@ -25,7 +25,6 @@ use browser::{
     NetworkRequestId, PromptEvent, SameDocumentKind, TabEvent, TabHandle, TabId, UserContextId,
     now_millis,
 };
-use serde::Deserialize;
 use serde_json::Value;
 use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
 
@@ -821,9 +820,7 @@ impl BidiState {
     }
 
     pub(crate) fn send_event<E: EventMethod>(&self, params: &E::Params) {
-        if let Some(message) = event_message::<E>(params) {
-            let _ = self.out_tx.send(message);
-        }
+        let _ = self.out_tx.send(event_message::<E>(params));
     }
 
     pub(crate) async fn emit_or_buffer_log(
@@ -1258,7 +1255,7 @@ async fn handle_message(state: &Arc<BidiState>, raw: &str) -> Value {
     if !is_static_command(method) && !state.has_session().await {
         return error_response(Some(id), &BidiError::invalid_session_id());
     }
-    let result = match Command::parse(method, params) {
+    let result = match Command::parse(method, &params) {
         Ok(command) => dispatch_command(state, command).await,
         Err(CommandError::UnknownCommand) => Err(BidiError::unknown_command(format!(
             "unknown command: {method}"
@@ -1534,16 +1531,19 @@ async fn forward_channel_binding(
         .unwrap_or_default()
         .to_owned();
     let data = match val.get("data") {
-        Some(data) => match bidi_protocol::script::RemoteValue::deserialize(data) {
-            Ok(data) => data,
-            Err(error) => {
-                logging::error!(
-                    target: "webdriver::bidi",
-                    "channel message data is not a script.RemoteValue: {error}"
-                );
-                return;
+        Some(data) => {
+            match <bidi_protocol::script::RemoteValue as bidi_protocol::FromValue>::from_value(data)
+            {
+                Ok(data) => data,
+                Err(error) => {
+                    logging::error!(
+                        target: "webdriver::bidi",
+                        "channel message data is not a script.RemoteValue: {error}"
+                    );
+                    return;
+                }
             }
-        },
+        }
         None => log::remote_undefined(),
     };
     let realm = channel_realm(state, tab, frame, &val).await;
@@ -2919,19 +2919,19 @@ mod tests {
             same_site: browser::SameSite::Default,
             partition_key: None,
         };
-        let data = serde_json::to_value(super::bidi_request_data(super::RequestData {
-            request_id: browser::NetworkRequestId::new(1),
-            url: "https://example.test/",
-            method: "GET",
-            headers: &[],
-            resource_type: browser::ResourceType::Fetch,
-            initiator_type: None,
-            body_size: None,
-            frame: FrameId::MAIN,
-            timestamp_ms: 0,
-            cookies: &[cookie],
-        }))
-        .expect("request data serializes");
+        let data =
+            bidi_protocol::ToValue::to_value(&super::bidi_request_data(super::RequestData {
+                request_id: browser::NetworkRequestId::new(1),
+                url: "https://example.test/",
+                method: "GET",
+                headers: &[],
+                resource_type: browser::ResourceType::Fetch,
+                initiator_type: None,
+                body_size: None,
+                frame: FrameId::MAIN,
+                timestamp_ms: 0,
+                cookies: &[cookie],
+            }));
         assert_eq!(data["cookies"][0]["name"], "");
         assert_eq!(data["cookies"][0]["value"]["value"], "nameless");
         assert_eq!(

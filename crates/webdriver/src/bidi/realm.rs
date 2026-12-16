@@ -765,7 +765,7 @@ mod tests {
             "realm-1",
             None,
         );
-        let info = serde_json::to_value(info).expect("realm info serializes");
+        let info = bidi_protocol::ToValue::to_value(&info);
         assert_eq!(info["origin"], "http://example.com");
         let info = window_realm_info(
             TabId::new(1),
@@ -775,7 +775,7 @@ mod tests {
             "realm-2",
             Some("box"),
         );
-        let info = serde_json::to_value(info).expect("realm info serializes");
+        let info = bidi_protocol::ToValue::to_value(&info);
         assert_eq!(info["origin"], "null");
         assert_eq!(info["sandbox"], "box");
     }
@@ -901,10 +901,7 @@ mod tests {
                 sandbox: None,
             })
         );
-        assert_eq!(
-            reg.worker_infos(tab, Some(FrameId::new(5))),
-            [] as [bidi_protocol::script::RealmInfo; 0]
-        );
+        assert!(reg.worker_infos(tab, Some(FrameId::new(5))).is_empty());
         assert_eq!(reg.worker_infos(tab, Some(FrameId::MAIN)).len(), 3);
         assert_eq!(reg.remove_worker(tab, 1).as_deref(), Some(realm));
         assert_eq!(reg.remove_worker(tab, 1), None, "a worker stops once");

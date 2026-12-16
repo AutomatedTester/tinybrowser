@@ -57,8 +57,7 @@ pub(crate) async fn new(state: &Arc<BidiState>, params: NewParameters) -> BidiRe
     let mut body = serde_json::Map::new();
     body.insert(
         "capabilities".to_owned(),
-        serde_json::to_value(&params.capabilities)
-            .map_err(|error| BidiError::unknown_error(error.to_string()))?,
+        bidi_protocol::ToValue::to_value(&params.capabilities),
     );
     let matched = match process_capabilities(&Value::Object(body)) {
         Ok(caps) => caps,
@@ -77,7 +76,7 @@ pub(crate) async fn new(state: &Arc<BidiState>, params: NewParameters) -> BidiRe
     .map_err(BidiError::session_not_created)?;
     state.attach_session(id.clone()).await;
     state.attach_all_existing_tabs();
-    let capabilities = serde_json::from_value(capabilities)
+    let capabilities = bidi_protocol::FromValue::from_value(&capabilities)
         .map_err(|error| BidiError::unknown_error(error.to_string()))?;
     Ok(NewResult {
         session_id: id,

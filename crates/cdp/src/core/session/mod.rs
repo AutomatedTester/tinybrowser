@@ -1573,7 +1573,13 @@ impl Session {
         timestamp: f64,
         session: Option<&str>,
     ) {
-        let Some(request_id) = self.loader_ids.get(&tab).cloned() else {
+        // https://chromedevtools.github.io/devtools-protocol/tot/Network/#event-responseReceived — a streamed document commits on open before its body finishes, moving its loader id to current_loaders before NavigationResponded arrives.
+        let Some(request_id) = self
+            .loader_ids
+            .get(&tab)
+            .or_else(|| self.current_loaders.get(&tab))
+            .cloned()
+        else {
             return;
         };
         let encoded_len = response.body.len();
@@ -1641,7 +1647,12 @@ impl Session {
         timestamp: f64,
         session: Option<&str>,
     ) {
-        let args = match serde_json::from_str::<Vec<protocol::runtime::RemoteObject>>(args) {
+        let args = match serde_json::from_str::<Value>(args)
+            .map_err(|error| error.to_string())
+            .and_then(|value| {
+                <Vec<protocol::runtime::RemoteObject> as protocol::FromValue>::from_value(&value)
+                    .map_err(|error| error.to_string())
+            }) {
             Ok(args) => args,
             Err(error) => {
                 logging::error!(target: "cdp", "console arguments are not RemoteObjects: {error}");
@@ -3553,6 +3564,77 @@ mod tests {
         let _ = std::fs::remove_dir_all(data_home);
     }
 
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation — a same-site navigation started in the renderer after a streamed browser navigation must still report Page.frameNavigated.
+    #[tokio::test(flavor = "current_thread")]
+    async fn renderer_initiated_navigation_after_streamed_goto_emits_frame_navigated() {
+        let origin = serve(vec![
+            ("/", "text/html", b"<!doctype html><p>first</p>"),
+            ("/next.html", "text/html", b"<!doctype html><p>next</p>"),
+        ])
+        .await;
+        let (browser, data_home) = test_browser();
+        let mut session = test_session(&browser);
+        let tab = browser
+            .handle()
+            .create_tab(&UserContextId::default_context())
+            .await
+            .expect("tab");
+        let session_id = session.mint(Target::Page(tab));
+
+        for (id, method) in [(1, "Page.enable"), (2, "Runtime.enable")] {
+            let cmd = json!({
+                "id": id,
+                "method": method,
+                "params": {},
+                "sessionId": session_id,
+            });
+            drop(session.handle(&cmd.to_string()).await);
+        }
+
+        let nav = json!({
+            "id": 3,
+            "method": "Page.navigate",
+            "params": { "url": format!("{origin}/") },
+            "sessionId": session_id,
+        });
+        let mut first = parsed(session.handle(&nav.to_string()).await.messages);
+        while !first.iter().any(|msg| msg.get("id") == Some(&json!(3))) {
+            let batch = rt::timeout(Duration::from_secs(10), session.wait())
+                .await
+                .unwrap_or_else(|_| panic!("waiting for Page.navigate reply: {first:?}"));
+            first.extend(parsed(batch));
+        }
+
+        let evaluate = json!({
+            "id": 4,
+            "method": "Runtime.evaluate",
+            "params": {
+                "expression": "window.location.href = '/next.html'",
+                "returnByValue": true,
+            },
+            "sessionId": session_id,
+        });
+        let mut messages = parsed(session.handle(&evaluate.to_string()).await.messages);
+        let expected_url = format!("{origin}/next.html");
+        let navigated = |messages: &[Value]| {
+            messages.iter().any(|msg| {
+                msg.get("method").and_then(Value::as_str) == Some("Page.frameNavigated")
+                    && msg["params"]["frame"]["url"].as_str() == Some(expected_url.as_str())
+            })
+        };
+        while !navigated(&messages) {
+            let batch = rt::timeout(Duration::from_secs(10), session.wait())
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("waiting for Page.frameNavigated to {expected_url}: {messages:?}")
+                });
+            messages.extend(parsed(batch));
+        }
+
+        browser.close().await.expect("close");
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
     fn png_size(data: &[u8]) -> (u32, u32) {
         assert_eq!(&data[..8], b"\x89PNG\r\n\x1a\n", "not a PNG");
         let width = u32::from_be_bytes([data[16], data[17], data[18], data[19]]);
@@ -4458,6 +4540,40 @@ mod tests {
             );
         }
         page.close().await;
+    }
+
+    // https://html.spec.whatwg.org/multipage/document-lifecycle.html#completely-finish-loading — the initial about:blank document fires no load, so materializing it with load_html reports no document progress until a real navigation commits
+    #[tokio::test]
+    async fn the_initial_about_blank_document_fires_no_load() {
+        let (browser, data_home) = test_browser();
+        let tab = browser
+            .handle()
+            .create_tab(&UserContextId::default_context())
+            .await
+            .expect("tab");
+        let mut events = tab.subscribe().expect("subscribe");
+        tab.load_html("<!doctype html><title></title>")
+            .await
+            .expect("load the initial document");
+        let quiet = rt::timeout(Duration::from_millis(300), events.recv()).await;
+        assert!(
+            quiet.is_err(),
+            "the initial about:blank document fired an event: {quiet:?}"
+        );
+        tab.goto("data:text/html,<p>next</p>")
+            .await
+            .expect("navigate");
+        loop {
+            let event = rt::timeout(Duration::from_secs(15), events.recv())
+                .await
+                .expect("a load event for the navigation")
+                .expect("the tab event stream");
+            if matches!(event, TabEvent::Load) {
+                break;
+            }
+        }
+        browser.close().await.expect("close");
+        let _ = std::fs::remove_dir_all(data_home);
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#type-Frame — every frame reports its registry, secure context and gated features

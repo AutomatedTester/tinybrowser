@@ -6,10 +6,9 @@ use bidi_protocol::browsing_context::UserPromptType;
 use bidi_protocol::session::UserPromptHandlerType;
 use bidi_protocol::{
     CommandError, CommandResponse, CommandResponseType, ErrorCode, ErrorResponse,
-    ErrorResponseType, Event, EventMethod, EventType, JsUint, Nullable,
+    ErrorResponseType, Event, EventMethod, EventType, JsUint, Nullable, ToValue,
 };
 use browser::{FrameId, PromptBehavior, PromptKind, TabId, UserContextId};
-use serde::Serialize;
 use serde_json::Value;
 
 use crate::session::format_context_id;
@@ -125,21 +124,13 @@ impl From<CommandError> for BidiError {
 pub(crate) type BidiResult<T> = Result<T, BidiError>;
 
 // https://w3c.github.io/webdriver-bidi/#respond-with-data
-pub(crate) fn encode<T: Serialize>(result: BidiResult<T>) -> BidiResult<Value> {
-    result.and_then(|value| {
-        serde_json::to_value(value).map_err(|error| BidiError::unknown_error(error.to_string()))
-    })
+pub(crate) fn encode<T: ToValue>(result: BidiResult<T>) -> BidiResult<Value> {
+    result.map(|value| value.to_value())
 }
 
 // https://w3c.github.io/webdriver-bidi/#protocol
-fn envelope<T: Serialize>(message: &T) -> Value {
-    match serde_json::to_value(message) {
-        Ok(value) => value,
-        Err(error) => {
-            logging::error!(target: "bidi", "envelope failed to serialize: {error}");
-            Value::Null
-        }
-    }
+fn envelope<T: ToValue>(message: &T) -> Value {
+    message.to_value()
 }
 
 // https://w3c.github.io/webdriver-bidi/#protocol
@@ -202,20 +193,14 @@ pub(crate) const fn user_prompt_handler_type(behavior: PromptBehavior) -> UserPr
 
 // https://w3c.github.io/webdriver-bidi/#emit-an-event
 #[must_use]
-pub(crate) fn event_message<E: EventMethod>(params: &E::Params) -> Option<Value> {
+pub(crate) fn event_message<E: EventMethod>(params: &E::Params) -> Value {
     let message = Event {
         r#type: EventType::Event,
         method: E::METHOD.to_owned(),
         params,
         extensible: serde_json::Map::new(),
     };
-    match serde_json::to_value(&message) {
-        Ok(value) => Some(value),
-        Err(error) => {
-            logging::error!(target: "bidi", "{} params failed to serialize: {error}", E::METHOD);
-            None
-        }
-    }
+    message.to_value()
 }
 
 // https://w3c.github.io/webdriver-bidi/#type-script-RemoteValue
@@ -717,14 +702,16 @@ mod tests {
             serde_json::Value::Null,
             "a message with no command id answers with a null id"
         );
-        let parsed: bidi_protocol::ErrorResponse = serde_json::from_value(serde_json::json!({
-            "type": "error",
-            "id": 3,
-            "error": "invalid argument",
-            "message": "bad params",
-            "stacktrace": "trace",
-            "extra": 1,
-        }))
+        let parsed = <bidi_protocol::ErrorResponse as bidi_protocol::FromValue>::from_value(
+            &serde_json::json!({
+                "type": "error",
+                "id": 3,
+                "error": "invalid argument",
+                "message": "bad params",
+                "stacktrace": "trace",
+                "extra": 1,
+            }),
+        )
         .expect("error response parses");
         assert_eq!(parsed.error, bidi_protocol::ErrorCode::InvalidArgument);
         assert_eq!(parsed.stacktrace.as_deref(), Some("trace"));

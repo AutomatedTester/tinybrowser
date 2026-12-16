@@ -491,10 +491,12 @@ fn failed_evaluation(text: &str) -> Evaluation {
     }
 }
 
-fn remote_object(value: Value) -> Result<cdp::RemoteObject, DispatchError> {
-    serde_json::from_value(value).map_err(|error| DispatchError::HelperShape {
-        helper: "Runtime",
-        error,
+fn remote_object(value: &Value) -> Result<cdp::RemoteObject, DispatchError> {
+    <cdp::RemoteObject as cdp_protocol::FromValue>::from_value(value).map_err(|error| {
+        DispatchError::HelperShape {
+            helper: "Runtime",
+            error,
+        }
     })
 }
 
@@ -508,7 +510,7 @@ fn settled_evaluation(settled: Value, return_by_value: bool) -> Result<Evaluatio
         settled.remove("value").unwrap_or(Value::Null)
     };
     Ok(Evaluation {
-        result: remote_object(result)?,
+        result: remote_object(&result)?,
         exception_details: None,
     })
 }
@@ -536,7 +538,7 @@ async fn runtime_handle(
         return Ok(failed_evaluation("unexpected script result"));
     };
     Ok(Evaluation {
-        result: remote_object(parsed)?,
+        result: remote_object(&parsed)?,
         exception_details: None,
     })
 }
@@ -692,11 +694,13 @@ async fn properties(
     let reply: Value =
         serde_json::from_str(&text).map_err(|error| DispatchError::Failed(error.to_string()))?;
     match reply.get("ok").and_then(Value::as_bool) {
-        Some(true) => serde_json::from_value(reply.get("value").cloned().unwrap_or(Value::Null))
-            .map_err(|error| DispatchError::HelperShape {
-                helper: "Runtime.getProperties",
-                error,
-            }),
+        Some(true) => <cdp::GetPropertiesResult as cdp_protocol::FromValue>::from_value(
+            reply.get("value").unwrap_or(&Value::Null),
+        )
+        .map_err(|error| DispatchError::HelperShape {
+            helper: "Runtime.getProperties",
+            error,
+        }),
         Some(false) => Err(DispatchError::Failed(
             reply
                 .get("error")
@@ -888,7 +892,7 @@ mod tests {
     // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#type-CallArgument
     #[test]
     fn call_arguments_translate_each_variant() {
-        let arguments: Vec<cdp::CallArgument> = serde_json::from_value(json!([
+        let arguments = <Vec<cdp::CallArgument> as cdp_protocol::FromValue>::from_value(&json!([
             {"objectId": "h1"},
             {"value": {"a": 1}},
             {"value": null},
@@ -906,7 +910,7 @@ mod tests {
 
     #[test]
     fn missing_handles_are_checked_before_evaluation() {
-        let arguments: Vec<cdp::CallArgument> = serde_json::from_value(json!([
+        let arguments = <Vec<cdp::CallArgument> as cdp_protocol::FromValue>::from_value(&json!([
             {"objectId": "h2"},
             {"value": 1},
             {},

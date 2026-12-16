@@ -244,7 +244,12 @@ async fn serialize_args(
     let Ok(browser::RemoteValue::String(json_text)) = serialized else {
         return args;
     };
-    let values = match serde_json::from_str::<Vec<Option<RemoteValue>>>(&json_text) {
+    let values = match serde_json::from_str::<Value>(&json_text)
+        .map_err(|error| error.to_string())
+        .and_then(|value| {
+            <Vec<Option<RemoteValue>> as bidi_protocol::FromValue>::from_value(&value)
+                .map_err(|error| error.to_string())
+        }) {
         Ok(values) => values,
         Err(error) => {
             logging::error!(target: "bidi", "console arguments are not RemoteValues: {error}");
@@ -495,8 +500,8 @@ mod tests {
     use super::{console_text, level_and_method, primitive_remote_value, stack_trace};
     use bidi_protocol::log::Level;
 
-    fn values(raw: serde_json::Value) -> Vec<RemoteValue> {
-        serde_json::from_value(raw).expect("test values are RemoteValues")
+    fn values(raw: &serde_json::Value) -> Vec<RemoteValue> {
+        bidi_protocol::FromValue::from_value(raw).expect("test values are RemoteValues")
     }
 
     // https://console.spec.whatwg.org/#method-attributes
@@ -531,7 +536,7 @@ mod tests {
             column_number: 41,
         }];
         assert_eq!(
-            serde_json::to_value(stack_trace(frames)).expect("a stack trace serializes"),
+            bidi_protocol::ToValue::to_value(&stack_trace(frames)),
             json!({ "callFrames": [{
                 "functionName": "foo",
                 "url": "https://a.test/",
@@ -543,7 +548,7 @@ mod tests {
 
     #[test]
     fn text_joins_primitives_and_summarises_objects() {
-        let args = values(json!([
+        let args = values(&json!([
             {"type": "string", "value": "test2: 0.1 ms"},
             {"type": "string", "value": "foo"},
             {"type": "array", "value": [{"type": "number", "value": 1}]},
@@ -560,7 +565,7 @@ mod tests {
 
     #[test]
     fn text_applies_format_specifiers() {
-        let args = values(json!([
+        let args = values(&json!([
             {"type": "string", "value": "%s is %d years and %f%c!"},
             {"type": "string", "value": "Bob"},
             {"type": "number", "value": 42.7},
@@ -569,24 +574,22 @@ mod tests {
             {"type": "object", "value": [["a", {"type": "number", "value": 1}]]},
         ]));
         assert_eq!(console_text(&args), "Bob is 42 years and 1.5! Object(1)");
-        let unused = values(json!([{"type": "string", "value": "100%s done"}]));
+        let unused = values(&json!([{"type": "string", "value": "100%s done"}]));
         assert_eq!(console_text(&unused), "100%s done");
     }
 
     #[test]
     fn primitives_keep_unserializable_numbers() {
         assert_eq!(
-            serde_json::to_value(primitive_remote_value(
+            bidi_protocol::ToValue::to_value(&primitive_remote_value(
                 &json!({"type": "number", "unserializableValue": "-0"})
-            ))
-            .expect("a remote value serializes"),
+            )),
             json!({"type": "number", "value": "-0"})
         );
         assert_eq!(
-            serde_json::to_value(primitive_remote_value(
+            bidi_protocol::ToValue::to_value(&primitive_remote_value(
                 &json!({"type": "object", "subtype": "null", "value": null})
-            ))
-            .expect("a remote value serializes"),
+            )),
             json!({"type": "null"})
         );
     }

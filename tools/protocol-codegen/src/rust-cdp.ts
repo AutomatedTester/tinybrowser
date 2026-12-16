@@ -17,6 +17,16 @@ export const CDP_RUST_OUTPUT = "crates/cdp-protocol/generated/lib.rs"
 const CDP_RUST_CONFIG = "crates/cdp-protocol/config.json"
 
 const SPEC = "https://chromedevtools.github.io/devtools-protocol/tot"
+const EXTRA_INPUT_ROOTS = [
+  "Accessibility.AXPropertyName",
+  "Runtime.RemoteObject",
+  "Runtime.getProperties.<result>",
+] as const
+
+interface Directions {
+  readonly input: ReadonlySet<string>
+  readonly output: ReadonlySet<string>
+}
 
 interface CdpRustConfig {
   readonly commands: ReadonlyArray<string>
@@ -301,63 +311,158 @@ function rustType(
   }
 }
 
-function emitItem(model: Model, key: string, item: Item): string {
+function collectNodeKeys(model: Model, node: ProtocolNode, domain: string, out: Set<string>): void {
+  if (node.$ref !== undefined) {
+    out.add(resolveRef(node.$ref, domain))
+    return
+  }
+  if (node.enum !== undefined) {
+    out.add(`${domain}.<inline>.${model.inlineName(node)}`)
+    return
+  }
+  if (node.type === "array" && node.items !== undefined) {
+    collectNodeKeys(model, node.items, domain, out)
+  }
+}
+
+function collectReachable(model: Model, roots: Iterable<string>): Set<string> {
+  const seen = new Set<string>()
+  const stack = [...roots]
+  while (stack.length > 0) {
+    const key = stack.pop()
+    if (key === undefined || seen.has(key)) continue
+    seen.add(key)
+    const item = model.itemByKey(key)
+    if (item === undefined) continue
+    const next = new Set<string>()
+    if (item.kind === "struct") {
+      for (const property of item.properties) collectNodeKeys(model, property, item.domain, next)
+    } else if (item.kind === "alias") {
+      collectNodeKeys(model, item.node, item.domain, next)
+    }
+    for (const target of next) stack.push(target)
+  }
+  return seen
+}
+
+function emitItem(model: Model, key: string, item: Item, directions: Directions): string {
   const indent = "    "
   const link = item.anchor === undefined ? "" : `${indent}/// <${item.anchor}>\n`
+  const wantIn = directions.input.has(key)
+  const wantOut = directions.output.has(key)
   switch (item.kind) {
     case "enum": {
       const scope = new NameScope(`enum ${item.rustName}`)
-      const variants = item.values
-        .map((value) => {
-          const name = scope.claim(upperCamel(value))
-          return `${indent}    #[serde(rename = ${rustString(value)})]\n${indent}    ${name},\n`
-        })
-        .join("")
-      return `${link}${deriveLine(indent, ["Copy", "Eq", "Hash"])}${indent}pub enum ${item.rustName} {\n${variants}${indent}}\n`
+      const variants = item.values.map((value) => ({ value, name: scope.claim(upperCamel(value)) }))
+      const body = variants.map((variant) => `${indent}    ${variant.name},\n`).join("")
+      const parts = [
+        `${link}${deriveLine(indent, ["Clone", "Copy", "Debug", "Eq", "Hash", "PartialEq"])}${indent}pub enum ${item.rustName} {\n${body}${indent}}\n`,
+      ]
+      if (wantIn) {
+        const arms = variants
+          .map((variant) => `${indent}            ${rustString(variant.value)} => Ok(Self::${variant.name}),\n`)
+          .join("")
+        parts.push(
+          `${indent}impl crate::FromValue for ${item.rustName} {\n${indent}    fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {\n${indent}        match crate::as_str(value)? {\n${arms}${indent}            _ => Err(crate::err(${rustString(`invalid ${item.rustName}`)})),\n${indent}        }\n${indent}    }\n${indent}}\n`,
+        )
+      }
+      if (wantOut) {
+        const arms = variants
+          .map((variant) => `${indent}            Self::${variant.name} => ${rustString(variant.value)},\n`)
+          .join("")
+        parts.push(
+          `${indent}impl crate::ToValue for ${item.rustName} {\n${indent}    fn to_value(&self) -> serde_json::Value {\n${indent}        crate::str_value(match self {\n${arms}${indent}        })\n${indent}    }\n${indent}}\n`,
+        )
+      }
+      return parts.join("\n")
     }
-    case "newtype":
-      return `${link}${deriveLine(indent, newtypeDerives(item.inner))}${indent}#[serde(transparent)]\n${indent}pub struct ${item.rustName}(pub ${item.inner});\n`
+    case "newtype": {
+      const parts = [
+        `${link}${deriveLine(indent, newtypeDerives(item.inner))}${indent}pub struct ${item.rustName}(pub ${item.inner});\n`,
+      ]
+      if (wantIn) {
+        parts.push(
+          `${indent}impl crate::FromValue for ${item.rustName} {\n${indent}    fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {\n${indent}        crate::FromValue::from_value(value).map(Self)\n${indent}    }\n${indent}}\n`,
+        )
+      }
+      if (wantOut) {
+        parts.push(
+          `${indent}impl crate::ToValue for ${item.rustName} {\n${indent}    fn to_value(&self) -> serde_json::Value {\n${indent}        self.0.to_value()\n${indent}    }\n${indent}}\n`,
+        )
+      }
+      return parts.join("\n")
+    }
     case "alias":
       return `${link}${indent}pub type ${item.rustName} = ${rustType(model, item.node.type === "array" ? item.node : { type: "object" }, item.domain, undefined, false)};\n`
-    case "struct":
-      return `${link}${deriveLine(indent, [])}${structBody(model, item, key, indent)}`
+    case "struct": {
+      const scope = new NameScope(`struct ${item.rustName}`)
+      const fields = item.properties.map((property) => {
+        const json = property.name ?? ""
+        const rust = scope.claim(fieldName(json))
+        const inner = rustType(model, property, item.domain, key, true)
+        return { json, rust, inner, optional: property.optional === true }
+      })
+      const decl =
+        fields.length === 0
+          ? `${indent}pub struct ${item.rustName} {}\n`
+          : `${indent}pub struct ${item.rustName} {\n${fields
+              .map((field) => `${indent}    pub ${field.rust}: ${field.optional ? `Option<${field.inner}>` : field.inner},\n`)
+              .join("")}${indent}}\n`
+      const parts = [`${link}${deriveLine(indent, ["Clone"])}${decl}`]
+      if (wantIn) {
+        if (fields.length === 0) {
+          parts.push(
+            `${indent}impl crate::FromValue for ${item.rustName} {\n${indent}    fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {\n${indent}        let _ = crate::as_object(value)?;\n${indent}        Ok(Self {})\n${indent}    }\n${indent}}\n`,
+          )
+        } else {
+          const inits = fields
+            .map((field) => {
+              if (field.optional) {
+                if (field.inner === "serde_json::Value") {
+                  return `${indent}            ${field.rust}: crate::opt_present(map, ${rustString(field.json)}).cloned(),\n`
+                }
+                return `${indent}            ${field.rust}: crate::opt_parse(map, ${rustString(field.json)})?,\n`
+              }
+              return `${indent}            ${field.rust}: crate::req_parse(map, ${rustString(field.json)})?,\n`
+            })
+            .join("")
+          parts.push(
+            `${indent}impl crate::FromValue for ${item.rustName} {\n${indent}    fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {\n${indent}        let map = crate::as_object(value)?;\n${indent}        Ok(Self {\n${inits}${indent}        })\n${indent}    }\n${indent}}\n`,
+          )
+        }
+      }
+      if (wantOut) {
+        if (fields.length === 0) {
+          parts.push(
+            `${indent}impl crate::ToValue for ${item.rustName} {\n${indent}    fn to_value(&self) -> serde_json::Value {\n${indent}        serde_json::Value::Object(serde_json::Map::new())\n${indent}    }\n${indent}}\n`,
+          )
+        } else {
+          const puts = fields
+            .map((field) =>
+              field.optional
+                ? `${indent}        crate::put_opt(&mut map, ${rustString(field.json)}, self.${field.rust}.as_ref());\n`
+                : `${indent}        crate::put_val(&mut map, ${rustString(field.json)}, &self.${field.rust});\n`,
+            )
+            .join("")
+          parts.push(
+            `${indent}impl crate::ToValue for ${item.rustName} {\n${indent}    fn to_value(&self) -> serde_json::Value {\n${indent}        let mut map = serde_json::Map::new();\n${puts}${indent}        serde_json::Value::Object(map)\n${indent}    }\n${indent}}\n`,
+          )
+        }
+      }
+      return parts.join("\n")
+    }
   }
 }
 
 function newtypeDerives(inner: Newtype["inner"]): ReadonlyArray<string> {
   switch (inner) {
     case "String":
-      return ["Eq", "Hash"]
+      return ["Clone", "Debug", "Eq", "Hash", "PartialEq"]
     case "i64":
-      return ["Copy", "Eq", "Hash"]
+      return ["Clone", "Copy", "Debug", "Eq", "Hash", "PartialEq"]
     case "f64":
-      return ["Copy"]
+      return ["Clone", "Copy", "Debug", "PartialEq"]
   }
-}
-
-function structBody(model: Model, item: Struct, ownerKey: string, indent: string): string {
-  if (item.properties.length === 0) return `${indent}pub struct ${item.rustName} {}\n`
-  const scope = new NameScope(`struct ${item.rustName}`)
-  const fields = item.properties
-    .map((property) => {
-      const name = property.name ?? ""
-      const field = scope.claim(fieldName(name))
-      const inner = rustType(model, property, item.domain, ownerKey, true)
-      const attributes: Array<string> = []
-      if (field.replace(/^r#/, "") !== name) {
-        attributes.push(`${indent}    #[serde(rename = ${rustString(name)})]\n`)
-      }
-      if (property.optional === true) {
-        attributes.push(`${indent}    #[serde(default, skip_serializing_if = "Option::is_none")]\n`)
-        if (inner === "serde_json::Value") {
-          attributes.push(`${indent}    #[serde(deserialize_with = "crate::present")]\n`)
-        }
-        return `${attributes.join("")}${indent}    pub ${field}: Option<${inner}>,\n`
-      }
-      return `${attributes.join("")}${indent}    pub ${field}: ${inner},\n`
-    })
-    .join("")
-  return `${indent}pub struct ${item.rustName} {\n${fields}${indent}}\n`
 }
 
 function collect(model: Model, config: CdpRustConfig): {
@@ -424,10 +529,20 @@ function emitModules(
   commands: ReadonlyArray<ParsedCommand>,
   events: ReadonlyArray<ParsedEvent>,
 ): string {
+  const directions: Directions = {
+    input: collectReachable(model, [
+      ...commands.map((command) => `${command.method}.<params>`),
+      ...EXTRA_INPUT_ROOTS,
+    ]),
+    output: collectReachable(model, [
+      ...commands.map((command) => `${command.method}.<result>`),
+      ...events.map((event) => `${event.method}.<event>`),
+    ]),
+  }
   const byDomain = new Map<string, Array<string>>()
   for (const [key, item] of model.entries()) {
     const list = byDomain.get(item.domain) ?? []
-    list.push(emitItem(model, key, item))
+    list.push(emitItem(model, key, item, directions))
     byDomain.set(item.domain, list)
   }
   for (const [domain, list] of commandsByDomain(commands)) {
@@ -437,7 +552,7 @@ function emitModules(
   }
   const modules = [...byDomain.entries()]
     .sort(([left], [right]) => domainModule(left).localeCompare(domainModule(right)))
-    .map(([domain, items]) => `pub mod ${domainModule(domain)} {\n${items.join("\n")}}\n`)
+    .map(([domain, items]) => `#[rustfmt::skip]\npub mod ${domainModule(domain)} {\n${items.join("\n")}}\n`)
   return [
     `// ${SPEC}/\n`,
     modules.join("\n"),
@@ -480,7 +595,7 @@ function emitDomainCommand(commands: ReadonlyArray<ParsedCommand>): string {
     .join("")
   return `    use super::{CommandError, params_of};
 
-    #[derive(Clone, Debug, PartialEq)]
+    #[derive(Clone)]
     pub enum Command {
 ${variants}    }
 
@@ -512,10 +627,12 @@ function emitCommandEnum(commands: ReadonlyArray<ParsedCommand>): string {
       ),
     )
     .join("")
-  return `#[derive(Clone, Debug, PartialEq)]
+  return `#[rustfmt::skip]
+#[derive(Clone)]
 pub enum Command {
 ${variants}}
 
+#[rustfmt::skip]
 impl Command {
     pub fn parse(method: &str, params: Option<&serde_json::Value>) -> Result<Self, CommandError> {
         match method.split_once('.') {
@@ -550,67 +667,150 @@ function emitEventImpls(events: ReadonlyArray<ParsedEvent>): string {
     .join("\n")
 }
 
-const COMMAND_SUPPORT = `pub trait Method {
-    const NAME: &'static str;
-    type Result: serde::Serialize;
+const COMMAND_SUPPORT = `pub trait FromValue: Sized {
+    fn from_value(value: &serde_json::Value) -> Result<Self, ParseError>;
 }
 
-pub trait Event: serde::Serialize {
+pub trait ToValue {
+    #[must_use]
+    fn to_value(&self) -> serde_json::Value;
+}
+
+pub trait Method {
+    const NAME: &'static str;
+    type Result: ToValue;
+}
+
+pub trait Event: ToValue {
     const METHOD: &'static str;
 }
 
 // https://chromedevtools.github.io/devtools-protocol/tot/ — a command carries an id, a method and its params; a reply carries the id and either the result or an error; an event carries a method and its params; sessionId scopes a message to a flattened session
-#[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+#[derive(Clone)]
 pub struct CommandMessage<P> {
     pub id: serde_json::Value,
     pub method: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub params: Option<P>,
-    #[serde(rename = "sessionId", default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
 }
 
+impl<P: ToValue> ToValue for CommandMessage<P> {
+    fn to_value(&self) -> serde_json::Value {
+        let mut map = serde_json::Map::new();
+        put(&mut map, "id", self.id.clone());
+        put(&mut map, "method", self.method.to_value());
+        if let Some(params) = &self.params {
+            put(&mut map, "params", params.to_value());
+        }
+        if let Some(session_id) = &self.session_id {
+            put(&mut map, "sessionId", session_id.to_value());
+        }
+        serde_json::Value::Object(map)
+    }
+}
+
 // https://chromedevtools.github.io/devtools-protocol/tot/
-#[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
-#[serde(untagged)]
+#[derive(Clone)]
 pub enum Reply<R> {
     Success {
         id: serde_json::Value,
         result: R,
-        #[serde(rename = "sessionId", default, skip_serializing_if = "Option::is_none")]
         session_id: Option<String>,
     },
     Error {
         id: serde_json::Value,
         error: Error,
-        #[serde(rename = "sessionId", default, skip_serializing_if = "Option::is_none")]
         session_id: Option<String>,
     },
 }
 
+impl<R: ToValue> ToValue for Reply<R> {
+    fn to_value(&self) -> serde_json::Value {
+        let mut map = serde_json::Map::new();
+        match self {
+            Self::Success {
+                id,
+                result,
+                session_id,
+            } => {
+                put(&mut map, "id", id.clone());
+                put(&mut map, "result", result.to_value());
+                if let Some(session_id) = session_id {
+                    put(&mut map, "sessionId", session_id.to_value());
+                }
+            }
+            Self::Error {
+                id,
+                error,
+                session_id,
+            } => {
+                put(&mut map, "id", id.clone());
+                put(&mut map, "error", error.to_value());
+                if let Some(session_id) = session_id {
+                    put(&mut map, "sessionId", session_id.to_value());
+                }
+            }
+        }
+        serde_json::Value::Object(map)
+    }
+}
+
 // https://www.jsonrpc.org/specification#error-object
-#[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+#[derive(Clone)]
 pub struct Error {
     pub code: i64,
     pub message: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data: Option<serde_json::Value>,
 }
 
+impl ToValue for Error {
+    fn to_value(&self) -> serde_json::Value {
+        let mut map = serde_json::Map::new();
+        put(&mut map, "code", self.code.to_value());
+        put(&mut map, "message", self.message.to_value());
+        if let Some(data) = &self.data {
+            put(&mut map, "data", data.clone());
+        }
+        serde_json::Value::Object(map)
+    }
+}
+
 // https://chromedevtools.github.io/devtools-protocol/tot/
-#[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+#[derive(Clone)]
 pub struct EventMessage<P> {
     pub method: String,
     pub params: P,
-    #[serde(rename = "sessionId", default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
 }
+
+impl<P: ToValue> ToValue for EventMessage<P> {
+    fn to_value(&self) -> serde_json::Value {
+        let mut map = serde_json::Map::new();
+        put(&mut map, "method", self.method.to_value());
+        put(&mut map, "params", self.params.to_value());
+        if let Some(session_id) = &self.session_id {
+            put(&mut map, "sessionId", session_id.to_value());
+        }
+        serde_json::Value::Object(map)
+    }
+}
+
+#[derive(Debug)]
+pub struct ParseError(String);
+
+impl std::fmt::Display for ParseError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ParseError {}
 
 #[derive(Debug)]
 pub enum CommandError {
     MethodNotFound,
     ParamsNotObject,
-    InvalidParams(serde_json::Error),
+    InvalidParams(ParseError),
 }
 
 impl std::fmt::Display for CommandError {
@@ -632,21 +832,199 @@ impl std::error::Error for CommandError {
     }
 }
 
-// https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#type-CallArgument — a present null is a value, not a missing field
-fn present<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<serde_json::Value>, D::Error> {
-    <serde_json::Value as serde::Deserialize>::deserialize(deserializer).map(Some)
+impl FromValue for String {
+    fn from_value(value: &serde_json::Value) -> Result<Self, ParseError> {
+        as_str(value).map(str::to_owned)
+    }
 }
 
-fn params_of<T: serde::de::DeserializeOwned>(
-    params: Option<&serde_json::Value>,
-) -> Result<T, CommandError> {
+impl FromValue for bool {
+    fn from_value(value: &serde_json::Value) -> Result<Self, ParseError> {
+        value.as_bool().ok_or_else(|| err("expected a boolean"))
+    }
+}
+
+impl FromValue for i64 {
+    fn from_value(value: &serde_json::Value) -> Result<Self, ParseError> {
+        value.as_i64().ok_or_else(|| err("expected an integer"))
+    }
+}
+
+impl FromValue for f64 {
+    fn from_value(value: &serde_json::Value) -> Result<Self, ParseError> {
+        value.as_f64().ok_or_else(|| err("expected a number"))
+    }
+}
+
+impl FromValue for serde_json::Value {
+    fn from_value(value: &serde_json::Value) -> Result<Self, ParseError> {
+        Ok(value.clone())
+    }
+}
+
+impl FromValue for serde_json::Map<String, serde_json::Value> {
+    fn from_value(value: &serde_json::Value) -> Result<Self, ParseError> {
+        as_object(value).cloned()
+    }
+}
+
+impl<T: FromValue> FromValue for Vec<T> {
+    fn from_value(value: &serde_json::Value) -> Result<Self, ParseError> {
+        let items = value.as_array().ok_or_else(|| err("expected an array"))?;
+        let mut out = Self::with_capacity(items.len());
+        for item in items {
+            out.push(T::from_value(item)?);
+        }
+        Ok(out)
+    }
+}
+
+impl<T: FromValue> FromValue for Box<T> {
+    fn from_value(value: &serde_json::Value) -> Result<Self, ParseError> {
+        T::from_value(value).map(Self::new)
+    }
+}
+
+impl ToValue for String {
+    fn to_value(&self) -> serde_json::Value {
+        serde_json::Value::String(self.clone())
+    }
+}
+
+impl ToValue for bool {
+    fn to_value(&self) -> serde_json::Value {
+        serde_json::Value::Bool(*self)
+    }
+}
+
+impl ToValue for i64 {
+    fn to_value(&self) -> serde_json::Value {
+        serde_json::Value::Number(serde_json::Number::from(*self))
+    }
+}
+
+impl ToValue for f64 {
+    fn to_value(&self) -> serde_json::Value {
+        serde_json::Number::from_f64(*self)
+            .map_or(serde_json::Value::Null, serde_json::Value::Number)
+    }
+}
+
+impl ToValue for serde_json::Value {
+    fn to_value(&self) -> serde_json::Value {
+        self.clone()
+    }
+}
+
+impl ToValue for serde_json::Map<String, serde_json::Value> {
+    fn to_value(&self) -> serde_json::Value {
+        serde_json::Value::Object(self.clone())
+    }
+}
+
+impl<T: ToValue> ToValue for Vec<T> {
+    fn to_value(&self) -> serde_json::Value {
+        serde_json::Value::Array(self.iter().map(ToValue::to_value).collect())
+    }
+}
+
+impl<T: ToValue> ToValue for Box<T> {
+    fn to_value(&self) -> serde_json::Value {
+        (**self).to_value()
+    }
+}
+
+impl<T: ToValue + ?Sized> ToValue for &T {
+    fn to_value(&self) -> serde_json::Value {
+        (**self).to_value()
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn err(message: &str) -> ParseError {
+    ParseError(message.to_owned())
+}
+
+#[cold]
+#[inline(never)]
+fn missing_field(name: &str) -> ParseError {
+    ParseError(format!("missing field \`{name}\`"))
+}
+
+#[inline(never)]
+fn as_object(
+    value: &serde_json::Value,
+) -> Result<&serde_json::Map<String, serde_json::Value>, ParseError> {
+    value.as_object().ok_or_else(|| err("expected an object"))
+}
+
+#[inline(never)]
+fn as_str(value: &serde_json::Value) -> Result<&str, ParseError> {
+    value.as_str().ok_or_else(|| err("expected a string"))
+}
+
+#[inline(never)]
+fn req_parse<T: FromValue>(
+    map: &serde_json::Map<String, serde_json::Value>,
+    name: &str,
+) -> Result<T, ParseError> {
+    let value = map.get(name).ok_or_else(|| missing_field(name))?;
+    T::from_value(value)
+}
+
+#[inline(never)]
+fn opt_parse<T: FromValue>(
+    map: &serde_json::Map<String, serde_json::Value>,
+    name: &str,
+) -> Result<Option<T>, ParseError> {
+    match map.get(name) {
+        Some(value) if !value.is_null() => T::from_value(value).map(Some),
+        _ => Ok(None),
+    }
+}
+
+// https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#type-CallArgument — a present null is a value, not a missing field
+#[inline(never)]
+fn opt_present<'a>(
+    map: &'a serde_json::Map<String, serde_json::Value>,
+    name: &str,
+) -> Option<&'a serde_json::Value> {
+    map.get(name)
+}
+
+#[inline(never)]
+fn put(map: &mut serde_json::Map<String, serde_json::Value>, key: &str, value: serde_json::Value) {
+    map.insert(key.to_owned(), value);
+}
+
+#[inline(never)]
+fn put_val<T: ToValue>(map: &mut serde_json::Map<String, serde_json::Value>, key: &str, value: &T) {
+    put(map, key, value.to_value());
+}
+
+#[inline(never)]
+fn put_opt<T: ToValue>(
+    map: &mut serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    value: Option<&T>,
+) {
+    if let Some(value) = value {
+        put(map, key, value.to_value());
+    }
+}
+
+#[inline(never)]
+fn str_value(value: &str) -> serde_json::Value {
+    serde_json::Value::String(value.to_owned())
+}
+
+fn params_of<T: FromValue>(params: Option<&serde_json::Value>) -> Result<T, CommandError> {
     match params {
-        None => T::deserialize(serde_json::Value::Object(serde_json::Map::new()))
+        None => T::from_value(&serde_json::Value::Object(serde_json::Map::new()))
             .map_err(CommandError::InvalidParams),
         Some(object @ serde_json::Value::Object(_)) => {
-            T::deserialize(object).map_err(CommandError::InvalidParams)
+            T::from_value(object).map_err(CommandError::InvalidParams)
         }
         Some(_) => Err(CommandError::ParamsNotObject),
     }

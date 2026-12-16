@@ -338,7 +338,7 @@ async fn session_loop(
                     session_id,
                 };
                 outstanding.insert(request_id);
-                let text = match serde_json::to_string(&message) {
+                let text = match serde_json::to_string(&cdp_protocol::ToValue::to_value(&message)) {
                     Ok(text) => text,
                     Err(error) => {
                         logging::error!(target: "cdp", "command failed to serialize: {error}");

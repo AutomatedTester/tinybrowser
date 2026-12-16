@@ -195,8 +195,8 @@ pub(crate) fn serialization_options(
     }
 }
 
-fn local_values_json<T: serde::Serialize>(values: &T) -> Result<Value, BidiError> {
-    serde_json::to_value(values).map_err(|error| BidiError::unknown_error(error.to_string()))
+fn local_values_json<T: bidi_protocol::ToValue + ?Sized>(values: &T) -> Value {
+    values.to_value()
 }
 
 // https://w3c.github.io/webdriver-bidi/#command-script-evaluate
@@ -298,9 +298,9 @@ pub(crate) async fn call_function(
         include_shadow_tree,
     } = serialization_options(params.serialization_options.as_ref());
     let user_activation = params.user_activation.unwrap_or(false);
-    let arguments = local_values_json(&params.arguments.unwrap_or_default())?;
+    let arguments = local_values_json(&params.arguments.unwrap_or_default());
     let this_arg = match &params.this {
-        Some(this) => local_values_json(this)?,
+        Some(this) => local_values_json(this),
         None => Value::Null,
     };
     let resolved = resolve_target(state, &params.target).await?;
@@ -543,7 +543,7 @@ async fn execute_and_collect(
             .unwrap_or(err_str);
         return Err(BidiError::invalid_argument(msg));
     }
-    serde_json::from_value(parsed).map_err(|error| {
+    bidi_protocol::FromValue::from_value(&parsed).map_err(|error| {
         BidiError::unknown_error(format!(
             "the script result is not an EvaluationResult: {error}"
         ))
@@ -575,8 +575,8 @@ fn preload_script_source(
     fn_decl: &str,
     arguments: &[ChannelValue],
     sandbox: Option<&str>,
-) -> Result<browser::ScriptSource, BidiError> {
-    let mut arguments = local_values_json(&arguments)?;
+) -> browser::ScriptSource {
+    let mut arguments = local_values_json(arguments);
     for argument in arguments.as_array_mut().into_iter().flatten() {
         if let Some(value) = argument.get_mut("value").and_then(Value::as_object_mut) {
             value.insert(PRELOAD_SANDBOX_KEY.to_owned(), json!(sandbox));
@@ -598,13 +598,13 @@ fn preload_script_source(
         arguments,
         json!(format!("({fn_decl}\n)")),
     );
-    Ok(match sandbox {
+    match sandbox {
         Some(world) => browser::ScriptSource::Isolated {
             world: world.to_owned(),
             source: script,
         },
         None => browser::ScriptSource::Browser(script),
-    })
+    }
 }
 
 // https://w3c.github.io/webdriver-bidi/#command-script-addPreloadScript — an empty sandbox names the default realm, as in `resolve_target`.
@@ -679,7 +679,7 @@ pub(crate) async fn add_preload_script(
     let arguments = params.arguments.unwrap_or_default();
 
     let script_id = random_id().unwrap_or_else(|_| "preload-1".to_owned());
-    let source = preload_script_source(&params.function_declaration, &arguments, sandbox)?;
+    let source = preload_script_source(&params.function_declaration, &arguments, sandbox);
     let mut entry = PreloadScriptEntry {
         source,
         sandbox: sandbox.map(str::to_owned),
@@ -828,7 +828,7 @@ pub(crate) async fn disown(
              for (const h of {}) delete host.__tbBidiState.handles[h];\n\
            }}\n\
          }})()",
-        local_values_json(&params.handles)?
+        local_values_json(&params.handles)
     );
     let source = internal_source(resolved.sandbox.as_deref(), script.as_str());
     let _ = resolved
@@ -879,16 +879,18 @@ mod tests {
     #[test]
     fn a_target_takes_the_context_before_the_realm() {
         assert!(matches!(
-            serde_json::from_value::<Target>(json!({"context": "ctx-1", "realm": "realm-1"})),
+            <Target as bidi_protocol::FromValue>::from_value(
+                &json!({"context": "ctx-1", "realm": "realm-1"})
+            ),
             Ok(Target::ContextTarget(_))
         ));
         assert!(matches!(
-            serde_json::from_value::<Target>(json!({"realm": "realm-1"})),
+            <Target as bidi_protocol::FromValue>::from_value(&json!({"realm": "realm-1"})),
             Ok(Target::RealmTarget(_))
         ));
         for raw in [json!({"context": 123, "realm": "realm-1"}), json!({})] {
             assert!(
-                serde_json::from_value::<Target>(raw.clone()).is_err(),
+                <Target as bidi_protocol::FromValue>::from_value(&raw).is_err(),
                 "{raw} is not a script.Target"
             );
         }
@@ -912,7 +914,7 @@ mod tests {
         assert!(
             matches!(
                 preload_script_source("() => {}", &[], sandbox),
-                Ok(browser::ScriptSource::Browser(_))
+                browser::ScriptSource::Browser(_)
             ),
             "an empty sandbox runs with browser privileges"
         );
@@ -921,7 +923,7 @@ mod tests {
         assert!(
             matches!(
                 preload_script_source("() => {}", &[], sandbox),
-                Ok(browser::ScriptSource::Isolated { ref world, .. }) if world == "preload"
+                browser::ScriptSource::Isolated { ref world, .. } if world == "preload"
             ),
             "a named sandbox runs in its own world"
         );
@@ -931,7 +933,7 @@ mod tests {
     #[test]
     fn a_preload_channel_serializes_against_its_own_context() {
         let source = preload_script_source("() => {}", &[], None);
-        let Ok(browser::ScriptSource::Browser(source)) = source else {
+        let browser::ScriptSource::Browser(source) = source else {
             panic!("a preload without a sandbox runs with browser privileges");
         };
         assert!(
