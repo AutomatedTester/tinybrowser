@@ -2056,6 +2056,11 @@ impl Engine {
                     self.reconcile_frames();
                 }
             }
+            let unloads_pending = !self.pending_unloads.is_empty();
+            self.run_pending_unload_checks();
+            if unloads_pending {
+                ran = true;
+            }
             // https://html.spec.whatwg.org/multipage/workers.html#worker-processing-model
             let now = self.runtime.now();
             let epoch = self.runtime.animation_epoch;
@@ -2744,10 +2749,11 @@ impl Engine {
             let shared = self.runtime.shared.lock();
             (shared.tree.parent(child), shared.tree.container(child))
         };
+        let required_csp = self.determine_required_csp(child);
         // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#process-the-iframe-attributes
         if let Some(markup) = &navigation.srcdoc {
             self.install_sandbox(child, navigation);
-            self.load_frame_srcdoc(child, initiator, markup);
+            self.load_frame_srcdoc(child, initiator, markup, required_csp.as_deref());
             if let (Some(embedder), Some(container)) = (embedder, container) {
                 self.mark_frame_load_pending(container, embedder);
             }
@@ -2767,7 +2773,7 @@ impl Engine {
             if blank {
                 // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-origin
                 self.install_sandbox(child, navigation);
-                self.keep_initial_blank(child, initiator);
+                self.keep_initial_blank(child, initiator, required_csp.as_deref());
             }
             if let (Some(embedder), Some(container)) = (embedder, container) {
                 self.mark_frame_load_pending(container, embedder);
@@ -2783,7 +2789,7 @@ impl Engine {
             document.navigate_fragment(&url);
             return NavOutcome::Fragment;
         }
-        if !self.load_frame_url(child, &url, initiator, navigation) {
+        if !self.load_frame_url(child, &url, initiator, navigation, required_csp) {
             return NavOutcome::KeptDocument;
         }
         if let (Some(embedder), Some(container)) = (embedder, container) {
@@ -2893,6 +2899,79 @@ impl Engine {
         net::determine_referrer(policy, &referrer, target)
     }
 
+    fn frame_origin(&self, frame: FrameId) -> url::Origin {
+        self.frames
+            .get(&frame)
+            .map_or_else(url::Origin::new_opaque, |document| {
+                document.world().borrow().doc().origin.clone()
+            })
+    }
+
+    // https://w3c.github.io/webappsec-cspee/#required-csp
+    fn determine_required_csp(&self, child: FrameId) -> Option<String> {
+        let (embedder, container) = {
+            let shared = self.runtime.shared.lock();
+            (shared.tree.parent(child), shared.tree.container(child))
+        };
+        let embedder = embedder?;
+        let document = self.frames.get(&embedder)?;
+        let candidate = container.and_then(|container| document.frame_csp(container));
+        let (inherited, origin) = {
+            let world = document.world();
+            let world = world.borrow();
+            (
+                world.doc().policy.required_csp.clone(),
+                world.doc().origin.clone(),
+            )
+        };
+        match candidate {
+            Some(value)
+                if crate::csp::List::valid_required_csp_value(
+                    &value,
+                    inherited.as_deref(),
+                    &origin,
+                ) =>
+            {
+                Some(value)
+            }
+            _ => inherited,
+        }
+    }
+
+    // https://w3c.github.io/webappsec-cspee/#html-integration
+    fn policy_with_required_csp(
+        mut policy: PolicyContainer,
+        required: Option<String>,
+        origin: &url::Origin,
+    ) -> PolicyContainer {
+        let Some(required) = required else {
+            return policy;
+        };
+        policy.required_csp = Some(required.clone());
+        let required_list = crate::csp::List::from_serialized_policy(&required);
+        if !required_list.subsumes(&policy.csp, origin) {
+            policy.csp.append(required_list);
+            policy.sandbox = policy.sandbox.union(policy.csp.sandbox_flags());
+        }
+        policy
+    }
+
+    fn apply_required_to_local(
+        &self,
+        child: FrameId,
+        required: Option<&str>,
+        origin: &url::Origin,
+    ) {
+        let Some(required) = required else {
+            return;
+        };
+        if let Some(document) = self.frames.get(&child) {
+            let policy = document.world().borrow().doc().policy.clone();
+            let policy = Self::policy_with_required_csp(policy, Some(required.to_owned()), origin);
+            document.world().borrow_mut().doc_mut().policy = policy;
+        }
+    }
+
     // https://html.spec.whatwg.org/multipage/browsers.html#determining-navigation-params-policy-container
     fn inherited_policy(&self, parent: FrameId) -> PolicyContainer {
         self.frames
@@ -2907,7 +2986,7 @@ impl Engine {
         }
     }
 
-    fn keep_initial_blank(&mut self, child: FrameId, parent: FrameId) {
+    fn keep_initial_blank(&mut self, child: FrameId, parent: FrameId, required_csp: Option<&str>) {
         let inherited = self.frames.get(&parent).map(|document| {
             let world = document.world();
             let world = world.borrow();
@@ -2928,6 +3007,8 @@ impl Engine {
             .is_some_and(Document::is_initial_blank)
         {
             self.inherit_policy(child, parent);
+            let origin = self.frame_origin(parent);
+            self.apply_required_to_local(child, required_csp, &origin);
             return;
         }
         let Some(document) = self.frames.get_mut(&child) else {
@@ -2943,6 +3024,8 @@ impl Engine {
             }
         }
         self.inherit_policy(child, parent);
+        let origin = self.frame_origin(parent);
+        self.apply_required_to_local(child, required_csp, &origin);
     }
 
     fn frame_src_applies(&self, child: FrameId, url: &Url) -> bool {
@@ -3051,6 +3134,7 @@ impl Engine {
         url: &Url,
         initiator: FrameId,
         navigation: &FrameNavigation,
+        required_csp: Option<String>,
     ) -> bool {
         // https://w3c.github.io/webappsec-csp/#effective-directive-for-a-request
         let embedder = self.runtime.shared.lock().tree.parent(child);
@@ -3072,16 +3156,16 @@ impl Engine {
                 {
                     document.record_navigated(url);
                 }
-                self.keep_initial_blank(child, initiator);
+                self.keep_initial_blank(child, initiator, required_csp.as_deref());
             }
             "data" => {
                 self.install_sandbox(child, navigation);
-                self.load_data_frame(child, initiator, url, navigation);
+                self.load_data_frame(child, initiator, url, navigation, required_csp.as_deref());
             }
             "javascript" => self.load_javascript_frame_url(child, initiator, url),
             "blob" => {
                 self.install_sandbox(child, navigation);
-                self.load_blob_frame(child, initiator, url, navigation);
+                self.load_blob_frame(child, initiator, url, navigation, required_csp);
             }
             "http" | "https" | web_origin::EXTENSION_SCHEME => {
                 // https://github.com/privacycg/CHIPS#computing-the-cookie-partition-key
@@ -3145,6 +3229,7 @@ impl Engine {
                     request.content_type.clone_from(&navigation.content_type);
                     request.csp = gate.map(Box::new);
                     request.referrer_policy = referrer_policy;
+                    request.required_csp.clone_from(&required_csp);
                     document.navigate(embedder, request, ancestors, navigation.sandbox);
                 }
             }
@@ -3153,6 +3238,8 @@ impl Engine {
                     document.load_about_blank(None, &about_blank(), None);
                 }
                 self.inherit_policy(child, initiator);
+                let origin = self.frame_origin(initiator);
+                self.apply_required_to_local(child, required_csp.as_deref(), &origin);
             }
         }
         true
@@ -3186,9 +3273,6 @@ impl Engine {
         url: &Url,
         navigation: &FrameNavigation,
     ) -> bool {
-        if navigation.method != net::Method::GET || !navigation.body.is_empty() {
-            return false;
-        }
         let same_site = match self.frames.get(&child) {
             Some(document) => same_site(document.url(), url),
             None => net::site(url).is_none(),
@@ -3212,7 +3296,15 @@ impl Engine {
             secure_context: doc.policy.secure_context,
             user_activated,
         };
-        self.runtime.services.navigate_top_level(url, &source)
+        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#create-navigation-params-by-fetching — cross-site top-level POST form submissions must cross the browser process boundary just like GET navigations so the browser swaps renderers.
+        let payload = crate::protocol::NavigationPayload {
+            method: navigation.method.clone(),
+            body: navigation.body.clone(),
+            content_type: navigation.content_type.clone(),
+        };
+        self.runtime
+            .services
+            .navigate_top_level(url, &source, &payload)
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-to-a-javascript:-url
@@ -3264,7 +3356,13 @@ impl Engine {
     }
 
     // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#attr-iframe-srcdoc
-    fn load_frame_srcdoc(&mut self, child: FrameId, parent: FrameId, markup: &str) {
+    fn load_frame_srcdoc(
+        &mut self,
+        child: FrameId,
+        parent: FrameId,
+        markup: &str,
+        required_csp: Option<&str>,
+    ) {
         let inherited = self.frames.get(&parent).map(|document| {
             let world = document.world();
             let world = world.borrow();
@@ -3277,9 +3375,20 @@ impl Engine {
                     origin: doc.origin.clone(),
                     domain: Rc::clone(&doc.domain),
                 },
+                doc.origin.clone(),
                 doc.policy.clone(),
             )
         });
+        let inherited = inherited.map(
+            |(base, cookie_url, referrer_url, inherited, origin, policy)| {
+                let policy = Self::policy_with_required_csp(
+                    policy,
+                    required_csp.map(str::to_owned),
+                    &origin,
+                );
+                (base, cookie_url, referrer_url, inherited, policy)
+            },
+        );
         let Some(document) = self.frames.get_mut(&child) else {
             return;
         };
@@ -3315,8 +3424,14 @@ impl Engine {
         parent: FrameId,
         url: &Url,
         navigation: &FrameNavigation,
+        required_csp: Option<&str>,
     ) {
-        let policy = self.inherited_policy(parent);
+        let origin = self.frame_origin(parent);
+        let policy = Self::policy_with_required_csp(
+            self.inherited_policy(parent),
+            required_csp.map(str::to_owned),
+            &origin,
+        );
         let referrer = self.local_frame_referrer(parent, navigation, url);
         let Some((content_type, body)) = decode_data_url(url.as_str()) else {
             if let Some(document) = self.frames.get_mut(&child) {
@@ -3324,6 +3439,7 @@ impl Engine {
                 document.set_document_referrer(referrer);
             }
             self.inherit_policy(child, parent);
+            self.apply_required_to_local(child, required_csp, &origin);
             return;
         };
         if let Some(document) = self.frames.get_mut(&child) {
@@ -3342,6 +3458,7 @@ impl Engine {
         parent: FrameId,
         url: &Url,
         navigation: &FrameNavigation,
+        required_csp: Option<String>,
     ) {
         let mut key = url.clone();
         key.set_fragment(None);
@@ -3356,7 +3473,12 @@ impl Engine {
         let Some((contents, content_type, origin)) = loaded else {
             return;
         };
-        let policy = self.inherited_policy(parent);
+        let policy_origin = origin.clone();
+        let policy = Self::policy_with_required_csp(
+            self.inherited_policy(parent),
+            required_csp,
+            &policy_origin,
+        );
         let referrer = self.local_frame_referrer(parent, navigation, url);
         if let Some(document) = self.frames.get_mut(&child) {
             // https://html.spec.whatwg.org/multipage/browsers.html#determining-navigation-params-policy-container

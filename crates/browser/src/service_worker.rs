@@ -198,6 +198,20 @@ struct PendingMessage {
     ports: Vec<String>,
 }
 
+#[derive(Clone, Copy)]
+enum PortRoute {
+    Client {
+        reference: ClientRef,
+        endpoint: Option<u64>,
+    },
+    WorkerClient {
+        worker_renderer: RendererId,
+        worker_assignment: RendererAssignmentId,
+        worker_endpoint: Option<u64>,
+        client: ClientRef,
+    },
+}
+
 #[derive(Default)]
 struct State {
     registry: Registry,
@@ -214,7 +228,7 @@ struct State {
     inflight_extension: HashMap<u64, usize>,
     clients: HashMap<ClientId, ClientEntry>,
     client_refs: HashMap<(u64, u64, u64), ClientId>,
-    port_tokens: HashMap<String, (ClientRef, Option<u64>)>,
+    port_tokens: HashMap<String, PortRoute>,
     next_port: u64,
     idle: HashMap<u64, Arc<AtomicU64>>,
     spaces: HashMap<u64, net::AddressSpace>,
@@ -637,6 +651,7 @@ impl State {
                 worker,
                 registration,
             } => {
+                self.notify_activated_clients(worker, &registration.scope);
                 if !self.registry.is_running(worker)
                     && let Ok(script_url) = Url::parse(&registration.script_url)
                 {
@@ -688,6 +703,44 @@ impl State {
             service_workers::Action::Unregistered { job, removed } => {
                 self.finish_job(job.get(), JobOutcome::Unregistered(removed));
             }
+        }
+    }
+
+    // https://w3c.github.io/ServiceWorker/#activation-algorithm — step 6: clients controlled by the replaced active worker switch to the newly activating worker.
+    fn notify_activated_clients(&mut self, worker: u64, scope: &str) {
+        let Some((storage_key, _)) = self.registration_for_worker(worker) else {
+            return;
+        };
+        let Some(snapshot) = self.registry.worker(worker) else {
+            return;
+        };
+        let mut deliveries = Vec::new();
+        for (id, entry) in &mut self.clients {
+            if entry.storage.as_ref() == Some(&storage_key)
+                && entry.scope.as_deref() == Some(scope)
+                && entry.controller.is_some()
+                && entry.controller != Some(worker)
+            {
+                entry.controller = Some(worker);
+                deliveries.push((
+                    entry.reference,
+                    ServiceWorkerClient {
+                        id: id.clone(),
+                        url: entry.url.clone(),
+                    },
+                ));
+            }
+        }
+        for (reference, client) in deliveries {
+            self.deliver_to(
+                reference.renderer,
+                reference.assignment,
+                Some(reference.frame),
+                ServiceWorkerEvent::ControllerChanged {
+                    client,
+                    worker: Some(snapshot.clone()),
+                },
+            );
         }
     }
 
@@ -879,9 +932,14 @@ impl ServiceWorkerBroker {
             .retain(|_, entry| entry.reference.renderer != renderer);
         let live: HashSet<ClientId> = state.clients.keys().cloned().collect();
         state.client_refs.retain(|_, id| live.contains(id));
-        state
-            .port_tokens
-            .retain(|_, (reference, _)| reference.renderer != renderer);
+        state.port_tokens.retain(|_, route| match route {
+            PortRoute::Client { reference, .. } => reference.renderer != renderer,
+            PortRoute::WorkerClient {
+                worker_renderer,
+                client,
+                ..
+            } => *worker_renderer != renderer && client.renderer != renderer,
+        });
         state.jobs.retain(|_, client| client.renderer != renderer);
         let workers: Vec<u64> = state
             .hosts
@@ -1496,6 +1554,27 @@ impl ServiceWorkerBroker {
         })
     }
 
+    // https://html.spec.whatwg.org/multipage/interaction.html#dom-window-focus
+    pub(crate) fn focus_frame(
+        &self,
+        renderer: RendererId,
+        assignment: RendererAssignmentId,
+        frame: renderer::FrameId,
+    ) {
+        let mut state = self.lock();
+        for entry in state.clients.values_mut() {
+            if entry.client_type == "window"
+                && entry.reference.renderer == renderer
+                && entry.reference.assignment == assignment
+            {
+                entry.focused = Some(
+                    entry.reference.frame == frame
+                        || entry.reference.frame == renderer::FrameId::MAIN,
+                );
+            }
+        }
+    }
+
     // https://w3c.github.io/ServiceWorker/#clients-matchall
     pub(crate) fn clients_for_worker(
         &self,
@@ -1565,6 +1644,7 @@ impl ServiceWorkerBroker {
                 return;
             };
             let mut deliveries = Vec::new();
+            let mut vacated_scopes = HashSet::new();
             let matching_ids: Vec<ClientId> = state
                 .clients
                 .iter()
@@ -1582,6 +1662,12 @@ impl ServiceWorkerBroker {
                 .collect();
             for id in matching_ids {
                 if let Some(entry) = state.clients.get_mut(&id) {
+                    if entry.controller.is_some()
+                        && let Some(old_scope) = entry.scope.as_ref()
+                        && old_scope != &registration.scope
+                    {
+                        vacated_scopes.insert(old_scope.clone());
+                    }
                     entry.controller = Some(worker);
                     entry.scope = Some(registration.scope.clone());
                     deliveries.push((
@@ -1604,6 +1690,19 @@ impl ServiceWorkerBroker {
                     },
                 );
             }
+            // https://w3c.github.io/ServiceWorker/#clients-claim-algorithm — step 3.3.3: a registration whose active worker lost its last controlled client can now activate its waiting worker.
+            for old_scope in vacated_scopes {
+                let still_controlled = state.clients.values().any(|entry| {
+                    entry.storage.as_ref() == Some(&storage_key)
+                        && entry.scope.as_deref() == Some(old_scope.as_str())
+                        && entry.controller.is_some()
+                });
+                if !still_controlled {
+                    state
+                        .registry
+                        .try_activate_uncontrolled(&storage_key, &old_scope);
+                }
+            }
         });
     }
 
@@ -1619,33 +1718,106 @@ impl ServiceWorkerBroker {
         let _id = state.client_for(client, client_url, storage_key);
         state.next_port = state.next_port.saturating_add(1);
         let token = format!("sw-port-{}", state.next_port);
-        state.port_tokens.insert(token.clone(), (client, endpoint));
+        state.port_tokens.insert(
+            token.clone(),
+            PortRoute::Client {
+                reference: client,
+                endpoint,
+            },
+        );
         token
+    }
+
+    // https://html.spec.whatwg.org/multipage/web-messaging.html#messageport — a service worker transferring a port to a client names a bidirectional token between the worker endpoint and that client.
+    pub(crate) fn register_worker_port(
+        &self,
+        worker: u64,
+        client: &ClientId,
+        endpoint: Option<u64>,
+        caller: RendererId,
+    ) -> Option<String> {
+        let mut state = self.lock();
+        let host = state.hosts.get(&worker)?;
+        if host.assignment.renderer() != caller {
+            return None;
+        }
+        let worker_renderer = host.assignment.renderer();
+        let worker_assignment = host.assignment.id();
+        let client_ref = state.clients.get(client)?.reference;
+        state.next_port = state.next_port.saturating_add(1);
+        let token = format!("sw-port-{}", state.next_port);
+        state.port_tokens.insert(
+            token.clone(),
+            PortRoute::WorkerClient {
+                worker_renderer,
+                worker_assignment,
+                worker_endpoint: endpoint,
+                client: client_ref,
+            },
+        );
+        Some(token)
     }
 
     // https://html.spec.whatwg.org/multipage/web-messaging.html#messageport
     pub(crate) fn post_port(&self, token: &str, data: String, caller: RendererId) {
         let mut state = self.lock();
-        let hosted = state
-            .hosts
-            .values()
-            .any(|host| host.assignment.renderer() == caller);
-        if !hosted {
-            return;
-        }
-        let Some((reference, endpoint)) = state.port_tokens.get(token).copied() else {
+        let Some(route) = state.port_tokens.get(token).copied() else {
             return;
         };
-        state.deliver_to(
-            reference.renderer,
-            reference.assignment,
-            Some(reference.frame),
-            ServiceWorkerEvent::PortMessage {
-                token: token.to_owned(),
-                data,
+        match route {
+            PortRoute::Client {
+                reference,
                 endpoint,
-            },
-        );
+            } => {
+                let hosted = state
+                    .hosts
+                    .values()
+                    .any(|host| host.assignment.renderer() == caller);
+                if !hosted {
+                    return;
+                }
+                state.deliver_to(
+                    reference.renderer,
+                    reference.assignment,
+                    Some(reference.frame),
+                    ServiceWorkerEvent::PortMessage {
+                        token: token.to_owned(),
+                        data,
+                        endpoint,
+                    },
+                );
+            }
+            PortRoute::WorkerClient {
+                worker_renderer,
+                worker_assignment,
+                worker_endpoint,
+                client,
+            } => {
+                if caller == worker_renderer {
+                    state.deliver_to(
+                        client.renderer,
+                        client.assignment,
+                        Some(client.frame),
+                        ServiceWorkerEvent::PortMessage {
+                            token: token.to_owned(),
+                            data,
+                            endpoint: None,
+                        },
+                    );
+                } else if caller == client.renderer {
+                    state.deliver_to(
+                        worker_renderer,
+                        worker_assignment,
+                        None,
+                        ServiceWorkerEvent::PortMessage {
+                            token: token.to_owned(),
+                            data,
+                            endpoint: worker_endpoint,
+                        },
+                    );
+                }
+            }
+        }
     }
 
     // https://w3c.github.io/ServiceWorker/#run-service-worker-algorithm — a worker still starting or a registration job still running is work a host driving a paused clock must not skip past.
@@ -1692,6 +1864,10 @@ impl ServiceWorkerBroker {
     }
 
     // https://w3c.github.io/ServiceWorker/#service-worker-postmessage
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "client message delivery carries the storage key, scope, sender URL, payload, transferred port tokens, optional target worker id, and client reference"
+    )]
     pub(crate) fn post_message(
         self: &Arc<Self>,
         storage_key: &StorageKey,
@@ -1699,6 +1875,7 @@ impl ServiceWorkerBroker {
         client_url: &str,
         data: String,
         ports: Vec<String>,
+        worker_id: Option<u64>,
         client: ClientRef,
     ) -> bool {
         let mut posted = false;
@@ -1710,7 +1887,18 @@ impl ServiceWorkerBroker {
                 }
                 return;
             };
-            let Some(worker) = registration.active.as_ref() else {
+            let worker = match worker_id {
+                Some(target) => [
+                    registration.installing.as_ref(),
+                    registration.waiting.as_ref(),
+                    registration.active.as_ref(),
+                ]
+                .into_iter()
+                .flatten()
+                .find(|candidate| candidate.id == target),
+                None => registration.active.as_ref(),
+            };
+            let Some(worker) = worker else {
                 if created {
                     state.remove_client(&id);
                 }
@@ -1841,6 +2029,7 @@ impl ServiceWorkerBroker {
         worker: u64,
         client: &ClientId,
         data: String,
+        ports: Vec<String>,
         caller: RendererId,
     ) {
         let mut state = self.lock();
@@ -1867,6 +2056,7 @@ impl ServiceWorkerBroker {
                 client,
                 data,
                 worker: snapshot,
+                ports,
             },
         );
     }

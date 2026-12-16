@@ -158,6 +158,7 @@ impl ResponseStage {
         };
         self.policy = Some(PolicyContainer {
             csp: policy.csp.clone(),
+            required_csp: policy.required_csp.clone(),
             sandbox: policy.sandbox,
             referrer_policy: policy.referrer_policy,
             secure_context,

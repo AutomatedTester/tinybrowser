@@ -1803,7 +1803,13 @@ Object.defineProperty(globalThis, 'name', {
   };
 
   // https://html.spec.whatwg.org/multipage/window-object.html#dom-window-close
-  globalThis.close = function close() { host.__tbCloseWindow(); };
+  // https://webidl.spec.whatwg.org/#es-operations
+  globalThis.close = function close() {
+    if (this !== undefined && this !== null && this !== globalThis) {
+      throw new TypeError("Failed to execute 'close' on 'Window': Illegal invocation");
+    }
+    host.__tbCloseWindow();
+  };
 
   // https://html.spec.whatwg.org/multipage/window-object.html#dom-opener
   Object.defineProperty(globalThis, 'opener', {

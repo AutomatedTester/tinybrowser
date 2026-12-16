@@ -1573,6 +1573,16 @@ impl JsRealm {
         })
     }
 
+    // https://drafts.csswg.org/css-font-loading/#fontfaceset-pending-on-the-environment
+    pub(crate) fn font_face_recheck(&self) -> Result<(), JsError> {
+        self.with_budget(None, MicrotaskCheckpoint::Perform, || {
+            self.context.with(|ctx| {
+                bindings::font_face_recheck(&ctx)?;
+                Ok(())
+            })
+        })
+    }
+
     // https://w3c.github.io/resource-timing/#dfn-add-a-performanceresourcetiming-entry
     pub(crate) fn queue_resource_timing(
         &self,
@@ -3465,8 +3475,12 @@ fn install_window_host_functions(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> R
     bridge::object(ctx)?.set(
         "__tbWindowOpener",
         Func::from(move || {
-            opener
-                .borrow()
+            let world = opener.borrow();
+            // https://html.spec.whatwg.org/multipage/window-object.html#dom-opener
+            if world.frame() != FrameId::MAIN {
+                return None;
+            }
+            world
                 .runtime
                 .services
                 .window_opener()

@@ -643,6 +643,9 @@ impl Registry {
 
     // https://w3c.github.io/ServiceWorker/#service-worker-global-scope-skipwaiting
     pub fn skip_waiting(&mut self, worker: u64) {
+        if let Some(record) = self.workers.get_mut(&worker) {
+            record.skip_waiting = true;
+        }
         let Some(entry) = self
             .registrations
             .iter()
@@ -653,9 +656,6 @@ impl Registry {
         else {
             return;
         };
-        if let Some(worker) = self.workers.get_mut(&worker) {
-            worker.skip_waiting = true;
-        }
         let installing = self
             .registrations
             .get(&entry)
@@ -721,6 +721,21 @@ impl Registry {
             worker_type: worker.kind,
             state: worker.state,
         })
+    }
+
+    // https://w3c.github.io/ServiceWorker/#try-activate-algorithm — when an active worker loses its last controlled client, a waiting worker on that registration activates without skipWaiting.
+    pub fn try_activate_uncontrolled(&mut self, storage_key: &StorageKey, scope: &str) {
+        let key = (storage_key.clone(), scope.to_owned());
+        let Some(registration) = self.registrations.get(&key) else {
+            return;
+        };
+        let (Some(previous), Some(waiting)) = (registration.active, registration.waiting) else {
+            return;
+        };
+        self.actions
+            .push_back(Action::Terminate { worker: previous });
+        self.set_worker_state(previous, WorkerState::Redundant);
+        self.activate(&key, waiting);
     }
 
     // https://w3c.github.io/ServiceWorker/#try-activate-algorithm
@@ -1116,6 +1131,7 @@ pub enum ServiceWorkerEvent {
         client: ServiceWorkerClient,
         data: String,
         worker: WorkerSnapshot,
+        ports: Vec<String>,
     },
     // https://w3c.github.io/ServiceWorker/#clients-claim-algorithm — claiming a client replaces its controller.
     ControllerChanged {

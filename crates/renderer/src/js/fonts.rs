@@ -20,9 +20,37 @@ pub(crate) fn install(ctx: &Ctx<'_>) -> Result<()> {
             ("__tbFontFamilyAvailable", 1, wrap_family_available),
             ("__tbFontFaceStatus", 1, wrap_font_face_status),
             ("__tbFontFaceRuleId", 2, wrap_font_face_rule_id),
+            ("__tbFontFaceLayout", 0, wrap_font_face_layout),
+            ("__tbFontFacePending", 0, wrap_font_face_pending),
         ],
     );
     Ok(())
+}
+
+// https://drafts.csswg.org/css-font-loading/#fontfaceset-pending-on-the-environment
+fn font_face_layout(ctx: Ctx<'_>) -> Result<()> {
+    let world = world(&ctx)?;
+    let world = world.borrow();
+    let seconds = world.runtime.animation_seconds();
+    let Some(mut parsed) = world.main_document_mut() else {
+        return Ok(());
+    };
+    parsed.document.base.resolve_if_needed(seconds);
+    Ok(())
+}
+
+// https://drafts.csswg.org/css-font-loading/#fontfaceset-pending-on-the-environment
+fn font_face_pending(ctx: Ctx<'_>) -> Result<bool> {
+    let world = world(&ctx)?;
+    let world = world.borrow();
+    let Some(parsed) = world.main_document() else {
+        return Ok(false);
+    };
+    let base = &parsed.document.base;
+    Ok(parsed.ready_state == crate::ReadyState::Loading
+        || world.doc().parser_active
+        || base.has_changes()
+        || base.has_pending_critical_resources())
 }
 
 // https://drafts.csswg.org/css-font-loading/#font-face-css-connection
@@ -226,3 +254,5 @@ crate::js::host_fn::host_fn!(wrap_validate_font = validate_font(data: TypedArray
 crate::js::host_fn::host_fn!(wrap_family_available = family_available(ctx, family: String) -> try bool);
 crate::js::host_fn::host_fn!(wrap_font_face_status = font_face_status(ctx, id: u64) -> try &'static str);
 crate::js::host_fn::host_fn!(wrap_font_face_rule_id = font_face_rule_id(ctx, sheet: u64, path: Vec<usize>) -> try u64);
+crate::js::host_fn::host_fn!(wrap_font_face_layout = font_face_layout(ctx) -> try ());
+crate::js::host_fn::host_fn!(wrap_font_face_pending = font_face_pending(ctx) -> try bool);

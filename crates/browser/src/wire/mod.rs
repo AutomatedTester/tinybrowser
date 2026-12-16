@@ -542,6 +542,7 @@ pub enum BrowsingContextCall {
     NavigateTopLevel {
         url: Url,
         source: NavigationSource,
+        payload: NavigationPayload,
     },
     // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-creation-sandboxing-flags
     FrameCreated {
@@ -654,7 +655,8 @@ impl ServiceReply {
                 | ServiceWorkerCall::InstallFinished { .. }
                 | ServiceWorkerCall::ActivateFinished { .. }
                 | ServiceWorkerCall::WorkerStopped { .. }
-                | ServiceWorkerCall::ExtensionEventDispatched { .. },
+                | ServiceWorkerCall::ExtensionEventDispatched { .. }
+                | ServiceWorkerCall::FocusFrame { .. },
             )
             | ServiceCall::BrowsingContext(
                 BrowsingContextCall::WindowClose { .. }
@@ -709,9 +711,10 @@ impl ServiceReply {
             ServiceCall::ServiceWorker(ServiceWorkerCall::Clients { .. }) => {
                 ServiceReply::ServiceWorker(ServiceWorkerReply::Clients(Vec::new()))
             }
-            ServiceCall::ServiceWorker(ServiceWorkerCall::PortRegister { .. }) => {
-                ServiceReply::ServiceWorker(ServiceWorkerReply::PortRegistered(None))
-            }
+            ServiceCall::ServiceWorker(
+                ServiceWorkerCall::PortRegister { .. }
+                | ServiceWorkerCall::WorkerPortRegister { .. },
+            ) => ServiceReply::ServiceWorker(ServiceWorkerReply::PortRegistered(None)),
         }
     }
 }
@@ -757,11 +760,18 @@ pub enum ServiceWorkerCall {
         data: String,
         client_url: String,
         ports: Vec<String>,
+        worker_id: Option<u64>,
     },
     // https://html.spec.whatwg.org/multipage/web-messaging.html#messageport
     PortRegister {
         frame: FrameId,
         client_url: String,
+        endpoint: Option<u64>,
+    },
+    // https://html.spec.whatwg.org/multipage/web-messaging.html#messageport
+    WorkerPortRegister {
+        worker: u64,
+        client: service_workers::ClientId,
         endpoint: Option<u64>,
     },
     // https://html.spec.whatwg.org/multipage/web-messaging.html#messageport
@@ -778,6 +788,7 @@ pub enum ServiceWorkerCall {
         worker: u64,
         client: service_workers::ClientId,
         data: String,
+        ports: Vec<String>,
     },
     // https://w3c.github.io/ServiceWorker/#update-algorithm — step 8
     ScriptLoaded {
@@ -824,6 +835,10 @@ pub enum ServiceWorkerCall {
     // https://w3c.github.io/ServiceWorker/#clients-claim-algorithm
     Claim {
         worker: u64,
+    },
+    // https://html.spec.whatwg.org/multipage/interaction.html#dom-window-focus
+    FocusFrame {
+        frame: FrameId,
     },
 }
 

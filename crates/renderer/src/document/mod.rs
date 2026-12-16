@@ -204,6 +204,8 @@ enum Task {
     },
     // https://html.spec.whatwg.org/multipage/parsing.html#the-end
     DocumentEnd,
+    // https://html.spec.whatwg.org/multipage/parsing.html#execute-the-pending-parsing-blocking-scripts
+    StylesheetSettled,
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#queue-a-global-task
@@ -684,6 +686,10 @@ pub(crate) struct Document {
     parser_end_waiting: bool,
     // https://html.spec.whatwg.org/multipage/scripting.html#list-of-scripts-that-will-execute-when-the-document-has-finished-parsing — a module that settles synchronously must not start a second drain of the list.
     running_deferred_scripts: bool,
+    // https://html.spec.whatwg.org/multipage/parsing.html#execute-the-pending-parsing-blocking-scripts — a parser-inserted classic script parked on its fetch while a script-blocking style sheet loads.
+    stylesheet_blocked_external: Option<(crate::dom::tree::NodeId, Option<(String, String)>)>,
+    // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element — a parser-inserted inline classic script parked while a script-blocking style sheet loads.
+    stylesheet_blocked_inline: Option<(crate::dom::tree::NodeId, String, u32)>,
     // https://html.spec.whatwg.org/multipage/dom.html#render-blocked — when the document became render-blocked, so the UA-defined timeout can expire.
     render_blocking_started: Option<WallClock>,
     stop: Arc<crate::js::Stop>,
@@ -738,6 +744,91 @@ impl Drop for Document {
     fn drop(&mut self) {
         self.release();
     }
+}
+
+// https://html.spec.whatwg.org/multipage/semantics.html#has-a-style-sheet-that-is-blocking-scripts — media is evaluated by media type only; feature conditions assume a match.
+pub(super) fn script_blocking_stylesheet_pending(world: &RefCell<World>) -> bool {
+    let world = world.borrow();
+    if world
+        .doc()
+        .state
+        .pending_stylesheets
+        .values()
+        .any(|pending| pending.blocks)
+    {
+        return true;
+    }
+    let Some(parsed) = world.main_document() else {
+        return false;
+    };
+    let base = &parsed.document.base;
+    let env_type = stylesheet_env_type(base);
+    if base.pending_critical_resource_nodes().any(|node| {
+        crate::dom::tree::is_html_element(base, node, "link")
+            && crate::dom::tree::attr(base, node, "rel").is_some_and(|rels| {
+                rels.split_ascii_whitespace()
+                    .any(|rel| rel.eq_ignore_ascii_case("stylesheet"))
+            })
+            && world.is_parser_inserted(crate::dom::tree::NodeId {
+                document: parsed.id,
+                node,
+            })
+            && media_list_type_matches(crate::dom::tree::attr(base, node, "media"), &env_type)
+    }) {
+        return true;
+    }
+    // https://html.spec.whatwg.org/multipage/semantics.html#has-a-style-sheet-that-is-blocking-scripts
+    let owners: HashSet<blitz_traits::node_id::NodeId> = base.stylesheet_owner_nodes().collect();
+    let doc = world.doc();
+    doc.state.parser_inserted.iter().any(|id| {
+        id.document == parsed.id
+            && crate::dom::tree::is_html_element(base, id.node, "link")
+            && crate::dom::tree::attr(base, id.node, "rel").is_some_and(|rels| {
+                rels.split_ascii_whitespace()
+                    .any(|rel| rel.eq_ignore_ascii_case("stylesheet"))
+            })
+            && media_list_type_matches(crate::dom::tree::attr(base, id.node, "media"), &env_type)
+            && !owners.contains(&id.node)
+            && crate::dom::tree::attr(base, id.node, "href")
+                .and_then(|href| base.resolve_url(href))
+                .is_some_and(|url| {
+                    !doc.state
+                        .settled_stylesheets
+                        .contains(&(url.to_string(), *id))
+                })
+    })
+}
+
+// https://html.spec.whatwg.org/multipage/semantics.html#has-a-style-sheet-that-is-blocking-scripts
+fn stylesheet_env_type(base: &blitz_dom::BaseDocument) -> String {
+    base.media_type().0.0.to_string()
+}
+
+// https://html.spec.whatwg.org/multipage/semantics.html#has-a-style-sheet-that-is-blocking-scripts — media is evaluated by media type only; feature conditions assume a match.
+fn media_list_type_matches(media: Option<&str>, env_type: &str) -> bool {
+    let Some(media) = media else {
+        return true;
+    };
+    if media.trim().is_empty() {
+        return true;
+    }
+    media.split(',').any(|query| {
+        let query = query.trim().to_ascii_lowercase();
+        if query.is_empty() {
+            return true;
+        }
+        let (negated, rest) = match query.strip_prefix("not ") {
+            Some(rest) => (true, rest.trim()),
+            None => (false, query.as_str()),
+        };
+        let rest = rest.strip_prefix("only ").unwrap_or(rest).trim();
+        let type_token = rest
+            .split(|ch: char| ch.is_whitespace() || ch == '(')
+            .next()
+            .unwrap_or("");
+        let type_matches = type_token.is_empty() || type_token == "all" || type_token == env_type;
+        if negated { !type_matches } else { type_matches }
+    })
 }
 
 // https://html.spec.whatwg.org/multipage/semantics.html#attr-meta-http-equiv-refresh
@@ -1005,6 +1096,8 @@ impl Document {
             module_fetches: ModuleFetches::default(),
             parser_end_waiting: false,
             running_deferred_scripts: false,
+            stylesheet_blocked_external: None,
+            stylesheet_blocked_inline: None,
             render_blocking_started: None,
             stop: Arc::clone(&runtime.stop),
         }
@@ -1066,6 +1159,15 @@ impl Document {
         world.document(container).and_then(|parsed| {
             crate::dom::tree::attr(&parsed.document.base, container.node, "srcdoc")
                 .map(str::to_owned)
+        })
+    }
+
+    // https://w3c.github.io/webappsec-cspee/#required-csp
+    #[must_use]
+    pub(crate) fn frame_csp(&self, container: crate::dom::tree::NodeId) -> Option<String> {
+        let world = self.world.borrow();
+        world.document(container).and_then(|parsed| {
+            crate::dom::tree::attr(&parsed.document.base, container.node, "csp").map(str::to_owned)
         })
     }
 
@@ -2855,6 +2957,8 @@ impl Document {
             self.set_ready_state(ReadyState::Interactive);
             self.world.borrow().doc_mut().parser_active = false;
         }
+        self.stylesheet_blocked_external = None;
+        self.stylesheet_blocked_inline = None;
         self.deferred_modules.clear();
         self.pending_module_evals.clear();
         self.module_fetches = ModuleFetches::default();
@@ -3221,6 +3325,8 @@ impl Document {
             doc.import_map.clear();
         }
         self.world.borrow().clear_outbox();
+        self.stylesheet_blocked_external = None;
+        self.stylesheet_blocked_inline = None;
         self.deferred_modules.clear();
         self.pending_module_evals.clear();
         self.module_fetches = ModuleFetches::default();
@@ -3397,7 +3503,15 @@ impl Document {
                     continue;
                 };
                 stack.extend(tree.children.iter().copied());
-                if crate::dom::tree::is_html_element(base, node, "script") {
+                // https://html.spec.whatwg.org/multipage/parsing.html#parser-inserted — a parser-created style sheet link or style element is implicitly potentially render-blocking.
+                if crate::dom::tree::is_html_element(base, node, "script")
+                    || crate::dom::tree::is_html_element(base, node, "style")
+                    || (crate::dom::tree::is_html_element(base, node, "link")
+                        && crate::dom::tree::attr(base, node, "rel").is_some_and(|rels| {
+                            rels.split_ascii_whitespace()
+                                .any(|rel| rel.eq_ignore_ascii_case("stylesheet"))
+                        }))
+                {
                     scripts.push(crate::dom::tree::NodeId { document, node });
                 }
             }
@@ -3804,6 +3918,51 @@ impl Document {
     }
 
     // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element
+    fn run_inline_parse_script(
+        &mut self,
+        id: crate::dom::tree::NodeId,
+        source: &str,
+        line: u32,
+    ) -> bool {
+        let violations = self.inline_script_violations(source, id);
+        if !violations.is_empty() {
+            self.fire_csp_violations(id, &violations);
+        }
+        if crate::csp::blocks(&violations) {
+            return false;
+        }
+        if self.park_inline_script_on_stylesheet(id, source, line) {
+            return true;
+        }
+        let filename = self.url.as_str().to_owned();
+        self.eval_classic(source, Some(id), line, &filename);
+        false
+    }
+
+    // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element
+    fn park_inline_script_on_stylesheet(
+        &mut self,
+        id: crate::dom::tree::NodeId,
+        source: &str,
+        line: u32,
+    ) -> bool {
+        let (parser_inserted, nesting_level) = {
+            let world = self.world.borrow();
+            let doc = world.doc();
+            (
+                doc.state.parser_inserted.contains(&id),
+                doc.state.script_nesting_level,
+            )
+        };
+        if !(parser_inserted && nesting_level <= 1 && self.has_script_blocking_stylesheet()) {
+            return false;
+        }
+        self.stylesheet_blocked_inline = Some((id, source.to_owned(), line));
+        self.world.borrow().doc_mut().state.pending_blocking_script = Some(id);
+        true
+    }
+
+    // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element
     fn next_parse_step(&mut self) -> Option<ParseStep> {
         let world = self.world.borrow();
         let Some(parsed) = world.main_document() else {
@@ -3909,15 +4068,9 @@ impl Document {
                     source,
                     line,
                 })) => {
-                    let violations = self.inline_script_violations(&source, id);
-                    if !violations.is_empty() {
-                        self.fire_csp_violations(id, &violations);
+                    if self.run_inline_parse_script(id, &source, line) {
+                        return true;
                     }
-                    if crate::csp::blocks(&violations) {
-                        continue;
-                    }
-                    let filename = self.url.as_str().to_owned();
-                    self.eval_classic(&source, Some(id), line, &filename);
                 }
                 Some(crate::js::Script::Classic(crate::js::ScriptElementSource::Src(src))) => {
                     // https://html.spec.whatwg.org/multipage/scripting.html#attr-script-async
@@ -4248,6 +4401,10 @@ impl Document {
         let redirected = outcome.final_url != req.url;
         // https://cookiestore.spec.whatwg.org/#process-cookie-changes
         let cookies_stored = outcome.cookies_stored;
+        let request_origin = match &req.initiator {
+            net::SerializedOrigin::Tuple(origin) => origin.clone(),
+            net::SerializedOrigin::Opaque => url::Origin::new_opaque(),
+        };
         match context {
             DialContext::JsFetch { id, realm } => {
                 self.finish_js_fetch_dial(id, realm, redirected, &req.url, outcome);
@@ -4275,7 +4432,14 @@ impl Document {
                 } else {
                     let url = outcome.final_url.clone();
                     self.world.borrow_mut().install_sandbox(sandbox);
-                    self.commit_frame_response(&outcome, &url, embedder, &ancestors);
+                    self.commit_frame_response(
+                        &outcome,
+                        &url,
+                        embedder,
+                        &ancestors,
+                        req.required_csp.as_deref(),
+                        &request_origin,
+                    );
                 }
             }
             DialContext::BlitzResource { id, .. } => {
@@ -4306,14 +4470,13 @@ impl Document {
         self.record_event(RendererEvent::Fetch {
             status: outcome.status,
         });
-        let unblocks_parser = self
-            .world
-            .borrow()
-            .doc()
-            .state
-            .pending_blocking_script
-            .is_none_or(|waiting| waiting == element);
-        if unblocks_parser {
+        let pending_blocking = self.world.borrow().doc().state.pending_blocking_script;
+        let unblocks_parser = pending_blocking.is_none_or(|waiting| waiting == element);
+        // https://html.spec.whatwg.org/multipage/parsing.html#execute-the-pending-parsing-blocking-scripts
+        let park_on_stylesheet = pending_blocking == Some(element)
+            && run == crate::js::world::ScriptRunMode::WhenReady
+            && self.has_script_blocking_stylesheet();
+        if unblocks_parser && !park_on_stylesheet {
             self.world.borrow().doc_mut().state.pending_blocking_script = None;
         }
         // https://w3c.github.io/webappsec-csp/#should-block-response
@@ -4385,7 +4548,10 @@ impl Document {
                 self.run_in_order_scripts();
             }
             crate::js::world::ScriptRunMode::WhenReady => {
-                if let Some((source, filename)) = ready {
+                // https://html.spec.whatwg.org/multipage/parsing.html#execute-the-pending-parsing-blocking-scripts
+                if park_on_stylesheet {
+                    self.stylesheet_blocked_external = Some((element, ready));
+                } else if let Some((source, filename)) = ready {
                     self.with_neutralized_document(element, |this| {
                         this.eval_classic(&source, Some(element), 1, &filename);
                     });
@@ -4393,7 +4559,7 @@ impl Document {
                 } else {
                     self.fire_js(|js| js.fire_node_error(element));
                 }
-                if unblocks_parser {
+                if unblocks_parser && !park_on_stylesheet {
                     self.resume_unblocked_parser();
                 }
             }
@@ -4407,6 +4573,8 @@ impl Document {
         url: &Url,
         embedder: Option<FrameId>,
         ancestors: &[Url],
+        required_csp: Option<&str>,
+        request_origin: &url::Origin,
     ) {
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#populating-a-session-history-entry — a 2xx attachment response is handed to the browser as a download and the current document stays.
         if (200..300).contains(&outcome.status)
@@ -4453,6 +4621,44 @@ impl Document {
         {
             return;
         }
+        // https://w3c.github.io/webappsec-cspee/#process-response
+        if let Some(required) = required_csp
+            && !self.csp_bypassed()
+        {
+            let blanket = Self::allow_csp_from_allows(&outcome.headers, request_origin);
+            let decision = crate::csp::required_csp_decision(
+                required,
+                &head.source.policy().csp,
+                &url.origin(),
+                blanket,
+            );
+            match decision {
+                crate::csp::RequiredCspDecision::Blocked => {
+                    self.load_about_blank(
+                        Some(&about_blank()),
+                        &about_blank(),
+                        Some(InheritedOrigin {
+                            origin: url::Origin::new_opaque(),
+                            domain: Rc::new(RefCell::new(None)),
+                        }),
+                    );
+                    return;
+                }
+                crate::csp::RequiredCspDecision::AllowedWithRequired => {
+                    let required_list = crate::csp::List::from_serialized_policy(required);
+                    if let crate::protocol::ResponseSource::Http(http_head) = &mut head.source {
+                        http_head.policy.csp.append(required_list);
+                        let flags = http_head.policy.csp.sandbox_flags();
+                        let sandbox = http_head.policy.sandbox.union(flags);
+                        http_head.policy.sandbox = sandbox;
+                    }
+                }
+                crate::csp::RequiredCspDecision::Allowed => {}
+            }
+            if let crate::protocol::ResponseSource::Http(http_head) = &mut head.source {
+                http_head.policy.required_csp = Some(required.to_owned());
+            }
+        }
         self.record_navigated(url);
         let crate::protocol::ResponseBody::Bytes(body) = &outcome.body else {
             return;
@@ -4460,6 +4666,72 @@ impl Document {
         // https://html.spec.whatwg.org/multipage/document-lifecycle.html#creating-and-initializing-a-document-object
         self.set_document_referrer(outcome.referrer.clone());
         self.install_frame_response(&head, body, None);
+    }
+
+    // https://html.spec.whatwg.org/multipage/semantics.html#has-a-style-sheet-that-is-blocking-scripts — media is evaluated by media type only; feature conditions assume a match.
+    fn track_pending_stylesheet(
+        &self,
+        url: &str,
+        node: Option<crate::dom::tree::NodeId>,
+        parent_sheet: Option<&str>,
+    ) {
+        let blocks = {
+            let world = self.world.borrow();
+            let from_parent = parent_sheet
+                .is_some_and(|parent| world.doc().state.parser_stylesheet_urls.contains(parent));
+            let from_node = node.is_some_and(|node| {
+                world.is_parser_inserted(node)
+                    && world
+                        .with_document(node, |parsed| {
+                            let base = &parsed.document.base;
+                            crate::dom::tree::is_html_element(base, node.node, "link")
+                                && crate::dom::tree::attr(base, node.node, "rel").is_some_and(
+                                    |rels| {
+                                        rels.split_ascii_whitespace()
+                                            .any(|rel| rel.eq_ignore_ascii_case("stylesheet"))
+                                    },
+                                )
+                                && media_list_type_matches(
+                                    crate::dom::tree::attr(base, node.node, "media"),
+                                    &stylesheet_env_type(base),
+                                )
+                        })
+                        .unwrap_or(false)
+            });
+            from_parent || from_node
+        };
+        let world = self.world.borrow();
+        let mut doc = world.doc_mut();
+        let entry = doc
+            .state
+            .pending_stylesheets
+            .entry((url.to_owned(), node))
+            .or_default();
+        entry.count += 1;
+        entry.blocks |= blocks;
+        if blocks {
+            doc.state.parser_stylesheet_urls.insert(url.to_owned());
+        }
+    }
+
+    // https://html.spec.whatwg.org/multipage/semantics.html#has-a-style-sheet-that-is-blocking-scripts
+    fn untrack_pending_stylesheet(&self, url: &str, node: Option<crate::dom::tree::NodeId>) {
+        let world = self.world.borrow();
+        let mut doc = world.doc_mut();
+        let key = (url.to_owned(), node);
+        if let Some(node) = node {
+            doc.state.settled_stylesheets.insert((url.to_owned(), node));
+        }
+        let drained = match doc.state.pending_stylesheets.get_mut(&key) {
+            Some(entry) => {
+                entry.count = entry.count.saturating_sub(1);
+                entry.count == 0
+            }
+            None => false,
+        };
+        if drained {
+            doc.state.pending_stylesheets.remove(&key);
+        }
     }
 
     fn deliver_blitz_resource(
@@ -4537,6 +4809,14 @@ impl Document {
             shared,
             blitz_traits::net::ResponseInfo { origin_clean },
         );
+        // https://html.spec.whatwg.org/multipage/parsing.html#execute-the-deferred-scripts
+        if destination == Some(crate::csp::Destination::StyleSheet) {
+            self.untrack_pending_stylesheet(request.key.url.as_str(), request.node);
+            self.tasks.push(
+                crate::task_queue::TaskSource::Networking,
+                Task::StylesheetSettled,
+            );
+        }
     }
 
     pub(in crate::document) fn fail_dial(&mut self, fail: &DialContext) {
@@ -4549,14 +4829,13 @@ impl Document {
                 self.fail_module_job(*job, &crate::js::modules::ModuleError::Fetch);
             }
             DialContext::ClassicScript { element, run } => {
-                let unblocks_parser = self
-                    .world
-                    .borrow()
-                    .doc()
-                    .state
-                    .pending_blocking_script
-                    .is_none_or(|waiting| waiting == *element);
-                if unblocks_parser {
+                let pending_blocking = self.world.borrow().doc().state.pending_blocking_script;
+                let unblocks_parser = pending_blocking.is_none_or(|waiting| waiting == *element);
+                // https://html.spec.whatwg.org/multipage/parsing.html#execute-the-pending-parsing-blocking-scripts
+                let park_on_stylesheet = pending_blocking == Some(*element)
+                    && *run == crate::js::world::ScriptRunMode::WhenReady
+                    && self.has_script_blocking_stylesheet();
+                if unblocks_parser && !park_on_stylesheet {
                     self.world.borrow().doc_mut().state.pending_blocking_script = None;
                 }
                 match run {
@@ -4579,9 +4858,14 @@ impl Document {
                         self.run_in_order_scripts();
                     }
                     crate::js::world::ScriptRunMode::WhenReady => {
-                        self.fire_js(|js| js.fire_node_error(*element));
-                        if unblocks_parser {
-                            self.resume_unblocked_parser();
+                        // https://html.spec.whatwg.org/multipage/parsing.html#execute-the-pending-parsing-blocking-scripts
+                        if park_on_stylesheet {
+                            self.stylesheet_blocked_external = Some((*element, None));
+                        } else {
+                            self.fire_js(|js| js.fire_node_error(*element));
+                            if unblocks_parser {
+                                self.resume_unblocked_parser();
+                            }
                         }
                     }
                 }
@@ -4666,22 +4950,25 @@ impl Document {
                 })
                 .collect()
         };
-        if !settled.is_empty() {
-            let apply = |js: &crate::js::JsRealm| {
+        let apply = |js: &crate::js::JsRealm| {
+            if settled.is_empty() {
+                // https://drafts.csswg.org/css-font-loading/#fontfaceset-pending-on-the-environment
+                js.font_face_recheck()?;
+            } else {
                 for (id, loaded) in &settled {
                     js.font_face_settled(*id, *loaded)?;
                 }
-                Ok(())
-            };
-            self.fire_js(apply);
-            let failed = self
-                .isolated_js
-                .values()
-                .map(|(_, realm)| apply(realm).is_err())
-                .fold(false, |any, failed| any | failed);
-            if failed {
-                self.record_event(RendererEvent::ScriptFailed);
             }
+            Ok(())
+        };
+        self.fire_js(apply);
+        let failed = self
+            .isolated_js
+            .values()
+            .map(|(_, realm)| apply(realm).is_err())
+            .fold(false, |any, failed| any | failed);
+        if failed {
+            self.record_event(RendererEvent::ScriptFailed);
         }
     }
 
@@ -4972,6 +5259,57 @@ impl Document {
         );
     }
 
+    // https://html.spec.whatwg.org/multipage/semantics.html#has-a-style-sheet-that-is-blocking-scripts — media is evaluated by media type only; feature conditions assume a match.
+    fn has_script_blocking_stylesheet(&self) -> bool {
+        script_blocking_stylesheet_pending(&self.world)
+    }
+
+    // https://html.spec.whatwg.org/multipage/parsing.html#execute-the-pending-parsing-blocking-scripts
+    fn resume_stylesheet_blocked_scripts(&mut self) {
+        self.pump_blitz_messages();
+        if self.has_script_blocking_stylesheet() {
+            return;
+        }
+        if let Some((element, result)) = self.stylesheet_blocked_external.take() {
+            self.world.borrow().doc_mut().state.pending_blocking_script = None;
+            match result {
+                Some((source, filename)) => {
+                    self.with_neutralized_document(element, |this| {
+                        this.eval_classic(&source, Some(element), 1, &filename);
+                    });
+                    self.fire_js(|js| js.fire_node_load(element));
+                }
+                None => {
+                    self.fire_js(|js| js.fire_node_error(element));
+                }
+            }
+            self.adopt_js_work();
+            self.resume_unblocked_parser();
+            return;
+        }
+        if let Some((element, source, line)) = self.stylesheet_blocked_inline.take() {
+            self.world.borrow().doc_mut().state.pending_blocking_script = None;
+            let filename = self.url.as_str().to_owned();
+            self.eval_classic(&source, Some(element), line, &filename);
+            self.resume_scripts();
+            return;
+        }
+        if let Some(document) = self.streaming_document() {
+            let waiting = self
+                .world
+                .borrow()
+                .doc()
+                .state
+                .pending_parser_script
+                .is_some_and(|(pending_document, _)| pending_document == document);
+            if waiting {
+                self.drive_streaming_parser(document);
+                return;
+            }
+        }
+        self.finish_deferred_document_end();
+    }
+
     // https://html.spec.whatwg.org/multipage/scripting.html#list-of-scripts-that-will-execute-when-the-document-has-finished-parsing
     fn run_parser_deferred_scripts(&mut self) -> bool {
         if self.running_deferred_scripts {
@@ -4997,6 +5335,10 @@ impl Document {
             else {
                 return true;
             };
+            // https://html.spec.whatwg.org/multipage/parsing.html#execute-the-deferred-scripts
+            if self.has_script_blocking_stylesheet() {
+                return false;
+            }
             let Some(finished) = self.run_deferred_classic_script(element) else {
                 match self.deferred_module_step(element) {
                     DeferredScriptStep::Waiting => return false,
@@ -5584,6 +5926,7 @@ impl Document {
                 crossorigin: incoming.crossorigin,
             };
             let element = self.subresource_element(incoming.node);
+            let image_initiator = self.image_initiator(element);
             let (policy, destination) = subresource_request(
                 incoming.kind,
                 crate::protocol::cross_origin(incoming.crossorigin),
@@ -5604,6 +5947,14 @@ impl Document {
                 node: element,
                 destination,
             };
+            // https://html.spec.whatwg.org/multipage/semantics.html#has-a-style-sheet-that-is-blocking-scripts
+            if destination == Some(crate::csp::Destination::StyleSheet) {
+                self.track_pending_stylesheet(
+                    incoming.url.as_str(),
+                    element,
+                    incoming.style_sheet.as_ref().map(url::Url::as_str),
+                );
+            }
             // https://w3c.github.io/webappsec-csp/#should-block-request
             if let Some(destination) = destination {
                 let violations = self.subresource_violations(&incoming.url, destination);
@@ -5618,30 +5969,8 @@ impl Document {
                     continue;
                 }
             }
-            // https://fetch.spec.whatwg.org/#concept-request-initiator
-            let (referrer, referrer_policy) = if let Some(sheet) = incoming.style_sheet.clone() {
-                // https://w3c.github.io/webappsec-referrer-policy/#integration-with-css
-                let policy = self
-                    .style_policies
-                    .get(sheet.as_str())
-                    .copied()
-                    .or(self.world.borrow().doc().policy.referrer_policy)
-                    .unwrap_or_default();
-                (crate::protocol::ReferrerRequest::Url(sheet), policy)
-            } else {
-                // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#referrer-policy-attribute
-                let policy = request
-                    .referrer_policy
-                    .map(crate::protocol::referrer_policy)
-                    .or(self.world.borrow().doc().policy.referrer_policy)
-                    .unwrap_or_default();
-                (
-                    crate::protocol::ReferrerRequest::Client {
-                        url: self.referrer_url(),
-                    },
-                    policy,
-                )
-            };
+            let (referrer, referrer_policy) =
+                self.blitz_fetch_referrer(incoming.style_sheet.clone(), request.referrer_policy);
             let mut dial = QueuedDial::new(
                 DialContext::BlitzResource {
                     id: fetch.id,
@@ -5652,6 +5981,7 @@ impl Document {
                 &self.dial_initiator(),
             );
             self.blitz_requests.insert(fetch.id, request);
+            dial.req.image_initiator = image_initiator;
             dial.req.referrer = referrer;
             dial.req.referrer_policy = referrer_policy;
             dial.req.csp = destination.map(|destination| Box::new(self.redirect_gate(destination)));
@@ -5659,7 +5989,64 @@ impl Document {
         }
     }
 
+    // https://www.w3.org/TR/mixed-content/#upgrade-algorithm — an img in a picture element or with srcset loads as an imageset request.
+    fn image_initiator(&self, element: Option<crate::dom::tree::NodeId>) -> net::ImageInitiator {
+        let is_imageset = element.is_some_and(|element| {
+            let world = self.world.borrow();
+            let Some(parsed) = world.document(element) else {
+                return false;
+            };
+            let base = &parsed.document.base;
+            crate::dom::tree::is_html_element(base, element.node, "img")
+                && (crate::dom::tree::attr(base, element.node, "srcset").is_some()
+                    || crate::dom::tree::ancestor_chain(base, element.document, element.node)
+                        .iter()
+                        .any(|ancestor| {
+                            crate::dom::tree::is_html_element(base, ancestor.node, "picture")
+                        }))
+        });
+        if is_imageset {
+            net::ImageInitiator::Imageset
+        } else {
+            net::ImageInitiator::Standard
+        }
+    }
+
+    // https://fetch.spec.whatwg.org/#concept-request-initiator
+    fn blitz_fetch_referrer(
+        &self,
+        style_sheet: Option<url::Url>,
+        request_policy: Option<blitz_traits::net::ReferrerPolicy>,
+    ) -> (crate::protocol::ReferrerRequest, net::ReferrerPolicy) {
+        if let Some(sheet) = style_sheet {
+            // https://w3c.github.io/webappsec-referrer-policy/#integration-with-css
+            let policy = self
+                .style_policies
+                .get(sheet.as_str())
+                .copied()
+                .or(self.world.borrow().doc().policy.referrer_policy)
+                .unwrap_or_default();
+            (crate::protocol::ReferrerRequest::Url(sheet), policy)
+        } else {
+            // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#referrer-policy-attribute
+            let policy = request_policy
+                .map(crate::protocol::referrer_policy)
+                .or(self.world.borrow().doc().policy.referrer_policy)
+                .unwrap_or_default();
+            (
+                crate::protocol::ReferrerRequest::Client {
+                    url: self.referrer_url(),
+                },
+                policy,
+            )
+        }
+    }
+
     fn fail_blitz_request(&mut self, request: BlitzRequest) {
+        // https://html.spec.whatwg.org/multipage/semantics.html#has-a-style-sheet-that-is-blocking-scripts
+        if request.destination == Some(crate::csp::Destination::StyleSheet) {
+            self.untrack_pending_stylesheet(request.key.url.as_str(), request.node);
+        }
         let BlitzRequest {
             handler,
             node,
@@ -5668,6 +6055,13 @@ impl Document {
         } = request;
         self.blitz_response_pending = true;
         handler.bytes(String::new(), blitz_traits::net::Bytes::new());
+        // https://html.spec.whatwg.org/multipage/parsing.html#execute-the-deferred-scripts
+        if destination == Some(crate::csp::Destination::StyleSheet) {
+            self.tasks.push(
+                crate::task_queue::TaskSource::Networking,
+                Task::StylesheetSettled,
+            );
+        }
         if !destination.is_some_and(crate::csp::Destination::is_image)
             && let Some(node) = node
         {
@@ -5700,6 +6094,15 @@ impl Document {
             self.csp.embedder_reports.push((embedder, violations));
         }
         blocked
+    }
+
+    // https://w3c.github.io/webappsec-cspee/#origin-allowed
+    fn allow_csp_from_allows(headers: &[(String, String)], request_origin: &url::Origin) -> bool {
+        let Some(value) = net::combined_header_in(headers, "allow-csp-from") else {
+            return false;
+        };
+        let value = value.trim();
+        value == "*" || Url::parse(value).is_ok_and(|url| url.origin() == *request_origin)
     }
 
     // https://w3c.github.io/webappsec-csp/#should-navigation-response-to-navigation-request-of-type-in-target-be-blocked-by-content-security-policy

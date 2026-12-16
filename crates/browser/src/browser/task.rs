@@ -1815,7 +1815,9 @@ impl BrowserTask {
             && url.as_str() != "about:blank"
         {
             let handle = handle.clone();
+            let guard = handle.begin_pending_navigation();
             rt::spawn(async move {
+                let _guard = guard;
                 let _result = handle.goto_from(url.as_str(), initiator, payload).await;
             });
         }

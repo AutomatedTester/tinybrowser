@@ -152,7 +152,7 @@
               data === undefined ? null : String(data.id),
             );
             tokens.set(port, token);
-            portTokens.set(token, port);
+            portTokens.set(token, { port, relay: false });
           }
           return token;
         };
@@ -179,11 +179,18 @@
             ? arguments[1]
             : [];
         for (const item of transfer) {
-          if (portData.get(item) !== undefined) {
-            ports.push(tokenFor(item));
+          if (portData.get(item) === undefined) {
+            throw new DOMException('Value could not be transferred', 'DataCloneError');
           }
+          ports.push(tokenFor(item));
         }
-        host.__tbServiceWorkerPostMessage(slot.scope, JSON.stringify(encode(message)), ports);
+        const encoded = encode(message);
+        host.__tbServiceWorkerPostMessage(
+          slot.scope,
+          encoded === undefined ? '' : JSON.stringify(encoded),
+          ports,
+          slot.id,
+        );
       }
     }
     Object.defineProperty(ServiceWorker.prototype, Symbol.toStringTag, {
@@ -244,6 +251,12 @@
       }
       get ready() {
         return container.readyPromise();
+      }
+      get oncontrollerchange() {
+        return state(this).oncontrollerchange || null;
+      }
+      set oncontrollerchange(handler) {
+        state(this).oncontrollerchange = handler;
       }
       get onmessage() {
         return state(this).onmessage || null;
@@ -313,7 +326,12 @@
         if (snapshot === null) {
           return;
         }
-        host.__tbServiceWorkerPostMessage(snapshot.scope, JSON.stringify(message));
+        host.__tbServiceWorkerPostMessage(
+          snapshot.scope,
+          message === undefined ? '' : JSON.stringify(message),
+          [],
+          null,
+        );
       }
     }
     Object.defineProperty(ServiceWorkerContainer.prototype, Symbol.toStringTag, {
@@ -433,12 +451,17 @@
         return;
       }
       if (kind === 'PortMessage') {
-        const port = portTokens.get(payload.token);
-        if (port !== undefined) {
-          host.__tbDispatchTargetTrusted(
-            port,
-            new MessageEvent('message', { data: JSON.parse(payload.data) }),
-          );
+        const entry = portTokens.get(payload.token);
+        if (entry !== undefined) {
+          const decoded = payload.data === '' ? undefined : JSON.parse(payload.data);
+          if (entry.relay) {
+            const { port } = entry; port.postMessage(decoded);
+          } else {
+            host.__tbDispatchTargetTrusted(
+              entry.port,
+              new MessageEvent('message', { data: decoded }),
+            );
+          }
         }
         return;
       }
@@ -447,13 +470,29 @@
           payload.worker === null || payload.worker === undefined
             ? null
             : workerFor(payload.worker);
+        container.dispatchEvent(new Event('controllerchange'));
         return;
       }
       if (kind === 'ClientMessage') {
+        const receivedPorts = (payload.ports || []).map((token) => {
+          const channel = new MessageChannel();
+          portTokens.set(token, { port: channel.port2, relay: true });
+          channel.port2.onmessage = (ev) => {
+            const serialized =
+              typeof host.__tbEncodeMessage === 'function'
+                ? host.__tbEncodeMessage(ev.data).payload
+                : ev.data === undefined
+                  ? ''
+                  : JSON.stringify(ev.data);
+            host.__tbServiceWorkerPortPost(token, serialized);
+          };
+          channel.port2.start();
+          return channel.port1;
+        });
         container.dispatchEvent(new MessageEvent('message', {
-          data: JSON.parse(payload.data),
+          data: payload.data === '' ? undefined : JSON.parse(payload.data),
           source: null,
-          ports: Object.freeze([]),
+          ports: Object.freeze(receivedPorts),
         }));
       }
     };
@@ -653,12 +692,46 @@
       value: ExtendableMessageEvent, writable: true, configurable: true,
     });
 
+    let installed = false;
+    let activated = false;
+    const skipWaitingResolvers = [];
+    const swPortData = host.slots('tinybrowser.messageport.data');
+
     class Client {
       constructor() {
         throw new TypeError('Illegal constructor');
       }
       postMessage(message) {
-        host.__tbServiceWorkerPostClientMessage(this.id, JSON.stringify(message));
+        const transfer =
+          arguments.length > 1 && arguments[1] !== undefined && arguments[1] !== null
+            ? arguments[1]
+            : [];
+        const ports = [];
+        for (const item of transfer) {
+          const data = swPortData.get(item);
+          if (data === undefined) {
+            throw new DOMException('Value could not be transferred', 'DataCloneError');
+          }
+          const token = host.__tbServiceWorkerWorkerPortRegister(
+            this.id,
+            String(data.id),
+          );
+          if (token !== null && token !== undefined) {
+            item.onmessage = (ev) => {
+              host.__tbServiceWorkerPortPost(
+                token,
+                ev.data === undefined ? '' : JSON.stringify(ev.data),
+              );
+            };
+            item.start();
+            ports.push(token);
+          }
+        }
+        host.__tbServiceWorkerPostClientMessage(
+          this.id,
+          message === undefined ? '' : JSON.stringify(message),
+          ports,
+        );
       }
     }
     const clientOf = (data) => {
@@ -800,6 +873,11 @@
       // https://w3c.github.io/ServiceWorker/#service-worker-global-scope-skipwaiting
       skipWaiting() {
         host.__tbServiceWorkerSkipWaiting();
+        if (installed && !activated) {
+          return new Promise((resolve) => {
+            skipWaitingResolvers.push(resolve);
+          });
+        }
         return Promise.resolve();
       }
     }
@@ -856,10 +934,12 @@
         if (threw) {
           event.__failed = true;
         }
+        installed = true;
         finish(event, 'install');
         return;
       }
       if (kind === 'Activate') {
+        activated = true;
         applyRegistration(payload.registration);
         const event = new ActivateEvent('activate', { cancelable: false, bubbles: false });
         try {
@@ -867,13 +947,16 @@
         } catch (error) {
           event.__failed = true;
         }
+        while (skipWaitingResolvers.length > 0) {
+          skipWaitingResolvers.shift()();
+        }
         finish(event, 'activate');
         return;
       }
       if (kind === 'Message') {
         const source = client(payload.client);
         const event = new ExtendableMessageEvent('message', {
-          data: revivePorts(JSON.parse(payload.data)),
+          data: payload.data === '' ? undefined : revivePorts(JSON.parse(payload.data)),
           origin: new URL(payload.client.url).origin,
           source,
           ports: Object.freeze((payload.ports || []).map(portFacade)),

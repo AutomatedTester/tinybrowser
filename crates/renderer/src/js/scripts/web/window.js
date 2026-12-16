@@ -97,7 +97,12 @@
   method('stop', function stop() { host.__tbStop(); });
   // https://html.spec.whatwg.org/multipage/window-object.html#dom-window-focus
   method('blur', function blur() {});
-  method('focus', function focus() {});
+  // https://html.spec.whatwg.org/multipage/interaction.html#dom-window-focus
+  method('focus', function focus() {
+    if (typeof host.__tbFocusWindow === 'function') {
+      host.__tbFocusWindow();
+    }
+  });
   // https://w3c.github.io/selection-api/#extensions-to-the-window-interface
   method('getSelection', function getSelection() {
     return document.getSelection();

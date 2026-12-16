@@ -185,12 +185,25 @@ fn install_registration(
         }),
     )?;
 
-    // https://w3c.github.io/ServiceWorker/#service-worker-postmessage
+    install_service_worker_ports(host, world)?;
+
+    Ok(())
+}
+
+// https://w3c.github.io/ServiceWorker/#service-worker-postmessage
+fn install_service_worker_ports(
+    host: &rquickjs::Object<'_>,
+    world: &Rc<RefCell<World>>,
+) -> Result<()> {
     let post_world = Rc::clone(world);
     host.set(
         "__tbServiceWorkerPostMessage",
         rquickjs::prelude::Func::from(
-            move |scope: String, data: String, ports: Vec<String>| -> bool {
+            move |scope: String,
+                  data: String,
+                  ports: Vec<String>,
+                  worker_id: Option<u64>|
+                  -> bool {
                 let (frame, client_url, services) = {
                     let world = post_world.borrow();
                     (
@@ -199,7 +212,14 @@ fn install_registration(
                         Arc::clone(&world.runtime.services),
                     )
                 };
-                services.post_service_worker_message(frame, &scope, &data, &client_url, &ports)
+                services.post_service_worker_message(
+                    frame,
+                    &scope,
+                    &data,
+                    &client_url,
+                    &ports,
+                    worker_id,
+                )
             },
         ),
     )?;
@@ -219,6 +239,31 @@ fn install_registration(
             };
             let endpoint = endpoint.and_then(|raw| raw.parse::<u64>().ok());
             services.service_worker_port_register(frame, &client_url, endpoint)
+        }),
+    )?;
+
+    // https://html.spec.whatwg.org/multipage/web-messaging.html#messageport
+    let post_port_world = Rc::clone(world);
+    host.set(
+        "__tbServiceWorkerPortPost",
+        rquickjs::prelude::Func::from(move |token: String, data: String| {
+            let services = Arc::clone(&post_port_world.borrow().runtime.services);
+            services.service_worker_port_post(&token, &data);
+        }),
+    )?;
+
+    // https://html.spec.whatwg.org/multipage/interaction.html#dom-window-focus
+    let focus_world = Rc::clone(world);
+    host.set(
+        "__tbFocusWindow",
+        rquickjs::prelude::Func::from(move || {
+            let (frame, services) = {
+                let world = focus_world.borrow();
+                let frame = world.frame();
+                world.runtime.shared.lock().focused_frame = frame;
+                (frame, Arc::clone(&world.runtime.services))
+            };
+            services.service_worker_focus_frame(frame);
         }),
     )?;
 
@@ -269,7 +314,7 @@ pub(crate) fn install_worker(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Resul
     let message_world = Rc::clone(world);
     host.set(
         "__tbServiceWorkerPostClientMessage",
-        rquickjs::prelude::Func::from(move |client: String, data: String| {
+        rquickjs::prelude::Func::from(move |client: String, data: String, ports: Vec<String>| {
             let world = message_world.borrow();
             let Some((worker, _)) = world.service_worker() else {
                 return;
@@ -277,8 +322,25 @@ pub(crate) fn install_worker(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Resul
             let services = Arc::clone(&world.runtime.services);
             drop(world);
             let client = service_workers::ClientId::new(client);
-            services.post_client_message(worker, &client, &data);
+            services.post_client_message(worker, &client, &data, &ports);
         }),
+    )?;
+
+    // https://html.spec.whatwg.org/multipage/web-messaging.html#messageport
+    let worker_port_world = Rc::clone(world);
+    host.set(
+        "__tbServiceWorkerWorkerPortRegister",
+        rquickjs::prelude::Func::from(
+            move |client: String, endpoint: Option<String>| -> Option<String> {
+                let world = worker_port_world.borrow();
+                let (worker, _) = world.service_worker()?;
+                let services = Arc::clone(&world.runtime.services);
+                drop(world);
+                let client = service_workers::ClientId::new(client);
+                let endpoint = endpoint.and_then(|raw| raw.parse::<u64>().ok());
+                services.service_worker_worker_port_register(worker, &client, endpoint)
+            },
+        ),
     )?;
 
     // https://w3c.github.io/ServiceWorker/#installation-algorithm

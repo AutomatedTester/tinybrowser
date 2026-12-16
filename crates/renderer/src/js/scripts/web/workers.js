@@ -112,7 +112,7 @@
         value: SharedWorkerGlobalScope, writable: true, configurable: true,
       });
       Object.setPrototypeOf(globalThis, SharedWorkerGlobalScope.prototype);
-    } else {
+    } else if (host.__tbIsServiceWorker !== true) {
       Object.defineProperty(globalThis, 'DedicatedWorkerGlobalScope', {
         value: DedicatedWorkerGlobalScope, writable: true, configurable: true,
       });

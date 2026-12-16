@@ -720,6 +720,16 @@ impl<'js> htmli_frame_element_generated::HTMLIFrameElement<'js> for JsNode {
     fn set_srcdoc(&self, ctx: &Ctx<'js>, value: rquickjs::String<'js>) -> Result<()> {
         set_attribute_sync(ctx, self.handle.get().0, "srcdoc", &value.to_string()?)
     }
+
+    // https://w3c.github.io/webappsec-cspee/#dom-htmliframeelement-csp
+    fn get_csp(&self, ctx: &Ctx<'js>) -> Result<rquickjs::String<'js>> {
+        host::reflect_string(ctx, self.handle.get().0, "csp")
+    }
+
+    // https://w3c.github.io/webappsec-cspee/#dom-htmliframeelement-csp
+    fn set_csp(&self, ctx: &Ctx<'js>, value: rquickjs::String<'js>) -> Result<()> {
+        set_attribute_sync(ctx, self.handle.get().0, "csp", &value.to_string()?)
+    }
 }
 
 impl<'js> html_frame_element_generated::HTMLFrameElement<'js> for JsNode {
@@ -825,7 +835,13 @@ impl JsNode {
 
     // https://html.spec.whatwg.org/multipage/interaction.html#dom-document-hasfocus
     pub(super) fn has_focus(&self, ctx: &Ctx<'_>) -> bool {
-        is_main_document(ctx, self.handle.get().0)
+        world_for_node(ctx, self.handle.get().0).is_ok_and(|world| {
+            let world = world.borrow();
+            let frame = world.frame();
+            let focused_frame = world.runtime.shared.lock().focused_frame;
+            world.is_main_document(self.handle.get().0)
+                && (frame == crate::protocol::FrameId::MAIN || frame == focused_frame)
+        })
     }
 
     // https://drafts.csswg.org/cssom-view/#dom-document-elementfrompoint

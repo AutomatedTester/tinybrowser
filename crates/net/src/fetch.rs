@@ -448,33 +448,61 @@ impl Destination {
 
 // https://fetch.spec.whatwg.org/#concept-main-fetch
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Navigation(Destination);
+pub struct Navigation {
+    destination: Destination,
+    download: bool,
+}
 
 impl Navigation {
     #[must_use]
     pub fn document(user_activated: bool) -> Self {
-        Self(Destination::Document { user_activated })
+        Self {
+            destination: Destination::Document { user_activated },
+            download: false,
+        }
     }
 
     #[must_use]
     pub fn iframe() -> Self {
-        Self(Destination::Iframe)
+        Self {
+            destination: Destination::Iframe,
+            download: false,
+        }
+    }
+
+    // https://html.spec.whatwg.org/multipage/links.html#downloading-hyperlinks — the download fetch runs through the navigation pipeline but carries subresource fetch metadata.
+    #[must_use]
+    pub fn download() -> Self {
+        Self {
+            destination: Destination::Document {
+                user_activated: false,
+            },
+            download: true,
+        }
     }
 
     #[must_use]
     pub fn destination(self) -> Destination {
-        self.0
+        self.destination
+    }
+
+    #[must_use]
+    pub fn is_download(self) -> bool {
+        self.download
     }
 
     #[must_use]
     pub fn user_activated(self) -> bool {
-        self.0.user_activated()
+        self.destination.user_activated()
     }
 
     // https://w3c.github.io/webappsec-fetch-metadata/#sec-fetch-dest-header
     #[must_use]
     pub fn sec_fetch_dest(self) -> &'static str {
-        match self.0 {
+        if self.download {
+            return "empty";
+        }
+        match self.destination {
             Destination::Document { .. } => "document",
             Destination::Iframe => "iframe",
             Destination::Subresource => "empty",
@@ -538,6 +566,21 @@ impl<'de> Deserialize<'de> for RequestTimeout {
     }
 }
 
+// https://www.w3.org/TR/mixed-content/#upgrade-algorithm — distinguishes standard image loads from imageset (picture/srcset) loads, which are not upgradeable.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ImageInitiator {
+    #[default]
+    Standard,
+    Imageset,
+}
+
+impl ImageInitiator {
+    #[must_use]
+    pub const fn is_imageset(self) -> bool {
+        matches!(self, Self::Imageset)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DialRequest {
     pub policy: RequestPolicy,
@@ -585,9 +628,15 @@ pub struct DialRequest {
     // https://w3c.github.io/webdriver-bidi/#type-network-request-data
     #[serde(default)]
     pub initiator_type: Option<RequestInitiator>,
+    // https://www.w3.org/TR/mixed-content/#upgrade-algorithm — an imageset-initiated image request is not upgradeable.
+    #[serde(default)]
+    pub image_initiator: ImageInitiator,
     // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#type-ModifyHeaderInfo — applied after the Fetch header guard, because Chrome changes the outgoing request below the fetch layer
     #[serde(default)]
     pub header_modifications: Vec<HeaderModification>,
+    // https://w3c.github.io/webappsec-cspee/#set-the-sec-required-csp-header
+    #[serde(default)]
+    pub required_csp: Option<String>,
 }
 
 enumerated::enumerated! {
@@ -678,7 +727,9 @@ impl DialRequest {
             cookie_header: None,
             origin_tainted: false,
             initiator_type: None,
+            image_initiator: ImageInitiator::Standard,
             header_modifications: Vec::new(),
+            required_csp: None,
         }
     }
 }

@@ -351,6 +351,7 @@ class FontFace {
     state.sources = parsed.sources;
     state.status = 'unloaded';
     state.loadPromise = null;
+    state.ruleId = 0;
     state.token = 0;
     state.attached = false;
     state.cssConnected = false;
@@ -616,13 +617,26 @@ function __tbFontCollectRules(list, output) {
   }
 }
 
+// https://drafts.csswg.org/css-font-loading/#dom-fontface-status
+function __tbFontSyncCss(face) {
+  const state = __tbFontFaceState(face);
+  if (!state.cssConnected || state.ruleId === 0 || state.status !== 'unloaded') return;
+  if (host.__tbFontFaceStatus(state.ruleId) === 'loading') {
+    state.status = 'loading';
+  }
+}
+
 function __tbFontCssFaces() {
   const document = globalThis.document;
   if (document === undefined || document.styleSheets === undefined) return [];
   // https://drafts.csswg.org/css-font-loading/#fontfaceset-iteration
   const generation = host.__tb_sheet_generation();
   if (generation !== null && __tbFontFacesWalk.generation === generation) {
-    return __tbFontFacesWalk.faces;
+    const cached = __tbFontFacesWalk.faces;
+    for (let index = 0; index < cached.length; index++) {
+      __tbFontSyncCss(cached[index]);
+    }
+    return cached;
   }
   const output = [];
   const sheets = document.styleSheets;
@@ -640,6 +654,8 @@ function __tbFontCssFaces() {
     let face = __tbCssFontFaces.get(rule);
     if (face === undefined) {
       face = __tbFontFromRule(rule);
+    } else {
+      __tbFontSyncCss(face);
     }
     faces.push(face);
   }
@@ -678,6 +694,7 @@ function __tbFontFromRule(rule) {
   if (address !== null) {
     const id = host.__tbFontFaceRuleId(address.sheetId, address.path);
     if (id >= 1) {
+      state.ruleId = id;
       __tbCssFontFacesById.set(id, typeof WeakRef === 'function'
         ? new WeakRef(face)
         : { deref: () => face });
@@ -714,6 +731,13 @@ host.__tbFontFaceSettled = function (id, loaded) {
   __tbFontSetTrack(__tbFontFaceSet);
 };
 
+// https://drafts.csswg.org/css-font-loading/#fontfaceset-pending-on-the-environment
+host.__tbFontFaceRecheck = function () {
+  const state = __tbFontSetState(__tbFontFaceSet);
+  if (state.phase === 'idle') return;
+  __tbFontSetTrack(__tbFontFaceSet);
+};
+
 function __tbFontSetState(set) {
   const state = __tbBrand(set, __tbFontSetSlots);
   return state;
@@ -728,42 +752,86 @@ function __tbFontSetAll(set) {
   return all;
 }
 
+// https://drafts.csswg.org/css-font-loading/#fontfaceset-pending-on-the-environment
+function __tbFontPending() {
+  return typeof host.__tbFontFacePending === 'function'
+    ? host.__tbFontFacePending()
+    : false;
+}
+
+// https://drafts.csswg.org/css-font-loading/#fontfaceset-pending-on-the-environment
+function __tbFontLayout() {
+  if (typeof host.__tbFontFaceLayout === 'function') {
+    host.__tbFontFaceLayout();
+  }
+}
+
+function __tbFontSetNewReady(state) {
+  state.ready = new Promise(resolve => { state.resolveReady = resolve; });
+  state.readyPending = true;
+}
+
+function __tbFontSetFinish(set, state) {
+  const failed = __tbArray.filter(
+    state.loadingFaces, face => __tbFontFaceState(face).status === 'error');
+  const done = __tbArray.filter(
+    state.loadingFaces, face => __tbFontFaceState(face).status === 'loaded');
+  if (failed.length !== 0) {
+    __tbFontFire(set, 'loadingerror', failed);
+  } else if (done.length !== 0) {
+    __tbFontFire(set, 'loadingdone', done);
+  }
+  state.loadingFaces = [];
+  if (state.readyPending) {
+    const resolve = state.resolveReady;
+    state.readyPending = false;
+    state.resolveReady = null;
+    resolve(set);
+  }
+}
+
 // https://drafts.csswg.org/css-font-loading/#font-face-set-ready
 // https://drafts.csswg.org/css-font-loading/#dom-fontfaceset-onloading
+// https://drafts.csswg.org/css-font-loading/#fontfaceset-pending-on-the-environment
 function __tbFontSetTrack(set) {
   const state = __tbFontSetState(set);
   const all = __tbFontSetAll(set);
-  let loading = false;
-  for (let index = 0; index < all.length; index++) {
-    if (__tbFontFaceState(all[index]).status === 'loading') { loading = true; break; }
-  }
-  if (!loading) {
-    if (state.phase === 'idle') return;
-    state.phase = 'idle';
-    const failed = __tbArray.filter(
-      state.loadingFaces, face => __tbFontFaceState(face).status === 'error');
-    const done = __tbArray.filter(
-      state.loadingFaces, face => __tbFontFaceState(face).status === 'loaded');
-    if (failed.length !== 0) {
-      __tbFontFire(set, 'loadingerror', failed);
-    } else if (done.length !== 0) {
-      __tbFontFire(set, 'loadingdone', done);
-    }
-    state.loadingFaces = [];
-    state.resolveReady(set);
-    state.resolveReady = null;
-    return;
-  }
-  if (state.phase === 'loading') return;
-  state.phase = 'loading';
-  state.loadingFaces = [];
+  const loading = [];
   for (let index = 0; index < all.length; index++) {
     if (__tbFontFaceState(all[index]).status === 'loading') {
-      state.loadingFaces.push(all[index]);
+      loading.push(all[index]);
     }
   }
-  state.ready = new Promise(resolve => { state.resolveReady = resolve; });
-  __tbFontFire(set, 'loading', state.loadingFaces.slice());
+  if (loading.length !== 0) {
+    const entering = state.phase !== 'loading';
+    const fireLoading = entering
+      && !(state.phase === 'stuck' && state.loadingFaces.length !== 0);
+    state.phase = 'loading';
+    for (let index = 0; index < loading.length; index++) {
+      if (__tbArray.indexOf(state.loadingFaces, loading[index]) === -1) {
+        state.loadingFaces.push(loading[index]);
+      }
+    }
+    if (!state.readyPending) __tbFontSetNewReady(state);
+    if (fireLoading) {
+      __tbFontFire(set, 'loading', state.loadingFaces.slice());
+    }
+    return;
+  }
+  if (state.phase === 'idle') {
+    if (__tbFontPending()) {
+      state.phase = 'stuck';
+      state.loadingFaces = [];
+      if (!state.readyPending) __tbFontSetNewReady(state);
+    }
+    return;
+  }
+  if (__tbFontPending()) {
+    state.phase = 'stuck';
+    return;
+  }
+  state.phase = 'idle';
+  __tbFontSetFinish(set, state);
 }
 
 function __tbFontSplitCommas(text) {
@@ -879,6 +947,7 @@ class FontFaceSet extends __tbFontEventTarget {
       faces: [],
       phase: 'idle',
       ready: Promise.resolve(this),
+      readyPending: false,
       resolveReady: null,
       loadingFaces: [],
     });
@@ -889,6 +958,7 @@ class FontFaceSet extends __tbFontEventTarget {
   }
 
   get status() {
+    __tbFontLayout();
     const all = __tbFontSetAll(this);
     for (let index = 0; index < all.length; index++) {
       if (all[index].status === 'loading') return 'loading';
@@ -898,6 +968,7 @@ class FontFaceSet extends __tbFontEventTarget {
 
   get ready() {
     const state = __tbFontSetState(this);
+    __tbFontLayout();
     __tbFontSetTrack(this);
     return state.ready;
   }

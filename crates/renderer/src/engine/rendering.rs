@@ -252,8 +252,8 @@ mod tests {
             mount(
                 &mut engine,
                 &format!(
-                    "<!doctype html>{link}\
-                     <script>window.frames = 0; requestAnimationFrame(() => {{ frames += 1; }})</script>"
+                    "<!doctype html>\
+                     <script>window.frames = 0; requestAnimationFrame(() => {{ frames += 1; }})</script>{link}"
                 ),
             );
             let _ = engine.drain_ready();

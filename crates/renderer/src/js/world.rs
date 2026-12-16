@@ -1472,6 +1472,12 @@ pub(crate) struct ScriptFetchOptions {
 }
 
 #[derive(Default)]
+pub(crate) struct PendingStylesheet {
+    pub(crate) count: usize,
+    pub(crate) blocks: bool,
+}
+
+#[derive(Default)]
 pub(crate) struct DocumentState {
     pub(crate) applied_csp_metas: HashSet<NodeId>,
     // https://w3c.github.io/webappsec-csp/#is-base-allowed-for-document
@@ -1482,6 +1488,12 @@ pub(crate) struct DocumentState {
     frame_navigations: Vec<FrameNavigation>,
     // https://html.spec.whatwg.org/multipage/scripting.html#parser-inserted
     pub(crate) parser_inserted: HashSet<NodeId>,
+    // https://html.spec.whatwg.org/multipage/semantics.html#has-a-style-sheet-that-is-blocking-scripts
+    pub(crate) pending_stylesheets: HashMap<(String, Option<NodeId>), PendingStylesheet>,
+    // https://html.spec.whatwg.org/multipage/semantics.html#has-a-style-sheet-that-is-blocking-scripts
+    pub(crate) parser_stylesheet_urls: HashSet<String>,
+    // https://html.spec.whatwg.org/multipage/semantics.html#has-a-style-sheet-that-is-blocking-scripts
+    pub(crate) settled_stylesheets: HashSet<(String, NodeId)>,
     // https://html.spec.whatwg.org/multipage/scripting.html#script-force-async
     pub(crate) script_force_async_cleared: HashSet<NodeId>,
     // https://encoding.spec.whatwg.org/#dom-textdecoder-decode
@@ -1610,6 +1622,9 @@ impl DocumentState {
         self.base_results.clear();
         self.frame_navigations.clear();
         self.parser_inserted.clear();
+        self.pending_stylesheets.clear();
+        self.parser_stylesheet_urls.clear();
+        self.settled_stylesheets.clear();
         self.script_force_async_cleared.clear();
         self.decoders.clear();
         self.current_script = None;

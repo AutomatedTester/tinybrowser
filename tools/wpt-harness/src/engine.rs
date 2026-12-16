@@ -5,8 +5,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use browser::{
-    Browser, BrowserConfig, BrowserError, BrowserOptions, EmbeddedCarrier, Profile,
+    Browser, BrowserConfig, BrowserError, BrowserHandle, BrowserOptions, EmbeddedCarrier, Profile,
     ProfilePersistence, RendererCallPolicy, TabError, TabEvent, TabHandle, TransportFactory,
+    UserContextId,
 };
 use renderer::{FrameId, RemoteValue};
 use serde_json::Value;
@@ -283,6 +284,8 @@ impl Engine {
                 .map_err(|error| Failure::Infra(format!("browser tab: {error}")))?;
             let run = Run {
                 target,
+                browser: handle.clone(),
+                context: context.clone(),
                 clock: manual.clone(),
                 deadline,
             };
@@ -316,6 +319,8 @@ impl Engine {
 
 struct Run {
     target: Url,
+    browser: BrowserHandle,
+    context: UserContextId,
     clock: Option<Arc<ManualClock>>,
     deadline: Instant,
 }
@@ -343,6 +348,8 @@ impl Run {
     fn with_target(&self, target: Url) -> Self {
         Self {
             target,
+            browser: self.browser.clone(),
+            context: self.context.clone(),
             clock: self.clock.clone(),
             deadline: self.deadline,
         }
@@ -415,8 +422,51 @@ fn next_deadline_nanos(schedule: renderer::ScheduleState) -> Option<u64> {
     }
 }
 
+fn min_deadline(left: Option<u64>, right: Option<u64>) -> Option<u64> {
+    match (left, right) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+// https://html.spec.whatwg.org/multipage/document-sequences.html#browsing-context-group — a noopener popup runs in its own renderer, so paused-clock advancement must observe every live tab in this test's user context before jumping time forward.
+async fn context_schedule(tab: &TabHandle, run: &Run) -> Result<renderer::ScheduleState, Failure> {
+    let mut schedule = run.within(tab.schedule_state()).await?;
+    let Ok(ids) = run.browser.tabs(&run.context) else {
+        return Ok(schedule);
+    };
+    for id in ids {
+        if id == tab.id() {
+            continue;
+        }
+        let Ok(other) = run.browser.tab(id) else {
+            continue;
+        };
+        if other.has_pending_navigation() {
+            schedule.pending_dials = true;
+            continue;
+        }
+        match tokio::time::timeout(IDLE_POLL, other.schedule_state()).await {
+            Ok(Ok(other_schedule)) => {
+                schedule.pending_dials |= other_schedule.pending_dials;
+                schedule.pending_images |= other_schedule.pending_images;
+                schedule.active_workers |= other_schedule.active_workers;
+                schedule.next_task_nanos =
+                    min_deadline(schedule.next_task_nanos, other_schedule.next_task_nanos);
+                schedule.next_frame_nanos =
+                    min_deadline(schedule.next_frame_nanos, other_schedule.next_frame_nanos);
+            }
+            Ok(Err(_)) => {}
+            Err(_) => {
+                schedule.pending_dials = true;
+            }
+        }
+    }
+    Ok(schedule)
+}
+
 async fn idle(tab: &TabHandle, run: &Run) -> Result<(), Failure> {
-    let schedule = run.within(tab.schedule_state()).await?;
+    let schedule = context_schedule(tab, run).await?;
     if schedule.pending_dials || schedule.active_workers {
         run.room()?;
         tokio::time::sleep(IDLE_POLL).await;
@@ -500,7 +550,7 @@ async fn run_crashtest(tab: &TabHandle, run: &Run) -> Result<Completed, Failure>
     let mut rendered = false;
     let mut settled = false;
     loop {
-        let schedule = run.within(tab.schedule_state()).await?;
+        let schedule = context_schedule(tab, run).await?;
         if schedule.pending_dials || schedule.active_workers {
             run.room()?;
             tokio::time::sleep(IDLE_POLL).await;
@@ -649,7 +699,7 @@ async fn settle(tab: &TabHandle, run: &Run, fire_test_rendered: bool) -> Result<
     // https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#run-the-animation-frame-callbacks
     let mut frames_left = SCREENSHOT_FRAMES;
     loop {
-        let schedule = run.within(tab.schedule_state()).await?;
+        let schedule = context_schedule(tab, run).await?;
         if schedule.pending_dials || schedule.active_workers {
             run.room()?;
             tokio::time::sleep(IDLE_POLL).await;

@@ -206,11 +206,8 @@ impl CreatedWorker {
         options: CreatedWorkerOptions,
     ) -> Self {
         let doc = world.doc();
-        let worker_origin = if url.scheme() == "data" {
-            url::Origin::new_opaque()
-        } else {
-            doc.origin.clone()
-        };
+        // https://html.spec.whatwg.org/multipage/workers.html#worker-processing-model — a worker's origin is its creator's origin, including for data: script URLs.
+        let worker_origin = doc.origin.clone();
         let local_script = (url.scheme() == "blob")
             .then(|| world.object_url_text(url.as_str()))
             .flatten();
@@ -916,7 +913,7 @@ pub(crate) struct InlineWorker {
     js_runtime: SharedJsRuntime,
     phase: InlinePhase,
     startup: Option<BusyGuard>,
-    deferred: Vec<WorkerCommand>,
+    deferred: VecDeque<WorkerCommand>,
     dial: Option<DialCancellation>,
     pending_script: Option<PendingFetchGuard>,
     deadline: Option<Instant>,
@@ -944,7 +941,7 @@ impl InlineWorker {
             js_runtime,
             phase: InlinePhase::Loading,
             startup: Some(start.startup_guard),
-            deferred: Vec::new(),
+            deferred: VecDeque::new(),
             dial: None,
             pending_script: None,
             deadline: None,
@@ -978,9 +975,15 @@ impl InlineWorker {
     pub(crate) fn has_ready_work(&self, now: Instant) -> bool {
         match &self.phase {
             InlinePhase::Finished => false,
-            InlinePhase::Loading => self.state.active.load(Ordering::Acquire) > 0,
+            InlinePhase::Loading => {
+                (self.dial.is_none() && self.deadline.is_none())
+                    || self.state.active.load(Ordering::Acquire) > 0
+            }
             InlinePhase::Running(worker) => {
-                self.state.active.load(Ordering::Acquire) > 0
+                worker.script.is_some()
+                    || !self.deferred.is_empty()
+                    || !worker.tasks.is_empty()
+                    || self.state.active.load(Ordering::Acquire) > 0
                     || worker.timers.next_deadline().is_some_and(|due| due <= now)
             }
         }
@@ -1030,7 +1033,7 @@ impl InlineWorker {
                             self.begin_running(loaded);
                             return true;
                         }
-                        command => self.deferred.push(command),
+                        command => self.deferred.push_back(command),
                     }
                 }
                 Err(TryRecvError::Empty) => break,
@@ -1120,7 +1123,7 @@ impl InlineWorker {
             };
             let mut ran = false;
             let mut finished = false;
-            let command = if let Some(command) = self.deferred.pop() {
+            let command = if let Some(command) = self.deferred.pop_front() {
                 Some(command)
             } else {
                 match self.commands.try_recv() {
@@ -1543,11 +1546,7 @@ fn initialize_worker_world(
     let mut doc = world.doc_mut();
     // https://html.spec.whatwg.org/multipage/workers.html#dom-worker
     doc.origin = created.worker_origin.clone();
-    doc.top_level = Some(if created.url.scheme() == "data" {
-        created.worker_origin.clone()
-    } else {
-        created.top_level.clone()
-    });
+    doc.top_level = Some(created.top_level.clone());
     doc.policy = created.policy.clone();
     // https://html.spec.whatwg.org/multipage/workers.html#worker-processing-model
     doc.state.bypass_csp = created.csp == CspEnforcement::Bypassed;
@@ -1882,8 +1881,14 @@ impl Worker {
             let _turn = self.js.enter_turn();
             match script {
                 // https://html.spec.whatwg.org/multipage/workers.html#worker-processing-model
+                // https://w3c.github.io/ServiceWorker/#run-service-worker-algorithm — step 18: an uncaught exception during top-level service worker script evaluation fails registration instead of leaving a broken worker installed.
                 WorkerScript::Classic(source) => {
                     match self.js.eval_worker_script(&source, self.url.as_str()) {
+                        Err(WorkerScriptError::Runtime) if self.service_worker_id.is_some() => {
+                            self.adopt_js_work();
+                            self.closed = true;
+                            return false;
+                        }
                         Ok(()) | Err(WorkerScriptError::Runtime) => {}
                         Err(WorkerScriptError::Parse) => {
                             self.report_load_failure();
@@ -1898,7 +1903,13 @@ impl Worker {
                     }
                 }
                 // https://html.spec.whatwg.org/multipage/workers.html#worker-processing-model
+                // https://w3c.github.io/ServiceWorker/#run-service-worker-algorithm — step 18
                 WorkerScript::Module => match self.js.eval_worker_module(self.url.as_str()) {
+                    Err(WorkerScriptError::Runtime) if self.service_worker_id.is_some() => {
+                        self.adopt_js_work();
+                        self.closed = true;
+                        return false;
+                    }
                     Ok(()) | Err(WorkerScriptError::Runtime) => {}
                     Err(WorkerScriptError::Parse) => {
                         // https://w3c.github.io/webappsec-csp/#report-violation
@@ -2267,11 +2278,19 @@ impl Worker {
             self.fail_fetch(js_id);
             return;
         }
-        let Ok(url) = Url::parse(&fetch.url) else {
+        let Ok(mut url) = Url::parse(&fetch.url) else {
             self.fail_fetch(js_id);
             return;
         };
-        let (origin, referrer_url, referrer_policy, cookie_policy, partition_key, gate) = {
+        let (
+            origin,
+            referrer_url,
+            referrer_policy,
+            cookie_policy,
+            partition_key,
+            gate,
+            upgrades_insecure,
+        ) = {
             let world = self.world.borrow();
             let partition_key = world.partition_key();
             let doc = world.doc();
@@ -2286,8 +2305,14 @@ impl Worker {
                     &doc.origin,
                     crate::csp::Destination::Connect,
                 ),
+                doc.policy.csp.upgrades_insecure_requests(),
             )
         };
+        // https://www.w3.org/TR/upgrade-insecure-requests/#upgrade-request
+        if upgrades_insecure && url.scheme() == "http" && url.set_scheme("https").is_err() {
+            self.fail_fetch(js_id);
+            return;
+        }
         let mut dial = DialRequest::new(RequestPolicy::Fetch(fetch.options.cors), &url, &origin);
         // https://fetch.spec.whatwg.org/#concept-request-traversable-for-user-prompts
         dial.user_prompts = false;

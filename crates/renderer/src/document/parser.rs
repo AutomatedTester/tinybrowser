@@ -439,6 +439,12 @@ fn prepare(world: &Rc<RefCell<World>>, document: u32, node: blitz_traits::node_i
     };
     match script {
         Script::Classic(ScriptElementSource::Inline { .. }) => {
+            // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element
+            let nesting_level = world.borrow().doc().state.script_nesting_level;
+            if nesting_level <= 1 && super::script_blocking_stylesheet_pending(world) {
+                world.borrow().doc_mut().state.pending_parser_script = Some((document, node.node));
+                return false;
+            }
             let Some(realm_context) = world.borrow().realm_context.clone() else {
                 world.borrow().doc_mut().state.pending_parser_script = Some((document, node.node));
                 return false;

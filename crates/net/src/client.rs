@@ -789,14 +789,14 @@ impl Agent {
                     .get_all("referrer-policy")
                     .filter_map(|value| std::str::from_utf8(value).ok()),
             );
-            let next = match classify_response(&self.preflight_cache, response, &url, &dial, &hop)?
-            {
-                HopOutcome::Final(mut response) => {
-                    response.cookies_stored = stored_any;
-                    return Ok(*response);
-                }
-                HopOutcome::Redirect { next } => next,
-            };
+            let mut next =
+                match classify_response(&self.preflight_cache, response, &url, &dial, &hop)? {
+                    HopOutcome::Final(mut response) => {
+                        response.cookies_stored = stored_any;
+                        return Ok(*response);
+                    }
+                    HopOutcome::Redirect { next } => next,
+                };
             if let Some(policy) = redirect_policy {
                 referrer_policy = policy;
                 hop.referrer_policy = policy;
@@ -809,6 +809,12 @@ impl Agent {
                     RedirectDecision::Follow => {}
                     RedirectDecision::Block { url } => {
                         return Err(NetError::RedirectBlocked { url });
+                    }
+                    RedirectDecision::Upgrade { mut url } => {
+                        if url.set_scheme("https").is_err() {
+                            return Err(NetError::RedirectBlocked { url });
+                        }
+                        next = url;
                     }
                 }
             }
@@ -956,6 +962,8 @@ impl Agent {
 pub enum RedirectDecision {
     Follow,
     Block { url: Url },
+    // https://www.w3.org/TR/upgrade-insecure-requests/#upgrade-request — an insecure redirect hop is rewritten to https and followed.
+    Upgrade { url: Url },
 }
 
 pub type RedirectGate = Arc<dyn Fn(&Url, u32, u16) -> RedirectDecision + Send + Sync>;

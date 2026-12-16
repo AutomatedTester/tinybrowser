@@ -807,6 +807,8 @@ impl CrossOriginEmbedderPolicy {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct PolicyContainer {
     pub csp: crate::csp::List,
+    // https://w3c.github.io/webappsec-cspee/#csp-attribute
+    pub required_csp: Option<String>,
     // https://w3c.github.io/webappsec-csp/#sandbox
     pub sandbox: SandboxFlags,
     pub referrer_policy: Option<net::ReferrerPolicy>,
@@ -950,6 +952,7 @@ impl ResponseSource {
     pub fn policy(&self) -> &PolicyContainer {
         static EMPTY: PolicyContainer = PolicyContainer {
             csp: crate::csp::List::empty(),
+            required_csp: None,
             sandbox: SandboxFlags::empty(),
             referrer_policy: None,
             secure_context: false,
@@ -1059,6 +1062,7 @@ impl ResponseHead {
                         // https://w3c.github.io/webappsec-csp/#sandbox
                         sandbox: csp.sandbox_flags(),
                         csp,
+                        required_csp: None,
                         // https://w3c.github.io/webappsec-referrer-policy/#parse-referrer-policy-from-header
                         referrer_policy: net::ReferrerPolicy::from_header(
                             headers
@@ -1908,7 +1912,12 @@ pub trait BrowsingContextHost: Send + Sync + 'static {
     ) -> Option<WindowId>;
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
-    fn navigate_top_level(&self, url: &Url, source: &NavigationSource) -> bool;
+    fn navigate_top_level(
+        &self,
+        url: &Url,
+        source: &NavigationSource,
+        payload: &NavigationPayload,
+    ) -> bool;
 
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-name
     fn set_window_name(&self, change: NameChange);
@@ -1983,7 +1992,12 @@ impl BrowsingContextHost for NoBrowsingContextHost {
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
-    fn navigate_top_level(&self, _url: &Url, _source: &NavigationSource) -> bool {
+    fn navigate_top_level(
+        &self,
+        _url: &Url,
+        _source: &NavigationSource,
+        _payload: &NavigationPayload,
+    ) -> bool {
         false
     }
 
@@ -2102,13 +2116,14 @@ pub trait ServiceWorkerHost: Send + Sync + 'static {
         data: &str,
         client_url: &str,
         ports: &[String],
+        worker_id: Option<u64>,
     ) -> bool;
 
     // https://w3c.github.io/ServiceWorker/#service-worker-global-scope-skipwaiting
     fn skip_service_worker_waiting(&self, worker: u64);
 
     // https://w3c.github.io/ServiceWorker/#client-postmessage
-    fn post_client_message(&self, worker: u64, client: &ClientId, data: &str);
+    fn post_client_message(&self, worker: u64, client: &ClientId, data: &str, ports: &[String]);
 
     // https://w3c.github.io/ServiceWorker/#update-algorithm — step 8
     fn service_worker_script_loaded(&self, worker: u64, loaded: bool);
@@ -2171,7 +2186,20 @@ pub trait ServiceWorkerHost: Send + Sync + 'static {
     }
 
     // https://html.spec.whatwg.org/multipage/web-messaging.html#messageport
+    fn service_worker_worker_port_register(
+        &self,
+        _worker: u64,
+        _client: &ClientId,
+        _endpoint: Option<u64>,
+    ) -> Option<String> {
+        None
+    }
+
+    // https://html.spec.whatwg.org/multipage/web-messaging.html#messageport
     fn service_worker_port_post(&self, _token: &str, _data: &str) {}
+
+    // https://html.spec.whatwg.org/multipage/interaction.html#dom-window-focus
+    fn service_worker_focus_frame(&self, _frame: FrameId) {}
 }
 
 // https://html.spec.whatwg.org/multipage/web-messaging.html#window-post-message-steps

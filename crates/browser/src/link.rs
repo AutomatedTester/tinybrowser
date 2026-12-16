@@ -815,6 +815,7 @@ impl DialTask {
                         user_activated: true
                     }
                 ),
+                download: false,
             };
             rt::spawn(async move {
                 let _result = handle
@@ -1739,6 +1740,7 @@ fn window_initiator(
         referrer_policy,
         secure_context,
         user_activated,
+        download: false,
     })
 }
 
@@ -2127,8 +2129,12 @@ async fn route_window_call(
             .navigate(name, url, payload, opener, source)
             .await?;
         }
-        BrowsingContextCall::NavigateTopLevel { url, source } => {
-            route_navigate_top_level(context, assignment, id, url, source).await?;
+        BrowsingContextCall::NavigateTopLevel {
+            url,
+            source,
+            payload,
+        } => {
+            route_navigate_top_level(context, assignment, id, url, source, payload).await?;
         }
         BrowsingContextCall::FrameCreated {
             frame,
@@ -2194,6 +2200,7 @@ async fn route_navigate_top_level(
     id: RequestId,
     url: Url,
     source: renderer::NavigationSource,
+    payload: renderer::NavigationPayload,
 ) -> Result<(), RendererViolation> {
     let Some(tab) = assignment.tab() else {
         return Err(RendererViolation);
@@ -2206,10 +2213,10 @@ async fn route_navigate_top_level(
             renderer::OpenerPolicy::Keep,
         )?;
         if let Ok(handle) = context.browser.tab(tab) {
+            let guard = handle.begin_pending_navigation();
             rt::spawn(async move {
-                let _result = handle
-                    .goto_from(url.as_str(), initiator, renderer::NavigationPayload::get())
-                    .await;
+                let _guard = guard;
+                let _result = handle.goto_from(url.as_str(), initiator, payload).await;
             });
         }
     }
@@ -3609,7 +3616,11 @@ impl ServiceContext {
                 }
                 Some(ServiceReply::Unit)
             }
-            BrowsingContextCall::NavigateTopLevel { url, source } => {
+            BrowsingContextCall::NavigateTopLevel {
+                url,
+                source,
+                payload,
+            } => {
                 if let Some(url) = navigable_popup_url(url) {
                     let initiator = window_initiator(
                         &self.tabs,
@@ -3619,14 +3630,10 @@ impl ServiceContext {
                     )
                     .ok()?;
                     if let Ok(handle) = self.browser.tab(caller) {
+                        let guard = handle.begin_pending_navigation();
                         rt::spawn(async move {
-                            let _result = handle
-                                .goto_from(
-                                    url.as_str(),
-                                    initiator,
-                                    renderer::NavigationPayload::get(),
-                                )
-                                .await;
+                            let _guard = guard;
+                            let _result = handle.goto_from(url.as_str(), initiator, payload).await;
                         });
                     }
                 }
@@ -3648,7 +3655,9 @@ impl ServiceContext {
                         let initiator =
                             window_initiator(&self.tabs, assignment, source, opener).ok()?;
                         if let Ok(handle) = self.browser.tab(target) {
+                            let guard = handle.begin_pending_navigation();
                             rt::spawn(async move {
+                                let _guard = guard;
                                 let _result =
                                     handle.goto_from(url.as_str(), initiator, payload).await;
                             });
@@ -4185,9 +4194,35 @@ fn route_service_worker_call(
             data,
             client_url,
             ports,
+            worker_id,
         } => {
             let door = ServiceWorkerDoor::open(context, assignment, &broker, frame, &client_url)?;
-            door.post_message(&scope, data, ports)
+            door.post_message(&scope, data, ports, worker_id)
+        }
+        ServiceWorkerCall::PortRegister {
+            frame,
+            client_url,
+            endpoint,
+        } => {
+            let door = ServiceWorkerDoor::open(context, assignment, &broker, frame, &client_url)?;
+            Ok(ServiceWorkerReply::PortRegistered(Some(
+                door.register_port(endpoint),
+            )))
+        }
+        ServiceWorkerCall::WorkerPortRegister {
+            worker,
+            client,
+            endpoint,
+        } => Ok(ServiceWorkerReply::PortRegistered(
+            broker.register_worker_port(worker, &client, endpoint, context.renderer),
+        )),
+        ServiceWorkerCall::PortPost { token, data } => {
+            broker.post_port(&token, data, context.renderer);
+            Ok(ServiceWorkerReply::Unit)
+        }
+        ServiceWorkerCall::FocusFrame { frame } => {
+            broker.focus_frame(context.renderer, assignment.id(), frame);
+            Ok(ServiceWorkerReply::Unit)
         }
         other => route_service_worker_worker_call(context, assignment, &broker, other),
     }
@@ -4200,20 +4235,6 @@ fn route_service_worker_worker_call(
     call: ServiceWorkerCall,
 ) -> Result<ServiceWorkerReply, RendererViolation> {
     match call {
-        ServiceWorkerCall::PortRegister {
-            frame,
-            client_url,
-            endpoint,
-        } => {
-            let door = ServiceWorkerDoor::open(context, assignment, broker, frame, &client_url)?;
-            Ok(ServiceWorkerReply::PortRegistered(Some(
-                door.register_port(endpoint),
-            )))
-        }
-        ServiceWorkerCall::PortPost { token, data } => {
-            broker.post_port(&token, data, context.renderer);
-            Ok(ServiceWorkerReply::Unit)
-        }
         // https://w3c.github.io/ServiceWorker/#service-workerglobalscope-interface
         ServiceWorkerCall::ClientCreated {
             frame,
@@ -4267,8 +4288,9 @@ fn route_service_worker_worker_call(
             worker,
             client,
             data,
+            ports,
         } => {
-            broker.client_message(worker, &client, data, context.renderer);
+            broker.client_message(worker, &client, data, ports, context.renderer);
             Ok(ServiceWorkerReply::Unit)
         }
         ServiceWorkerCall::ScriptLoaded { worker, loaded } => {
@@ -4297,7 +4319,11 @@ fn route_service_worker_worker_call(
         | ServiceWorkerCall::GetRegistrations { .. }
         | ServiceWorkerCall::Update { .. }
         | ServiceWorkerCall::Unregister { .. }
-        | ServiceWorkerCall::PostMessage { .. } => Err(RendererViolation),
+        | ServiceWorkerCall::PostMessage { .. }
+        | ServiceWorkerCall::PortRegister { .. }
+        | ServiceWorkerCall::WorkerPortRegister { .. }
+        | ServiceWorkerCall::PortPost { .. }
+        | ServiceWorkerCall::FocusFrame { .. } => Err(RendererViolation),
     }
 }
 
@@ -4495,6 +4521,7 @@ impl ServiceWorkerDoor {
         scope: &str,
         data: String,
         ports: Vec<String>,
+        worker_id: Option<u64>,
     ) -> Result<ServiceWorkerReply, RendererViolation> {
         let Some(storage_key) = self.storage else {
             return Ok(ServiceWorkerReply::Error(
@@ -4509,6 +4536,7 @@ impl ServiceWorkerDoor {
                 &self.client_url,
                 data,
                 ports,
+                worker_id,
                 self.client,
             ) {
                 ServiceWorkerReply::Posted

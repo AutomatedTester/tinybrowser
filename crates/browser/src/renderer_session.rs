@@ -442,10 +442,11 @@ impl BrowsingContextHost for HostServices {
     );
 
     host_bool!(
-        fn navigate_top_level(&self, url: &Url, source: &renderer::NavigationSource) -> bool,
+        fn navigate_top_level(&self, url: &Url, source: &renderer::NavigationSource, payload: &renderer::NavigationPayload) -> bool,
         browsing!(BrowsingContextCall::NavigateTopLevel {
             url: url.clone(),
             source: source.clone(),
+            payload: payload.clone(),
         }),
         Some(ServiceReply::Unit)
     );
@@ -714,6 +715,7 @@ impl ServiceWorkerHost for HostServices {
         data: &str,
         client_url: &str,
         ports: &[String],
+        worker_id: Option<u64>,
     ) -> bool {
         matches!(
             self.call(ServiceCall::ServiceWorker(ServiceWorkerCall::PostMessage {
@@ -722,6 +724,7 @@ impl ServiceWorkerHost for HostServices {
                 data: data.to_owned(),
                 client_url: client_url.to_owned(),
                 ports: ports.to_vec(),
+                worker_id,
             })),
             Some(ServiceReply::ServiceWorker(ServiceWorkerReply::Posted))
         )
@@ -747,10 +750,36 @@ impl ServiceWorkerHost for HostServices {
     }
 
     // https://html.spec.whatwg.org/multipage/web-messaging.html#messageport
+    fn service_worker_worker_port_register(
+        &self,
+        worker: u64,
+        client: &service_workers::ClientId,
+        endpoint: Option<u64>,
+    ) -> Option<String> {
+        match self.call(ServiceCall::ServiceWorker(
+            ServiceWorkerCall::WorkerPortRegister {
+                worker,
+                client: client.clone(),
+                endpoint,
+            },
+        )) {
+            Some(ServiceReply::ServiceWorker(ServiceWorkerReply::PortRegistered(token))) => token,
+            _ => None,
+        }
+    }
+
+    // https://html.spec.whatwg.org/multipage/web-messaging.html#messageport
     fn service_worker_port_post(&self, token: &str, data: &str) {
         let _reply = self.call(ServiceCall::ServiceWorker(ServiceWorkerCall::PortPost {
             token: token.to_owned(),
             data: data.to_owned(),
+        }));
+    }
+
+    // https://html.spec.whatwg.org/multipage/interaction.html#dom-window-focus
+    fn service_worker_focus_frame(&self, frame: FrameId) {
+        let _reply = self.call(ServiceCall::ServiceWorker(ServiceWorkerCall::FocusFrame {
+            frame,
         }));
     }
 
@@ -760,12 +789,19 @@ impl ServiceWorkerHost for HostServices {
         }));
     }
 
-    fn post_client_message(&self, worker: u64, client: &service_workers::ClientId, data: &str) {
+    fn post_client_message(
+        &self,
+        worker: u64,
+        client: &service_workers::ClientId,
+        data: &str,
+        ports: &[String],
+    ) {
         let _reply = self.call(ServiceCall::ServiceWorker(
             ServiceWorkerCall::ClientMessage {
                 worker,
                 client: client.clone(),
                 data: data.to_owned(),
+                ports: ports.to_vec(),
             },
         ));
     }

@@ -593,6 +593,15 @@ pub(crate) fn font_face_settled(ctx: &Ctx<'_>, id: u64, loaded: bool) -> Result<
     }
 }
 
+// https://drafts.csswg.org/css-font-loading/#fontfaceset-pending-on-the-environment
+pub(crate) fn font_face_recheck(ctx: &Ctx<'_>) -> Result<()> {
+    let hook: Option<Function> = crate::js::bridge::object(ctx)?.get("__tbFontFaceRecheck")?;
+    let Some(hook) = hook else {
+        return Ok(());
+    };
+    hook.call(())
+}
+
 // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#set-the-selection-range
 pub(crate) fn fire_selection_changed(ctx: &Ctx<'_>, id: NodeId) -> Result<()> {
     events::fire_trusted(ctx, EventTargetKey::Node(id), "select", true, false)
