@@ -552,6 +552,7 @@ jobs:
           PUSH_MAIN: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
           TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
+          set +e
           set -uo pipefail
           gate_failed=false
           fail() {
@@ -651,6 +652,7 @@ jobs:
               fi
               gate_output="$(python3 tools/wpt/cli.py check-gate --data results --suite "$suite" --fail-on-regression --fail-on-flake --fail-on-infra 2>&1)"
               gate_status=$?
+              printf '%s\n' "$gate_output"
               {
                 printf '## Suite %s\n\n```\n%s\n```\n' "$suite" "$gate_output"
               } >> "$GITHUB_STEP_SUMMARY"
