@@ -910,8 +910,7 @@ pub fn build_record(
     }
 }
 
-#[must_use]
-pub fn expected_statuses(history: &[HistoryRun]) -> BTreeMap<(String, String), BTreeSet<String>> {
+fn expected_timelines(history: &[HistoryRun]) -> BTreeMap<(String, String), Vec<String>> {
     let mut keys_by_test: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for run in history {
         for failure in &run.failures {
@@ -921,7 +920,7 @@ pub fn expected_statuses(history: &[HistoryRun]) -> BTreeMap<(String, String), B
                 .insert(failure.subtest.as_str());
         }
     }
-    let mut expected: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+    let mut timelines: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
     for run in history {
         let failing: BTreeMap<(&str, &str), &str> = run
             .failures
@@ -935,24 +934,36 @@ pub fn expected_statuses(history: &[HistoryRun]) -> BTreeMap<(String, String), B
             .collect();
         let measured: BTreeSet<&str> = run.measured.iter().map(String::as_str).collect();
         for test in measured {
-            let keys = keys_by_test.get(test).cloned().unwrap_or_default();
-            for subtest in keys {
-                let entry = (test.to_owned(), subtest.to_owned());
-                let status = failing
-                    .get(&(test, subtest))
-                    .map_or_else(|| String::from("PASS"), |status| (*status).to_owned());
-                let statuses = expected.entry(entry).or_default();
-                if status == "FLAKY" {
-                    statuses.extend([String::from("PASS"), String::from("FAIL")]);
-                } else {
-                    statuses.insert(status);
+            let file_status = failing.get(&(test, "")).copied();
+            let file_unmeasured = file_status
+                .is_some_and(|status| is_unmeasured_status(status) || is_flaky_status(status));
+            if !file_unmeasured {
+                let keys = keys_by_test.get(test).cloned().unwrap_or_default();
+                for subtest in keys {
+                    if subtest.is_empty() {
+                        continue;
+                    }
+                    let entry = (test.to_owned(), subtest.to_owned());
+                    let status = failing
+                        .get(&(test, subtest))
+                        .map_or_else(|| String::from("PASS"), |status| (*status).to_owned());
+                    timelines.entry(entry).or_default().push(status);
                 }
             }
             let entry = (test.to_owned(), String::new());
-            let status = failing
-                .get(&(test, ""))
-                .map_or_else(|| String::from("PASS"), |status| (*status).to_owned());
-            let statuses = expected.entry(entry).or_default();
+            let status = file_status.map_or_else(|| String::from("PASS"), str::to_owned);
+            timelines.entry(entry).or_default().push(status);
+        }
+    }
+    timelines
+}
+
+#[must_use]
+pub fn expected_statuses(history: &[HistoryRun]) -> BTreeMap<(String, String), BTreeSet<String>> {
+    let mut expected: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+    for (entry, seq) in expected_timelines(history) {
+        let statuses = expected.entry(entry).or_default();
+        for status in seq {
             if status == "FLAKY" {
                 statuses.extend([String::from("PASS"), String::from("FAIL")]);
             } else {
@@ -983,7 +994,7 @@ pub fn diff_history(
             flaky: Vec::new(),
         };
     }
-    let expected = expected_statuses(history);
+    let timelines = expected_timelines(history);
     let measured_tests: BTreeSet<&str> = measured
         .iter()
         .map(String::as_str)
@@ -1002,12 +1013,15 @@ pub fn diff_history(
             continue;
         }
         let expected_key = (key.0.to_owned(), key.1.to_owned());
-        match expected.get(&expected_key) {
+        match timelines.get(&expected_key) {
             None => newly_measured.push((*entry).clone()),
-            Some(statuses) if statuses.contains(&entry.status) => {
-                if statuses.len() > 1 {
-                    flaky.push((*entry).clone());
-                }
+            Some(seq) if seq.last().is_some_and(|last| last == &entry.status) => {}
+            Some(seq)
+                if seq
+                    .iter()
+                    .any(|status| is_flaky_status(status) || status == &entry.status) =>
+            {
+                flaky.push((*entry).clone());
             }
             Some(_) => {
                 if is_timeout_status(&entry.status) {
@@ -1027,6 +1041,9 @@ pub fn diff_history(
         });
     let mut fixes = Vec::new();
     for (&key, &entry) in &latest {
+        if is_flaky_status(&entry.status) || is_infra_status(&entry.status) {
+            continue;
+        }
         if after.contains_key(&key) {
             continue;
         }
@@ -1551,6 +1568,12 @@ pub fn check_gate(data_dir: &Path, suite: &str) -> Result<GateReport, String> {
         .map_or(history_runs > 1, |diff| diff.comparable);
 
     let mut regression_offenders: Vec<Failure> = Vec::new();
+    let mut flakes: Vec<Failure> = regressions
+        .as_ref()
+        .map_or_else(Vec::new, |diff| diff.flaky.clone());
+    let mut infras: Vec<Failure> = regressions
+        .as_ref()
+        .map_or_else(Vec::new, |diff| diff.infra.clone());
     if comparable {
         match &regressions {
             Some(diff) => {
@@ -1563,35 +1586,18 @@ pub fn check_gate(data_dir: &Path, suite: &str) -> Result<GateReport, String> {
                 let diff = diff_history(prior, &last.failures, &last.measured, true);
                 regression_offenders.extend(diff.regressions);
                 regression_offenders.extend(diff.new_timeouts);
+                flakes.extend(diff.flaky);
             }
             None => {}
         }
     }
 
-    let mut flakes: Vec<Failure> = regressions
-        .as_ref()
-        .map_or_else(Vec::new, |diff| diff.flaky.clone());
-    let mut infras: Vec<Failure> = regressions
-        .as_ref()
-        .map_or_else(Vec::new, |diff| diff.infra.clone());
     if let Some(last) = history.last() {
         for failure in &last.failures {
             if is_flaky_status(&failure.status) {
                 flakes.push(failure.clone());
             } else if is_infra_status(&failure.status) {
                 infras.push(failure.clone());
-            }
-        }
-        if history_runs > 1 {
-            let expected = expected_statuses(&history[..history_runs - 1]);
-            for failure in &last.failures {
-                let key = (failure.test.clone(), failure.subtest.clone());
-                if expected
-                    .get(&key)
-                    .is_some_and(|statuses| statuses.len() > 1)
-                {
-                    flakes.push(failure.clone());
-                }
             }
         }
     }
@@ -1796,8 +1802,8 @@ export type Snapshot = {{
 #[cfg(test)]
 mod tests {
     use super::{
-        Counters, Failure, GateReport, Regression, RunRecord, build_record, check_gate,
-        format_gate_report, publish, resolve_gate_dir,
+        Counters, Failure, GateReport, HistoryRun, Regression, RunRecord, build_record, check_gate,
+        diff_history, expected_statuses, format_gate_report, publish, resolve_gate_dir,
     };
     use serde_json::json;
     use std::path::{Path, PathBuf};
@@ -1817,6 +1823,27 @@ mod tests {
             status: status.to_owned(),
             chunk: String::new(),
             message: String::new(),
+        }
+    }
+
+    fn sub_failure(test: &str, subtest: &str, status: &str) -> Failure {
+        Failure {
+            test: test.to_owned(),
+            subtest: subtest.to_owned(),
+            status: status.to_owned(),
+            chunk: String::new(),
+            message: String::new(),
+        }
+    }
+
+    fn history_run(sha: &str, date: &str, measured: &[&str], failures: Vec<Failure>) -> HistoryRun {
+        HistoryRun {
+            sha: Some(sha.to_owned()),
+            wpt_revision: Some("rev".to_owned()),
+            suite: None,
+            date: date.to_owned(),
+            measured: measured.iter().map(|test| (*test).to_owned()).collect(),
+            failures,
         }
     }
 
@@ -1974,8 +2001,8 @@ mod tests {
         let dir = scratch("gate-history-flip");
         let data = dir.join("suites").join("cdp");
         for (sha, failures, offset) in [
-            ("aaa", Vec::new(), 0.0),
-            ("bbb", vec![failure("plain/a.js", "FAIL")], 100.0),
+            ("aaa", vec![failure("plain/a.js", "FAIL")], 0.0),
+            ("bbb", Vec::new(), 100.0),
             ("ccc", vec![failure("plain/a.js", "FAIL")], 200.0),
         ] {
             let mut run = record(sha, failures);
@@ -2000,6 +2027,73 @@ mod tests {
         assert!(report.failed(false, true, false));
         assert!(!report.failed(true, false, false));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_steady_failure_after_a_past_transition_is_not_flaky() {
+        let dir = scratch("gate-monotonic");
+        let data = dir.join("suites").join("cdp");
+        for (sha, failures, offset) in [
+            ("aaa", Vec::new(), 0.0),
+            ("bbb", vec![failure("plain/a.js", "FAIL")], 100.0),
+            ("ccc", vec![failure("plain/a.js", "FAIL")], 200.0),
+        ] {
+            let mut run = record(sha, failures);
+            run.measured = Some(vec!["plain/a.js".to_owned()]);
+            run.time_end = Some(1_800_000_000.0 + offset);
+            let record_path = dir.join(format!("{sha}.json"));
+            std::fs::write(
+                &record_path,
+                serde_json::to_string(&run).expect("record json"),
+            )
+            .expect("record written");
+            publish(&record_path, &data, None, None).expect("published");
+        }
+        let report = check_gate(&data, "cdp").expect("gate");
+        assert!(report.comparable);
+        assert!(report.regressions.is_empty(), "{report:?}");
+        assert!(report.flakes.is_empty(), "{report:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unmeasured_file_timeout_does_not_mark_subtests_flaky() {
+        let sub_fail = Failure {
+            test: String::from("/a.html"),
+            subtest: String::from("sub"),
+            status: String::from("FAIL"),
+            chunk: String::new(),
+            message: String::new(),
+        };
+        let file_timeout = Failure {
+            test: String::from("/a.html"),
+            subtest: String::new(),
+            status: String::from("TIMEOUT"),
+            chunk: String::new(),
+            message: String::new(),
+        };
+        let measured = vec![String::from("/a.html")];
+        let history = vec![
+            HistoryRun {
+                sha: Some("one".into()),
+                wpt_revision: Some("rev".into()),
+                suite: None,
+                date: String::from("2026-12-01T00:00:00Z"),
+                measured: measured.clone(),
+                failures: vec![sub_fail.clone()],
+            },
+            HistoryRun {
+                sha: Some("two".into()),
+                wpt_revision: Some("rev".into()),
+                suite: None,
+                date: String::from("2026-12-02T00:00:00Z"),
+                measured: measured.clone(),
+                failures: vec![file_timeout],
+            },
+        ];
+        let diff = diff_history(&history, &[sub_fail], &measured, true);
+        assert!(diff.regressions.is_empty(), "{diff:?}");
+        assert!(diff.flaky.is_empty(), "{diff:?}");
     }
 
     #[test]
@@ -2044,6 +2138,234 @@ mod tests {
         let report = check_gate(&dir, "extension").expect("gate");
         assert!(report.bootstrap);
         assert!(!report.failed(true, true, true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_steady_subtest_failure_is_not_flaky_or_a_regression() {
+        let history = vec![
+            history_run("one", "2026-12-01T00:00:00Z", &["/a.html"], Vec::new()),
+            history_run(
+                "two",
+                "2026-12-02T00:00:00Z",
+                &["/a.html"],
+                vec![sub_failure("/a.html", "sub", "FAIL")],
+            ),
+            history_run(
+                "three",
+                "2026-12-03T00:00:00Z",
+                &["/a.html"],
+                vec![sub_failure("/a.html", "sub", "FAIL")],
+            ),
+        ];
+        let diff = diff_history(
+            &history,
+            &[sub_failure("/a.html", "sub", "FAIL")],
+            &["/a.html".to_owned()],
+            true,
+        );
+        assert!(diff.regressions.is_empty(), "{diff:?}");
+        assert!(diff.flaky.is_empty(), "{diff:?}");
+        assert!(diff.new_timeouts.is_empty(), "{diff:?}");
+        assert!(diff.newly_measured.is_empty(), "{diff:?}");
+    }
+
+    #[test]
+    fn a_repeated_flip_is_flaky_not_a_regression() {
+        let history = vec![
+            history_run(
+                "one",
+                "2026-12-01T00:00:00Z",
+                &["/a.html"],
+                vec![sub_failure("/a.html", "sub", "FAIL")],
+            ),
+            history_run("two", "2026-12-02T00:00:00Z", &["/a.html"], Vec::new()),
+        ];
+        let diff = diff_history(
+            &history,
+            &[sub_failure("/a.html", "sub", "FAIL")],
+            &["/a.html".to_owned()],
+            true,
+        );
+        assert!(diff.regressions.is_empty(), "{diff:?}");
+        assert_eq!(diff.flaky.len(), 1);
+        assert_eq!(diff.flaky[0].subtest, "sub");
+    }
+
+    #[test]
+    fn a_first_file_failure_after_steady_passes_is_a_regression() {
+        let history = vec![
+            history_run("one", "2026-12-01T00:00:00Z", &["/a.html"], Vec::new()),
+            history_run("two", "2026-12-02T00:00:00Z", &["/a.html"], Vec::new()),
+        ];
+        let diff = diff_history(
+            &history,
+            &[failure("/a.html", "FAIL")],
+            &["/a.html".to_owned()],
+            true,
+        );
+        assert_eq!(diff.regressions.len(), 1, "{diff:?}");
+        assert!(diff.flaky.is_empty(), "{diff:?}");
+        let diff = diff_history(
+            &history,
+            &[failure("/a.html", "TIMEOUT")],
+            &["/a.html".to_owned()],
+            true,
+        );
+        assert!(diff.regressions.is_empty(), "{diff:?}");
+        assert_eq!(diff.new_timeouts.len(), 1, "{diff:?}");
+        let diff = diff_history(
+            &history,
+            &[sub_failure("/a.html", "sub", "FAIL")],
+            &["/a.html".to_owned()],
+            true,
+        );
+        assert!(diff.regressions.is_empty(), "{diff:?}");
+        assert_eq!(diff.newly_measured.len(), 1, "{diff:?}");
+    }
+
+    #[test]
+    fn a_first_seen_failure_is_newly_measured_not_a_regression() {
+        let diff = diff_history(
+            &[],
+            &[failure("/new.html", "FAIL")],
+            &["/new.html".to_owned()],
+            true,
+        );
+        assert!(diff.regressions.is_empty(), "{diff:?}");
+        assert_eq!(diff.newly_measured.len(), 1, "{diff:?}");
+        assert!(diff.fixes.is_empty(), "{diff:?}");
+    }
+
+    #[test]
+    fn current_flaky_and_infra_statuses_are_not_regressions() {
+        let history = vec![history_run(
+            "one",
+            "2026-12-01T00:00:00Z",
+            &["/a.html"],
+            Vec::new(),
+        )];
+        let diff = diff_history(
+            &history,
+            &[failure("/a.html", "FLAKY")],
+            &["/a.html".to_owned()],
+            true,
+        );
+        assert_eq!(diff.flaky.len(), 1, "{diff:?}");
+        assert!(diff.regressions.is_empty(), "{diff:?}");
+        let diff = diff_history(
+            &history,
+            &[failure("/a.html", "INFRA")],
+            &["/a.html".to_owned()],
+            true,
+        );
+        assert!(diff.regressions.is_empty(), "{diff:?}");
+        assert!(diff.flaky.is_empty(), "{diff:?}");
+        assert!(diff.newly_measured.is_empty(), "{diff:?}");
+    }
+
+    #[test]
+    fn a_fix_is_not_counted_when_the_file_is_unmeasured_now() {
+        let history = vec![history_run(
+            "one",
+            "2026-12-01T00:00:00Z",
+            &["/a.html"],
+            vec![sub_failure("/a.html", "sub", "FAIL")],
+        )];
+        let measured = ["/a.html".to_owned()];
+        let diff = diff_history(&history, &[], &measured, true);
+        assert_eq!(diff.fixes.len(), 1, "{diff:?}");
+        let diff = diff_history(&history, &[failure("/a.html", "TIMEOUT")], &measured, true);
+        assert!(diff.fixes.is_empty(), "{diff:?}");
+    }
+
+    #[test]
+    fn a_flaky_latest_result_disappearing_is_not_a_fix() {
+        let history = vec![history_run(
+            "one",
+            "2026-12-01T00:00:00Z",
+            &["/a.html"],
+            vec![failure("/a.html", "FLAKY")],
+        )];
+        let diff = diff_history(&history, &[], &["/a.html".to_owned()], true);
+        assert!(diff.fixes.is_empty(), "{diff:?}");
+    }
+
+    #[test]
+    fn expected_statuses_expands_flaky_and_skips_unmeasured_subtests() {
+        let history = vec![
+            history_run(
+                "one",
+                "2026-12-01T00:00:00Z",
+                &["/a.html"],
+                vec![sub_failure("/a.html", "sub", "FAIL")],
+            ),
+            history_run(
+                "two",
+                "2026-12-02T00:00:00Z",
+                &["/a.html"],
+                vec![failure("/a.html", "TIMEOUT")],
+            ),
+            history_run(
+                "three",
+                "2026-12-03T00:00:00Z",
+                &["/a.html"],
+                vec![failure("/a.html", "FLAKY")],
+            ),
+        ];
+        let expected = expected_statuses(&history);
+        let sub = expected
+            .get(&("/a.html".to_owned(), "sub".to_owned()))
+            .expect("subtest timeline");
+        assert_eq!(sub.len(), 1);
+        assert!(sub.contains("FAIL"), "{sub:?}");
+        let file = expected
+            .get(&("/a.html".to_owned(), String::new()))
+            .expect("file timeline");
+        assert!(file.contains("PASS"), "{file:?}");
+        assert!(file.contains("FAIL"), "{file:?}");
+        assert!(file.contains("TIMEOUT"), "{file:?}");
+    }
+
+    #[test]
+    fn check_gate_recomputes_from_history_when_regressions_file_is_missing() {
+        let dir = scratch("gate-history-fallback");
+        let data = dir.join("suites").join("cdp");
+        for (sha, failures, offset) in [
+            ("aaa", vec![failure("plain/a.js", "FAIL")], 0.0),
+            ("bbb", Vec::new(), 100.0),
+            ("ccc", vec![failure("plain/a.js", "FAIL")], 200.0),
+        ] {
+            let mut run = record(sha, failures);
+            run.measured = Some(vec!["plain/a.js".to_owned()]);
+            run.time_end = Some(1_800_000_000.0 + offset);
+            let record_path = dir.join(format!("{sha}.json"));
+            std::fs::write(
+                &record_path,
+                serde_json::to_string(&run).expect("record json"),
+            )
+            .expect("record written");
+            publish(&record_path, &data, None, None).expect("published");
+        }
+        std::fs::remove_file(data.join("regressions.json")).expect("regressions removed");
+        let report = check_gate(&data, "cdp").expect("gate");
+        assert!(report.comparable);
+        assert!(report.regressions.is_empty(), "{report:?}");
+        assert_eq!(report.flakes.len(), 1);
+        assert_eq!(report.flakes[0].test, "plain/a.js");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_noncomparable_regressions_file_is_bootstrap_not_a_regression() {
+        let dir = scratch("gate-noncomparable");
+        let mut value = diff(false);
+        value.regressions = vec![failure("plain/a.js", "FAIL")];
+        write_regressions(&dir, &value);
+        let report = check_gate(&dir, "cdp").expect("gate");
+        assert!(report.bootstrap);
+        assert!(report.regressions.is_empty(), "{report:?}");
+        assert!(!report.failed(true, false, false));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
