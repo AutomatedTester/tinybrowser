@@ -2247,8 +2247,21 @@ impl Engine {
             | ServiceWorkerEvent::Gone { .. } => {
                 self.queue_service_worker_notice(&event);
             }
-            ServiceWorkerEvent::ClientMessage { .. }
-            | ServiceWorkerEvent::ControllerChanged { .. } => {
+            ServiceWorkerEvent::ClientMessage { .. } => {
+                self.queue_service_worker_notice_to(&event, frame);
+            }
+            ServiceWorkerEvent::ControllerChanged { ref worker, .. } => {
+                // https://w3c.github.io/ServiceWorker/#clients-claim-algorithm — update the client's active controller before subsequent activation notices run on parent frames, while still queuing controllerchange as a task on the target frame.
+                let target = frame
+                    .filter(|frame| self.frames.contains_key(frame))
+                    .unwrap_or(FrameId::MAIN);
+                if let Some(document) = self.frames.get_mut(&target)
+                    && let Ok(json) = serde_json::to_string(&serde_json::json!({
+                        "ControllerSet": { "worker": worker }
+                    }))
+                {
+                    document.run_service_worker_notice(&json);
+                }
                 self.queue_service_worker_notice_to(&event, frame);
             }
             // https://html.spec.whatwg.org/multipage/web-messaging.html#messageport — a relayed port message posts from the transferred endpoint in this renderer, so its peer receives it in its own realm.

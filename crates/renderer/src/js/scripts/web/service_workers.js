@@ -19,6 +19,7 @@
     const workers = new Map();
     const jobs = new Map();
     const portTokens = new Map();
+    const pendingUpdateFound = [];
 
     const state = (value) => {
       let slot = slots.get(value);
@@ -109,8 +110,8 @@
         }
       }
       if (updatefound) {
-        // https://w3c.github.io/ServiceWorker/#updatefound-event — queue the event so a listener attached after the register promise resolves still sees it.
-        setTimeout(() => registration.dispatchEvent(new Event('updatefound')), 0);
+        // https://w3c.github.io/ServiceWorker/#updatefound-event — flush right after the current notice's microtask checkpoint so register().then(...) listeners attach before updatefound fires, without racing subsequent state transitions.
+        pendingUpdateFound.push(registration);
       }
       if (slot.active !== null) {
         container.resolveReady(registration);
@@ -463,6 +464,23 @@
             );
           }
         }
+        return;
+      }
+      if (kind === 'FlushUpdateFound') {
+        if (jobs.size > 0) {
+          return;
+        }
+        while (pendingUpdateFound.length > 0) {
+          const registration = pendingUpdateFound.shift();
+          registration.dispatchEvent(new Event('updatefound'));
+        }
+        return;
+      }
+      if (kind === 'ControllerSet') {
+        state(container).controllerWorker =
+          payload.worker === null || payload.worker === undefined
+            ? null
+            : workerFor(payload.worker);
         return;
       }
       if (kind === 'ControllerChanged') {

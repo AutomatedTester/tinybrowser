@@ -321,9 +321,14 @@ impl Document {
     }
 
     // https://w3c.github.io/ServiceWorker/#serviceworkerregistration-interface
-    fn run_service_worker_notice(&mut self, notice: &str) {
+    pub(crate) fn run_service_worker_notice(&mut self, notice: &str) {
         self.fire_js(|js| js.deliver_service_worker_notice(notice));
         self.adopt_js_work();
+        if !notice.starts_with("{\"FlushUpdateFound\"") && !notice.starts_with("{\"ControllerSet\"")
+        {
+            self.fire_js(|js| js.deliver_service_worker_notice("{\"FlushUpdateFound\":{}}"));
+            self.adopt_js_work();
+        }
     }
 
     // https://websockets.spec.whatwg.org/#feedback-from-the-protocol
