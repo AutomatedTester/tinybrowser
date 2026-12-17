@@ -1485,6 +1485,11 @@ pub trait NetworkHost: Send + Sync + 'static {
 
     fn clock(&self) -> rt::Clock;
 
+    // https://testutils.spec.whatwg.org/#the-testutils-namespace — test harnesses opt in to exposing a synchronous GC hook (`globalThis.gc`) so GC stress tests run real collections instead of allocating fallback garbage.
+    fn expose_gc(&self) -> bool {
+        false
+    }
+
     fn dial_blocking(
         &self,
         request: DialRequest,

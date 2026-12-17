@@ -218,7 +218,11 @@ impl Session {
                     },
                     persistence: ProfilePersistence::Memory,
                     transport: browser::TransportConfig::Custom(factory),
-                    carrier: Arc::new(EmbeddedCarrier::new().with_turn_budget(turn_budget)),
+                    carrier: Arc::new(
+                        EmbeddedCarrier::new()
+                            .with_turn_budget(turn_budget)
+                            .with_expose_gc(true),
+                    ),
                     permission_request: None,
                     extension_test: false,
                 })
@@ -462,6 +466,15 @@ async fn context_schedule(tab: &TabHandle, run: &Run) -> Result<renderer::Schedu
             }
         }
     }
+    let sw = run
+        .browser
+        .service_worker_schedule_state(&run.context)
+        .await;
+    schedule.pending_dials |= sw.pending_dials;
+    schedule.pending_images |= sw.pending_images;
+    schedule.active_workers |= sw.active_workers;
+    schedule.next_task_nanos = min_deadline(schedule.next_task_nanos, sw.next_task_nanos);
+    schedule.next_frame_nanos = min_deadline(schedule.next_frame_nanos, sw.next_frame_nanos);
     Ok(schedule)
 }
 

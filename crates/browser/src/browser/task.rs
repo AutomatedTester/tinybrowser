@@ -1802,6 +1802,11 @@ impl BrowserTask {
                 target_url,
             );
         }
+        // https://html.spec.whatwg.org/multipage/nav-history-apis.html#window-open-steps — mark the popup navigation pending before any await point so paused-clock hosts cannot fast-forward past it while adopting the popup renderer.
+        let pending_navigation = url
+            .as_ref()
+            .filter(|target| target.as_str() != "about:blank")
+            .map(|_| handle.begin_pending_navigation());
         // https://html.spec.whatwg.org/multipage/browsers.html#process-isolation
         // https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-auxiliary-browsing-context — only a popup that keeps its opener shares the opener's browsing context group, so only it may adopt the opener's renderer; a noopener popup starts a new group and its own renderer.
         let local = if opener_tab.is_some() {
@@ -1811,11 +1816,8 @@ impl BrowserTask {
             None
         };
         // https://html.spec.whatwg.org/multipage/nav-history-apis.html#window-open-steps
-        if let Some(url) = url
-            && url.as_str() != "about:blank"
-        {
+        if let (Some(url), Some(guard)) = (url, pending_navigation) {
             let handle = handle.clone();
-            let guard = handle.begin_pending_navigation();
             rt::spawn(async move {
                 let _guard = guard;
                 let _result = handle.goto_from(url.as_str(), initiator, payload).await;

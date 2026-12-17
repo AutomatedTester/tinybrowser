@@ -35,6 +35,7 @@ const EMBEDDED_RENDERER_STACK_BYTES: usize = 8 * 1024 * 1024;
 pub struct EmbeddedCarrier {
     prompt_handler: Option<Arc<PromptHandler>>,
     turn_budget: std::time::Duration,
+    expose_gc: bool,
 }
 
 impl Default for EmbeddedCarrier {
@@ -49,6 +50,7 @@ impl EmbeddedCarrier {
         Self {
             prompt_handler: None,
             turn_budget: renderer::TURN_SCRIPT_BUDGET,
+            expose_gc: false,
         }
     }
 
@@ -56,6 +58,13 @@ impl EmbeddedCarrier {
     #[must_use]
     pub const fn with_turn_budget(mut self, turn_budget: std::time::Duration) -> Self {
         self.turn_budget = turn_budget;
+        self
+    }
+
+    // https://testutils.spec.whatwg.org/#the-testutils-namespace — test harnesses opt in to exposing `globalThis.gc` so WPT GC crash tests invoke QuickJS GC directly.
+    #[must_use]
+    pub const fn with_expose_gc(mut self, expose_gc: bool) -> Self {
+        self.expose_gc = expose_gc;
         self
     }
 
@@ -85,6 +94,7 @@ impl RendererCarrier for EmbeddedCarrier {
         kill: watch::Receiver<bool>,
     ) -> Pin<Box<dyn Future<Output = io::Result<RendererLink>> + Send + '_>> {
         let turn_budget = self.turn_budget;
+        let expose_gc = self.expose_gc;
         Box::pin(async move {
             let (to_renderer, to_renderer_rx) = exchange::pair(FRAME_CAPACITY, FRAME_CAPACITY);
             let (from_renderer_tx, from_renderer) = exchange::pair(FRAME_CAPACITY, FRAME_CAPACITY);
@@ -103,6 +113,7 @@ impl RendererCarrier for EmbeddedCarrier {
                     kill,
                     broken,
                     turn_budget,
+                    expose_gc,
                 }
                 .run(),
             );
@@ -133,6 +144,7 @@ impl RendererCarrier for EmbeddedCarrier {
                                     kill,
                                     broken,
                                     turn_budget,
+                                    expose_gc,
                                 }
                                 .run(),
                             ),
@@ -157,6 +169,7 @@ impl RendererCarrier for EmbeddedCarrier {
 
 struct EmbeddedClient {
     inner: Arc<ClientInner>,
+    expose_gc: bool,
 }
 
 type Pending = Box<dyn FnOnce(Result<ServiceReply, exchange::Error>) + Send + 'static>;
@@ -228,6 +241,10 @@ impl HostClient for EmbeddedClient {
 
     fn clock(&self) -> rt::Clock {
         self.inner.services.clock()
+    }
+
+    fn expose_gc(&self) -> bool {
+        self.expose_gc
     }
 
     fn start_dial(
@@ -302,6 +319,7 @@ struct Drive {
     kill: watch::Receiver<bool>,
     broken: watch::Sender<bool>,
     turn_budget: std::time::Duration,
+    expose_gc: bool,
 }
 
 impl Drive {
@@ -315,6 +333,7 @@ impl Drive {
             mut kill,
             broken,
             turn_budget,
+            expose_gc,
         } = self;
         let mut inbox = inbox;
         let Ok(services) = services.await else {
@@ -329,6 +348,7 @@ impl Drive {
                 next: AtomicU64::new(1),
                 session_thread: std::thread::current().id(),
             }),
+            expose_gc,
         });
         let mut session = Session::new(
             Arc::clone(&stop),

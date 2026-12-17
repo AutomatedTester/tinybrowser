@@ -131,6 +131,12 @@ pub(crate) trait ServiceWorkerPort: Send + Sync {
         id: u64,
         source: ScriptSource,
     ) -> Pin<Box<dyn Future<Output = Result<(), TabError>> + Send>>;
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — report pending network/timer work in a service worker renderer so paused-clock hosts observe and pump it.
+    fn schedule_state(
+        &self,
+        assignment: RendererAssignmentId,
+    ) -> Pin<Box<dyn Future<Output = Result<renderer::ScheduleState, TabError>> + Send>>;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1227,6 +1233,47 @@ impl ServiceWorkerBroker {
     }
 
     // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — a devtools session reaches the worker that is running now, never a stopped one
+    // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — poll every running service worker renderer in this partition so paused-clock hosts wake worker timers and wait on worker network dials.
+    pub(crate) async fn schedule_state(self: &Arc<Self>) -> renderer::ScheduleState {
+        let targets: Vec<(Arc<dyn ServiceWorkerPort>, RendererAssignmentId)> = {
+            let state = self.lock();
+            state
+                .hosts
+                .values()
+                .filter_map(|host| {
+                    let port = state.ports.get(&host.assignment.renderer())?.clone();
+                    Some((port, host.assignment.id()))
+                })
+                .collect()
+        };
+        let mut merged = renderer::ScheduleState::default();
+        for (port, assignment) in targets {
+            match tokio::time::timeout(Duration::from_millis(5), port.schedule_state(assignment))
+                .await
+            {
+                Ok(Ok(other)) => {
+                    merged.pending_dials |= other.pending_dials;
+                    merged.pending_images |= other.pending_images;
+                    merged.active_workers |= other.active_workers;
+                    merged.next_task_nanos = match (merged.next_task_nanos, other.next_task_nanos) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (a, b) => a.or(b),
+                    };
+                    merged.next_frame_nanos =
+                        match (merged.next_frame_nanos, other.next_frame_nanos) {
+                            (Some(a), Some(b)) => Some(a.min(b)),
+                            (a, b) => a.or(b),
+                        };
+                }
+                Ok(Err(_)) => {}
+                Err(_) => {
+                    merged.pending_dials = true;
+                }
+            }
+        }
+        merged
+    }
+
     pub(crate) async fn execute_extension_worker_script(
         self: &Arc<Self>,
         worker: u64,

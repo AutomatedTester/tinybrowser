@@ -744,6 +744,17 @@ impl BrowserHandle {
         Ok(self.tabs.ids_in(user_context))
     }
 
+    // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — expose running service worker schedule state in a user context so paused-clock hosts observe worker timers and dials.
+    pub async fn service_worker_schedule_state(
+        &self,
+        user_context: &UserContextId,
+    ) -> renderer::ScheduleState {
+        let Some(partition) = self.context.partition_services(user_context) else {
+            return renderer::ScheduleState::default();
+        };
+        partition.service_workers.schedule_state().await
+    }
+
     // https://w3c.github.io/webdriver-bidi/#original-opener
     #[must_use]
     pub fn original_opener(&self, id: TabId) -> Option<(TabId, renderer::FrameId)> {

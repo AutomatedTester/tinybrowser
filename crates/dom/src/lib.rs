@@ -38,7 +38,7 @@ pub struct DocumentLoadState {
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#event-loops
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ScheduleState {
     pub pending_dials: bool,
     pub active_workers: bool,

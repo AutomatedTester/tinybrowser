@@ -63,6 +63,10 @@ pub(crate) trait HostClient: Send + Sync + 'static {
         rt::Clock::default()
     }
 
+    fn expose_gc(&self) -> bool {
+        false
+    }
+
     fn start_dial(
         &self,
         assignment: RendererAssignmentId,
@@ -187,6 +191,10 @@ macro_rules! messaging {
 impl NetworkHost for HostServices {
     fn clock(&self) -> rt::Clock {
         self.client.clock()
+    }
+
+    fn expose_gc(&self) -> bool {
+        self.client.expose_gc()
     }
 
     fn start_dial(&self, request: DialRequest, completion: DialCompletion) -> DialCancellation {

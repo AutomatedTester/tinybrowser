@@ -782,6 +782,21 @@ impl JsRealm {
         } else if let Err(error) = host.install() {
             return Err(host.install_failure(error));
         }
+        if host.world.borrow().runtime.services.expose_gc() {
+            if let Err(error) = host.context.with(|ctx| -> Result<(), JsError> {
+                let func = Function::new(ctx.clone(), |ctx: Ctx<'_>| {
+                    ctx.run_gc();
+                })?;
+                let global = ctx.globals();
+                let prop = rquickjs::object::Property::from(func)
+                    .writable()
+                    .configurable();
+                global.prop("gc", prop)?;
+                Ok(())
+            }) {
+                return Err(host.install_failure(error));
+            }
+        }
         host.world.borrow_mut().realm_context = Some(host.context.clone());
         Ok(host)
     }

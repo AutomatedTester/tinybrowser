@@ -4116,6 +4116,31 @@ impl crate::service_worker::ServiceWorkerPort for LinkServiceWorkerPort {
             }
         })
     }
+
+    fn schedule_state(
+        &self,
+        assignment: RendererAssignmentId,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<renderer::ScheduleState, TabError>> + Send>,
+    > {
+        let client = self.client.clone();
+        Box::pin(async move {
+            let reply = client
+                .call(
+                    RendererCall::Command {
+                        assignment,
+                        command: RendererCommand::ScheduleState,
+                    },
+                    Queue::Data,
+                )
+                .await
+                .map_err(|_| TabError::RendererCrashed)?;
+            match reply.reply {
+                Reply::ScheduleState(result) => result,
+                _ => Err(TabError::ActorStopped),
+            }
+        })
+    }
 }
 
 async fn complete_handshake(
