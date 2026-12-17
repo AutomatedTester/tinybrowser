@@ -1612,9 +1612,13 @@ pub fn check_gate(data_dir: &Path, suite: &str) -> Result<GateReport, String> {
         .map_or(history_runs > 1, |diff| diff.comparable);
 
     let mut regression_offenders: Vec<Failure> = Vec::new();
-    let mut flakes: Vec<Failure> = regressions
-        .as_ref()
-        .map_or_else(Vec::new, |diff| diff.flaky.clone());
+    let mut flakes: Vec<Failure> = regressions.as_ref().map_or_else(Vec::new, |diff| {
+        diff.flaky
+            .iter()
+            .filter(|failure| is_flaky_status(&failure.status))
+            .cloned()
+            .collect()
+    });
     let mut infras: Vec<Failure> = regressions
         .as_ref()
         .map_or_else(Vec::new, |diff| diff.infra.clone());
@@ -1630,7 +1634,11 @@ pub fn check_gate(data_dir: &Path, suite: &str) -> Result<GateReport, String> {
                 let diff = diff_history(prior, &last.failures, &last.measured, true);
                 regression_offenders.extend(diff.regressions);
                 regression_offenders.extend(diff.new_timeouts);
-                flakes.extend(diff.flaky);
+                flakes.extend(
+                    diff.flaky
+                        .into_iter()
+                        .filter(|failure| is_flaky_status(&failure.status)),
+                );
             }
             None => {}
         }
@@ -2066,10 +2074,14 @@ mod tests {
         let report = check_gate(&data, "cdp").expect("gate");
         assert!(report.comparable);
         assert!(report.regressions.is_empty(), "{report:?}");
-        assert_eq!(report.flakes.len(), 1);
-        assert_eq!(report.flakes[0].test, "plain/a.js");
-        assert!(report.failed(false, true, false));
+        assert!(report.flakes.is_empty(), "{report:?}");
+        assert!(!report.failed(false, true, false));
         assert!(!report.failed(true, false, false));
+        let diff = super::read_regressions(&data.join("regressions.json"))
+            .expect("regressions")
+            .expect("present");
+        assert_eq!(diff.flaky.len(), 1);
+        assert_eq!(diff.flaky[0].test, "plain/a.js");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2418,10 +2430,22 @@ mod tests {
         for (sha, failures, offset) in [
             ("aaa", vec![failure("plain/a.js", "FAIL")], 0.0),
             ("bbb", Vec::new(), 100.0),
-            ("ccc", vec![failure("plain/a.js", "FAIL")], 200.0),
+            (
+                "ccc",
+                vec![
+                    failure("plain/a.js", "FAIL"),
+                    failure("plain/b.js", "FAIL"),
+                    failure("plain/c.js", "FLAKY"),
+                ],
+                200.0,
+            ),
         ] {
             let mut run = record(sha, failures);
-            run.measured = Some(vec!["plain/a.js".to_owned()]);
+            run.measured = Some(vec![
+                "plain/a.js".to_owned(),
+                "plain/b.js".to_owned(),
+                "plain/c.js".to_owned(),
+            ]);
             run.time_end = Some(1_800_000_000.0 + offset);
             let record_path = dir.join(format!("{sha}.json"));
             std::fs::write(
@@ -2434,9 +2458,10 @@ mod tests {
         std::fs::remove_file(data.join("regressions.json")).expect("regressions removed");
         let report = check_gate(&data, "cdp").expect("gate");
         assert!(report.comparable);
-        assert!(report.regressions.is_empty(), "{report:?}");
-        assert_eq!(report.flakes.len(), 1);
-        assert_eq!(report.flakes[0].test, "plain/a.js");
+        assert_eq!(report.regressions.len(), 1, "{report:?}");
+        assert_eq!(report.regressions[0].test, "plain/b.js");
+        assert_eq!(report.flakes.len(), 1, "{report:?}");
+        assert_eq!(report.flakes[0].test, "plain/c.js");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
