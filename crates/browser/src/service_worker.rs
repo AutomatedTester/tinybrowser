@@ -1248,9 +1248,7 @@ impl ServiceWorkerBroker {
         };
         let mut merged = renderer::ScheduleState::default();
         for (port, assignment) in targets {
-            match tokio::time::timeout(Duration::from_millis(5), port.schedule_state(assignment))
-                .await
-            {
+            match rt::timeout(Duration::from_millis(5), port.schedule_state(assignment)).await {
                 Ok(Ok(other)) => {
                     merged.pending_dials |= other.pending_dials;
                     merged.pending_images |= other.pending_images;

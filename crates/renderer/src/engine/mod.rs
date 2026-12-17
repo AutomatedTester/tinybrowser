@@ -913,6 +913,9 @@ impl Engine {
                         continue;
                     }
                 };
+                if !self.runtime.shared.lock().tree.is_alive(frame) {
+                    continue;
+                }
                 // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-creation-sandboxing-flags
                 let sandbox = self
                     .frames
@@ -3218,10 +3221,13 @@ impl Engine {
         embedder_gate: Option<(FrameId, crate::csp::RedirectGate)>,
         required_csp: Option<String>,
     ) -> bool {
+        if !self.frames.contains_key(&child) {
+            return false;
+        }
         // https://github.com/privacycg/CHIPS#computing-the-cookie-partition-key
         let top_level_navigation = {
             let shared = self.runtime.shared.lock();
-            shared.tree.top_level(child) == child
+            shared.tree.is_alive(child) && shared.tree.top_level(child) == child
         };
         if top_level_navigation
             && self.delegate_cross_site_navigation(child, initiator, url, navigation)

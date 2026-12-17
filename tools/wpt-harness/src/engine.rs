@@ -303,6 +303,15 @@ impl Engine {
             };
             let tab_id = tab.id();
             drop(tab);
+            // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-window-close — a test that closed its own window via window.close() removes the tab from the browser registry; that is a test error, not a renderer crash or harness infrastructure failure.
+            let result = match result {
+                Err(Failure::Tab(TabError::ActorStopped))
+                    if matches!(handle.tab(tab_id), Err(BrowserError::UnknownTab)) =>
+                {
+                    Err(Failure::Error("the test closed its own window".into()))
+                }
+                other => other,
+            };
             // https://html.spec.whatwg.org/multipage/webappapis.html#dom-window-close — a page that closed its own tab leaves nothing to close; any other cleanup failure leaves this reused browser holding the tab's renderer, so the worker must restart the session rather than carry that leak into the next file's renderer budget.
             let mut cleanup = None;
             if let Err(error) = handle.close_tab(tab_id).await
