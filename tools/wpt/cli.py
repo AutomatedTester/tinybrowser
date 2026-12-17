@@ -3692,6 +3692,7 @@ def _selftest_publish() -> None:
             "/dom/c.html",
             "/dom/d.html",
             "/dom/e.html",
+            "/dom/f.html",
         ],
         "failures": [
             {"test": "/dom/a.html", "subtest": "", "status": "TIMEOUT"},
@@ -3761,6 +3762,7 @@ def _selftest_publish() -> None:
             "/dom/c.html",
             "/dom/d.html",
             "/dom/e.html",
+            "/dom/f.html",
         ]
         updated["failures"] = [
             {"test": "/dom/b.html", "subtest": "", "status": "TIMEOUT"},
@@ -3768,6 +3770,7 @@ def _selftest_publish() -> None:
             {"test": "/dom/d.html", "subtest": "x", "status": "FAIL"},
             {"test": "/dom/d.html", "subtest": "y", "status": "FAIL"},
             {"test": "/dom/e.html", "subtest": "", "status": "FAIL"},
+            {"test": "/dom/f.html", "subtest": "", "status": "TIMEOUT"},
         ]
         second.write_text(json.dumps(updated))
         with (
@@ -3780,8 +3783,9 @@ def _selftest_publish() -> None:
         assert [(e["test"], e["status"]) for e in diff["regressions"]] == [
             ("/dom/e.html", "FAIL")
         ]
-        assert [e["test"] for e in diff["new_timeouts"]] == ["/dom/b.html"]
+        assert [e["test"] for e in diff["new_timeouts"]] == ["/dom/f.html"]
         assert [(e["test"], e.get("subtest")) for e in diff["newly_measured"]] == [
+            ("/dom/b.html", ""),
             ("/dom/c.html", "s"),
             ("/dom/d.html", "x"),
             ("/dom/d.html", "y"),

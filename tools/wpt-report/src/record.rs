@@ -974,6 +974,57 @@ pub fn expected_statuses(history: &[HistoryRun]) -> BTreeMap<(String, String), B
     expected
 }
 
+fn clean_pass_tests(history: &[HistoryRun]) -> BTreeSet<&str> {
+    let mut clean = BTreeSet::new();
+    for run in history {
+        let failing: BTreeSet<&str> = run
+            .failures
+            .iter()
+            .map(|failure| failure.test.as_str())
+            .collect();
+        for test in &run.measured {
+            if !failing.contains(test.as_str()) {
+                clean.insert(test.as_str());
+            }
+        }
+    }
+    clean
+}
+
+fn collect_fixes(
+    history: &[HistoryRun],
+    after: &BTreeMap<(&str, &str), &Failure>,
+    measured_tests: &BTreeSet<&str>,
+) -> Vec<Failure> {
+    let latest: BTreeMap<(&str, &str), &Failure> =
+        history.last().map_or_else(BTreeMap::default, |run| {
+            run.failures
+                .iter()
+                .map(|failure| ((failure.test.as_str(), failure.subtest.as_str()), failure))
+                .collect()
+        });
+    let mut fixes = Vec::new();
+    for (&key, &entry) in &latest {
+        if is_flaky_status(&entry.status) || is_infra_status(&entry.status) {
+            continue;
+        }
+        if after.contains_key(&key) || !measured_tests.contains(key.0) {
+            continue;
+        }
+        if key.1.is_empty() && after.keys().any(|(test, _)| *test == key.0) {
+            continue;
+        }
+        if !key.1.is_empty()
+            && let Some(file) = after.get(&(key.0, ""))
+            && is_unmeasured_status(&file.status)
+        {
+            continue;
+        }
+        fixes.push((*entry).clone());
+    }
+    fixes
+}
+
 #[must_use]
 pub fn diff_history(
     history: &[HistoryRun],
@@ -995,6 +1046,7 @@ pub fn diff_history(
         };
     }
     let timelines = expected_timelines(history);
+    let clean_pass_tests = clean_pass_tests(history);
     let measured_tests: BTreeSet<&str> = measured
         .iter()
         .map(String::as_str)
@@ -1034,44 +1086,25 @@ pub fn diff_history(
             {
                 flaky.push((*entry).clone());
             }
-            Some(_) => {
+            Some(seq) => {
                 if is_timeout_status(&entry.status) {
-                    new_timeouts.push((*entry).clone());
+                    let had_pass = if entry.subtest.is_empty() {
+                        clean_pass_tests.contains(entry.test.as_str())
+                    } else {
+                        seq.iter().any(|status| status == "PASS")
+                    };
+                    if had_pass {
+                        new_timeouts.push((*entry).clone());
+                    } else {
+                        newly_measured.push((*entry).clone());
+                    }
                 } else {
                     regressions.push((*entry).clone());
                 }
             }
         }
     }
-    let latest: BTreeMap<(&str, &str), &Failure> =
-        history.last().map_or_else(BTreeMap::default, |run| {
-            run.failures
-                .iter()
-                .map(|failure| ((failure.test.as_str(), failure.subtest.as_str()), failure))
-                .collect()
-        });
-    let mut fixes = Vec::new();
-    for (&key, &entry) in &latest {
-        if is_flaky_status(&entry.status) || is_infra_status(&entry.status) {
-            continue;
-        }
-        if after.contains_key(&key) {
-            continue;
-        }
-        if !measured_tests.contains(key.0) {
-            continue;
-        }
-        if key.1.is_empty() && after.keys().any(|(test, _)| *test == key.0) {
-            continue;
-        }
-        if !key.1.is_empty()
-            && let Some(file) = after.get(&(key.0, ""))
-            && is_unmeasured_status(&file.status)
-        {
-            continue;
-        }
-        fixes.push((*entry).clone());
-    }
+    let fixes = collect_fixes(history, &after, &measured_tests);
     DiffResult {
         regressions,
         new_timeouts,
@@ -2233,6 +2266,46 @@ mod tests {
         );
         assert!(diff.regressions.is_empty(), "{diff:?}");
         assert_eq!(diff.newly_measured.len(), 1, "{diff:?}");
+    }
+
+    #[test]
+    fn a_timeout_without_prior_pass_is_newly_measured() {
+        let history = vec![history_run(
+            "one",
+            "2026-12-01T00:00:00Z",
+            &["/a.html"],
+            vec![failure("/a.html", "FAIL")],
+        )];
+        let diff = diff_history(
+            &history,
+            &[failure("/a.html", "TIMEOUT")],
+            &["/a.html".to_owned()],
+            true,
+        );
+        assert!(diff.new_timeouts.is_empty(), "{diff:?}");
+        assert!(diff.regressions.is_empty(), "{diff:?}");
+        assert_eq!(diff.newly_measured.len(), 1, "{diff:?}");
+        assert_eq!(diff.newly_measured[0].test, "/a.html");
+    }
+
+    #[test]
+    fn a_file_timeout_after_subtest_failures_is_newly_measured() {
+        let history = vec![history_run(
+            "one",
+            "2026-12-01T00:00:00Z",
+            &["/a.html"],
+            vec![sub_failure("/a.html", "sub", "FAIL")],
+        )];
+        let diff = diff_history(
+            &history,
+            &[failure("/a.html", "TIMEOUT")],
+            &["/a.html".to_owned()],
+            true,
+        );
+        assert!(diff.new_timeouts.is_empty(), "{diff:?}");
+        assert!(diff.regressions.is_empty(), "{diff:?}");
+        assert_eq!(diff.newly_measured.len(), 1, "{diff:?}");
+        assert_eq!(diff.newly_measured[0].test, "/a.html");
     }
 
     #[test]
