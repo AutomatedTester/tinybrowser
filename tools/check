@@ -106,7 +106,7 @@ run_typescript() {
     echo "the TypeScript checks need the pinned tools (bun install)" >&2
     return 1
   fi
-  for package in packages/wasm packages/sdk apps/executor; do
+  for package in packages/wasm packages/sdk tools/protocol-codegen apps/executor; do
     if [[ ! -x "$ROOT/$package/node_modules/.bin/tsc" ]]; then
       echo "the TypeScript checks need $package/node_modules/.bin/tsc (bun install)" >&2
       return 1
@@ -120,22 +120,22 @@ run_typescript() {
     --out-dir packages/wasm/wit-types/dist/wasm ) || return 1
   echo "ts: type-checking packages/wasm, live tests included"
   ( cd "$ROOT/packages/wasm" && "$wasm_tsc" -p tsconfig.lint.json ) || status=1
-  for package in packages/sdk apps/executor; do
+  for package in packages/sdk tools/protocol-codegen apps/executor; do
     echo "ts: type-checking $package"
     ( cd "$ROOT/$package" && node_modules/.bin/tsc --noEmit ) || status=1
   done
-  for package in packages/wasm packages/sdk apps/executor; do
+  for package in packages/wasm packages/sdk tools/protocol-codegen apps/executor; do
     ( cd "$ROOT/$package" && "$bin/effect-tsgo" diagnostics \
       --project tsconfig.json --strict --severity error,warning --format text ) \
       || status=1
   done
   "$bin/effect-tsgo" oxlint --type-aware \
     packages/wasm/src packages/wasm/test packages/wasm/scripts \
-    packages/sdk/src packages/sdk/test packages/sdk/scripts \
+    packages/sdk/src packages/sdk/test tools/protocol-codegen/src \
     packages/cli/bin packages/cli/scripts packages/cli/test \
     apps/executor || status=1
   "$bin/knip" --no-progress \
-    --workspace packages/wasm --workspace packages/sdk \
+    --workspace packages/wasm --workspace packages/sdk --workspace tools/protocol-codegen \
     --workspace packages/cli --workspace apps/executor || status=1
   return "$status"
 }

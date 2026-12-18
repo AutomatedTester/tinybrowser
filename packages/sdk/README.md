@@ -172,15 +172,16 @@ this package.
 ## Generated code
 
 `src/generated/cdp.ts` (schemas plus the Effect client) and
-`src/promise/generated/cdp.ts` (Promise wrapper) are generated from
-`vendor/devtools-protocol`. `src/generated/bidi.ts` (schemas plus the Effect
-client), `src/generated/bidi-errors.ts` (one tagged error per error code) and
-`src/promise/generated/bidi.ts` (Promise wrapper) are generated from
-`vendor/webdriver-bidi`. Do not edit them by hand.
+`src/promise/generated/cdp.ts` (Promise wrapper) are generated from the Chrome
+DevTools Protocol. `src/generated/bidi.ts` (schemas plus the Effect client),
+`src/generated/bidi-errors.ts` (one tagged error per error code) and
+`src/promise/generated/bidi.ts` (Promise wrapper) are generated from the
+WebDriver BiDi CDDL. `tools/protocol-codegen` holds the vendored specs and the
+generator. Do not edit the generated files by hand.
 
 ```sh
-bun run generate         # rewrite the generated files
-bun run check:generated  # fail when the committed output is stale
+bun run generate:protocol       # from the repository root: rewrite the generated files
+bun run check:protocol-codegen  # fail when the committed output is stale
 ```
 
 ## Tests

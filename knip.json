@@ -14,7 +14,10 @@
     },
     "packages/sdk": {
       "entry": ["src/index.ts", "src/promise/index.ts"],
-      "project": ["src/**/*.ts", "test/**/*.ts", "scripts/**/*.ts"],
+      "project": ["src/**/*.ts", "test/**/*.ts"]
+    },
+    "tools/protocol-codegen": {
+      "project": ["src/**/*.ts"],
       "ignoreBinaries": ["diff"]
     },
     "packages/cli": {

@@ -16,9 +16,9 @@ and events implemented by the Rust WebDriver BiDi core, written in the same
 style as the spec modules. Its `tinybrowser.CommandData` and
 `tinybrowser.EventData` groups extend the spec's command and event unions.
 
-`scripts/generate.ts` reads `all.cddl` and `tinybrowser.cddl`, resolves the
-command and event unions, and writes `src/generated/bidi.ts`,
-`src/generated/bidi-errors.ts` and `src/promise/generated/bidi.ts`. All three
+`tools/protocol-codegen/src/generate.ts` reads `all.cddl` and `tinybrowser.cddl`, resolves the
+command and event unions, and writes `packages/sdk/src/generated/bidi.ts`,
+`packages/sdk/src/generated/bidi-errors.ts` and `packages/sdk/src/promise/generated/bidi.ts`. All three
 generated files are committed, and `bun run check:generated` fails when they
 differ from a fresh generation.
 

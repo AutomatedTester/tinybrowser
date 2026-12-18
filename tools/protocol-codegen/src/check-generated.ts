@@ -3,21 +3,20 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
-import { PACKAGE_DIR } from "./protocol.ts"
-import { OUTPUTS, generate } from "./generate.ts"
+import { OUTPUTS, REPOSITORY_DIR, generate } from "./generate.ts"
 
-const temporary = mkdtempSync(join(tmpdir(), "tinybrowser-sdk-generated-"))
+const temporary = mkdtempSync(join(tmpdir(), "tinybrowser-protocol-codegen-"))
 let failed = false
 try {
   generate(temporary)
   for (const path of OUTPUTS) {
-    const expected = readFileSync(join(PACKAGE_DIR, path), "utf8")
+    const expected = readFileSync(join(REPOSITORY_DIR, path), "utf8")
     const actual = readFileSync(join(temporary, path), "utf8")
     if (expected === actual) continue
     failed = true
     process.stderr.write(`check-generated: ${path} differs from a fresh generation\n`)
     try {
-      execFileSync("diff", ["-u", join(PACKAGE_DIR, path), join(temporary, path)], {
+      execFileSync("diff", ["-u", join(REPOSITORY_DIR, path), join(temporary, path)], {
         stdio: "inherit",
       })
     } catch {

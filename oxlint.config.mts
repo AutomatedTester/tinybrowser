@@ -73,7 +73,7 @@ export default defineConfig({
       },
     },
     {
-      files: ["**/scripts/**/*.{ts,tsx,mts,cts,mjs,cjs}"],
+      files: ["**/scripts/**/*.{ts,tsx,mts,cts,mjs,cjs}", "tools/protocol-codegen/src/**/*.ts"],
       rules: {
         // build and codegen scripts report progress to the terminal
         "effecttsgo/global-console": "off",

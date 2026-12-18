@@ -1,0 +1,6 @@
+# This crate is generated from the vendored CDP protocol (packages/sdk/scripts/rust-cdp.ts),
+# so the spec, not this codebase, decides how many flags a struct carries:
+# CSS.CSSStyleSheetHeader has four required booleans. This file shadows the
+# root clippy.toml for this crate; the generated code calls none of the
+# methods the root table disallows.
+max-struct-bools = 4
