@@ -4,7 +4,7 @@ use crate::bidi::protocol::encode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bidi_protocol::Event;
+use bidi_protocol::EventMethod as _;
 use bidi_protocol::input::{
     FileDialogInfo, KeySourceAction, Origin, PerformActionsParameters, ReleaseActionsParameters,
     SetFilesParameters, SourceActions, WheelSourceAction,
@@ -74,8 +74,7 @@ fn normalize_action_sources(actions: &[SourceActions]) -> Result<Vec<Value>, Bid
     }
     let mut normalized = Vec::with_capacity(actions.len());
     for source in actions {
-        let mut value = serde_json::to_value(source)
-            .map_err(|error| BidiError::unknown_error(error.to_string()))?;
+        let mut value = bidi_protocol::ToValue::to_value(source);
         if let Some(items) = value.get_mut("actions").and_then(Value::as_array_mut) {
             for item in items {
                 rewrite_element_origin(item);

@@ -1,9 +1,8 @@
 use browser::{AxNode, AxPropertyValue, AxTreeOptions, DomReply, DomRequest, TabHandle};
+use cdp_protocol::FromValue as _;
 use cdp_protocol::accessibility as cdp;
 use cdp_protocol::dom::BackendNodeId;
-use serde::Deserialize as _;
-use serde::de::value::StrDeserializer;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::core::dispatch::{
     DispatchError, DispatchResult, Target, dom_request, protocol_integer, reply,
@@ -47,9 +46,8 @@ async fn full_ax_tree(tab: &TabHandle) -> Result<cdp::GetFullAxTreeResult, Dispa
 fn ax_node(node: &AxNode) -> Result<cdp::AxNode, DispatchError> {
     let mut properties = Vec::with_capacity(node.properties.len());
     for property in &node.properties {
-        let Ok(name) = cdp::AxPropertyName::deserialize(
-            StrDeserializer::<serde::de::value::Error>::new(&property.name),
-        ) else {
+        let Ok(name) = cdp::AxPropertyName::from_value(&Value::String(property.name.clone()))
+        else {
             logging::warn!(
                 target: "cdp",
                 "accessibility property {} is not an AXPropertyName",

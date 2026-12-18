@@ -15,7 +15,20 @@ const PERMISSIONS_SPEC = "https://w3c.github.io/permissions/#webdriver-bidi-modu
 const VENDOR_CDDL =
   "https://github.com/tinybrowser-dev/tinybrowser/blob/main/packages/sdk/vendor/webdriver-bidi/tinybrowser.cddl"
 
-const EXTRA_ROOTS = ["ErrorCode"] as const
+const EXTRA_INPUT_ROOTS = ["ErrorCode", "script.EvaluateResult", "session.NewResult"] as const
+const EXTRA_OUTPUT_ROOTS = [
+  "ErrorCode",
+  "input.SourceActions",
+  "browsingContext.Locator",
+  "script.SharedReference",
+  "session.CapabilitiesRequest",
+  "script.LocalValue",
+] as const
+
+interface Directions {
+  readonly input: ReadonlySet<string>
+  readonly output: ReadonlySet<string>
+}
 
 export interface BidiRustConfig {
   readonly commands: ReadonlyArray<string>
@@ -648,107 +661,183 @@ function boxCycles(model: Model, owner: string, type: RType): RType {
   }
 }
 
-function hashable(model: Model, type: RType, seen = new Set<string>()): { readonly eq: boolean; readonly hash: boolean } {
-  switch (type.kind) {
-    case "primitive":
-      return { eq: type.rust !== "f64" && type.rust !== "serde_json::Value", hash: type.rust !== "f64" && type.rust !== "serde_json::Value" }
-    case "item": {
-      if (seen.has(type.key)) return { eq: true, hash: true }
-      seen.add(type.key)
-      const item = model.item(type.key)
-      switch (item.body.kind) {
-        case "newtype":
-        case "literals":
-          return { eq: true, hash: true }
-        case "number":
-          return { eq: item.body.rust !== "f64", hash: item.body.rust !== "f64" }
-        case "alias":
-          return hashable(model, item.body.target, seen)
-        case "struct":
-          return combine([...item.body.fields.map((field) => field.type), ...(item.body.rest === undefined ? [] : [item.body.rest])].map((field) => hashable(model, field, seen)), false)
-        case "union":
-          return combine(item.body.variants.flatMap((variant) => (variant.type === undefined ? [] : [hashable(model, variant.type, seen)])), item.body.variants.some((variant) => typeof variant.literal === "number"))
+function collectReachable(model: Model, roots: Iterable<RType>): Set<string> {
+  const seen = new Set<string>()
+  const visit = (type: RType): void => {
+    switch (type.kind) {
+      case "primitive":
+        return
+      case "item": {
+        if (seen.has(type.key)) return
+        seen.add(type.key)
+        const body = model.item(type.key).body
+        switch (body.kind) {
+          case "struct":
+            for (const field of body.fields) visit(field.type)
+            if (body.rest !== undefined) visit(body.rest)
+            return
+          case "union":
+            for (const variant of body.variants) {
+              if (variant.type !== undefined) visit(variant.type)
+            }
+            return
+          case "alias":
+            visit(body.target)
+            return
+          default:
+            return
+        }
       }
-      return { eq: false, hash: false }
-    }
-    case "vec":
-      return hashable(model, type.element, seen)
-    case "nullable":
-    case "boxed":
-      return hashable(model, type.inner, seen)
-    case "tuple":
-      return combine(type.elements.map((element) => hashable(model, element, seen)), false)
-    case "map": {
-      const value = hashable(model, type.value, seen)
-      return { eq: value.eq, hash: false }
+      case "vec":
+        visit(type.element)
+        return
+      case "tuple":
+        for (const element of type.elements) visit(element)
+        return
+      case "nullable":
+      case "boxed":
+        visit(type.inner)
+        return
+      case "map":
+        visit(type.value)
+        return
     }
   }
+  for (const root of roots) visit(root)
+  return seen
 }
 
-function combine(parts: ReadonlyArray<{ readonly eq: boolean; readonly hash: boolean }>, floatLiteral: boolean): { readonly eq: boolean; readonly hash: boolean } {
-  const eq = !floatLiteral && parts.every((part) => part.eq)
-  return { eq, hash: eq && parts.every((part) => part.hash) }
-}
-
-function derives(model: Model, key: string, extra: ReadonlyArray<string>, serde: boolean): string {
-  const { eq, hash } = hashable(model, { kind: "item", key })
-  const traits = ["Clone", "Debug", "PartialEq", ...extra]
-  if (eq) traits.push("Eq")
-  if (hash) traits.push("Hash")
-  traits.sort()
-  if (serde) traits.push("serde::Deserialize", "serde::Serialize")
-  return `#[derive(${traits.join(", ")})]\n`
+function derives(traits: ReadonlyArray<string>): string {
+  return `#[derive(${[...traits].sort().join(", ")})]\n`
 }
 
 // https://www.rfc-editor.org/rfc/rfc8610#section-3.5.1 — a map without \`* text => any\` is closed; the engine ignores unknown keys like Chromium and Firefox, except in the maps WPT checks as closed (emulation/set_media_features_override/invalid.py)
 const CLOSED_MAPS: ReadonlySet<string> = new Set(["emulation.MediaFeatures"])
 
-function emitItem(model: Model, key: string, item: Item): string {
+function emitItem(model: Model, key: string, item: Item, directions: Directions): string {
   const docs = `/// <${link(item.cddl.split("#")[0] ?? item.cddl)}> — \`${item.cddl}\`\n`
   const from = item.module
+  const wantIn = directions.input.has(key)
+  const wantOut = directions.output.has(key)
   switch (item.body.kind) {
-    case "newtype":
-      return `${docs}${derives(model, key, [], true)}#[serde(transparent)]\npub struct ${item.rustName}(pub String);\n`
+    case "newtype": {
+      const parts = [`${docs}${derives(["Clone", "Debug", "Eq", "Hash", "PartialEq"])}pub struct ${item.rustName}(pub String);\n`]
+      if (wantIn) {
+        parts.push(
+          `impl crate::FromValue for ${item.rustName} {\n    fn from_value(value: &serde_json::Value) -> core::result::Result<Self, crate::ParseError> {\n        crate::FromValue::from_value(value).map(Self)\n    }\n}\n`,
+        )
+      }
+      if (wantOut) {
+        parts.push(
+          `impl crate::ToValue for ${item.rustName} {\n    fn to_value(&self) -> serde_json::Value {\n        crate::ToValue::to_value(&self.0)\n    }\n}\n`,
+        )
+      }
+      return parts.join("\n")
+    }
     case "alias":
       return `${docs}pub type ${item.rustName} = ${rustType(model, item.body.target, from)};\n`
     case "literals": {
       const scope = new NameScope(`${item.cddl} literals`)
       const variants = item.body.values.map((value) => ({ value, name: scope.claim(literalVariant(value)) }))
-      const body = variants.map((variant) => `    #[serde(rename = ${rustString(variant.value)})]\n    ${variant.name},\n`).join("")
+      const body = variants.map((variant) => `    ${variant.name},\n`).join("")
       const asStr = variants.map((variant) => `            Self::${variant.name} => ${rustString(variant.value)},\n`).join("")
-      return `${docs}${derives(model, key, ["Copy"], true)}pub enum ${item.rustName} {\n${body}}\n\nimpl ${item.rustName} {\n    #[must_use]\n    pub fn as_str(self) -> &'static str {\n        match self {\n${asStr}        }\n    }\n}\n`
+      const parts = [
+        `${docs}${derives(["Clone", "Copy", "Debug", "Eq", "Hash", "PartialEq"])}pub enum ${item.rustName} {\n${body}}\n\nimpl ${item.rustName} {\n    #[must_use]\n    pub fn as_str(self) -> &'static str {\n        match self {\n${asStr}        }\n    }\n}\n`,
+      ]
+      if (wantIn) {
+        const arms = variants
+          .map((variant) => `            ${rustString(variant.value)} => Ok(Self::${variant.name}),\n`)
+          .join("")
+        parts.push(
+          `impl crate::FromValue for ${item.rustName} {\n    fn from_value(value: &serde_json::Value) -> core::result::Result<Self, crate::ParseError> {\n        match crate::as_str(value)? {\n${arms}            _ => Err(crate::err(${rustString(`invalid ${item.rustName}`)})),\n        }\n    }\n}\n`,
+        )
+      }
+      if (wantOut) {
+        parts.push(
+          `impl crate::ToValue for ${item.rustName} {\n    fn to_value(&self) -> serde_json::Value {\n        crate::str_value(self.as_str())\n    }\n}\n`,
+        )
+      }
+      return parts.join("\n")
     }
     case "struct": {
       const scope = new NameScope(`${item.cddl} fields`)
       const fields = item.body.fields.map((field) => {
-        const name = scope.claim(fieldName(field.json))
-        const attributes: string[] = []
-        if (name.replace(/^r#/, "") !== field.json) attributes.push(`rename = ${rustString(field.json)}`)
+        const rust = scope.claim(fieldName(field.json))
         const inner = rustType(model, boxCycles(model, key, field.type), from)
-        if (field.optional) {
-          attributes.push(`default`, `skip_serializing_if = "Option::is_none"`, `deserialize_with = "crate::present"`)
-          return `${attributes.length > 0 ? `    #[serde(${attributes.join(", ")})]\n` : ""}    pub ${name}: Option<${inner}>,\n`
-        }
-        if (field.type.kind === "nullable") attributes.push(`deserialize_with = "crate::required"`)
-        return `${attributes.length > 0 ? `    #[serde(${attributes.join(", ")})]\n` : ""}    pub ${name}: ${inner},\n`
+        return { json: field.json, rust, inner, optional: field.optional }
       })
+      const declLines = fields.map((field) =>
+        `    pub ${field.rust}: ${field.optional ? `Option<${field.inner}>` : field.inner},\n`,
+      )
+      let restInfo: { readonly rust: string; readonly isMap: boolean } | undefined
       if (item.body.rest !== undefined) {
         const restName = scope.claim("extensible")
-        const restType = item.body.rest.kind === "primitive" && item.body.rest.rust === "serde_json::Value"
+        const isValueMap = item.body.rest.kind === "primitive" && item.body.rest.rust === "serde_json::Value"
+        const restType = isValueMap
           ? "serde_json::Map<String, serde_json::Value>"
           : `std::collections::BTreeMap<String, ${rustType(model, item.body.rest, from)}>`
-        fields.push(`    #[serde(flatten)]\n    pub ${restName}: ${restType},\n`)
+        declLines.push(`    pub ${restName}: ${restType},\n`)
+        restInfo = { rust: restName, isMap: isValueMap }
       }
       const defaultable = item.body.fields.every((field) => field.optional)
-      const extra = defaultable ? ["Default"] : []
+      const traits = defaultable ? ["Clone", "Default"] : ["Clone"]
       const name = item.rustName
       if (CLOSED_MAPS.has(item.cddl) && item.body.rest !== undefined) throw new Error(`${item.cddl} is extensible, so it cannot be closed`)
-      return `${docs}${derives(model, key, extra, true)}#[serde(remote = "Self"${CLOSED_MAPS.has(item.cddl) ? ", deny_unknown_fields" : ""})]\npub struct ${name} {\n${fields.join("")}}\n\nimpl serde::Serialize for ${name} {\n    fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {\n        ${name}::serialize(self, serializer)\n    }\n}\n\nimpl<'de> serde::Deserialize<'de> for ${name} {\n    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {\n        ${name}::deserialize(crate::MapOnly(deserializer))\n    }\n}\n`
+      const parts = [`${docs}${derives(traits)}pub struct ${name} {\n${declLines.join("")}}\n`]
+      const known = fields.map((field) => rustString(field.json)).join(", ")
+      if (wantIn) {
+        const reject = CLOSED_MAPS.has(item.cddl) ? `        crate::reject_unknown(map, &[${known}])?;\n` : ""
+        if (fields.length === 0 && restInfo === undefined) {
+          parts.push(
+            `impl crate::FromValue for ${name} {\n    fn from_value(value: &serde_json::Value) -> core::result::Result<Self, crate::ParseError> {\n        let _ = crate::as_object(value)?;\n        Ok(Self {})\n    }\n}\n`,
+          )
+        } else {
+          const inits = fields.map((field) =>
+            field.optional
+              ? `            ${field.rust}: crate::opt_parse(map, ${rustString(field.json)})?,\n`
+              : `            ${field.rust}: crate::req_parse(map, ${rustString(field.json)})?,\n`,
+          )
+          if (restInfo !== undefined) {
+            inits.push(
+              restInfo.isMap
+                ? `            ${restInfo.rust}: crate::parse_rest_values(map, &[${known}]),\n`
+                : `            ${restInfo.rust}: crate::parse_rest_map(map, &[${known}])?,\n`,
+            )
+          }
+          parts.push(
+            `impl crate::FromValue for ${name} {\n    fn from_value(value: &serde_json::Value) -> core::result::Result<Self, crate::ParseError> {\n        let map = crate::as_object(value)?;\n${reject}        Ok(Self {\n${inits.join("")}        })\n    }\n}\n`,
+          )
+        }
+      }
+      if (wantOut) {
+        if (fields.length === 0 && restInfo === undefined) {
+          parts.push(
+            `impl crate::ToValue for ${name} {\n    fn to_value(&self) -> serde_json::Value {\n        serde_json::Value::Object(serde_json::Map::new())\n    }\n}\n`,
+          )
+        } else {
+          const puts = fields.map((field) =>
+            field.optional
+              ? `        crate::put_opt(&mut map, ${rustString(field.json)}, self.${field.rust}.as_ref());\n`
+              : `        crate::put_val(&mut map, ${rustString(field.json)}, &self.${field.rust});\n`,
+          )
+          if (restInfo !== undefined) {
+            puts.push(
+              restInfo.isMap
+                ? `        crate::extend_map(&mut map, &self.${restInfo.rust});\n`
+                : `        crate::extend_btree(&mut map, &self.${restInfo.rust});\n`,
+            )
+          }
+          parts.push(
+            `impl crate::ToValue for ${name} {\n    fn to_value(&self) -> serde_json::Value {\n        let mut map = serde_json::Map::new();\n${puts.join("")}        serde_json::Value::Object(map)\n    }\n}\n`,
+          )
+        }
+      }
+      return parts.join("\n")
     }
     case "union":
-      return emitUnion(model, key, item, item.body, docs)
+      return emitUnion(model, item, item.body, docs, wantIn, wantOut)
     case "number":
-      return emitNumber(model, key, item, item.body, docs)
+      return emitNumber(item, item.body, docs, wantIn, wantOut)
   }
 }
 
@@ -782,7 +871,7 @@ function saturate(body: NumberItem): string {
   return "value"
 }
 
-function emitNumber(model: Model, key: string, item: Item, body: NumberItem, docs: string): string {
+function emitNumber(item: Item, body: NumberItem, docs: string, wantIn: boolean, wantOut: boolean): string {
   const name = item.rustName
   const checks: string[] = []
   const consts: string[] = []
@@ -798,7 +887,6 @@ function emitNumber(model: Model, key: string, item: Item, body: NumberItem, doc
   if (checks.length === 2 && body.minimum?.exclusive === false) {
     checks.splice(0, 2, `(Self::MIN..${body.maximum?.exclusive === true ? "" : "="}Self::MAX).contains(&value)`)
   }
-  const range = `${body.minimum === undefined ? "" : `${body.minimum.exclusive ? "(" : "["}${body.minimum.value}`}, ${body.maximum === undefined ? "" : `${body.maximum.value}${body.maximum.exclusive ? ")" : "]"}`}`
   const integer = body.rust !== "f64"
   const fromU32 = integer && (body.minimum?.value ?? 0) <= 0 && (body.maximum?.value ?? Infinity) >= 4294967295
   const fromI32 = body.rust === "i64" && (body.minimum?.value ?? -Infinity) <= -2147483648 && (body.maximum?.value ?? Infinity) >= 2147483647
@@ -811,69 +899,104 @@ function emitNumber(model: Model, key: string, item: Item, body: NumberItem, doc
   const saturating = integer
     ? `\n    #[must_use]\n    pub fn saturating(value: ${body.rust}) -> Self {\n        Self(${saturate(body)})\n    }\n`
     : ""
-  const decode = body.rust === "f64"
-    ? `        let value = <f64 as serde::Deserialize>::deserialize(deserializer)?;\n        Self::new(value)`
-    : `        let value = crate::integer(deserializer)?;\n        ${body.rust}::try_from(value).ok().and_then(Self::new)`
-  return `${docs}${derives(model, key, ["Copy"], false)}pub struct ${name}(${body.rust});\n\nimpl ${name} {\n${consts.join("")}\n    #[must_use]\n    pub fn new(value: ${body.rust}) -> Option<Self> {\n        if ${checks.join(" && ")} {\n            Some(Self(value))\n        } else {\n            None\n        }\n    }\n${saturating}\n    #[must_use]\n    pub fn get(self) -> ${body.rust} {\n        self.0\n    }\n}\n${lossless}\nimpl serde::Serialize for ${name} {\n    fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {\n        serde::Serialize::serialize(&self.0, serializer)\n    }\n}\n\nimpl<'de> serde::Deserialize<'de> for ${name} {\n    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {\n${decode}.ok_or_else(|| serde::de::Error::custom(format!(${rustString(`${name} must be in ${range}: {value}`)})))\n    }\n}\n`
+  const traits = integer ? ["Clone", "Copy", "Debug", "Eq", "Hash", "PartialEq"] : ["Clone", "Copy", "Debug", "PartialEq"]
+  const parts = [
+    `${docs}${derives(traits)}pub struct ${name}(${body.rust});\n\nimpl ${name} {\n${consts.join("")}\n    #[must_use]\n    pub fn new(value: ${body.rust}) -> Option<Self> {\n        if ${checks.join(" && ")} {\n            Some(Self(value))\n        } else {\n            None\n        }\n    }\n${saturating}\n    #[must_use]\n    pub fn get(self) -> ${body.rust} {\n        self.0\n    }\n}\n${lossless}`,
+  ]
+  if (wantIn) {
+    const decode = body.rust === "f64"
+      ? `        let value = crate::parse_f64(value)?;\n        Self::new(value)`
+      : `        let value = crate::parse_integer(value)?;\n        ${body.rust}::try_from(value).ok().and_then(Self::new)`
+    parts.push(
+      `impl crate::FromValue for ${name} {\n    fn from_value(value: &serde_json::Value) -> core::result::Result<Self, crate::ParseError> {\n${decode}.ok_or_else(|| crate::err(${rustString(`${name} out of range`)}))\n    }\n}\n`,
+    )
+  }
+  if (wantOut) {
+    parts.push(
+      `impl crate::ToValue for ${name} {\n    fn to_value(&self) -> serde_json::Value {\n        crate::ToValue::to_value(&self.0)\n    }\n}\n`,
+    )
+  }
+  return parts.join("\n")
 }
 
-function emitUnion(model: Model, key: string, item: Item, body: UnionItem, docs: string): string {
+function emitUnion(model: Model, item: Item, body: UnionItem, docs: string, wantIn: boolean, wantOut: boolean): string {
   const from = item.module
   const variants = body.variants
     .map((variant) => (variant.type === undefined ? `    ${variant.name},\n` : `    ${variant.name}(${rustType(model, variant.type, from)}),\n`))
     .join("")
-  const serialize = body.variants
-    .map((variant) => {
-      if (variant.type !== undefined) return `            Self::${variant.name}(value) => value.serialize(serializer),\n`
-      const literal = variant.literal
-      if (typeof literal === "string") return `            Self::${variant.name} => serializer.serialize_str(${rustString(literal)}),\n`
-      if (typeof literal === "boolean") return `            Self::${variant.name} => serializer.serialize_bool(${literal}),\n`
-      return `            Self::${variant.name} => serializer.serialize_f64(${Number.isInteger(literal) ? `${literal}.0` : String(literal)}),\n`
-    })
-    .join("")
-  const literalChecks = body.variants
-    .filter((variant) => variant.type === undefined)
-    .map((variant) => {
-      const literal = variant.literal
-      return `        if value == serde_json::json!(${typeof literal === "string" ? rustString(literal) : String(literal)}) {\n            return Ok(Self::${variant.name});\n        }\n`
-    })
-    .join("")
-  const typed = body.variants.filter((variant): variant is UnionVariant & { readonly type: RType } => variant.type !== undefined)
-  const tag = typed.length === 0 ? undefined : tagField(model, typed)
-  const keys = typed.length < 2 || tag !== undefined ? undefined : distinguishingKeys(model, typed)
-  let dispatch: string
-  if (keys !== undefined && body.exclusive) {
-    const presence = keys.map((key) => `value.get(${rustString(key)}).is_some()`).join(", ")
-    const arms = typed
-      .map((variant, index) => {
-        const pattern = keys.map((_, other) => String(other === index)).join(", ")
-        return `            (${pattern}) => serde_json::from_value(value).map(Self::${variant.name}).map_err(serde::de::Error::custom),\n`
-      })
-      .join("")
-    dispatch = `        match (${presence}) {\n${arms}            _ => Err(serde::de::Error::custom(format!(${rustString(`${item.rustName} needs exactly one of ${keys.join(", ")}: {value}`)}))),\n        }\n`
-  } else if (keys !== undefined) {
-    const arms = typed
-      .map((variant, index) => `        if value.get(${rustString(keys[index] ?? "")}).is_some() {\n            return serde_json::from_value(value).map(Self::${variant.name}).map_err(serde::de::Error::custom);\n        }\n`)
-      .join("")
-    dispatch = `${arms}        Err(serde::de::Error::custom(format!(${rustString(`${item.rustName} needs one of ${keys.join(", ")}: {value}`)})))\n`
-  } else if (typed.length === 0) {
-    dispatch = `        Err(serde::de::Error::custom(format!(${rustString(`${item.rustName} is not one of its literals: {value}`)})))\n`
-  } else if (tag !== undefined) {
-    const arms = typed
+  const parts = [`${docs}${derives(["Clone"])}pub enum ${item.rustName} {\n${variants}}\n`]
+  if (wantIn) {
+    const literalChecks = body.variants
+      .filter((variant) => variant.type === undefined)
       .map((variant) => {
-        const values = model.tagValues(variant.type, tag) ?? []
-        const pattern = `Some(${values.map((value) => rustString(value)).join(" | ")})`
-        return `            ${pattern} => serde_json::from_value(value).map(Self::${variant.name}).map_err(serde::de::Error::custom),\n`
+        const literal = variant.literal
+        if (typeof literal === "string") {
+          return `        if value.as_str() == Some(${rustString(literal)}) {\n            return Ok(Self::${variant.name});\n        }\n`
+        }
+        if (typeof literal === "boolean") {
+          return `        if value.as_bool() == Some(${String(literal)}) {\n            return Ok(Self::${variant.name});\n        }\n`
+        }
+        if (typeof literal === "number" && Number.isInteger(literal)) {
+          return `        if value.as_i64() == Some(${String(literal)}) {\n            return Ok(Self::${variant.name});\n        }\n`
+        }
+        return `        if value.as_f64() == Some(${String(literal)}) {\n            return Ok(Self::${variant.name});\n        }\n`
       })
       .join("")
-    dispatch = `        match value.get(${rustString(tag)}).and_then(serde_json::Value::as_str) {\n${arms}            _ => Err(serde::de::Error::custom(format!(${rustString(`${item.rustName} has no variant for {}: {value}`)}, ${rustString(tag)}))),\n        }\n`
-  } else {
-    const tries = typed
-      .map((variant) => `        if let Ok(parsed) = serde_json::from_value(value.clone()) {\n            return Ok(Self::${variant.name}(parsed));\n        }\n`)
-      .join("")
-    dispatch = `${tries}        Err(serde::de::Error::custom(format!(${rustString(`${item.rustName} matches none of its variants: {value}`)})))\n`
+    const typed = body.variants.filter((variant): variant is UnionVariant & { readonly type: RType } => variant.type !== undefined)
+    const tag = typed.length === 0 ? undefined : tagField(model, typed)
+    const keys = typed.length < 2 || tag !== undefined ? undefined : distinguishingKeys(model, typed)
+    let dispatch: string
+    if (keys !== undefined && body.exclusive) {
+      const presence = keys.map((key) => `value.get(${rustString(key)}).is_some()`).join(", ")
+      const arms = typed
+        .map((variant, index) => {
+          const pattern = keys.map((_, other) => String(other === index)).join(", ")
+          return `            (${pattern}) => crate::FromValue::from_value(value).map(Self::${variant.name}),\n`
+        })
+        .join("")
+      dispatch = `        match (${presence}) {\n${arms}            _ => Err(crate::err(${rustString(`invalid ${item.rustName}`)})),\n        }\n`
+    } else if (keys !== undefined) {
+      const arms = typed
+        .map((variant, index) => `        if value.get(${rustString(keys[index] ?? "")}).is_some() {\n            return crate::FromValue::from_value(value).map(Self::${variant.name});\n        }\n`)
+        .join("")
+      dispatch = `${arms}        Err(crate::err(${rustString(`invalid ${item.rustName}`)}))\n`
+    } else if (typed.length === 0) {
+      dispatch = `        Err(crate::err(${rustString(`invalid ${item.rustName}`)}))\n`
+    } else if (tag !== undefined) {
+      const arms = typed
+        .map((variant) => {
+          const values = model.tagValues(variant.type, tag) ?? []
+          const pattern = `Some(${values.map((value) => rustString(value)).join(" | ")})`
+          return `            ${pattern} => crate::FromValue::from_value(value).map(Self::${variant.name}),\n`
+        })
+        .join("")
+      dispatch = `        match value.get(${rustString(tag)}).and_then(serde_json::Value::as_str) {\n${arms}            _ => Err(crate::err(${rustString(`invalid ${item.rustName}`)})),\n        }\n`
+    } else {
+      const tries = typed
+        .map((variant) => `        if let Ok(parsed) = crate::FromValue::from_value(value) {\n            return Ok(Self::${variant.name}(parsed));\n        }\n`)
+        .join("")
+      dispatch = `${tries}        Err(crate::err(${rustString(`invalid ${item.rustName}`)}))\n`
+    }
+    parts.push(
+      `impl crate::FromValue for ${item.rustName} {\n    fn from_value(value: &serde_json::Value) -> core::result::Result<Self, crate::ParseError> {\n${literalChecks}${dispatch}    }\n}\n`,
+    )
   }
-  return `${docs}${derives(model, key, [], false)}pub enum ${item.rustName} {\n${variants}}\n\nimpl serde::Serialize for ${item.rustName} {\n    fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {\n        match self {\n${serialize}        }\n    }\n}\n\nimpl<'de> serde::Deserialize<'de> for ${item.rustName} {\n    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {\n        let value = <serde_json::Value as serde::Deserialize>::deserialize(deserializer)?;\n${literalChecks}${dispatch}    }\n}\n`
+  if (wantOut) {
+    const serialize = body.variants
+      .map((variant) => {
+        if (variant.type !== undefined) return `            Self::${variant.name}(value) => crate::ToValue::to_value(value),\n`
+        const literal = variant.literal
+        if (typeof literal === "string") return `            Self::${variant.name} => crate::str_value(${rustString(literal)}),\n`
+        if (typeof literal === "boolean") return `            Self::${variant.name} => serde_json::Value::Bool(${String(literal)}),\n`
+        if (typeof literal === "number" && Number.isInteger(literal)) return `            Self::${variant.name} => serde_json::Value::from(${String(literal)}_i64),\n`
+        return `            Self::${variant.name} => crate::ToValue::to_value(&${String(literal)}_f64),\n`
+      })
+      .join("")
+    parts.push(
+      `impl crate::ToValue for ${item.rustName} {\n    fn to_value(&self) -> serde_json::Value {\n        match self {\n${serialize}        }\n    }\n}\n`,
+    )
+  }
+  return parts.join("\n")
 }
 
 interface StructKeys {
@@ -958,11 +1081,29 @@ export function emitBidiRust(protocol: BidiProtocol, config: BidiRustConfig): st
   const markers = new Map<string, { readonly module: string; readonly rustName: string }>()
   for (const member of [...commands, ...events]) markers.set(member.definition, model.claimMarker(member.definition))
   const params = new Map<string, RType>()
-  for (const member of [...commands, ...events]) {
-    params.set(member.method, model.reference(member.params))
-    if (member.result !== undefined) params.set(`${member.method}#result`, model.reference(member.result))
+  const inputRoots: Array<RType> = []
+  const outputRoots: Array<RType> = []
+  for (const command of commands) {
+    const paramType = model.reference(command.params)
+    params.set(command.method, paramType)
+    inputRoots.push(paramType)
+    if (command.result !== undefined) {
+      const resultType = model.reference(command.result)
+      params.set(`${command.method}#result`, resultType)
+      outputRoots.push(resultType)
+    }
   }
-  for (const root of EXTRA_ROOTS) model.reference(root)
+  for (const event of events) {
+    const paramType = model.reference(event.params)
+    params.set(event.method, paramType)
+    outputRoots.push(paramType)
+  }
+  for (const root of EXTRA_INPUT_ROOTS) inputRoots.push(model.reference(root))
+  for (const root of EXTRA_OUTPUT_ROOTS) outputRoots.push(model.reference(root))
+  const directions: Directions = {
+    input: collectReachable(model, inputRoots),
+    output: collectReachable(model, outputRoots),
+  }
 
   const byModule = new Map<string, Array<string>>()
   const push = (module: string, text: string): void => {
@@ -971,7 +1112,7 @@ export function emitBidiRust(protocol: BidiProtocol, config: BidiRustConfig): st
     byModule.set(module, list)
   }
   for (const [key, item] of [...model.items()].sort(([left], [right]) => left.localeCompare(right))) {
-    push(item.module, emitItem(model, key, item))
+    push(item.module, emitItem(model, key, item, directions))
   }
   for (const command of commands) {
     const marker = markers.get(command.definition)
@@ -979,14 +1120,14 @@ export function emitBidiRust(protocol: BidiProtocol, config: BidiRustConfig): st
     const paramsType = params.get(command.method)
     const resultType = params.get(`${command.method}#result`)
     if (paramsType === undefined || resultType === undefined) throw new Error("unreachable params")
-    push(marker.module, `/// <${link(command.definition)}> — \`${command.method}\`\n#[derive(Clone, Copy, Debug)]\npub struct ${marker.rustName};\n\nimpl crate::Method for ${marker.rustName} {\n    const NAME: &'static str = ${rustString(command.method)};\n    type Params = ${rustType(model, paramsType, marker.module)};\n    type Result = ${rustType(model, resultType, marker.module)};\n}\n`)
+    push(marker.module, `/// <${link(command.definition)}> — \`${command.method}\`\n#[derive(Clone, Copy)]\npub struct ${marker.rustName};\n\nimpl crate::Method for ${marker.rustName} {\n    const NAME: &'static str = ${rustString(command.method)};\n    type Params = ${rustType(model, paramsType, marker.module)};\n    type Result = ${rustType(model, resultType, marker.module)};\n}\n`)
   }
   for (const event of events) {
     const marker = markers.get(event.definition)
     if (marker === undefined) throw new Error("unreachable marker")
     const paramsType = params.get(event.method)
     if (paramsType === undefined) throw new Error("unreachable params")
-    push(marker.module, `/// <${link(event.definition)}> — \`${event.method}\`\n#[derive(Clone, Copy, Debug)]\npub struct ${marker.rustName};\n\nimpl crate::Event for ${marker.rustName} {\n    const METHOD: &'static str = ${rustString(event.method)};\n    type Params = ${rustType(model, paramsType, marker.module)};\n}\n`)
+    push(marker.module, `/// <${link(event.definition)}> — \`${event.method}\`\n#[derive(Clone, Copy)]\npub struct ${marker.rustName};\n\nimpl crate::EventMethod for ${marker.rustName} {\n    const METHOD: &'static str = ${rustString(event.method)};\n    type Params = ${rustType(model, paramsType, marker.module)};\n}\n`)
   }
   const commandModules = new Map<string, Array<Method>>()
   for (const command of commands) {
@@ -1009,10 +1150,10 @@ export function emitBidiRust(protocol: BidiProtocol, config: BidiRustConfig): st
       .map((command) => {
         const marker = markers.get(command.definition)
         if (marker === undefined) throw new Error("unreachable")
-        return `            ${rustString(command.method)} => serde_json::from_value(params).map(Self::${marker.rustName}).map_err(crate::CommandError::InvalidParams),\n`
+        return `            ${rustString(command.method)} => crate::FromValue::from_value(params).map(Self::${marker.rustName}).map_err(crate::CommandError::InvalidParams),\n`
       })
       .join("")
-    push(module, `#[derive(Clone, Debug, PartialEq)]\npub enum Command {\n${variants}}\n\nimpl Command {\n    pub(crate) fn parse(method: &str, params: serde_json::Value) -> core::result::Result<Self, crate::CommandError> {\n        match method {\n${arms}            _ => Err(crate::CommandError::UnknownCommand),\n        }\n    }\n}\n`)
+    push(module, `#[derive(Clone)]\npub enum Command {\n${variants}}\n\nimpl Command {\n    pub(crate) fn parse(method: &str, params: &serde_json::Value) -> core::result::Result<Self, crate::CommandError> {\n        match method {\n${arms}            _ => Err(crate::CommandError::UnknownCommand),\n        }\n    }\n}\n`)
   }
   const moduleNames = [...byModule.keys()].filter((module) => module !== "").sort()
   const rootItems = byModule.get("") ?? []
@@ -1034,14 +1175,75 @@ export function emitBidiRust(protocol: BidiProtocol, config: BidiRustConfig): st
     .sort(([left], [right]) => left.localeCompare(right))
     .map(([prefix, module]) => `            Some(${rustString(prefix)}) => ${module}::Command::parse(method, params).map(Self::${upperCamel(module)}),\n`)
     .join("")
-  const root = `#[rustfmt::skip]\n#[derive(Clone, Debug, PartialEq)]\npub enum Command {\n${rootVariants}}\n\n#[rustfmt::skip]\nimpl Command {\n    /// <${SPEC}/#handle-an-incoming-message>\n    pub fn parse(method: &str, params: serde_json::Value) -> Result<Self, CommandError> {\n        match method.rsplit_once('.').map(|(module, _)| module) {\n${rootArms}            _ => Err(CommandError::UnknownCommand),\n        }\n    }\n}\n`
+  const root = `#[rustfmt::skip]\n#[derive(Clone)]\npub enum Command {\n${rootVariants}}\n\n#[rustfmt::skip]\nimpl Command {\n    /// <${SPEC}/#handle-an-incoming-message>\n    pub fn parse(method: &str, params: &serde_json::Value) -> Result<Self, CommandError> {\n        match method.rsplit_once('.').map(|(module, _)| module) {\n${rootArms}            _ => Err(CommandError::UnknownCommand),\n        }\n    }\n}\n`
   return [
     `// ${SPEC}/\n`,
     rootItems.map(skipEach).join("\n"),
     modules,
     root,
+    envelopes(protocol),
     SUPPORT,
   ].join("\n")
+}
+
+// https://w3c.github.io/webdriver-bidi/#protocol — the message envelopes: \`result:\`|\`params:\` carry one command's or event's own types, so the structs are generic where the CDDL unions every module's result or event
+function envelopes(protocol: BidiProtocol): string {
+  const success = envelopeTag(protocol, "CommandResponse", ["type", "id", "result"], ["Extensible"], "success")
+  const error = envelopeTag(
+    protocol,
+    "ErrorResponse",
+    ["type", "id", "error", "message", "stacktrace"],
+    ["Extensible"],
+    "error",
+  )
+  const event = envelopeTag(protocol, "Event", ["type"], ["EventData", "Extensible"], "event")
+  const tag = (name: string, variant: string, literal: string, withFrom: boolean): string => {
+    const fromImpl = withFrom
+      ? `\n#[rustfmt::skip]\nimpl crate::FromValue for ${name}Type {\n    fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {\n        match crate::as_str(value)? {\n            ${rustString(literal)} => Ok(Self::${variant}),\n            _ => Err(crate::err(${rustString(`invalid ${name}Type`)})),\n        }\n    }\n}\n`
+      : ""
+    return `#[rustfmt::skip]\n/// <${SPEC}/#protocol> — \`${name}.type\`\n#[derive(Clone, Copy, Eq, Hash, PartialEq)]\npub enum ${name}Type {\n    ${variant},\n}\n\n#[rustfmt::skip]\nimpl ${name}Type {\n    #[must_use]\n    pub fn as_str(self) -> &'static str {\n        match self {\n            Self::${variant} => ${rustString(literal)},\n        }\n    }\n}\n\n#[rustfmt::skip]\nimpl crate::ToValue for ${name}Type {\n    fn to_value(&self) -> serde_json::Value {\n        crate::str_value(self.as_str())\n    }\n}\n${fromImpl}`
+  }
+  return [
+    `#[rustfmt::skip]\n/// <${SPEC}/#protocol> — \`CommandResponse\`\n#[derive(Clone)]\npub struct CommandResponse<R> {\n    pub r#type: CommandResponseType,\n    pub id: JsUint,\n    pub result: R,\n    pub extensible: serde_json::Map<String, serde_json::Value>,\n}\n\n#[rustfmt::skip]\nimpl<R: crate::ToValue> crate::ToValue for CommandResponse<R> {\n    fn to_value(&self) -> serde_json::Value {\n        let mut map = serde_json::Map::new();\n        crate::put(&mut map, "type", self.r#type.to_value());\n        crate::put(&mut map, "id", self.id.to_value());\n        crate::put(&mut map, "result", self.result.to_value());\n        crate::extend_map(&mut map, &self.extensible);\n        serde_json::Value::Object(map)\n    }\n}\n`,
+    tag("CommandResponse", "Success", success, false),
+    `#[rustfmt::skip]\n/// <${SPEC}/#protocol> — \`ErrorResponse\`\n#[derive(Clone)]\npub struct ErrorResponse {\n    pub r#type: ErrorResponseType,\n    pub id: Nullable<JsUint>,\n    pub error: ErrorCode,\n    pub message: String,\n    pub stacktrace: Option<String>,\n    pub extensible: serde_json::Map<String, serde_json::Value>,\n}\n\n#[rustfmt::skip]\nimpl crate::ToValue for ErrorResponse {\n    fn to_value(&self) -> serde_json::Value {\n        let mut map = serde_json::Map::new();\n        crate::put_val(&mut map, "type", &self.r#type);\n        crate::put_val(&mut map, "id", &self.id);\n        crate::put_val(&mut map, "error", &self.error);\n        crate::put_val(&mut map, "message", &self.message);\n        crate::put_opt(&mut map, "stacktrace", self.stacktrace.as_ref());\n        crate::extend_map(&mut map, &self.extensible);\n        serde_json::Value::Object(map)\n    }\n}\n\n#[rustfmt::skip]\nimpl crate::FromValue for ErrorResponse {\n    fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {\n        let map = crate::as_object(value)?;\n        Ok(Self {\n            r#type: crate::req_parse(map, "type")?,\n            id: crate::req_parse(map, "id")?,\n            error: crate::req_parse(map, "error")?,\n            message: crate::req_parse(map, "message")?,\n            stacktrace: crate::opt_parse(map, "stacktrace")?,\n            extensible: crate::parse_rest_values(map, &["type", "id", "error", "message", "stacktrace"]),\n        })\n    }\n}\n`,
+    tag("ErrorResponse", "Error", error, true),
+    `#[rustfmt::skip]\n/// <${SPEC}/#protocol> — \`Event\`\n#[derive(Clone)]\npub struct Event<P> {\n    pub r#type: EventType,\n    pub method: String,\n    pub params: P,\n    pub extensible: serde_json::Map<String, serde_json::Value>,\n}\n\n#[rustfmt::skip]\nimpl<P: crate::ToValue> crate::ToValue for Event<P> {\n    fn to_value(&self) -> serde_json::Value {\n        let mut map = serde_json::Map::new();\n        crate::put(&mut map, "type", self.r#type.to_value());\n        crate::put(&mut map, "method", self.method.to_value());\n        crate::put(&mut map, "params", self.params.to_value());\n        crate::extend_map(&mut map, &self.extensible);\n        serde_json::Value::Object(map)\n    }\n}\n`,
+    tag("Event", "Event", event, false),
+  ].join("\n")
+}
+
+function envelopeTag(
+  protocol: BidiProtocol,
+  definition: string,
+  fields: ReadonlyArray<string>,
+  spreads: ReadonlyArray<string>,
+  literal: string,
+): string {
+  const found = protocol.byName.get(definition)
+  if (found === undefined) throw new Error(`unresolved CDDL reference ${definition}`)
+  if (found.type.kind !== "group" || found.type.variants.length !== 1) {
+    throw new Error(`${definition} must be a single map for the envelope types`)
+  }
+  const entries = found.type.variants[0]?.entries ?? []
+  const names: string[] = []
+  for (const entry of entries) {
+    if (entry.kind === "field") {
+      names.push(entry.name)
+      continue
+    }
+    if (entry.kind !== "spread" || entry.type.kind !== "reference" || !spreads.includes(entry.type.name)) {
+      throw new Error(`${definition} has an unexpected entry for the envelope types`)
+    }
+  }
+  if (names.join(",") !== fields.join(",")) {
+    throw new Error(`${definition} fields ${names.join(", ")} do not match the envelope types`)
+  }
+  const tag = entries.find((entry) => entry.kind === "field" && entry.name === "type")
+  if (tag === undefined || tag.kind !== "field" || tag.type.kind !== "literal" || tag.type.value !== literal) {
+    throw new Error(`${definition}.type must be ${JSON.stringify(literal)} for the envelope types`)
+  }
+  return literal
 }
 
 function skipEach(text: string): string {
@@ -1055,24 +1257,44 @@ function indent(text: string): string {
     .join("\n")
 }
 
-const SUPPORT = `/// <https://w3c.github.io/webdriver-bidi/#commands>
+const SUPPORT = `pub trait FromValue: Sized {
+    fn from_value(value: &serde_json::Value) -> Result<Self, ParseError>;
+}
+
+pub trait ToValue {
+    #[must_use]
+    fn to_value(&self) -> serde_json::Value;
+}
+
+#[derive(Debug)]
+pub struct ParseError(String);
+
+impl core::fmt::Display for ParseError {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ParseError {}
+
+/// <https://w3c.github.io/webdriver-bidi/#commands>
 pub trait Method {
     const NAME: &'static str;
-    type Params: serde::de::DeserializeOwned;
-    type Result: serde::Serialize;
+    type Params: FromValue;
+    type Result: ToValue;
 }
 
 /// <https://w3c.github.io/webdriver-bidi/#events>
-pub trait Event {
+pub trait EventMethod {
     const METHOD: &'static str;
-    type Params: serde::Serialize;
+    type Params: ToValue;
 }
 
 /// <https://w3c.github.io/webdriver-bidi/#handle-an-incoming-message>
 #[derive(Debug)]
 pub enum CommandError {
     UnknownCommand,
-    InvalidParams(serde_json::Error),
+    InvalidParams(ParseError),
 }
 
 /// <https://www.rfc-editor.org/rfc/rfc8610#section-2.2.2> — \`T / null\`: a present null, distinct from a missing field
@@ -1082,27 +1304,27 @@ pub enum Nullable<T> {
     Value(T),
 }
 
-impl<T: serde::Serialize> serde::Serialize for Nullable<T> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+impl<T: ToValue> ToValue for Nullable<T> {
+    fn to_value(&self) -> serde_json::Value {
         match self {
-            Self::Null => serializer.serialize_none(),
-            Self::Value(value) => value.serialize(serializer),
+            Self::Null => serde_json::Value::Null,
+            Self::Value(value) => value.to_value(),
         }
     }
 }
 
-impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for Nullable<T> {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Ok(match Option::<T>::deserialize(deserializer)? {
-            Some(value) => Self::Value(value),
-            None => Self::Null,
-        })
+impl<T: FromValue> FromValue for Nullable<T> {
+    fn from_value(value: &serde_json::Value) -> Result<Self, ParseError> {
+        if value.is_null() {
+            Ok(Self::Null)
+        } else {
+            T::from_value(value).map(Self::Value)
+        }
     }
 }
 
 /// <https://www.rfc-editor.org/rfc/rfc8610#section-3.2> — \`[+T]\`: one or more
-#[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Serialize)]
-#[serde(transparent)]
+#[derive(Clone, Eq, Hash, PartialEq)]
 pub struct NonEmpty<T>(Vec<T>);
 
 impl<T> NonEmpty<T> {
@@ -1126,10 +1348,188 @@ impl<T> NonEmpty<T> {
     }
 }
 
-impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for NonEmpty<T> {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let items = Vec::<T>::deserialize(deserializer)?;
-        Self::new(items).ok_or_else(|| serde::de::Error::invalid_length(0, &"at least one element"))
+impl<T: ToValue> ToValue for NonEmpty<T> {
+    fn to_value(&self) -> serde_json::Value {
+        self.0.to_value()
+    }
+}
+
+impl<T: FromValue> FromValue for NonEmpty<T> {
+    fn from_value(value: &serde_json::Value) -> Result<Self, ParseError> {
+        let items = Vec::<T>::from_value(value)?;
+        Self::new(items).ok_or_else(|| err("expected at least one element"))
+    }
+}
+
+impl FromValue for String {
+    fn from_value(value: &serde_json::Value) -> Result<Self, ParseError> {
+        as_str(value).map(str::to_owned)
+    }
+}
+
+impl FromValue for bool {
+    fn from_value(value: &serde_json::Value) -> Result<Self, ParseError> {
+        value.as_bool().ok_or_else(|| err("expected a boolean"))
+    }
+}
+
+impl FromValue for i64 {
+    fn from_value(value: &serde_json::Value) -> Result<Self, ParseError> {
+        value.as_i64().ok_or_else(|| err("expected an integer"))
+    }
+}
+
+impl FromValue for u64 {
+    fn from_value(value: &serde_json::Value) -> Result<Self, ParseError> {
+        value
+            .as_u64()
+            .ok_or_else(|| err("expected an unsigned integer"))
+    }
+}
+
+impl FromValue for f64 {
+    fn from_value(value: &serde_json::Value) -> Result<Self, ParseError> {
+        parse_f64(value)
+    }
+}
+
+impl FromValue for serde_json::Value {
+    fn from_value(value: &serde_json::Value) -> Result<Self, ParseError> {
+        Ok(value.clone())
+    }
+}
+
+impl<T: FromValue> FromValue for Option<T> {
+    fn from_value(value: &serde_json::Value) -> Result<Self, ParseError> {
+        if value.is_null() {
+            Ok(None)
+        } else {
+            T::from_value(value).map(Some)
+        }
+    }
+}
+
+impl<T: FromValue> FromValue for Vec<T> {
+    fn from_value(value: &serde_json::Value) -> Result<Self, ParseError> {
+        let items = value.as_array().ok_or_else(|| err("expected an array"))?;
+        let mut out = Self::with_capacity(items.len());
+        for item in items {
+            out.push(T::from_value(item)?);
+        }
+        Ok(out)
+    }
+}
+
+impl<T: FromValue> FromValue for Box<T> {
+    fn from_value(value: &serde_json::Value) -> Result<Self, ParseError> {
+        T::from_value(value).map(Self::new)
+    }
+}
+
+impl<T: FromValue> FromValue for (T,) {
+    fn from_value(value: &serde_json::Value) -> Result<Self, ParseError> {
+        let items = as_array_len(value, 1)?;
+        Ok((T::from_value(&items[0])?,))
+    }
+}
+
+impl<A: FromValue, B: FromValue> FromValue for (A, B) {
+    fn from_value(value: &serde_json::Value) -> Result<Self, ParseError> {
+        let items = as_array_len(value, 2)?;
+        Ok((A::from_value(&items[0])?, B::from_value(&items[1])?))
+    }
+}
+
+impl ToValue for String {
+    fn to_value(&self) -> serde_json::Value {
+        serde_json::Value::String(self.clone())
+    }
+}
+
+impl ToValue for bool {
+    fn to_value(&self) -> serde_json::Value {
+        serde_json::Value::Bool(*self)
+    }
+}
+
+impl ToValue for i64 {
+    fn to_value(&self) -> serde_json::Value {
+        serde_json::Value::Number(serde_json::Number::from(*self))
+    }
+}
+
+impl ToValue for u64 {
+    fn to_value(&self) -> serde_json::Value {
+        serde_json::Value::Number(serde_json::Number::from(*self))
+    }
+}
+
+impl ToValue for f64 {
+    fn to_value(&self) -> serde_json::Value {
+        serde_json::Number::from_f64(*self)
+            .map_or(serde_json::Value::Null, serde_json::Value::Number)
+    }
+}
+
+impl ToValue for serde_json::Value {
+    fn to_value(&self) -> serde_json::Value {
+        self.clone()
+    }
+}
+
+impl<T: ToValue> ToValue for Option<T> {
+    fn to_value(&self) -> serde_json::Value {
+        match self {
+            Some(value) => value.to_value(),
+            None => serde_json::Value::Null,
+        }
+    }
+}
+
+impl<T: ToValue> ToValue for [T] {
+    fn to_value(&self) -> serde_json::Value {
+        serde_json::Value::Array(self.iter().map(ToValue::to_value).collect())
+    }
+}
+
+impl<T: ToValue> ToValue for Vec<T> {
+    fn to_value(&self) -> serde_json::Value {
+        self.as_slice().to_value()
+    }
+}
+
+impl<T: ToValue> ToValue for Box<T> {
+    fn to_value(&self) -> serde_json::Value {
+        (**self).to_value()
+    }
+}
+
+impl<T: ToValue + ?Sized> ToValue for &T {
+    fn to_value(&self) -> serde_json::Value {
+        (**self).to_value()
+    }
+}
+
+impl<T: ToValue> ToValue for (T,) {
+    fn to_value(&self) -> serde_json::Value {
+        serde_json::Value::Array(vec![self.0.to_value()])
+    }
+}
+
+impl<A: ToValue, B: ToValue> ToValue for (A, B) {
+    fn to_value(&self) -> serde_json::Value {
+        serde_json::Value::Array(vec![self.0.to_value(), self.1.to_value()])
+    }
+}
+
+impl<A: ToValue, B: ToValue, C: ToValue, D: ToValue> ToValue for (A, B, C, D) {
+    fn to_value(&self) -> serde_json::Value {
+        serde_json::Value::Array(vec![
+            self.0.to_value(),
+            self.1.to_value(),
+            self.2.to_value(),
+            self.3.to_value(),
+        ])
     }
 }
 
@@ -1162,77 +1562,170 @@ impl serde_json::ser::Formatter for JsNumberFormatter {
     }
 }
 
-/// <https://www.rfc-editor.org/rfc/rfc8610#section-3.2> — an optional field that is present must match its type, so null only where the type allows null
-fn present<'de, D: serde::Deserializer<'de>, T: serde::Deserialize<'de>>(
-    deserializer: D,
-) -> Result<Option<T>, D::Error> {
-    T::deserialize(deserializer).map(Some)
+#[cold]
+#[inline(never)]
+fn err(message: &str) -> ParseError {
+    ParseError(message.to_owned())
 }
 
-/// <https://www.rfc-editor.org/rfc/rfc8610#section-2.2.2> — a required \`T / null\` field must be present, even when its value is null
-fn required<'de, D: serde::Deserializer<'de>, T: serde::Deserialize<'de>>(
-    deserializer: D,
-) -> Result<T, D::Error> {
-    T::deserialize(deserializer)
+#[cold]
+#[inline(never)]
+fn missing_field(name: &str) -> ParseError {
+    ParseError(format!("missing field \`{name}\`"))
 }
 
-/// <https://www.rfc-editor.org/rfc/rfc8610#section-3.5.1> — a CDDL map matches a JSON object, never an array
-struct MapOnly<D>(D);
+// https://www.rfc-editor.org/rfc/rfc8610#section-3.5.1 — a CDDL map matches a JSON object, never an array
+#[inline(never)]
+fn as_object(
+    value: &serde_json::Value,
+) -> Result<&serde_json::Map<String, serde_json::Value>, ParseError> {
+    value.as_object().ok_or_else(|| err("expected an object"))
+}
 
-impl<'de, D: serde::Deserializer<'de>> serde::Deserializer<'de> for MapOnly<D> {
-    type Error = D::Error;
+#[inline(never)]
+fn as_str(value: &serde_json::Value) -> Result<&str, ParseError> {
+    value.as_str().ok_or_else(|| err("expected a string"))
+}
 
-    fn deserialize_any<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, D::Error> {
-        self.0.deserialize_any(visitor)
+#[inline(never)]
+fn as_array_len(value: &serde_json::Value, len: usize) -> Result<&[serde_json::Value], ParseError> {
+    let items = value.as_array().ok_or_else(|| err("expected an array"))?;
+    if items.len() != len {
+        return Err(err("unexpected tuple length"));
     }
+    Ok(items)
+}
 
-    fn deserialize_struct<V: serde::de::Visitor<'de>>(
-        self,
-        _name: &'static str,
-        _fields: &'static [&'static str],
-        visitor: V,
-    ) -> Result<V::Value, D::Error> {
-        self.0.deserialize_map(visitor)
-    }
+#[inline(never)]
+fn req_parse<T: FromValue>(
+    map: &serde_json::Map<String, serde_json::Value>,
+    name: &str,
+) -> Result<T, ParseError> {
+    let value = map.get(name).ok_or_else(|| missing_field(name))?;
+    T::from_value(value)
+}
 
-    serde::forward_to_deserialize_any! {
-        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf option unit
-        unit_struct newtype_struct seq tuple tuple_struct map enum identifier ignored_any
+// https://www.rfc-editor.org/rfc/rfc8610#section-3.2 — an optional field that is present must match its type, so null only where the type allows null
+#[inline(never)]
+fn opt_parse<T: FromValue>(
+    map: &serde_json::Map<String, serde_json::Value>,
+    name: &str,
+) -> Result<Option<T>, ParseError> {
+    match map.get(name) {
+        Some(value) => T::from_value(value).map(Some),
+        None => Ok(None),
     }
 }
 
-/// <https://www.rfc-editor.org/rfc/rfc8610#section-3.8.1> — an integer range matches a JSON number with no fraction, as Chromium and Firefox read \`640.0\`
-fn integer<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<i128, D::Error> {
-    struct Integer;
-
-    impl serde::de::Visitor<'_> for Integer {
-        type Value = i128;
-
-        fn expecting(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-            formatter.write_str("an integer")
-        }
-
-        fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<i128, E> {
-            Ok(i128::from(value))
-        }
-
-        fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<i128, E> {
-            Ok(i128::from(value))
-        }
-
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "an f64 with no fraction and a magnitude below 2^53 is an exact integer"
-        )]
-        fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<i128, E> {
-            if value.fract() == 0.0 && value.abs() < 9_007_199_254_740_992.0 {
-                Ok(value as i128)
-            } else {
-                Err(E::invalid_type(serde::de::Unexpected::Float(value), &self))
-            }
+#[inline(never)]
+fn reject_unknown(
+    map: &serde_json::Map<String, serde_json::Value>,
+    known: &[&str],
+) -> Result<(), ParseError> {
+    for key in map.keys() {
+        if !known.contains(&key.as_str()) {
+            return Err(err("unknown field"));
         }
     }
+    Ok(())
+}
 
-    deserializer.deserialize_any(Integer)
+#[inline(never)]
+fn parse_rest_values(
+    map: &serde_json::Map<String, serde_json::Value>,
+    known: &[&str],
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut out = serde_json::Map::new();
+    for (key, value) in map {
+        if !known.contains(&key.as_str()) {
+            out.insert(key.clone(), value.clone());
+        }
+    }
+    out
+}
+
+fn parse_rest_map<T: FromValue>(
+    map: &serde_json::Map<String, serde_json::Value>,
+    known: &[&str],
+) -> Result<std::collections::BTreeMap<String, T>, ParseError> {
+    let mut out = std::collections::BTreeMap::new();
+    for (key, value) in map {
+        if !known.contains(&key.as_str()) {
+            out.insert(key.clone(), T::from_value(value)?);
+        }
+    }
+    Ok(out)
+}
+
+#[inline(never)]
+fn put(map: &mut serde_json::Map<String, serde_json::Value>, key: &str, value: serde_json::Value) {
+    map.insert(key.to_owned(), value);
+}
+
+#[inline(never)]
+fn put_val<T: ToValue>(map: &mut serde_json::Map<String, serde_json::Value>, key: &str, value: &T) {
+    put(map, key, value.to_value());
+}
+
+#[inline(never)]
+fn put_opt<T: ToValue>(
+    map: &mut serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    value: Option<&T>,
+) {
+    if let Some(value) = value {
+        put(map, key, value.to_value());
+    }
+}
+
+#[inline(never)]
+fn extend_map(
+    map: &mut serde_json::Map<String, serde_json::Value>,
+    extra: &serde_json::Map<String, serde_json::Value>,
+) {
+    for (key, value) in extra {
+        map.insert(key.clone(), value.clone());
+    }
+}
+
+fn extend_btree<T: ToValue>(
+    map: &mut serde_json::Map<String, serde_json::Value>,
+    extra: &std::collections::BTreeMap<String, T>,
+) {
+    for (key, value) in extra {
+        map.insert(key.clone(), value.to_value());
+    }
+}
+
+#[inline(never)]
+fn str_value(value: &str) -> serde_json::Value {
+    serde_json::Value::String(value.to_owned())
+}
+
+#[inline(never)]
+fn parse_f64(value: &serde_json::Value) -> Result<f64, ParseError> {
+    value.as_f64().ok_or_else(|| err("expected a number"))
+}
+
+// https://www.rfc-editor.org/rfc/rfc8610#section-3.8.1 — an integer range matches a JSON number with no fraction, as Chromium and Firefox read \`640.0\`
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "an f64 with no fraction and a magnitude below 2^53 is an exact integer"
+)]
+#[inline(never)]
+fn parse_integer(value: &serde_json::Value) -> Result<i128, ParseError> {
+    if let Some(value) = value.as_i64() {
+        Ok(i128::from(value))
+    } else if let Some(value) = value.as_u64() {
+        Ok(i128::from(value))
+    } else if let Some(value) = value.as_f64() {
+        if value.fract() == 0.0 && value.abs() < 9_007_199_254_740_992.0 {
+            Ok(value as i128)
+        } else {
+            Err(err("expected an integer"))
+        }
+    } else {
+        Err(err("expected an integer"))
+    }
 }
 `

@@ -76,7 +76,8 @@ pub use history::{EntryId, HistoryEntry, HistorySnapshot, ImportedHistoryEntry};
 pub use intercept::{
     AuthAction, AuthChallenge, AuthCredentials, InterceptDecision, InterceptId, InterceptPhase,
     InterceptResolveError, InterceptRule, InterceptScope, NetworkBroker, NetworkEvent,
-    NetworkRequestId, UrlPattern, extract_auth_challenges, now_millis, wildcard_matches,
+    NetworkRequestId, ResourceType, UrlPattern, extract_auth_challenges, now_millis,
+    wildcard_matches,
 };
 pub use link::embedded::EmbeddedCarrier;
 #[cfg(not(target_family = "wasm"))]

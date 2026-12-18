@@ -11,8 +11,6 @@ use browser::{
     ExecuteScriptOptions, FrameId, FrameInfo, InterceptId, NetworkEvent, NetworkRequestId,
     PromptEvent, SameDocumentKind, ScreencastFrame, TabEvent, TabHandle, TabId, UserContextId,
 };
-use serde::Deserialize as _;
-use serde::de::value::StrDeserializer;
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc};
 
@@ -21,7 +19,7 @@ use cdp_protocol as protocol;
 use crate::core::dispatch;
 use crate::core::dispatch::{
     DispatchError, DispatchResult, RUNTIME_CLEAR_HANDLES, Request, Target, cdp_frame_id,
-    frame_object, push_event, reply_message, target_info, url_security_origin,
+    error_reply, frame_object, push_event, reply_message, target_info, url_security_origin,
 };
 use crate::core::files::{BoxFuture, FileReader};
 
@@ -1575,7 +1573,13 @@ impl Session {
         timestamp: f64,
         session: Option<&str>,
     ) {
-        let Some(request_id) = self.loader_ids.get(&tab).cloned() else {
+        // https://chromedevtools.github.io/devtools-protocol/tot/Network/#event-responseReceived — a streamed document commits on open before its body finishes, moving its loader id to current_loaders before NavigationResponded arrives.
+        let Some(request_id) = self
+            .loader_ids
+            .get(&tab)
+            .or_else(|| self.current_loaders.get(&tab))
+            .cloned()
+        else {
             return;
         };
         let encoded_len = response.body.len();
@@ -1643,7 +1647,12 @@ impl Session {
         timestamp: f64,
         session: Option<&str>,
     ) {
-        let args = match serde_json::from_str::<Vec<protocol::runtime::RemoteObject>>(args) {
+        let args = match serde_json::from_str::<Value>(args)
+            .map_err(|error| error.to_string())
+            .and_then(|value| {
+                <Vec<protocol::runtime::RemoteObject> as protocol::FromValue>::from_value(&value)
+                    .map_err(|error| error.to_string())
+            }) {
             Ok(args) => args,
             Err(error) => {
                 logging::error!(target: "cdp", "console arguments are not RemoteObjects: {error}");
@@ -1980,10 +1989,7 @@ impl Session {
             Ok(value) => value,
             Err(error) => {
                 return Outcome {
-                    reply: json!({
-                        "id": Value::Null,
-                        "error": {"code": -32700, "message": error.to_string()},
-                    }),
+                    reply: error_reply(&Value::Null, None, -32700, error.to_string()),
                     close: false,
                     deferred: false,
                     evaluation: None,
@@ -1993,10 +1999,7 @@ impl Session {
         let id = parsed.get("id").cloned().unwrap_or(Value::Null);
         let Some(method) = parsed.get("method").and_then(Value::as_str) else {
             return Outcome {
-                reply: json!({
-                    "id": id,
-                    "error": {"code": -32600, "message": "missing method"},
-                }),
+                reply: error_reply(&id, None, -32600, "missing method".to_owned()),
                 close: false,
                 deferred: false,
                 evaluation: None,
@@ -2252,7 +2255,7 @@ impl Session {
                     let failed = protocol::network::LoadingFailedEvent {
                         request_id: network_request_id(request_id),
                         timestamp: protocol::network::MonotonicTime(timestamp),
-                        r#type: resource_type_of(&resource_type),
+                        r#type: resource_type_of(resource_type),
                         error_text,
                         canceled: None,
                         blocked_reason: None,
@@ -2290,7 +2293,7 @@ impl Session {
             return;
         };
         let frame_id = protocol::page::FrameId(cdp_frame_id(tab_id, frame));
-        let resource_type = resource_type_of(&resource_type);
+        let resource_type = resource_type_of(resource_type);
         let request = network_request(url.clone(), method, headers);
         let owned_fetch = is_blocked
             && self
@@ -2368,7 +2371,7 @@ impl Session {
             request_id: fetch_request_id(request_id),
             request: network_request(url, method, request_headers),
             frame_id: protocol::page::FrameId(cdp_frame_id(tab_id, frame)),
-            resource_type: resource_type_of(&resource_type),
+            resource_type: resource_type_of(resource_type),
             response_error_reason: None,
             response_status_code: Some(i64::from(status)),
             response_status_text: Some(status_text),
@@ -2420,7 +2423,7 @@ impl Session {
             request_id: network_request_id(request_id),
             loader_id: protocol::network::LoaderId(self.current_loader(tab_id)),
             timestamp: protocol::network::MonotonicTime(timestamp),
-            r#type: resource_type_of(&resource_type),
+            r#type: resource_type_of(resource_type),
             response: protocol::network::Response {
                 from_disk_cache: Some(from_cache),
                 from_prefetch_cache: Some(false),
@@ -2758,14 +2761,16 @@ fn fetch_request_id(id: NetworkRequestId) -> protocol::fetch::RequestId {
 }
 
 // https://chromedevtools.github.io/devtools-protocol/tot/Network/#type-ResourceType
-fn resource_type_of(name: &str) -> protocol::network::ResourceType {
-    let name = StrDeserializer::<serde::de::value::Error>::new(name);
-    match protocol::network::ResourceType::deserialize(name) {
-        Ok(resource_type) => resource_type,
-        Err(error) => {
-            logging::error!(target: "cdp", "Network.ResourceType: {error}");
-            protocol::network::ResourceType::Other
-        }
+fn resource_type_of(resource_type: browser::ResourceType) -> protocol::network::ResourceType {
+    match resource_type {
+        browser::ResourceType::Document => protocol::network::ResourceType::Document,
+        browser::ResourceType::Stylesheet => protocol::network::ResourceType::Stylesheet,
+        browser::ResourceType::Image => protocol::network::ResourceType::Image,
+        browser::ResourceType::Font => protocol::network::ResourceType::Font,
+        browser::ResourceType::Script => protocol::network::ResourceType::Script,
+        browser::ResourceType::Fetch => protocol::network::ResourceType::Fetch,
+        browser::ResourceType::Ping => protocol::network::ResourceType::Ping,
+        browser::ResourceType::Other => protocol::network::ResourceType::Other,
     }
 }
 
@@ -3554,6 +3559,77 @@ mod tests {
             "unexpected reply: {:?}",
             messages[reply_index]
         );
+
+        browser.close().await.expect("close");
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation — a same-site navigation started in the renderer after a streamed browser navigation must still report Page.frameNavigated.
+    #[tokio::test(flavor = "current_thread")]
+    async fn renderer_initiated_navigation_after_streamed_goto_emits_frame_navigated() {
+        let origin = serve(vec![
+            ("/", "text/html", b"<!doctype html><p>first</p>"),
+            ("/next.html", "text/html", b"<!doctype html><p>next</p>"),
+        ])
+        .await;
+        let (browser, data_home) = test_browser();
+        let mut session = test_session(&browser);
+        let tab = browser
+            .handle()
+            .create_tab(&UserContextId::default_context())
+            .await
+            .expect("tab");
+        let session_id = session.mint(Target::Page(tab));
+
+        for (id, method) in [(1, "Page.enable"), (2, "Runtime.enable")] {
+            let cmd = json!({
+                "id": id,
+                "method": method,
+                "params": {},
+                "sessionId": session_id,
+            });
+            drop(session.handle(&cmd.to_string()).await);
+        }
+
+        let nav = json!({
+            "id": 3,
+            "method": "Page.navigate",
+            "params": { "url": format!("{origin}/") },
+            "sessionId": session_id,
+        });
+        let mut first = parsed(session.handle(&nav.to_string()).await.messages);
+        while !first.iter().any(|msg| msg.get("id") == Some(&json!(3))) {
+            let batch = rt::timeout(Duration::from_secs(10), session.wait())
+                .await
+                .unwrap_or_else(|_| panic!("waiting for Page.navigate reply: {first:?}"));
+            first.extend(parsed(batch));
+        }
+
+        let evaluate = json!({
+            "id": 4,
+            "method": "Runtime.evaluate",
+            "params": {
+                "expression": "window.location.href = '/next.html'",
+                "returnByValue": true,
+            },
+            "sessionId": session_id,
+        });
+        let mut messages = parsed(session.handle(&evaluate.to_string()).await.messages);
+        let expected_url = format!("{origin}/next.html");
+        let navigated = |messages: &[Value]| {
+            messages.iter().any(|msg| {
+                msg.get("method").and_then(Value::as_str) == Some("Page.frameNavigated")
+                    && msg["params"]["frame"]["url"].as_str() == Some(expected_url.as_str())
+            })
+        };
+        while !navigated(&messages) {
+            let batch = rt::timeout(Duration::from_secs(10), session.wait())
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("waiting for Page.frameNavigated to {expected_url}: {messages:?}")
+                });
+            messages.extend(parsed(batch));
+        }
 
         browser.close().await.expect("close");
         let _ = std::fs::remove_dir_all(data_home);
@@ -4464,6 +4540,40 @@ mod tests {
             );
         }
         page.close().await;
+    }
+
+    // https://html.spec.whatwg.org/multipage/document-lifecycle.html#completely-finish-loading — the initial about:blank document fires no load, so materializing it with load_html reports no document progress until a real navigation commits
+    #[tokio::test]
+    async fn the_initial_about_blank_document_fires_no_load() {
+        let (browser, data_home) = test_browser();
+        let tab = browser
+            .handle()
+            .create_tab(&UserContextId::default_context())
+            .await
+            .expect("tab");
+        let mut events = tab.subscribe().expect("subscribe");
+        tab.load_html("<!doctype html><title></title>")
+            .await
+            .expect("load the initial document");
+        let quiet = rt::timeout(Duration::from_millis(300), events.recv()).await;
+        assert!(
+            quiet.is_err(),
+            "the initial about:blank document fired an event: {quiet:?}"
+        );
+        tab.goto("data:text/html,<p>next</p>")
+            .await
+            .expect("navigate");
+        loop {
+            let event = rt::timeout(Duration::from_secs(15), events.recv())
+                .await
+                .expect("a load event for the navigation")
+                .expect("the tab event stream");
+            if matches!(event, TabEvent::Load) {
+                break;
+            }
+        }
+        browser.close().await.expect("close");
+        let _ = std::fs::remove_dir_all(data_home);
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#type-Frame — every frame reports its registry, secure context and gated features

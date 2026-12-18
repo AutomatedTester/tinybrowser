@@ -60,10 +60,9 @@ export class NameScope {
   }
 }
 
-export function deriveLine(indent: string, extra: ReadonlyArray<string>): string {
-  const traits = ["Clone", ...extra, "Debug", "PartialEq"].sort()
-  traits.push("serde::Deserialize", "serde::Serialize")
-  return `${indent}#[derive(${traits.join(", ")})]\n`
+export function deriveLine(indent: string, traits: ReadonlyArray<string>): string {
+  if (traits.length === 0) return ""
+  return `${indent}#[derive(${[...traits].sort().join(", ")})]\n`
 }
 
 export function matchArm(indent: string, pattern: string, body: string): string {

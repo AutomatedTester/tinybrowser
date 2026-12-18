@@ -5,7 +5,7 @@ use browser::{
     TabHandle, TabId, UserContextId,
 };
 use cdp_protocol as protocol;
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::sync::mpsc;
 
 pub(crate) const MAX_SCREENSHOT_DIM: f64 = 4096.0;
@@ -69,8 +69,7 @@ impl OwnedRequest {
         &self,
         result: Result<M::Result, DispatchError>,
     ) -> Value {
-        let outcome = result
-            .and_then(|result| serde_json::to_value(result).map_err(DispatchError::Serialize));
+        let outcome = result.map(|result| protocol::ToValue::to_value(&result));
         reply_message(&self.id, self.session.as_deref(), M::NAME, outcome)
     }
 }
@@ -85,22 +84,34 @@ pub(crate) enum DispatchResult {
     Deferred,
 }
 
+#[expect(
+    clippy::needless_pass_by_value,
+    clippy::unnecessary_wraps,
+    reason = "domain handlers move the constructed result struct into reply() and return Result<DispatchResult, DispatchError> uniformly"
+)]
 pub(crate) fn reply<M: protocol::Method>(
     result: M::Result,
 ) -> Result<DispatchResult, DispatchError> {
-    serde_json::to_value(result)
-        .map(DispatchResult::Immediate)
-        .map_err(DispatchError::Serialize)
+    Ok(DispatchResult::Immediate(protocol::ToValue::to_value(
+        &result,
+    )))
 }
 
+#[expect(
+    clippy::needless_pass_by_value,
+    clippy::unnecessary_wraps,
+    reason = "domain handlers move the constructed result struct into evaluation_reply() and return Result<DispatchResult, DispatchError> uniformly"
+)]
 pub(crate) fn evaluation_reply<M: protocol::Method>(
     tab: TabId,
     frame: FrameId,
     result: M::Result,
 ) -> Result<DispatchResult, DispatchError> {
-    serde_json::to_value(result)
-        .map(|result| DispatchResult::Evaluation { tab, frame, result })
-        .map_err(DispatchError::Serialize)
+    Ok(DispatchResult::Evaluation {
+        tab,
+        frame,
+        result: protocol::ToValue::to_value(&result),
+    })
 }
 
 // https://chromedevtools.github.io/devtools-protocol/ — an event carries its method, its params, and the session it belongs to
@@ -109,20 +120,12 @@ pub(crate) fn push_event<E: protocol::Event>(
     session: Option<&str>,
     event: &E,
 ) {
-    let params = match serde_json::to_value(event) {
-        Ok(params) => params,
-        Err(error) => {
-            logging::error!(target: "cdp", "{} params did not serialize: {error}", E::METHOD);
-            return;
-        }
+    let message = protocol::EventMessage {
+        method: E::METHOD.to_owned(),
+        params: event,
+        session_id: session.map(str::to_owned),
     };
-    let mut message = json!({"method": E::METHOD, "params": params});
-    if let Some(session) = session
-        && let Some(object) = message.as_object_mut()
-    {
-        object.insert("sessionId".into(), json!(session));
-    }
-    messages.push(message);
+    messages.push(protocol::ToValue::to_value(&message));
 }
 
 // https://chromedevtools.github.io/devtools-protocol/ — a reply carries the request id, the session it came on, and either a result or an error
@@ -132,19 +135,41 @@ pub(crate) fn reply_message(
     method: &str,
     outcome: Result<Value, DispatchError>,
 ) -> Value {
-    let mut message = match outcome {
-        Ok(result) => json!({"id": id, "result": result}),
-        Err(error) => json!({
-            "id": id,
-            "error": {"code": error.code(), "message": error.message(method)},
-        }),
+    let reply: protocol::Reply<Value> = match outcome {
+        Ok(result) => protocol::Reply::Success {
+            id: id.clone(),
+            result,
+            session_id: session.map(str::to_owned),
+        },
+        Err(error) => protocol::Reply::Error {
+            id: id.clone(),
+            error: protocol::Error {
+                code: i64::from(error.code()),
+                message: error.message(method),
+                data: None,
+            },
+            session_id: session.map(str::to_owned),
+        },
     };
-    if let Some(session) = session
-        && let Some(object) = message.as_object_mut()
-    {
-        object.insert("sessionId".into(), json!(session));
-    }
-    message
+    envelope(&reply)
+}
+
+// https://www.jsonrpc.org/specification#error-object
+pub(crate) fn error_reply(id: &Value, session: Option<&str>, code: i64, message: String) -> Value {
+    envelope(&protocol::Reply::<Value>::Error {
+        id: id.clone(),
+        error: protocol::Error {
+            code,
+            message,
+            data: None,
+        },
+        session_id: session.map(str::to_owned),
+    })
+}
+
+// https://chromedevtools.github.io/devtools-protocol/ — a reply carries the request id, the session it came on, and either a result or an error
+fn envelope<T: protocol::ToValue>(message: &T) -> Value {
+    message.to_value()
 }
 
 pub(crate) fn protocol_integer<T>(value: T) -> Result<i64, DispatchError>
@@ -421,9 +446,8 @@ pub(crate) enum DispatchError {
     BadHelperReply(&'static str),
     HelperShape {
         helper: &'static str,
-        error: serde_json::Error,
+        error: protocol::ParseError,
     },
-    Serialize(serde_json::Error),
     Failed(String),
 }
 
@@ -445,7 +469,6 @@ impl DispatchError {
         match self {
             Self::MethodNotFound => -32601,
             Self::InvalidParams(_) => -32602,
-            Self::Serialize(_) => -32603,
             Self::BadHelperReply(_) | Self::HelperShape { .. } | Self::Failed(_) => -32000,
         }
     }
@@ -460,7 +483,6 @@ impl DispatchError {
             Self::HelperShape { helper, error } => {
                 format!("the {helper} helper returned a value outside the protocol: {error}")
             }
-            Self::Serialize(error) => format!("serializing the {method} result failed: {error}"),
             Self::Failed(message) => message.clone(),
         }
     }
