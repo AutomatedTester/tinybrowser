@@ -379,7 +379,7 @@ jobs:
             --log-wptreport "$REPORT" \
             --log-raw "$RAW" \
             --no-fail-on-unexpected \
-            --processes 4 \
+            --processes 2 \
             "${excludes[@]}" \
             --test-types "${types[@]}"
       - name: Classify infrastructure failures
