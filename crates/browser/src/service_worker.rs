@@ -224,6 +224,7 @@ struct State {
     jobs: HashMap<u64, ClientRef>,
     job_workers: HashMap<u64, u64>,
     hosts: HashMap<u64, Host>,
+    pending_terminate: HashSet<u64>,
     starting: VecDeque<PendingStart>,
     starting_ids: HashSet<u64>,
     held: HashMap<u64, VecDeque<ServiceWorkerEvent>>,
@@ -419,6 +420,7 @@ impl State {
             && let Some(old) = self.client_refs.remove(&Self::client_key(&reference))
         {
             self.clients.remove(&old);
+            self.reap_pending_terminations();
         }
         self.next_client = self.next_client.saturating_add(1);
         let id = ClientId::new(format!("service-worker-client-{}", self.next_client));
@@ -502,6 +504,27 @@ impl State {
     fn remove_client(&mut self, id: &ClientId) {
         self.clients.remove(id);
         self.client_refs.retain(|_, client| client != id);
+        self.reap_pending_terminations();
+    }
+
+    fn has_controlled_client(&self, worker: u64) -> bool {
+        self.clients
+            .values()
+            .any(|entry| entry.controller == Some(worker))
+    }
+
+    // https://w3c.github.io/ServiceWorker/#try-clear-registration
+    fn reap_pending_terminations(&mut self) {
+        let ready: Vec<u64> = self
+            .pending_terminate
+            .iter()
+            .copied()
+            .filter(|&worker| !self.has_controlled_client(worker))
+            .collect();
+        for worker in ready {
+            self.pending_terminate.remove(&worker);
+            self.terminate(worker);
+        }
     }
 
     fn registered_client(&self, id: &ClientId) -> Option<RegisteredClient> {
@@ -681,7 +704,13 @@ impl State {
                     },
                 );
             }
-            service_workers::Action::Terminate { worker } => self.terminate(worker),
+            service_workers::Action::Terminate { worker } => {
+                if self.has_controlled_client(worker) {
+                    self.pending_terminate.insert(worker);
+                } else {
+                    self.terminate(worker);
+                }
+            }
             service_workers::Action::Changed {
                 storage_key,
                 registration,
@@ -844,6 +873,7 @@ impl State {
 
     // https://w3c.github.io/ServiceWorker/#terminate-service-worker-algorithm
     fn terminate(&mut self, worker: u64) {
+        self.pending_terminate.remove(&worker);
         if let Some(host) = self.hosts.remove(&worker) {
             let renderer = host.assignment.renderer();
             let assignment = host.assignment.id();
@@ -978,6 +1008,7 @@ impl ServiceWorkerBroker {
         state.inflight_extension.clear();
         state.ports.clear();
         state.clients.clear();
+        state.pending_terminate.clear();
         state.client_refs.clear();
         state.port_tokens.clear();
         state.jobs.clear();
@@ -1748,6 +1779,7 @@ impl ServiceWorkerBroker {
                         .try_activate_uncontrolled(&storage_key, &old_scope);
                 }
             }
+            state.reap_pending_terminations();
         });
     }
 
