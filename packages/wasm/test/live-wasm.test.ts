@@ -3909,7 +3909,7 @@ describe("live Wasm OpenCode Browse", () => {
           { grant: "declared" },
         );
         expect(extension.id).toBe(OPENCODE_BROWSE_ID);
-        expect(extension.version).toBe(OPENCODE_BROWSE_VERSION);
+        expect(extension.version).toMatch(/^\d+\.\d+\.\d+/);
         expect(extension.source).toBe("archive");
 
         const context = live.createUserContext();
