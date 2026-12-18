@@ -1172,16 +1172,22 @@ pub fn retry_selection(
     let failures = record.failures.take().unwrap_or_default();
     let measured = record.measured.take().unwrap_or_default();
     let diff = diff_history(&relevant, &failures, &measured, true);
+    let mut priority_files = BTreeSet::new();
+    for entry in diff.regressions.iter().chain(diff.new_timeouts.iter()) {
+        priority_files.insert(entry.test.clone());
+    }
+    let mut extra_files = BTreeSet::new();
+    for entry in &diff.newly_measured {
+        if !priority_files.contains(&entry.test) {
+            extra_files.insert(entry.test.clone());
+        }
+    }
+    let mut files: Vec<String> = priority_files.into_iter().collect();
+    files.extend(extra_files);
     let mut new_results = diff.regressions;
     new_results.extend(diff.new_timeouts);
     new_results.extend(diff.newly_measured);
     sort_dedup_failures(&mut new_results);
-    let files = new_results
-        .iter()
-        .map(|entry| entry.test.clone())
-        .collect::<BTreeSet<String>>()
-        .into_iter()
-        .collect();
     Ok(RetrySelection {
         state: RetryHistoryState::Ok,
         wpt_revision: revision,
@@ -2016,6 +2022,46 @@ mod tests {
         let text = format_gate_report(&report, false, true, true);
         assert!(text.contains("FLAKE plain/flaky.js (FLAKY)"), "{text}");
         assert!(text.contains("INFRA plain/infra.js (INFRA)"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retry_selection_prioritizes_regressions_and_timeouts_over_newly_measured() {
+        let dir = scratch("retry-selection-priority");
+        let history_path = dir.join("history.jsonl.gz");
+        let prior = HistoryRun {
+            sha: Some(String::from("aaa")),
+            wpt_revision: Some(String::from("rev1")),
+            suite: None,
+            date: String::from("2026-12-01T00:00:00Z"),
+            measured: vec![
+                String::from("/z-regression.html"),
+                String::from("/y-timeout.html"),
+            ],
+            failures: Vec::new(),
+        };
+        super::write_history(&history_path, &[prior]).expect("history written");
+        let report_path = dir.join("report.json");
+        let report = serde_json::json!({
+            "run_info": {"revision": "rev1"},
+            "results": [
+                {"test": "/a-newly-measured.html", "status": "FAIL", "expected": "PASS", "subtests": []},
+                {"test": "/y-timeout.html", "status": "TIMEOUT", "expected": "PASS", "subtests": []},
+                {"test": "/z-regression.html", "status": "FAIL", "expected": "PASS", "subtests": []}
+            ]
+        });
+        std::fs::write(&report_path, report.to_string()).expect("report written");
+        let selection =
+            super::retry_selection(&report_path, &history_path, Some("bbb"), Some("rev1"))
+                .expect("retry selection");
+        assert_eq!(
+            selection.files,
+            vec![
+                String::from("/y-timeout.html"),
+                String::from("/z-regression.html"),
+                String::from("/a-newly-measured.html"),
+            ]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

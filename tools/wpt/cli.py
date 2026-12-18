@@ -1572,12 +1572,11 @@ def cap_retry_pending(pending: dict[str, dict]) -> dict[str, dict]:
     if len(pending) <= regression_issue.RETRY_CAP:
         eprint(f"wpt: retry: retrying {len(pending)} files")
         return pending
-    ordered = dict(sorted(pending.items()))
     eprint(
         f"wpt: retry: {len(pending)} new files exceeds the cap "
         f"{regression_issue.RETRY_CAP}; retrying the first {regression_issue.RETRY_CAP}"
     )
-    return dict(list(ordered.items())[: regression_issue.RETRY_CAP])
+    return dict(list(pending.items())[: regression_issue.RETRY_CAP])
 
 
 def retry_in_process(
@@ -1594,10 +1593,12 @@ def retry_in_process(
     except RetryHistoryError as error:
         eprint(f"wpt: retry: {error}; skipping retries")
         return 1
-    wanted = set(files)
-    pending = {
-        result["test"]: result for result in results if result.get("test") in wanted
+    by_test = {
+        result["test"]: result
+        for result in results
+        if isinstance(result.get("test"), str)
     }
+    pending = {test: by_test[test] for test in files if test in by_test}
     if not pending:
         return 0
     pending = cap_retry_pending(pending)
@@ -1678,10 +1679,12 @@ def retry_webdriver(
     except RetryHistoryError as error:
         eprint(f"wpt: retry: {error}; skipping retries")
         return 1
-    wanted = set(files)
-    pending = {
-        result["test"]: result for result in results if result.get("test") in wanted
+    by_test = {
+        result["test"]: result
+        for result in results
+        if isinstance(result.get("test"), str)
     }
+    pending = {test: by_test[test] for test in files if test in by_test}
     if not pending:
         return 0
     pending = cap_retry_pending(pending)
@@ -1802,7 +1805,7 @@ def in_process_main(options: Options, argv: list[str]) -> int:
         report = Path(report_value).resolve() if report_value else None
         if shards > 1:
             code = in_process_shards(
-                binary, wpt, policy, argv, shards, chosen, request.workers
+                binary, wpt, venv, policy, argv, shards, chosen, request.workers
             )
         else:
             with tempfile.TemporaryDirectory(prefix="wpt-harness-journal-") as scratch:
@@ -1823,6 +1826,7 @@ def in_process_main(options: Options, argv: list[str]) -> int:
 def in_process_shards(
     binary: Path,
     wpt: Path,
+    venv: Path,
     policy: list[str],
     argv: list[str],
     shards: int,
@@ -1883,7 +1887,9 @@ def in_process_shards(
     with tempfile.TemporaryDirectory(prefix="wpt-shards-") as scratch:
         workdir = Path(scratch)
 
-        def run_shard(index: int) -> int:
+        base_policy = without_option(policy, "--sidecar")
+
+        def run_shard(index: int, worker_policy: list[str]) -> int:
             shard = plan[index - 1]
             part = workdir / f"part-{index}.json"
             journal = workdir / f"journal-{index}.jsonl"
@@ -1899,7 +1905,7 @@ def in_process_shards(
                 return run_harness_windows(
                     binary,
                     wpt,
-                    policy,
+                    worker_policy,
                     [*flags, *shard.paths, "--report", str(part)],
                     journal,
                     window=window,
@@ -1912,12 +1918,22 @@ def in_process_shards(
         codes: dict[int, int] = {}
 
         def drain() -> None:
-            while True:
-                try:
-                    index = work.get_nowait()
-                except queue.Empty:
-                    return
-                codes[index] = run_shard(index)
+            worker_sidecar = start_sidecar(wpt, venv) if pool > 1 else None
+            worker_policy = (
+                [*base_policy, "--sidecar", worker_sidecar.address]
+                if worker_sidecar is not None
+                else policy
+            )
+            try:
+                while True:
+                    try:
+                        index = work.get_nowait()
+                    except queue.Empty:
+                        return
+                    codes[index] = run_shard(index, worker_policy)
+            finally:
+                if worker_sidecar is not None:
+                    worker_sidecar.stop()
 
         with ThreadPoolExecutor(max_workers=pool) as executor:
             futures = [executor.submit(drain) for _ in range(pool)]
