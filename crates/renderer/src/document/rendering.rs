@@ -142,12 +142,40 @@ impl Document {
             return true;
         }
         // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element — a script marked render-blocking blocks until the document executes it.
-        world
+        let rendered_node =
+            |id: crate::dom::tree::NodeId| id.document == parsed.id && rendered(id.node);
+        if world
             .doc()
             .state
-            .deferred_parser_scripts
-            .iter()
-            .any(|id| rendered(id.node))
+            .pending_blocking_script
+            .is_some_and(rendered_node)
+            || world
+                .doc()
+                .state
+                .deferred_parser_scripts
+                .iter()
+                .copied()
+                .any(rendered_node)
+        {
+            return true;
+        }
+        if self
+            .module_fetches
+            .pending_script_elements()
+            .any(rendered_node)
+            || self
+                .pending_module_evals
+                .iter()
+                .any(|eval| rendered_node(eval.element))
+        {
+            return true;
+        }
+        self.deferred_modules.iter().any(|module| match module {
+            super::DeferredModule::Waiting { element }
+            | super::DeferredModule::Ready { element, .. }
+            | super::DeferredModule::ErrorToRethrow { element, .. } => rendered_node(*element),
+            super::DeferredModule::Blocked(_) | super::DeferredModule::Failed(_) => false,
+        })
     }
 
     // https://drafts.csswg.org/cssom-view/#evaluate-media-queries-and-report-changes

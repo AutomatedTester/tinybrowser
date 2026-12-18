@@ -27,6 +27,17 @@ pub(super) struct ModuleFetches {
     flights: HashMap<ModuleKey, Vec<ModuleJobId>>,
 }
 
+impl ModuleFetches {
+    // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element
+    pub(super) fn pending_script_elements(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.jobs.values().filter_map(|job| match job.continuation {
+            ModuleContinuation::Deferred { element }
+            | ModuleContinuation::DynamicScript { element } => Some(element),
+            ModuleContinuation::Preload { .. } | ModuleContinuation::Import { .. } => None,
+        })
+    }
+}
+
 struct ModuleJob {
     realm: RealmId,
     inputs: ModuleFetchInputs,
