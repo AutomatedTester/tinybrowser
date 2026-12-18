@@ -169,6 +169,15 @@ pub enum PromptEvent {
     },
 }
 
+impl PromptEvent {
+    fn tab(&self) -> TabId {
+        match self {
+            Self::Opened { info, .. } => info.tab,
+            Self::Closed { tab, .. } => *tab,
+        }
+    }
+}
+
 struct PendingPrompt {
     info: ActivePromptInfo,
     responder: oneshot::Sender<PromptOutcome>,
@@ -181,6 +190,9 @@ struct PromptState {
     // https://w3c.github.io/webdriver-bidi/#unhandled-prompt-behavior-overrides-map
     user_context_behaviors: HashMap<UserContextId, PromptBehaviorMap>,
     active: HashMap<TabId, PendingPrompt>,
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation — while a streamed document is in flight, prompt events that resolve without client input are held until the navigation commits, so a prompt opened by a parser script is reported after the commit its navigation returns.
+    gated: std::collections::HashSet<TabId>,
+    deferred: HashMap<TabId, Vec<PromptEvent>>,
 }
 
 impl PromptState {
@@ -409,11 +421,46 @@ impl PromptBroker {
             state
                 .tab_behaviors
                 .retain(|(_, behavior_tab), _| *behavior_tab != tab);
+            state.gated.remove(&tab);
+            state.deferred.remove(&tab);
             state.active.remove(&tab)
         };
         if let Some(pending) = pending {
             self.dismiss_pending(pending);
         }
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation
+    pub fn gate_prompt_events(&self, tab: TabId) {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .gated
+            .insert(tab);
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation
+    pub fn release_prompt_events(&self, tab: TabId) {
+        let deferred = {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.gated.remove(&tab);
+            state.deferred.remove(&tab).unwrap_or_default()
+        };
+        for event in deferred {
+            let _ = self.events.send(event);
+        }
+    }
+
+    fn emit_event(&self, event: PromptEvent) {
+        let tab = event.tab();
+        {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.gated.contains(&tab) {
+                state.deferred.entry(tab).or_default().push(event);
+                return;
+            }
+        }
+        let _ = self.events.send(event);
     }
 
     fn dismiss_pending(&self, pending: PendingPrompt) {
@@ -480,7 +527,7 @@ impl PromptBroker {
             return rx.await.unwrap_or(PromptOutcome::Dismissed);
         }
         // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-user-prompt-opened
-        let _ = self.events.send(PromptEvent::Opened {
+        self.emit_event(PromptEvent::Opened {
             info,
             handler: behavior,
             held: false,
@@ -490,7 +537,7 @@ impl PromptBroker {
             PromptBehavior::Accept | PromptBehavior::AcceptAndNotify
         );
         let user_text = if accepted { default_value } else { None };
-        let _ = self.events.send(PromptEvent::Closed {
+        self.emit_event(PromptEvent::Closed {
             tab,
             frame,
             kind,
@@ -659,6 +706,76 @@ mod tests {
                 .await,
             PromptOutcome::Dismissed,
             "a BiDi session"
+        );
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation — a prompt resolved without client input during a gated navigation reports its events only after the gate releases.
+    #[tokio::test(flavor = "current_thread")]
+    async fn auto_resolved_prompt_events_wait_for_the_navigation_gate() {
+        let broker = PromptBroker::new();
+        let mut events = broker.subscribe();
+        let owner = AutomationSessionId::new(1);
+        let gated_tab = TabId::new(3);
+        let free_tab = TabId::new(4);
+        let context = UserContextId::default_context();
+        broker.set_default_behavior(
+            owner,
+            Some(PromptBehaviorMap::uniform(PromptBehavior::Dismiss)),
+            false,
+        );
+        broker.gate_prompt_events(gated_tab);
+
+        let outcome = broker
+            .open_prompt(
+                gated_tab,
+                &context,
+                FrameId::MAIN,
+                PromptKind::Alert,
+                "held".to_owned(),
+                None,
+            )
+            .await;
+        assert_eq!(outcome, PromptOutcome::Dismissed);
+        assert!(
+            events.try_recv().is_err(),
+            "a gated tab's prompt events are deferred"
+        );
+
+        let outcome = broker
+            .open_prompt(
+                free_tab,
+                &context,
+                FrameId::MAIN,
+                PromptKind::Alert,
+                "free".to_owned(),
+                None,
+            )
+            .await;
+        assert_eq!(outcome, PromptOutcome::Dismissed);
+        assert!(
+            matches!(
+                events.try_recv(),
+                Ok(PromptEvent::Opened { info, .. }) if info.tab == free_tab
+            ),
+            "an ungated tab's prompt events arrive at once"
+        );
+        let _ = events.try_recv();
+        let _ = events.try_recv();
+
+        broker.release_prompt_events(gated_tab);
+        assert!(
+            matches!(
+                events.try_recv(),
+                Ok(PromptEvent::Opened { info, .. }) if info.tab == gated_tab
+            ),
+            "releasing the gate reports the deferred prompt"
+        );
+        assert!(
+            matches!(
+                events.try_recv(),
+                Ok(PromptEvent::Closed { tab, .. }) if tab == gated_tab
+            ),
+            "the deferred close follows its open"
         );
     }
 

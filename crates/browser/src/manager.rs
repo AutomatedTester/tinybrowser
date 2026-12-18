@@ -23,6 +23,25 @@ use crate::wire::HostNotice;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct RendererId(pub(crate) u64);
 
+// https://html.spec.whatwg.org/multipage/document-sequences.html#browsing-context-group
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) struct BrowsingContextGroupId(u64);
+
+impl BrowsingContextGroupId {
+    #[must_use]
+    pub(crate) fn new(raw: u64) -> Self {
+        Self(raw)
+    }
+}
+
+// https://html.spec.whatwg.org/multipage/webappapis.html#integration-with-the-javascript-agent-cluster-formalism
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum RendererGroup {
+    BrowsingContext(BrowsingContextGroupId),
+    // https://w3c.github.io/ServiceWorker/#service-worker-lifetime — a worker is not a browsing context, so it holds no browsing context group.
+    ServiceWorker,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SpawnError {
     BudgetExhausted,
@@ -124,14 +143,14 @@ struct ManagerInner {
 
 struct ManagerState {
     spare: Spare,
-    sites: HashMap<RendererLock, Vec<Weak<RendererHandle>>>,
+    locks: HashMap<RendererLock, Vec<Weak<RendererHandle>>>,
 }
 
 impl Default for ManagerState {
     fn default() -> Self {
         Self {
             spare: Spare::Empty,
-            sites: HashMap::new(),
+            locks: HashMap::new(),
         }
     }
 }
@@ -291,14 +310,14 @@ impl RendererProcessManager {
                 Spare::Empty | Spare::Spawning | Spare::Failed(_) | Spare::ShuttingDown => None,
             };
             let mut live = Vec::new();
-            for processes in state.sites.values() {
+            for processes in state.locks.values() {
                 for candidate in processes {
                     if let Some(handle) = candidate.upgrade() {
                         live.push(handle);
                     }
                 }
             }
-            state.sites.clear();
+            state.locks.clear();
             // https://docs.rs/tokio/latest/tokio/sync/struct.Semaphore.html#method.close — a page waiting for a slot during shutdown fails at once instead of waiting for renderers that are already stopping.
             self.inner.slots.close();
             (spare, live)
@@ -318,11 +337,13 @@ impl RendererProcessManager {
         }
     }
 
+    // https://html.spec.whatwg.org/multipage/document-sequences.html#browsing-context-group — sharing is keyed by the caller's browsing context group as well as its site, so an independently created tab never shares a blocking event loop with another group.
     pub(crate) async fn acquire(
         &self,
         client: AssignmentClient,
         user_context: UserContextId,
         site: Site,
+        group: RendererGroup,
         network: TabNetworkHandle,
         partition: PartitionServices,
     ) -> io::Result<Arc<Assignment>> {
@@ -333,6 +354,7 @@ impl RendererProcessManager {
                     client.clone(),
                     user_context.clone(),
                     site.clone(),
+                    group,
                     network.clone(),
                     partition.clone(),
                 )
@@ -357,12 +379,14 @@ impl RendererProcessManager {
         client: AssignmentClient,
         user_context: UserContextId,
         site: Site,
+        group: RendererGroup,
         network: TabNetworkHandle,
         partition: PartitionServices,
     ) -> io::Result<(Arc<RendererHandle>, Arc<Assignment>)> {
         let lock = RendererLock {
             user_context: user_context.clone(),
             site: site.clone(),
+            group,
         };
         let process = match self.take_spare().await? {
             Some(spare) => {
@@ -386,7 +410,7 @@ impl RendererProcessManager {
         if matches!(state.spare, Spare::Failed(_)) {
             state.spare = Spare::Empty;
         }
-        let processes = state.sites.entry(lock).or_default();
+        let processes = state.locks.entry(lock).or_default();
         if !processes.iter().any(|candidate| {
             candidate
                 .upgrade()
@@ -463,7 +487,7 @@ impl RendererProcessManager {
 
     async fn reusable_process(&self, lock: &RendererLock) -> Option<Arc<RendererHandle>> {
         let mut state = self.inner.state.lock().await;
-        let candidates = state.sites.entry(lock.clone()).or_default();
+        let candidates = state.locks.entry(lock.clone()).or_default();
         candidates.retain(|candidate| {
             candidate
                 .upgrade()
@@ -492,7 +516,7 @@ async fn release_loop(
             let mut shutdown = false;
             if process.assignments.load(Ordering::Relaxed) == 0 {
                 if let Some(lock) = &lock
-                    && let Some(processes) = state.sites.get_mut(lock)
+                    && let Some(processes) = state.locks.get_mut(lock)
                 {
                     processes.retain(|candidate| {
                         candidate
@@ -500,7 +524,7 @@ async fn release_loop(
                             .is_some_and(|candidate| !Arc::ptr_eq(&candidate, &process))
                     });
                     if processes.is_empty() {
-                        state.sites.remove(lock);
+                        state.locks.remove(lock);
                     }
                 }
                 shutdown = true;
@@ -525,7 +549,7 @@ async fn release_loop(
 
 fn has_live_renderer(state: &ManagerState) -> bool {
     matches!(&state.spare, Spare::Ready(spare) if spare.alive.load(Ordering::Relaxed))
-        || state.sites.values().any(|processes| {
+        || state.locks.values().any(|processes| {
             processes.iter().any(|candidate| {
                 candidate
                     .upgrade()
@@ -662,4 +686,44 @@ async fn spawn_slot(
     drop(live);
     drop(in_flight);
     Ok(Some(process))
+}
+
+#[cfg(test)]
+mod tests {
+    use url::Url;
+
+    use super::{BrowsingContextGroupId, RendererGroup};
+    use crate::context::UserContextId;
+    use crate::link::RendererLock;
+    use crate::site::Site;
+
+    fn same_site_lock(group: RendererGroup) -> RendererLock {
+        RendererLock {
+            user_context: UserContextId::default_context(),
+            site: Site::for_url(&Url::parse("https://example.test/").expect("url")).expect("site"),
+            group,
+        }
+    }
+
+    // https://html.spec.whatwg.org/multipage/document-sequences.html#browsing-context-group
+    #[test]
+    fn renderer_sharing_is_keyed_by_browsing_context_group() {
+        let first_group = RendererGroup::BrowsingContext(BrowsingContextGroupId::new(1));
+        let second_group = RendererGroup::BrowsingContext(BrowsingContextGroupId::new(2));
+        assert_ne!(
+            same_site_lock(first_group),
+            same_site_lock(second_group),
+            "independently created same-site tabs never share a renderer lock"
+        );
+        assert_eq!(
+            same_site_lock(first_group),
+            same_site_lock(first_group),
+            "a popup shares its opener's browsing context group lock"
+        );
+        assert_ne!(
+            same_site_lock(first_group),
+            same_site_lock(RendererGroup::ServiceWorker),
+            "a service worker never shares a browsing context's renderer lock"
+        );
+    }
 }

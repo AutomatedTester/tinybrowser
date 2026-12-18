@@ -374,6 +374,23 @@ impl FrameTree {
         self.children.get(&frame).map(|entry| entry.active)
     }
 
+    // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-origin — only an http(s) document's origin is its URL's origin; about/blank/data omits here so the caller asks the actor, whose renderer reports the inherited or opaque origin.
+    pub(crate) fn origin(&self, frame: FrameId) -> Option<url::Origin> {
+        if self.sandbox(frame)?.origin_is_opaque() {
+            return Some(url::Origin::new_opaque());
+        }
+        let url = Url::parse(&self.frame_url(frame)?).ok()?;
+        if !matches!(url.scheme(), "http" | "https") {
+            return None;
+        }
+        if frame == FrameId::MAIN {
+            return self.main.origin.clone();
+        }
+        self.children
+            .get(&frame)
+            .and_then(|entry| entry.origin.clone())
+    }
+
     pub(crate) fn commit_child(
         &mut self,
         frame: FrameId,
