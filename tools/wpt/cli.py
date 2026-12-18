@@ -12,6 +12,9 @@ scheduling, driving, and reporting. This file owns the phases around it:
 * `corpus` — Chrome's per-test subtest counts for the pinned WPT revision.
 * `publish` — one record into the history repo's data directory.
 * `summary` — the regression summary of a published data directory.
+* `convert-suite` — one non-WPT suite's native output as a standard report.
+* `suite-record` — standardized suite reports (one per shard) as one record.
+* `check-gate` — strict fail-on-regression / fail-on-flake / fail-on-infra gate.
 * `profile` — run tests (or read one report) and rank them by wall time.
 * `failures` — print the canonical failure list from a `--score` log.
 * `baseline` — run a slice at two revisions, diff the failure lists.
@@ -65,6 +68,7 @@ from pathlib import Path
 from typing import Any
 
 from results import (
+    check_gate_main,
     corpus_counts,
     corpus_main,
     failing_tests,
@@ -90,6 +94,7 @@ from sharding import (
 from timeouts import DEFAULT_TIMEOUT, EXTRA_TIMEOUT, LONG_TIMEOUT
 from wpt_profile import print_timeline, profile_main
 import regression_issue
+import suite_reports
 
 ROOT = Path(__file__).resolve().parents[2]
 CLI = Path(__file__).resolve()
@@ -1394,24 +1399,59 @@ def write_report(path: Path, data: dict, results: list[dict]) -> None:
     )
 
 
+def _attempt_snapshot(attempt: dict) -> dict:
+    return {
+        "status": attempt.get("status", "ERROR"),
+        "message": attempt.get("message", ""),
+        "subtests": attempt.get("subtests") or [],
+    }
+
+
+def _attempt_failure_detail(attempt: dict) -> str:
+    message = regression_issue.first_line(attempt.get("message") or "")
+    if message:
+        return message
+    for subtest in regression_issue.unexpected_subs(attempt.get("subtests") or []):
+        name = (subtest.get("name") or "?").strip()
+        status = subtest.get("status") or "FAIL"
+        sub_message = regression_issue.first_line(subtest.get("message") or "")
+        if sub_message:
+            return regression_issue.first_line(f"{name} ({status}): {sub_message}")
+        return regression_issue.first_line(f"{name} ({status})")
+    return ""
+
+
+def _flaky_summary_message(tries: list[dict]) -> str:
+    verdicts = [regression_issue.result_verdict(attempt) for attempt in tries]
+    transition = " -> ".join(verdicts)
+    detail = ""
+    for attempt, verdict in zip(tries, verdicts):
+        if verdict != "PASS":
+            detail = _attempt_failure_detail(attempt)
+            if detail:
+                break
+    return f"{transition}: {detail}" if detail else transition
+
+
 def merge_retry_results(results: list[dict], attempts: dict[str, list[dict]]) -> None:
     for result in results:
         test = result.get("test")
         if test not in attempts:
             continue
         tries = attempts[test]
-        result["status"] = regression_issue.merged_retry_status(tries)
-        last = tries[-1]
-        result["subtests"] = last.get("subtests") or []
-        result["message"] = last.get("message", "")
-        result["retries"] = [
-            {
-                "status": attempt.get("status", "ERROR"),
-                "message": attempt.get("message", ""),
-                "subtests": attempt.get("subtests") or [],
-            }
-            for attempt in tries[1:]
-        ]
+        snapshots = [_attempt_snapshot(attempt) for attempt in tries]
+        merged_status = regression_issue.merged_retry_status(tries)
+        flaky_message = (
+            _flaky_summary_message(tries) if merged_status == "FLAKY" else None
+        )
+        last = snapshots[-1]
+        result["status"] = merged_status
+        result["subtests"] = last["subtests"]
+        result["message"] = (
+            flaky_message if flaky_message is not None else last["message"]
+        )
+        result["initial"] = snapshots[0]
+        result["retries"] = snapshots[1:]
 
 
 @dataclass(frozen=True)
@@ -1532,12 +1572,11 @@ def cap_retry_pending(pending: dict[str, dict]) -> dict[str, dict]:
     if len(pending) <= regression_issue.RETRY_CAP:
         eprint(f"wpt: retry: retrying {len(pending)} files")
         return pending
-    ordered = dict(sorted(pending.items()))
     eprint(
         f"wpt: retry: {len(pending)} new files exceeds the cap "
         f"{regression_issue.RETRY_CAP}; retrying the first {regression_issue.RETRY_CAP}"
     )
-    return dict(list(ordered.items())[: regression_issue.RETRY_CAP])
+    return dict(list(pending.items())[: regression_issue.RETRY_CAP])
 
 
 def retry_in_process(
@@ -1554,10 +1593,12 @@ def retry_in_process(
     except RetryHistoryError as error:
         eprint(f"wpt: retry: {error}; skipping retries")
         return 1
-    wanted = set(files)
-    pending = {
-        result["test"]: result for result in results if result.get("test") in wanted
+    by_test = {
+        result["test"]: result
+        for result in results
+        if isinstance(result.get("test"), str)
     }
+    pending = {test: by_test[test] for test in files if test in by_test}
     if not pending:
         return 0
     pending = cap_retry_pending(pending)
@@ -1638,10 +1679,12 @@ def retry_webdriver(
     except RetryHistoryError as error:
         eprint(f"wpt: retry: {error}; skipping retries")
         return 1
-    wanted = set(files)
-    pending = {
-        result["test"]: result for result in results if result.get("test") in wanted
+    by_test = {
+        result["test"]: result
+        for result in results
+        if isinstance(result.get("test"), str)
     }
+    pending = {test: by_test[test] for test in files if test in by_test}
     if not pending:
         return 0
     pending = cap_retry_pending(pending)
@@ -1762,7 +1805,7 @@ def in_process_main(options: Options, argv: list[str]) -> int:
         report = Path(report_value).resolve() if report_value else None
         if shards > 1:
             code = in_process_shards(
-                binary, wpt, policy, argv, shards, chosen, request.workers
+                binary, wpt, venv, policy, argv, shards, chosen, request.workers
             )
         else:
             with tempfile.TemporaryDirectory(prefix="wpt-harness-journal-") as scratch:
@@ -1783,6 +1826,7 @@ def in_process_main(options: Options, argv: list[str]) -> int:
 def in_process_shards(
     binary: Path,
     wpt: Path,
+    venv: Path,
     policy: list[str],
     argv: list[str],
     shards: int,
@@ -1843,7 +1887,9 @@ def in_process_shards(
     with tempfile.TemporaryDirectory(prefix="wpt-shards-") as scratch:
         workdir = Path(scratch)
 
-        def run_shard(index: int) -> int:
+        base_policy = without_option(policy, "--sidecar")
+
+        def run_shard(index: int, worker_policy: list[str]) -> int:
             shard = plan[index - 1]
             part = workdir / f"part-{index}.json"
             journal = workdir / f"journal-{index}.jsonl"
@@ -1859,7 +1905,7 @@ def in_process_shards(
                 return run_harness_windows(
                     binary,
                     wpt,
-                    policy,
+                    worker_policy,
                     [*flags, *shard.paths, "--report", str(part)],
                     journal,
                     window=window,
@@ -1872,12 +1918,22 @@ def in_process_shards(
         codes: dict[int, int] = {}
 
         def drain() -> None:
-            while True:
-                try:
-                    index = work.get_nowait()
-                except queue.Empty:
-                    return
-                codes[index] = run_shard(index)
+            worker_sidecar = start_sidecar(wpt, venv) if pool > 1 else None
+            worker_policy = (
+                [*base_policy, "--sidecar", worker_sidecar.address]
+                if worker_sidecar is not None
+                else policy
+            )
+            try:
+                while True:
+                    try:
+                        index = work.get_nowait()
+                    except queue.Empty:
+                        return
+                    codes[index] = run_shard(index, worker_policy)
+            finally:
+                if worker_sidecar is not None:
+                    worker_sidecar.stop()
 
         with ThreadPoolExecutor(max_workers=pool) as executor:
             futures = [executor.submit(drain) for _ in range(pool)]
@@ -3176,6 +3232,7 @@ def _selftest() -> None:
     _selftest_retry()
     _selftest_summary()
     _selftest_shards()
+    _selftest_suites()
     regression_issue.selftest()
 
 
@@ -3680,7 +3737,14 @@ def _selftest_publish() -> None:
         "time_end": 1_800_000_000,
         "totals": {"tests": 3, "subtests": 10},
         "areas": {},
-        "measured": ["/dom/a.html", "/dom/b.html", "/dom/c.html", "/dom/d.html"],
+        "measured": [
+            "/dom/a.html",
+            "/dom/b.html",
+            "/dom/c.html",
+            "/dom/d.html",
+            "/dom/e.html",
+            "/dom/f.html",
+        ],
         "failures": [
             {"test": "/dom/a.html", "subtest": "", "status": "TIMEOUT"},
             {"test": "/dom/b.html", "subtest": "", "status": "FAIL"},
@@ -3748,12 +3812,16 @@ def _selftest_publish() -> None:
             "/dom/b.html",
             "/dom/c.html",
             "/dom/d.html",
+            "/dom/e.html",
+            "/dom/f.html",
         ]
         updated["failures"] = [
             {"test": "/dom/b.html", "subtest": "", "status": "TIMEOUT"},
             {"test": "/dom/c.html", "subtest": "s", "status": "FAIL"},
             {"test": "/dom/d.html", "subtest": "x", "status": "FAIL"},
             {"test": "/dom/d.html", "subtest": "y", "status": "FAIL"},
+            {"test": "/dom/e.html", "subtest": "", "status": "FAIL"},
+            {"test": "/dom/f.html", "subtest": "", "status": "TIMEOUT"},
         ]
         second.write_text(json.dumps(updated))
         with (
@@ -3764,10 +3832,12 @@ def _selftest_publish() -> None:
         diff = json.loads((data / "regressions.json").read_text())
         assert diff["previous_sha"] == "aaa" and diff["comparable"]
         assert [(e["test"], e["status"]) for e in diff["regressions"]] == [
-            ("/dom/c.html", "FAIL")
+            ("/dom/e.html", "FAIL")
         ]
-        assert [e["test"] for e in diff["new_timeouts"]] == ["/dom/b.html"]
+        assert [e["test"] for e in diff["new_timeouts"]] == ["/dom/f.html"]
         assert [(e["test"], e.get("subtest")) for e in diff["newly_measured"]] == [
+            ("/dom/b.html", ""),
+            ("/dom/c.html", "s"),
             ("/dom/d.html", "x"),
             ("/dom/d.html", "y"),
         ]
@@ -3933,6 +4003,57 @@ def _selftest_retry() -> None:
         else:
             raise AssertionError("unreadable history must be reported")
 
+    flaky_subtest: dict = {
+        "test": "/fetch/http-cache/status.any.html",
+        "status": "OK",
+        "message": "",
+        "subtests": [
+            {
+                "name": "200 OK",
+                "status": "FAIL",
+                "expected": "PASS",
+                "message": "assert_equals: expected fresh got stale",
+            }
+        ],
+    }
+    passing_retry: dict = {
+        "test": "/fetch/http-cache/status.any.html",
+        "status": "OK",
+        "message": "",
+        "subtests": [{"name": "200 OK", "status": "PASS", "expected": "PASS"}],
+    }
+    flaky_timeout: dict = {
+        "test": "/dom/timeout.html",
+        "status": "TIMEOUT",
+        "message": "Executor hit external timeout\nTraceback...",
+        "subtests": [],
+    }
+    passing_timeout: dict = {
+        "test": "/dom/timeout.html",
+        "status": "OK",
+        "message": "",
+        "subtests": [],
+    }
+    merged: list[dict] = [flaky_subtest, flaky_timeout]
+    merge_retry_results(
+        merged,
+        {
+            "/fetch/http-cache/status.any.html": [flaky_subtest, passing_retry],
+            "/dom/timeout.html": [flaky_timeout, passing_timeout],
+        },
+    )
+    assert merged[0]["status"] == "FLAKY"
+    assert merged[0]["initial"]["subtests"][0]["status"] == "FAIL"
+    assert merged[0]["retries"][0]["subtests"][0]["status"] == "PASS"
+    assert merged[0]["message"].startswith(
+        "FAIL -> PASS: 200 OK (FAIL): assert_equals: expected fresh got stale"
+    ), merged[0]["message"]
+    assert merged[1]["status"] == "FLAKY"
+    assert merged[1]["initial"]["status"] == "TIMEOUT"
+    assert merged[1]["message"] == "TIMEOUT -> PASS: Executor hit external timeout", (
+        merged[1]["message"]
+    )
+
 
 def _selftest_summary() -> None:
     """summary_main delegates to wpt-report and formats regressions.json."""
@@ -3959,7 +4080,157 @@ def _selftest_summary() -> None:
         assert summary_main([]) == 2
 
 
-TOP_HELP = """tinybrowser WPT harness: run | score | rerun | merge | corpus | publish | summary | report-health | regression-issue | regression-state | profile | failures | baseline | manifest | overnight | selftest
+def _selftest_suites() -> None:
+    """convert-suite -> suite-record -> publish -> check-gate for a non-WPT suite."""
+    suite_reports.selftest()
+
+    def quiet(main, argv):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = main(argv)
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        suites_root = root / "results"
+        suite_data = suites_root / "suites" / "cdp"
+
+        def run_suite(name: str, entries: list[dict], sha: str) -> str:
+            native = root / f"{name}-native.json"
+            native.write_text(json.dumps(entries))
+            report = root / f"{name}-report.json"
+            code, _, err = quiet(
+                suite_reports.convert_suite_main,
+                [
+                    "--suite",
+                    "cdp",
+                    "--format",
+                    "cdp",
+                    "--input",
+                    str(native),
+                    "--out",
+                    str(report),
+                    "--sha",
+                    sha,
+                ],
+            )
+            assert code == 0, err
+            record = root / f"{name}-record.json"
+            code, _, err = quiet(
+                suite_reports.suite_record_main,
+                [
+                    "--suite",
+                    "cdp",
+                    "--report",
+                    str(report),
+                    "--out",
+                    str(record),
+                    "--sha",
+                    sha,
+                ],
+            )
+            assert code == 0, err
+            return str(record)
+
+        first = run_suite(
+            "first",
+            [
+                {"id": "plain/a.js", "status": "PASS"},
+                {"id": "plain/b.js", "status": "PASS"},
+            ],
+            "1111111",
+        )
+        code, _, err = quiet(
+            publish_main, ["--record", first, "--data", str(suite_data)]
+        )
+        assert code == 0, err
+        code, out, _ = quiet(
+            check_gate_main,
+            [
+                "--data",
+                str(suites_root),
+                "--suite",
+                "cdp",
+                "--fail-on-regression",
+                "--fail-on-flake",
+                "--fail-on-infra",
+            ],
+        )
+        assert code == 0, out
+
+        second = run_suite(
+            "second",
+            [
+                {"id": "plain/a.js", "status": "FAIL", "message": "boom"},
+                {"id": "plain/b.js", "status": "PASS"},
+                {"id": "plain/c.js", "status": "FLAKY", "message": "sometimes"},
+            ],
+            "2222222",
+        )
+        code, _, err = quiet(
+            publish_main, ["--record", second, "--data", str(suite_data)]
+        )
+        assert code == 0, err
+        diff = json.loads((suite_data / "regressions.json").read_text())
+        assert diff["suite"] == "cdp"
+        assert diff["comparable"]
+        assert [entry["test"] for entry in diff["regressions"]] == ["plain/a.js"]
+        assert [entry["test"] for entry in diff["flaky"]] == ["plain/c.js"]
+
+        code, out, _ = quiet(
+            check_gate_main,
+            ["--data", str(suites_root), "--suite", "cdp", "--fail-on-regression"],
+        )
+        assert code == 1, out
+        assert "REGRESSION plain/a.js (FAIL) boom" in out
+        code, out, _ = quiet(
+            check_gate_main,
+            ["--data", str(suite_data), "--suite", "cdp", "--fail-on-flake"],
+        )
+        assert code == 1, out
+        assert "FLAKE plain/c.js (FLAKY)" in out
+        code, out, _ = quiet(
+            check_gate_main,
+            ["--data", str(suite_data), "--suite", "cdp", "--fail-on-infra"],
+        )
+        assert code == 0, out
+
+        fresh = root / "fresh"
+        boot = run_suite(
+            "boot",
+            [
+                {"id": "plain/new.js", "status": "FAIL", "message": "first sight"},
+                {"id": "plain/flaky.js", "status": "FLAKY"},
+                {"id": "plain/infra.js", "status": "INFRA", "message": "no harness"},
+            ],
+            "3333333",
+        )
+        code, _, err = quiet(publish_main, ["--record", boot, "--data", str(fresh)])
+        assert code == 0, err
+        code, out, _ = quiet(
+            check_gate_main,
+            ["--data", str(fresh), "--suite", "cdp", "--fail-on-regression"],
+        )
+        assert code == 0, out
+        assert "bootstrap" in out
+        code, out, _ = quiet(
+            check_gate_main,
+            ["--data", str(fresh), "--suite", "cdp", "--fail-on-flake"],
+        )
+        assert code == 1, out
+        assert "plain/flaky.js" in out
+        code, out, _ = quiet(
+            check_gate_main,
+            ["--data", str(fresh), "--suite", "cdp", "--fail-on-infra"],
+        )
+        assert code == 1, out
+        assert "INFRA plain/infra.js" in out
+
+        code, _, err = quiet(check_gate_main, ["--data", str(fresh)])
+        assert code == 2, err
+
+
+TOP_HELP = """tinybrowser WPT harness: run | score | rerun | merge | corpus | publish | summary | convert-suite | suite-record | check-gate | report-health | regression-issue | regression-state | profile | failures | baseline | manifest | overnight | selftest
 
 Lanes — `run <lane>`, required, one executor each:
   run in-process PATH... [--jobs N] [--report FILE] [--baseline FILE]
@@ -4026,6 +4297,23 @@ Reports and diffs:
     Print the regression summary the review pass reads from a published
     data directory: file-level regressions first, then a subtest sample,
     then the timeout/newly-measured/fix counts.
+  convert-suite --suite NAME --format FORMAT --input PATH --out FILE [--sha SHA]
+    Convert a non-WPT suite's native output to the standard wptreport shape
+    (run_info product/revision/suite, results with PASS|FAIL|TIMEOUT|ERROR|
+    CRASH|SKIP|FLAKY|INFRA). Formats: cdp, extension, playwright (upstream
+    --report JSON and the standard Playwright JSON reporter), cargo-test
+    (log parsing with per-binary ids; --input may repeat or name a shard
+    directory), js-packages (JSON results, node:test TAP, bun test lines).
+  suite-record --suite NAME --report FILE [--report FILE...] --out FILE [--sha SHA]
+    Merge standardized suite reports into the compact record `publish`
+    consumes, without any WPT corpus. Repeated --report merges shards;
+    duplicate tests with differing outcomes become FLAKY.
+  check-gate --data DIR --suite NAME [--fail-on-regression] [--fail-on-flake] [--fail-on-infra]
+    Exit 1 listing every offending test when an enabled category is
+    non-empty in DIR/regressions.json (DIR/suites/NAME when DIR is a results
+    root). The verdict lives in `wpt-report check-gate`. A bootstrap suite
+    with no comparable prior history never fails on regression, but flakes
+    and infra still fail their gates.
   report-health --report FILE --chunk NAME --max-infra N --summary-out FILE
     Rewrite the report's infrastructure failures to INFRA and print the
     per-cause counts. Exits 1 when the chunk has more than N INFRA results.
@@ -4037,7 +4325,9 @@ Reports and diffs:
     open records in --state and writes open/close to --state-out. The flaky body
     derives its rows from the history window and writes open/close to
     --flaky-state-out. Both bodies cap their rows by rendered size and link the
-    full list in the results repo.
+    full list in the results repo. --suites-dir DIR (optional) adds one section
+    per tracked suite under DIR (each with its own regressions.json) to both
+    bodies and keeps each issue open while any suite still has rows.
   regression-state --diff regressions.json --previous-state FILE --out FILE
     Merge the current diff into the open regression records in --previous-state
     and write the result for the next run. The publish step commits this file
@@ -4130,6 +4420,12 @@ def main(argv: list[str] | None = None) -> int:
         return publish_main(args)
     if command == "summary":
         return summary_main(args)
+    if command == "convert-suite":
+        return suite_reports.convert_suite_main(args)
+    if command == "suite-record":
+        return suite_reports.suite_record_main(args)
+    if command == "check-gate":
+        return check_gate_main(args)
     if command == "report-health":
         return regression_issue.report_health_main(args)
     if command == "regression-issue":
@@ -4160,7 +4456,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     return die(
         "wpt",
-        f"unknown command {command}; expected run | score | rerun | merge | publish | summary | report-health | regression-issue | regression-state | profile | failures | baseline | manifest | overnight | selftest",
+        f"unknown command {command}; expected run | score | rerun | merge | publish | summary | convert-suite | suite-record | check-gate | report-health | regression-issue | regression-state | profile | failures | baseline | manifest | overnight | selftest",
         2,
     )
 

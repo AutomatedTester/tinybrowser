@@ -9,7 +9,24 @@ if ! command -v node >/dev/null 2>&1; then
   exit 1
 fi
 
+ORIG_PWD="$(pwd)"
+BINARY_OVERRIDE=""
+args=("$@")
+for ((i = 0; i < ${#args[@]}; i++)); do
+  if [[ "${args[i]}" == "--binary" && $((i + 1)) -lt ${#args[@]} ]]; then
+    BINARY_OVERRIDE="${args[i + 1]}"
+  elif [[ "${args[i]}" == --binary=* ]]; then
+    BINARY_OVERRIDE="${args[i]#--binary=}"
+  fi
+done
+if [[ -n "$BINARY_OVERRIDE" && "$BINARY_OVERRIDE" != /* ]]; then
+  BINARY_OVERRIDE="$ORIG_PWD/$BINARY_OVERRIDE"
+fi
+
 cd "$ROOT"
+if [[ -n "$BINARY_OVERRIDE" ]]; then
+  TINYBROWSER_BINARY="$BINARY_OVERRIDE"
+fi
 if [[ -z "${TINYBROWSER_BINARY:-}" ]]; then
   cargo build -q --offline 2>/dev/null || cargo build -q
   TINYBROWSER_BINARY="$("$ROOT/tools/binary-path")"

@@ -108,6 +108,8 @@ pub struct RunRecord {
     pub schema: u32,
     pub product_revision: Option<String>,
     pub wpt_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suite: Option<String>,
     pub time_start: Option<f64>,
     pub time_end: Option<f64>,
     pub totals: Counters,
@@ -127,6 +129,8 @@ pub struct IndexEntry {
     pub sha: Option<String>,
     pub date: String,
     pub wpt_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suite: Option<String>,
     pub totals: Counters,
 }
 
@@ -135,6 +139,8 @@ pub struct Regression {
     pub sha: Option<String>,
     pub previous_sha: Option<String>,
     pub wpt_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suite: Option<String>,
     pub comparable: bool,
     pub regressions: Vec<Failure>,
     pub new_timeouts: Vec<Failure>,
@@ -176,6 +182,8 @@ pub struct DiffResult {
 pub struct HistoryRun {
     pub sha: Option<String>,
     pub wpt_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suite: Option<String>,
     pub date: String,
     #[serde(default)]
     pub measured: Vec<String>,
@@ -836,12 +844,28 @@ pub fn build_record(
     for row in rows.values() {
         totals.add_assign(row);
     }
-    let wpt_revision = merged
-        .get("run_info")
-        .and_then(Value::as_object)
+    let run_info = merged.get("run_info").and_then(Value::as_object);
+    let suite = run_info
+        .and_then(|info| info.get("suite"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    let run_revision = run_info
         .and_then(|info| info.get("revision"))
         .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
         .map(str::to_owned);
+    let wpt_revision = if suite.is_some() {
+        run_info
+            .and_then(|info| info.get("wpt_revision"))
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    } else {
+        run_revision.clone()
+    };
+    let product_revision =
+        product_revision.or_else(|| if suite.is_some() { run_revision } else { None });
     let mut failures = Vec::new();
     let mut infra = Vec::new();
     let mut flaky = Vec::new();
@@ -874,6 +898,7 @@ pub fn build_record(
         schema: RECORD_SCHEMA,
         product_revision,
         wpt_revision,
+        suite,
         time_start: epoch_seconds(merged.get("time_start")),
         time_end: epoch_seconds(merged.get("time_end")),
         totals,
@@ -885,8 +910,7 @@ pub fn build_record(
     }
 }
 
-#[must_use]
-pub fn expected_statuses(history: &[HistoryRun]) -> BTreeMap<(String, String), BTreeSet<String>> {
+fn expected_timelines(history: &[HistoryRun]) -> BTreeMap<(String, String), Vec<String>> {
     let mut keys_by_test: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for run in history {
         for failure in &run.failures {
@@ -896,7 +920,7 @@ pub fn expected_statuses(history: &[HistoryRun]) -> BTreeMap<(String, String), B
                 .insert(failure.subtest.as_str());
         }
     }
-    let mut expected: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+    let mut timelines: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
     for run in history {
         let failing: BTreeMap<(&str, &str), &str> = run
             .failures
@@ -910,24 +934,36 @@ pub fn expected_statuses(history: &[HistoryRun]) -> BTreeMap<(String, String), B
             .collect();
         let measured: BTreeSet<&str> = run.measured.iter().map(String::as_str).collect();
         for test in measured {
-            let keys = keys_by_test.get(test).cloned().unwrap_or_default();
-            for subtest in keys {
-                let entry = (test.to_owned(), subtest.to_owned());
-                let status = failing
-                    .get(&(test, subtest))
-                    .map_or_else(|| String::from("PASS"), |status| (*status).to_owned());
-                let statuses = expected.entry(entry).or_default();
-                if status == "FLAKY" {
-                    statuses.extend([String::from("PASS"), String::from("FAIL")]);
-                } else {
-                    statuses.insert(status);
+            let file_status = failing.get(&(test, "")).copied();
+            let file_unmeasured = file_status
+                .is_some_and(|status| is_unmeasured_status(status) || is_flaky_status(status));
+            if !file_unmeasured {
+                let keys = keys_by_test.get(test).cloned().unwrap_or_default();
+                for subtest in keys {
+                    if subtest.is_empty() {
+                        continue;
+                    }
+                    let entry = (test.to_owned(), subtest.to_owned());
+                    let status = failing
+                        .get(&(test, subtest))
+                        .map_or_else(|| String::from("PASS"), |status| (*status).to_owned());
+                    timelines.entry(entry).or_default().push(status);
                 }
             }
             let entry = (test.to_owned(), String::new());
-            let status = failing
-                .get(&(test, ""))
-                .map_or_else(|| String::from("PASS"), |status| (*status).to_owned());
-            let statuses = expected.entry(entry).or_default();
+            let status = file_status.map_or_else(|| String::from("PASS"), str::to_owned);
+            timelines.entry(entry).or_default().push(status);
+        }
+    }
+    timelines
+}
+
+#[must_use]
+pub fn expected_statuses(history: &[HistoryRun]) -> BTreeMap<(String, String), BTreeSet<String>> {
+    let mut expected: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+    for (entry, seq) in expected_timelines(history) {
+        let statuses = expected.entry(entry).or_default();
+        for status in seq {
             if status == "FLAKY" {
                 statuses.extend([String::from("PASS"), String::from("FAIL")]);
             } else {
@@ -936,6 +972,57 @@ pub fn expected_statuses(history: &[HistoryRun]) -> BTreeMap<(String, String), B
         }
     }
     expected
+}
+
+fn clean_pass_tests(history: &[HistoryRun]) -> BTreeSet<&str> {
+    let mut clean = BTreeSet::new();
+    for run in history {
+        let failing: BTreeSet<&str> = run
+            .failures
+            .iter()
+            .map(|failure| failure.test.as_str())
+            .collect();
+        for test in &run.measured {
+            if !failing.contains(test.as_str()) {
+                clean.insert(test.as_str());
+            }
+        }
+    }
+    clean
+}
+
+fn collect_fixes(
+    history: &[HistoryRun],
+    after: &BTreeMap<(&str, &str), &Failure>,
+    measured_tests: &BTreeSet<&str>,
+) -> Vec<Failure> {
+    let latest: BTreeMap<(&str, &str), &Failure> =
+        history.last().map_or_else(BTreeMap::default, |run| {
+            run.failures
+                .iter()
+                .map(|failure| ((failure.test.as_str(), failure.subtest.as_str()), failure))
+                .collect()
+        });
+    let mut fixes = Vec::new();
+    for (&key, &entry) in &latest {
+        if is_flaky_status(&entry.status) || is_infra_status(&entry.status) {
+            continue;
+        }
+        if after.contains_key(&key) || !measured_tests.contains(key.0) {
+            continue;
+        }
+        if key.1.is_empty() && after.keys().any(|(test, _)| *test == key.0) {
+            continue;
+        }
+        if !key.1.is_empty()
+            && let Some(file) = after.get(&(key.0, ""))
+            && is_unmeasured_status(&file.status)
+        {
+            continue;
+        }
+        fixes.push((*entry).clone());
+    }
+    fixes
 }
 
 #[must_use]
@@ -958,7 +1045,8 @@ pub fn diff_history(
             flaky: Vec::new(),
         };
     }
-    let expected = expected_statuses(history);
+    let timelines = expected_timelines(history);
+    let clean_pass_tests = clean_pass_tests(history);
     let measured_tests: BTreeSet<&str> = measured
         .iter()
         .map(String::as_str)
@@ -977,48 +1065,46 @@ pub fn diff_history(
             continue;
         }
         let expected_key = (key.0.to_owned(), key.1.to_owned());
-        match expected.get(&expected_key) {
+        match timelines.get(&expected_key) {
             None => newly_measured.push((*entry).clone()),
-            Some(statuses) if statuses.contains(&entry.status) => {
-                if statuses.len() > 1 {
-                    flaky.push((*entry).clone());
+            Some(seq) if seq.last().is_some_and(|last| last == &entry.status) => {}
+            Some(seq)
+                if seq.last().is_some_and(|last| is_timeout_status(last))
+                    && !is_timeout_status(&entry.status)
+                    && entry.status != "CRASH"
+                    && !seq.iter().any(|status| status == "PASS") =>
+            {
+                let last_measured = seq.iter().rev().find(|status| !is_timeout_status(status));
+                if last_measured.is_none_or(|status| status != &entry.status) {
+                    newly_measured.push((*entry).clone());
                 }
             }
-            Some(_) => {
+            Some(seq)
+                if seq
+                    .iter()
+                    .any(|status| is_flaky_status(status) || status == &entry.status) =>
+            {
+                flaky.push((*entry).clone());
+            }
+            Some(seq) => {
                 if is_timeout_status(&entry.status) {
-                    new_timeouts.push((*entry).clone());
+                    let had_pass = if entry.subtest.is_empty() {
+                        clean_pass_tests.contains(entry.test.as_str())
+                    } else {
+                        seq.iter().any(|status| status == "PASS")
+                    };
+                    if had_pass {
+                        new_timeouts.push((*entry).clone());
+                    } else {
+                        newly_measured.push((*entry).clone());
+                    }
                 } else {
                     regressions.push((*entry).clone());
                 }
             }
         }
     }
-    let latest: BTreeMap<(&str, &str), &Failure> =
-        history.last().map_or_else(BTreeMap::default, |run| {
-            run.failures
-                .iter()
-                .map(|failure| ((failure.test.as_str(), failure.subtest.as_str()), failure))
-                .collect()
-        });
-    let mut fixes = Vec::new();
-    for (&key, &entry) in &latest {
-        if after.contains_key(&key) {
-            continue;
-        }
-        if !measured_tests.contains(key.0) {
-            continue;
-        }
-        if key.1.is_empty() && after.keys().any(|(test, _)| *test == key.0) {
-            continue;
-        }
-        if !key.1.is_empty()
-            && let Some(file) = after.get(&(key.0, ""))
-            && is_unmeasured_status(&file.status)
-        {
-            continue;
-        }
-        fixes.push((*entry).clone());
-    }
+    let fixes = collect_fixes(history, &after, &measured_tests);
     DiffResult {
         regressions,
         new_timeouts,
@@ -1046,6 +1132,7 @@ fn relevant_history(history: &mut [HistoryRun], record: &RunRecord) -> Vec<Histo
         .iter()
         .filter(|run| run.sha != record.product_revision)
         .filter(|run| run.wpt_revision == record.wpt_revision)
+        .filter(|run| run.suite == record.suite)
         .cloned()
         .collect()
 }
@@ -1085,16 +1172,22 @@ pub fn retry_selection(
     let failures = record.failures.take().unwrap_or_default();
     let measured = record.measured.take().unwrap_or_default();
     let diff = diff_history(&relevant, &failures, &measured, true);
+    let mut priority_files = BTreeSet::new();
+    for entry in diff.regressions.iter().chain(diff.new_timeouts.iter()) {
+        priority_files.insert(entry.test.clone());
+    }
+    let mut extra_files = BTreeSet::new();
+    for entry in &diff.newly_measured {
+        if !priority_files.contains(&entry.test) {
+            extra_files.insert(entry.test.clone());
+        }
+    }
+    let mut files: Vec<String> = priority_files.into_iter().collect();
+    files.extend(extra_files);
     let mut new_results = diff.regressions;
     new_results.extend(diff.new_timeouts);
     new_results.extend(diff.newly_measured);
     sort_dedup_failures(&mut new_results);
-    let files = new_results
-        .iter()
-        .map(|entry| entry.test.clone())
-        .collect::<BTreeSet<String>>()
-        .into_iter()
-        .collect();
     Ok(RetrySelection {
         state: RetryHistoryState::Ok,
         wpt_revision: revision,
@@ -1113,6 +1206,7 @@ pub fn history_run(record: &RunRecord, date: String) -> HistoryRun {
     HistoryRun {
         sha: record.product_revision.clone(),
         wpt_revision: record.wpt_revision.clone(),
+        suite: record.suite.clone(),
         date,
         measured: record.measured.clone().unwrap_or_default(),
         failures,
@@ -1211,6 +1305,7 @@ pub fn index_entry(record: &RunRecord) -> IndexEntry {
         sha: record.product_revision.clone(),
         date: record_date(record),
         wpt_revision: record.wpt_revision.clone(),
+        suite: record.suite.clone(),
         totals: record.totals.clone(),
     }
 }
@@ -1243,6 +1338,7 @@ pub fn publish(
     record_path: &Path,
     data_dir: &Path,
     sha: Option<&str>,
+    suite: Option<&str>,
 ) -> Result<PublishSummary, String> {
     let text = std::fs::read_to_string(record_path)
         .map_err(|error| format!("cannot read {}: {error}", record_path.display()))?;
@@ -1253,6 +1349,10 @@ pub fn publish(
     {
         record.product_revision = Some(sha.to_owned());
     }
+    let suite_arg = suite.filter(|value| !value.is_empty());
+    if let Some(suite) = suite_arg {
+        record.suite = Some(suite.to_owned());
+    }
     let Some(product_revision) = record
         .product_revision
         .clone()
@@ -1261,6 +1361,28 @@ pub fn publish(
         return Err(String::from(
             "the record has no product revision; pass --sha",
         ));
+    };
+
+    let routed_dir;
+    let data_dir: &Path = match suite_arg {
+        Some(name) => {
+            let already_suite = data_dir
+                .file_name()
+                .and_then(|value| value.to_str())
+                .is_some_and(|value| value == name);
+            let already_under_suites = data_dir
+                .parent()
+                .and_then(|parent| parent.file_name())
+                .and_then(|value| value.to_str())
+                .is_some_and(|value| value == "suites");
+            if already_suite || already_under_suites {
+                data_dir
+            } else {
+                routed_dir = data_dir.join("suites").join(name);
+                &routed_dir
+            }
+        }
+        None => data_dir,
     };
 
     std::fs::create_dir_all(data_dir)
@@ -1283,6 +1405,7 @@ pub fn publish(
         sha: record.product_revision.clone(),
         previous_sha,
         wpt_revision: record.wpt_revision.clone(),
+        suite: record.suite.clone(),
         comparable,
         regressions: diff_parts.regressions,
         new_timeouts: diff_parts.new_timeouts,
@@ -1398,6 +1521,265 @@ pub fn format_regression_summary(diff: &Regression) -> String {
     out
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct GateReport {
+    pub suite: String,
+    pub data_dir: PathBuf,
+    pub comparable: bool,
+    pub bootstrap: bool,
+    pub regressions: Vec<Failure>,
+    pub flakes: Vec<Failure>,
+    pub infras: Vec<Failure>,
+    pub history_runs: usize,
+}
+
+impl GateReport {
+    #[must_use]
+    pub fn failed(
+        &self,
+        fail_on_regression: bool,
+        fail_on_flake: bool,
+        fail_on_infra: bool,
+    ) -> bool {
+        (fail_on_regression && !self.regressions.is_empty())
+            || (fail_on_flake && !self.flakes.is_empty())
+            || (fail_on_infra && !self.infras.is_empty())
+    }
+}
+
+#[must_use]
+pub fn resolve_gate_dir(data_dir: &Path, suite: &str) -> PathBuf {
+    if suite == "wpt" {
+        return data_dir.to_path_buf();
+    }
+    let nested = data_dir.join("suites").join(suite);
+    if nested.is_dir() || data_dir.join("suites").is_dir() {
+        nested
+    } else {
+        data_dir.to_path_buf()
+    }
+}
+
+fn read_regressions(path: &Path) -> Result<Option<Regression>, String> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let text = std::fs::read_to_string(path)
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    serde_json::from_str(&text)
+        .map(Some)
+        .map_err(|error| format!("{} is not valid JSON ({error})", path.display()))
+}
+
+fn read_latest(path: &Path) -> Result<Option<RunRecord>, String> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let text = std::fs::read_to_string(path)
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    serde_json::from_str(&text)
+        .map(Some)
+        .map_err(|error| format!("{} is not valid JSON ({error})", path.display()))
+}
+
+fn synthetic_failure(test: String, status: &str, message: String) -> Failure {
+    Failure {
+        test,
+        subtest: String::new(),
+        status: status.to_owned(),
+        chunk: String::new(),
+        message,
+    }
+}
+
+fn gate_history(history: &mut Vec<HistoryRun>, suite: &str) {
+    sort_history(history);
+    if history.iter().any(|run| run.suite.is_some()) {
+        history.retain(|run| match run.suite.as_deref() {
+            Some(run_suite) => run_suite == suite,
+            None => suite == "wpt",
+        });
+    }
+    if let Some(last) = history.last() {
+        let revision = last.wpt_revision.clone();
+        history.retain(|run| run.wpt_revision == revision);
+    }
+}
+
+pub fn check_gate(data_dir: &Path, suite: &str) -> Result<GateReport, String> {
+    let resolved = resolve_gate_dir(data_dir, suite);
+    let regressions = read_regressions(&resolved.join("regressions.json"))?;
+    let latest = read_latest(&resolved.join("latest.json"))?;
+    let mut history = read_history(&resolved.join(HISTORY_FILE))?;
+    gate_history(&mut history, suite);
+    let history_runs = history.len();
+    let comparable = regressions
+        .as_ref()
+        .map_or(history_runs > 1, |diff| diff.comparable);
+
+    let mut regression_offenders: Vec<Failure> = Vec::new();
+    let mut flakes: Vec<Failure> = regressions.as_ref().map_or_else(Vec::new, |diff| {
+        diff.flaky
+            .iter()
+            .filter(|failure| is_flaky_status(&failure.status))
+            .cloned()
+            .collect()
+    });
+    let mut infras: Vec<Failure> = regressions
+        .as_ref()
+        .map_or_else(Vec::new, |diff| diff.infra.clone());
+    if comparable {
+        match &regressions {
+            Some(diff) => {
+                regression_offenders.extend(diff.regressions.iter().cloned());
+                regression_offenders.extend(diff.new_timeouts.iter().cloned());
+            }
+            None if history_runs > 1 => {
+                let prior = &history[..history_runs - 1];
+                let last = &history[history_runs - 1];
+                let diff = diff_history(prior, &last.failures, &last.measured, true);
+                regression_offenders.extend(diff.regressions);
+                regression_offenders.extend(diff.new_timeouts);
+                flakes.extend(
+                    diff.flaky
+                        .into_iter()
+                        .filter(|failure| is_flaky_status(&failure.status)),
+                );
+            }
+            None => {}
+        }
+    }
+
+    if let Some(last) = history.last() {
+        for failure in &last.failures {
+            if is_flaky_status(&failure.status) {
+                flakes.push(failure.clone());
+            } else if is_infra_status(&failure.status) {
+                infras.push(failure.clone());
+            }
+        }
+    }
+    if flakes.is_empty()
+        && let Some(record) = &latest
+        && record.totals.flaky > 0
+    {
+        flakes.push(synthetic_failure(
+            String::from("(latest totals)"),
+            "FLAKY",
+            format!(
+                "{} flaky results in latest.json totals",
+                record.totals.flaky
+            ),
+        ));
+    }
+    if infras.is_empty()
+        && let Some(record) = &latest
+        && record.totals.infra > 0
+    {
+        infras.push(synthetic_failure(
+            String::from("(latest totals)"),
+            "INFRA",
+            format!(
+                "{} infra results in latest.json totals",
+                record.totals.infra
+            ),
+        ));
+    }
+
+    sort_dedup_failures(&mut regression_offenders);
+    sort_dedup_failures(&mut flakes);
+    sort_dedup_failures(&mut infras);
+    Ok(GateReport {
+        suite: suite.to_owned(),
+        data_dir: resolved,
+        comparable,
+        bootstrap: !comparable,
+        regressions: regression_offenders,
+        flakes,
+        infras,
+        history_runs,
+    })
+}
+
+fn format_gate_failure(label: &str, suite: &str, failure: &Failure) -> String {
+    let subtest = if failure.subtest.is_empty() {
+        String::new()
+    } else {
+        format!(" :: {}", failure.subtest)
+    };
+    let chunk = if failure.chunk.is_empty() || failure.chunk == suite || failure.chunk == "merged" {
+        String::new()
+    } else {
+        format!(" [{}]", failure.chunk)
+    };
+    let message = failure.message.lines().next().unwrap_or("").trim();
+    let detail = if message.is_empty() {
+        String::new()
+    } else {
+        format!(" {message}")
+    };
+    format!(
+        "{label} {}{subtest} ({}){chunk}{detail}",
+        failure.test, failure.status
+    )
+}
+
+#[must_use]
+pub fn format_gate_report(
+    report: &GateReport,
+    fail_on_regression: bool,
+    fail_on_flake: bool,
+    fail_on_infra: bool,
+) -> String {
+    let mut out = format!(
+        "check-gate: suite={} data={} comparable={} history_runs={}\n",
+        report.suite,
+        report.data_dir.display(),
+        report.comparable,
+        report.history_runs
+    );
+    if report.bootstrap {
+        out.push_str(
+            "check-gate: bootstrap (no comparable prior history); regressions are not counted\n",
+        );
+    }
+    if fail_on_regression {
+        let _ = writeln!(out, "regressions ({}):", report.regressions.len());
+        for failure in &report.regressions {
+            out.push_str(&format_gate_failure("REGRESSION", &report.suite, failure));
+            out.push('\n');
+        }
+    }
+    if fail_on_flake {
+        let _ = writeln!(out, "flakes ({}):", report.flakes.len());
+        for failure in &report.flakes {
+            out.push_str(&format_gate_failure("FLAKE", &report.suite, failure));
+            out.push('\n');
+        }
+    }
+    if fail_on_infra {
+        let _ = writeln!(out, "infra ({}):", report.infras.len());
+        for failure in &report.infras {
+            out.push_str(&format_gate_failure("INFRA", &report.suite, failure));
+            out.push('\n');
+        }
+    }
+    let verdict = if report.failed(fail_on_regression, fail_on_flake, fail_on_infra) {
+        "FAIL"
+    } else {
+        "PASS"
+    };
+    let _ = writeln!(
+        out,
+        "check-gate: {verdict} suite={} regressions={} flakes={} infra={}",
+        report.suite,
+        report.regressions.len(),
+        report.flakes.len(),
+        report.infras.len()
+    );
+    out
+}
+
 #[must_use]
 pub fn emit_typescript() -> String {
     format!(
@@ -1438,6 +1820,7 @@ export type RunRecord = {{
   schema: typeof RECORD_SCHEMA
   product_revision: string | null
   wpt_revision: string | null
+  suite?: string
   time_start: number | null
   time_end: number | null
   totals: Counters
@@ -1452,6 +1835,7 @@ export type IndexEntry = {{
   sha: string | null
   date: string
   wpt_revision: string | null
+  suite?: string
   totals: Counters
 }}
 
@@ -1459,6 +1843,7 @@ export type Regression = {{
   sha: string | null
   previous_sha: string | null
   wpt_revision: string | null
+  suite?: string
   comparable: boolean
   regressions: Array<Failure>
   new_timeouts: Array<Failure>
@@ -1475,4 +1860,754 @@ export type Snapshot = {{
 }}
 "
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        Counters, Failure, GateReport, HistoryRun, Regression, RunRecord, build_record, check_gate,
+        diff_history, expected_statuses, format_gate_report, publish, resolve_gate_dir,
+    };
+    use serde_json::json;
+    use std::path::{Path, PathBuf};
+
+    fn scratch(name: &str) -> PathBuf {
+        let path =
+            std::env::temp_dir().join(format!("wpt-report-record-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("scratch dir");
+        path
+    }
+
+    fn failure(test: &str, status: &str) -> Failure {
+        Failure {
+            test: test.to_owned(),
+            subtest: String::new(),
+            status: status.to_owned(),
+            chunk: String::new(),
+            message: String::new(),
+        }
+    }
+
+    fn sub_failure(test: &str, subtest: &str, status: &str) -> Failure {
+        Failure {
+            test: test.to_owned(),
+            subtest: subtest.to_owned(),
+            status: status.to_owned(),
+            chunk: String::new(),
+            message: String::new(),
+        }
+    }
+
+    fn history_run(sha: &str, date: &str, measured: &[&str], failures: Vec<Failure>) -> HistoryRun {
+        HistoryRun {
+            sha: Some(sha.to_owned()),
+            wpt_revision: Some("rev".to_owned()),
+            suite: None,
+            date: date.to_owned(),
+            measured: measured.iter().map(|test| (*test).to_owned()).collect(),
+            failures,
+        }
+    }
+
+    fn write_regressions(dir: &Path, diff: &Regression) {
+        std::fs::write(
+            dir.join("regressions.json"),
+            serde_json::to_string(diff).expect("regressions json"),
+        )
+        .expect("regressions written");
+    }
+
+    fn diff(comparable: bool) -> Regression {
+        Regression {
+            sha: Some("bbb".into()),
+            previous_sha: Some("aaa".into()),
+            wpt_revision: None,
+            suite: Some("cdp".into()),
+            comparable,
+            regressions: Vec::new(),
+            new_timeouts: Vec::new(),
+            newly_measured: Vec::new(),
+            fixes: Vec::new(),
+            infra: Vec::new(),
+            flaky: Vec::new(),
+        }
+    }
+
+    fn record(sha: &str, failures: Vec<Failure>) -> RunRecord {
+        let measured: Vec<String> = failures.iter().map(|entry| entry.test.clone()).collect();
+        RunRecord {
+            schema: super::RECORD_SCHEMA,
+            product_revision: Some(sha.to_owned()),
+            wpt_revision: None,
+            suite: Some("cdp".to_owned()),
+            time_start: None,
+            time_end: Some(1_800_000_000.0),
+            totals: Counters::default(),
+            areas: std::collections::BTreeMap::new(),
+            failures: Some(failures),
+            infra: Some(Vec::new()),
+            flaky: Some(Vec::new()),
+            measured: Some(measured),
+        }
+    }
+
+    #[test]
+    fn a_suite_record_carries_suite_not_a_wpt_revision() {
+        let merged = json!({
+            "run_info": {"product": "tinybrowser", "revision": "sha123", "suite": "cargo-test"},
+            "results": [
+                {"test": "a::one", "status": "PASS", "expected": "PASS", "subtests": []},
+                {"test": "a::two", "status": "FAIL", "expected": "PASS", "message": "boom", "subtests": []},
+                {"test": "a::three", "status": "FLAKY", "expected": "PASS", "subtests": []},
+                {"test": "a::four", "status": "INFRA", "expected": "PASS", "subtests": []}
+            ]
+        });
+        let record = build_record(&merged, None, None);
+        assert_eq!(record.suite.as_deref(), Some("cargo-test"));
+        assert_eq!(record.wpt_revision, None);
+        assert_eq!(record.product_revision.as_deref(), Some("sha123"));
+        assert_eq!(record.totals.tests, 4);
+        assert_eq!(record.totals.pass, 1);
+        assert_eq!(record.totals.flaky, 1);
+        assert_eq!(record.totals.infra, 1);
+        let failures = record.failures.expect("failures");
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].test, "a::two");
+        assert_eq!(record.flaky.expect("flaky")[0].test, "a::three");
+        assert_eq!(record.infra.expect("infra")[0].test, "a::four");
+    }
+
+    #[test]
+    fn a_clean_comparable_gate_passes() {
+        let dir = scratch("gate-clean");
+        write_regressions(&dir, &diff(true));
+        let report = check_gate(&dir, "cdp").expect("gate");
+        assert!(report.comparable);
+        assert!(!report.bootstrap);
+        assert!(!report.failed(true, true, true));
+        let text = format_gate_report(&report, true, true, true);
+        assert!(text.contains("check-gate: PASS"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_comparable_regression_fails_only_the_regression_gate() {
+        let dir = scratch("gate-regression");
+        let mut value = diff(true);
+        value.regressions = vec![failure("plain/a.js", "FAIL")];
+        value.new_timeouts = vec![failure("plain/b.js", "TIMEOUT")];
+        write_regressions(&dir, &value);
+        let report = check_gate(&dir, "cdp").expect("gate");
+        assert_eq!(report.regressions.len(), 2);
+        assert!(report.failed(true, false, false));
+        assert!(!report.failed(false, true, true));
+        let text = format_gate_report(&report, true, false, false);
+        assert!(text.contains("REGRESSION plain/a.js (FAIL)"), "{text}");
+        assert!(text.contains("check-gate: FAIL"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flake_and_infra_lists_fail_their_own_gates() {
+        let dir = scratch("gate-flake-infra");
+        let mut value = diff(true);
+        value.flaky = vec![failure("plain/flaky.js", "FLAKY")];
+        value.infra = vec![failure("plain/infra.js", "INFRA")];
+        write_regressions(&dir, &value);
+        let report = check_gate(&dir, "cdp").expect("gate");
+        assert!(report.failed(false, true, false));
+        assert!(report.failed(false, false, true));
+        assert!(!report.failed(true, false, false));
+        let text = format_gate_report(&report, false, true, true);
+        assert!(text.contains("FLAKE plain/flaky.js (FLAKY)"), "{text}");
+        assert!(text.contains("INFRA plain/infra.js (INFRA)"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retry_selection_prioritizes_regressions_and_timeouts_over_newly_measured() {
+        let dir = scratch("retry-selection-priority");
+        let history_path = dir.join("history.jsonl.gz");
+        let prior = HistoryRun {
+            sha: Some(String::from("aaa")),
+            wpt_revision: Some(String::from("rev1")),
+            suite: None,
+            date: String::from("2026-12-01T00:00:00Z"),
+            measured: vec![
+                String::from("/z-regression.html"),
+                String::from("/y-timeout.html"),
+            ],
+            failures: Vec::new(),
+        };
+        super::write_history(&history_path, &[prior]).expect("history written");
+        let report_path = dir.join("report.json");
+        let report = serde_json::json!({
+            "run_info": {"revision": "rev1"},
+            "results": [
+                {"test": "/a-newly-measured.html", "status": "FAIL", "expected": "PASS", "subtests": []},
+                {"test": "/y-timeout.html", "status": "TIMEOUT", "expected": "PASS", "subtests": []},
+                {"test": "/z-regression.html", "status": "FAIL", "expected": "PASS", "subtests": []}
+            ]
+        });
+        std::fs::write(&report_path, report.to_string()).expect("report written");
+        let selection =
+            super::retry_selection(&report_path, &history_path, Some("bbb"), Some("rev1"))
+                .expect("retry selection");
+        assert_eq!(
+            selection.files,
+            vec![
+                String::from("/y-timeout.html"),
+                String::from("/z-regression.html"),
+                String::from("/a-newly-measured.html"),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gate_report_includes_chunk_and_first_line_message() {
+        let dir = scratch("gate-chunk-detail");
+        let mut value = diff(true);
+        value.flaky = vec![Failure {
+            test: String::from("/fetch/http-cache/status.any.html"),
+            subtest: String::new(),
+            status: String::from("FLAKY"),
+            chunk: String::from("harness-6"),
+            message: String::from("FAIL -> PASS: 200 OK (FAIL)\nsecond line"),
+        }];
+        write_regressions(&dir, &value);
+        let report = check_gate(&dir, "wpt").expect("gate");
+        let text = format_gate_report(&report, false, true, false);
+        assert!(
+            text.contains(
+                "FLAKE /fetch/http-cache/status.any.html (FLAKY) [harness-6] FAIL -> PASS: 200 OK (FAIL)"
+            ),
+            "{text}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_bootstrap_gate_ignores_regressions_but_not_flakes_or_infra() {
+        let dir = scratch("gate-bootstrap");
+        let run = record(
+            "aaa",
+            vec![failure("plain/a.js", "FAIL"), failure("plain/b.js", "FAIL")],
+        );
+        let mut run = run;
+        run.flaky = Some(vec![failure("plain/flaky.js", "FLAKY")]);
+        run.infra = Some(vec![failure("plain/infra.js", "INFRA")]);
+        run.measured = Some(vec![
+            "plain/a.js".to_owned(),
+            "plain/b.js".to_owned(),
+            "plain/flaky.js".to_owned(),
+            "plain/infra.js".to_owned(),
+        ]);
+        let record_path = dir.join("record.json");
+        std::fs::write(
+            &record_path,
+            serde_json::to_string(&run).expect("record json"),
+        )
+        .expect("record written");
+        let data = dir.join("data");
+        publish(&record_path, &data, None, None).expect("published");
+        let report: GateReport = check_gate(&data, "cdp").expect("gate");
+        assert!(report.bootstrap);
+        assert!(!report.comparable);
+        assert_eq!(report.regressions, Vec::<Failure>::new());
+        assert!(!report.failed(true, false, false));
+        assert!(report.failed(false, true, false));
+        assert!(report.failed(false, false, true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_history_flip_is_flaky_not_a_regression_at_the_gate() {
+        let dir = scratch("gate-history-flip");
+        let data = dir.join("suites").join("cdp");
+        for (sha, failures, offset) in [
+            ("aaa", vec![failure("plain/a.js", "FAIL")], 0.0),
+            ("bbb", Vec::new(), 100.0),
+            ("ccc", vec![failure("plain/a.js", "FAIL")], 200.0),
+        ] {
+            let mut run = record(sha, failures);
+            run.measured = Some(vec!["plain/a.js".to_owned()]);
+            run.time_end = Some(1_800_000_000.0 + offset);
+            let record_path = dir.join(format!("{sha}.json"));
+            std::fs::write(
+                &record_path,
+                serde_json::to_string(&run).expect("record json"),
+            )
+            .expect("record written");
+            publish(&record_path, &data, None, None).expect("published");
+        }
+        assert_eq!(resolve_gate_dir(&dir, "cdp"), data);
+        let root_report = check_gate(&dir, "cdp").expect("gate via root");
+        assert_eq!(root_report.data_dir, data);
+        let report = check_gate(&data, "cdp").expect("gate");
+        assert!(report.comparable);
+        assert!(report.regressions.is_empty(), "{report:?}");
+        assert!(report.flakes.is_empty(), "{report:?}");
+        assert!(!report.failed(false, true, false));
+        assert!(!report.failed(true, false, false));
+        let diff = super::read_regressions(&data.join("regressions.json"))
+            .expect("regressions")
+            .expect("present");
+        assert_eq!(diff.flaky.len(), 1);
+        assert_eq!(diff.flaky[0].test, "plain/a.js");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_steady_failure_after_a_past_transition_is_not_flaky() {
+        let dir = scratch("gate-monotonic");
+        let data = dir.join("suites").join("cdp");
+        for (sha, failures, offset) in [
+            ("aaa", Vec::new(), 0.0),
+            ("bbb", vec![failure("plain/a.js", "FAIL")], 100.0),
+            ("ccc", vec![failure("plain/a.js", "FAIL")], 200.0),
+        ] {
+            let mut run = record(sha, failures);
+            run.measured = Some(vec!["plain/a.js".to_owned()]);
+            run.time_end = Some(1_800_000_000.0 + offset);
+            let record_path = dir.join(format!("{sha}.json"));
+            std::fs::write(
+                &record_path,
+                serde_json::to_string(&run).expect("record json"),
+            )
+            .expect("record written");
+            publish(&record_path, &data, None, None).expect("published");
+        }
+        let report = check_gate(&data, "cdp").expect("gate");
+        assert!(report.comparable);
+        assert!(report.regressions.is_empty(), "{report:?}");
+        assert!(report.flakes.is_empty(), "{report:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unmeasured_file_timeout_does_not_mark_subtests_flaky() {
+        let sub_fail = Failure {
+            test: String::from("/a.html"),
+            subtest: String::from("sub"),
+            status: String::from("FAIL"),
+            chunk: String::new(),
+            message: String::new(),
+        };
+        let file_timeout = Failure {
+            test: String::from("/a.html"),
+            subtest: String::new(),
+            status: String::from("TIMEOUT"),
+            chunk: String::new(),
+            message: String::new(),
+        };
+        let measured = vec![String::from("/a.html")];
+        let history = vec![
+            HistoryRun {
+                sha: Some("one".into()),
+                wpt_revision: Some("rev".into()),
+                suite: None,
+                date: String::from("2026-12-01T00:00:00Z"),
+                measured: measured.clone(),
+                failures: vec![sub_fail.clone()],
+            },
+            HistoryRun {
+                sha: Some("two".into()),
+                wpt_revision: Some("rev".into()),
+                suite: None,
+                date: String::from("2026-12-02T00:00:00Z"),
+                measured: measured.clone(),
+                failures: vec![file_timeout],
+            },
+        ];
+        let diff = diff_history(&history, &[sub_fail], &measured, true);
+        assert!(diff.regressions.is_empty(), "{diff:?}");
+        assert!(diff.flaky.is_empty(), "{diff:?}");
+    }
+
+    #[test]
+    fn an_explicit_suite_routes_a_results_root_to_its_suite_dir() {
+        let dir = scratch("gate-publish-routing");
+        let run = record("aaa", Vec::new());
+        let record_path = dir.join("record.json");
+        std::fs::write(
+            &record_path,
+            serde_json::to_string(&run).expect("record json"),
+        )
+        .expect("record written");
+        let root = dir.join("results");
+        publish(&record_path, &root, None, Some("cdp")).expect("published");
+        assert!(
+            root.join("suites")
+                .join("cdp")
+                .join("latest.json")
+                .is_file()
+        );
+        assert!(!root.join("latest.json").is_file());
+        publish(
+            &record_path,
+            &root.join("suites").join("cdp"),
+            None,
+            Some("cdp"),
+        )
+        .expect("published again");
+        assert!(
+            root.join("suites")
+                .join("cdp")
+                .join("latest.json")
+                .is_file()
+        );
+        assert!(!root.join("suites").join("suites").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_empty_dir_is_a_bootstrap_with_no_offenders() {
+        let dir = scratch("gate-empty");
+        let report = check_gate(&dir, "extension").expect("gate");
+        assert!(report.bootstrap);
+        assert!(!report.failed(true, true, true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_steady_subtest_failure_is_not_flaky_or_a_regression() {
+        let history = vec![
+            history_run("one", "2026-12-01T00:00:00Z", &["/a.html"], Vec::new()),
+            history_run(
+                "two",
+                "2026-12-02T00:00:00Z",
+                &["/a.html"],
+                vec![sub_failure("/a.html", "sub", "FAIL")],
+            ),
+            history_run(
+                "three",
+                "2026-12-03T00:00:00Z",
+                &["/a.html"],
+                vec![sub_failure("/a.html", "sub", "FAIL")],
+            ),
+        ];
+        let diff = diff_history(
+            &history,
+            &[sub_failure("/a.html", "sub", "FAIL")],
+            &["/a.html".to_owned()],
+            true,
+        );
+        assert!(diff.regressions.is_empty(), "{diff:?}");
+        assert!(diff.flaky.is_empty(), "{diff:?}");
+        assert!(diff.new_timeouts.is_empty(), "{diff:?}");
+        assert!(diff.newly_measured.is_empty(), "{diff:?}");
+    }
+
+    #[test]
+    fn a_repeated_flip_is_flaky_not_a_regression() {
+        let history = vec![
+            history_run(
+                "one",
+                "2026-12-01T00:00:00Z",
+                &["/a.html"],
+                vec![sub_failure("/a.html", "sub", "FAIL")],
+            ),
+            history_run("two", "2026-12-02T00:00:00Z", &["/a.html"], Vec::new()),
+        ];
+        let diff = diff_history(
+            &history,
+            &[sub_failure("/a.html", "sub", "FAIL")],
+            &["/a.html".to_owned()],
+            true,
+        );
+        assert!(diff.regressions.is_empty(), "{diff:?}");
+        assert_eq!(diff.flaky.len(), 1);
+        assert_eq!(diff.flaky[0].subtest, "sub");
+    }
+
+    #[test]
+    fn a_first_file_failure_after_steady_passes_is_a_regression() {
+        let history = vec![
+            history_run("one", "2026-12-01T00:00:00Z", &["/a.html"], Vec::new()),
+            history_run("two", "2026-12-02T00:00:00Z", &["/a.html"], Vec::new()),
+        ];
+        let diff = diff_history(
+            &history,
+            &[failure("/a.html", "FAIL")],
+            &["/a.html".to_owned()],
+            true,
+        );
+        assert_eq!(diff.regressions.len(), 1, "{diff:?}");
+        assert!(diff.flaky.is_empty(), "{diff:?}");
+        let diff = diff_history(
+            &history,
+            &[failure("/a.html", "TIMEOUT")],
+            &["/a.html".to_owned()],
+            true,
+        );
+        assert!(diff.regressions.is_empty(), "{diff:?}");
+        assert_eq!(diff.new_timeouts.len(), 1, "{diff:?}");
+        let diff = diff_history(
+            &history,
+            &[sub_failure("/a.html", "sub", "FAIL")],
+            &["/a.html".to_owned()],
+            true,
+        );
+        assert!(diff.regressions.is_empty(), "{diff:?}");
+        assert_eq!(diff.newly_measured.len(), 1, "{diff:?}");
+    }
+
+    #[test]
+    fn a_timeout_without_prior_pass_is_newly_measured() {
+        let history = vec![history_run(
+            "one",
+            "2026-12-01T00:00:00Z",
+            &["/a.html"],
+            vec![failure("/a.html", "FAIL")],
+        )];
+        let diff = diff_history(
+            &history,
+            &[failure("/a.html", "TIMEOUT")],
+            &["/a.html".to_owned()],
+            true,
+        );
+        assert!(diff.new_timeouts.is_empty(), "{diff:?}");
+        assert!(diff.regressions.is_empty(), "{diff:?}");
+        assert_eq!(diff.newly_measured.len(), 1, "{diff:?}");
+        assert_eq!(diff.newly_measured[0].test, "/a.html");
+    }
+
+    #[test]
+    fn a_file_timeout_after_subtest_failures_is_newly_measured() {
+        let history = vec![history_run(
+            "one",
+            "2026-12-01T00:00:00Z",
+            &["/a.html"],
+            vec![sub_failure("/a.html", "sub", "FAIL")],
+        )];
+        let diff = diff_history(
+            &history,
+            &[failure("/a.html", "TIMEOUT")],
+            &["/a.html".to_owned()],
+            true,
+        );
+        assert!(diff.new_timeouts.is_empty(), "{diff:?}");
+        assert!(diff.regressions.is_empty(), "{diff:?}");
+        assert_eq!(diff.newly_measured.len(), 1, "{diff:?}");
+        assert_eq!(diff.newly_measured[0].test, "/a.html");
+    }
+
+    #[test]
+    fn a_first_seen_failure_is_newly_measured_not_a_regression() {
+        let diff = diff_history(
+            &[],
+            &[failure("/new.html", "FAIL")],
+            &["/new.html".to_owned()],
+            true,
+        );
+        assert!(diff.regressions.is_empty(), "{diff:?}");
+        assert_eq!(diff.newly_measured.len(), 1, "{diff:?}");
+        assert!(diff.fixes.is_empty(), "{diff:?}");
+    }
+
+    #[test]
+    fn current_flaky_and_infra_statuses_are_not_regressions() {
+        let history = vec![history_run(
+            "one",
+            "2026-12-01T00:00:00Z",
+            &["/a.html"],
+            Vec::new(),
+        )];
+        let diff = diff_history(
+            &history,
+            &[failure("/a.html", "FLAKY")],
+            &["/a.html".to_owned()],
+            true,
+        );
+        assert_eq!(diff.flaky.len(), 1, "{diff:?}");
+        assert!(diff.regressions.is_empty(), "{diff:?}");
+        let diff = diff_history(
+            &history,
+            &[failure("/a.html", "INFRA")],
+            &["/a.html".to_owned()],
+            true,
+        );
+        assert!(diff.regressions.is_empty(), "{diff:?}");
+        assert!(diff.flaky.is_empty(), "{diff:?}");
+        assert!(diff.newly_measured.is_empty(), "{diff:?}");
+    }
+
+    #[test]
+    fn a_fix_is_not_counted_when_the_file_is_unmeasured_now() {
+        let history = vec![history_run(
+            "one",
+            "2026-12-01T00:00:00Z",
+            &["/a.html"],
+            vec![sub_failure("/a.html", "sub", "FAIL")],
+        )];
+        let measured = ["/a.html".to_owned()];
+        let diff = diff_history(&history, &[], &measured, true);
+        assert_eq!(diff.fixes.len(), 1, "{diff:?}");
+        let diff = diff_history(&history, &[failure("/a.html", "TIMEOUT")], &measured, true);
+        assert!(diff.fixes.is_empty(), "{diff:?}");
+    }
+
+    #[test]
+    fn a_flaky_latest_result_disappearing_is_not_a_fix() {
+        let history = vec![history_run(
+            "one",
+            "2026-12-01T00:00:00Z",
+            &["/a.html"],
+            vec![failure("/a.html", "FLAKY")],
+        )];
+        let diff = diff_history(&history, &[], &["/a.html".to_owned()], true);
+        assert!(diff.fixes.is_empty(), "{diff:?}");
+    }
+
+    #[test]
+    fn expected_statuses_expands_flaky_and_skips_unmeasured_subtests() {
+        let history = vec![
+            history_run(
+                "one",
+                "2026-12-01T00:00:00Z",
+                &["/a.html"],
+                vec![sub_failure("/a.html", "sub", "FAIL")],
+            ),
+            history_run(
+                "two",
+                "2026-12-02T00:00:00Z",
+                &["/a.html"],
+                vec![failure("/a.html", "TIMEOUT")],
+            ),
+            history_run(
+                "three",
+                "2026-12-03T00:00:00Z",
+                &["/a.html"],
+                vec![failure("/a.html", "FLAKY")],
+            ),
+        ];
+        let expected = expected_statuses(&history);
+        let sub = expected
+            .get(&("/a.html".to_owned(), "sub".to_owned()))
+            .expect("subtest timeline");
+        assert_eq!(sub.len(), 1);
+        assert!(sub.contains("FAIL"), "{sub:?}");
+        let file = expected
+            .get(&("/a.html".to_owned(), String::new()))
+            .expect("file timeline");
+        assert!(file.contains("PASS"), "{file:?}");
+        assert!(file.contains("FAIL"), "{file:?}");
+        assert!(file.contains("TIMEOUT"), "{file:?}");
+    }
+
+    #[test]
+    fn check_gate_recomputes_from_history_when_regressions_file_is_missing() {
+        let dir = scratch("gate-history-fallback");
+        let data = dir.join("suites").join("cdp");
+        for (sha, failures, offset) in [
+            ("aaa", vec![failure("plain/a.js", "FAIL")], 0.0),
+            ("bbb", Vec::new(), 100.0),
+            (
+                "ccc",
+                vec![
+                    failure("plain/a.js", "FAIL"),
+                    failure("plain/b.js", "FAIL"),
+                    failure("plain/c.js", "FLAKY"),
+                ],
+                200.0,
+            ),
+        ] {
+            let mut run = record(sha, failures);
+            run.measured = Some(vec![
+                "plain/a.js".to_owned(),
+                "plain/b.js".to_owned(),
+                "plain/c.js".to_owned(),
+            ]);
+            run.time_end = Some(1_800_000_000.0 + offset);
+            let record_path = dir.join(format!("{sha}.json"));
+            std::fs::write(
+                &record_path,
+                serde_json::to_string(&run).expect("record json"),
+            )
+            .expect("record written");
+            publish(&record_path, &data, None, None).expect("published");
+        }
+        std::fs::remove_file(data.join("regressions.json")).expect("regressions removed");
+        let report = check_gate(&data, "cdp").expect("gate");
+        assert!(report.comparable);
+        assert_eq!(report.regressions.len(), 1, "{report:?}");
+        assert_eq!(report.regressions[0].test, "plain/b.js");
+        assert_eq!(report.flakes.len(), 1, "{report:?}");
+        assert_eq!(report.flakes[0].test, "plain/c.js");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_noncomparable_regressions_file_is_bootstrap_not_a_regression() {
+        let dir = scratch("gate-noncomparable");
+        let mut value = diff(false);
+        value.regressions = vec![failure("plain/a.js", "FAIL")];
+        write_regressions(&dir, &value);
+        let report = check_gate(&dir, "cdp").expect("gate");
+        assert!(report.bootstrap);
+        assert!(report.regressions.is_empty(), "{report:?}");
+        assert!(!report.failed(true, false, false));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn timeout_to_error_without_prior_pass_is_newly_measured_not_a_regression() {
+        let history = vec![
+            history_run(
+                "one",
+                "2026-12-01T00:00:00Z",
+                &["/a.html"],
+                vec![failure("/a.html", "TIMEOUT")],
+            ),
+            history_run(
+                "two",
+                "2026-12-02T00:00:00Z",
+                &["/a.html"],
+                vec![failure("/a.html", "TIMEOUT")],
+            ),
+        ];
+        let diff = diff_history(
+            &history,
+            &[failure("/a.html", "ERROR")],
+            &["/a.html".to_owned()],
+            true,
+        );
+        assert!(diff.regressions.is_empty(), "{diff:?}");
+        assert!(diff.flaky.is_empty(), "{diff:?}");
+        assert_eq!(diff.newly_measured.len(), 1, "{diff:?}");
+
+        let crash_diff = diff_history(
+            &history,
+            &[failure("/a.html", "CRASH")],
+            &["/a.html".to_owned()],
+            true,
+        );
+        assert_eq!(crash_diff.regressions.len(), 1, "{crash_diff:?}");
+
+        let recovered_history = vec![
+            history_run(
+                "one",
+                "2026-12-01T00:00:00Z",
+                &["/a.html"],
+                vec![failure("/a.html", "ERROR")],
+            ),
+            history_run(
+                "two",
+                "2026-12-02T00:00:00Z",
+                &["/a.html"],
+                vec![failure("/a.html", "TIMEOUT")],
+            ),
+        ];
+        let recovered = diff_history(
+            &recovered_history,
+            &[failure("/a.html", "ERROR")],
+            &["/a.html".to_owned()],
+            true,
+        );
+        assert!(recovered.regressions.is_empty(), "{recovered:?}");
+        assert!(recovered.flaky.is_empty(), "{recovered:?}");
+        assert!(recovered.newly_measured.is_empty(), "{recovered:?}");
+    }
 }

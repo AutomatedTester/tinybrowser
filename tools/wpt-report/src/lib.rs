@@ -464,6 +464,7 @@ mod tests {
         let history = vec![HistoryRun {
             sha: Some("old".into()),
             wpt_revision: Some("rev".into()),
+            suite: None,
             date: String::from("2026-12-01T00:00:00Z"),
             measured: vec![
                 "/a.html".into(),
@@ -510,6 +511,7 @@ mod tests {
         let failed = HistoryRun {
             sha: Some("one".into()),
             wpt_revision: Some("rev".into()),
+            suite: None,
             date: String::from("2026-12-01T00:00:00Z"),
             measured: measured.clone(),
             failures: vec![failure("/a.html", "FAIL")],
@@ -517,6 +519,7 @@ mod tests {
         let passed = HistoryRun {
             sha: Some("two".into()),
             wpt_revision: Some("rev".into()),
+            suite: None,
             date: String::from("2026-12-02T00:00:00Z"),
             measured: measured.clone(),
             failures: Vec::new(),
@@ -536,6 +539,7 @@ mod tests {
         let flaked = HistoryRun {
             sha: Some("three".into()),
             wpt_revision: Some("rev".into()),
+            suite: None,
             date: String::from("2026-12-03T00:00:00Z"),
             measured: measured.clone(),
             failures: vec![failure("/a.html", "FLAKY")],
