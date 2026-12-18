@@ -1399,24 +1399,59 @@ def write_report(path: Path, data: dict, results: list[dict]) -> None:
     )
 
 
+def _attempt_snapshot(attempt: dict) -> dict:
+    return {
+        "status": attempt.get("status", "ERROR"),
+        "message": attempt.get("message", ""),
+        "subtests": attempt.get("subtests") or [],
+    }
+
+
+def _attempt_failure_detail(attempt: dict) -> str:
+    message = regression_issue.first_line(attempt.get("message") or "")
+    if message:
+        return message
+    for subtest in regression_issue.unexpected_subs(attempt.get("subtests") or []):
+        name = (subtest.get("name") or "?").strip()
+        status = subtest.get("status") or "FAIL"
+        sub_message = regression_issue.first_line(subtest.get("message") or "")
+        if sub_message:
+            return regression_issue.first_line(f"{name} ({status}): {sub_message}")
+        return regression_issue.first_line(f"{name} ({status})")
+    return ""
+
+
+def _flaky_summary_message(tries: list[dict]) -> str:
+    verdicts = [regression_issue.result_verdict(attempt) for attempt in tries]
+    transition = " -> ".join(verdicts)
+    detail = ""
+    for attempt, verdict in zip(tries, verdicts):
+        if verdict != "PASS":
+            detail = _attempt_failure_detail(attempt)
+            if detail:
+                break
+    return f"{transition}: {detail}" if detail else transition
+
+
 def merge_retry_results(results: list[dict], attempts: dict[str, list[dict]]) -> None:
     for result in results:
         test = result.get("test")
         if test not in attempts:
             continue
         tries = attempts[test]
-        result["status"] = regression_issue.merged_retry_status(tries)
-        last = tries[-1]
-        result["subtests"] = last.get("subtests") or []
-        result["message"] = last.get("message", "")
-        result["retries"] = [
-            {
-                "status": attempt.get("status", "ERROR"),
-                "message": attempt.get("message", ""),
-                "subtests": attempt.get("subtests") or [],
-            }
-            for attempt in tries[1:]
-        ]
+        snapshots = [_attempt_snapshot(attempt) for attempt in tries]
+        merged_status = regression_issue.merged_retry_status(tries)
+        flaky_message = (
+            _flaky_summary_message(tries) if merged_status == "FLAKY" else None
+        )
+        last = snapshots[-1]
+        result["status"] = merged_status
+        result["subtests"] = last["subtests"]
+        result["message"] = (
+            flaky_message if flaky_message is not None else last["message"]
+        )
+        result["initial"] = snapshots[0]
+        result["retries"] = snapshots[1:]
 
 
 @dataclass(frozen=True)
@@ -3951,6 +3986,57 @@ def _selftest_retry() -> None:
             assert "unreadable.jsonl.gz" in str(error)
         else:
             raise AssertionError("unreadable history must be reported")
+
+    flaky_subtest: dict = {
+        "test": "/fetch/http-cache/status.any.html",
+        "status": "OK",
+        "message": "",
+        "subtests": [
+            {
+                "name": "200 OK",
+                "status": "FAIL",
+                "expected": "PASS",
+                "message": "assert_equals: expected fresh got stale",
+            }
+        ],
+    }
+    passing_retry: dict = {
+        "test": "/fetch/http-cache/status.any.html",
+        "status": "OK",
+        "message": "",
+        "subtests": [{"name": "200 OK", "status": "PASS", "expected": "PASS"}],
+    }
+    flaky_timeout: dict = {
+        "test": "/dom/timeout.html",
+        "status": "TIMEOUT",
+        "message": "Executor hit external timeout\nTraceback...",
+        "subtests": [],
+    }
+    passing_timeout: dict = {
+        "test": "/dom/timeout.html",
+        "status": "OK",
+        "message": "",
+        "subtests": [],
+    }
+    merged: list[dict] = [flaky_subtest, flaky_timeout]
+    merge_retry_results(
+        merged,
+        {
+            "/fetch/http-cache/status.any.html": [flaky_subtest, passing_retry],
+            "/dom/timeout.html": [flaky_timeout, passing_timeout],
+        },
+    )
+    assert merged[0]["status"] == "FLAKY"
+    assert merged[0]["initial"]["subtests"][0]["status"] == "FAIL"
+    assert merged[0]["retries"][0]["subtests"][0]["status"] == "PASS"
+    assert merged[0]["message"].startswith(
+        "FAIL -> PASS: 200 OK (FAIL): assert_equals: expected fresh got stale"
+    ), merged[0]["message"]
+    assert merged[1]["status"] == "FLAKY"
+    assert merged[1]["initial"]["status"] == "TIMEOUT"
+    assert merged[1]["message"] == "TIMEOUT -> PASS: Executor hit external timeout", (
+        merged[1]["message"]
+    )
 
 
 def _selftest_summary() -> None:

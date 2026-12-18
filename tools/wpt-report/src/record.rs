@@ -1695,11 +1695,16 @@ pub fn check_gate(data_dir: &Path, suite: &str) -> Result<GateReport, String> {
     })
 }
 
-fn format_gate_failure(label: &str, failure: &Failure) -> String {
+fn format_gate_failure(label: &str, suite: &str, failure: &Failure) -> String {
     let subtest = if failure.subtest.is_empty() {
         String::new()
     } else {
         format!(" :: {}", failure.subtest)
+    };
+    let chunk = if failure.chunk.is_empty() || failure.chunk == suite || failure.chunk == "merged" {
+        String::new()
+    } else {
+        format!(" [{}]", failure.chunk)
     };
     let message = failure.message.lines().next().unwrap_or("").trim();
     let detail = if message.is_empty() {
@@ -1708,7 +1713,7 @@ fn format_gate_failure(label: &str, failure: &Failure) -> String {
         format!(" {message}")
     };
     format!(
-        "{label} {}{subtest} ({}){detail}",
+        "{label} {}{subtest} ({}){chunk}{detail}",
         failure.test, failure.status
     )
 }
@@ -1735,21 +1740,21 @@ pub fn format_gate_report(
     if fail_on_regression {
         let _ = writeln!(out, "regressions ({}):", report.regressions.len());
         for failure in &report.regressions {
-            out.push_str(&format_gate_failure("REGRESSION", failure));
+            out.push_str(&format_gate_failure("REGRESSION", &report.suite, failure));
             out.push('\n');
         }
     }
     if fail_on_flake {
         let _ = writeln!(out, "flakes ({}):", report.flakes.len());
         for failure in &report.flakes {
-            out.push_str(&format_gate_failure("FLAKE", failure));
+            out.push_str(&format_gate_failure("FLAKE", &report.suite, failure));
             out.push('\n');
         }
     }
     if fail_on_infra {
         let _ = writeln!(out, "infra ({}):", report.infras.len());
         for failure in &report.infras {
-            out.push_str(&format_gate_failure("INFRA", failure));
+            out.push_str(&format_gate_failure("INFRA", &report.suite, failure));
             out.push('\n');
         }
     }
@@ -2011,6 +2016,29 @@ mod tests {
         let text = format_gate_report(&report, false, true, true);
         assert!(text.contains("FLAKE plain/flaky.js (FLAKY)"), "{text}");
         assert!(text.contains("INFRA plain/infra.js (INFRA)"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gate_report_includes_chunk_and_first_line_message() {
+        let dir = scratch("gate-chunk-detail");
+        let mut value = diff(true);
+        value.flaky = vec![Failure {
+            test: String::from("/fetch/http-cache/status.any.html"),
+            subtest: String::new(),
+            status: String::from("FLAKY"),
+            chunk: String::from("harness-6"),
+            message: String::from("FAIL -> PASS: 200 OK (FAIL)\nsecond line"),
+        }];
+        write_regressions(&dir, &value);
+        let report = check_gate(&dir, "wpt").expect("gate");
+        let text = format_gate_report(&report, false, true, false);
+        assert!(
+            text.contains(
+                "FLAKE /fetch/http-cache/status.any.html (FLAKY) [harness-6] FAIL -> PASS: 200 OK (FAIL)"
+            ),
+            "{text}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
