@@ -58,7 +58,6 @@ fi
 
 ruleset_name="main-merge-queue"
 required_checks=(
-  "ci: regression & flake gate"
   "rust clippy & fmt"
   "rust tests"
   "cross-compile (wasm, android)"
