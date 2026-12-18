@@ -617,6 +617,8 @@ pub(crate) struct Document {
     toggles: crate::task_queue::ToggleCoalescer,
     // https://drafts.csswg.org/cssom-view/#run-the-resize-steps
     resize_pending: bool,
+    // https://drafts.csswg.org/cssom-view/#run-the-scroll-steps
+    last_viewport_scroll: Option<(u32, blitz_dom::Point<f64>)>,
     // https://drafts.csswg.org/resize-observer/#html-event-loop
     // https://w3c.github.io/IntersectionObserver/#run-the-update-intersection-observations-steps
     observations_pending: Rc<Cell<bool>>,
@@ -1054,6 +1056,7 @@ impl Document {
             tasks,
             toggles,
             resize_pending: false,
+            last_viewport_scroll: None,
             observations_pending,
             timers: crate::timers::TimerQueue::default(),
             dials: DialLedger::new(Arc::clone(&runtime.stop), Arc::clone(&runtime.wake)),
