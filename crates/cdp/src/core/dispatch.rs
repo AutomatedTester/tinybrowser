@@ -1,22 +1,14 @@
-use std::future::Future;
-use std::sync::Arc;
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use browser::{
-    AxNode, AxPropertyValue, AxTreeOptions, BrowserHandle, Cookie, CookieDomain, CookieFilter,
-    DEFAULT_VIEWPORT, DeviceScaleFactor, DirectCookie, DomNode, DomReply, DomRequest, FrameId,
-    FrameInfo, GotoOutcome, Override, RemoteValue, SameSite, ScreenshotFormat, ScreenshotRequest,
-    ScriptInstallTiming, TabError, TabEvent, TabHandle, TabId, UserContextId, Viewport,
+    BrowserHandle, DomReply, DomRequest, FrameId, FrameInfo, GotoOutcome, TabError, TabEvent,
+    TabHandle, TabId, UserContextId,
 };
+use cdp_protocol as protocol;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
-use crate::core::params::{CallArgument, RawParams};
-use crate::core::{FileReadError, FileReader};
-
-const MAX_SCREENSHOT_DIM: f64 = 4096.0;
+pub(crate) const MAX_SCREENSHOT_DIM: f64 = 4096.0;
 
 #[derive(Clone)]
 pub(crate) enum Target {
@@ -24,564 +16,133 @@ pub(crate) enum Target {
     Browser,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TargetClass {
-    Page,
-    Browser,
-    Both,
-}
+impl Target {
+    // https://chromedevtools.github.io/devtools-protocol/tot/Target/#type-TargetInfo — a target type without the command's domain answers as if the method did not exist
+    pub(crate) fn page(&self) -> Result<&TabHandle, DispatchError> {
+        match self {
+            Self::Page(tab) => Ok(tab),
+            Self::Browser => Err(DispatchError::MethodNotFound),
+        }
+    }
 
-impl TargetClass {
-    fn accepts(self, target: &Target) -> bool {
-        match (self, target) {
-            (Self::Both, Target::Page(_) | Target::Browser)
-            | (Self::Page, Target::Page(_))
-            | (Self::Browser, Target::Browser) => true,
-            (Self::Page, Target::Browser) | (Self::Browser, Target::Page(_)) => false,
+    pub(crate) fn browser(&self) -> Result<(), DispatchError> {
+        match self {
+            Self::Browser => Ok(()),
+            Self::Page(_) => Err(DispatchError::MethodNotFound),
+        }
+    }
+
+    pub(crate) fn user_context(&self) -> UserContextId {
+        match self {
+            Self::Page(tab) => tab.user_context().clone(),
+            Self::Browser => UserContextId::default_context(),
         }
     }
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum Handler {
-    Accept(Accepted),
-    ClearBrowserCookies,
-    ClearBrowserCache,
-    SetCacheDisabled,
-    GetTargetInfo,
-    StorageGetCookies,
-    StorageSetCookies,
-    StorageClearCookies,
-    Extensions(ExtensionsHandler),
-    Page(PageHandler),
-    Browser(BrowserHandler),
+pub(crate) struct Request<'a> {
+    pub(crate) id: &'a Value,
+    pub(crate) session: Option<&'a str>,
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum PageHandler {
-    Enable,
-    Disable,
-    InspectorEnable,
-    InspectorDisable,
-    Navigate,
-    NavigateToHistoryEntry,
-    SetDocumentContent,
-    HandleJavaScriptDialog,
-    StopLoading,
-    CaptureScreenshot,
-    StartScreencast,
-    StopScreencast,
-    ScreencastFrameAck,
-    SetDefaultBackgroundColorOverride,
-    NetworkEnable,
-    NetworkDisable,
-    NetworkGetResponseBody,
-    NetworkSetExtraHttpHeaders,
-    NetworkGetCookies,
-    NetworkGetAllCookies,
-    NetworkSetCookie,
-    NetworkSetCookies,
-    NetworkDeleteCookies,
-    NetworkSetBlockedUrls,
-    FetchEnable,
-    FetchDisable,
-    FetchContinueRequest,
-    FetchContinueResponse,
-    FetchFulfillRequest,
-    FetchFailRequest,
-    CreateIsolatedWorld,
-    SetLifecycleEventsEnabled,
-    RuntimeEvaluate,
-    RuntimeCallFunctionOn,
-    RuntimeCompileScript,
-    RuntimeRunScript,
-    RuntimeEnable,
-    RuntimeDisable,
-    RuntimeAddBinding,
-    RuntimeReleaseObject,
-    RuntimeReleaseObjectGroup,
-    CssEnable,
-    CssDisable,
-    TracingEnd,
-    Script(ScriptMethod),
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum BrowserHandler {
-    GetVersion,
-    Close,
-    SetAutoAttach,
-    SetDiscoverTargets,
-    GetTargets,
-    CreateTarget,
-    CloseTarget,
-    CreateBrowserContext,
-    DisposeBrowserContext,
-    GetBrowserContexts,
-    AttachToTarget,
-    AttachToBrowserTarget,
-    DetachFromTarget,
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum ExtensionsHandler {
-    LoadUnpacked,
-    Uninstall,
-    TriggerAction,
-    GetExtensions,
-    GetStorageItems,
-    SetStorageItems,
-    RemoveStorageItems,
-    ClearStorageItems,
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum ScriptMethod {
-    GetFrameTree,
-    GetLayoutMetrics,
-    GetResourceTree,
-    Reload,
-    AddScriptToEvaluateOnNewDocument,
-    RemoveScriptToEvaluateOnNewDocument,
-    GetNavigationHistory,
-    GetProperties,
-    SetDeviceMetricsOverride,
-    ClearDeviceMetricsOverride,
-    SetUserAgentOverride,
-    SetTimezoneOverride,
-    SetLocaleOverride,
-    SetGeolocationOverride,
-    ClearGeolocationOverride,
-    GetStorageKey,
-    DomGetDocument,
-    DomQuerySelector,
-    DomQuerySelectorAll,
-    DomDescribeNode,
-    DomGetOuterHtml,
-    DomGetAttributes,
-    DomResolveNode,
-    DomGetNodeForLocation,
-    DomGetBoxModel,
-    DomGetContentQuads,
-    DomScrollIntoViewIfNeeded,
-    DomFocus,
-    DomSetAttributeValue,
-    DomRemoveAttribute,
-    DomRemoveNode,
-    DomSetFileInputFiles,
-    InputMouseEvent,
-    InputKeyEvent,
-    InputInsertText,
-    InputTouchEvent,
-    InputEmulateTouchFromMouse,
-    CssGetComputedStyleForNode,
-    AccessibilityGetFullAxTree,
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum Accepted {
-    WaitingForDebugger,
-    DomainWithoutEvents,
-    FocusIsNotEngineState,
-    PageHasNoChildTargets,
-    RendererOwnsFonts,
-    NoDownloadPipeline,
-    NoServiceWorkerInterception,
-    DefaultEmulatedMedia,
-}
-
-struct Route {
-    method: &'static str,
-    target: TargetClass,
-    handler: Handler,
-}
-
-macro_rules! route_handler {
-    (Browser($v:ident)) => {
-        Handler::Browser(BrowserHandler::$v)
-    };
-    (Accept($v:ident)) => {
-        Handler::Accept(Accepted::$v)
-    };
-    (Extensions($v:ident)) => {
-        Handler::Extensions(ExtensionsHandler::$v)
-    };
-    (Page($v:ident)) => {
-        Handler::Page(PageHandler::$v)
-    };
-    (Script($v:ident)) => {
-        Handler::Page(PageHandler::Script(ScriptMethod::$v))
-    };
-    ($v:ident) => {
-        Handler::$v
-    };
-}
-
-macro_rules! routes {
-    ($($method:literal => $target:ident : $kind:ident $(( $inner:ident ))?,)*) => {
-        &[
-            $(Route {
-                method: $method,
-                target: TargetClass::$target,
-                handler: route_handler!($kind $(( $inner ))?),
-            }),*
-        ]
-    };
-}
-
-const ROUTES: &[Route] = routes! {
-    "Browser.getVersion" => Browser: Browser(GetVersion),
-    "Browser.close" => Browser: Browser(Close),
-    "Browser.setDownloadBehavior" => Browser: Accept(NoDownloadPipeline),
-    "Target.setAutoAttach" => Browser: Browser(SetAutoAttach),
-    "Target.setAutoAttach" => Page: Accept(PageHasNoChildTargets),
-    "Target.setDiscoverTargets" => Both: Browser(SetDiscoverTargets),
-    "Target.getTargetInfo" => Both: GetTargetInfo,
-    "Target.getTargets" => Both: Browser(GetTargets),
-    "Target.createTarget" => Both: Browser(CreateTarget),
-    "Target.closeTarget" => Both: Browser(CloseTarget),
-    "Target.createBrowserContext" => Browser: Browser(CreateBrowserContext),
-    "Target.disposeBrowserContext" => Browser: Browser(DisposeBrowserContext),
-    "Target.getBrowserContexts" => Browser: Browser(GetBrowserContexts),
-    "Target.attachToTarget" => Both: Browser(AttachToTarget),
-    "Target.attachToBrowserTarget" => Browser: Browser(AttachToBrowserTarget),
-    "Target.detachFromTarget" => Both: Browser(DetachFromTarget),
-    "Network.clearBrowserCookies" => Both: ClearBrowserCookies,
-    "Page.enable" => Page: Page(Enable),
-    "Inspector.enable" => Page: Page(InspectorEnable),
-    "Inspector.disable" => Page: Page(InspectorDisable),
-    "Page.disable" => Page: Page(Disable),
-    "Page.navigate" => Page: Page(Navigate),
-    "Page.navigateToHistoryEntry" => Page: Page(NavigateToHistoryEntry),
-    "Page.setDocumentContent" => Page: Page(SetDocumentContent),
-    "Page.handleJavaScriptDialog" => Page: Page(HandleJavaScriptDialog),
-    "Page.bringToFront" => Page: Accept(FocusIsNotEngineState),
-    "Page.stopLoading" => Page: Page(StopLoading),
-    "Page.captureScreenshot" => Page: Page(CaptureScreenshot),
-    "Page.startScreencast" => Page: Page(StartScreencast),
-    "Page.stopScreencast" => Page: Page(StopScreencast),
-    "Page.screencastFrameAck" => Page: Page(ScreencastFrameAck),
-    "Page.createIsolatedWorld" => Page: Page(CreateIsolatedWorld),
-    "Page.setLifecycleEventsEnabled" => Page: Page(SetLifecycleEventsEnabled),
-    "Page.getFrameTree" => Page: Script(GetFrameTree),
-    "Page.getLayoutMetrics" => Page: Script(GetLayoutMetrics),
-    "Page.getResourceTree" => Page: Script(GetResourceTree),
-    "Page.reload" => Page: Script(Reload),
-    "Page.addScriptToEvaluateOnNewDocument" => Page: Script(AddScriptToEvaluateOnNewDocument),
-    "Page.removeScriptToEvaluateOnNewDocument" => Page: Script(RemoveScriptToEvaluateOnNewDocument),
-    "Page.getNavigationHistory" => Page: Script(GetNavigationHistory),
-    "Page.setFontFamilies" => Page: Accept(RendererOwnsFonts),
-    "Runtime.enable" => Page: Page(RuntimeEnable),
-    "Runtime.disable" => Page: Page(RuntimeDisable),
-    "Runtime.evaluate" => Page: Page(RuntimeEvaluate),
-    "Runtime.callFunctionOn" => Page: Page(RuntimeCallFunctionOn),
-    "Runtime.compileScript" => Page: Page(RuntimeCompileScript),
-    "Runtime.runScript" => Page: Page(RuntimeRunScript),
-    "Emulation.setDefaultBackgroundColorOverride" => Page: Page(SetDefaultBackgroundColorOverride),
-    "Network.getResponseBody" => Page: Page(NetworkGetResponseBody),
-    "Network.setExtraHTTPHeaders" => Page: Page(NetworkSetExtraHttpHeaders),
-    "Network.getCookies" => Page: Page(NetworkGetCookies),
-    "Network.getAllCookies" => Page: Page(NetworkGetAllCookies),
-    "Network.setCookie" => Page: Page(NetworkSetCookie),
-    "Network.setCookies" => Page: Page(NetworkSetCookies),
-    "Network.deleteCookies" => Page: Page(NetworkDeleteCookies),
-    "Network.setBlockedURLs" => Page: Page(NetworkSetBlockedUrls),
-    "Fetch.enable" => Page: Page(FetchEnable),
-    "Fetch.disable" => Page: Page(FetchDisable),
-    "Fetch.continueRequest" => Page: Page(FetchContinueRequest),
-    "Fetch.continueResponse" => Page: Page(FetchContinueResponse),
-    "Fetch.fulfillRequest" => Page: Page(FetchFulfillRequest),
-    "Fetch.failRequest" => Page: Page(FetchFailRequest),
-    "Runtime.getProperties" => Page: Script(GetProperties),
-    "Runtime.addBinding" => Page: Page(RuntimeAddBinding),
-    "Runtime.releaseObject" => Page: Page(RuntimeReleaseObject),
-    "Runtime.releaseObjectGroup" => Page: Page(RuntimeReleaseObjectGroup),
-    "Runtime.runIfWaitingForDebugger" => Page: Accept(WaitingForDebugger),
-    "DOM.enable" => Page: Accept(DomainWithoutEvents),
-    "DOM.disable" => Page: Accept(DomainWithoutEvents),
-    "DOM.getDocument" => Page: Script(DomGetDocument),
-    "DOM.querySelector" => Page: Script(DomQuerySelector),
-    "DOM.querySelectorAll" => Page: Script(DomQuerySelectorAll),
-    "DOM.describeNode" => Page: Script(DomDescribeNode),
-    "DOM.getOuterHTML" => Page: Script(DomGetOuterHtml),
-    "DOM.getAttributes" => Page: Script(DomGetAttributes),
-    "DOM.resolveNode" => Page: Script(DomResolveNode),
-    "DOM.getNodeForLocation" => Page: Script(DomGetNodeForLocation),
-    "DOM.getBoxModel" => Page: Script(DomGetBoxModel),
-    "DOM.getContentQuads" => Page: Script(DomGetContentQuads),
-    "DOM.scrollIntoViewIfNeeded" => Page: Script(DomScrollIntoViewIfNeeded),
-    "DOM.focus" => Page: Script(DomFocus),
-    "DOM.setAttributeValue" => Page: Script(DomSetAttributeValue),
-    "DOM.removeAttribute" => Page: Script(DomRemoveAttribute),
-    "DOM.removeNode" => Page: Script(DomRemoveNode),
-    "DOM.requestChildNodes" => Page: Accept(DomainWithoutEvents),
-    "DOM.setFileInputFiles" => Page: Script(DomSetFileInputFiles),
-    "Input.dispatchMouseEvent" => Page: Script(InputMouseEvent),
-    "Input.dispatchKeyEvent" => Page: Script(InputKeyEvent),
-    "Input.insertText" => Page: Script(InputInsertText),
-    "Input.dispatchTouchEvent" => Page: Script(InputTouchEvent),
-    "Input.emulateTouchFromMouseEvent" => Page: Script(InputEmulateTouchFromMouse),
-    "Input.setInterceptDrags" => Page: Accept(DomainWithoutEvents),
-    "CSS.enable" => Page: Page(CssEnable),
-    "CSS.disable" => Page: Page(CssDisable),
-    "CSS.getComputedStyleForNode" => Page: Script(CssGetComputedStyleForNode),
-    "Accessibility.enable" => Page: Accept(DomainWithoutEvents),
-    "Accessibility.disable" => Page: Accept(DomainWithoutEvents),
-    "Accessibility.getFullAXTree" => Page: Script(AccessibilityGetFullAxTree),
-    "Tracing.end" => Page: Page(TracingEnd),
-    "Storage.getStorageKey" => Page: Script(GetStorageKey),
-    "Storage.getCookies" => Both: StorageGetCookies,
-    "Storage.setCookies" => Both: StorageSetCookies,
-    "Storage.clearCookies" => Both: StorageClearCookies,
-    "Log.enable" => Both: Accept(DomainWithoutEvents),
-    "Log.disable" => Both: Accept(DomainWithoutEvents),
-    "Network.enable" => Page: Page(NetworkEnable),
-    "Network.enable" => Browser: Accept(DomainWithoutEvents),
-    "Network.disable" => Page: Page(NetworkDisable),
-    "Network.disable" => Browser: Accept(DomainWithoutEvents),
-    "Network.clearBrowserCache" => Both: ClearBrowserCache,
-    "Network.setBypassServiceWorker" => Page: Accept(NoServiceWorkerInterception),
-    "Network.setCacheDisabled" => Both: SetCacheDisabled,
-    "Network.setUserAgentOverride" => Page: Script(SetUserAgentOverride),
-    "Emulation.setUserAgentOverride" => Page: Script(SetUserAgentOverride),
-    "Emulation.setFocusEmulationEnabled" => Both: Accept(FocusIsNotEngineState),
-    "Emulation.setEmulatedMedia" => Page: Accept(DefaultEmulatedMedia),
-    "Emulation.setDeviceMetricsOverride" => Page: Script(SetDeviceMetricsOverride),
-    "Emulation.clearDeviceMetricsOverride" => Page: Script(ClearDeviceMetricsOverride),
-    "Emulation.setTimezoneOverride" => Page: Script(SetTimezoneOverride),
-    "Emulation.setLocaleOverride" => Page: Script(SetLocaleOverride),
-    "Emulation.setGeolocationOverride" => Page: Script(SetGeolocationOverride),
-    "Emulation.clearGeolocationOverride" => Page: Script(ClearGeolocationOverride),
-    "Extensions.loadUnpacked" => Both: Extensions(LoadUnpacked),
-    "Extensions.uninstall" => Both: Extensions(Uninstall),
-    "Extensions.triggerAction" => Both: Extensions(TriggerAction),
-    "Extensions.getExtensions" => Both: Extensions(GetExtensions),
-    "Extensions.getStorageItems" => Both: Extensions(GetStorageItems),
-    "Extensions.setStorageItems" => Both: Extensions(SetStorageItems),
-    "Extensions.removeStorageItems" => Both: Extensions(RemoveStorageItems),
-    "Extensions.clearStorageItems" => Both: Extensions(ClearStorageItems),
-    "Overlay.enable" => Both: Accept(DomainWithoutEvents),
-    "Overlay.disable" => Both: Accept(DomainWithoutEvents),
-};
-
-pub(crate) fn route(method: &str, target: &Target) -> Option<Handler> {
-    ROUTES
-        .iter()
-        .find(|route| route.method == method && route.target.accepts(target))
-        .map(|route| route.handler)
-}
-
-pub(crate) fn accept(reason: Accepted, params: RawParams<'_>) -> Result<Value, DispatchError> {
-    if premise_holds(reason, params)? {
-        Ok(json!({}))
-    } else {
-        Err(DispatchError::MethodNotFound)
-    }
-}
-
-fn premise_holds(reason: Accepted, params: RawParams<'_>) -> Result<bool, DispatchError> {
-    match reason {
-        // https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-setBypassServiceWorker — both settings follow normal fetch until service workers can intercept requests (#301).
-        Accepted::NoServiceWorkerInterception => {
-            let params: crate::core::params::SetBypassServiceWorker = params.parse()?;
-            let _ = params.bypass;
-            Ok(true)
-        }
-        Accepted::DefaultEmulatedMedia => {
-            let params: crate::core::params::SetEmulatedMedia = params.parse()?;
-            Ok(emulated_media_is_default(&params))
-        }
-        Accepted::WaitingForDebugger
-        | Accepted::DomainWithoutEvents
-        | Accepted::FocusIsNotEngineState
-        | Accepted::PageHasNoChildTargets
-        | Accepted::RendererOwnsFonts
-        | Accepted::NoDownloadPipeline => Ok(true),
-    }
-}
-
-pub(crate) async fn run_script(
-    method: ScriptMethod,
-    params: RawParams<'_>,
-    tab: &TabHandle,
-    world: Option<&str>,
-    files: Arc<dyn FileReader>,
-) -> Result<Value, DispatchError> {
-    match method {
-        ScriptMethod::GetFrameTree => frame_tree(tab, false).await,
-        ScriptMethod::GetResourceTree => frame_tree(tab, true).await,
-        ScriptMethod::GetLayoutMetrics => layout_metrics(tab).await,
-        ScriptMethod::Reload => {
-            tab.reload()
-                .await
-                .map_err(|error| DispatchError::Failed(error.to_string()))?;
-            Ok(json!({}))
-        }
-        ScriptMethod::AddScriptToEvaluateOnNewDocument => add_init_script(params, tab).await,
-        ScriptMethod::RemoveScriptToEvaluateOnNewDocument => remove_init_script(params, tab).await,
-        ScriptMethod::GetNavigationHistory => navigation_history(tab).await,
-        ScriptMethod::GetProperties => runtime_get_properties(tab, params).await,
-        ScriptMethod::SetDeviceMetricsOverride => set_device_metrics(params, tab).await,
-        ScriptMethod::ClearDeviceMetricsOverride => clear_device_metrics(tab).await,
-        ScriptMethod::SetUserAgentOverride => set_user_agent_override(params, tab).await,
-        ScriptMethod::SetTimezoneOverride => set_timezone_override(params, tab).await,
-        ScriptMethod::SetLocaleOverride => set_locale_override(params),
-        ScriptMethod::SetGeolocationOverride => set_geolocation_override(params),
-        ScriptMethod::ClearGeolocationOverride => Ok(json!({})),
-        ScriptMethod::GetStorageKey => storage_key(tab).await,
-        ScriptMethod::DomGetDocument => dom_get_document(tab).await,
-        ScriptMethod::DomQuerySelector => dom_query_selector(tab, params).await,
-        ScriptMethod::DomQuerySelectorAll => dom_query_selector_all(tab, params).await,
-        ScriptMethod::DomDescribeNode => dom_describe_node(tab, params).await,
-        ScriptMethod::DomGetOuterHtml => dom_outer_html(tab, params).await,
-        ScriptMethod::DomGetAttributes => dom_attributes(tab, params).await,
-        ScriptMethod::DomResolveNode => dom_resolve_node(tab, params, world).await,
-        ScriptMethod::DomGetNodeForLocation => dom_node_for_location(tab, params).await,
-        ScriptMethod::DomGetBoxModel => dom_box_model(tab, params).await,
-        ScriptMethod::DomGetContentQuads => dom_content_quads(tab, params).await,
-        ScriptMethod::DomScrollIntoViewIfNeeded => {
-            dom_scroll_into_view_if_needed(tab, params).await
-        }
-        ScriptMethod::DomFocus => dom_focus(tab, params).await,
-        ScriptMethod::DomSetAttributeValue => dom_set_attribute_value(tab, params).await,
-        ScriptMethod::DomRemoveAttribute => dom_remove_attribute(tab, params).await,
-        ScriptMethod::DomRemoveNode => dom_remove_node(tab, params).await,
-        ScriptMethod::DomSetFileInputFiles => dom_set_file_input_files(tab, params, files).await,
-        ScriptMethod::InputMouseEvent => input_mouse_event(tab, params).await,
-        ScriptMethod::InputKeyEvent => input_key_event(tab, params).await,
-        ScriptMethod::InputInsertText => input_insert_text(tab, params).await,
-        ScriptMethod::InputTouchEvent => input_touch_event(tab, params).await,
-        ScriptMethod::InputEmulateTouchFromMouse => {
-            input_emulate_touch_from_mouse(tab, params).await
-        }
-        ScriptMethod::CssGetComputedStyleForNode => css_computed_style(tab, params).await,
-        ScriptMethod::AccessibilityGetFullAxTree => accessibility_full_tree(tab).await,
-    }
-}
-
-pub(crate) async fn extensions(
-    handler: ExtensionsHandler,
-    params: RawParams<'_>,
-    browser: &BrowserHandle,
-    files: Arc<dyn FileReader>,
-) -> Result<Value, DispatchError> {
-    match handler {
-        // https://chromedevtools.github.io/devtools-protocol/tot/Extensions/#method-loadUnpacked
-        ExtensionsHandler::LoadUnpacked => {
-            let params: crate::core::params::LoadUnpacked = params.parse()?;
-            if params.enable_in_incognito == Some(true) {
-                return Err(DispatchError::Failed(
-                    "Extensions.loadUnpacked enableInIncognito is not supported by the CDP surface"
-                        .to_owned(),
-                ));
-            }
-            let source = files
-                .read_unpacked_extension(params.path)
-                .await
-                .map_err(|error| DispatchError::Failed(format!("{error:?}")))?;
-            let id = browser
-                .install_extension_declared(source, browser::InstallLifetime::Session)
-                .await
-                .map_err(|error| DispatchError::Failed(error.to_string()))?;
-            Ok(json!({ "id": id.to_string() }))
-        }
-        // https://chromedevtools.github.io/devtools-protocol/tot/Extensions/#method-uninstall
-        ExtensionsHandler::Uninstall => {
-            let params: crate::core::params::ExtensionId = params.parse()?;
-            let id = extension_id(&params.id)?;
-            browser
-                .uninstall_extension(id)
-                .map_err(|error| DispatchError::Failed(error.to_string()))?;
-            Ok(json!({}))
-        }
-        // https://chromedevtools.github.io/devtools-protocol/tot/Extensions/#method-triggerAction
-        ExtensionsHandler::TriggerAction => {
-            let params: crate::core::params::TriggerAction = params.parse()?;
-            let id = extension_id(&params.id)?;
-            let tab = target_id(&params.target_id)?;
-            match browser.trigger_extension_action(id, tab).await {
-                Ok(browser::ExtensionActionResult::Popup(popup)) => {
-                    Ok(json!({ "targetId": popup.id().to_string() }))
-                }
-                Ok(browser::ExtensionActionResult::Clicked(_)) => Ok(json!({})),
-                Err(error) => Err(DispatchError::Failed(error.to_string())),
-            }
-        }
-        // https://chromedevtools.github.io/devtools-protocol/tot/Extensions/#method-getExtensions
-        ExtensionsHandler::GetExtensions => {
-            let extensions: Vec<Value> = browser
-                .extensions()
-                .into_iter()
-                .map(|extension| {
-                    json!({
-                        "id": extension.id.to_string(),
-                        "name": extension.name,
-                        "version": extension.version.as_str(),
-                        "enabled": true,
-                    })
-                })
-                .collect();
-            Ok(json!({ "extensions": extensions }))
-        }
-        ExtensionsHandler::GetStorageItems
-        | ExtensionsHandler::SetStorageItems
-        | ExtensionsHandler::RemoveStorageItems
-        | ExtensionsHandler::ClearStorageItems => {
-            let params: crate::core::params::ExtensionStorage = params.parse()?;
-            let id = extension_id(&params.id)?;
-            let area =
-                crate::core::params::StorageArea::parse(&params.storage_area).ok_or_else(|| {
-                    DispatchError::InvalidParams(format!("storageArea: {}", params.storage_area))
-                })?;
-            validate_storage_params(handler, &params)?;
-            if !browser.has_extension(id) {
-                return Err(DispatchError::Failed(format!(
-                    "no extension {id} is installed"
-                )));
-            }
-            Err(storage_area_unavailable(area.name()))
+impl Request<'_> {
+    pub(crate) fn to_owned(self) -> OwnedRequest {
+        OwnedRequest {
+            id: self.id.clone(),
+            session: self.session.map(str::to_owned),
         }
     }
 }
 
-// https://developer.chrome.com/docs/extensions/reference/api/storage — the extension storage areas land with #576
-fn storage_area_unavailable(area: &str) -> DispatchError {
-    DispatchError::Failed(format!(
-        "chrome.storage.{area} is not available in this build; extension storage is tracked in #576"
-    ))
+pub(crate) struct OwnedRequest {
+    id: Value,
+    session: Option<String>,
 }
 
-fn validate_storage_params(
-    handler: ExtensionsHandler,
-    params: &crate::core::params::ExtensionStorage,
-) -> Result<(), DispatchError> {
-    match handler {
-        ExtensionsHandler::GetStorageItems | ExtensionsHandler::ClearStorageItems => {
-            let _ = &params.keys;
-            Ok(())
-        }
-        ExtensionsHandler::SetStorageItems => {
-            if params.values.is_none() {
-                return Err(DispatchError::InvalidParams("values".to_owned()));
-            }
-            Ok(())
-        }
-        ExtensionsHandler::RemoveStorageItems => {
-            if params.keys.is_none() {
-                return Err(DispatchError::InvalidParams("keys".to_owned()));
-            }
-            Ok(())
-        }
-        ExtensionsHandler::LoadUnpacked
-        | ExtensionsHandler::Uninstall
-        | ExtensionsHandler::TriggerAction
-        | ExtensionsHandler::GetExtensions => Ok(()),
+impl OwnedRequest {
+    pub(crate) fn reply<M: protocol::Method>(&self, result: M::Result) -> Value {
+        self.reply_result::<M>(Ok(result))
+    }
+
+    pub(crate) fn reply_result<M: protocol::Method>(
+        &self,
+        result: Result<M::Result, DispatchError>,
+    ) -> Value {
+        let outcome = result
+            .and_then(|result| serde_json::to_value(result).map_err(DispatchError::Serialize));
+        reply_message(&self.id, self.session.as_deref(), M::NAME, outcome)
     }
 }
 
-fn extension_id(raw: &str) -> Result<browser::ExtensionId, DispatchError> {
-    browser::ExtensionId::parse(raw)
-        .map_err(|error| DispatchError::InvalidParams(error.to_string()))
+pub(crate) enum DispatchResult {
+    Immediate(Value),
+    Deferred,
+}
+
+pub(crate) fn reply<M: protocol::Method>(
+    result: M::Result,
+) -> Result<DispatchResult, DispatchError> {
+    serde_json::to_value(result)
+        .map(DispatchResult::Immediate)
+        .map_err(DispatchError::Serialize)
+}
+
+// https://chromedevtools.github.io/devtools-protocol/ — an event carries its method, its params, and the session it belongs to
+pub(crate) fn push_event<E: protocol::Event>(
+    messages: &mut Vec<Value>,
+    session: Option<&str>,
+    event: &E,
+) {
+    let params = match serde_json::to_value(event) {
+        Ok(params) => params,
+        Err(error) => {
+            logging::error!(target: "cdp", "{} params did not serialize: {error}", E::METHOD);
+            return;
+        }
+    };
+    let mut message = json!({"method": E::METHOD, "params": params});
+    if let Some(session) = session
+        && let Some(object) = message.as_object_mut()
+    {
+        object.insert("sessionId".into(), json!(session));
+    }
+    messages.push(message);
+}
+
+// https://chromedevtools.github.io/devtools-protocol/ — a reply carries the request id, the session it came on, and either a result or an error
+pub(crate) fn reply_message(
+    id: &Value,
+    session: Option<&str>,
+    method: &str,
+    outcome: Result<Value, DispatchError>,
+) -> Value {
+    let mut message = match outcome {
+        Ok(result) => json!({"id": id, "result": result}),
+        Err(error) => json!({
+            "id": id,
+            "error": {"code": error.code(), "message": error.message(method)},
+        }),
+    };
+    if let Some(session) = session
+        && let Some(object) = message.as_object_mut()
+    {
+        object.insert("sessionId".into(), json!(session));
+    }
+    message
+}
+
+pub(crate) fn protocol_integer<T>(value: T) -> Result<i64, DispatchError>
+where
+    T: TryInto<i64> + Copy + std::fmt::Display,
+{
+    value
+        .try_into()
+        .map_err(|_| DispatchError::Failed(format!("{value} does not fit a protocol integer")))
+}
+
+pub(crate) fn engine_id(value: i64, name: &str) -> Result<u64, DispatchError> {
+    u64::try_from(value).map_err(|_| DispatchError::InvalidParams(name.to_owned()))
 }
 
 pub(crate) fn cdp_frame_id(tab: TabId, frame: FrameId) -> String {
@@ -603,20 +164,23 @@ pub(crate) fn url_security_origin(url: &str) -> String {
 }
 
 // https://source.chromium.org/chromium/chromium/src/+/main:third_party/blink/renderer/core/inspector/inspector_page_agent.cc — CreateProtocolSecureContextType
-pub(crate) fn secure_context_type(url: &str, insecure_ancestor: bool) -> &'static str {
+pub(crate) fn secure_context_type(
+    url: &str,
+    insecure_ancestor: bool,
+) -> protocol::page::SecureContextType {
     let Ok(url) = url::Url::parse(url) else {
-        return "InsecureScheme";
+        return protocol::page::SecureContextType::InsecureScheme;
     };
     if !secure_context::is_potentially_trustworthy(&url) {
-        return "InsecureScheme";
+        return protocol::page::SecureContextType::InsecureScheme;
     }
     if insecure_ancestor {
-        return "InsecureAncestor";
+        return protocol::page::SecureContextType::InsecureAncestor;
     }
     if secure_context::is_localhost(&url) {
-        "SecureLocalhost"
+        protocol::page::SecureContextType::SecureLocalhost
     } else {
-        "Secure"
+        protocol::page::SecureContextType::Secure
     }
 }
 
@@ -624,6 +188,21 @@ pub(crate) fn secure_context_type(url: &str, insecure_ancestor: bool) -> &'stati
 // https://source.chromium.org/chromium/chromium/src/+/main:third_party/blink/renderer/core/inspector/inspector_page_agent.cc — the secure context mode is inherited from every ancestor frame
 pub(crate) fn is_potentially_trustworthy(url: &str) -> bool {
     url::Url::parse(url).is_ok_and(|url| secure_context::is_potentially_trustworthy(&url))
+}
+
+// https://source.chromium.org/chromium/chromium/src/+/main:third_party/blink/renderer/core/inspector/inspector_page_agent.cc — a frame inherits its secure context from every ancestor frame
+pub(crate) fn insecure_ancestor(frame: &FrameInfo, all: &[FrameInfo]) -> bool {
+    let mut parent = frame.parent;
+    while let Some(id) = parent {
+        let Some(ancestor) = all.iter().find(|candidate| candidate.id == id) else {
+            return false;
+        };
+        if !is_potentially_trustworthy(&ancestor.url) {
+            return true;
+        }
+        parent = ancestor.parent;
+    }
+    false
 }
 
 // https://source.chromium.org/chromium/chromium/src/+/main:third_party/blink/renderer/core/inspector/inspector_page_agent.cc — BuildObjectForFrame passes the document URL's host to GetDomainAndRegistry
@@ -647,182 +226,26 @@ pub(crate) fn frame_object(
     parent: Option<&str>,
     loader_id: &str,
     url: &str,
-    secure_context: &str,
-) -> Value {
-    let mut frame = json!({
-        "id": id,
-        "loaderId": loader_id,
-        "url": url,
-        "domainAndRegistry": frame_domain_and_registry(url),
-        "securityOrigin": url_security_origin(url),
-        "mimeType": "text/html",
-        "secureContextType": secure_context,
-        "crossOriginIsolatedContextType": "NotIsolated",
-        "gatedAPIFeatures": [],
-    });
-    if let Some(parent) = parent
-        && let Some(object) = frame.as_object_mut()
-    {
-        object.insert("parentId".into(), json!(parent));
+    secure_context: protocol::page::SecureContextType,
+) -> protocol::page::Frame {
+    protocol::page::Frame {
+        id: protocol::page::FrameId(id.to_owned()),
+        parent_id: parent.map(|parent| protocol::page::FrameId(parent.to_owned())),
+        loader_id: protocol::network::LoaderId(loader_id.to_owned()),
+        name: None,
+        url: url.to_owned(),
+        url_fragment: None,
+        domain_and_registry: frame_domain_and_registry(url),
+        security_origin: url_security_origin(url),
+        security_origin_details: None,
+        mime_type: "text/html".to_owned(),
+        unreachable_url: None,
+        ad_frame_status: None,
+        secure_context_type: secure_context,
+        cross_origin_isolated_context_type:
+            protocol::page::CrossOriginIsolatedContextType::NotIsolated,
+        gated_api_features: Vec::new(),
     }
-    frame
-}
-
-fn build_frame_tree_node(
-    tab: TabId,
-    frame: &FrameInfo,
-    all: &[FrameInfo],
-    with_resources: bool,
-) -> Value {
-    let id = cdp_frame_id(tab, frame.id);
-    let parent = frame.parent.map(|parent| cdp_frame_id(tab, parent));
-    let insecure_ancestor = insecure_ancestor(frame, all);
-    let frame_obj = frame_object(
-        &id,
-        parent.as_deref(),
-        "",
-        &frame.url,
-        secure_context_type(&frame.url, insecure_ancestor),
-    );
-    let children: Vec<Value> = all
-        .iter()
-        .filter(|child| child.parent == Some(frame.id))
-        .map(|child| build_frame_tree_node(tab, child, all, with_resources))
-        .collect();
-    let mut node = serde_json::Map::new();
-    node.insert("frame".into(), frame_obj);
-    if !children.is_empty() {
-        node.insert("childFrames".into(), Value::Array(children));
-    }
-    if with_resources {
-        node.insert("resources".into(), json!([]));
-    }
-    Value::Object(node)
-}
-
-// https://source.chromium.org/chromium/chromium/src/+/main:third_party/blink/renderer/core/inspector/inspector_page_agent.cc — a frame inherits its secure context from every ancestor frame
-fn insecure_ancestor(frame: &FrameInfo, all: &[FrameInfo]) -> bool {
-    let mut parent = frame.parent;
-    while let Some(id) = parent {
-        let Some(ancestor) = all.iter().find(|candidate| candidate.id == id) else {
-            return false;
-        };
-        if !is_potentially_trustworthy(&ancestor.url) {
-            return true;
-        }
-        parent = ancestor.parent;
-    }
-    false
-}
-
-async fn frame_tree(tab: &TabHandle, with_resources: bool) -> Result<Value, DispatchError> {
-    let frames = tab
-        .frames()
-        .await
-        .map_err(|error| DispatchError::Failed(error.to_string()))?;
-    if let Some(main) = frames.iter().find(|f| f.id == FrameId::MAIN) {
-        return Ok(json!({
-            "frameTree": build_frame_tree_node(tab.id(), main, &frames, with_resources)
-        }));
-    }
-    let url = tab
-        .document_url(FrameId::MAIN)
-        .await
-        .map_err(|error| DispatchError::Failed(error.to_string()))?;
-    let frame = frame_object(
-        &tab.id().to_string(),
-        None,
-        "",
-        &url,
-        secure_context_type(&url, false),
-    );
-    let mut node = json!({ "frame": frame });
-    if with_resources && let Some(obj) = node.as_object_mut() {
-        obj.insert("resources".into(), json!([]));
-    }
-    Ok(json!({"frameTree": node}))
-}
-
-async fn layout_metrics(tab: &TabHandle) -> Result<Value, DispatchError> {
-    let viewport = tab
-        .viewport()
-        .await
-        .map_err(|error| DispatchError::Failed(error.to_string()))?;
-    let (content_width, content_height) = tab
-        .content_size(FrameId::MAIN)
-        .await
-        .map_err(|error| DispatchError::Failed(error.to_string()))?;
-    let content_width = f64::from(content_width);
-    let content_height = f64::from(content_height);
-    Ok(json!({
-        // https://chromedevtools.github.io/devtools-protocol/tot/Page/#type-LayoutViewport — clientWidth and clientHeight are integers
-        "layoutViewport": {
-            "pageX": 0,
-            "pageY": 0,
-            "clientWidth": viewport.width,
-            "clientHeight": viewport.height,
-        },
-        "visualViewport": {
-            "offsetX": 0,
-            "offsetY": 0,
-            "pageX": 0,
-            "pageY": 0,
-            "clientWidth": viewport.width,
-            "clientHeight": viewport.height,
-            "scale": 1,
-        },
-        "contentSize": {"x": 0, "y": 0, "width": content_width, "height": content_height},
-        "cssLayoutViewport": {
-            "pageX": 0,
-            "pageY": 0,
-            "clientWidth": viewport.width,
-            "clientHeight": viewport.height,
-        },
-        "cssVisualViewport": {
-            "offsetX": 0,
-            "offsetY": 0,
-            "pageX": 0,
-            "pageY": 0,
-            "clientWidth": viewport.width,
-            "clientHeight": viewport.height,
-            "scale": 1,
-        },
-        "cssContentSize": {"x": 0, "y": 0, "width": content_width, "height": content_height},
-    }))
-}
-
-// https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-getNavigationHistory
-async fn navigation_history(tab: &TabHandle) -> Result<Value, DispatchError> {
-    let history = tab
-        .history()
-        .await
-        .map_err(|error| DispatchError::Failed(error.to_string()))?;
-    let entries: Vec<Value> = history
-        .entries()
-        .iter()
-        .map(|entry| {
-            json!({
-                "id": entry.id().get(),
-                "url": entry.url().as_str(),
-                "userTypedURL": entry.url().as_str(),
-                "title": entry.title(),
-                "transitionType": "other",
-            })
-        })
-        .collect();
-    Ok(json!({"currentIndex": history.current_index(), "entries": entries}))
-}
-
-fn get_properties_script(params: &crate::core::params::GetProperties) -> String {
-    let arguments = json!({
-        "objectId": params.object_id,
-        "objectGroup": "",
-        "ownProperties": params.own_properties.unwrap_or(false),
-        "nonIndexedPropertiesOnly": params.non_indexed_properties_only.unwrap_or(false),
-        "accessorPropertiesOnly": params.accessor_properties_only.unwrap_or(false),
-        "generatePreview": params.generate_preview.unwrap_or(false),
-    });
-    RUNTIME_GET_PROPERTIES.replace("__ARGS__", &arguments.to_string())
 }
 
 pub(crate) fn isolated_world_of_handle(object_id: &str) -> Option<&str> {
@@ -831,1378 +254,13 @@ pub(crate) fn isolated_world_of_handle(object_id: &str) -> Option<&str> {
     (!world.is_empty()).then_some(world)
 }
 
-// https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-getProperties
-async fn runtime_get_properties(
+pub(crate) async fn dom_request(
     tab: &TabHandle,
-    params: RawParams<'_>,
-) -> Result<Value, DispatchError> {
-    let params: crate::core::params::GetProperties = params.parse()?;
-    if params.object_id.is_empty() {
-        return Err(DispatchError::InvalidParams("objectId".to_owned()));
-    }
-    let script = get_properties_script(&params);
-    let reply = execute_json_in(tab, isolated_world_of_handle(&params.object_id), &script).await?;
-    match reply.get("ok").and_then(Value::as_bool) {
-        Some(true) => Ok(reply.get("value").cloned().unwrap_or(Value::Null)),
-        Some(false) => Err(DispatchError::Failed(
-            reply
-                .get("error")
-                .and_then(Value::as_str)
-                .unwrap_or("Runtime.getProperties failed")
-                .to_owned(),
-        )),
-        None => Err(DispatchError::Failed(
-            "Runtime.getProperties returned a malformed reply".into(),
-        )),
-    }
-}
-
-pub(crate) async fn runtime_release_object(
-    tab: &TabHandle,
-    params: RawParams<'_>,
-) -> Result<Value, DispatchError> {
-    let params: crate::core::params::ReleaseObject = params.parse()?;
-    let script = RUNTIME_RELEASE.replace(
-        "__ARGS__",
-        &json!({"objectId": params.object_id}).to_string(),
-    );
-    let source = match isolated_world_of_handle(&params.object_id) {
-        Some(world) => browser::ScriptSource::Isolated {
-            world,
-            source: script.as_str(),
-        },
-        None => browser::ScriptSource::BrowserStrict(script.as_str()),
-    };
-    tab.execute_script(browser::ExecuteScriptOptions {
-        frame: FrameId::MAIN,
-        source,
-        timeout: None,
-    })
-    .await
-    .map_err(|error| DispatchError::Failed(error.to_string()))?;
-    Ok(json!({}))
-}
-
-pub(crate) async fn runtime_release_object_group(
-    tab: &TabHandle,
-    params: RawParams<'_>,
-) -> Result<Value, DispatchError> {
-    let params: crate::core::params::ReleaseObjectGroup = params.parse()?;
-    let script = RUNTIME_RELEASE.replace(
-        "__ARGS__",
-        &json!({"objectGroup": params.object_group}).to_string(),
-    );
-    tab.execute_script(browser::ExecuteScriptOptions {
-        frame: FrameId::MAIN,
-        source: browser::ScriptSource::BrowserStrict(&script),
-        timeout: None,
-    })
-    .await
-    .map_err(|error| DispatchError::Failed(error.to_string()))?;
-    Ok(json!({}))
-}
-
-async fn execute_json_in(
-    tab: &TabHandle,
-    world: Option<&str>,
-    script: &str,
-) -> Result<Value, DispatchError> {
-    let source = match world {
-        Some(world) => browser::ScriptSource::Isolated {
-            world,
-            source: script,
-        },
-        None => browser::ScriptSource::BrowserStrict(script),
-    };
-    let value = tab
-        .execute_script(browser::ExecuteScriptOptions {
-            frame: FrameId::MAIN,
-            source,
-            timeout: None,
-        })
-        .await
-        .map_err(|error| DispatchError::Failed(error.to_string()))?;
-    let RemoteValue::String(text) = value else {
-        return Err(DispatchError::BadHelperReply("browser"));
-    };
-    serde_json::from_str(&text).map_err(|error| DispatchError::Failed(error.to_string()))
-}
-
-fn emulated_media_is_default(params: &crate::core::params::SetEmulatedMedia) -> bool {
-    if params
-        .media
-        .as_deref()
-        .is_some_and(|media| !media.is_empty() && media != "screen")
-    {
-        return false;
-    }
-    match &params.features {
-        None => true,
-        Some(features) => features.iter().all(|feature| {
-            feature.value.is_empty()
-                || matches!(
-                    (feature.name.as_str(), feature.value.as_str()),
-                    ("prefers-color-scheme", "light")
-                        | (
-                            "prefers-reduced-motion" | "prefers-contrast",
-                            "no-preference"
-                        )
-                        | ("forced-colors", "none")
-                )
-        }),
-    }
-}
-
-async fn add_init_script(params: RawParams<'_>, tab: &TabHandle) -> Result<Value, DispatchError> {
-    let params: crate::core::params::AddInitScript = params.parse()?;
-    let timing = if params.run_immediately.unwrap_or(false) {
-        ScriptInstallTiming::AlsoCurrentDocument
-    } else {
-        ScriptInstallTiming::OnlyNextDocument
-    };
-    let id = tab
-        .add_init_script(params.source, timing)
-        .await
-        .map_err(|error| DispatchError::Failed(error.to_string()))?;
-    Ok(json!({"identifier": id.to_string()}))
-}
-
-async fn remove_init_script(
-    params: RawParams<'_>,
-    tab: &TabHandle,
-) -> Result<Value, DispatchError> {
-    let params: crate::core::params::RemoveInitScript = params.parse()?;
-    let id = params
-        .identifier
-        .parse::<u64>()
-        .map_err(|_| DispatchError::InvalidParams("identifier".to_owned()))?;
-    tab.remove_init_script(id)
-        .await
-        .map_err(|error| DispatchError::Failed(error.to_string()))?;
-    Ok(json!({}))
-}
-
-// https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-addBinding
-pub(crate) async fn add_binding(
-    params: RawParams<'_>,
-    tab: &TabHandle,
-) -> Result<Value, DispatchError> {
-    let params: crate::core::params::AddBinding = params.parse()?;
-    tab.add_binding(&params.name, ScriptInstallTiming::AlsoCurrentDocument)
-        .await
-        .map_err(|error| DispatchError::Failed(error.to_string()))?;
-    Ok(json!({}))
-}
-
-// https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setDeviceMetricsOverride
-async fn set_device_metrics(
-    params: RawParams<'_>,
-    tab: &TabHandle,
-) -> Result<Value, DispatchError> {
-    let params: crate::core::params::SetDeviceMetrics = params.parse()?;
-    let width = narrow_metric(params.width, "width")?;
-    let height = narrow_metric(params.height, "height")?;
-    if width == 0 || height == 0 {
-        return clear_device_metrics(tab).await;
-    }
-    if params.mobile == Some(true) {
-        return Err(DispatchError::Failed(
-            "mobile emulation is not supported".into(),
-        ));
-    }
-    let device_scale_factor = match params.device_scale_factor {
-        None | Some(0.0) => DeviceScaleFactor::DEFAULT,
-        Some(value) => DeviceScaleFactor::new(value).ok_or_else(|| {
-            DispatchError::Failed("deviceScaleFactor must be a positive number".into())
-        })?,
-    };
-    if f64::from(width) > MAX_SCREENSHOT_DIM || f64::from(height) > MAX_SCREENSHOT_DIM {
-        return Err(DispatchError::Failed(format!(
-            "viewport exceeds the {MAX_SCREENSHOT_DIM} pixel cap"
-        )));
-    }
-    set_viewport(tab, Viewport::new(width, height, device_scale_factor)).await
-}
-
-async fn clear_device_metrics(tab: &TabHandle) -> Result<Value, DispatchError> {
-    set_viewport(tab, DEFAULT_VIEWPORT).await
-}
-
-// https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setUserAgentOverride
-async fn set_user_agent_override(
-    params: RawParams<'_>,
-    tab: &TabHandle,
-) -> Result<Value, DispatchError> {
-    let params: crate::core::params::UserAgentOverride = params.parse()?;
-    let override_identity = if params.user_agent.is_empty() {
-        None
-    } else {
-        let user_agent = browser::UserAgent::parse(&params.user_agent)
-            .map_err(|error| DispatchError::InvalidParams(error.to_string()))?;
-        let mut identity = browser::Identity::custom(user_agent);
-        if let Some(platform) = params.platform {
-            identity.navigator_platform = platform;
-        }
-        if let Some(accept_language) = params.accept_language {
-            let languages: Vec<String> = accept_language
-                .split(',')
-                .map(|part| part.split(';').next().unwrap_or_default().trim().to_owned())
-                .filter(|tag| !tag.is_empty())
-                .collect();
-            if !languages.is_empty() {
-                identity.languages = languages;
-            }
-        }
-        if let Some(meta) = params.user_agent_metadata {
-            if let Some(brands) = meta.brands {
-                identity.brands = brands
-                    .into_iter()
-                    .map(|b| browser::Brand {
-                        brand: b.brand,
-                        version: b.version,
-                    })
-                    .collect();
-            }
-            if let Some(full) = meta.full_version_list {
-                identity.full_version_list = full
-                    .into_iter()
-                    .map(|b| browser::Brand {
-                        brand: b.brand,
-                        version: b.version,
-                    })
-                    .collect();
-            }
-            if let Some(platform) = meta.platform {
-                identity.platform = platform;
-            }
-            if let Some(platform_version) = meta.platform_version {
-                identity.platform_version = platform_version;
-            }
-            if let Some(architecture) = meta.architecture {
-                identity.architecture = architecture;
-            }
-            if let Some(model) = meta.model {
-                identity.model = model;
-            }
-            if let Some(mobile) = meta.mobile {
-                identity.mobile = mobile;
-            }
-            if let Some(bitness) = meta.bitness {
-                identity.bitness = bitness;
-            }
-            if let Some(wow64) = meta.wow64 {
-                identity.wow64 = wow64;
-            }
-            if let Some(form_factors) = meta.form_factors {
-                identity.form_factors = form_factors;
-            }
-        }
-        let valid = browser::ValidIdentity::try_from(identity)
-            .map_err(|error| DispatchError::InvalidParams(error.to_string()))?;
-        Some(valid)
-    };
-    tab.set_identity(override_identity.map_or(Override::Clear, Override::Set))
-        .await
-        .map_err(|error| DispatchError::Failed(error.to_string()))?;
-    Ok(json!({}))
-}
-
-// https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setTimezoneOverride
-async fn set_timezone_override(
-    params: RawParams<'_>,
-    tab: &TabHandle,
-) -> Result<Value, DispatchError> {
-    let params: crate::core::params::SetTimezoneOverride = params.parse()?;
-    tab.set_time_zone(params.timezone_id.map_or(Override::Clear, Override::Set))
-        .await
-        .map_err(|error| DispatchError::Failed(error.to_string()))?;
-    Ok(json!({}))
-}
-
-// https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setLocaleOverride
-fn set_locale_override(params: RawParams<'_>) -> Result<Value, DispatchError> {
-    let params: crate::core::params::SetLocaleOverride = params.parse()?;
-    let _ = params.locale;
-    Ok(json!({}))
-}
-
-// https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setGeolocationOverride
-fn set_geolocation_override(params: RawParams<'_>) -> Result<Value, DispatchError> {
-    let params: crate::core::params::SetGeolocationOverride = params.parse()?;
-    if let Some(lat) = params.latitude
-        && !(-90.0..=90.0).contains(&lat)
-    {
-        return Err(DispatchError::InvalidParams("latitude".to_owned()));
-    }
-    if let Some(lon) = params.longitude
-        && !(-180.0..=180.0).contains(&lon)
-    {
-        return Err(DispatchError::InvalidParams("longitude".to_owned()));
-    }
-    if let Some(acc) = params.accuracy
-        && acc < 0.0
-    {
-        return Err(DispatchError::InvalidParams("accuracy".to_owned()));
-    }
-    Ok(json!({}))
-}
-
-async fn set_viewport(tab: &TabHandle, viewport: Viewport) -> Result<Value, DispatchError> {
-    tab.set_viewport(viewport)
-        .await
-        .map_err(|error| DispatchError::Failed(error.to_string()))?;
-    Ok(json!({}))
-}
-
-fn narrow_metric(value: u64, name: &str) -> Result<u32, DispatchError> {
-    u32::try_from(value).map_err(|_| {
-        DispatchError::Failed(format!(
-            "Emulation.setDeviceMetricsOverride {name} does not fit 32 bits"
-        ))
-    })
-}
-
-fn capture_side(extent: f64) -> u32 {
-    if !extent.is_finite() || extent < 1.0 {
-        return 1;
-    }
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "extent is finite, positive, and capped at MAX_SCREENSHOT_DIM"
-    )]
-    return extent.min(MAX_SCREENSHOT_DIM) as u32;
-}
-
-async fn storage_key(tab: &TabHandle) -> Result<Value, DispatchError> {
-    let reply = dom_request(tab, DomRequest::GetStorageKey).await?;
-    let DomReply::StorageKey { key } = reply else {
-        return Err(DispatchError::BadHelperReply("Storage.getStorageKey"));
-    };
-    Ok(json!({"storageKey": key}))
-}
-
-pub(crate) async fn dom_get_document(tab: &TabHandle) -> Result<Value, DispatchError> {
-    let reply = dom_request(tab, DomRequest::GetDocument).await?;
-    let DomReply::Document { root } = reply else {
-        return Err(DispatchError::BadHelperReply("DOM.getDocument"));
-    };
-    Ok(json!({"root": document_node(&root)}))
-}
-
-pub(crate) async fn input_mouse_event(
-    tab: &TabHandle,
-    params: RawParams<'_>,
-) -> Result<Value, DispatchError> {
-    let params: crate::core::params::MouseEvent = params.parse()?;
-    let kind = params.kind.as_str();
-    let button = match params.button.as_deref().unwrap_or("left") {
-        "middle" => 1,
-        "right" => 2,
-        "back" => 3,
-        "forward" => 4,
-        _ => 0,
-    };
-    let modifiers = params.modifiers.unwrap_or(0);
-    if kind == "mouseWheel" {
-        let actions = json!({"actions": [{"type": "wheel", "id": "wheel", "actions": [{
-            "type": "scroll", "x": params.x, "y": params.y,
-            "deltaX": params.delta_x.unwrap_or(0.0),
-            "deltaY": params.delta_y.unwrap_or(0.0),
-            "modifiers": modifiers,
-        }]}]});
-        return run_actions(tab, &actions).await;
-    }
-    let item = match kind {
-        "mousePressed" => json!({
-            "type": "pointerDown",
-            "x": params.x,
-            "y": params.y,
-            "button": button,
-            "clickCount": params.click_count.unwrap_or(1),
-            "modifiers": modifiers,
-        }),
-        "mouseReleased" => json!({
-            "type": "pointerUp",
-            "x": params.x,
-            "y": params.y,
-            "button": button,
-            "clickCount": params.click_count.unwrap_or(1),
-            "modifiers": modifiers,
-        }),
-        _ => json!({
-            "type": "pointerMove",
-            "origin": "viewport",
-            "x": params.x,
-            "y": params.y,
-            "modifiers": modifiers,
-        }),
-    };
-    let actions = json!({"actions": [{
-        "type": "pointer", "id": "mouse", "parameters": {"pointerType": "mouse"},
-        "actions": [item],
-    }]});
-    run_actions(tab, &actions).await
-}
-
-fn cdp_key_value<'a>(key: &'a str, text: &'a str, kind: &str) -> &'a str {
-    if kind == "char" {
-        return text;
-    }
-    match key {
-        "Backspace" => "\u{E003}",
-        "Tab" => "\u{E004}",
-        "Enter" => "\u{E006}",
-        "Shift" => "\u{E008}",
-        "Control" => "\u{E009}",
-        "Alt" => "\u{E00A}",
-        "Escape" => "\u{E00C}",
-        " " => "\u{E00D}",
-        "PageUp" => "\u{E00E}",
-        "PageDown" => "\u{E00F}",
-        "End" => "\u{E010}",
-        "Home" => "\u{E011}",
-        "ArrowLeft" => "\u{E012}",
-        "ArrowUp" => "\u{E013}",
-        "ArrowRight" => "\u{E014}",
-        "ArrowDown" => "\u{E015}",
-        "Delete" => "\u{E017}",
-        "Meta" => "\u{E03D}",
-        "" => text,
-        other => other,
-    }
-}
-
-pub(crate) async fn input_key_event(
-    tab: &TabHandle,
-    params: RawParams<'_>,
-) -> Result<Value, DispatchError> {
-    let params: crate::core::params::KeyEvent = params.parse()?;
-    let kind = params.kind.as_str();
-    let key = params.key.as_deref().unwrap_or("");
-    let text = params.text.as_deref().unwrap_or("");
-    let value = cdp_key_value(key, text, kind);
-    if value.is_empty() {
-        return Ok(json!({}));
-    }
-    let down = kind != "keyUp";
-    let actions = json!({"actions": [{"type": "key", "id": "keyboard", "actions": [{
-        "type": if down { "keyDown" } else { "keyUp" },
-        "value": value,
-        "modifiers": params.modifiers.unwrap_or(0),
-    }]}]});
-    run_actions(tab, &actions).await
-}
-
-pub(crate) async fn input_insert_text(
-    tab: &TabHandle,
-    params: RawParams<'_>,
-) -> Result<Value, DispatchError> {
-    let params: crate::core::params::InsertText = params.parse()?;
-    if params.text.is_empty() {
-        return Ok(json!({}));
-    }
-    let actions = json!({"actions": [{"type": "key", "id": "keyboard", "actions": [
-        {"type": "insertText", "value": params.text},
-    ]}]});
-    run_actions(tab, &actions).await
-}
-
-pub(crate) async fn input_touch_event(
-    tab: &TabHandle,
-    params: RawParams<'_>,
-) -> Result<Value, DispatchError> {
-    let params: crate::core::params::TouchEvent = params.parse()?;
-    let kind = params.kind.as_str();
-    let Some(point) = params.touch_points.first() else {
-        return Ok(json!({}));
-    };
-    let mut items =
-        vec![json!({"type": "pointerMove", "origin": "viewport", "x": point.x, "y": point.y})];
-    match kind {
-        "touchStart" => items.push(json!({"type": "pointerDown", "button": 0})),
-        "touchEnd" => items.push(json!({"type": "pointerUp", "button": 0})),
-        "touchCancel" => items.push(json!({"type": "pointerCancel"})),
-        _ => {}
-    }
-    let actions = json!({"actions": [{
-        "type": "pointer", "id": "touch", "parameters": {"pointerType": "touch"},
-        "actions": items,
-    }]});
-    run_actions(tab, &actions).await
-}
-
-pub(crate) async fn input_emulate_touch_from_mouse(
-    tab: &TabHandle,
-    params: RawParams<'_>,
-) -> Result<Value, DispatchError> {
-    let params: crate::core::params::EmulateTouchFromMouse = params.parse()?;
-    let kind = params.kind.as_str();
-    let mut items =
-        vec![json!({"type": "pointerMove", "origin": "viewport", "x": params.x, "y": params.y})];
-    match kind {
-        "mousePressed" => items.push(json!({"type": "pointerDown", "button": 0})),
-        "mouseReleased" => items.push(json!({"type": "pointerUp", "button": 0})),
-        _ => {}
-    }
-    let actions = json!({"actions": [{
-        "type": "pointer", "id": "touch", "parameters": {"pointerType": "touch"},
-        "actions": items,
-    }]});
-    run_actions(tab, &actions).await
-}
-
-// https://w3c.github.io/webdriver/#dfn-dispatch-tick-actions
-async fn run_actions(tab: &TabHandle, actions: &Value) -> Result<Value, DispatchError> {
-    let sources = actions.get("actions").unwrap_or(actions);
-    let mut entries = Vec::new();
-    for source in sources.as_array().into_iter().flatten() {
-        let meta = json!({
-            "type": source.get("type").cloned().unwrap_or(Value::Null),
-            "id": source.get("id").cloned().unwrap_or(Value::Null),
-            "parameters": source.get("parameters").cloned().unwrap_or(Value::Null),
-        });
-        for item in source
-            .get("actions")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            entries.push(json!({ "source": &meta, "item": item }));
-        }
-    }
-    let script = format!(
-        "(function(){{return host.__tbWebDriverActionTick({}, null);}})()",
-        Value::Array(entries)
-    );
-    tab.execute_script(browser::ExecuteScriptOptions {
-        frame: FrameId::MAIN,
-        source: browser::ScriptSource::BrowserStrict(&script),
-        timeout: None,
-    })
-    .await
-    .map_err(|error| DispatchError::Failed(error.to_string()))?;
-    Ok(json!({}))
-}
-
-async fn dom_request(tab: &TabHandle, request: DomRequest) -> Result<DomReply, DispatchError> {
+    request: DomRequest,
+) -> Result<DomReply, DispatchError> {
     tab.dom(FrameId::MAIN, request)
         .await
         .map_err(|error| DispatchError::Failed(error.to_string()))
-}
-
-enum TargetNode {
-    Default,
-    Node(u64),
-    Missing,
-}
-
-fn has_node_identifier(node: &crate::core::params::NodeTarget) -> bool {
-    node.object.is_some() || node.backend.is_some() || node.node.is_some()
-}
-
-async fn target_node(
-    tab: &TabHandle,
-    node: &crate::core::params::NodeTarget,
-) -> Result<TargetNode, DispatchError> {
-    if let Some(object_id) = &node.object {
-        let reply = dom_request(
-            tab,
-            DomRequest::ResolveObject {
-                object_id: object_id.clone(),
-            },
-        )
-        .await?;
-        let DomReply::NodeId { node_id } = reply else {
-            return Err(DispatchError::BadHelperReply("DOM"));
-        };
-        return Ok(if node_id == 0 {
-            TargetNode::Missing
-        } else {
-            TargetNode::Node(node_id)
-        });
-    }
-    match node.backend.or(node.node) {
-        Some(id) => Ok(TargetNode::Node(id)),
-        None => Ok(TargetNode::Default),
-    }
-}
-
-async fn with_target_node<T, F, Fut>(
-    tab: &TabHandle,
-    target: &crate::core::params::NodeTarget,
-    on_missing: impl FnOnce() -> Result<T, DispatchError>,
-    run: F,
-) -> Result<T, DispatchError>
-where
-    F: FnOnce(u64) -> Fut,
-    Fut: Future<Output = Result<T, DispatchError>>,
-{
-    let node = match target_node(tab, target).await? {
-        TargetNode::Default => 0,
-        TargetNode::Node(id) => id,
-        TargetNode::Missing => return on_missing(),
-    };
-    run(node).await
-}
-
-fn missing_node() -> DispatchError {
-    DispatchError::Failed("Could not find node with given id".to_owned())
-}
-
-fn document_node(node: &DomNode) -> Value {
-    let mut entry = serde_json::Map::new();
-    entry.insert("nodeId".to_owned(), json!(node.node_id));
-    entry.insert("backendNodeId".to_owned(), json!(node.backend_node_id));
-    entry.insert("nodeType".to_owned(), json!(node.node_type));
-    entry.insert("nodeName".to_owned(), json!(node.node_name));
-    entry.insert(
-        "localName".to_owned(),
-        json!(node.local_name.as_deref().unwrap_or_default()),
-    );
-    if node.node_type == 1 {
-        entry.insert("nodeValue".to_owned(), json!(""));
-        entry.insert("attributes".to_owned(), json!(node.attributes));
-    } else if node.node_type == 9 {
-        entry.insert("nodeValue".to_owned(), json!(""));
-        entry.insert("documentURL".to_owned(), json!(node.document_url));
-        entry.insert("baseURL".to_owned(), json!(node.base_url));
-        entry.insert(
-            "compatibilityMode".to_owned(),
-            json!(
-                node.compatibility_mode
-                    .as_deref()
-                    .map(protocol_compatibility_mode)
-            ),
-        );
-    } else {
-        entry.insert("nodeValue".to_owned(), json!(node.node_value));
-    }
-    entry.insert("childNodeCount".to_owned(), json!(node.child_node_count));
-    if !node.children.is_empty() {
-        entry.insert(
-            "children".to_owned(),
-            json!(node.children.iter().map(document_node).collect::<Vec<_>>()),
-        );
-    }
-    Value::Object(entry)
-}
-
-// https://chromedevtools.github.io/devtools-protocol/tot/DOM/#type-CompatibilityMode
-fn protocol_compatibility_mode(mode: &str) -> &str {
-    match mode {
-        "NoQuirks" => "NoQuirksMode",
-        "LimitedQuirks" => "LimitedQuirksMode",
-        "Quirks" => "QuirksMode",
-        other => other,
-    }
-}
-
-fn described_node(node: &DomNode) -> Value {
-    let mut entry = serde_json::Map::new();
-    entry.insert("nodeId".to_owned(), json!(node.node_id));
-    entry.insert("backendNodeId".to_owned(), json!(node.backend_node_id));
-    entry.insert("nodeType".to_owned(), json!(node.node_type));
-    entry.insert("nodeName".to_owned(), json!(node.node_name));
-    entry.insert(
-        "localName".to_owned(),
-        json!(node.local_name.as_deref().unwrap_or_default()),
-    );
-    entry.insert("nodeValue".to_owned(), json!(node.node_value));
-    entry.insert("childNodeCount".to_owned(), json!(node.child_node_count));
-    if node.node_type == 1 {
-        entry.insert("attributes".to_owned(), json!(node.attributes));
-    }
-    Value::Object(entry)
-}
-
-pub(crate) async fn dom_query_selector(
-    tab: &TabHandle,
-    params: RawParams<'_>,
-) -> Result<Value, DispatchError> {
-    let params: crate::core::params::QuerySelector = params.parse()?;
-    let reply = dom_request(
-        tab,
-        DomRequest::QuerySelector {
-            node: params.node_id,
-            selector: params.selector,
-        },
-    )
-    .await?;
-    let DomReply::NodeId { node_id } = reply else {
-        return Err(DispatchError::BadHelperReply("DOM.querySelector"));
-    };
-    Ok(json!({"nodeId": node_id}))
-}
-
-pub(crate) async fn dom_query_selector_all(
-    tab: &TabHandle,
-    params: RawParams<'_>,
-) -> Result<Value, DispatchError> {
-    let params: crate::core::params::QuerySelector = params.parse()?;
-    let reply = dom_request(
-        tab,
-        DomRequest::QuerySelectorAll {
-            node: params.node_id,
-            selector: params.selector,
-        },
-    )
-    .await?;
-    let DomReply::NodeIds { node_ids } = reply else {
-        return Err(DispatchError::BadHelperReply("DOM.querySelectorAll"));
-    };
-    Ok(json!({"nodeIds": node_ids}))
-}
-
-pub(crate) async fn dom_describe_node(
-    tab: &TabHandle,
-    params: RawParams<'_>,
-) -> Result<Value, DispatchError> {
-    let target: crate::core::params::NodeTarget = params.parse()?;
-    let reply = with_target_node(
-        tab,
-        &target,
-        || Err(missing_node()),
-        |node| dom_request(tab, DomRequest::DescribeNode { node }),
-    )
-    .await?;
-    let DomReply::Described { node } = reply else {
-        return Err(DispatchError::BadHelperReply("DOM.describeNode"));
-    };
-    let Some(node) = node.as_ref() else {
-        return Err(missing_node());
-    };
-    Ok(json!({"node": described_node(node)}))
-}
-
-pub(crate) async fn dom_outer_html(
-    tab: &TabHandle,
-    params: RawParams<'_>,
-) -> Result<Value, DispatchError> {
-    let target: crate::core::params::NodeTarget = params.parse()?;
-    if !has_node_identifier(&target) {
-        return Err(DispatchError::InvalidParams(
-            "nodeId, backendNodeId, or objectId".to_owned(),
-        ));
-    }
-    let reply = with_target_node(
-        tab,
-        &target,
-        || Err(missing_node()),
-        |node| dom_request(tab, DomRequest::GetOuterHtml { node }),
-    )
-    .await?;
-    let DomReply::OuterHtml { outer_html } = reply else {
-        return Err(DispatchError::BadHelperReply("DOM.getOuterHTML"));
-    };
-    Ok(json!({"outerHTML": outer_html}))
-}
-
-pub(crate) async fn dom_attributes(
-    tab: &TabHandle,
-    params: RawParams<'_>,
-) -> Result<Value, DispatchError> {
-    let target: crate::core::params::NodeTarget = params.parse()?;
-    if !has_node_identifier(&target) {
-        return Err(DispatchError::InvalidParams(
-            "nodeId, backendNodeId, or objectId".to_owned(),
-        ));
-    }
-    let reply = with_target_node(
-        tab,
-        &target,
-        || Err(missing_node()),
-        |node| dom_request(tab, DomRequest::GetAttributes { node }),
-    )
-    .await?;
-    let DomReply::Attributes { attributes } = reply else {
-        return Err(DispatchError::BadHelperReply("DOM.getAttributes"));
-    };
-    Ok(json!({"attributes": attributes}))
-}
-
-pub(crate) async fn dom_resolve_node(
-    tab: &TabHandle,
-    params: RawParams<'_>,
-    world: Option<&str>,
-) -> Result<Value, DispatchError> {
-    let target: crate::core::params::NodeTarget = params.parse()?;
-    with_target_node(
-        tab,
-        &target,
-        || Ok(json!({"object": {"type": "undefined"}})),
-        |node| async move {
-            let reply = dom_request(
-                tab,
-                DomRequest::ResolveNode {
-                    node,
-                    world: world.map(str::to_owned),
-                },
-            )
-            .await?;
-            let DomReply::Resolved { object } = reply else {
-                return Err(DispatchError::BadHelperReply("DOM.resolveNode"));
-            };
-            Ok(json!({
-                "object": object.map_or_else(
-                    || json!({"type": "undefined"}),
-                    |object| json!({
-                        "type": "object",
-                        "subtype": "node",
-                        "objectId": object.object_id,
-                        "className": object.class_name,
-                        "description": object.description,
-                    }),
-                ),
-            }))
-        },
-    )
-    .await
-}
-
-// https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-getNodeForLocation
-pub(crate) async fn dom_node_for_location(
-    tab: &TabHandle,
-    params: RawParams<'_>,
-) -> Result<Value, DispatchError> {
-    let params: crate::core::params::NodeForLocation = params.parse()?;
-    let reply = dom_request(
-        tab,
-        DomRequest::GetNodeForLocation {
-            x: params.x,
-            y: params.y,
-        },
-    )
-    .await?;
-    let DomReply::NodeForLocation { node_id } = reply else {
-        return Err(DispatchError::BadHelperReply("DOM.getNodeForLocation"));
-    };
-    if node_id == 0 {
-        return Err(DispatchError::Failed(
-            "No node found at given location".to_owned(),
-        ));
-    }
-    Ok(json!({
-        "backendNodeId": node_id,
-        "frameId": cdp_frame_id(tab.id(), FrameId::MAIN),
-        "nodeId": node_id,
-    }))
-}
-
-pub(crate) async fn dom_box_model(
-    tab: &TabHandle,
-    params: RawParams<'_>,
-) -> Result<Value, DispatchError> {
-    let target: crate::core::params::NodeTarget = params.parse()?;
-    let reply = with_target_node(
-        tab,
-        &target,
-        || Err(DispatchError::Failed("Could not compute box model.".into())),
-        |node| dom_request(tab, DomRequest::GetBoxModel { node }),
-    )
-    .await?;
-    let DomReply::BoxModel { model } = reply else {
-        return Err(DispatchError::BadHelperReply("DOM.getBoxModel"));
-    };
-    let Some(model) = model else {
-        return Err(DispatchError::Failed("Could not compute box model.".into()));
-    };
-    Ok(json!({
-        "model": {
-            "content": model.content,
-            "padding": model.padding,
-            "border": model.border,
-            "margin": model.margin,
-            "width": model.width,
-            "height": model.height,
-        },
-    }))
-}
-
-pub(crate) async fn dom_content_quads(
-    tab: &TabHandle,
-    params: RawParams<'_>,
-) -> Result<Value, DispatchError> {
-    let target: crate::core::params::NodeTarget = params.parse()?;
-    with_target_node(
-        tab,
-        &target,
-        || Ok(json!({"quads": []})),
-        |node| async move {
-            let reply = dom_request(tab, DomRequest::GetContentQuads { node }).await?;
-            let DomReply::ContentQuads { quads } = reply else {
-                return Err(DispatchError::BadHelperReply("DOM.getContentQuads"));
-            };
-            Ok(json!({"quads": quads}))
-        },
-    )
-    .await
-}
-
-// https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-scrollIntoViewIfNeeded
-pub(crate) async fn dom_scroll_into_view_if_needed(
-    tab: &TabHandle,
-    params: RawParams<'_>,
-) -> Result<Value, DispatchError> {
-    let target: crate::core::params::NodeTarget = params.parse()?;
-    with_target_node(
-        tab,
-        &target,
-        || Ok(json!({})),
-        |node| async move {
-            let reply = dom_request(tab, DomRequest::ScrollIntoViewIfNeeded { node }).await?;
-            let DomReply::Unit = reply else {
-                return Err(DispatchError::BadHelperReply("DOM.scrollIntoViewIfNeeded"));
-            };
-            Ok(json!({}))
-        },
-    )
-    .await
-}
-
-async fn resolve_target_object_id(
-    tab: &TabHandle,
-    target: &crate::core::params::NodeTarget,
-) -> Result<String, DispatchError> {
-    if let Some(object_id) = &target.object {
-        return Ok(object_id.clone());
-    }
-    let reply = with_target_node(
-        tab,
-        target,
-        || Err(missing_node()),
-        |node| dom_request(tab, DomRequest::ResolveNode { node, world: None }),
-    )
-    .await?;
-    let DomReply::Resolved { object } = reply else {
-        return Err(DispatchError::BadHelperReply("DOM.resolveNode"));
-    };
-    object.map(|obj| obj.object_id).ok_or_else(missing_node)
-}
-
-async fn run_dom_mutation(
-    tab: &TabHandle,
-    target: &crate::core::params::NodeTarget,
-    action: &str,
-) -> Result<Value, DispatchError> {
-    let owned = target.object.is_none();
-    let object_id = resolve_target_object_id(tab, target).await?;
-    let cleanup = if owned {
-        format!("delete host.__tb_handles[{}];", json_string(&object_id))
-    } else {
-        String::new()
-    };
-    let script = format!(
-        "(() => {{ const el = host.__tb_handles[{}]; try {{ {action} }} finally {{ {cleanup} }} }})()",
-        json_string(&object_id),
-    );
-    let reply = tab
-        .execute_script(browser::ExecuteScriptOptions {
-            frame: FrameId::MAIN,
-            source: browser::ScriptSource::BrowserStrict(&script),
-            timeout: None,
-        })
-        .await
-        .map_err(|error| DispatchError::Failed(error.to_string()))?;
-    if !matches!(reply, RemoteValue::Bool(true)) {
-        return Err(missing_node());
-    }
-    Ok(json!({}))
-}
-
-// https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-focus
-async fn dom_focus(tab: &TabHandle, params: RawParams<'_>) -> Result<Value, DispatchError> {
-    let target: crate::core::params::NodeTarget = params.parse()?;
-    if !has_node_identifier(&target) {
-        return Err(DispatchError::InvalidParams(
-            "nodeId, backendNodeId, or objectId".to_owned(),
-        ));
-    }
-    run_dom_mutation(
-        tab,
-        &target,
-        "if (!el || typeof el.focus !== 'function') return false; el.focus(); return true;",
-    )
-    .await
-}
-
-// https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-setAttributeValue
-async fn dom_set_attribute_value(
-    tab: &TabHandle,
-    params: RawParams<'_>,
-) -> Result<Value, DispatchError> {
-    let params: crate::core::params::DomSetAttributeValue = params.parse()?;
-    let target = crate::core::params::NodeTarget {
-        node: Some(params.node_id),
-        backend: None,
-        object: None,
-    };
-    let action = format!(
-        "if (!el || typeof el.setAttribute !== 'function') return false; el.setAttribute({}, {}); return true;",
-        json_string(&params.name),
-        json_string(&params.value),
-    );
-    run_dom_mutation(tab, &target, &action).await
-}
-
-// https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-removeAttribute
-async fn dom_remove_attribute(
-    tab: &TabHandle,
-    params: RawParams<'_>,
-) -> Result<Value, DispatchError> {
-    let params: crate::core::params::DomRemoveAttribute = params.parse()?;
-    let target = crate::core::params::NodeTarget {
-        node: Some(params.node_id),
-        backend: None,
-        object: None,
-    };
-    let action = format!(
-        "if (!el || typeof el.removeAttribute !== 'function') return false; el.removeAttribute({}); return true;",
-        json_string(&params.name),
-    );
-    run_dom_mutation(tab, &target, &action).await
-}
-
-// https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-removeNode
-async fn dom_remove_node(tab: &TabHandle, params: RawParams<'_>) -> Result<Value, DispatchError> {
-    let params: crate::core::params::DomRemoveNode = params.parse()?;
-    let target = crate::core::params::NodeTarget {
-        node: Some(params.node_id),
-        backend: None,
-        object: None,
-    };
-    run_dom_mutation(
-        tab,
-        &target,
-        "if (!el || !el.parentNode) return false; el.parentNode.removeChild(el); return true;",
-    )
-    .await
-}
-
-// https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-setFileInputFiles
-async fn dom_set_file_input_files(
-    tab: &TabHandle,
-    params: RawParams<'_>,
-    files: Arc<dyn FileReader>,
-) -> Result<Value, DispatchError> {
-    let params: crate::core::params::DomSetFileInputFiles = params.parse()?;
-    if !has_node_identifier(&params.target) {
-        return Err(DispatchError::InvalidParams(
-            "nodeId, backendNodeId, or objectId".to_owned(),
-        ));
-    }
-    let files = files
-        .read_files(params.files)
-        .await
-        .map_err(|error| match error {
-            FileReadError::Failed(message) => DispatchError::Failed(message),
-            FileReadError::Invalid(message) => DispatchError::InvalidParams(message),
-        })?;
-    let files_json = serde_json::to_string(&Value::Array(files)).unwrap_or_else(|_| "[]".into());
-    let action = format!(
-        "if (!el || el.nodeType !== 1 || el.tagName !== 'INPUT' || el.type !== 'file') return false; \
-         return host.__tbWebDriverUpload(el, {files_json}, false, false) === 'ok';"
-    );
-    run_dom_mutation(tab, &params.target, &action).await
-}
-
-// https://chromedevtools.github.io/devtools-protocol/tot/Network/#type-Cookie
-pub(crate) fn cdp_cookie_json(record: &Cookie) -> Value {
-    let expires = record.expiry.map_or(-1.0, |exp| {
-        exp.duration_since(UNIX_EPOCH)
-            .map_or(0.0, |d| d.as_secs_f64())
-    });
-    let same_site = match record.same_site {
-        SameSite::Strict => "Strict",
-        SameSite::Lax => "Lax",
-        SameSite::None | SameSite::Default => "None",
-    };
-    json!({
-        "name": record.name,
-        "value": record.value,
-        "domain": record.domain.host(),
-        "path": record.path,
-        "expires": expires,
-        "size": record.name.len() + record.value.len(),
-        "httpOnly": record.http_only,
-        "secure": record.secure,
-        "session": record.expiry.is_none(),
-        "sameSite": same_site,
-        "priority": "Medium",
-        "sameParty": false,
-        "sourceScheme": if record.secure { "Secure" } else { "NonSecure" },
-        "sourcePort": if record.secure { 443 } else { 80 },
-    })
-}
-
-pub(crate) fn cookie_param_to_direct(
-    param: &crate::core::params::CookieParam,
-    fallback_url: Option<&str>,
-) -> Result<DirectCookie, DispatchError> {
-    let parsed_url = param
-        .url
-        .as_deref()
-        .or(fallback_url)
-        .and_then(|u| url::Url::parse(u).ok());
-    let domain = if let Some(ref domain) = param.domain {
-        CookieDomain::from_attribute(domain)
-            .ok_or_else(|| DispatchError::InvalidParams("cookie domain".to_owned()))?
-    } else if let Some(host) = parsed_url.as_ref().and_then(url::Url::host_str) {
-        CookieDomain::HostOnly(host.to_ascii_lowercase())
-    } else {
-        return Err(DispatchError::InvalidParams(
-            "cookie requires domain or url".to_owned(),
-        ));
-    };
-    let path = param
-        .path
-        .clone()
-        .or_else(|| parsed_url.as_ref().map(|u| u.path().to_owned()))
-        .unwrap_or_else(|| "/".to_owned());
-    let secure = param
-        .secure
-        .unwrap_or_else(|| parsed_url.as_ref().is_some_and(|u| u.scheme() == "https"));
-    let http_only = param.http_only.unwrap_or(false);
-    let same_site = match param.same_site.as_deref() {
-        None => SameSite::Default,
-        Some("Strict") => SameSite::Strict,
-        Some("Lax") => SameSite::Lax,
-        Some("None") => SameSite::None,
-        Some(_) => return Err(DispatchError::InvalidParams("sameSite".to_owned())),
-    };
-    let expiry = param.expires.and_then(|ts| {
-        if ts < 0.0 || !ts.is_finite() {
-            None
-        } else {
-            Duration::try_from_secs_f64(ts)
-                .ok()
-                .and_then(|d| UNIX_EPOCH.checked_add(d))
-        }
-    });
-    Ok(DirectCookie {
-        name: param.name.clone(),
-        value: param.value.clone(),
-        domain,
-        path,
-        secure,
-        http_only,
-        same_site,
-        expiry,
-        partition_key: None,
-    })
-}
-
-pub(crate) fn set_cdp_cookies(
-    browser: &BrowserHandle,
-    user_context: &UserContextId,
-    cookies: &[crate::core::params::CookieParam],
-    fallback_url: Option<&str>,
-) -> Result<bool, DispatchError> {
-    let mut all_ok = true;
-    for param in cookies {
-        let direct = cookie_param_to_direct(param, fallback_url)?;
-        let stored = browser
-            .set_direct_cookie(user_context, &direct)
-            .map_err(|error| DispatchError::Failed(error.to_string()))?;
-        all_ok &= stored;
-    }
-    Ok(all_ok)
-}
-
-pub(crate) fn delete_cdp_cookies(
-    browser: &BrowserHandle,
-    user_context: &UserContextId,
-    params: &crate::core::params::DeleteCookies,
-) -> Result<(), DispatchError> {
-    let parsed_url = params.url.as_deref().and_then(|u| url::Url::parse(u).ok());
-    let domain = params.domain.clone().or_else(|| {
-        parsed_url
-            .as_ref()
-            .and_then(url::Url::host_str)
-            .map(str::to_ascii_lowercase)
-    });
-    let filter = CookieFilter {
-        name: Some(params.name.clone()),
-        domain,
-        path: params.path.clone(),
-        ..CookieFilter::default()
-    };
-    browser
-        .delete_cookies(user_context, &filter)
-        .map_err(|error| DispatchError::Failed(error.to_string()))?;
-    Ok(())
-}
-
-pub(crate) async fn css_stylesheets(tab: &TabHandle) -> Result<Vec<Value>, DispatchError> {
-    let reply = dom_request(tab, DomRequest::GetStyleSheets).await?;
-    let DomReply::StyleSheets { sheets } = reply else {
-        return Err(DispatchError::BadHelperReply("CSS.enable"));
-    };
-    Ok(sheets
-        .into_iter()
-        .map(|sheet| {
-            json!({
-                "styleSheetId": sheet.style_sheet_id,
-                "sourceURL": sheet.source_url,
-                "origin": "regular",
-                "title": sheet.title,
-                "disabled": sheet.disabled,
-                "isInline": sheet.is_inline,
-                "isMutable": true,
-                "isConstructed": false,
-                "startLine": 0,
-                "startColumn": 0,
-                "endLine": 0,
-                "endColumn": 0,
-                "length": sheet.length,
-            })
-        })
-        .collect())
-}
-
-pub(crate) async fn css_computed_style(
-    tab: &TabHandle,
-    params: RawParams<'_>,
-) -> Result<Value, DispatchError> {
-    let params: crate::core::params::ComputedStyleForNode = params.parse()?;
-    let reply = dom_request(
-        tab,
-        DomRequest::GetComputedStyle {
-            node: params.node_id,
-        },
-    )
-    .await?;
-    let DomReply::ComputedStyle { properties } = reply else {
-        return Err(DispatchError::BadHelperReply("CSS.getComputedStyleForNode"));
-    };
-    let computed_style: Vec<Value> = properties
-        .into_iter()
-        .map(|(name, value)| json!({"name": name, "value": value}))
-        .collect();
-    Ok(json!({"computedStyle": computed_style}))
-}
-
-// https://chromedevtools.github.io/devtools-protocol/tot/Accessibility/#method-getFullAXTree
-pub(crate) async fn accessibility_full_tree(tab: &TabHandle) -> Result<Value, DispatchError> {
-    let reply = dom_request(
-        tab,
-        DomRequest::GetFullAxTree {
-            options: AxTreeOptions::default(),
-        },
-    )
-    .await?;
-    let DomReply::AxTree { nodes, .. } = reply else {
-        return Err(DispatchError::BadHelperReply("Accessibility.getFullAXTree"));
-    };
-    let nodes: Vec<Value> = nodes.iter().map(ax_node_json).collect();
-    Ok(json!({"nodes": nodes}))
-}
-
-fn ax_node_json(node: &AxNode) -> Value {
-    let mut entry = serde_json::Map::new();
-    entry.insert("nodeId".to_owned(), json!(node.node_id));
-    entry.insert("ignored".to_owned(), json!(node.ignored));
-    entry.insert(
-        "role".to_owned(),
-        json!({"type": "role", "value": node.role}),
-    );
-    if let Some(name) = &node.name {
-        entry.insert(
-            "name".to_owned(),
-            json!({"type": "computedString", "value": name}),
-        );
-    }
-    if let Some(description) = &node.description {
-        entry.insert(
-            "description".to_owned(),
-            json!({"type": "computedString", "value": description}),
-        );
-    }
-    if let Some(value) = &node.value {
-        entry.insert(
-            "value".to_owned(),
-            json!({"type": "string", "value": value}),
-        );
-    }
-    if !node.properties.is_empty() {
-        let props: Vec<Value> = node
-            .properties
-            .iter()
-            .map(|prop| {
-                let value = match &prop.value {
-                    AxPropertyValue::Bool(flag) => json!({"type": "boolean", "value": flag}),
-                    AxPropertyValue::Int(num) => json!({"type": "integer", "value": num}),
-                    AxPropertyValue::Float(num) => json!({"type": "number", "value": num}),
-                    AxPropertyValue::String(text) => json!({"type": "string", "value": text}),
-                    AxPropertyValue::NodeIds(ids) => json!({
-                        "type": "nodeList",
-                        "relatedNodes": ids
-                            .iter()
-                            .map(|id| json!({"backendDOMNodeId": id}))
-                            .collect::<Vec<_>>(),
-                    }),
-                };
-                json!({"name": prop.name, "value": value})
-            })
-            .collect();
-        entry.insert("properties".to_owned(), Value::Array(props));
-    }
-    if let Some(parent_id) = &node.parent_id {
-        entry.insert("parentId".to_owned(), json!(parent_id));
-    }
-    if !node.child_ids.is_empty() {
-        entry.insert("childIds".to_owned(), json!(node.child_ids));
-    }
-    if let Some(backend_id) = node.backend_dom_node_id {
-        entry.insert("backendDOMNodeId".to_owned(), json!(backend_id));
-    }
-    Value::Object(entry)
-}
-
-pub(crate) async fn capture_screenshot(
-    tab: &TabHandle,
-    params: RawParams<'_>,
-    omit_background: bool,
-) -> Result<Value, DispatchError> {
-    let params: crate::core::params::CaptureScreenshot = params.parse()?;
-    let format = match params.format.as_deref().unwrap_or("png") {
-        s if s.eq_ignore_ascii_case("png") => ScreenshotFormat::Png,
-        s if s.eq_ignore_ascii_case("jpeg") => ScreenshotFormat::Jpeg {
-            quality: params.quality.unwrap_or(80),
-        },
-        s if s.eq_ignore_ascii_case("webp") => ScreenshotFormat::Webp,
-        other => {
-            return Err(DispatchError::Failed(format!(
-                "unsupported screenshot format: {other}"
-            )));
-        }
-    };
-    let clip = params.clip;
-    let (viewport_width, viewport_height) = if let Some(clip) = clip {
-        (
-            capture_side(f64::from(clip.x + clip.width)),
-            capture_side(f64::from(clip.y + clip.height)),
-        )
-    } else {
-        let viewport = tab
-            .viewport()
-            .await
-            .map_err(|error| DispatchError::Failed(error.to_string()))?;
-        (viewport.width, viewport.height)
-    };
-    let request = ScreenshotRequest {
-        viewport_width,
-        viewport_height,
-        clip,
-        format,
-        omit_background,
-    };
-    let frame = requested_frame(tab, params.frame_id.as_deref())?;
-    let png = tab
-        .screenshot(frame, request)
-        .await
-        .map_err(|error| DispatchError::Failed(error.to_string()))?;
-    Ok(json!({"data": BASE64_STANDARD.encode(&png)}))
 }
 
 pub(crate) fn requested_frame(
@@ -2282,12 +340,12 @@ pub(crate) async fn open_url_with_referrer(
     if url.is_empty() {
         tab.load_html("<!doctype html><title></title>")
             .await
-            .map_err(|err| DispatchError::Failed(err.to_string()))?;
+            .map_err(|error| DispatchError::Failed(error.to_string()))?;
         return Ok(GotoOutcome::CrossDocument);
     }
     tab.goto_with_referrer(url, referrer)
         .await
-        .map_err(|err| match err {
+        .map_err(|error| match error {
             TabError::InvalidUrl { .. } => {
                 DispatchError::Failed("Cannot navigate to invalid URL".to_owned())
             }
@@ -2295,200 +353,18 @@ pub(crate) async fn open_url_with_referrer(
         })
 }
 
-pub(crate) fn arguments_expression(arguments: &[CallArgument]) -> String {
-    let parts: Vec<String> = arguments.iter().map(argument_expression).collect();
-    format!("[{}]", parts.join(", "))
-}
-
-pub(crate) fn missing_handles_expression(
-    object_id: Option<&str>,
-    arguments: &[CallArgument],
-) -> String {
-    let mut checks = Vec::new();
-    let mut check = |id: &str| {
-        checks.push(format!(
-            "host.__tb_handles[{}] === undefined",
-            json_string(id)
-        ));
-    };
-    if let Some(id) = object_id {
-        check(id);
-    }
-    for argument in arguments {
-        if let CallArgument::Object { object_id } = argument {
-            check(object_id);
-        }
-    }
-    if checks.is_empty() {
-        "false".to_owned()
-    } else {
-        checks.join(" || ")
-    }
-}
-
-fn argument_expression(argument: &CallArgument) -> String {
-    match argument {
-        CallArgument::Object { object_id } => {
-            format!("host.__tb_handles[{}]", json_string(object_id))
-        }
-        CallArgument::Unserializable { value } => unserializable_literal(value),
-        CallArgument::Value { value } => {
-            serde_json::to_string(value).unwrap_or_else(|_| "undefined".to_owned())
-        }
-        CallArgument::Empty {} => "undefined".to_owned(),
-    }
-}
-
-fn unserializable_literal(value: &str) -> String {
-    match value {
-        "NaN" | "Infinity" | "-Infinity" | "-0" => value.to_owned(),
-        _ => match value.strip_suffix('n') {
-            Some(digits) if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) => {
-                value.to_owned()
-            }
-            _ => "undefined".to_owned(),
-        },
-    }
-}
-
 pub(crate) fn json_string(value: &str) -> String {
-    serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_owned())
+    Value::String(value.to_owned()).to_string()
 }
-
-// https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#type-ExceptionDetails
-pub(crate) fn next_exception_id() -> u64 {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-}
-
-pub(crate) fn exception_reply(error: &TabError) -> Value {
-    exception_text_reply(&error.to_string())
-}
-
-pub(crate) fn exception_text_reply(text: &str) -> Value {
-    json!({
-        "result": {"type": "undefined"},
-        "exceptionDetails": {
-            "exceptionId": next_exception_id(),
-            "text": text,
-            "lineNumber": 0,
-            "columnNumber": 0,
-        },
-    })
-}
-
-pub(crate) const RUNTIME_SCHEDULE: &str = r#"(() => {
-  if (__MISSING__) return "missing-handle";
-  const settle = (id, make) => {
-    let text;
-    try { text = host.stringify(make()); }
-    catch (e) { text = host.stringify({ __proto__: null, error: String((e && e.message) || e) }); }
-    host.__tbCompleteEvaluation(id, text);
-  };
-  const id = __ID__;
-  const promise = Promise.resolve((__SOURCE__));
-  host.__tbBeginEvaluation(id);
-  promise.then(
-    (v) => settle(id, () => (__MAKE__)),
-    (e) => settle(id, () => ({ __proto__: null, error: String((e && e.message) || e) })),
-  );
-  return "scheduled";
-})()"#;
-
-pub(crate) const RUNTIME_HANDLE: &str = r#"(() => {
-  if (__MISSING__) return "missing-handle";
-  const v = (__SOURCE__);
-  return host.stringify(host.remoteObject(v, { __proto__: null, objectGroup: __GROUP__ }));
-})()"#;
-
-// https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-evaluate — replies live outside the realm: a document.open() step replaces it mid-evaluation.
-pub(crate) const RUNTIME_READ: &str = "host.__tbTakeEvaluation(__ID__)";
-
-pub(crate) const RUNTIME_RELEASE: &str = r#"(() => {
-  const args = __ARGS__;
-  if (args.objectGroup !== undefined) host.__tb_release_group(args.objectGroup);
-  else host.__tb_release_handle(args.objectId);
-  return "released";
-})()"#;
 
 pub(crate) const RUNTIME_CLEAR_HANDLES: &str = "host.__tb_clear_handles()";
 
-pub(crate) const RUNTIME_GET_PROPERTIES: &str = r#"(() => {
-  const args = __ARGS__;
-  const objectId = args.objectId;
-  if (!(objectId in host.__tb_handles))
-    return host.stringify({ __proto__: null, ok: false, error: "Could not find object with given id" });
-  const target = host.__tb_handles[objectId];
-  const ownProperties = args.ownProperties;
-  const accessorsOnly = args.accessorPropertiesOnly;
-  const generatePreview = args.generatePreview;
-  const remote = (value, preview) => host.remoteObject(value, {
-    __proto__: null,
-    objectGroup: args.objectGroup,
-    generatePreview: preview,
-  });
-  const result = [];
-  const pushDescriptor = (name, descriptor, symbol, isOwn) => {
-    const accessor = !('value' in descriptor);
-    if (accessorsOnly && !accessor) return;
-    const entry = { __proto__: null,
-      name: name,
-      configurable: !!descriptor.configurable,
-      enumerable: !!descriptor.enumerable,
-    };
-    if (symbol) entry.symbol = remote(symbol, false);
-    if (accessor) {
-      if (descriptor.get) entry.get = remote(descriptor.get, false);
-      if (descriptor.set) entry.set = remote(descriptor.set, false);
-    } else {
-      entry.value = remote(descriptor.value, generatePreview);
-      entry.writable = !!descriptor.writable;
-    }
-    if (!ownProperties) entry.isOwn = isOwn;
-    result[result.length] = entry;
-  };
-  const seenNames = { __proto__: null };
-  const seenSymbols = new host.__tb_set();
-  for (let object = target; object !== null && object !== undefined;
-       object = host.__tb_getPrototypeOf(object)) {
-    const isOwn = object === target;
-    const names = host.__tb_getOwnPropertyNames(object);
-    for (let index = 0; index < names.length; index++) {
-      const name = names[index];
-      if (seenNames[name]) continue;
-      seenNames[name] = true;
-      const descriptor = host.__tb_getOwnPropertyDescriptor(object, name);
-      if (descriptor) pushDescriptor(name, descriptor, null, isOwn);
-    }
-    const symbols = host.__tb_getOwnPropertySymbols(object);
-    for (let index = 0; index < symbols.length; index++) {
-      const symbol = symbols[index];
-      if (host.apply(host.__tb_set_has, seenSymbols, [symbol])) continue;
-      host.apply(host.__tb_set_add, seenSymbols, [symbol]);
-      const descriptor = host.__tb_getOwnPropertyDescriptor(object, symbol);
-      if (descriptor) {
-        const name = host.apply(host.__tb_symbolToString, symbol, []);
-        pushDescriptor(name, descriptor, symbol, isOwn);
-      }
-    }
-    if (ownProperties) break;
-  }
-  const internal = [];
-  if (!accessorsOnly) {
-    internal[internal.length] = { __proto__: null,
-      name: "[[Prototype]]",
-      value: remote(host.__tb_getPrototypeOf(target), false),
-    };
-  }
-  return host.stringify({ __proto__: null, ok: true, value: {
-    __proto__: null,
-    result: result,
-    internalProperties: internal,
-  }});
-})()"#;
-
-// https://chromedevtools.github.io/devtools-protocol/tot/Target/#method-getTargets
-pub(crate) fn target_info(browser: &BrowserHandle, id: TabId, browser_context_id: &str) -> Value {
+// https://chromedevtools.github.io/devtools-protocol/tot/Target/#type-TargetInfo
+pub(crate) fn target_info(
+    browser: &BrowserHandle,
+    id: TabId,
+    browser_context_id: &str,
+) -> protocol::target::TargetInfo {
     let (url, title, opener) = browser
         .tab(id)
         .ok()
@@ -2497,21 +373,23 @@ pub(crate) fn target_info(browser: &BrowserHandle, id: TabId, browser_context_id
             || ("about:blank".into(), String::new(), None),
             |info| (info.url, info.title, info.opener),
         );
-    let mut info = json!({
-        "targetId": id.to_string(),
-        "type": "page",
-        "title": title,
-        "url": url,
-        "attached": false,
-        "canAccessOpener": opener.is_some(),
-        "browserContextId": browser_context_id,
-    });
-    if let Some(op) = opener
-        && let Some(obj) = info.as_object_mut()
-    {
-        obj.insert("openerId".into(), json!(op.to_string()));
+    protocol::target::TargetInfo {
+        target_id: protocol::target::TargetId(id.to_string()),
+        r#type: "page".to_owned(),
+        title,
+        url,
+        attached: false,
+        parent_id: None,
+        opener_id: opener.map(|opener| protocol::target::TargetId(opener.to_string())),
+        can_access_opener: opener.is_some(),
+        opener_frame_id: None,
+        parent_frame_id: None,
+        browser_context_id: Some(protocol::browser::BrowserContextId(
+            browser_context_id.to_owned(),
+        )),
+        subtype: None,
+        embedder_data: None,
     }
-    info
 }
 
 pub(crate) fn target_id(raw: &str) -> Result<TabId, DispatchError> {
@@ -2526,15 +404,34 @@ pub(crate) enum DispatchError {
     MethodNotFound,
     InvalidParams(String),
     BadHelperReply(&'static str),
+    HelperShape {
+        helper: &'static str,
+        error: serde_json::Error,
+    },
+    Serialize(serde_json::Error),
     Failed(String),
 }
 
+impl From<protocol::CommandError> for DispatchError {
+    fn from(error: protocol::CommandError) -> Self {
+        match error {
+            protocol::CommandError::MethodNotFound => Self::MethodNotFound,
+            protocol::CommandError::ParamsNotObject => {
+                Self::InvalidParams("params must be an object".to_owned())
+            }
+            protocol::CommandError::InvalidParams(error) => Self::InvalidParams(error.to_string()),
+        }
+    }
+}
+
 impl DispatchError {
+    // https://www.jsonrpc.org/specification#error_object
     pub(crate) fn code(&self) -> i32 {
         match self {
             Self::MethodNotFound => -32601,
             Self::InvalidParams(_) => -32602,
-            Self::BadHelperReply(_) | Self::Failed(_) => -32000,
+            Self::Serialize(_) => -32603,
+            Self::BadHelperReply(_) | Self::HelperShape { .. } | Self::Failed(_) => -32000,
         }
     }
 
@@ -2545,152 +442,47 @@ impl DispatchError {
             Self::BadHelperReply(helper) => {
                 format!("the {helper} helper did not return a string result")
             }
+            Self::HelperShape { helper, error } => {
+                format!("the {helper} helper returned a value outside the protocol: {error}")
+            }
+            Self::Serialize(error) => format!("serializing the {method} result failed: {error}"),
             Self::Failed(message) => message.clone(),
         }
     }
 }
 
-pub(crate) fn attach_session(reply: &mut Value, session: Option<&str>) {
-    if let Some(session) = session
-        && let Some(object) = reply.as_object_mut()
-    {
-        object.insert("sessionId".into(), json!(session));
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{
-        ROUTES, TargetClass, arguments_expression, capture_side, get_properties_script,
-        secure_context_type,
-    };
-    use crate::core::params::{CallArgument, GetProperties, RawParams, SetDeviceMetrics};
-    use serde_json::json;
+    use cdp_protocol::page::SecureContextType;
 
-    impl TargetClass {
-        fn overlaps(self, other: Self) -> bool {
-            match (self, other) {
-                (Self::Both, Self::Both | Self::Page | Self::Browser)
-                | (Self::Page | Self::Browser, Self::Both)
-                | (Self::Page, Self::Page)
-                | (Self::Browser, Self::Browser) => true,
-                (Self::Page, Self::Browser) | (Self::Browser, Self::Page) => false,
-            }
-        }
-    }
-
-    #[test]
-    fn device_metrics_require_integers_in_range() {
-        let req = json!({"params": {"width": 1024, "height": 768}});
-        let params: SetDeviceMetrics = RawParams::from_request(&req)
-            .parse()
-            .expect("integer metrics");
-        assert_eq!(params.width, 1024);
-        assert_eq!(params.height, 768);
-        assert!(
-            RawParams::from_request(&json!({"params": {"height": 768}}))
-                .parse::<SetDeviceMetrics>()
-                .is_err()
-        );
-        assert!(
-            RawParams::from_request(&json!({"params": {"width": 10.5, "height": 1}}))
-                .parse::<SetDeviceMetrics>()
-                .is_err()
-        );
-        assert!(
-            RawParams::from_request(&json!({"params": {"width": -1, "height": 1}}))
-                .parse::<SetDeviceMetrics>()
-                .is_err()
-        );
-        assert!(
-            RawParams::from_request(&json!({"params": {"width": 1, "height": 1}}))
-                .parse::<SetDeviceMetrics>()
-                .is_ok()
-        );
-    }
-
-    #[test]
-    fn get_properties_arguments_keep_the_helper_shape() {
-        let req = json!({"params": {"objectId": "h1"}});
-        let params: GetProperties = RawParams::from_request(&req).parse().expect("params");
-        let script = get_properties_script(&params);
-        for expected in [
-            r#""objectId":"h1""#,
-            r#""objectGroup":"""#,
-            r#""ownProperties":false"#,
-            r#""nonIndexedPropertiesOnly":false"#,
-            r#""accessorPropertiesOnly":false"#,
-            r#""generatePreview":false"#,
-        ] {
-            assert!(
-                script.contains(expected),
-                "{expected} missing from {script}"
-            );
-        }
-    }
-
-    #[test]
-    fn call_arguments_translate_each_variant() {
-        let arguments: Vec<CallArgument> = serde_json::from_value(json!([
-            {"objectId": "h1"},
-            {"value": {"a": 1}},
-            {"value": null},
-            {"unserializableValue": "NaN"},
-            {"unserializableValue": "-0"},
-            {"unserializableValue": "123n"},
-            {},
-        ]))
-        .expect("arguments");
-        assert_eq!(
-            arguments_expression(&arguments),
-            r#"[host.__tb_handles["h1"], {"a":1}, null, NaN, -0, 123n, undefined]"#
-        );
-    }
-
-    #[test]
-    fn capture_sides_are_bounded() {
-        assert_eq!(capture_side(f64::NAN), 1);
-        assert_eq!(capture_side(0.0), 1);
-        assert_eq!(capture_side(1500.0), 1500);
-        assert_eq!(capture_side(10_000.0), 4096);
-    }
-
-    #[test]
-    fn every_registered_pair_has_one_handler() {
-        for (index, route) in ROUTES.iter().enumerate() {
-            for other in &ROUTES[index + 1..] {
-                assert!(
-                    route.method != other.method || !route.target.overlaps(other.target),
-                    "{} has overlapping handlers for the same target kind",
-                    route.method
-                );
-            }
-        }
-    }
+    use super::secure_context_type;
 
     // https://source.chromium.org/chromium/chromium/src/+/main:third_party/blink/renderer/core/execution_context/security_context.cc — InitializeSecureContextMode checks the document's own origin before its ancestors
     #[test]
     fn secure_context_explanation_checks_the_origin_before_the_ancestors() {
-        assert_eq!(secure_context_type("https://example.com/", false), "Secure");
+        assert_eq!(
+            secure_context_type("https://example.com/", false),
+            SecureContextType::Secure
+        );
         assert_eq!(
             secure_context_type("https://example.com/", true),
-            "InsecureAncestor"
+            SecureContextType::InsecureAncestor
         );
         assert_eq!(
             secure_context_type("http://example.com/", false),
-            "InsecureScheme"
+            SecureContextType::InsecureScheme
         );
         assert_eq!(
             secure_context_type("http://example.com/", true),
-            "InsecureScheme"
+            SecureContextType::InsecureScheme
         );
         assert_eq!(
             secure_context_type("http://127.0.0.1:8080/", false),
-            "SecureLocalhost"
+            SecureContextType::SecureLocalhost
         );
         assert_eq!(
             secure_context_type("https://localhost/", true),
-            "InsecureAncestor"
+            SecureContextType::InsecureAncestor
         );
     }
 }

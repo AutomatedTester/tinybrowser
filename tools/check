@@ -341,7 +341,7 @@ run_driver_eval_guard() {
   local status=0 file
   while IFS= read -r -d '' file; do
     case "$file" in
-      crates/cdp/src/core/session.rs|\
+      crates/cdp/src/core/session/domains/runtime.rs|\
       crates/dom/src/protocol.rs|\
       crates/renderer/src/document/mod.rs|\
       crates/renderer/src/engine/mod.rs|\

@@ -714,13 +714,12 @@ fn dom_attributes_require_an_element_and_an_identifier() {
         "{document_error}"
     );
 
+    // https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-getAttributes — nodeId is required
     let missing = client
         .call("DOM.getAttributes", &json!({}), Some(&session))
         .expect_err("missing identifier");
     assert!(
-        missing
-            .to_string()
-            .contains("nodeId, backendNodeId, or objectId"),
+        missing.to_string().contains(r#""code":-32602"#) && missing.to_string().contains("nodeId"),
         "{missing}"
     );
 
@@ -1214,7 +1213,7 @@ fn device_metrics_override_scales_the_screenshot() {
     let clipped = client
         .call(
             "Page.captureScreenshot",
-            &json!({"clip": {"x": 10, "y": 5, "width": 20, "height": 15}}),
+            &json!({"clip": {"x": 10, "y": 5, "width": 20, "height": 15, "scale": 1}}),
             Some(&session),
         )
         .expect("clipped screenshot");

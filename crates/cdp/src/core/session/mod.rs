@@ -8,33 +8,26 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use browser::{
     ActivePromptInfo, AutomationSession, BrowserHandle, BrowserLifecycleEvent, ConsoleLevel,
-    ExecuteScriptOptions, FrameId, FrameInfo, GotoOutcome, InterceptDecision, InterceptId,
-    InterceptPhase, InterceptScope, NetworkEvent, NetworkRequestId, PromptBehavior,
-    PromptBehaviorMap, PromptEvent, RemoteValue, RunUntilJsTrueOptions, SameDocumentKind,
-    ScreencastFormat, ScreencastFrame, ScreencastOptions, TabEvent, TabHandle, TabId, UrlPattern,
-    UserContextId,
+    ExecuteScriptOptions, FrameId, FrameInfo, InterceptId, NetworkEvent, NetworkRequestId,
+    PromptEvent, SameDocumentKind, ScreencastFrame, TabEvent, TabHandle, TabId, UserContextId,
 };
+use serde::Deserialize as _;
+use serde::de::value::StrDeserializer;
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc};
 
+use cdp_protocol as protocol;
+
 use crate::core::dispatch;
 use crate::core::dispatch::{
-    BrowserHandler, DispatchError, Handler, PageHandler, RUNTIME_CLEAR_HANDLES, RUNTIME_HANDLE,
-    RUNTIME_READ, RUNTIME_SCHEDULE, Target, accept, add_binding, arguments_expression,
-    attach_session, capture_screenshot, cdp_cookie_json, cdp_frame_id, css_stylesheets,
-    delete_cdp_cookies, exception_reply, exception_text_reply, extensions, frame_object,
-    json_string, missing_handles_expression, open_url_with_referrer, requested_frame, route,
-    run_script, runtime_release_object, runtime_release_object_group, set_cdp_cookies, target_id,
-    target_info, url_security_origin, wait_for_navigation,
+    DispatchError, DispatchResult, RUNTIME_CLEAR_HANDLES, Request, Target, cdp_frame_id,
+    frame_object, push_event, reply_message, target_info, url_security_origin,
 };
 use crate::core::files::{BoxFuture, FileReader};
-use crate::core::params;
-use crate::core::targets::create_page_target;
+
+mod domains;
 
 const DEFAULT_BROWSER_CONTEXT_ID: &str = "tinybrowser-default";
-// https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-evaluate
-const AWAIT_PROMISE_TIMEOUT: Duration = Duration::from_secs(30);
-
 fn cdp_context_id(uc: &UserContextId) -> String {
     if uc.is_default() {
         DEFAULT_BROWSER_CONTEXT_ID.to_owned()
@@ -85,15 +78,15 @@ pub struct Session {
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-lifecycleEvent
     current_loaders: HashMap<TabId, String>,
     // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-consoleAPICalled
-    default_contexts: HashMap<TabId, u64>,
+    default_contexts: HashMap<TabId, protocol::runtime::ExecutionContextId>,
     // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-executionContextCreated
-    frame_contexts: HashMap<(TabId, FrameId), u64>,
+    frame_contexts: HashMap<(TabId, FrameId), protocol::runtime::ExecutionContextId>,
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-setLifecycleEventsEnabled
     lifecycle_events: bool,
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-lifecycleEvent — networkAlmostIdle and networkIdle follow each frame's in-flight request count
     idle_states: HashMap<TabId, IdleState>,
     isolated_worlds: HashMap<(TabId, FrameId), Vec<String>>,
-    isolated_contexts: HashMap<u64, (TabId, FrameId, String)>,
+    isolated_contexts: HashMap<protocol::runtime::ExecutionContextId, (TabId, FrameId, String)>,
     // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-executionContextCreated — a content-script world reports its frame's document origin, so the session remembers the last committed URL of every frame.
     frame_urls: HashMap<(TabId, FrameId), String>,
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#type-Frame — a frame inherits its secure context from every ancestor
@@ -105,7 +98,7 @@ pub struct Session {
     response_bodies: HashMap<String, (TabId, Vec<u8>)>,
     response_body_order: VecDeque<String>,
     next_loader: u64,
-    next_context: u64,
+    next_context: i64,
 }
 
 struct TabSubscription {
@@ -156,9 +149,12 @@ enum EventJob {
 }
 
 enum CreatedInfos {
-    Discovered(Value),
-    Attached(Value),
-    Both { discovered: Value, attached: Value },
+    Discovered(Box<protocol::target::TargetInfo>),
+    Attached(Box<protocol::target::TargetInfo>),
+    Both {
+        discovered: Box<protocol::target::TargetInfo>,
+        attached: Box<protocol::target::TargetInfo>,
+    },
 }
 
 enum PendingEvent {
@@ -341,101 +337,6 @@ struct Outcome {
     reply: Value,
     close: bool,
     deferred: bool,
-}
-
-enum DispatchResult {
-    Immediate(Value),
-    Deferred,
-}
-
-enum RuntimeEntry {
-    Evaluate,
-    CallFunctionOn,
-}
-
-impl RuntimeEntry {
-    fn decode(
-        self,
-        params: params::RawParams<'_>,
-    ) -> Result<(RuntimeSource, params::RuntimeOptions), DispatchError> {
-        match self {
-            Self::Evaluate => {
-                let request: params::RuntimeEvaluate = params.parse()?;
-                Ok((
-                    RuntimeSource::Evaluate {
-                        expression: request.expression,
-                    },
-                    request.options,
-                ))
-            }
-            Self::CallFunctionOn => {
-                let request: params::RuntimeCallFunctionOn = params.parse()?;
-                Ok((
-                    RuntimeSource::CallFunctionOn {
-                        declaration: request.function_declaration,
-                        object_id: request.object_id,
-                        arguments: request.arguments.unwrap_or_default(),
-                    },
-                    request.options,
-                ))
-            }
-        }
-    }
-}
-
-enum RuntimeSource {
-    Evaluate {
-        expression: String,
-    },
-    CallFunctionOn {
-        declaration: String,
-        object_id: Option<String>,
-        arguments: Vec<params::CallArgument>,
-    },
-}
-
-// https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-callFunctionOn
-const MISSING_HANDLE: &str = "Could not find object with given id";
-
-struct RuntimeTarget<'a> {
-    tab: &'a TabHandle,
-    frame: FrameId,
-    isolated_world: Option<&'a str>,
-    allow_unsafe_eval: bool,
-}
-
-impl RuntimeTarget<'_> {
-    async fn execute(&self, script: &str) -> Result<RemoteValue, Value> {
-        self.tab
-            .execute_script(ExecuteScriptOptions {
-                frame: self.frame,
-                source: self.script_source(script),
-                timeout: None,
-            })
-            .await
-            .map_err(|error| exception_reply(&error))
-    }
-
-    fn script_source<'a>(&'a self, script: &'a str) -> browser::ScriptSource<&'a str> {
-        match self.isolated_world {
-            Some(world) => browser::ScriptSource::Isolated {
-                world,
-                source: script,
-            },
-            None if !self.allow_unsafe_eval => browser::ScriptSource::BrowserStrict(script),
-            None => browser::ScriptSource::Browser(script),
-        }
-    }
-}
-
-struct RuntimeScript {
-    source: String,
-    missing: String,
-}
-
-enum RuntimeSchedule {
-    Evaluation,
-    MissingHandle,
 }
 
 impl Session {
@@ -873,25 +774,21 @@ impl Session {
                 let context_id = cdp_context_id(&user_context);
                 let infos = match (discover, attach) {
                     (true, true) => Box::pin(async move {
-                        let discovered = target_info(&browser, tab, &context_id);
+                        let discovered = Box::new(target_info(&browser, tab, &context_id));
                         let mut attached = target_info(&browser, tab, &context_id);
-                        if let Some(object) = attached.as_object_mut() {
-                            object.insert("attached".into(), json!(true));
-                        }
+                        attached.attached = true;
                         CreatedInfos::Both {
                             discovered,
-                            attached,
+                            attached: Box::new(attached),
                         }
                     }) as BoxFuture<'static, CreatedInfos>,
                     (true, false) => Box::pin(async move {
-                        CreatedInfos::Discovered(target_info(&browser, tab, &context_id))
+                        CreatedInfos::Discovered(Box::new(target_info(&browser, tab, &context_id)))
                     }),
                     (false, true) => Box::pin(async move {
                         let mut attached = target_info(&browser, tab, &context_id);
-                        if let Some(object) = attached.as_object_mut() {
-                            object.insert("attached".into(), json!(true));
-                        }
-                        CreatedInfos::Attached(attached)
+                        attached.attached = true;
+                        CreatedInfos::Attached(Box::new(attached))
                     }),
                     (false, false) => return,
                 };
@@ -901,10 +798,9 @@ impl Session {
                 // https://chromedevtools.github.io/devtools-protocol/tot/Inspector/#event-targetCrashed — every session attached to the page target hears about the crash.
                 for session in self.sessions_for_tab(tab) {
                     if self.crashed_sessions.insert((tab, session.clone())) {
-                        self.push_session_event(
+                        self.push_event(
                             session.as_deref(),
-                            "Inspector.targetCrashed",
-                            &json!({}),
+                            &protocol::inspector::TargetCrashedEvent {},
                         );
                     }
                 }
@@ -927,10 +823,9 @@ impl Session {
                     .collect();
                 for session in reported {
                     self.crashed_sessions.remove(&(tab, session.clone()));
-                    self.push_session_event(
+                    self.push_event(
                         session.as_deref(),
-                        "Inspector.targetReloadedAfterCrash",
-                        &json!({}),
+                        &protocol::inspector::TargetReloadedAfterCrashEvent {},
                     );
                 }
             }
@@ -1007,19 +902,24 @@ impl Session {
                 let mut messages = Vec::new();
                 // https://source.chromium.org/chromium/chromium/src/+/main:third_party/blink/renderer/core/inspector/inspector_page_agent.cc — NavigationTypeToProtocolString
                 let navigation_type = match kind {
-                    SameDocumentKind::Fragment => "fragment",
-                    SameDocumentKind::HistoryUpdate => "historyApi",
-                    SameDocumentKind::Traversal => "other",
+                    SameDocumentKind::Fragment => {
+                        protocol::page::NavigatedWithinDocumentNavigationType::Fragment
+                    }
+                    SameDocumentKind::HistoryUpdate => {
+                        protocol::page::NavigatedWithinDocumentNavigationType::HistoryApi
+                    }
+                    SameDocumentKind::Traversal => {
+                        protocol::page::NavigatedWithinDocumentNavigationType::Other
+                    }
                 };
                 push_event(
                     &mut messages,
-                    "Page.navigatedWithinDocument",
-                    &json!({
-                        "frameId": tab.id().to_string(),
-                        "url": url,
-                        "navigationType": navigation_type,
-                    }),
                     session.as_deref(),
+                    &protocol::page::NavigatedWithinDocumentEvent {
+                        frame_id: protocol::page::FrameId(tab.id().to_string()),
+                        url,
+                        navigation_type,
+                    },
                 );
                 messages
             }
@@ -1052,44 +952,50 @@ impl Session {
     fn lifecycle_created_messages(&mut self, tab: TabId, infos: CreatedInfos) -> Vec<Value> {
         let mut messages = Vec::new();
         match infos {
-            CreatedInfos::Discovered(info) => {
+            CreatedInfos::Discovered(target_info) => {
                 push_event(
                     &mut messages,
-                    "Target.targetCreated",
-                    &json!({ "targetInfo": info }),
                     self.discover_targets_reply_to.as_deref(),
+                    &protocol::target::TargetCreatedEvent {
+                        target_info: *target_info,
+                    },
                 );
             }
-            CreatedInfos::Attached(info) => self.push_auto_attached(&mut messages, tab, &info),
+            CreatedInfos::Attached(info) => self.push_auto_attached(&mut messages, tab, *info),
             CreatedInfos::Both {
                 discovered,
                 attached,
             } => {
                 push_event(
                     &mut messages,
-                    "Target.targetCreated",
-                    &json!({ "targetInfo": discovered }),
                     self.discover_targets_reply_to.as_deref(),
+                    &protocol::target::TargetCreatedEvent {
+                        target_info: *discovered,
+                    },
                 );
-                self.push_auto_attached(&mut messages, tab, &attached);
+                self.push_auto_attached(&mut messages, tab, *attached);
             }
         }
         messages
     }
 
-    fn push_auto_attached(&mut self, messages: &mut Vec<Value>, tab: TabId, info: &Value) {
+    fn push_auto_attached(
+        &mut self,
+        messages: &mut Vec<Value>,
+        tab: TabId,
+        target_info: protocol::target::TargetInfo,
+    ) {
         if let Ok(handle) = self.browser.tab(tab) {
             let session_id = self.mint(Target::Page(handle));
             self.auto_attached_tabs.insert(tab);
             push_event(
                 messages,
-                "Target.attachedToTarget",
-                &json!({
-                    "sessionId": session_id,
-                    "targetInfo": info,
-                    "waitingForDebugger": false,
-                }),
                 self.auto_attach_reply_to.as_deref(),
+                &protocol::target::AttachedToTargetEvent {
+                    session_id: protocol::target::SessionId(session_id),
+                    target_info,
+                    waiting_for_debugger: false,
+                },
             );
         }
     }
@@ -1099,21 +1005,16 @@ impl Session {
         if !self.prompt_tabs.contains(&info.tab) {
             return messages;
         }
-        let params = json!({
-            "url": url,
-            "frameId": cdp_frame_id(info.tab, info.frame),
-            "message": info.message,
-            "type": info.kind.as_str(),
-            "hasBrowserHandler": true,
-            "defaultPrompt": info.default_value.clone().unwrap_or_default(),
-        });
+        let event = protocol::page::JavascriptDialogOpeningEvent {
+            url: url.to_owned(),
+            frame_id: protocol::page::FrameId(cdp_frame_id(info.tab, info.frame)),
+            message: info.message.clone(),
+            r#type: dialog_type(info.kind),
+            has_browser_handler: true,
+            default_prompt: Some(info.default_value.clone().unwrap_or_default()),
+        };
         for sess in self.sessions_for_tab(info.tab) {
-            push_event(
-                &mut messages,
-                "Page.javascriptDialogOpening",
-                &params,
-                sess.as_deref(),
-            );
+            push_event(&mut messages, sess.as_deref(), &event);
         }
         messages
     }
@@ -1129,18 +1030,13 @@ impl Session {
         if !self.prompt_tabs.contains(&tab) {
             return messages;
         }
-        let params = json!({
-            "frameId": cdp_frame_id(tab, frame),
-            "result": accepted,
-            "userInput": user_text.unwrap_or_default(),
-        });
+        let event = protocol::page::JavascriptDialogClosedEvent {
+            frame_id: protocol::page::FrameId(cdp_frame_id(tab, frame)),
+            result: accepted,
+            user_input: user_text.unwrap_or_default().to_owned(),
+        };
         for sess in self.sessions_for_tab(tab) {
-            push_event(
-                &mut messages,
-                "Page.javascriptDialogClosed",
-                &params,
-                sess.as_deref(),
-            );
+            push_event(&mut messages, sess.as_deref(), &event);
         }
         messages
     }
@@ -1184,7 +1080,9 @@ impl Session {
                     &mut messages,
                     tab_id,
                     "load",
-                    "Page.loadEventFired",
+                    &protocol::page::LoadEventFiredEvent {
+                        timestamp: protocol::network::MonotonicTime(timestamp),
+                    },
                     timestamp,
                     sess,
                 );
@@ -1194,7 +1092,9 @@ impl Session {
                     &mut messages,
                     tab_id,
                     "DOMContentLoaded",
-                    "Page.domContentEventFired",
+                    &protocol::page::DomContentEventFiredEvent {
+                        timestamp: protocol::network::MonotonicTime(timestamp),
+                    },
                     timestamp,
                     sess,
                 );
@@ -1292,7 +1192,12 @@ impl Session {
     }
 
     // https://source.chromium.org/chromium/chromium/src/+/main:third_party/blink/renderer/core/inspector/inspector_page_agent.cc — CreateProtocolSecureContextType
-    fn frame_secure_context_type(&self, tab: TabId, frame: FrameId, url: &str) -> &'static str {
+    fn frame_secure_context_type(
+        &self,
+        tab: TabId,
+        frame: FrameId,
+        url: &str,
+    ) -> protocol::page::SecureContextType {
         dispatch::secure_context_type(url, self.insecure_ancestor(tab, frame))
     }
 
@@ -1330,38 +1235,42 @@ impl Session {
         if state.session.as_deref() != sess || state.session_id != frame.session_id {
             return;
         }
+        let Ok(session_id) = i64::try_from(frame.session_id) else {
+            logging::error!(target: "cdp", "screencast session {} is out of range", frame.session_id);
+            return;
+        };
         let metadata = &frame.metadata;
         push_event(
             messages,
-            "Page.screencastFrame",
-            &json!({
-                "data": BASE64_STANDARD.encode(&frame.data),
-                "metadata": {
-                    "offsetTop": metadata.offset_top,
-                    "pageScaleFactor": metadata.page_scale_factor,
-                    "deviceWidth": metadata.device_width,
-                    "deviceHeight": metadata.device_height,
-                    "scrollOffsetX": metadata.scroll_offset_x,
-                    "scrollOffsetY": metadata.scroll_offset_y,
-                    "timestamp": metadata.timestamp,
-                },
-                "sessionId": frame.session_id,
-            }),
             sess,
+            &protocol::page::ScreencastFrameEvent {
+                data: BASE64_STANDARD.encode(&frame.data),
+                metadata: protocol::page::ScreencastFrameMetadata {
+                    offset_top: metadata.offset_top,
+                    page_scale_factor: metadata.page_scale_factor,
+                    device_width: metadata.device_width,
+                    device_height: metadata.device_height,
+                    scroll_offset_x: metadata.scroll_offset_x,
+                    scroll_offset_y: metadata.scroll_offset_y,
+                    timestamp: Some(protocol::network::TimeSinceEpoch(metadata.timestamp)),
+                    monotonic_timestamp: None,
+                },
+                session_id,
+            },
         );
     }
 
-    fn push_lifecycle_pair(
+    fn push_lifecycle_pair<E: protocol::Event>(
         &self,
         messages: &mut Vec<Value>,
         tab_id: TabId,
         lifecycle_name: &str,
-        page_event: &str,
+        page_event: &E,
         timestamp: f64,
         sess: Option<&str>,
     ) {
         self.push_lifecycle_event(messages, tab_id, lifecycle_name, timestamp, sess);
-        push_event(messages, page_event, &json!({"timestamp": timestamp}), sess);
+        push_event(messages, sess, page_event);
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-bindingCalled
@@ -1373,16 +1282,18 @@ impl Session {
         payload: &str,
         sess: Option<&str>,
     ) {
-        let context = self
-            .default_contexts
-            .get(&tab_id)
-            .copied()
-            .unwrap_or_default();
+        let Some(execution_context_id) = self.default_contexts.get(&tab_id).copied() else {
+            logging::warn!(target: "cdp", "Runtime.bindingCalled {name} arrived before tab {tab_id} had a context");
+            return;
+        };
         push_event(
             messages,
-            "Runtime.bindingCalled",
-            &json!({"name": name, "payload": payload, "executionContextId": context}),
             sess,
+            &protocol::runtime::BindingCalledEvent {
+                name: name.to_owned(),
+                payload: payload.to_owned(),
+                execution_context_id,
+            },
         );
     }
 
@@ -1404,27 +1315,24 @@ impl Session {
         else {
             return;
         };
-        let context = self
-            .default_contexts
-            .get(&tab_id)
-            .copied()
-            .unwrap_or_default();
-        let exception_id = dispatch::next_exception_id();
         push_event(
             messages,
-            "Runtime.exceptionThrown",
-            &json!({
-                "timestamp": timestamp,
-                "exceptionDetails": {
-                    "exceptionId": exception_id,
-                    "text": text,
-                    "lineNumber": line,
-                    "columnNumber": column,
-                    "url": filename,
-                    "executionContextId": context,
-                },
-            }),
             sess,
+            &protocol::runtime::ExceptionThrownEvent {
+                timestamp: protocol::runtime::Timestamp(timestamp),
+                exception_details: protocol::runtime::ExceptionDetails {
+                    exception_id: domains::runtime::next_exception_id(),
+                    text: text.clone(),
+                    line_number: i64::from(*line),
+                    column_number: i64::from(*column),
+                    script_id: None,
+                    url: Some(filename.clone()),
+                    stack_trace: None,
+                    exception: None,
+                    execution_context_id: self.default_contexts.get(&tab_id).copied(),
+                    exception_meta_data: None,
+                },
+            },
         );
     }
 
@@ -1559,16 +1467,15 @@ impl Session {
         if !self.lifecycle_events {
             return;
         }
-        push_cdp_event(
+        push_event(
             messages,
-            "Page.lifecycleEvent",
-            &json!({
-                "frameId": tab.to_string(),
-                "loaderId": self.current_loader(tab),
-                "name": name,
-                "timestamp": timestamp,
-            }),
             session,
+            &protocol::page::LifecycleEventEvent {
+                frame_id: protocol::page::FrameId(tab.to_string()),
+                loader_id: protocol::network::LoaderId(self.current_loader(tab)),
+                name: name.to_owned(),
+                timestamp: protocol::network::MonotonicTime(timestamp),
+            },
         );
     }
 
@@ -1588,28 +1495,24 @@ impl Session {
             self.loader_ids.insert(tab, id.clone());
             id
         };
-        push_cdp_event(
+        push_event(
             messages,
-            "Network.requestWillBeSent",
-            &json!({
-                "requestId": loader_id,
-                "loaderId": loader_id,
-                "documentURL": url,
-                "request": {
-                    "url": url,
-                    "method": "GET",
-                    "headers": {},
-                    "initialPriority": request_initial_priority(),
-                    "referrerPolicy": net::ReferrerPolicy::default().as_keyword(),
-                },
-                "timestamp": timestamp,
-                "wallTime": wall_time(),
-                "type": "Document",
-                "frameId": tab.to_string(),
-                "initiator": {"type": "other"},
-                "redirectHasExtraInfo": false,
-            }),
             session,
+            &protocol::network::RequestWillBeSentEvent {
+                request_id: protocol::network::RequestId(loader_id.clone()),
+                loader_id: protocol::network::LoaderId(loader_id),
+                document_url: url.to_owned(),
+                request: network_request(url.to_owned(), "GET".to_owned(), Vec::new()),
+                timestamp: protocol::network::MonotonicTime(timestamp),
+                wall_time: wall_time(),
+                initiator: other_initiator(),
+                redirect_has_extra_info: false,
+                redirect_response: None,
+                r#type: Some(protocol::network::ResourceType::Document),
+                frame_id: Some(protocol::page::FrameId(tab.to_string())),
+                has_user_gesture: None,
+                render_blocking_behavior: None,
+            },
         );
     }
 
@@ -1641,67 +1544,42 @@ impl Session {
             self.response_bodies
                 .insert(request_id.clone(), (tab, response.body));
         }
-        let mut header_map = serde_json::Map::new();
-        for (name, value) in response.headers {
-            header_map.insert(name, Value::String(value));
-        }
-        let headers = Value::Object(header_map);
-        push_cdp_event(
+        let encoded_data_length = byte_count(encoded_len);
+        push_event(
             messages,
-            "Network.responseReceived",
-            &json!({
-                "requestId": request_id,
-                "loaderId": request_id,
-                "timestamp": timestamp,
-                "type": "Document",
-                "hasExtraInfo": false,
-                "response": {
-                    "url": response.url,
-                    "status": response.status,
-                    "statusText": response.status_text,
-                    "headers": headers,
-                    "mimeType": mime_type,
-                    "charset": charset,
-                    "connectionReused": false,
-                    "connectionId": 0,
-                    "fromDiskCache": false,
-                    "fromPrefetchCache": false,
-                    "encodedDataLength": encoded_len,
-                    "securityState": security_state,
-                    "timing": {
-                        "requestTime": timestamp,
-                        "proxyStart": -1,
-                        "proxyEnd": -1,
-                        "dnsStart": -1,
-                        "dnsEnd": -1,
-                        "connectStart": -1,
-                        "connectEnd": -1,
-                        "sslStart": -1,
-                        "sslEnd": -1,
-                        "workerStart": -1,
-                        "workerReady": -1,
-                        "workerFetchStart": -1,
-                        "workerRespondWithSettled": -1,
-                        "sendStart": 0,
-                        "sendEnd": 0,
-                        "pushStart": 0,
-                        "pushEnd": 0,
-                        "receiveHeadersStart": 0,
-                        "receiveHeadersEnd": 0,
-                    },
+            session,
+            &protocol::network::ResponseReceivedEvent {
+                request_id: protocol::network::RequestId(request_id.clone()),
+                loader_id: protocol::network::LoaderId(request_id.clone()),
+                timestamp: protocol::network::MonotonicTime(timestamp),
+                r#type: protocol::network::ResourceType::Document,
+                response: protocol::network::Response {
+                    from_prefetch_cache: Some(false),
+                    timing: Some(navigation_timing(timestamp)),
+                    ..network_response(
+                        response.url,
+                        i64::from(response.status),
+                        response.status_text,
+                        response.headers,
+                        mime_type,
+                        charset,
+                        encoded_data_length,
+                        security_state,
+                    )
                 },
-            }),
-            session,
+                has_extra_info: false,
+                frame_id: None,
+            },
         );
-        push_cdp_event(
+        push_event(
             messages,
-            "Network.loadingFinished",
-            &json!({
-                "requestId": request_id,
-                "timestamp": timestamp,
-                "encodedDataLength": encoded_len,
-            }),
             session,
+            &protocol::network::LoadingFinishedEvent {
+                request_id: protocol::network::RequestId(request_id),
+                timestamp: protocol::network::MonotonicTime(timestamp),
+                encoded_data_length,
+                encoded_body_length: None,
+            },
         );
     }
 
@@ -1715,20 +1593,28 @@ impl Session {
         timestamp: f64,
         session: Option<&str>,
     ) {
-        let Ok(args) = serde_json::from_str::<Value>(args) else {
+        let args = match serde_json::from_str::<Vec<protocol::runtime::RemoteObject>>(args) {
+            Ok(args) => args,
+            Err(error) => {
+                logging::error!(target: "cdp", "console arguments are not RemoteObjects: {error}");
+                return;
+            }
+        };
+        let Some(execution_context_id) = self.default_contexts.get(&tab).copied() else {
+            logging::warn!(target: "cdp", "Runtime.consoleAPICalled arrived before tab {tab} had a context");
             return;
         };
-        let context = self.default_contexts.get(&tab).copied().unwrap_or_default();
-        push_cdp_event(
+        push_event(
             messages,
-            "Runtime.consoleAPICalled",
-            &json!({
-                "type": console_api_type(level),
-                "args": args,
-                "executionContextId": context,
-                "timestamp": timestamp,
-            }),
             session,
+            &protocol::runtime::ConsoleApiCalledEvent {
+                r#type: console_api_type(level),
+                args,
+                execution_context_id,
+                timestamp: protocol::runtime::Timestamp(timestamp),
+                stack_trace: None,
+                context: None,
+            },
         );
     }
 
@@ -1767,20 +1653,19 @@ impl Session {
         self.frame_urls
             .insert((tab_id, FrameId::MAIN), url.to_owned());
         self.push_execution_contexts(messages, tab, url, session);
-        push_cdp_event(
+        push_event(
             messages,
-            "Page.frameNavigated",
-            &json!({
-                "frame": frame_object(
+            session,
+            &protocol::page::FrameNavigatedEvent {
+                frame: frame_object(
                     &frame_id,
                     None,
                     &loader_id,
                     url,
                     dispatch::secure_context_type(url, false),
                 ),
-                "type": "Navigation",
-            }),
-            session,
+                r#type: protocol::page::NavigationType::Navigation,
+            },
         );
     }
 
@@ -1792,17 +1677,18 @@ impl Session {
         url: &str,
         session: Option<&str>,
     ) {
-        push_cdp_event(
+        push_event(
             messages,
-            "Page.documentOpened",
-            &json!({"frame": frame_object(
-                &tab_id.to_string(),
-                None,
-                &self.current_loader(tab_id),
-                url,
-                dispatch::secure_context_type(url, false),
-            )}),
             session,
+            &protocol::page::DocumentOpenedEvent {
+                frame: frame_object(
+                    &tab_id.to_string(),
+                    None,
+                    &self.current_loader(tab_id),
+                    url,
+                    dispatch::secure_context_type(url, false),
+                ),
+            },
         );
     }
 
@@ -1815,11 +1701,10 @@ impl Session {
         session: Option<&str>,
     ) {
         let tab_id = tab.id();
-        push_cdp_event(
+        push_event(
             messages,
-            "Runtime.executionContextsCleared",
-            &json!({}),
             session,
+            &protocol::runtime::ExecutionContextsClearedEvent {},
         );
         self.frame_contexts.retain(|(owner, _), _| *owner != tab_id);
         self.isolated_contexts
@@ -1909,8 +1794,7 @@ impl Session {
         url: &str,
         session: Option<&str>,
     ) {
-        let context_id = self.next_context;
-        self.next_context = self.next_context.saturating_add(1);
+        let context_id = self.next_context_id();
         let default = world.is_none();
         if default {
             self.frame_contexts.insert((tab_id, frame), context_id);
@@ -1923,21 +1807,18 @@ impl Session {
                 (tab_id, frame, world.unwrap_or_default().to_owned()),
             );
         }
-        push_cdp_event(
+        push_event(
             messages,
-            "Runtime.executionContextCreated",
-            &json!({"context": {
-                "id": context_id,
-                "origin": url_security_origin(url),
-                "name": world.unwrap_or_default(),
-                "uniqueId": format!("ctx-{context_id}"),
-                "auxData": {
-                    "isDefault": default,
-                    "type": if default { "default" } else { "isolated" },
-                    "frameId": cdp_frame_id(tab_id, frame),
-                },
-            }}),
             session,
+            &protocol::runtime::ExecutionContextCreatedEvent {
+                context: protocol::runtime::ExecutionContextDescription {
+                    id: context_id,
+                    origin: url_security_origin(url),
+                    name: world.unwrap_or_default().to_owned(),
+                    unique_id: context_unique_id(context_id),
+                    aux_data: Some(context_aux_data(default, &cdp_frame_id(tab_id, frame))),
+                },
+            },
         );
     }
 
@@ -1968,14 +1849,13 @@ impl Session {
             self.default_contexts.remove(&tab_id);
         }
         for context_id in destroyed {
-            push_cdp_event(
+            push_event(
                 messages,
-                "Runtime.executionContextDestroyed",
-                &json!({
-                    "executionContextId": context_id,
-                    "executionContextUniqueId": format!("ctx-{context_id}"),
-                }),
                 session,
+                &protocol::runtime::ExecutionContextDestroyedEvent {
+                    execution_context_id: context_id,
+                    execution_context_unique_id: context_unique_id(context_id),
+                },
             );
         }
     }
@@ -2023,99 +1903,6 @@ impl Session {
         out
     }
 
-    // https://chromedevtools.github.io/devtools-protocol/tot/Target/#method-getTargetInfo
-    fn target_info_for(&mut self, params: params::RawParams<'_>) -> Result<Value, DispatchError> {
-        let params: params::GetTargetInfo = params.parse()?;
-        match params.target_id {
-            Some(raw) => {
-                if let Some(worker) = raw.strip_prefix("service-worker-")
-                    && let Ok(worker) = worker.parse::<u64>()
-                    && let Some(target) = self
-                        .browser
-                        .extension_service_workers()
-                        .into_iter()
-                        .find(|target| target.worker == worker)
-                {
-                    return Ok(json!({"targetInfo": {
-                        "targetId": raw,
-                        "type": "service_worker",
-                        "title": target.scope,
-                        "url": target.script_url,
-                        "attached": false,
-                        "canAccessOpener": false,
-                    }}));
-                }
-                let id = raw
-                    .parse::<u64>()
-                    .map(TabId::new)
-                    .map_err(|_| DispatchError::InvalidParams("targetId".to_owned()))?;
-                let context_id = self.context_of(id);
-                Ok(json!({"targetInfo": target_info(&self.browser, id, &context_id)}))
-            }
-            None => Ok(json!({
-                "targetInfo": {
-                    "targetId": "browser",
-                    "type": "browser",
-                    "title": "",
-                    "url": "",
-                    "attached": true,
-                    "canAccessOpener": false,
-                }
-            })),
-        }
-    }
-
-    fn set_auto_attach(
-        &mut self,
-        params: params::RawParams<'_>,
-        session: Option<&str>,
-    ) -> Result<Value, DispatchError> {
-        let params: params::SetAutoAttach = params.parse()?;
-        let auto_attach = params.auto_attach;
-        self.auto_attach = auto_attach;
-        self.auto_attach_reply_to = session.map(str::to_owned);
-        if auto_attach {
-            for id in self.browser.all_tabs().unwrap_or_default() {
-                if self.auto_attached_tabs.contains(&id) {
-                    continue;
-                }
-                if let Ok(tab) = self.browser.tab(id) {
-                    let session_id = self.mint(Target::Page(tab.clone()));
-                    self.auto_attached_tabs.insert(id);
-                    self.push_attached(session, &session_id, &tab);
-                }
-            }
-        }
-        Ok(json!({}))
-    }
-
-    // https://chromedevtools.github.io/devtools-protocol/tot/Target/#method-setDiscoverTargets
-    fn set_discover_targets(
-        &mut self,
-        params: params::RawParams<'_>,
-        session: Option<&str>,
-    ) -> Result<Value, DispatchError> {
-        let params: params::SetDiscoverTargets = params.parse()?;
-        self.discover_targets = params.discover;
-        self.discover_targets_reply_to = if params.discover {
-            session.map(str::to_owned)
-        } else {
-            None
-        };
-        if params.discover {
-            for id in self.browser.all_tabs().unwrap_or_default() {
-                let context_id = self.context_of(id);
-                let info = target_info(&self.browser, id, &context_id);
-                self.push_session_event(
-                    session,
-                    "Target.targetCreated",
-                    &json!({ "targetInfo": info }),
-                );
-            }
-        }
-        Ok(json!({}))
-    }
-
     fn mint(&mut self, session: Target) -> String {
         let session_id = format!("s{}", self.next_session_id);
         self.next_session_id = self.next_session_id.saturating_add(1);
@@ -2124,30 +1911,28 @@ impl Session {
     }
 
     fn push_attached(&mut self, session: Option<&str>, session_id: &str, tab: &TabHandle) {
-        let context_id = cdp_context_id(tab.user_context());
-        let mut info = target_info(&self.browser, tab.id(), &context_id);
-        if let Some(object) = info.as_object_mut() {
-            object.insert("attached".into(), json!(true));
-        }
-        self.push_session_event(
+        let mut target_info =
+            target_info(&self.browser, tab.id(), &cdp_context_id(tab.user_context()));
+        target_info.attached = true;
+        self.push_event(
             session,
-            "Target.attachedToTarget",
-            &json!({
-                "sessionId": session_id,
-                "targetInfo": info,
-                "waitingForDebugger": false,
-            }),
+            &protocol::target::AttachedToTargetEvent {
+                session_id: protocol::target::SessionId(session_id.to_owned()),
+                target_info,
+                waiting_for_debugger: false,
+            },
         );
     }
 
+    // https://chromedevtools.github.io/devtools-protocol/
     async fn dispatch_text(&mut self, text: &str) -> Outcome {
         let parsed: Value = match serde_json::from_str(text) {
             Ok(value) => value,
-            Err(err) => {
+            Err(error) => {
                 return Outcome {
                     reply: json!({
                         "id": Value::Null,
-                        "error": {"code": -32700, "message": err.to_string()},
+                        "error": {"code": -32700, "message": error.to_string()},
                     }),
                     close: false,
                     deferred: false,
@@ -2165,52 +1950,41 @@ impl Session {
                 deferred: false,
             };
         };
-        let params = params::RawParams::from_request(&parsed);
+        let params = parsed.get("params").filter(|params| !params.is_null());
         let session = parsed.get("sessionId").and_then(Value::as_str);
-        match self.dispatch(method, params, &id, session).await {
-            Ok(DispatchResult::Immediate(result)) => {
-                let mut reply = json!({"id": id, "result": result});
-                attach_session(&mut reply, session);
-                Outcome {
-                    reply,
-                    close: method == "Browser.close",
-                    deferred: false,
-                }
-            }
+        let request = Request { id: &id, session };
+        let close = method == <protocol::browser::CloseParams as protocol::Method>::NAME;
+        match self.dispatch(method, params, request).await {
+            Ok(DispatchResult::Immediate(result)) => Outcome {
+                reply: reply_message(&id, session, method, Ok(result)),
+                close,
+                deferred: false,
+            },
             Ok(DispatchResult::Deferred) => Outcome {
                 reply: Value::Null,
                 close: false,
                 deferred: true,
             },
-            Err(error) => {
-                let mut reply = json!({
-                    "id": id,
-                    "error": {
-                        "code": error.code(),
-                        "message": error.message(method),
-                    },
-                });
-                attach_session(&mut reply, session);
-                Outcome {
-                    reply,
-                    close: false,
-                    deferred: false,
-                }
-            }
+            Err(error) => Outcome {
+                reply: reply_message(&id, session, method, Err(error)),
+                close: false,
+                deferred: false,
+            },
         }
     }
 
     async fn dispatch(
         &mut self,
         method: &str,
-        params: params::RawParams<'_>,
-        request_id: &Value,
-        session: Option<&str>,
+        params: Option<&Value>,
+        request: Request<'_>,
     ) -> Result<DispatchResult, DispatchError> {
-        if method != "Browser.close" && self.browser.is_closed() {
+        if method != <protocol::browser::CloseParams as protocol::Method>::NAME
+            && self.browser.is_closed()
+        {
             return Err(DispatchError::Failed("browser closed".into()));
         }
-        let target = match session {
+        let target = match request.session {
             Some(session) => self
                 .sessions
                 .get(session)
@@ -2221,768 +1995,8 @@ impl Session {
                 None => Target::Browser,
             },
         };
-        let handler = route(method, &target).ok_or(DispatchError::MethodNotFound)?;
-        self.dispatch_handler(handler, params, &target, request_id, session)
-            .await
-    }
-
-    async fn dispatch_handler(
-        &mut self,
-        handler: Handler,
-        params: params::RawParams<'_>,
-        target: &Target,
-        request_id: &Value,
-        session: Option<&str>,
-    ) -> Result<DispatchResult, DispatchError> {
-        let target_uc = target_user_context(target);
-        match handler {
-            Handler::Accept(reason) => accept(reason, params).map(DispatchResult::Immediate),
-            Handler::ClearBrowserCookies => {
-                self.browser
-                    .clear_cookies(&target_uc)
-                    .map_err(|error| DispatchError::Failed(error.to_string()))?;
-                Ok(DispatchResult::Immediate(json!({})))
-            }
-            Handler::ClearBrowserCache => {
-                self.browser
-                    .clear_cache(&target_uc)
-                    .map_err(|error| DispatchError::Failed(error.to_string()))?;
-                Ok(DispatchResult::Immediate(json!({})))
-            }
-            Handler::SetCacheDisabled => {
-                let params: params::SetCacheDisabled = params.parse()?;
-                self.browser
-                    .set_cache_disabled(&target_uc, params.cache_disabled)
-                    .map_err(|error| DispatchError::Failed(error.to_string()))?;
-                Ok(DispatchResult::Immediate(json!({})))
-            }
-            Handler::StorageGetCookies => self
-                .dispatch_storage_cookies(StorageCookieOp::Get, params, &target_uc)
-                .map(DispatchResult::Immediate),
-            Handler::StorageSetCookies => self
-                .dispatch_storage_cookies(StorageCookieOp::Set, params, &target_uc)
-                .map(DispatchResult::Immediate),
-            Handler::StorageClearCookies => self
-                .dispatch_storage_cookies(StorageCookieOp::Clear, params, &target_uc)
-                .map(DispatchResult::Immediate),
-            Handler::Extensions(handler) => {
-                extensions(handler, params, &self.browser, Arc::clone(&self.files))
-                    .await
-                    .map(DispatchResult::Immediate)
-            }
-            Handler::GetTargetInfo => match target {
-                Target::Page(tab) => {
-                    let context_id = cdp_context_id(tab.user_context());
-                    let mut info = target_info(&self.browser, tab.id(), &context_id);
-                    if let Some(object) = info.as_object_mut() {
-                        object.insert("attached".into(), json!(true));
-                    }
-                    Ok(DispatchResult::Immediate(json!({"targetInfo": info})))
-                }
-                Target::Browser => self.target_info_for(params).map(DispatchResult::Immediate),
-            },
-            Handler::Page(handler) => match target {
-                Target::Page(tab) => {
-                    self.dispatch_page(handler, params, tab, request_id, session)
-                        .await
-                }
-                Target::Browser => Err(DispatchError::MethodNotFound),
-            },
-            Handler::Browser(handler) => self
-                .dispatch_browser(handler, params, session)
-                .await
-                .map(DispatchResult::Immediate),
-        }
-    }
-
-    fn dispatch_storage_cookies(
-        &self,
-        op: StorageCookieOp,
-        params: params::RawParams<'_>,
-        fallback: &UserContextId,
-    ) -> Result<Value, DispatchError> {
-        match op {
-            StorageCookieOp::Get => {
-                let params: params::StorageBrowserContext = params.parse()?;
-                let uc =
-                    self.resolve_user_context(params.browser_context_id.as_deref(), fallback)?;
-                let records = self
-                    .browser
-                    .all_cookie_records(&uc)
-                    .map_err(|error| DispatchError::Failed(error.to_string()))?;
-                let cookies: Vec<Value> = records.iter().map(cdp_cookie_json).collect();
-                Ok(json!({ "cookies": cookies }))
-            }
-            StorageCookieOp::Set => {
-                let params: params::SetCookies = params.parse()?;
-                let uc =
-                    self.resolve_user_context(params.browser_context_id.as_deref(), fallback)?;
-                set_cdp_cookies(&self.browser, &uc, &params.cookies, None)?;
-                Ok(json!({}))
-            }
-            StorageCookieOp::Clear => {
-                let params: params::StorageBrowserContext = params.parse()?;
-                let uc =
-                    self.resolve_user_context(params.browser_context_id.as_deref(), fallback)?;
-                self.browser
-                    .clear_cookies(&uc)
-                    .map_err(|error| DispatchError::Failed(error.to_string()))?;
-                Ok(json!({}))
-            }
-        }
-    }
-
-    async fn dispatch_page(
-        &mut self,
-        handler: PageHandler,
-        params: params::RawParams<'_>,
-        tab: &TabHandle,
-        request_id: &Value,
-        session: Option<&str>,
-    ) -> Result<DispatchResult, DispatchError> {
-        match handler {
-            PageHandler::RuntimeEvaluate => {
-                let (source, options) = RuntimeEntry::Evaluate.decode(params)?;
-                self.dispatch_runtime(source, options, tab, request_id, session)
-                    .await
-            }
-            PageHandler::RuntimeCallFunctionOn => {
-                let (source, options) = RuntimeEntry::CallFunctionOn.decode(params)?;
-                self.dispatch_runtime(source, options, tab, request_id, session)
-                    .await
-            }
-            PageHandler::RuntimeRunScript => {
-                let req: params::RunScript = params.parse()?;
-                let Some((owner, expression)) = self.compiled_scripts.get(&req.script_id) else {
-                    return Err(DispatchError::Failed("unknown scriptId".to_owned()));
-                };
-                if *owner != tab.id() {
-                    return Err(DispatchError::Failed("unknown scriptId".to_owned()));
-                }
-                let expression = expression.clone();
-                self.dispatch_runtime(
-                    RuntimeSource::Evaluate { expression },
-                    req.options,
-                    tab,
-                    request_id,
-                    session,
-                )
-                .await
-            }
-            PageHandler::Navigate => self.navigate_tab(params, tab, request_id, session).await,
-            // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-disable — Chromium's PageHandler::Disable stops an active screencast.
-            PageHandler::Disable => Ok(DispatchResult::Immediate(
-                self.page_disable(tab, session).await,
-            )),
-            // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-startScreencast
-            PageHandler::StartScreencast => self.start_screencast(params, tab, session).await,
-            // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-stopScreencast
-            PageHandler::StopScreencast => self.stop_screencast(tab, session).await,
-            // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-screencastFrameAck
-            PageHandler::ScreencastFrameAck => {
-                self.screencast_frame_ack(params, tab, session).await
-            }
-            other => self
-                .dispatch_page_sync(other, params, tab, session)
-                .await
-                .map(DispatchResult::Immediate),
-        }
-    }
-
-    async fn dispatch_page_sync(
-        &mut self,
-        handler: PageHandler,
-        params: params::RawParams<'_>,
-        tab: &TabHandle,
-        session: Option<&str>,
-    ) -> Result<Value, DispatchError> {
-        match handler {
-            PageHandler::RuntimeEvaluate
-            | PageHandler::RuntimeCallFunctionOn
-            | PageHandler::RuntimeRunScript
-            | PageHandler::Navigate
-            | PageHandler::Disable
-            | PageHandler::StartScreencast
-            | PageHandler::StopScreencast
-            | PageHandler::ScreencastFrameAck => Err(DispatchError::MethodNotFound),
-            PageHandler::Enable => self.page_enable(tab, session),
-            PageHandler::InspectorEnable => self.inspector_enable(tab, session).await,
-            // https://chromedevtools.github.io/devtools-protocol/tot/Inspector/#method-disable — Chromium keeps reporting crashes after Inspector.disable.
-            PageHandler::InspectorDisable
-            | PageHandler::RuntimeDisable
-            | PageHandler::CssDisable => Ok(json!({})),
-            PageHandler::NavigateToHistoryEntry => {
-                self.navigate_to_history_entry(params, tab).await
-            }
-            PageHandler::SetDocumentContent => set_document_content(tab, params).await,
-            PageHandler::HandleJavaScriptDialog => self.handle_javascript_dialog(tab, params),
-            PageHandler::StopLoading => {
-                tab.stop_loading()
-                    .await
-                    .map_err(|err| DispatchError::Failed(err.to_string()))?;
-                Ok(json!({}))
-            }
-            PageHandler::CaptureScreenshot => {
-                let omit = self
-                    .omit_background
-                    .get(&tab.id())
-                    .copied()
-                    .unwrap_or(false);
-                capture_screenshot(tab, params, omit).await
-            }
-            PageHandler::SetDefaultBackgroundColorOverride => {
-                self.set_default_background_color_override(params, tab)
-            }
-            PageHandler::NetworkEnable => {
-                self.subscribe_tab(tab, session)?;
-                self.network_enabled.insert(tab.id());
-                if self.network_rx.is_none() {
-                    self.network_rx = Some(self.browser.network_broker().subscribe());
-                }
-                Ok(json!({}))
-            }
-            PageHandler::NetworkDisable => {
-                self.network_enabled.remove(&tab.id());
-                if !self.prompt_tabs.contains(&tab.id()) {
-                    self.unsubscribe_tab(tab.id(), session);
-                }
-                self.maybe_drop_network_rx();
-                Ok(json!({}))
-            }
-            PageHandler::NetworkGetResponseBody => self.get_response_body(tab, params),
-            PageHandler::NetworkSetExtraHttpHeaders => set_extra_http_headers(tab, params).await,
-            PageHandler::NetworkGetCookies => self.network_get_cookies(tab, params).await,
-            PageHandler::NetworkGetAllCookies => self.network_get_all_cookies(tab),
-            PageHandler::NetworkSetCookie => self.network_set_cookie(tab, params).await,
-            PageHandler::NetworkSetCookies => self.network_set_cookies(tab, params).await,
-            PageHandler::NetworkDeleteCookies => {
-                let params: params::DeleteCookies = params.parse()?;
-                delete_cdp_cookies(&self.browser, tab.user_context(), &params)?;
-                Ok(json!({}))
-            }
-            PageHandler::NetworkSetBlockedUrls => self.network_set_blocked_urls(tab, params),
-            PageHandler::FetchEnable => self.fetch_enable(tab, params),
-            PageHandler::FetchDisable => Ok(self.fetch_disable(tab)),
-            PageHandler::FetchContinueRequest => self.fetch_continue_request(params),
-            PageHandler::FetchContinueResponse => self.fetch_continue_response(params),
-            PageHandler::FetchFulfillRequest => self.fetch_fulfill_request(params),
-            PageHandler::FetchFailRequest => self.fetch_fail_request(params),
-            PageHandler::RuntimeCompileScript => self.runtime_compile_script(tab, params).await,
-            PageHandler::CreateIsolatedWorld => self.create_isolated_world(params, tab, session),
-            PageHandler::SetLifecycleEventsEnabled => self.set_lifecycle_events_enabled(params),
-            PageHandler::RuntimeEnable => self.runtime_enable(tab, session).await,
-            PageHandler::RuntimeAddBinding => add_binding(params, tab).await,
-            PageHandler::RuntimeReleaseObject => runtime_release_object(tab, params).await,
-            PageHandler::RuntimeReleaseObjectGroup => {
-                runtime_release_object_group(tab, params).await
-            }
-            PageHandler::CssEnable => self.css_enable(tab, session).await,
-            PageHandler::TracingEnd => Ok(self.tracing_end(session)),
-            PageHandler::Script(method) => {
-                let world = params
-                    .parse::<params::ExecutionContext>()
-                    .ok()
-                    .and_then(|ctx| ctx.execution_context_id)
-                    .and_then(|id| self.isolated_contexts.get(&id))
-                    .filter(|(owner, _, _)| *owner == tab.id())
-                    .map(|(_, _, name)| name.clone());
-                let files = Arc::clone(&self.files);
-                run_script(method, params, tab, world.as_deref(), files).await
-            }
-        }
-    }
-
-    fn page_enable(
-        &mut self,
-        tab: &TabHandle,
-        session: Option<&str>,
-    ) -> Result<Value, DispatchError> {
-        self.subscribe_tab(tab, session)?;
-        self.prompt_tabs.insert(tab.id());
-        if self.prompt_rx.is_none() {
-            self.prompt_rx = Some(self.automation.subscribe_prompts());
-        }
-        self.automation.set_tab_prompt_behavior(
-            tab.id(),
-            Some(PromptBehaviorMap::uniform(PromptBehavior::Ignore)),
-        );
-        Ok(json!({}))
-    }
-
-    async fn page_disable(&mut self, tab: &TabHandle, session: Option<&str>) -> Value {
-        self.stop_owned_screencast(tab, session).await;
-        self.prompt_tabs.remove(&tab.id());
-        if !self.network_enabled.contains(&tab.id()) {
-            self.unsubscribe_tab(tab.id(), session);
-        }
-        self.automation.clear_tab_prompt(tab.id());
-        if self.prompt_tabs.is_empty() {
-            self.prompt_rx = None;
-        }
-        json!({})
-    }
-
-    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-startScreencast
-    async fn start_screencast(
-        &mut self,
-        params: params::RawParams<'_>,
-        tab: &TabHandle,
-        session: Option<&str>,
-    ) -> Result<DispatchResult, DispatchError> {
-        let params: params::StartScreencast = params.parse()?;
-        if params.send_last_frame == Some(true) {
-            return Err(DispatchError::Failed(
-                "Page.startScreencast: final sendLastFrame option is not supported".to_owned(),
-            ));
-        }
-        if params.max_frames_in_flight.is_some_and(|count| count != 1) {
-            return Err(DispatchError::Failed(
-                "Page.startScreencast: maxFramesInFlight other than 1 is not supported".to_owned(),
-            ));
-        }
-        if self.screencast.contains_key(&tab.id()) {
-            return Err(DispatchError::Failed(
-                "Page.startScreencast: a screencast is already running".to_owned(),
-            ));
-        }
-        self.next_screencast = self.next_screencast.saturating_add(1);
-        let session_id = self.next_screencast;
-        let options = screencast_options(&params, session_id)?;
-        let subscribed = !self.has_subscription(tab.id(), session);
-        if subscribed {
-            self.subscribe_tab(tab, session)?;
-        }
-        if let Err(error) = tab.start_screencast(options).await {
-            if subscribed {
-                self.unsubscribe_tab(tab.id(), session);
-            }
-            return Err(DispatchError::Failed(error.to_string()));
-        }
-        self.screencast.insert(
-            tab.id(),
-            ScreencastState {
-                tab: tab.clone(),
-                session: session.map(str::to_owned),
-                session_id,
-                subscribed,
-            },
-        );
-        Ok(DispatchResult::Immediate(json!({})))
-    }
-
-    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-stopScreencast
-    async fn stop_screencast(
-        &mut self,
-        tab: &TabHandle,
-        session: Option<&str>,
-    ) -> Result<DispatchResult, DispatchError> {
-        self.stop_owned_screencast(tab, session).await;
-        Ok(DispatchResult::Immediate(json!({})))
-    }
-
-    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-screencastFrameAck
-    async fn screencast_frame_ack(
-        &mut self,
-        params: params::RawParams<'_>,
-        tab: &TabHandle,
-        session: Option<&str>,
-    ) -> Result<DispatchResult, DispatchError> {
-        let params: params::ScreencastFrameAck = params.parse()?;
-        let Some(state) = self.screencast.get(&tab.id()) else {
-            return Ok(DispatchResult::Immediate(json!({})));
-        };
-        if state.session.as_deref() != session {
-            return Ok(DispatchResult::Immediate(json!({})));
-        }
-        tab.screencast_frame_ack(params.session_id)
-            .await
-            .map_err(|error| DispatchError::Failed(error.to_string()))?;
-        Ok(DispatchResult::Immediate(json!({})))
-    }
-
-    async fn stop_owned_screencast(&mut self, tab: &TabHandle, session: Option<&str>) {
-        let owned = self
-            .screencast
-            .get(&tab.id())
-            .is_some_and(|state| state.session.as_deref() == session);
-        if !owned {
-            return;
-        }
-        let Some(state) = self.screencast.remove(&tab.id()) else {
-            return;
-        };
-        if state.subscribed {
-            self.unsubscribe_tab(tab.id(), session);
-        }
-        if let Err(error) = state.tab.stop_screencast().await {
-            logging::warn!(target: "cdp", "stopping screencast failed: {error}");
-        }
-    }
-
-    // https://chromedevtools.github.io/devtools-protocol/tot/Inspector/#method-enable — a session attached after the crash learns about it here, once.
-    async fn inspector_enable(
-        &mut self,
-        tab: &TabHandle,
-        session: Option<&str>,
-    ) -> Result<Value, DispatchError> {
-        let key = (tab.id(), session.map(str::to_owned));
-        if !self.crashed_sessions.contains(&key)
-            && tab
-                .is_crashed()
-                .await
-                .map_err(|error| DispatchError::Failed(error.to_string()))?
-        {
-            self.crashed_sessions.insert(key);
-            self.push_session_event(session, "Inspector.targetCrashed", &json!({}));
-        }
-        Ok(json!({}))
-    }
-
-    fn network_set_blocked_urls(
-        &self,
-        tab: &TabHandle,
-        params: params::RawParams<'_>,
-    ) -> Result<Value, DispatchError> {
-        let params: params::SetBlockedUrls = params.parse()?;
-        self.automation.set_blocked_urls(tab.id(), params.urls);
-        Ok(json!({}))
-    }
-
-    fn handle_javascript_dialog(
-        &self,
-        tab: &TabHandle,
-        params: params::RawParams<'_>,
-    ) -> Result<Value, DispatchError> {
-        let params: params::HandleJavaScriptDialog = params.parse()?;
-        if !self
-            .browser
-            .prompt_broker()
-            .handle_prompt(tab.id(), params.accept, params.prompt_text)
-        {
-            return Err(DispatchError::Failed("No dialog is showing".to_owned()));
-        }
-        Ok(json!({}))
-    }
-
-    async fn network_get_cookies(
-        &mut self,
-        tab: &TabHandle,
-        params: params::RawParams<'_>,
-    ) -> Result<Value, DispatchError> {
-        let params: params::GetCookies = params.parse()?;
-        let urls: Vec<String> = match params.urls {
-            Some(list) => list,
-            None => vec![tab.document_url(FrameId::MAIN).await.unwrap_or_default()],
-        };
-        let mut seen = HashSet::new();
-        let mut cookies = Vec::new();
-        for raw in urls {
-            let Ok(parsed) = url::Url::parse(&raw) else {
-                continue;
-            };
-            if let Ok(records) = self.browser.cookie_records(tab.user_context(), &parsed) {
-                for rec in records {
-                    let key = (rec.name.clone(), rec.domain.clone(), rec.path.clone());
-                    if seen.insert(key) {
-                        cookies.push(cdp_cookie_json(&rec));
-                    }
-                }
-            }
-        }
-        Ok(json!({ "cookies": cookies }))
-    }
-
-    fn network_get_all_cookies(&self, tab: &TabHandle) -> Result<Value, DispatchError> {
-        let records = self
-            .browser
-            .all_cookie_records(tab.user_context())
-            .map_err(|err| DispatchError::Failed(err.to_string()))?;
-        let cookies: Vec<Value> = records.iter().map(cdp_cookie_json).collect();
-        Ok(json!({ "cookies": cookies }))
-    }
-
-    async fn network_set_cookie(
-        &mut self,
-        tab: &TabHandle,
-        params: params::RawParams<'_>,
-    ) -> Result<Value, DispatchError> {
-        let param: params::CookieParam = params.parse()?;
-        let current_url = tab.document_url(FrameId::MAIN).await.ok();
-        let success = set_cdp_cookies(
-            &self.browser,
-            tab.user_context(),
-            &[param],
-            current_url.as_deref(),
-        )?;
-        Ok(json!({ "success": success }))
-    }
-
-    async fn network_set_cookies(
-        &mut self,
-        tab: &TabHandle,
-        params: params::RawParams<'_>,
-    ) -> Result<Value, DispatchError> {
-        let params: params::SetCookies = params.parse()?;
-        let current_url = tab.document_url(FrameId::MAIN).await.ok();
-        set_cdp_cookies(
-            &self.browser,
-            tab.user_context(),
-            &params.cookies,
-            current_url.as_deref(),
-        )?;
-        Ok(json!({}))
-    }
-
-    // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-enable
-    async fn runtime_enable(
-        &mut self,
-        tab: &TabHandle,
-        session: Option<&str>,
-    ) -> Result<Value, DispatchError> {
-        self.subscribe_tab(tab, session)?;
-        let url = tab.document_url(FrameId::MAIN).await.unwrap_or_default();
-        let mut events = Vec::new();
-        self.frame_urls
-            .insert((tab.id(), FrameId::MAIN), url.clone());
-        self.replace_frame_contexts(&mut events, tab, FrameId::MAIN, &url, session);
-        let frames = tab.frames().await.unwrap_or_default();
-        for frame in frames.into_iter().filter(|frame| frame.id != FrameId::MAIN) {
-            self.frame_urls
-                .insert((tab.id(), frame.id), frame.url.clone());
-            self.replace_frame_contexts(&mut events, tab, frame.id, &frame.url, session);
-        }
-        self.events.extend(events);
-        Ok(json!({}))
-    }
-
-    async fn css_enable(
-        &mut self,
-        tab: &TabHandle,
-        session: Option<&str>,
-    ) -> Result<Value, DispatchError> {
-        for mut header in css_stylesheets(tab).await? {
-            if let Some(object) = header.as_object_mut() {
-                object.insert("frameId".into(), json!(tab.id().to_string()));
-            }
-            self.push_session_event(session, "CSS.styleSheetAdded", &json!({"header": header}));
-        }
-        Ok(json!({}))
-    }
-
-    fn tracing_end(&mut self, session: Option<&str>) -> Value {
-        self.push_session_event(
-            session,
-            "Tracing.dataCollected",
-            &json!({"value": [{
-                "name": "process_name", "ph": "M",
-                "args": {"name": "tinybrowser"},
-            }]}),
-        );
-        self.push_session_event(
-            session,
-            "Tracing.tracingComplete",
-            &json!({"dataLossOccurred": false}),
-        );
-        json!({})
-    }
-
-    fn create_isolated_world(
-        &mut self,
-        params: params::RawParams<'_>,
-        tab: &TabHandle,
-        session: Option<&str>,
-    ) -> Result<Value, DispatchError> {
-        let params: params::CreateIsolatedWorld = params.parse()?;
-        let frame = requested_frame(tab, params.frame_id.as_deref())?;
-        let context_id = self.next_context;
-        self.next_context = self.next_context.saturating_add(1);
-        let name = params.world_name.unwrap_or_default();
-        if !name.is_empty() {
-            let worlds = self.isolated_worlds.entry((tab.id(), frame)).or_default();
-            if !worlds.contains(&name) {
-                worlds.push(name.clone());
-            }
-            self.isolated_contexts
-                .insert(context_id, (tab.id(), frame, name.clone()));
-        }
-        self.push_session_event(
-            session,
-            "Runtime.executionContextCreated",
-            &json!({"context": {
-                "id": context_id,
-                "origin": "://",
-                "name": name,
-                "uniqueId": format!("ctx-{context_id}"),
-                "auxData": {
-                    "isDefault": false,
-                    "type": "isolated",
-                    "frameId": cdp_frame_id(tab.id(), frame),
-                },
-            }}),
-        );
-        Ok(json!({"executionContextId": context_id}))
-    }
-
-    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-navigateToHistoryEntry
-    async fn navigate_to_history_entry(
-        &mut self,
-        params: params::RawParams<'_>,
-        tab: &TabHandle,
-    ) -> Result<Value, DispatchError> {
-        let params: params::NavigateToHistoryEntry = params.parse()?;
-        tab.traverse_to_entry(browser::EntryId::new(params.entry_id))
-            .await
-            .map_err(|error| DispatchError::Failed(error.to_string()))?;
-        Ok(json!({}))
-    }
-
-    async fn dispatch_browser(
-        &mut self,
-        handler: BrowserHandler,
-        params: params::RawParams<'_>,
-        session: Option<&str>,
-    ) -> Result<Value, DispatchError> {
-        match handler {
-            BrowserHandler::GetVersion => Ok(json!({
-                "protocolVersion": "1.3",
-                "product": self.browser.identity().as_identity().product.clone(),
-                "revision": "0",
-                "userAgent": self.browser.identity().user_agent().as_str(),
-                "jsVersion": "QuickJS",
-            })),
-            BrowserHandler::Close => {
-                let result = self.browser.close().await;
-                self.screencast.clear();
-                self.sessions.clear();
-                self.stop_subscriptions();
-                self.tab = None;
-                result.map_err(|error| DispatchError::Failed(error.to_string()))?;
-                Ok(json!({}))
-            }
-            BrowserHandler::SetAutoAttach => self.set_auto_attach(params, session),
-            BrowserHandler::SetDiscoverTargets => self.set_discover_targets(params, session),
-            BrowserHandler::GetTargets => self.target_list(),
-            BrowserHandler::CreateTarget => self.create_target(params, session).await,
-            BrowserHandler::CloseTarget => self.close_target(params, session).await,
-            // https://chromedevtools.github.io/devtools-protocol/tot/Target/#method-createBrowserContext
-            BrowserHandler::CreateBrowserContext => {
-                let uc = self
-                    .browser
-                    .create_user_context()
-                    .await
-                    .map_err(|err| DispatchError::Failed(err.to_string()))?;
-                Ok(json!({ "browserContextId": uc.as_str() }))
-            }
-            // https://chromedevtools.github.io/devtools-protocol/tot/Target/#method-disposeBrowserContext
-            BrowserHandler::DisposeBrowserContext => {
-                self.dispose_browser_context(params, session).await
-            }
-            // https://chromedevtools.github.io/devtools-protocol/tot/Target/#method-getBrowserContexts
-            BrowserHandler::GetBrowserContexts => {
-                let mut ids: Vec<String> = self
-                    .browser
-                    .user_contexts()
-                    .map_err(|err| DispatchError::Failed(err.to_string()))?
-                    .into_iter()
-                    .filter(|uc| !uc.is_default())
-                    .map(|uc| uc.as_str().to_owned())
-                    .collect();
-                ids.sort();
-                Ok(json!({ "browserContextIds": ids }))
-            }
-            BrowserHandler::AttachToTarget => {
-                let params: params::AttachToTarget = params.parse()?;
-                let id = target_id(&params.target_id)?;
-                if params.flatten != Some(true) {
-                    return Err(DispatchError::Failed(
-                        "attachToTarget requires flatten".into(),
-                    ));
-                }
-                let tab = self
-                    .browser
-                    .tab(id)
-                    .map_err(|err| DispatchError::Failed(err.to_string()))?;
-                Ok(json!({ "sessionId": self.mint(Target::Page(tab)) }))
-            }
-            BrowserHandler::AttachToBrowserTarget => {
-                Ok(json!({ "sessionId": self.mint(Target::Browser) }))
-            }
-            BrowserHandler::DetachFromTarget => {
-                let params: params::DetachFromTarget = params.parse()?;
-                if let Some(session) = params.session_id {
-                    if let Some(target) = self.sessions.remove(&session) {
-                        if let Target::Page(tab) = &target {
-                            self.stop_owned_screencast(tab, Some(&session)).await;
-                        }
-                        if let Target::Page(tab) = target {
-                            self.crashed_sessions
-                                .remove(&(tab.id(), Some(session.clone())));
-                        }
-                    }
-                    self.unsubscribe_session(&session);
-                }
-                Ok(json!({}))
-            }
-        }
-    }
-
-    async fn create_target(
-        &mut self,
-        params: params::RawParams<'_>,
-        session: Option<&str>,
-    ) -> Result<Value, DispatchError> {
-        let params: params::CreateTarget = params.parse()?;
-        let uc = self.resolve_user_context(
-            params.browser_context_id.as_deref(),
-            &UserContextId::default_context(),
-        )?;
-        let url = params.url.as_str();
-        let tab = create_page_target(&self.browser, &uc, url).await?;
-        if self.auto_attach {
-            let session_id = self.mint(Target::Page(tab.clone()));
-            self.auto_attached_tabs.insert(tab.id());
-            self.push_attached(session, &session_id, &tab);
-        }
-        Ok(json!({ "targetId": tab.id().to_string() }))
-    }
-
-    async fn dispose_browser_context(
-        &mut self,
-        params: params::RawParams<'_>,
-        session: Option<&str>,
-    ) -> Result<Value, DispatchError> {
-        let params: params::DisposeBrowserContext = params.parse()?;
-        let Some(uc) = user_context_from_cdp(&params.browser_context_id) else {
-            return Err(DispatchError::Failed(format!(
-                "unknown browser context: {}",
-                params.browser_context_id
-            )));
-        };
-        if uc.is_default() {
-            return Err(DispatchError::Failed(
-                "cannot dispose default browser context".to_owned(),
-            ));
-        }
-        let tabs = self.browser.tabs(&uc).unwrap_or_default();
-        for id in tabs {
-            let _ = self.close_tab_id(id, session).await;
-        }
-        self.browser
-            .remove_user_context(&uc)
-            .await
-            .map_err(|err| DispatchError::Failed(err.to_string()))?;
-        Ok(json!({}))
-    }
-
-    async fn close_target(
-        &mut self,
-        params: params::RawParams<'_>,
-        session: Option<&str>,
-    ) -> Result<Value, DispatchError> {
-        let params: params::CloseTarget = params.parse()?;
-        let id = target_id(&params.target_id)?;
-        self.close_tab_id(id, session).await?;
-        Ok(json!({ "success": true }))
+        let command = protocol::Command::parse(method, params)?;
+        self.execute(command, &target, request).await
     }
 
     async fn close_tab_id(
@@ -3001,13 +2015,12 @@ impl Session {
                 .map(|(session, _)| session.clone())
                 .collect();
             for session_id in detached {
-                self.push_session_event(
+                self.push_event(
                     session,
-                    "Target.detachedFromTarget",
-                    &json!({
-                        "sessionId": session_id,
-                        "targetId": id.to_string(),
-                    }),
+                    &protocol::target::DetachedFromTargetEvent {
+                        session_id: protocol::target::SessionId(session_id),
+                        target_id: Some(protocol::target::TargetId(id.to_string())),
+                    },
                 );
             }
         }
@@ -3054,125 +2067,6 @@ impl Session {
         }
     }
 
-    fn target_list(&mut self) -> Result<Value, DispatchError> {
-        let mut target_infos = Vec::new();
-        for id in self
-            .browser
-            .all_tabs()
-            .map_err(|error| DispatchError::Failed(error.to_string()))?
-        {
-            let context_id = self.context_of(id);
-            target_infos.push(target_info(&self.browser, id, &context_id));
-        }
-        for worker in self.browser.extension_service_workers() {
-            target_infos.push(json!({
-                "targetId": format!("service-worker-{}", worker.worker),
-                "type": "service_worker",
-                "title": worker.scope,
-                "url": worker.script_url,
-                "attached": false,
-                "canAccessOpener": false,
-            }));
-        }
-        Ok(json!({ "targetInfos": target_infos }))
-    }
-
-    async fn navigate_tab(
-        &mut self,
-        params: params::RawParams<'_>,
-        tab: &TabHandle,
-        request_id: &Value,
-        session: Option<&str>,
-    ) -> Result<DispatchResult, DispatchError> {
-        let params: params::Navigate = params.parse()?;
-        let url = if params.url.is_empty() {
-            "about:blank"
-        } else {
-            params.url.as_str()
-        };
-        let frame_id = tab.id().to_string();
-        let events = tab
-            .subscribe()
-            .map_err(|error| DispatchError::Failed(error.to_string()))?;
-        let outcome = open_url_with_referrer(tab, url, params.referrer.as_deref()).await?;
-        if outcome == GotoOutcome::Fragment {
-            return Ok(DispatchResult::Immediate(json!({ "frameId": frame_id })));
-        }
-        let loader_id = self.next_loader_id();
-        // https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-frameNavigated
-        self.loader_ids.insert(tab.id(), loader_id.clone());
-        let req_id = request_id.clone();
-        let session = session.map(str::to_owned);
-        self.defer(async move {
-            let result = match wait_for_navigation(events, Duration::from_secs(30)).await {
-                Ok(()) => json!({"frameId": frame_id, "loaderId": loader_id}),
-                Err(error_text) => json!({
-                    "frameId": frame_id,
-                    "loaderId": loader_id,
-                    "errorText": error_text,
-                }),
-            };
-            let mut reply = json!({"id": req_id, "result": result});
-            attach_session(&mut reply, session.as_deref());
-            reply
-        });
-        Ok(DispatchResult::Deferred)
-    }
-
-    fn set_default_background_color_override(
-        &mut self,
-        params: params::RawParams<'_>,
-        tab: &TabHandle,
-    ) -> Result<Value, DispatchError> {
-        let params: params::DefaultBackgroundColorOverride = params.parse()?;
-        let omit = params
-            .color
-            .and_then(|color| color.a)
-            .is_some_and(|alpha| alpha == 0.0);
-        if omit {
-            self.omit_background.insert(tab.id(), true);
-        } else {
-            self.omit_background.remove(&tab.id());
-        }
-        Ok(json!({}))
-    }
-
-    fn get_response_body(
-        &self,
-        tab: &TabHandle,
-        params: params::RawParams<'_>,
-    ) -> Result<Value, DispatchError> {
-        let params: params::GetResponseBody = params.parse()?;
-        if let Some(raw_num) = params.request_id.strip_prefix("net-") {
-            if let Ok(num) = raw_num.parse::<u64>()
-                && let Some((owner, bytes)) = self
-                    .browser
-                    .network_broker()
-                    .response_body_with_tab(NetworkRequestId::new(num))
-                && owner == Some(tab.id())
-            {
-                return Ok(json!({
-                    "body": BASE64_STANDARD.encode(&bytes),
-                    "base64Encoded": true,
-                }));
-            }
-            return Err(DispatchError::Failed(
-                "No resource with given identifier found".into(),
-            ));
-        }
-        if let Some((owner, bytes)) = self.response_bodies.get(&params.request_id)
-            && *owner == tab.id()
-        {
-            return Ok(json!({
-                "body": BASE64_STANDARD.encode(bytes),
-                "base64Encoded": true,
-            }));
-        }
-        Err(DispatchError::Failed(
-            "No resource with given identifier found".into(),
-        ))
-    }
-
     fn maybe_drop_network_rx(&mut self) {
         if self.network_enabled.is_empty()
             && self.fetch_intercepts.is_empty()
@@ -3188,250 +2082,15 @@ impl Session {
         }
     }
 
-    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-setLifecycleEventsEnabled — networkAlmostIdle and networkIdle need the network stream even when the Network domain is off
-    fn set_lifecycle_events_enabled(
-        &mut self,
-        params: params::RawParams<'_>,
-    ) -> Result<Value, DispatchError> {
-        let params: params::SetLifecycleEventsEnabled = params.parse()?;
-        self.lifecycle_events = params.enabled;
-        if params.enabled {
-            self.ensure_network_rx();
-        } else {
-            self.idle_states.clear();
-            self.maybe_drop_network_rx();
-        }
-        Ok(json!({}))
-    }
-
     fn clear_fetch_intercepts(&mut self, tab_id: TabId) {
         if let Some(ids) = self.fetch_intercepts.remove(&tab_id) {
             for id in ids {
-                let _ = self.automation.remove_intercept(id);
+                if !self.automation.remove_intercept(id) {
+                    logging::warn!(target: "cdp", "Fetch intercept {id:?} was already removed");
+                }
             }
         }
         self.maybe_drop_network_rx();
-    }
-
-    fn fetch_disable(&mut self, tab: &TabHandle) -> Value {
-        self.clear_fetch_intercepts(tab.id());
-        json!({})
-    }
-
-    // https://chromedevtools.github.io/devtools-protocol/tot/Fetch/#method-enable
-    fn fetch_enable(
-        &mut self,
-        tab: &TabHandle,
-        params: params::RawParams<'_>,
-    ) -> Result<Value, DispatchError> {
-        let params: params::FetchEnable = params.parse()?;
-        self.clear_fetch_intercepts(tab.id());
-        if self.network_rx.is_none() {
-            self.network_rx = Some(self.automation.subscribe_network());
-        }
-        let patterns = params.patterns.unwrap_or_default();
-        let mut ids = Vec::new();
-        if patterns.is_empty() {
-            let id = self.automation.add_intercept(
-                vec![InterceptPhase::BeforeRequestSent],
-                InterceptScope::Tabs(vec![tab.id()]),
-                vec![UrlPattern::Wildcard("*".to_owned())],
-            );
-            ids.push(id);
-        } else {
-            for pat in patterns {
-                let phase = match pat.request_stage.as_deref() {
-                    None | Some("Request") => InterceptPhase::BeforeRequestSent,
-                    Some("Response") => InterceptPhase::ResponseStarted,
-                    Some(_) => {
-                        return Err(DispatchError::InvalidParams("requestStage".to_owned()));
-                    }
-                };
-                let url_pat =
-                    UrlPattern::Wildcard(pat.url_pattern.unwrap_or_else(|| "*".to_owned()));
-                let id = self.automation.add_intercept(
-                    vec![phase],
-                    InterceptScope::Tabs(vec![tab.id()]),
-                    vec![url_pat],
-                );
-                ids.push(id);
-            }
-        }
-        self.fetch_intercepts.insert(tab.id(), ids);
-        Ok(json!({}))
-    }
-
-    fn parse_fetch_request_id(raw: &str) -> Result<NetworkRequestId, DispatchError> {
-        let stripped = raw.strip_prefix("net-").unwrap_or(raw);
-        let num = stripped
-            .parse::<u64>()
-            .map_err(|_| DispatchError::InvalidParams("requestId".to_owned()))?;
-        Ok(NetworkRequestId::new(num))
-    }
-
-    // https://chromedevtools.github.io/devtools-protocol/tot/Fetch/#method-continueRequest
-    fn fetch_continue_request(
-        &self,
-        params: params::RawParams<'_>,
-    ) -> Result<Value, DispatchError> {
-        let params: params::FetchContinueRequest = params.parse()?;
-        let req_id = Self::parse_fetch_request_id(&params.request_id)?;
-        let headers = params
-            .headers
-            .map(|list| list.into_iter().map(|h| (h.name, h.value)).collect());
-        let body = params
-            .post_data
-            .map(|b64| {
-                BASE64_STANDARD
-                    .decode(b64)
-                    .map_err(|_| DispatchError::InvalidParams("postData".to_owned()))
-            })
-            .transpose()?;
-        self.automation
-            .resolve_intercept(
-                req_id,
-                InterceptDecision::ContinueRequest {
-                    url: params.url,
-                    method: params.method,
-                    headers,
-                    body,
-                    cookie_header: None,
-                },
-            )
-            .map_err(|_| DispatchError::Failed("Invalid InterceptionId.".to_owned()))?;
-        Ok(json!({}))
-    }
-
-    // https://chromedevtools.github.io/devtools-protocol/tot/Fetch/#method-continueResponse
-    fn fetch_continue_response(
-        &self,
-        params: params::RawParams<'_>,
-    ) -> Result<Value, DispatchError> {
-        let params: params::FetchContinueResponse = params.parse()?;
-        let req_id = Self::parse_fetch_request_id(&params.request_id)?;
-        let headers = params
-            .response_headers
-            .map(|list| list.into_iter().map(|h| (h.name, h.value)).collect());
-        self.automation
-            .resolve_intercept(
-                req_id,
-                InterceptDecision::ContinueResponse {
-                    status: params.response_code,
-                    reason_phrase: params.response_phrase,
-                    headers,
-                    cookies: None,
-                    credentials: None,
-                },
-            )
-            .map_err(|_| DispatchError::Failed("Invalid InterceptionId.".to_owned()))?;
-        Ok(json!({}))
-    }
-
-    // https://chromedevtools.github.io/devtools-protocol/tot/Fetch/#method-fulfillRequest
-    fn fetch_fulfill_request(&self, params: params::RawParams<'_>) -> Result<Value, DispatchError> {
-        let params: params::FetchFulfillRequest = params.parse()?;
-        let req_id = Self::parse_fetch_request_id(&params.request_id)?;
-        let headers = params
-            .response_headers
-            .unwrap_or_default()
-            .into_iter()
-            .map(|h| (h.name, h.value))
-            .collect();
-        let body = match params.body {
-            Some(b64) => BASE64_STANDARD
-                .decode(b64)
-                .map_err(|_| DispatchError::InvalidParams("body".to_owned()))?,
-            None => Vec::new(),
-        };
-        let reason_phrase = params.response_phrase.unwrap_or_else(|| "OK".to_owned());
-        self.automation
-            .resolve_intercept(
-                req_id,
-                InterceptDecision::ProvideResponse {
-                    status: params.response_code,
-                    reason_phrase,
-                    headers,
-                    body,
-                },
-            )
-            .map_err(|_| DispatchError::Failed("Invalid InterceptionId.".to_owned()))?;
-        Ok(json!({}))
-    }
-
-    // https://chromedevtools.github.io/devtools-protocol/tot/Fetch/#method-failRequest
-    fn fetch_fail_request(&self, params: params::RawParams<'_>) -> Result<Value, DispatchError> {
-        let params: params::FetchFailRequest = params.parse()?;
-        let req_id = Self::parse_fetch_request_id(&params.request_id)?;
-        self.automation
-            .resolve_intercept(req_id, InterceptDecision::FailRequest)
-            .map_err(|_| DispatchError::Failed("Invalid InterceptionId.".to_owned()))?;
-        Ok(json!({}))
-    }
-
-    // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-compileScript
-    async fn runtime_compile_script(
-        &mut self,
-        tab: &TabHandle,
-        params: params::RawParams<'_>,
-    ) -> Result<Value, DispatchError> {
-        const MAX_COMPILED_SCRIPTS: usize = 256;
-        let params: params::CompileScript = params.parse()?;
-        let _ = params.execution_context_id;
-        let source_url = params.source_url.unwrap_or_default();
-        let check = format!(
-            "(() => {{ try {{ new Function({}); return ''; }} catch (e) {{ return String(e && e.message ? e.message : e); }} }})()",
-            json_string(&format!("{}\n", params.expression))
-        );
-        match tab
-            .execute_script(ExecuteScriptOptions {
-                frame: FrameId::MAIN,
-                source: browser::ScriptSource::Browser(&check),
-                timeout: None,
-            })
-            .await
-        {
-            Ok(RemoteValue::String(err)) if !err.is_empty() => {
-                let exception_id = dispatch::next_exception_id();
-                Ok(json!({
-                    "exceptionDetails": {
-                        "exceptionId": exception_id,
-                        "text": err,
-                        "lineNumber": 0,
-                        "columnNumber": 0,
-                        "url": source_url,
-                    }
-                }))
-            }
-            Ok(_) => {
-                if params.persist_script.unwrap_or(false) {
-                    while self.compiled_script_order.len() >= MAX_COMPILED_SCRIPTS {
-                        if let Some(oldest) = self.compiled_script_order.pop_front() {
-                            self.compiled_scripts.remove(&oldest);
-                        }
-                    }
-                    self.next_script = self.next_script.saturating_add(1);
-                    let id = format!("script-{}", self.next_script);
-                    self.compiled_scripts
-                        .insert(id.clone(), (tab.id(), params.expression));
-                    self.compiled_script_order.push_back(id.clone());
-                    Ok(json!({ "scriptId": id }))
-                } else {
-                    Ok(json!({}))
-                }
-            }
-            Err(err) => {
-                let exception_id = dispatch::next_exception_id();
-                Ok(json!({
-                    "exceptionDetails": {
-                        "exceptionId": exception_id,
-                        "text": err.to_string(),
-                        "lineNumber": 0,
-                        "columnNumber": 0,
-                        "url": source_url,
-                    }
-                }))
-            }
-        }
     }
 
     fn resync_lifecycle_tabs(&mut self) {
@@ -3480,21 +2139,21 @@ impl Session {
             for session_id in detached {
                 push_event(
                     &mut messages,
-                    "Target.detachedFromTarget",
-                    &json!({
-                        "sessionId": session_id,
-                        "targetId": tab.to_string(),
-                    }),
                     self.auto_attach_reply_to.as_deref(),
+                    &protocol::target::DetachedFromTargetEvent {
+                        session_id: protocol::target::SessionId(session_id),
+                        target_id: Some(protocol::target::TargetId(tab.to_string())),
+                    },
                 );
             }
         }
         if self.discover_targets {
             push_event(
                 &mut messages,
-                "Target.targetDestroyed",
-                &json!({ "targetId": tab.to_string() }),
                 self.discover_targets_reply_to.as_deref(),
+                &protocol::target::TargetDestroyedEvent {
+                    target_id: protocol::target::TargetId(tab.to_string()),
+                },
             );
         }
         self.cleanup_tab_state(tab);
@@ -3529,19 +2188,17 @@ impl Session {
                     && !is_navigation
                     && self.network_enabled.contains(&tab_id)
                 {
-                    let failed = json!({
-                        "requestId": format!("net-{request_id}"),
-                        "timestamp": timestamp,
-                        "type": resource_type,
-                        "errorText": error_text,
-                    });
+                    let failed = protocol::network::LoadingFailedEvent {
+                        request_id: network_request_id(request_id),
+                        timestamp: protocol::network::MonotonicTime(timestamp),
+                        r#type: resource_type_of(&resource_type),
+                        error_text,
+                        canceled: None,
+                        blocked_reason: None,
+                        cors_error_status: None,
+                    };
                     for sess in self.sessions_for_tab(tab_id) {
-                        push_event(
-                            &mut messages,
-                            "Network.loadingFailed",
-                            &failed,
-                            sess.as_deref(),
-                        );
+                        push_event(&mut messages, sess.as_deref(), &failed);
                     }
                 }
             }
@@ -3571,12 +2228,9 @@ impl Session {
         else {
             return;
         };
-        let net_id = format!("net-{request_id}");
-        let frame_id = cdp_frame_id(tab_id, frame);
-        let header_map: serde_json::Map<String, Value> = headers
-            .into_iter()
-            .map(|(k, v)| (k, Value::String(v)))
-            .collect();
+        let frame_id = protocol::page::FrameId(cdp_frame_id(tab_id, frame));
+        let resource_type = resource_type_of(&resource_type);
+        let request = network_request(url.clone(), method, headers);
         let owned_fetch = is_blocked
             && self
                 .fetch_intercepts
@@ -3584,48 +2238,40 @@ impl Session {
                 .is_some_and(|mine| intercepts.iter().any(|id| mine.contains(id)));
         let sessions = self.sessions_for_tab(tab_id);
         if owned_fetch {
-            let params = json!({
-                "requestId": net_id,
-                "request": {
-                    "url": url,
-                    "method": method,
-                    "headers": Value::Object(header_map.clone()),
-                    "initialPriority": request_initial_priority(),
-                    "referrerPolicy": net::ReferrerPolicy::default().as_keyword(),
-                },
-                "frameId": frame_id,
-                "resourceType": resource_type,
-            });
+            let event = protocol::fetch::RequestPausedEvent {
+                request_id: fetch_request_id(request_id),
+                request: request.clone(),
+                frame_id: frame_id.clone(),
+                resource_type,
+                response_error_reason: None,
+                response_status_code: None,
+                response_status_text: None,
+                response_headers: None,
+                network_id: None,
+                redirected_request_id: None,
+            };
             for sess in &sessions {
-                push_event(messages, "Fetch.requestPaused", &params, sess.as_deref());
+                push_event(messages, sess.as_deref(), &event);
             }
         }
         if !is_navigation && self.network_enabled.contains(&tab_id) {
-            let params = json!({
-                "requestId": net_id,
-                "loaderId": self.current_loader(tab_id),
-                "documentURL": url,
-                "request": {
-                    "url": url,
-                    "method": method,
-                    "headers": Value::Object(header_map),
-                    "initialPriority": request_initial_priority(),
-                    "referrerPolicy": net::ReferrerPolicy::default().as_keyword(),
-                },
-                "timestamp": timestamp,
-                "wallTime": wall_time(),
-                "type": resource_type,
-                "frameId": frame_id,
-                "initiator": {"type": "other"},
-                "redirectHasExtraInfo": false,
-            });
+            let event = protocol::network::RequestWillBeSentEvent {
+                request_id: network_request_id(request_id),
+                loader_id: protocol::network::LoaderId(self.current_loader(tab_id)),
+                document_url: url,
+                request,
+                timestamp: protocol::network::MonotonicTime(timestamp),
+                wall_time: wall_time(),
+                initiator: other_initiator(),
+                redirect_has_extra_info: false,
+                redirect_response: None,
+                r#type: Some(resource_type),
+                frame_id: Some(frame_id),
+                has_user_gesture: None,
+                render_blocking_behavior: None,
+            };
             for sess in &sessions {
-                push_event(
-                    messages,
-                    "Network.requestWillBeSent",
-                    &params,
-                    sess.as_deref(),
-                );
+                push_event(messages, sess.as_deref(), &event);
             }
         }
     }
@@ -3657,31 +2303,25 @@ impl Session {
         if !owned_fetch {
             return;
         }
-        let req_header_map: serde_json::Map<String, Value> = request_headers
-            .into_iter()
-            .map(|(k, v)| (k, Value::String(v)))
-            .collect();
-        let resp_headers: Vec<Value> = headers
-            .into_iter()
-            .map(|(name, value)| json!({"name": name, "value": value}))
-            .collect();
-        let params = json!({
-            "requestId": format!("net-{request_id}"),
-            "request": {
-                "url": url,
-                "method": method,
-                "headers": Value::Object(req_header_map),
-                "initialPriority": request_initial_priority(),
-                "referrerPolicy": net::ReferrerPolicy::default().as_keyword(),
-            },
-            "frameId": cdp_frame_id(tab_id, frame),
-            "resourceType": resource_type,
-            "responseStatusCode": status,
-            "responseStatusText": status_text,
-            "responseHeaders": resp_headers,
-        });
+        let event = protocol::fetch::RequestPausedEvent {
+            request_id: fetch_request_id(request_id),
+            request: network_request(url, method, request_headers),
+            frame_id: protocol::page::FrameId(cdp_frame_id(tab_id, frame)),
+            resource_type: resource_type_of(&resource_type),
+            response_error_reason: None,
+            response_status_code: Some(i64::from(status)),
+            response_status_text: Some(status_text),
+            response_headers: Some(
+                headers
+                    .into_iter()
+                    .map(|(name, value)| protocol::fetch::HeaderEntry { name, value })
+                    .collect(),
+            ),
+            network_id: None,
+            redirected_request_id: None,
+        };
         for sess in self.sessions_for_tab(tab_id) {
-            push_event(messages, "Fetch.requestPaused", &params, sess.as_deref());
+            push_event(messages, sess.as_deref(), &event);
         }
     }
 
@@ -3712,297 +2352,52 @@ impl Session {
         if is_navigation || !self.network_enabled.contains(&tab_id) {
             return;
         }
-        let net_id = format!("net-{request_id}");
         let charset = response_charset(&headers);
         let security_state = response_security_state(&url);
-        let header_map: serde_json::Map<String, Value> = headers
-            .into_iter()
-            .map(|(k, v)| (k, Value::String(v)))
-            .collect();
-        let received = json!({
-            "requestId": net_id,
-            "loaderId": self.current_loader(tab_id),
-            "frameId": cdp_frame_id(tab_id, frame),
-            "timestamp": timestamp,
-            "type": resource_type,
-            "hasExtraInfo": false,
-            "response": {
-                "url": url,
-                "status": status,
-                "statusText": status_text,
-                "headers": Value::Object(header_map),
-                "mimeType": mime_type,
-                "charset": charset,
-                "connectionReused": false,
-                "connectionId": 0,
-                "fromDiskCache": from_cache,
-                "fromPrefetchCache": false,
-                "encodedDataLength": encoded_data_length,
-                "securityState": security_state,
-            },
-        });
-        let finished = json!({
-            "requestId": net_id,
-            "timestamp": timestamp,
-            "encodedDataLength": encoded_data_length,
-        });
-        for sess in self.sessions_for_tab(tab_id) {
-            push_event(
-                messages,
-                "Network.responseReceived",
-                &received,
-                sess.as_deref(),
-            );
-            push_event(
-                messages,
-                "Network.loadingFinished",
-                &finished,
-                sess.as_deref(),
-            );
-        }
-    }
-
-    fn push_session_event(&mut self, session: Option<&str>, method: &str, params: &Value) {
-        push_cdp_event(&mut self.events, method, params, session);
-    }
-
-    fn resolve_runtime_target(
-        &self,
-        tab: &TabHandle,
-        options: &params::RuntimeOptions,
-    ) -> Result<(FrameId, Option<String>), DispatchError> {
-        let mut frame = requested_frame(tab, options.frame_id.as_deref())?;
-        let Some(id) = options.context_id.or(options.execution_context_id) else {
-            return Ok((frame, None));
-        };
-        if let Some((_, context_frame, name)) = self
-            .isolated_contexts
-            .get(&id)
-            .filter(|(owner, _, _)| *owner == tab.id())
-        {
-            return Ok((*context_frame, Some(name.clone())));
-        }
-        if let Some(((_, context_frame), _)) = self
-            .frame_contexts
-            .iter()
-            .find(|((owner, _), context)| *owner == tab.id() && **context == id)
-        {
-            frame = *context_frame;
-        }
-        Ok((frame, None))
-    }
-
-    async fn dispatch_runtime(
-        &mut self,
-        source: RuntimeSource,
-        options: params::RuntimeOptions,
-        tab: &TabHandle,
-        request_id: &Value,
-        session: Option<&str>,
-    ) -> Result<DispatchResult, DispatchError> {
-        let (frame, context_world) = self.resolve_runtime_target(tab, &options)?;
-        let return_by_value = options.return_by_value.unwrap_or(false);
-        let await_promise = options.await_promise.unwrap_or(false);
-        let object_group = options.object_group.as_deref().unwrap_or("");
-        let allow_unsafe_eval = options.allow_unsafe_eval_blocked_by_csp.unwrap_or(true);
-        let await_timeout = match options.timeout.filter(|millis| *millis > 0.0) {
-            Some(millis) => Duration::try_from_secs_f64(millis / 1000.0)
-                .map_err(|_| DispatchError::InvalidParams("timeout".to_owned()))?,
-            None => AWAIT_PROMISE_TIMEOUT,
-        };
-        let isolated_world = context_world.or_else(|| runtime_source_world(&source));
-        let script = runtime_source_expression(source);
-        let target = RuntimeTarget {
-            tab,
-            frame,
-            isolated_world: isolated_world.as_deref(),
-            allow_unsafe_eval,
-        };
-        if return_by_value || await_promise {
-            static NEXT_EVALUATION: std::sync::atomic::AtomicU64 =
-                std::sync::atomic::AtomicU64::new(1);
-            let evaluation = NEXT_EVALUATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let eval_id = json_string(&evaluation.to_string());
-            let make = if return_by_value {
-                "host.remoteObject(v, { __proto__: null, returnByValue: true })".to_owned()
-            } else {
-                format!(
-                    "{{ __proto__: null, value: host.remoteObject(v, {{ __proto__: null, objectGroup: {} }}) }}",
-                    json_string(object_group)
+        let encoded_data_length = byte_count(encoded_data_length);
+        let received = protocol::network::ResponseReceivedEvent {
+            request_id: network_request_id(request_id),
+            loader_id: protocol::network::LoaderId(self.current_loader(tab_id)),
+            timestamp: protocol::network::MonotonicTime(timestamp),
+            r#type: resource_type_of(&resource_type),
+            response: protocol::network::Response {
+                from_disk_cache: Some(from_cache),
+                from_prefetch_cache: Some(false),
+                ..network_response(
+                    url,
+                    i64::from(status),
+                    status_text,
+                    headers,
+                    mime_type,
+                    charset,
+                    encoded_data_length,
+                    security_state,
                 )
-            };
-            match Self::schedule_runtime_slot(&target, &script, &make, &eval_id).await {
-                Ok(RuntimeSchedule::Evaluation) => {}
-                Ok(RuntimeSchedule::MissingHandle) => {
-                    return Err(DispatchError::Failed(MISSING_HANDLE.to_owned()));
-                }
-                Err(reply) => return Ok(DispatchResult::Immediate(reply)),
-            }
-            match Self::try_read_runtime_slot(tab, frame, &eval_id).await {
-                Ok(Some(parsed)) => {
-                    return Ok(DispatchResult::Immediate(format_runtime_result(
-                        &parsed,
-                        return_by_value,
-                    )));
-                }
-                Err(reply) => return Ok(DispatchResult::Immediate(reply)),
-                Ok(None) => {}
-            }
-            let tab_id = tab.id();
-            let tab = tab.clone();
-            let req_id = request_id.clone();
-            let session = session.map(str::to_owned);
-            self.defer_evaluation(tab_id, frame, async move {
-                let result =
-                    match Self::wait_and_read_runtime_slot(&tab, frame, await_timeout, &eval_id)
-                        .await
-                    {
-                        Ok(parsed) => format_runtime_result(&parsed, return_by_value),
-                        Err(reply) => reply,
-                    };
-                let mut reply = json!({"id": req_id, "result": result});
-                attach_session(&mut reply, session.as_deref());
-                reply
-            });
-            return Ok(DispatchResult::Deferred);
-        }
-        Self::runtime_handle(&target, &script, object_group)
-            .await
-            .map(DispatchResult::Immediate)
-    }
-
-    async fn runtime_handle(
-        target: &RuntimeTarget<'_>,
-        script: &RuntimeScript,
-        object_group: &str,
-    ) -> Result<Value, DispatchError> {
-        let handle_script = RUNTIME_HANDLE
-            .replace("__MISSING__", &script.missing)
-            .replace("__GROUP__", &json_string(object_group))
-            .replace("__SOURCE__", &script.source);
-        let value = match target.execute(&handle_script).await {
-            Ok(value) => value,
-            Err(reply) => return Ok(reply),
-        };
-        let RemoteValue::String(text) = value else {
-            return Ok(exception_text_reply("unexpected script result"));
-        };
-        if text == "missing-handle" {
-            return Err(DispatchError::Failed(MISSING_HANDLE.to_owned()));
-        }
-        match serde_json::from_str::<Value>(&text) {
-            Ok(parsed) => Ok(json!({"result": parsed})),
-            Err(_) => Ok(exception_text_reply("unexpected script result")),
-        }
-    }
-
-    async fn schedule_runtime_slot(
-        target: &RuntimeTarget<'_>,
-        script: &RuntimeScript,
-        make: &str,
-        id: &str,
-    ) -> Result<RuntimeSchedule, Value> {
-        let schedule = RUNTIME_SCHEDULE
-            .replace("__MISSING__", &script.missing)
-            .replace("__ID__", id)
-            .replace("__MAKE__", make)
-            .replace("__SOURCE__", &script.source);
-        match target.execute(&schedule).await? {
-            RemoteValue::String(text) if text == "missing-handle" => {
-                Ok(RuntimeSchedule::MissingHandle)
-            }
-            _ => Ok(RuntimeSchedule::Evaluation),
-        }
-    }
-
-    async fn try_read_runtime_slot(
-        tab: &TabHandle,
-        frame: FrameId,
-        id: &str,
-    ) -> Result<Option<Value>, Value> {
-        let read = RUNTIME_READ.replace("__ID__", id);
-        let value = tab
-            .execute_script(ExecuteScriptOptions {
-                frame,
-                source: browser::ScriptSource::BrowserStrict(&read),
-                timeout: None,
-            })
-            .await
-            .map_err(|error| exception_reply(&error))?;
-        if let RemoteValue::String(text) = value
-            && let Ok(parsed) = serde_json::from_str::<Value>(&text)
-        {
-            if parsed.get("destroyed").and_then(Value::as_bool) == Some(true) {
-                return Err(exception_text_reply("execution context was destroyed"));
-            }
-            if parsed.get("pending").and_then(Value::as_bool) == Some(true) {
-                return Ok(None);
-            }
-            if let Some(error) = parsed.get("error").and_then(Value::as_str) {
-                return Err(exception_text_reply(error));
-            }
-            return Ok(Some(parsed));
-        }
-        Err(exception_text_reply("unexpected script result"))
-    }
-
-    async fn wait_and_read_runtime_slot(
-        tab: &TabHandle,
-        frame: FrameId,
-        timeout: Duration,
-        id: &str,
-    ) -> Result<Value, Value> {
-        let ready = format!("!host.__tbEvaluationPending({id})");
-        // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-callFunctionOn
-        let mut events = tab.subscribe().ok();
-        let run = tab.run_until_js_true(RunUntilJsTrueOptions {
-            frame,
-            source: browser::ScriptSource::BrowserStrict(&ready),
-            timeout: Some(timeout),
-        });
-        tokio::pin!(run);
-        let settled = loop {
-            tokio::select! {
-                biased;
-                result = &mut run => break result,
-                event = next_tab_event(&mut events) => match event {
-                    Some(TabEvent::Navigated) if frame == FrameId::MAIN => {
-                        // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-callFunctionOn — a result that settled before the navigation is still the reply the client is owed; only an unfinished evaluation is destroyed.
-                        return match Self::try_read_runtime_slot(tab, frame, id).await {
-                            Ok(Some(parsed)) => Ok(parsed),
-                            _ => Err(exception_text_reply("execution context was destroyed")),
-                        };
-                    }
-                    Some(_) => {}
-                    None => events = None,
-                },
-            }
-        };
-        match settled {
-            Ok(true) => {}
-            // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-callFunctionOn — a navigation settles the wait early, and a result that settled before it is still the reply the client is owed; only the wait that ran out of time is a timeout.
-            Ok(false) => match Self::try_read_runtime_slot(tab, frame, id).await {
-                Ok(Some(parsed)) => return Ok(parsed),
-                Err(reply) => return Err(reply),
-                Ok(None) => {
-                    let _ = tab
-                        .execute_script(ExecuteScriptOptions {
-                            frame,
-                            source: browser::ScriptSource::BrowserStrict(&format!(
-                                "(() => {{ host.__tbCancelEvaluation({id}); }})()"
-                            )),
-                            timeout: None,
-                        })
-                        .await;
-                    return Err(exception_text_reply("awaitPromise timed out"));
-                }
             },
-            Err(error) => return Err(exception_reply(&error)),
+            has_extra_info: false,
+            frame_id: Some(protocol::page::FrameId(cdp_frame_id(tab_id, frame))),
+        };
+        let finished = protocol::network::LoadingFinishedEvent {
+            request_id: network_request_id(request_id),
+            timestamp: protocol::network::MonotonicTime(timestamp),
+            encoded_data_length,
+            encoded_body_length: None,
+        };
+        for sess in self.sessions_for_tab(tab_id) {
+            push_event(messages, sess.as_deref(), &received);
+            push_event(messages, sess.as_deref(), &finished);
         }
-        match Self::try_read_runtime_slot(tab, frame, id).await? {
-            Some(parsed) => Ok(parsed),
-            None => Err(exception_text_reply("unexpected script result")),
-        }
+    }
+
+    fn push_event<E: protocol::Event>(&mut self, session: Option<&str>, event: &E) {
+        push_event(&mut self.events, session, event);
+    }
+
+    // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#type-ExecutionContextId
+    fn next_context_id(&mut self) -> protocol::runtime::ExecutionContextId {
+        let id = self.next_context;
+        self.next_context = self.next_context.saturating_add(1);
+        protocol::runtime::ExecutionContextId(id)
     }
 
     fn has_subscription(&self, tab_id: TabId, session: Option<&str>) -> bool {
@@ -4142,62 +2537,6 @@ async fn next_deferred(deferred: &mut [DeferredReply]) -> (usize, Value) {
     .await
 }
 
-fn runtime_source_world(source: &RuntimeSource) -> Option<String> {
-    match source {
-        RuntimeSource::Evaluate { .. } => None,
-        RuntimeSource::CallFunctionOn { object_id, .. } => object_id
-            .as_deref()
-            .and_then(dispatch::isolated_world_of_handle)
-            .map(str::to_owned),
-    }
-}
-
-fn runtime_source_expression(source: RuntimeSource) -> RuntimeScript {
-    match source {
-        RuntimeSource::Evaluate { expression } => RuntimeScript {
-            source: format!("host.evaluatePage({})", json_string(&expression)),
-            missing: "false".to_owned(),
-        },
-        RuntimeSource::CallFunctionOn {
-            declaration,
-            object_id,
-            arguments,
-        } => {
-            let missing = missing_handles_expression(object_id.as_deref(), &arguments);
-            let receiver = object_id.map_or_else(
-                || "undefined".to_owned(),
-                |id| format!("host.__tb_handles[{}]", json_string(&id)),
-            );
-            RuntimeScript {
-                source: format!(
-                    "host.apply(host.evaluatePage({}), {receiver}, {})",
-                    json_string(&format!("({declaration})")),
-                    arguments_expression(&arguments)
-                ),
-                missing,
-            }
-        }
-    }
-}
-
-async fn set_extra_http_headers(
-    tab: &TabHandle,
-    params: params::RawParams<'_>,
-) -> Result<Value, DispatchError> {
-    let params: params::SetExtraHttpHeaders = params.parse()?;
-    let mut headers = Vec::with_capacity(params.headers.len());
-    for (name, value) in params.headers {
-        let Some(text) = value.as_str() else {
-            return Err(DispatchError::InvalidParams("headers".to_owned()));
-        };
-        headers.push((name, text.to_owned()));
-    }
-    tab.set_extra_headers(headers)
-        .await
-        .map_err(|error| DispatchError::InvalidParams(error.to_string()))?;
-    Ok(json!({}))
-}
-
 async fn next_tab_event(receiver: &mut Option<mpsc::Receiver<TabEvent>>) -> Option<TabEvent> {
     match receiver {
         Some(receiver) => receiver.recv().await,
@@ -4205,19 +2544,16 @@ async fn next_tab_event(receiver: &mut Option<mpsc::Receiver<TabEvent>>) -> Opti
     }
 }
 
-fn target_user_context(target: &Target) -> UserContextId {
-    match target {
-        Target::Page(tab) => tab.user_context().clone(),
-        Target::Browser => UserContextId::default_context(),
-    }
-}
-
 // https://chromium.googlesource.com/chromium/src/+/main:third_party/blink/renderer/core/inspector/inspector_network_agent.cc — BuildObjectForResourceResponse maps the response SecurityStyle to Security.SecurityState
-fn response_security_state(url: &str) -> &'static str {
+fn response_security_state(url: &str) -> protocol::security::SecurityState {
     match url::Url::parse(url).map(|url| url.scheme().to_owned()) {
-        Ok(scheme) if scheme == "https" || scheme == "wss" => "secure",
-        Ok(scheme) if scheme == "http" || scheme == "ws" => "insecure",
-        _ => "neutral",
+        Ok(scheme) if scheme == "https" || scheme == "wss" => {
+            protocol::security::SecurityState::Secure
+        }
+        Ok(scheme) if scheme == "http" || scheme == "ws" => {
+            protocol::security::SecurityState::Insecure
+        }
+        _ => protocol::security::SecurityState::Neutral,
     }
 }
 
@@ -4231,16 +2567,200 @@ fn response_charset(headers: &[(String, String)]) -> String {
         .unwrap_or_default()
 }
 
-// https://chromium.googlesource.com/chromium/src/+/main:third_party/blink/renderer/core/inspector/inspector_network_agent.cc — ResourcePriorityJSON reports the resource's initial priority; the protocol has no unknown value and this engine has no priority scheduler, so every request reports Blink's default kMedium
-fn request_initial_priority() -> &'static str {
-    "Medium"
+// https://chromedevtools.github.io/devtools-protocol/tot/Network/#type-Request
+fn network_request(
+    url: String,
+    method: String,
+    headers: Vec<(String, String)>,
+) -> protocol::network::Request {
+    protocol::network::Request {
+        url,
+        url_fragment: None,
+        method,
+        headers: header_object(headers),
+        post_data: None,
+        has_post_data: None,
+        post_data_entries: None,
+        mixed_content_type: None,
+        // https://chromium.googlesource.com/chromium/src/+/main:third_party/blink/renderer/core/inspector/inspector_network_agent.cc — ResourcePriorityJSON; this engine has no priority scheduler, so every request reports Blink's default kMedium
+        initial_priority: protocol::network::ResourcePriority::Medium,
+        referrer_policy: referrer_policy(net::ReferrerPolicy::default()),
+        is_link_preload: None,
+        trust_token_params: None,
+        is_same_site: None,
+        is_ad_related: None,
+        ad_provenance: None,
+    }
+}
+
+// https://chromedevtools.github.io/devtools-protocol/tot/Network/#type-Response
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is a required Network.Response field without a default"
+)]
+fn network_response(
+    url: String,
+    status: i64,
+    status_text: String,
+    headers: Vec<(String, String)>,
+    mime_type: String,
+    charset: String,
+    encoded_data_length: f64,
+    security_state: protocol::security::SecurityState,
+) -> protocol::network::Response {
+    protocol::network::Response {
+        url,
+        status,
+        status_text,
+        headers: header_object(headers),
+        headers_text: None,
+        mime_type,
+        charset,
+        request_headers: None,
+        request_headers_text: None,
+        connection_reused: false,
+        connection_id: 0.0,
+        remote_ip_address: None,
+        remote_port: None,
+        from_disk_cache: Some(false),
+        from_service_worker: None,
+        from_prefetch_cache: None,
+        from_early_hints: None,
+        service_worker_router_info: None,
+        encoded_data_length,
+        timing: None,
+        service_worker_response_source: None,
+        response_time: None,
+        cache_storage_cache_name: None,
+        protocol: None,
+        alternate_protocol_usage: None,
+        security_state,
+        security_details: None,
+    }
+}
+
+// https://chromedevtools.github.io/devtools-protocol/tot/Network/#type-ResourceTiming — -1 marks a phase the load never went through
+fn navigation_timing(request_time: f64) -> protocol::network::ResourceTiming {
+    protocol::network::ResourceTiming {
+        request_time,
+        proxy_start: -1.0,
+        proxy_end: -1.0,
+        dns_start: -1.0,
+        dns_end: -1.0,
+        connect_start: -1.0,
+        connect_end: -1.0,
+        ssl_start: -1.0,
+        ssl_end: -1.0,
+        worker_start: -1.0,
+        worker_ready: -1.0,
+        worker_fetch_start: -1.0,
+        worker_respond_with_settled: -1.0,
+        worker_router_evaluation_start: None,
+        worker_cache_lookup_start: None,
+        send_start: 0.0,
+        send_end: 0.0,
+        push_start: 0.0,
+        push_end: 0.0,
+        receive_headers_start: 0.0,
+        receive_headers_end: 0.0,
+    }
+}
+
+// https://chromedevtools.github.io/devtools-protocol/tot/Network/#type-Headers
+fn header_object(headers: Vec<(String, String)>) -> protocol::network::Headers {
+    headers
+        .into_iter()
+        .map(|(name, value)| (name, Value::String(value)))
+        .collect()
+}
+
+// https://chromedevtools.github.io/devtools-protocol/tot/Network/#type-Initiator
+fn other_initiator() -> protocol::network::Initiator {
+    protocol::network::Initiator {
+        r#type: protocol::network::InitiatorType::Other,
+        stack: None,
+        url: None,
+        line_number: None,
+        column_number: None,
+        request_id: None,
+    }
+}
+
+// https://chromedevtools.github.io/devtools-protocol/tot/Network/#type-RequestId
+fn network_request_id(id: NetworkRequestId) -> protocol::network::RequestId {
+    protocol::network::RequestId(format!("net-{id}"))
+}
+
+// https://chromedevtools.github.io/devtools-protocol/tot/Fetch/#type-RequestId
+fn fetch_request_id(id: NetworkRequestId) -> protocol::fetch::RequestId {
+    protocol::fetch::RequestId(format!("net-{id}"))
+}
+
+// https://chromedevtools.github.io/devtools-protocol/tot/Network/#type-ResourceType
+fn resource_type_of(name: &str) -> protocol::network::ResourceType {
+    let name = StrDeserializer::<serde::de::value::Error>::new(name);
+    match protocol::network::ResourceType::deserialize(name) {
+        Ok(resource_type) => resource_type,
+        Err(error) => {
+            logging::error!(target: "cdp", "Network.ResourceType: {error}");
+            protocol::network::ResourceType::Other
+        }
+    }
+}
+
+// https://chromedevtools.github.io/devtools-protocol/tot/Network/#type-Request — referrerPolicy
+fn referrer_policy(policy: net::ReferrerPolicy) -> protocol::network::RequestReferrerPolicy {
+    match policy {
+        net::ReferrerPolicy::NoReferrer => protocol::network::RequestReferrerPolicy::NoReferrer,
+        net::ReferrerPolicy::NoReferrerWhenDowngrade => {
+            protocol::network::RequestReferrerPolicy::NoReferrerWhenDowngrade
+        }
+        net::ReferrerPolicy::SameOrigin => protocol::network::RequestReferrerPolicy::SameOrigin,
+        net::ReferrerPolicy::Origin => protocol::network::RequestReferrerPolicy::Origin,
+        net::ReferrerPolicy::StrictOrigin => protocol::network::RequestReferrerPolicy::StrictOrigin,
+        net::ReferrerPolicy::OriginWhenCrossOrigin => {
+            protocol::network::RequestReferrerPolicy::OriginWhenCrossOrigin
+        }
+        net::ReferrerPolicy::StrictOriginWhenCrossOrigin => {
+            protocol::network::RequestReferrerPolicy::StrictOriginWhenCrossOrigin
+        }
+        net::ReferrerPolicy::UnsafeUrl => protocol::network::RequestReferrerPolicy::UnsafeUrl,
+    }
+}
+
+// https://chromedevtools.github.io/devtools-protocol/tot/Network/#event-loadingFinished — encodedDataLength is a JSON number
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a body length is far below 2^53 bytes, where f64 stops being exact"
+)]
+fn byte_count(length: usize) -> f64 {
+    length as f64
 }
 
 // https://chromedevtools.github.io/devtools-protocol/tot/Network/#type-TimeSinceEpoch
-fn wall_time() -> f64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0.0, |elapsed| elapsed.as_secs_f64())
+fn wall_time() -> protocol::network::TimeSinceEpoch {
+    protocol::network::TimeSinceEpoch(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0.0, |elapsed| elapsed.as_secs_f64()),
+    )
+}
+
+// https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#type-ExecutionContextDescription — uniqueId
+fn context_unique_id(id: protocol::runtime::ExecutionContextId) -> String {
+    format!("ctx-{}", id.0)
+}
+
+// https://source.chromium.org/chromium/chromium/src/+/main:third_party/blink/renderer/core/inspector/main_thread_debugger.cc — ContextGroupId auxData carries isDefault, type and frameId
+fn context_aux_data(default: bool, frame_id: &str) -> serde_json::Map<String, Value> {
+    let mut aux_data = serde_json::Map::new();
+    aux_data.insert("isDefault".to_owned(), json!(default));
+    aux_data.insert(
+        "type".to_owned(),
+        json!(if default { "default" } else { "isolated" }),
+    );
+    aux_data.insert("frameId".to_owned(), json!(frame_id));
+    aux_data
 }
 
 // https://chromium.googlesource.com/chromium/src/+/main:third_party/blink/renderer/core/loader/idleness_detector.cc — OnDidLoadResource arranges at most two active requests for networkAlmostIdle and none for networkIdle
@@ -4272,6 +2792,7 @@ fn network_event_tab(event: &NetworkEvent) -> Option<TabId> {
     }
 }
 
+// https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-frameAttached
 fn push_frame_attached(
     messages: &mut Vec<Value>,
     tab_id: TabId,
@@ -4281,41 +2802,42 @@ fn push_frame_attached(
 ) {
     push_event(
         messages,
-        "Page.frameAttached",
-        &json!({
-            "frameId": cdp_frame_id(tab_id, frame),
-            "parentFrameId": cdp_frame_id(tab_id, parent),
-        }),
         sess,
+        &protocol::page::FrameAttachedEvent {
+            frame_id: protocol::page::FrameId(cdp_frame_id(tab_id, frame)),
+            parent_frame_id: protocol::page::FrameId(cdp_frame_id(tab_id, parent)),
+            stack: None,
+        },
     );
 }
 
+// https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-frameNavigated
 fn push_frame_navigated(
     messages: &mut Vec<Value>,
     tab_id: TabId,
     frame: FrameId,
     parent: FrameId,
     url: &str,
-    secure_context: &str,
+    secure_context: protocol::page::SecureContextType,
     sess: Option<&str>,
 ) {
     push_event(
         messages,
-        "Page.frameNavigated",
-        &json!({
-            "frame": frame_object(
+        sess,
+        &protocol::page::FrameNavigatedEvent {
+            frame: frame_object(
                 &cdp_frame_id(tab_id, frame),
                 Some(&cdp_frame_id(tab_id, parent)),
                 "",
                 url,
                 secure_context,
             ),
-            "type": "Navigation",
-        }),
-        sess,
+            r#type: protocol::page::NavigationType::Navigation,
+        },
     );
 }
 
+// https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-frameDetached
 fn push_frame_detached(
     messages: &mut Vec<Value>,
     tab_id: TabId,
@@ -4324,39 +2846,12 @@ fn push_frame_detached(
 ) {
     push_event(
         messages,
-        "Page.frameDetached",
-        &json!({
-            "frameId": cdp_frame_id(tab_id, frame),
-            "reason": "remove",
-        }),
         sess,
+        &protocol::page::FrameDetachedEvent {
+            frame_id: protocol::page::FrameId(cdp_frame_id(tab_id, frame)),
+            reason: protocol::page::FrameDetachedReason::Remove,
+        },
     );
-}
-
-async fn set_document_content(
-    tab: &TabHandle,
-    params: params::RawParams<'_>,
-) -> Result<Value, DispatchError> {
-    let params: params::SetDocumentContent = params.parse()?;
-    let frame = requested_frame(tab, Some(params.frame_id.as_str()))?;
-    if frame == FrameId::MAIN {
-        tab.load_html(&params.html)
-            .await
-            .map_err(|err| DispatchError::Failed(err.to_string()))?;
-    } else {
-        let script = format!(
-            "(() => {{ document.open(); document.write({}); document.close(); }})()",
-            json_string(&params.html)
-        );
-        tab.execute_script(ExecuteScriptOptions {
-            frame,
-            source: browser::ScriptSource::BrowserStrict(&script),
-            timeout: None,
-        })
-        .await
-        .map_err(|err| DispatchError::Failed(err.to_string()))?;
-    }
-    Ok(json!({}))
 }
 
 struct NavigationResponse {
@@ -4367,90 +2862,49 @@ struct NavigationResponse {
     body: Vec<u8>,
 }
 
-#[derive(Clone, Copy)]
-enum StorageCookieOp {
-    Get,
-    Set,
-    Clear,
-}
-
+// https://chromedevtools.github.io/devtools-protocol/tot/Target/#event-targetCrashed
 fn push_target_crashed(messages: &mut Vec<Value>, tab_id: TabId, session: Option<&str>) {
-    // https://chromedevtools.github.io/devtools-protocol/tot/Target/#event-targetCrashed
     push_event(
         messages,
-        "Target.targetCrashed",
-        &json!({
-            "targetId": tab_id.to_string(),
-            "status": "crashed",
-            "errorCode": 1,
-        }),
         session,
+        &protocol::target::TargetCrashedEvent {
+            target_id: protocol::target::TargetId(tab_id.to_string()),
+            status: "crashed".to_owned(),
+            error_code: 1,
+        },
     );
 }
 
-// https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#type-ConsoleApiType
-fn console_api_type(level: ConsoleLevel) -> &'static str {
-    match level {
-        ConsoleLevel::Log | ConsoleLevel::TimeLog => "log",
-        ConsoleLevel::Debug => "debug",
-        ConsoleLevel::Info => "info",
-        ConsoleLevel::Warning => "warning",
-        ConsoleLevel::Error => "error",
-        ConsoleLevel::Assert => "assert",
-        ConsoleLevel::Trace => "trace",
-        ConsoleLevel::Dir => "dir",
-        ConsoleLevel::DirXml => "dirxml",
-        ConsoleLevel::Table => "table",
-        ConsoleLevel::StartGroup => "startGroup",
-        ConsoleLevel::StartGroupCollapsed => "startGroupCollapsed",
-        ConsoleLevel::EndGroup => "endGroup",
-        ConsoleLevel::Clear => "clear",
-        ConsoleLevel::Count => "count",
-        ConsoleLevel::TimeEnd => "timeEnd",
+// https://chromedevtools.github.io/devtools-protocol/tot/Page/#type-DialogType
+fn dialog_type(kind: browser::PromptKind) -> protocol::page::DialogType {
+    match kind {
+        browser::PromptKind::Alert => protocol::page::DialogType::Alert,
+        browser::PromptKind::Confirm => protocol::page::DialogType::Confirm,
+        browser::PromptKind::Prompt => protocol::page::DialogType::Prompt,
+        browser::PromptKind::BeforeUnload => protocol::page::DialogType::Beforeunload,
     }
 }
 
-fn push_cdp_event(messages: &mut Vec<Value>, method: &str, params: &Value, session: Option<&str>) {
-    let mut message = json!({"method": method, "params": params});
-    attach_session(&mut message, session);
-    messages.push(message);
-}
-
-fn push_event(messages: &mut Vec<Value>, method: &str, params: &Value, session: Option<&str>) {
-    push_cdp_event(messages, method, params, session);
-}
-
-// https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-startScreencast
-fn screencast_options(
-    params: &params::StartScreencast,
-    session_id: u64,
-) -> Result<ScreencastOptions, DispatchError> {
-    let format = match params.format {
-        Some(params::ScreencastFormatParam::Jpeg) => ScreencastFormat::Jpeg {
-            quality: params.quality.unwrap_or(80),
-        },
-        Some(params::ScreencastFormatParam::Png) | None => ScreencastFormat::Png,
-    };
-    let every_nth_frame = params.every_nth_frame.unwrap_or(1);
-    let every_nth_frame = std::num::NonZeroU32::new(every_nth_frame).ok_or_else(|| {
-        DispatchError::Failed(
-            "Page.startScreencast: everyNthFrame must be a positive integer".to_owned(),
-        )
-    })?;
-    Ok(ScreencastOptions {
-        session_id,
-        format,
-        max_width: params.max_width,
-        max_height: params.max_height,
-        every_nth_frame,
-    })
-}
-
-fn format_runtime_result(parsed: &Value, return_by_value: bool) -> Value {
-    if return_by_value {
-        json!({"result": parsed})
-    } else {
-        json!({"result": parsed.get("value").cloned().unwrap_or(Value::Null)})
+// https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-consoleAPICalled
+fn console_api_type(level: ConsoleLevel) -> protocol::runtime::ConsoleApiCalledType {
+    use protocol::runtime::ConsoleApiCalledType;
+    match level {
+        ConsoleLevel::Log | ConsoleLevel::TimeLog => ConsoleApiCalledType::Log,
+        ConsoleLevel::Debug => ConsoleApiCalledType::Debug,
+        ConsoleLevel::Info => ConsoleApiCalledType::Info,
+        ConsoleLevel::Warning => ConsoleApiCalledType::Warning,
+        ConsoleLevel::Error => ConsoleApiCalledType::Error,
+        ConsoleLevel::Assert => ConsoleApiCalledType::Assert,
+        ConsoleLevel::Trace => ConsoleApiCalledType::Trace,
+        ConsoleLevel::Dir => ConsoleApiCalledType::Dir,
+        ConsoleLevel::DirXml => ConsoleApiCalledType::Dirxml,
+        ConsoleLevel::Table => ConsoleApiCalledType::Table,
+        ConsoleLevel::StartGroup => ConsoleApiCalledType::StartGroup,
+        ConsoleLevel::StartGroupCollapsed => ConsoleApiCalledType::StartGroupCollapsed,
+        ConsoleLevel::EndGroup => ConsoleApiCalledType::EndGroup,
+        ConsoleLevel::Clear => ConsoleApiCalledType::Clear,
+        ConsoleLevel::Count => ConsoleApiCalledType::Count,
+        ConsoleLevel::TimeEnd => ConsoleApiCalledType::TimeEnd,
     }
 }
 
@@ -4459,8 +2913,8 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use browser::{
-        Browser, BrowserConfig, BrowserOptions, Profile, ProfilePersistence, RendererCallPolicy,
-        TransportConfig,
+        Browser, BrowserConfig, BrowserOptions, Profile, ProfilePersistence, PromptBehavior,
+        RendererCallPolicy, TransportConfig,
     };
 
     use super::*;
@@ -4561,21 +3015,6 @@ mod tests {
         }
         browser.close().await.expect("close");
         let _ = std::fs::remove_dir_all(data_home);
-    }
-
-    #[test]
-    fn missing_handles_are_checked_before_evaluation() {
-        let arguments: Vec<params::CallArgument> = serde_json::from_value(json!([
-            {"objectId": "h2"},
-            {"value": 1},
-            {},
-        ]))
-        .expect("arguments");
-        assert_eq!(
-            missing_handles_expression(Some("h1"), &arguments),
-            r#"host.__tb_handles["h1"] === undefined || host.__tb_handles["h2"] === undefined"#
-        );
-        assert_eq!(missing_handles_expression(None, &[]), "false");
     }
 
     #[tokio::test]
@@ -5792,11 +4231,11 @@ mod tests {
         );
         assert_eq!(
             document_response["params"]["response"]["timing"]["workerRespondWithSettled"],
-            json!(-1)
+            json!(-1.0)
         );
         assert_eq!(
             document_response["params"]["response"]["timing"]["receiveHeadersStart"],
-            json!(0)
+            json!(0.0)
         );
 
         let image_response = response_received(&page.log, "Image");
@@ -6147,24 +4586,5 @@ mod tests {
         assert_eq!(closing["params"]["frameId"], json!(tab.to_string()));
         assert_eq!(closing["params"]["result"], json!(true));
         page.close().await;
-    }
-
-    // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#type-ExceptionDetails — a failed evaluation reports the protocol's identifier and line fields
-    #[test]
-    fn exception_details_carry_the_protocol_fields() {
-        let replies = [
-            exception_text_reply("boom"),
-            exception_reply(&browser::TabError::Dom {
-                message: "boom".to_owned(),
-            }),
-        ];
-        for (reply, text) in replies.into_iter().zip(["boom", "dom: boom"]) {
-            assert_eq!(reply["result"], json!({"type": "undefined"}));
-            let details = &reply["exceptionDetails"];
-            assert_eq!(details["text"], json!(text));
-            assert_eq!(details["lineNumber"], json!(0));
-            assert_eq!(details["columnNumber"], json!(0));
-            assert!(details["exceptionId"].as_u64().is_some_and(|id| id > 0));
-        }
     }
 }
