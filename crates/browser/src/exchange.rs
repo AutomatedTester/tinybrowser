@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 #[cfg(not(target_family = "wasm"))]
 use std::sync::atomic::AtomicBool;
@@ -167,6 +167,17 @@ impl<T> Sender<T> {
         match self.channel(queue).try_send(value) {
             Err(mpsc::error::TrySendError::Closed(_)) => Err(Error::Closed),
             Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => Ok(()),
+        }
+    }
+
+    pub(crate) fn try_send_or_back(&self, value: T, queue: Queue) -> Result<Option<T>, Error> {
+        if self.is_closed() {
+            return Err(Error::Closed);
+        }
+        match self.channel(queue).try_send(value) {
+            Ok(()) => Ok(None),
+            Err(mpsc::error::TrySendError::Full(value)) => Ok(Some(value)),
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(Error::Closed),
         }
     }
 
@@ -386,7 +397,17 @@ enum Pending<R> {
 }
 
 type PendingMap<R> = Arc<Mutex<HashMap<RequestId, Pending<R>>>>;
-type Subscribers<N> = Arc<Mutex<Vec<mpsc::Sender<N>>>>;
+struct SubscriberBacklog<N> {
+    queue: VecDeque<N>,
+    draining: bool,
+}
+
+struct Subscriber<N> {
+    sender: mpsc::Sender<N>,
+    backlog: Arc<Mutex<SubscriberBacklog<N>>>,
+}
+
+type Subscribers<N> = Arc<Mutex<Vec<Subscriber<N>>>>;
 
 pub(crate) struct Client<Out: Direction, In: Direction> {
     tx: Sender<Frame<Out::Call, Out::Reply, Out::Notice>>,
@@ -458,6 +479,18 @@ impl<Out: Direction, In: Direction> Client<Out, In> {
         self.tx.try_send_lossy(Frame::Notify(notice), queue)
     }
 
+    pub(crate) fn try_notify_or_back(
+        &self,
+        notice: Out::Notice,
+        queue: Queue,
+    ) -> Result<Option<Out::Notice>, Error> {
+        match self.tx.try_send_or_back(Frame::Notify(notice), queue)? {
+            None => Ok(None),
+            Some(Frame::Notify(notice)) => Ok(Some(notice)),
+            Some(_) => Err(Error::Protocol),
+        }
+    }
+
     pub(crate) async fn notify(&self, notice: Out::Notice, queue: Queue) -> Result<(), Error> {
         self.tx.send(Frame::Notify(notice), queue).await
     }
@@ -475,11 +508,17 @@ impl<Out: Direction, In: Direction> Client<Out, In> {
             .subscribers
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        subscribers.retain(|subscriber| !subscriber.is_closed());
+        subscribers.retain(|subscriber| !subscriber.sender.is_closed());
         if subscribers.len() == limit {
             return Err(Error::SubscriberLimit);
         }
-        subscribers.push(tx);
+        subscribers.push(Subscriber {
+            sender: tx,
+            backlog: Arc::new(Mutex::new(SubscriberBacklog {
+                queue: VecDeque::new(),
+                draining: false,
+            })),
+        });
         Ok(rx)
     }
 
@@ -728,7 +767,7 @@ impl<In: Direction> SubscriberProbe<In> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
-            .any(|subscriber| !subscriber.is_closed())
+            .any(|subscriber| !subscriber.sender.is_closed())
     }
 }
 
@@ -757,7 +796,7 @@ impl<In: Direction> Router<In> {
                 Ok(())
             }
             Frame::Notify(notice) => {
-                route_notice(&self.subscribers, notice.clone());
+                route_notice(&self.subscribers, &notice);
                 let closed_before = self.server.is_closed();
                 match self
                     .server
@@ -983,11 +1022,60 @@ fn route_chunk<R>(
     }
 }
 
-fn route_notice<N: Clone>(subscribers: &Mutex<Vec<mpsc::Sender<N>>>, notice: N) {
-    subscribers
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .retain(|subscriber| subscriber.try_send(notice.clone()).is_ok());
+fn route_notice<N: Clone + Send + 'static>(subscribers: &Mutex<Vec<Subscriber<N>>>, notice: &N) {
+    let mut subscribers = subscribers.lock().unwrap_or_else(PoisonError::into_inner);
+    subscribers.retain(|subscriber| {
+        if subscriber.sender.is_closed() {
+            return false;
+        }
+        let mut backlog = subscriber
+            .backlog
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if backlog.draining || !backlog.queue.is_empty() {
+            backlog.queue.push_back(notice.clone());
+            if !backlog.draining {
+                backlog.draining = true;
+                spawn_subscriber_drain(subscriber.sender.clone(), Arc::clone(&subscriber.backlog));
+            }
+            return true;
+        }
+        match subscriber.sender.try_send(notice.clone()) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(value)) => {
+                backlog.queue.push_back(value);
+                backlog.draining = true;
+                spawn_subscriber_drain(subscriber.sender.clone(), Arc::clone(&subscriber.backlog));
+                true
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        }
+    });
+}
+
+fn spawn_subscriber_drain<N: Send + 'static>(
+    sender: mpsc::Sender<N>,
+    backlog: Arc<Mutex<SubscriberBacklog<N>>>,
+) {
+    rt::spawn(async move {
+        loop {
+            let next = {
+                let mut state = backlog.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(item) = state.queue.pop_front() {
+                    item
+                } else {
+                    state.draining = false;
+                    return;
+                }
+            };
+            if sender.send(next).await.is_err() {
+                let mut state = backlog.lock().unwrap_or_else(PoisonError::into_inner);
+                state.queue.clear();
+                state.draining = false;
+                return;
+            }
+        }
+    });
 }
 
 fn fail_pending<R>(pending: &Mutex<HashMap<RequestId, Pending<R>>>) {
@@ -1238,15 +1326,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lagging_subscriber_is_disconnected() {
+    async fn lagging_subscriber_keeps_its_backlog_in_order() {
         let (client, server) = local::<Events, Events>(2);
         let mut subscriber = client.subscribe(1, 4).expect("subscribe");
         let notifier = server.notifier();
         for notice in 0..8_u8 {
             notifier.notify(notice, Queue::Data).await.expect("notice");
         }
-        assert_eq!(subscriber.recv().await, Some(0));
-        assert_eq!(subscriber.recv().await, None);
+        for expected in 0..8_u8 {
+            assert_eq!(subscriber.recv().await, Some(expected));
+        }
     }
 
     #[tokio::test]

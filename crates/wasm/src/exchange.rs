@@ -32,6 +32,15 @@ impl<T> Slot<T> {
         self.answer = Some(answer);
         self.waker.take()
     }
+
+    #[must_use]
+    pub(crate) fn store_if_empty(&mut self, answer: T) -> Option<Waker> {
+        if self.answer.is_some() {
+            return None;
+        }
+        self.answer = Some(answer);
+        self.waker.take()
+    }
 }
 
 pub(crate) struct Exchange<T> {

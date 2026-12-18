@@ -44,7 +44,7 @@ export class HostBridge {
   // https://websockets.spec.whatwg.org/#concept-websocket-connection
   readonly #sockets = new Map<
     bigint,
-    { socket: WebSocketLike; owner: bigint }
+    { socket: WebSocketLike; owner: bigint; handshakeSettled: boolean }
   >();
   readonly #fileReads = new Set<bigint>();
   #engine: RawBrowser | undefined;
@@ -133,8 +133,10 @@ export class HostBridge {
       return true;
     }
     socket.binaryType = "arraybuffer";
-    this.#sockets.set(request.id, { socket, owner: request.owner });
+    const entry = { socket, owner: request.owner, handshakeSettled: false };
+    this.#sockets.set(request.id, entry);
     socket.addEventListener("open", () => {
+      entry.handshakeSettled = true;
       this.#completeSocket(request.id, request.owner, {
         tag: "ok",
         val: {
@@ -184,8 +186,8 @@ export class HostBridge {
     });
     socket.addEventListener("error", () => {
       // https://websockets.spec.whatwg.org/#feedback-from-the-protocol — an error before the handshake settles is the handshake failure.
-      if (socket.readyState === WebSocket.CONNECTING) {
-        this.#sockets.delete(request.id);
+      if (!entry.handshakeSettled) {
+        entry.handshakeSettled = true;
         this.#completeSocket(request.id, request.owner, { tag: "err", val: "connect" });
       }
     });

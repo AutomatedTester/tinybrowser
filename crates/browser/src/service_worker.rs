@@ -302,7 +302,9 @@ impl State {
             if !port.extension_event(assignment, extension, event.clone()) {
                 self.ports.remove(&renderer);
                 pending.push_front(event);
+                self.terminate(worker);
                 self.pending_extension.insert(worker, pending);
+                self.start_active_worker(&extension_storage_key(extension), worker);
                 return;
             }
             *self.inflight_extension.entry(worker).or_default() += 1;
@@ -657,9 +659,20 @@ impl ServiceWorkerBroker {
         let _previous = self.hosts.set(hosts);
     }
 
-    // https://w3c.github.io/ServiceWorker/#service-worker-registration-lifetime — a renderer link is the delivery path for its workers.
-    pub(crate) fn attach(&self, renderer: RendererId, port: Arc<dyn ServiceWorkerPort>) {
-        self.lock().ports.insert(renderer, port);
+    // https://w3c.github.io/ServiceWorker/#service-worker-registration-lifetime — a renderer link is the delivery path for its workers, and attaching it flushes the events queued while it was gone.
+    pub(crate) fn attach(self: &Arc<Self>, renderer: RendererId, port: Arc<dyn ServiceWorkerPort>) {
+        self.enter(|state| {
+            state.ports.insert(renderer, port);
+            let workers: Vec<u64> = state
+                .hosts
+                .iter()
+                .filter(|(_, host)| host.assignment.renderer() == renderer)
+                .map(|(worker, _)| *worker)
+                .collect();
+            for worker in workers {
+                state.flush_extension(worker);
+            }
+        });
     }
 
     pub(crate) fn detach(&self, renderer: RendererId) {
@@ -813,6 +826,12 @@ impl ServiceWorkerBroker {
                 let renderer = host.assignment.renderer();
                 let assignment = host.assignment.id();
                 let Some(port) = state.ports.get(&renderer).cloned() else {
+                    state
+                        .pending_extension
+                        .entry(worker)
+                        .or_default()
+                        .push_back(event.clone());
+                    accepted = true;
                     return;
                 };
                 if port.extension_event(assignment, extension, event.clone()) {
@@ -822,7 +841,20 @@ impl ServiceWorkerBroker {
                     Self::touch(self, state, worker);
                 } else {
                     state.ports.remove(&renderer);
+                    state
+                        .pending_extension
+                        .entry(worker)
+                        .or_default()
+                        .push_back(event.clone());
+                    let pending = state.pending_extension.remove(&worker);
                     state.terminate(worker);
+                    if let Some(pending) = pending
+                        && !pending.is_empty()
+                    {
+                        state.pending_extension.insert(worker, pending);
+                    }
+                    state.start_active_worker(&key, worker);
+                    accepted = true;
                 }
                 return;
             }
@@ -880,6 +912,22 @@ impl ServiceWorkerBroker {
                 *state.inflight_extension.entry(worker).or_default() += 1;
                 accepted = true;
                 Self::touch(self, state, worker);
+            } else {
+                state.ports.remove(&renderer);
+                state
+                    .pending_extension
+                    .entry(worker)
+                    .or_default()
+                    .push_back(event.clone());
+                let pending = state.pending_extension.remove(&worker);
+                state.terminate(worker);
+                if let Some(pending) = pending
+                    && !pending.is_empty()
+                {
+                    state.pending_extension.insert(worker, pending);
+                }
+                state.start_active_worker(&key, worker);
+                accepted = true;
             }
         });
         accepted

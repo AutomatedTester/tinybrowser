@@ -3070,8 +3070,23 @@ impl ExtensionApi {
             }
         }
         for ((extension, _), alarm) in due {
-            let event = ExtensionApiEvent::Alarms(AlarmsApiEvent::Alarm { alarm });
-            let _delivered = self.broadcast(extension, None, &event);
+            let event = ExtensionApiEvent::Alarms(AlarmsApiEvent::Alarm {
+                alarm: alarm.clone(),
+            });
+            let worker_delivered = self.dispatch_to_worker(extension, None, &event);
+            let _delivered = self.hub.broadcast(extension, None, &event);
+            // https://developer.chrome.com/docs/extensions/reference/api/alarms — a one-shot alarm whose wake the worker could not take yet is due again shortly, not consumed.
+            if worker_delivered == 0
+                && alarm.period_in_minutes.is_none()
+                && self.worker_listens(extension, &event)
+            {
+                let mut retry = alarm;
+                retry.scheduled_time = now + 1_000.0;
+                self.alarms
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert((extension, retry.name.clone()), retry);
+            }
         }
     }
 
