@@ -238,10 +238,16 @@ impl Document {
     }
 
     // https://w3c.github.io/IntersectionObserver/#run-the-update-intersection-observations-steps
-    pub(crate) fn run_update_intersection_observations(&mut self, now: Instant) {
+    pub(crate) fn run_update_intersection_observations(
+        &mut self,
+        now: Instant,
+        implicit_clip: crate::js::ImplicitRootClip,
+    ) {
         let timestamp = self.performance_now_at(now);
-        self.fire_js(|js| js.update_intersection_observations(timestamp));
-        self.for_each_isolated_realm(|js| js.update_intersection_observations(timestamp));
+        self.fire_js(|js| js.update_intersection_observations(timestamp, implicit_clip));
+        self.for_each_isolated_realm(|js| {
+            js.update_intersection_observations(timestamp, implicit_clip)
+        });
     }
 
     // https://html.spec.whatwg.org/multipage/webappapis.html#update-the-rendering — a rendering update runs the same steps for every realm of the document.

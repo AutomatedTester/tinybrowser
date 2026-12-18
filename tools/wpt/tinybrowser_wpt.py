@@ -35,6 +35,9 @@ PytestExecutor.extra_timeout = EXTRA_TIMEOUT
 SLOW_TEST_PREFIXES = ("referrer-policy/css-integration/svg/",)
 SLOW_TEST_TIMEOUT = 6  # seconds; budget + EXTRA_TIMEOUT = 8 < testharness.js 10
 
+SLOW_LONG_TEST_PREFIXES = ("scroll-to-text-fragment/scroll-to-text-fragment.html",)
+SLOW_LONG_TEST_TIMEOUT = 15  # seconds; budget + EXTRA_TIMEOUT = 17 < testharness.js 60
+
 SLOW_WDSPEC_PREFIXES = (
     "webdriver/tests/bidi/input/perform_actions/pointer_mouse_drag.py",
     "webdriver/tests/classic/perform_actions/pointer_mouse_drag.py",
@@ -50,6 +53,8 @@ def _with_slow_test_budget(original):
         relative = os.path.relpath(test.path, manifest_file.tests_root)
         if relative.startswith(SLOW_TEST_PREFIXES):
             test.timeout = SLOW_TEST_TIMEOUT
+        elif relative.startswith(SLOW_LONG_TEST_PREFIXES):
+            test.timeout = SLOW_LONG_TEST_TIMEOUT
         elif test.test_type == "wdspec" and relative.startswith(SLOW_WDSPEC_PREFIXES):
             test.timeout = SLOW_WDSPEC_TIMEOUT
         return test

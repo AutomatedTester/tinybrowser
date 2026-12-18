@@ -29,6 +29,22 @@ pub(crate) use bindings::ResourceTiming;
 pub(crate) use bindings::install_parsed_handlers;
 pub(crate) use bindings::selector_matching_elements;
 pub(crate) use bindings::{bounding_rect, element_at_point, element_client_rects};
+
+// https://w3c.github.io/IntersectionObserver/#compute-the-intersection
+#[derive(Clone, Copy)]
+pub(crate) enum ImplicitRootClip {
+    TopLevel,
+    ClippedOut {
+        cross_origin: bool,
+    },
+    CrossOrigin {
+        rect: [f64; 4],
+    },
+    SameOrigin {
+        top_viewport: [f64; 4],
+        ancestor_clip: [f64; 4],
+    },
+}
 pub(crate) use bindings::{prepare_classic_script, prepare_parked_classic_script};
 pub(crate) use bridge::js_number;
 pub use runtime::Stop;
@@ -1749,12 +1765,43 @@ impl JsRealm {
     }
 
     // https://w3c.github.io/IntersectionObserver/#run-the-update-intersection-observations-steps
-    pub(crate) fn update_intersection_observations(&self, timestamp: f64) -> Result<(), JsError> {
+    pub(crate) fn update_intersection_observations(
+        &self,
+        timestamp: f64,
+        implicit_clip: ImplicitRootClip,
+    ) -> Result<(), JsError> {
         self.with_budget(None, MicrotaskCheckpoint::Perform, || {
             self.context.with(|ctx| {
                 let host = bridge::object(&ctx)?;
                 let func = host.get::<_, Function>("__tbUpdateIntersectionObservations")?;
-                func.call::<_, ()>((timestamp,))?;
+                let to_array = |rect: [f64; 4]| -> Result<Value<'_>, rquickjs::Error> {
+                    let array = rquickjs::Array::new(ctx.clone())?;
+                    for (index, coord) in rect.into_iter().enumerate() {
+                        array.set(index, coord)?;
+                    }
+                    Ok(array.into_value())
+                };
+                let (clip, ancestor_clip, cross_origin): (Value<'_>, Value<'_>, bool) =
+                    match implicit_clip {
+                        ImplicitRootClip::TopLevel => (
+                            Value::new_null(ctx.clone()),
+                            Value::new_null(ctx.clone()),
+                            false,
+                        ),
+                        ImplicitRootClip::ClippedOut { cross_origin } => (
+                            Value::new_bool(ctx.clone(), false),
+                            Value::new_null(ctx.clone()),
+                            cross_origin,
+                        ),
+                        ImplicitRootClip::CrossOrigin { rect } => {
+                            (to_array(rect)?, Value::new_null(ctx.clone()), true)
+                        }
+                        ImplicitRootClip::SameOrigin {
+                            top_viewport,
+                            ancestor_clip,
+                        } => (to_array(top_viewport)?, to_array(ancestor_clip)?, false),
+                    };
+                func.call::<_, ()>((timestamp, clip, ancestor_clip, cross_origin))?;
                 Ok(())
             })
         })

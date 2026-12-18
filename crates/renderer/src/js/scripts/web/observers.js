@@ -153,9 +153,12 @@
       const style = computedStyle(data.root);
       rect = clipsContent(style) ? paddingBox(data.root) : borderBox(data.root);
     }
+    return applyMargin(rect, data.margin);
+  };
+  const applyMargin = (rect, margin) => {
     const width = rect.right - rect.left;
     const height = rect.bottom - rect.top;
-    const [top, right, bottom, left] = data.margin;
+    const [top, right, bottom, left] = margin;
     return {
       left: rect.left - resolveMargin(left, width),
       top: rect.top - resolveMargin(top, height),
@@ -249,8 +252,50 @@
     return data;
   };
 
-  const update = (observer, data, time) => {
-    const rootBounds = rootRectangle(data);
+  const update = (observer, data, time, implicitClip, ancestorClip, crossOrigin) => {
+    const useImplicit = data.root === null;
+    let clippedOut = useImplicit && implicitClip === false;
+    const localRootBounds = rootRectangle(data);
+    let effectiveRootBounds = localRootBounds;
+    let reportedRootBounds = localRootBounds;
+    if (clippedOut) {
+      effectiveRootBounds = null;
+      reportedRootBounds = crossOrigin ? null : localRootBounds;
+    } else if (useImplicit && Array.isArray(implicitClip)) {
+      const clipObj = {
+        left: implicitClip[0],
+        top: implicitClip[1],
+        right: implicitClip[2],
+        bottom: implicitClip[3],
+      };
+      if (crossOrigin) {
+        effectiveRootBounds = clipObj;
+        reportedRootBounds = null;
+      } else {
+        const expandedTop = applyMargin(clipObj, data.margin);
+        reportedRootBounds = expandedTop;
+        if (Array.isArray(ancestorClip)) {
+          const anc = {
+            left: ancestorClip[0],
+            top: ancestorClip[1],
+            right: ancestorClip[2],
+            bottom: ancestorClip[3],
+          };
+          const left = max(expandedTop.left, anc.left);
+          const top = max(expandedTop.top, anc.top);
+          const right = min(expandedTop.right, anc.right);
+          const bottom = min(expandedTop.bottom, anc.bottom);
+          if (left >= right || top >= bottom) {
+            clippedOut = true;
+            effectiveRootBounds = null;
+          } else {
+            effectiveRootBounds = { left, top, right, bottom };
+          }
+        } else {
+          effectiveRootBounds = expandedTop;
+        }
+      }
+    }
     const entries = [];
     for (const registration of data.registrations.values()) {
       const { target } = registration;
@@ -262,13 +307,14 @@
         : true;
       const targetRect = borderBox(target);
       // https://w3c.github.io/IntersectionObserver/#update-intersection-observations-algo
-      const isIntersecting = hasBox
-        && targetRect.left <= rootBounds.right
-        && targetRect.right >= rootBounds.left
-        && targetRect.top <= rootBounds.bottom
-        && targetRect.bottom >= rootBounds.top;
+      const isIntersecting = !clippedOut
+        && hasBox
+        && targetRect.left <= effectiveRootBounds.right
+        && targetRect.right >= effectiveRootBounds.left
+        && targetRect.top <= effectiveRootBounds.bottom
+        && targetRect.bottom >= effectiveRootBounds.top;
       const intersectionRect = isIntersecting
-        ? computeIntersection(target, data.root, rootBounds)
+        ? computeIntersection(target, data.root, effectiveRootBounds)
         : zeroRect;
       const targetArea = (targetRect.right - targetRect.left)
         * (targetRect.bottom - targetRect.top);
@@ -293,18 +339,18 @@
       registration.previousThresholdIndex = thresholdIndex;
       registration.previousIsIntersecting = isIntersecting;
       registration.previousIsVisible = isVisible;
-      entries.push(entry(data, target, time, rootBounds, targetRect, intersectionRect,
+      entries.push(entry(data, target, time, reportedRootBounds, targetRect, intersectionRect,
                          isIntersecting, isVisible, ratio));
     }
     return entries;
   };
 
   // https://w3c.github.io/IntersectionObserver/#run-the-update-intersection-observations-steps
-  host.__tbUpdateIntersectionObservations = function(timestamp) {
+  host.__tbUpdateIntersectionObservations = function(timestamp, implicitClip, ancestorClip, crossOrigin) {
     for (const observer of liveObservers.values()) {
       const data = observers.get(observer);
       if (!data || data.registrations.size === 0) continue;
-      const entries = update(observer, data, timestamp);
+      const entries = update(observer, data, timestamp, implicitClip, ancestorClip, Boolean(crossOrigin));
       if (entries.length === 0) continue;
       try {
         apply(data.callback, observer, [entries, observer]);
