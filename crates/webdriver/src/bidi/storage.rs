@@ -1,18 +1,45 @@
 // https://w3c.github.io/webdriver-bidi/#module-storage
 
+use crate::bidi::protocol::encode;
+use serde_json::Value;
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
+use bidi_protocol::JsUint;
+use bidi_protocol::network::{
+    BytesValue, Cookie as BidiCookie, CookieHeader, SameSite as BidiSameSite, StringValue,
+    StringValueType,
+};
+use bidi_protocol::storage::{
+    CookieFilter as BidiCookieFilter, DeleteCookiesParameters, DeleteCookiesResult,
+    GetCookiesParameters, GetCookiesResult, PartitionDescriptor, PartitionKey, SetCookieParameters,
+    SetCookieResult,
+};
 use browser::{Cookie, CookieDomain, CookieFilter, DirectCookie, SameSite, Site, UserContextId};
-use serde_json::{Map, Value, json};
+use serde_json::Map;
 
 use crate::bidi::BidiState;
 use crate::bidi::browsing_context::resolve_context;
 use crate::bidi::network::decode_bytes_value;
-use crate::bidi::protocol::{
-    BidiError, BidiResult, optional_bool, optional_str, require_object, require_str,
-};
-use crate::session::{IntegralFloat, SafeIntegerError, parse_safe_integer};
+use crate::bidi::protocol::{BidiError, BidiResult};
+
+// https://w3c.github.io/webdriver-bidi/#module-storage
+pub(crate) async fn dispatch(
+    state: &Arc<BidiState>,
+    command: bidi_protocol::storage::Command,
+) -> BidiResult<Value> {
+    match command {
+        bidi_protocol::storage::Command::GetCookies(params) => {
+            encode(get_cookies(state, params).await)
+        }
+        bidi_protocol::storage::Command::SetCookie(params) => {
+            encode(set_cookie(state, params).await)
+        }
+        bidi_protocol::storage::Command::DeleteCookies(params) => {
+            encode(delete_cookies(state, params).await)
+        }
+    }
+}
 
 struct ResolvedPartition {
     user_context: UserContextId,
@@ -21,13 +48,12 @@ struct ResolvedPartition {
 }
 
 impl ResolvedPartition {
-    fn key_json(&self) -> Value {
-        let mut map = Map::new();
-        map.insert("userContext".into(), json!(self.user_context.as_str()));
-        if let Some(ref origin) = self.source_origin {
-            map.insert("sourceOrigin".into(), json!(origin));
+    fn key(&self) -> PartitionKey {
+        PartitionKey {
+            user_context: Some(self.user_context.as_str().to_owned()),
+            source_origin: self.source_origin.clone(),
+            extensible: Map::new(),
         }
-        Value::Object(map)
     }
 
     fn cookie_partition_key(&self) -> Option<String> {
@@ -41,21 +67,18 @@ impl ResolvedPartition {
 
 async fn resolve_partition(
     state: &Arc<BidiState>,
-    partition: Option<&Value>,
+    partition: Option<&PartitionDescriptor>,
 ) -> Result<ResolvedPartition, BidiError> {
-    let Some(val) = partition else {
+    let Some(partition) = partition else {
         return Ok(ResolvedPartition {
             user_context: UserContextId::default_context(),
             source_origin: None,
             scope_by_origin: false,
         });
     };
-    let obj = require_object(val, "partition")?;
-    let typ = require_str(obj, "type")?;
-    match typ {
-        "context" => {
-            let ctx = require_str(obj, "context")?;
-            let (tab, frame) = resolve_context(state, ctx).await?;
+    match partition {
+        PartitionDescriptor::BrowsingContextPartitionDescriptor(descriptor) => {
+            let (tab, frame) = resolve_context(state, &descriptor.context.0).await?;
             let url = tab.document_url(frame).await.unwrap_or_default();
             let source_origin = url::Url::parse(&url).ok().and_then(|u| {
                 matches!(u.scheme(), "http" | "https").then(|| u.origin().ascii_serialization())
@@ -66,8 +89,8 @@ async fn resolve_partition(
                 scope_by_origin: false,
             })
         }
-        "storageKey" => {
-            let user_context = match optional_str(obj, "userContext")? {
+        PartitionDescriptor::StorageKeyPartitionDescriptor(descriptor) => {
+            let user_context = match descriptor.user_context.as_deref() {
                 Some(raw) => {
                     let Some(uc) = UserContextId::parse(raw) else {
                         return Err(BidiError::no_such_user_context(raw));
@@ -80,155 +103,113 @@ async fn resolve_partition(
                 }
                 None => UserContextId::default_context(),
             };
-            let source_origin = optional_str(obj, "sourceOrigin")?.map(str::to_owned);
+            let scope_by_origin = descriptor.source_origin.is_some();
             Ok(ResolvedPartition {
                 user_context,
-                scope_by_origin: source_origin.is_some(),
-                source_origin,
+                scope_by_origin,
+                source_origin: descriptor.source_origin.clone(),
             })
         }
-        other => Err(BidiError::invalid_argument(format!(
-            "invalid partition type: {other}"
-        ))),
     }
 }
 
-pub(crate) fn parse_same_site(raw: &str) -> Result<SameSite, BidiError> {
-    match raw {
-        "strict" => Ok(SameSite::Strict),
-        "lax" => Ok(SameSite::Lax),
-        "none" => Ok(SameSite::None),
-        "default" => Ok(SameSite::Default),
-        other => Err(BidiError::invalid_argument(format!(
-            "invalid sameSite: {other}"
-        ))),
-    }
-}
-
-// https://w3c.github.io/webdriver-bidi/#type-storage-Cookie
-pub(crate) const fn same_site_str(same_site: SameSite) -> &'static str {
+#[must_use]
+pub(crate) const fn bidi_same_site(same_site: SameSite) -> BidiSameSite {
     match same_site {
-        SameSite::Strict => "strict",
-        SameSite::Lax => "lax",
-        SameSite::None => "none",
-        SameSite::Default => "default",
+        SameSite::Strict => BidiSameSite::Strict,
+        SameSite::Lax => BidiSameSite::Lax,
+        SameSite::None => BidiSameSite::None,
+        SameSite::Default => BidiSameSite::Default,
     }
+}
+
+#[must_use]
+pub(crate) const fn browser_same_site(same_site: BidiSameSite) -> SameSite {
+    match same_site {
+        BidiSameSite::Strict => SameSite::Strict,
+        BidiSameSite::Lax => SameSite::Lax,
+        BidiSameSite::None => SameSite::None,
+        BidiSameSite::Default => SameSite::Default,
+    }
+}
+
+fn bytes_string(value: &BytesValue) -> Result<String, BidiError> {
+    String::from_utf8(decode_bytes_value(value)?)
+        .map_err(|_| BidiError::invalid_argument("cookie value must be UTF-8"))
 }
 
 // https://w3c.github.io/webdriver-bidi/#type-network-CookieHeader
-pub(crate) fn cookie_name_and_value(
-    obj: &Map<String, Value>,
-) -> Result<(String, String), BidiError> {
-    let name = require_str(obj, "name")?.to_owned();
-    let value = obj
-        .get("value")
-        .ok_or_else(|| BidiError::invalid_argument("cookie.value is required"))?;
-    let value = String::from_utf8(decode_bytes_value(value)?)
-        .map_err(|_| BidiError::invalid_argument("cookie value must be UTF-8"))?;
-    Ok((name, value))
+pub(crate) fn cookie_name_and_value(header: &CookieHeader) -> Result<(String, String), BidiError> {
+    Ok((header.name.clone(), bytes_string(&header.value)?))
 }
 
-fn parse_cookie_filter(val: Option<&Value>) -> Result<CookieFilter, BidiError> {
-    let Some(val) = val else {
+fn parse_cookie_filter(filter: Option<BidiCookieFilter>) -> Result<CookieFilter, BidiError> {
+    let Some(filter) = filter else {
         return Ok(CookieFilter::default());
     };
-    let obj = require_object(val, "filter")?;
-    let name = optional_str(obj, "name")?.map(str::to_owned);
-    let value = match obj.get("value") {
-        None => None,
-        Some(v) => {
-            let bytes = decode_bytes_value(v)?;
-            Some(
-                String::from_utf8(bytes)
-                    .map_err(|_| BidiError::invalid_argument("cookie value must be UTF-8"))?,
-            )
-        }
-    };
-    let domain = optional_str(obj, "domain")?.map(str::to_owned);
-    let path = optional_str(obj, "path")?.map(str::to_owned);
-    let size = match obj.get("size") {
-        None => None,
-        Some(v) => Some(
-            v.as_u64()
-                .and_then(|n| usize::try_from(n).ok())
-                .ok_or_else(|| {
-                    BidiError::invalid_argument("size must be a non-negative integer")
-                })?,
-        ),
-    };
-    let http_only = optional_bool(obj, "httpOnly")?;
-    let secure = optional_bool(obj, "secure")?;
-    let same_site = match optional_str(obj, "sameSite")? {
-        None => None,
-        Some(raw) => Some(parse_same_site(raw)?),
-    };
-    let expiry = match obj.get("expiry") {
-        None => None,
-        Some(v) => Some(
-            v.as_u64()
-                .ok_or_else(|| BidiError::invalid_argument("expiry must be an integer"))?,
-        ),
-    };
     Ok(CookieFilter {
-        name,
-        value,
-        domain,
-        path,
-        size,
-        http_only,
-        secure,
-        same_site,
-        expiry,
+        name: filter.name,
+        value: match filter.value {
+            None => None,
+            Some(value) => Some(bytes_string(&value)?),
+        },
+        domain: filter.domain,
+        path: filter.path,
+        size: match filter.size {
+            None => None,
+            Some(size) => {
+                Some(usize::try_from(size.get()).map_err(|_| {
+                    BidiError::invalid_argument("size must be a non-negative integer")
+                })?)
+            }
+        },
+        http_only: filter.http_only,
+        secure: filter.secure,
+        same_site: filter.same_site.map(browser_same_site),
+        expiry: filter.expiry.map(bidi_protocol::JsUint::get),
         partition_key: None,
     })
 }
 
-pub(crate) fn bidi_cookie_json(record: &Cookie) -> Value {
-    let mut map = Map::new();
-    map.insert("name".into(), json!(record.name));
-    map.insert(
-        "value".into(),
-        json!({
-            "type": "string",
-            "value": record.value,
-        }),
-    );
+// https://w3c.github.io/webdriver-bidi/#type-storage-Cookie
+pub(crate) fn bidi_cookie(record: &Cookie) -> BidiCookie {
     // https://w3c.github.io/webdriver-bidi/#type-storage-Cookie — Chrome and Firefox report a Domain cookie with a leading dot
-    if record.domain.is_host_only() {
-        map.insert("domain".into(), json!(record.domain.host()));
+    let domain = if record.domain.is_host_only() {
+        record.domain.host().to_owned()
     } else {
-        map.insert("domain".into(), json!(format!(".{}", record.domain.host())));
-    }
-    map.insert("path".into(), json!(record.path));
-    map.insert("size".into(), json!(record.name.len() + record.value.len()));
-    map.insert("httpOnly".into(), json!(record.http_only));
-    map.insert("secure".into(), json!(record.secure));
-    map.insert("sameSite".into(), json!(same_site_str(record.same_site)));
-    if let Some(expiry) = record.expiry
-        && let Ok(since) = expiry.duration_since(UNIX_EPOCH)
-    {
-        map.insert("expiry".into(), json!(since.as_secs()));
-    }
-    Value::Object(map)
-}
-
-fn parse_expiry_secs(v: &Value) -> Result<u64, BidiError> {
-    if let Some(secs) = v.as_u64() {
-        return Ok(secs);
-    }
-    match parse_safe_integer(v, IntegralFloat::Accept) {
-        Ok(number) if number >= 0 => Ok(number.unsigned_abs()),
-        Ok(_) | Err(SafeIntegerError::NotInteger | SafeIntegerError::OutOfRange { .. }) => Err(
-            BidiError::invalid_argument("expiry must be a non-negative integer"),
+        format!(".{}", record.domain.host())
+    };
+    BidiCookie {
+        name: record.name.clone(),
+        value: BytesValue::StringValue(StringValue {
+            r#type: StringValueType::String,
+            value: record.value.clone(),
+        }),
+        domain,
+        path: record.path.clone(),
+        size: JsUint::saturating(
+            u64::try_from(record.name.len())
+                .unwrap_or(u64::MAX)
+                .saturating_add(u64::try_from(record.value.len()).unwrap_or(u64::MAX)),
         ),
+        http_only: record.http_only,
+        secure: record.secure,
+        same_site: bidi_same_site(record.same_site),
+        expiry: record
+            .expiry
+            .and_then(|expiry| expiry.duration_since(UNIX_EPOCH).ok())
+            .map(|since| JsUint::saturating(since.as_secs())),
+        extensible: Map::new(),
     }
 }
 
 // https://w3c.github.io/webdriver-bidi/#command-storage-getCookies
-pub(crate) async fn get_cookies(state: &Arc<BidiState>, params: &Value) -> BidiResult {
-    let map = require_object(params, "params")?;
-    let partition = resolve_partition(state, map.get("partition")).await?;
-    let mut filter = parse_cookie_filter(map.get("filter"))?;
+pub(crate) async fn get_cookies(
+    state: &Arc<BidiState>,
+    params: GetCookiesParameters,
+) -> BidiResult<GetCookiesResult> {
+    let partition = resolve_partition(state, params.partition.as_ref()).await?;
+    let mut filter = parse_cookie_filter(params.filter)?;
     if let Some(key) = partition
         .cookie_partition_key()
         .and_then(|key| Site::parse(&key))
@@ -239,36 +220,35 @@ pub(crate) async fn get_cookies(state: &Arc<BidiState>, params: &Value) -> BidiR
         .browser
         .matching_cookie_records(&partition.user_context, &filter)
         .map_err(|err| BidiError::unknown_error(err.to_string()))?;
-    let cookies: Vec<Value> = records.iter().map(bidi_cookie_json).collect();
-    Ok(json!({
-        "cookies": cookies,
-        "partitionKey": partition.key_json(),
-    }))
+    Ok(GetCookiesResult {
+        cookies: records.iter().map(bidi_cookie).collect(),
+        partition_key: partition.key(),
+    })
 }
 
 // https://w3c.github.io/webdriver-bidi/#command-storage-setCookie
-pub(crate) async fn set_cookie(state: &Arc<BidiState>, params: &Value) -> BidiResult {
-    let map = require_object(params, "params")?;
-    let partition = resolve_partition(state, map.get("partition")).await?;
-    let cookie_val = map
-        .get("cookie")
-        .ok_or_else(|| BidiError::invalid_argument("cookie is required"))?;
-    let obj = require_object(cookie_val, "cookie")?;
-    let (name, value) = cookie_name_and_value(obj)?;
-    let domain = require_str(obj, "domain")?;
-    let path = optional_str(obj, "path")?.unwrap_or("/");
-    let http_only = optional_bool(obj, "httpOnly")?.unwrap_or(false);
-    let secure = optional_bool(obj, "secure")?.unwrap_or(false);
-    let same_site = match optional_str(obj, "sameSite")? {
-        None => SameSite::Default,
-        Some(raw) => parse_same_site(raw)?,
+pub(crate) async fn set_cookie(
+    state: &Arc<BidiState>,
+    params: SetCookieParameters,
+) -> BidiResult<SetCookieResult> {
+    let partition = resolve_partition(state, params.partition.as_ref()).await?;
+    let cookie = params.cookie;
+    let header = CookieHeader {
+        name: cookie.name,
+        value: cookie.value,
     };
-    let expiry = match obj.get("expiry") {
+    let (name, value) = cookie_name_and_value(&header)?;
+    let domain = CookieDomain::from_attribute(&cookie.domain)
+        .ok_or_else(|| BidiError::invalid_argument("invalid domain"))?;
+    let path = cookie.path.unwrap_or_else(|| "/".to_owned());
+    let http_only = cookie.http_only.unwrap_or(false);
+    let secure = cookie.secure.unwrap_or(false);
+    let same_site = cookie.same_site.map_or_default(browser_same_site);
+    let expiry = match cookie.expiry {
         None => None,
-        Some(v) => {
-            let secs = parse_expiry_secs(v)?;
+        Some(secs) => {
             let time = UNIX_EPOCH
-                .checked_add(Duration::from_secs(secs))
+                .checked_add(Duration::from_secs(secs.get()))
                 .ok_or_else(|| BidiError::invalid_argument("expiry out of range"))?;
             Some(time)
         }
@@ -280,9 +260,8 @@ pub(crate) async fn set_cookie(state: &Arc<BidiState>, params: &Value) -> BidiRe
             &DirectCookie {
                 name,
                 value,
-                domain: CookieDomain::from_attribute(domain)
-                    .ok_or_else(|| BidiError::invalid_argument("invalid domain"))?,
-                path: path.to_owned(),
+                domain,
+                path,
                 secure,
                 http_only,
                 same_site,
@@ -296,14 +275,18 @@ pub(crate) async fn set_cookie(state: &Arc<BidiState>, params: &Value) -> BidiRe
     if !stored {
         return Err(BidiError::unable_to_set_cookie("cookie rejected"));
     }
-    Ok(json!({ "partitionKey": partition.key_json() }))
+    Ok(SetCookieResult {
+        partition_key: partition.key(),
+    })
 }
 
 // https://w3c.github.io/webdriver-bidi/#command-storage-deleteCookies
-pub(crate) async fn delete_cookies(state: &Arc<BidiState>, params: &Value) -> BidiResult {
-    let map = require_object(params, "params")?;
-    let partition = resolve_partition(state, map.get("partition")).await?;
-    let mut filter = parse_cookie_filter(map.get("filter"))?;
+pub(crate) async fn delete_cookies(
+    state: &Arc<BidiState>,
+    params: DeleteCookiesParameters,
+) -> BidiResult<DeleteCookiesResult> {
+    let partition = resolve_partition(state, params.partition.as_ref()).await?;
+    let mut filter = parse_cookie_filter(params.filter)?;
     if let Some(key) = partition
         .cookie_partition_key()
         .and_then(|key| Site::parse(&key))
@@ -314,5 +297,7 @@ pub(crate) async fn delete_cookies(state: &Arc<BidiState>, params: &Value) -> Bi
         .browser
         .delete_cookies(&partition.user_context, &filter)
         .map_err(|err| BidiError::unknown_error(err.to_string()))?;
-    Ok(json!({ "partitionKey": partition.key_json() }))
+    Ok(DeleteCookiesResult {
+        partition_key: partition.key(),
+    })
 }

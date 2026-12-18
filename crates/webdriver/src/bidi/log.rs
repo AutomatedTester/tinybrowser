@@ -3,12 +3,22 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use browser::{ConsoleLevel, FrameId, RemoteValue, StackFrame, TabEvent, TabHandle, TabId};
+use bidi_protocol::log::{
+    ConsoleLogEntry, ConsoleLogEntryType, Entry, JavascriptLogEntry, JavascriptLogEntryType, Level,
+};
+use bidi_protocol::script::{
+    BigIntValue, BigIntValueType, BooleanValue, BooleanValueType, NullValue, NullValueType,
+    NumberValue, NumberValueType, NumberValueValue, PrimitiveProtocolValue, Realm, RemoteValue,
+    Source, SpecialNumber, StackTrace, StringValue, StringValueType, UndefinedValue,
+    UndefinedValueType,
+};
+use bidi_protocol::{JsUint, Nullable};
+use browser::{ConsoleLevel, FrameId, StackFrame, TabEvent, TabHandle, TabId};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use crate::bidi::BidiState;
-use crate::bidi::protocol::runtime_js;
+use crate::bidi::protocol::{browsing_context_id, runtime_js, user_context_id};
 use crate::session::format_context_id;
 
 // https://w3c.github.io/webdriver-bidi/#module-log
@@ -66,31 +76,25 @@ pub(crate) async fn forward_console_call(
     let Some((level, method)) = level_and_method(level) else {
         return;
     };
-    let context = format_context_id(tab_id, frame);
     let raw_args: Vec<Value> = serde_json::from_str(&args).unwrap_or_default();
-    let args = serialize_args(tab, frame, world.as_deref(), &context, &raw_args).await;
+    let args = serialize_args(tab, tab_id, frame, world.as_deref(), &raw_args).await;
     let realm = source_realm(state, tab_id, frame, world.as_deref()).await;
     let user_context = tab.user_context().clone();
-    state
-        .emit_or_buffer_log(
-            tab_id,
-            user_context.clone(),
-            json!({
-                "type": "console",
-                "level": level,
-                "source": {
-                    "realm": realm,
-                    "context": context,
-                    "userContext": user_context.as_str(),
-                },
-                "text": console_text(&args),
-                "timestamp": timestamp,
-                "stackTrace": { "callFrames": stack },
-                "method": method,
-                "args": args,
-            }),
-        )
-        .await;
+    let entry = Entry::ConsoleLogEntry(ConsoleLogEntry {
+        level,
+        source: Source {
+            realm,
+            context: Some(browsing_context_id(tab_id, frame)),
+            user_context: Some(user_context_id(&user_context)),
+        },
+        text: Nullable::Value(console_text(&args)),
+        timestamp: JsUint::saturating(timestamp),
+        stack_trace: Some(stack_trace(stack)),
+        r#type: ConsoleLogEntryType::Console,
+        method: method.to_owned(),
+        args,
+    });
+    state.emit_or_buffer_log(tab_id, user_context, entry).await;
 }
 
 // https://w3c.github.io/webdriver-bidi/#error-reporting-steps
@@ -112,8 +116,7 @@ pub(crate) async fn forward_reported_error(
     else {
         return;
     };
-    let context = format_context_id(tab_id, frame);
-    let text = text.strip_prefix("Uncaught ").unwrap_or(&text);
+    let text = text.strip_prefix("Uncaught ").unwrap_or(&text).to_owned();
     let mut frames = stack;
     if frames.is_empty() && !filename.is_empty() {
         frames.push(StackFrame {
@@ -125,24 +128,34 @@ pub(crate) async fn forward_reported_error(
     }
     let realm = source_realm(state, tab_id, frame, None).await;
     let user_context = tab.user_context().clone();
-    state
-        .emit_or_buffer_log(
-            tab_id,
-            user_context.clone(),
-            json!({
-                "type": "javascript",
-                "level": "error",
-                "source": {
-                    "realm": realm,
-                    "context": context,
-                    "userContext": user_context.as_str(),
-                },
-                "text": text,
-                "timestamp": timestamp,
-                "stackTrace": { "callFrames": frames },
-            }),
-        )
-        .await;
+    let entry = Entry::JavascriptLogEntry(JavascriptLogEntry {
+        level: Level::Error,
+        source: Source {
+            realm,
+            context: Some(browsing_context_id(tab_id, frame)),
+            user_context: Some(user_context_id(&user_context)),
+        },
+        text: Nullable::Value(text),
+        timestamp: JsUint::saturating(timestamp),
+        stack_trace: Some(stack_trace(frames)),
+        r#type: JavascriptLogEntryType::Javascript,
+    });
+    state.emit_or_buffer_log(tab_id, user_context, entry).await;
+}
+
+// https://w3c.github.io/webdriver-bidi/#type-script-StackTrace
+pub(crate) fn stack_trace(frames: Vec<StackFrame>) -> StackTrace {
+    StackTrace {
+        call_frames: frames
+            .into_iter()
+            .map(|frame| bidi_protocol::script::StackFrame {
+                column_number: JsUint::from(frame.column_number),
+                function_name: frame.function_name,
+                line_number: JsUint::from(frame.line_number),
+                url: frame.url,
+            })
+            .collect(),
+    }
 }
 
 // https://w3c.github.io/webdriver-bidi/#get-the-source
@@ -151,33 +164,33 @@ async fn source_realm(
     tab_id: TabId,
     frame: FrameId,
     world: Option<&str>,
-) -> String {
+) -> Realm {
     let mut realms = state.realms.lock().await;
-    match world {
+    Realm(match world {
         Some(name) => realms.sandbox(tab_id, frame, name).0,
         None => realms.window(tab_id, frame).0,
-    }
+    })
 }
 
 // https://w3c.github.io/webdriver-bidi/#console-steps
-pub(crate) fn level_and_method(level: ConsoleLevel) -> Option<(&'static str, &'static str)> {
+pub(crate) fn level_and_method(level: ConsoleLevel) -> Option<(Level, &'static str)> {
     Some(match level {
-        ConsoleLevel::Log => ("info", "log"),
-        ConsoleLevel::Debug => ("debug", "debug"),
-        ConsoleLevel::Info => ("info", "info"),
-        ConsoleLevel::Warning => ("warn", "warn"),
-        ConsoleLevel::Error => ("error", "error"),
-        ConsoleLevel::Assert => ("error", "assert"),
-        ConsoleLevel::Trace => ("debug", "trace"),
-        ConsoleLevel::Dir => ("info", "dir"),
-        ConsoleLevel::DirXml => ("info", "dirxml"),
-        ConsoleLevel::Table => ("info", "table"),
-        ConsoleLevel::StartGroup => ("info", "group"),
-        ConsoleLevel::StartGroupCollapsed => ("info", "groupCollapsed"),
-        ConsoleLevel::EndGroup => ("info", "groupEnd"),
-        ConsoleLevel::Count => ("info", "count"),
-        ConsoleLevel::TimeLog => ("info", "timeLog"),
-        ConsoleLevel::TimeEnd => ("info", "timeEnd"),
+        ConsoleLevel::Log => (Level::Info, "log"),
+        ConsoleLevel::Debug => (Level::Debug, "debug"),
+        ConsoleLevel::Info => (Level::Info, "info"),
+        ConsoleLevel::Warning => (Level::Warn, "warn"),
+        ConsoleLevel::Error => (Level::Error, "error"),
+        ConsoleLevel::Assert => (Level::Error, "assert"),
+        ConsoleLevel::Trace => (Level::Debug, "trace"),
+        ConsoleLevel::Dir => (Level::Info, "dir"),
+        ConsoleLevel::DirXml => (Level::Info, "dirxml"),
+        ConsoleLevel::Table => (Level::Info, "table"),
+        ConsoleLevel::StartGroup => (Level::Info, "group"),
+        ConsoleLevel::StartGroupCollapsed => (Level::Info, "groupCollapsed"),
+        ConsoleLevel::EndGroup => (Level::Info, "groupEnd"),
+        ConsoleLevel::Count => (Level::Info, "count"),
+        ConsoleLevel::TimeLog => (Level::Info, "timeLog"),
+        ConsoleLevel::TimeEnd => (Level::Info, "timeEnd"),
         ConsoleLevel::Clear => return None,
     })
 }
@@ -185,12 +198,12 @@ pub(crate) fn level_and_method(level: ConsoleLevel) -> Option<(&'static str, &'s
 // https://w3c.github.io/webdriver-bidi/#serialize-as-a-remote-value
 async fn serialize_args(
     tab: &TabHandle,
+    tab_id: TabId,
     frame: FrameId,
     world: Option<&str>,
-    context: &str,
     raw_args: &[Value],
-) -> Vec<Value> {
-    let mut args: Vec<Value> = raw_args.iter().map(primitive_remote_value).collect();
+) -> Vec<RemoteValue> {
+    let mut args: Vec<RemoteValue> = raw_args.iter().map(primitive_remote_value).collect();
     let handles: Vec<(usize, &str)> = raw_args
         .iter()
         .enumerate()
@@ -212,7 +225,7 @@ async fn serialize_args(
          }}));\n\
          }})()",
         ids = json!(ids),
-        context = json!(context),
+        context = json!(format_context_id(tab_id, frame)),
     );
     let source = match world {
         Some(world) => browser::ScriptSource::Isolated {
@@ -228,77 +241,140 @@ async fn serialize_args(
             timeout: Some(Duration::from_secs(5)),
         })
         .await;
-    let Ok(RemoteValue::String(json_text)) = serialized else {
+    let Ok(browser::RemoteValue::String(json_text)) = serialized else {
         return args;
     };
-    let Ok(values) = serde_json::from_str::<Vec<Value>>(&json_text) else {
-        return args;
+    let values = match serde_json::from_str::<Vec<Option<RemoteValue>>>(&json_text) {
+        Ok(values) => values,
+        Err(error) => {
+            logging::error!(target: "bidi", "console arguments are not RemoteValues: {error}");
+            return args;
+        }
     };
     for ((index, _), value) in handles.iter().zip(values) {
-        if !value.is_null() {
-            args[*index] = value;
+        if let (Some(value), Some(slot)) = (value, args.get_mut(*index)) {
+            *slot = value;
         }
     }
     args
 }
 
+fn primitive(value: PrimitiveProtocolValue) -> RemoteValue {
+    RemoteValue::PrimitiveProtocolValue(value)
+}
+
+pub(crate) fn remote_undefined() -> RemoteValue {
+    primitive(PrimitiveProtocolValue::UndefinedValue(UndefinedValue {
+        r#type: UndefinedValueType::Undefined,
+    }))
+}
+
+fn remote_number(value: NumberValueValue) -> RemoteValue {
+    primitive(PrimitiveProtocolValue::NumberValue(NumberValue {
+        r#type: NumberValueType::Number,
+        value,
+    }))
+}
+
+// https://w3c.github.io/webdriver-bidi/#type-script-PrimitiveProtocolValue
+fn special_number(text: &str) -> Option<SpecialNumber> {
+    match text {
+        "NaN" => Some(SpecialNumber::NaN),
+        "-0" => Some(SpecialNumber::NegativeZero),
+        "Infinity" => Some(SpecialNumber::Infinity),
+        "-Infinity" => Some(SpecialNumber::NegativeInfinity),
+        _ => None,
+    }
+}
+
 // https://w3c.github.io/webdriver-bidi/#serialize-primitive-protocol-value
-fn primitive_remote_value(val: &Value) -> Value {
+fn primitive_remote_value(val: &Value) -> RemoteValue {
     let typ = val
         .get("type")
         .and_then(Value::as_str)
         .unwrap_or("undefined");
     let unserializable = val.get("unserializableValue").and_then(Value::as_str);
     match typ {
-        "boolean" => {
-            json!({"type": "boolean", "value": val.get("value").cloned().unwrap_or(json!(false))})
-        }
-        "number" => match unserializable {
-            Some(text) => json!({"type": "number", "value": text}),
-            None => {
-                json!({"type": "number", "value": val.get("value").cloned().unwrap_or(json!(0))})
-            }
+        "boolean" => primitive(PrimitiveProtocolValue::BooleanValue(BooleanValue {
+            r#type: BooleanValueType::Boolean,
+            value: val.get("value").and_then(Value::as_bool).unwrap_or(false),
+        })),
+        "number" => match unserializable.and_then(special_number) {
+            Some(special) => remote_number(NumberValueValue::SpecialNumber(special)),
+            None => remote_number(NumberValueValue::Number(
+                val.get("value").and_then(Value::as_f64).unwrap_or(0.0),
+            )),
         },
-        "string" => {
-            json!({"type": "string", "value": val.get("value").cloned().unwrap_or(json!(""))})
-        }
-        "bigint" => json!({
-            "type": "bigint",
-            "value": unserializable.unwrap_or("0").trim_end_matches('n'),
+        "string" => primitive(PrimitiveProtocolValue::StringValue(StringValue {
+            r#type: StringValueType::String,
+            value: val
+                .get("value")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+        })),
+        "bigint" => primitive(PrimitiveProtocolValue::BigIntValue(BigIntValue {
+            r#type: BigIntValueType::Bigint,
+            value: unserializable
+                .unwrap_or("0")
+                .trim_end_matches('n')
+                .to_owned(),
+        })),
+        "symbol" => RemoteValue::SymbolRemoteValue(bidi_protocol::script::SymbolRemoteValue {
+            r#type: bidi_protocol::script::SymbolRemoteValueType::Symbol,
+            handle: None,
+            internal_id: None,
         }),
-        "symbol" => json!({"type": "symbol"}),
-        "function" => json!({"type": "function"}),
+        "function" => {
+            RemoteValue::FunctionRemoteValue(bidi_protocol::script::FunctionRemoteValue {
+                r#type: bidi_protocol::script::FunctionRemoteValueType::Function,
+                handle: None,
+                internal_id: None,
+            })
+        }
         "object" => match val.get("subtype").and_then(Value::as_str) {
-            Some("null") => json!({"type": "null"}),
-            Some("array") => json!({"type": "array"}),
-            Some("node") => json!({"type": "node"}),
-            _ => json!({"type": "object"}),
+            Some("null") => primitive(PrimitiveProtocolValue::NullValue(NullValue {
+                r#type: NullValueType::Null,
+            })),
+            Some("array") => {
+                RemoteValue::ArrayRemoteValue(bidi_protocol::script::ArrayRemoteValue {
+                    r#type: bidi_protocol::script::ArrayRemoteValueType::Array,
+                    handle: None,
+                    internal_id: None,
+                    value: None,
+                })
+            }
+            Some("node") => RemoteValue::NodeRemoteValue(bidi_protocol::script::NodeRemoteValue {
+                r#type: bidi_protocol::script::NodeRemoteValueType::Node,
+                shared_id: None,
+                handle: None,
+                internal_id: None,
+                value: None,
+            }),
+            _ => RemoteValue::ObjectRemoteValue(bidi_protocol::script::ObjectRemoteValue {
+                r#type: bidi_protocol::script::ObjectRemoteValueType::Object,
+                handle: None,
+                internal_id: None,
+                value: None,
+            }),
         },
-        _ => json!({"type": "undefined"}),
+        _ => remote_undefined(),
     }
 }
 
 // https://w3c.github.io/webdriver-bidi/#console-steps
-pub(crate) fn console_text(args: &[Value]) -> String {
+pub(crate) fn console_text(args: &[RemoteValue]) -> String {
     let mut parts: Vec<String> = Vec::new();
     let mut rest = args.iter();
-    if let Some(first) = args.first()
-        && let Some(format) = string_value(first)
-        && has_format_specifier(format)
+    if let Some(RemoteValue::PrimitiveProtocolValue(PrimitiveProtocolValue::StringValue(first))) =
+        args.first()
+        && has_format_specifier(&first.value)
     {
         let _ = rest.next();
-        parts.push(format_with(format, &mut rest));
+        parts.push(format_with(&first.value, &mut rest));
     }
     parts.extend(rest.map(arg_text));
     parts.join(" ")
-}
-
-fn string_value(val: &Value) -> Option<&str> {
-    if val.get("type").and_then(Value::as_str) == Some("string") {
-        val.get("value").and_then(Value::as_str)
-    } else {
-        None
-    }
 }
 
 // https://console.spec.whatwg.org/#formatting-specifiers
@@ -313,7 +389,7 @@ fn has_format_specifier(text: &str) -> bool {
 }
 
 // https://console.spec.whatwg.org/#formatter
-fn format_with<'a>(format: &str, args: &mut impl Iterator<Item = &'a Value>) -> String {
+fn format_with<'a>(format: &str, args: &mut impl Iterator<Item = &'a RemoteValue>) -> String {
     let mut out = String::new();
     let mut chars = format.chars().peekable();
     while let Some(c) = chars.next() {
@@ -344,84 +420,103 @@ fn format_with<'a>(format: &str, args: &mut impl Iterator<Item = &'a Value>) -> 
     out
 }
 
-fn number_text(arg: &Value, integer: bool) -> String {
-    let typ = arg.get("type").and_then(Value::as_str);
-    let value = arg.get("value");
-    match (typ, value) {
-        (Some("number"), Some(Value::Number(n))) => n.as_f64().map_or_else(
-            || "NaN".to_owned(),
-            |f| {
-                if integer {
-                    format!("{}", f.trunc())
-                } else {
-                    format!("{f}")
-                }
-            },
-        ),
-        (Some("number"), Some(Value::String(s))) if s == "-0" => "0".to_owned(),
-        (Some("number"), Some(Value::String(s))) => s.clone(),
-        (Some("bigint"), Some(Value::String(s))) if integer => s.clone(),
+fn number_text(arg: &RemoteValue, integer: bool) -> String {
+    match arg {
+        RemoteValue::PrimitiveProtocolValue(PrimitiveProtocolValue::NumberValue(number)) => {
+            match number.value {
+                NumberValueValue::Number(value) if integer => format!("{}", value.trunc()),
+                NumberValueValue::Number(value) => format!("{value}"),
+                NumberValueValue::SpecialNumber(SpecialNumber::NegativeZero) => "0".to_owned(),
+                NumberValueValue::SpecialNumber(special) => special.as_str().to_owned(),
+            }
+        }
+        RemoteValue::PrimitiveProtocolValue(PrimitiveProtocolValue::BigIntValue(bigint))
+            if integer =>
+        {
+            bigint.value.clone()
+        }
         _ => "NaN".to_owned(),
     }
 }
 
 // https://w3c.github.io/webdriver-bidi/#console-steps
-fn arg_text(val: &Value) -> String {
-    let typ = val
-        .get("type")
-        .and_then(Value::as_str)
-        .unwrap_or("undefined");
-    let value = val.get("value");
-    match typ {
-        "string" | "bigint" => value.and_then(Value::as_str).unwrap_or_default().to_owned(),
-        "number" => match value {
-            Some(Value::String(s)) if s == "-0" => "0".to_owned(),
-            Some(Value::String(s)) => s.clone(),
-            Some(Value::Number(n)) => n.to_string(),
-            _ => String::new(),
+fn arg_text(val: &RemoteValue) -> String {
+    match val {
+        RemoteValue::PrimitiveProtocolValue(value) => match value {
+            PrimitiveProtocolValue::StringValue(StringValue { value, .. })
+            | PrimitiveProtocolValue::BigIntValue(BigIntValue { value, .. }) => value.clone(),
+            PrimitiveProtocolValue::NumberValue(number) => match number.value {
+                NumberValueValue::Number(value) => format!("{value}"),
+                NumberValueValue::SpecialNumber(SpecialNumber::NegativeZero) => "0".to_owned(),
+                NumberValueValue::SpecialNumber(special) => special.as_str().to_owned(),
+            },
+            PrimitiveProtocolValue::BooleanValue(boolean) => boolean.value.to_string(),
+            PrimitiveProtocolValue::NullValue(_) => "null".to_owned(),
+            PrimitiveProtocolValue::UndefinedValue(_) => "undefined".to_owned(),
         },
-        "boolean" => value.map_or_else(String::new, ToString::to_string),
-        "null" | "undefined" => typ.to_owned(),
-        "array" => sized("Array", value),
-        "object" => sized("Object", value),
-        "set" => sized("Set", value),
-        "map" => sized("Map", value),
-        other => other.to_owned(),
+        RemoteValue::ArrayRemoteValue(array) => sized("Array", array.value.as_ref().map(Vec::len)),
+        RemoteValue::ObjectRemoteValue(object) => {
+            sized("Object", object.value.as_ref().map(Vec::len))
+        }
+        RemoteValue::SetRemoteValue(set) => sized("Set", set.value.as_ref().map(Vec::len)),
+        RemoteValue::MapRemoteValue(map) => sized("Map", map.value.as_ref().map(Vec::len)),
+        RemoteValue::SymbolRemoteValue(_) => "symbol".to_owned(),
+        RemoteValue::FunctionRemoteValue(_) => "function".to_owned(),
+        RemoteValue::RegExpRemoteValue(_) => "regexp".to_owned(),
+        RemoteValue::DateRemoteValue(_) => "date".to_owned(),
+        RemoteValue::WeakMapRemoteValue(_) => "weakmap".to_owned(),
+        RemoteValue::WeakSetRemoteValue(_) => "weakset".to_owned(),
+        RemoteValue::GeneratorRemoteValue(_) => "generator".to_owned(),
+        RemoteValue::ErrorRemoteValue(_) => "error".to_owned(),
+        RemoteValue::ProxyRemoteValue(_) => "proxy".to_owned(),
+        RemoteValue::PromiseRemoteValue(_) => "promise".to_owned(),
+        RemoteValue::TypedArrayRemoteValue(_) => "typedarray".to_owned(),
+        RemoteValue::ArrayBufferRemoteValue(_) => "arraybuffer".to_owned(),
+        RemoteValue::NodeListRemoteValue(_) => "nodelist".to_owned(),
+        RemoteValue::HtmlCollectionRemoteValue(_) => "htmlcollection".to_owned(),
+        RemoteValue::NodeRemoteValue(_) => "node".to_owned(),
+        RemoteValue::WindowProxyRemoteValue(_) => "window".to_owned(),
     }
 }
 
-fn sized(name: &str, value: Option<&Value>) -> String {
-    match value.and_then(Value::as_array) {
-        Some(items) => format!("{name}({})", items.len()),
+fn sized(name: &str, len: Option<usize>) -> String {
+    match len {
+        Some(len) => format!("{name}({len})"),
         None => name.to_owned(),
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use bidi_protocol::script::RemoteValue;
     use browser::{ConsoleLevel, StackFrame};
     use serde_json::json;
 
-    use super::{console_text, level_and_method, primitive_remote_value};
+    use super::{console_text, level_and_method, primitive_remote_value, stack_trace};
+    use bidi_protocol::log::Level;
+
+    fn values(raw: serde_json::Value) -> Vec<RemoteValue> {
+        serde_json::from_value(raw).expect("test values are RemoteValues")
+    }
 
     // https://console.spec.whatwg.org/#method-attributes
     #[test]
     fn console_methods_match_the_console_spec() {
         assert_eq!(
             level_and_method(ConsoleLevel::TimeLog),
-            Some(("info", "timeLog"))
+            Some((Level::Info, "timeLog"))
         );
         assert_eq!(
             level_and_method(ConsoleLevel::DirXml),
-            Some(("info", "dirxml"))
+            Some((Level::Info, "dirxml"))
         );
         assert_eq!(
             level_and_method(ConsoleLevel::Warning),
-            Some(("warn", "warn"))
+            Some((Level::Warn, "warn"))
         );
         assert_eq!(
             level_and_method(ConsoleLevel::TimeEnd),
-            Some(("info", "timeEnd"))
+            Some((Level::Info, "timeEnd"))
         );
         assert_eq!(level_and_method(ConsoleLevel::Clear), None);
     }
@@ -436,7 +531,7 @@ mod tests {
             column_number: 41,
         }];
         assert_eq!(
-            json!({ "callFrames": frames }),
+            serde_json::to_value(stack_trace(frames)).expect("a stack trace serializes"),
             json!({ "callFrames": [{
                 "functionName": "foo",
                 "url": "https://a.test/",
@@ -448,15 +543,15 @@ mod tests {
 
     #[test]
     fn text_joins_primitives_and_summarises_objects() {
-        let args = vec![
-            json!({"type": "string", "value": "test2: 0.1 ms"}),
-            json!({"type": "string", "value": "foo"}),
-            json!({"type": "array", "value": [{"type": "number", "value": 1}]}),
-            json!({"type": "number", "value": 42}),
-            json!({"type": "number", "value": "-0"}),
-            json!({"type": "undefined"}),
-            json!({"type": "error"}),
-        ];
+        let args = values(json!([
+            {"type": "string", "value": "test2: 0.1 ms"},
+            {"type": "string", "value": "foo"},
+            {"type": "array", "value": [{"type": "number", "value": 1}]},
+            {"type": "number", "value": 42},
+            {"type": "number", "value": "-0"},
+            {"type": "undefined"},
+            {"type": "error"},
+        ]));
         assert_eq!(
             console_text(&args),
             "test2: 0.1 ms foo Array(1) 42 0 undefined error"
@@ -465,27 +560,33 @@ mod tests {
 
     #[test]
     fn text_applies_format_specifiers() {
-        let args = vec![
-            json!({"type": "string", "value": "%s is %d years and %f%c!"}),
-            json!({"type": "string", "value": "Bob"}),
-            json!({"type": "number", "value": 42.7}),
-            json!({"type": "number", "value": 1.5}),
-            json!({"type": "string", "value": "color: red"}),
-            json!({"type": "object", "value": [["a", {"type": "number", "value": 1}]]}),
-        ];
+        let args = values(json!([
+            {"type": "string", "value": "%s is %d years and %f%c!"},
+            {"type": "string", "value": "Bob"},
+            {"type": "number", "value": 42.7},
+            {"type": "number", "value": 1.5},
+            {"type": "string", "value": "color: red"},
+            {"type": "object", "value": [["a", {"type": "number", "value": 1}]]},
+        ]));
         assert_eq!(console_text(&args), "Bob is 42 years and 1.5! Object(1)");
-        let unused = vec![json!({"type": "string", "value": "100%s done"})];
+        let unused = values(json!([{"type": "string", "value": "100%s done"}]));
         assert_eq!(console_text(&unused), "100%s done");
     }
 
     #[test]
     fn primitives_keep_unserializable_numbers() {
         assert_eq!(
-            primitive_remote_value(&json!({"type": "number", "unserializableValue": "-0"})),
+            serde_json::to_value(primitive_remote_value(
+                &json!({"type": "number", "unserializableValue": "-0"})
+            ))
+            .expect("a remote value serializes"),
             json!({"type": "number", "value": "-0"})
         );
         assert_eq!(
-            primitive_remote_value(&json!({"type": "object", "subtype": "null", "value": null})),
+            serde_json::to_value(primitive_remote_value(
+                &json!({"type": "object", "subtype": "null", "value": null})
+            ))
+            .expect("a remote value serializes"),
             json!({"type": "null"})
         );
     }

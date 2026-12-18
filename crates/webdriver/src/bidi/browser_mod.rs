@@ -1,49 +1,87 @@
 // https://w3c.github.io/webdriver-bidi/#module-browser
 
+use crate::bidi::protocol::encode;
+use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use browser::{FrameId, TabId, UserContextId, UserContextOptions};
+use bidi_protocol::browser::{
+    ClientWindowInfo, ClientWindowInfoState, CreateUserContextParameters, CreateUserContextResult,
+    GetClientWindowsResult, GetUserContextsResult, RemoveUserContextParameters,
+    SetClientWindowStateParameters, SetDownloadBehaviorParameters, UserContextInfo,
+};
+use bidi_protocol::session::{ProxyConfiguration, UserPromptHandler, UserPromptHandlerType};
+use bidi_protocol::{EmptyResult, JsInt, JsUint, NonEmpty, Nullable};
+use browser::{
+    FrameId, PromptBehavior, PromptBehaviorMap, TabId, UserContextId, UserContextOptions,
+};
 #[cfg(not(target_family = "wasm"))]
 use browser::{Proxy, ProxyRules, SocksProxy, SocksVersion};
-use serde_json::{Value, json};
 
 use crate::bidi::BidiState;
-use crate::bidi::protocol::{BidiError, BidiResult, optional_bool, require_object, require_str};
+use crate::bidi::protocol::{BidiError, BidiResult, user_context_id};
 use crate::lock;
-use crate::session::{
-    CapabilityError, IntegralFloat, SCREEN_SIZE, SafeIntegerError, format_context_id,
-    parse_bidi_prompt_handler, parse_context_id, parse_safe_integer, validate_proxy_object,
-};
+use crate::session::{SCREEN_SIZE, format_context_id, is_valid_proxy_host, parse_context_id};
+
+// https://w3c.github.io/webdriver-bidi/#module-browser
+pub(crate) async fn dispatch(
+    state: &Arc<BidiState>,
+    command: bidi_protocol::browser::Command,
+) -> BidiResult<Value> {
+    match command {
+        bidi_protocol::browser::Command::Close(_) => encode(Ok(close(state))),
+        bidi_protocol::browser::Command::CreateUserContext(params) => {
+            encode(create_user_context(state, params).await)
+        }
+        bidi_protocol::browser::Command::GetUserContexts(_) => encode(get_user_contexts(state)),
+        bidi_protocol::browser::Command::RemoveUserContext(params) => {
+            encode(remove_user_context(state, params).await)
+        }
+        bidi_protocol::browser::Command::GetClientWindows(_) => {
+            encode(get_client_windows(state).await)
+        }
+        bidi_protocol::browser::Command::SetClientWindowState(params) => {
+            encode(set_client_window_state(state, params).await)
+        }
+        bidi_protocol::browser::Command::SetDownloadBehavior(params) => {
+            encode(set_download_behavior(state, params).await)
+        }
+    }
+}
 
 // https://w3c.github.io/webdriver-bidi/#command-browser-close
-pub(crate) fn close(state: &Arc<BidiState>) -> Value {
+pub(crate) fn close(state: &Arc<BidiState>) -> EmptyResult {
     state.flow.request_shutdown();
-    json!({})
+    EmptyResult::default()
 }
 
 // https://w3c.github.io/webdriver-bidi/#command-browser-createUserContext
-pub(crate) async fn create_user_context(state: &Arc<BidiState>, params: &Value) -> BidiResult {
-    let map = require_object(params, "params")?;
-    let accept_insecure_certs = optional_bool(map, "acceptInsecureCerts")?;
-    if let Some(proxy) = map.get("proxy") {
-        validate_proxy_object(proxy).map_err(capability_error)?;
+pub(crate) async fn create_user_context(
+    state: &Arc<BidiState>,
+    params: CreateUserContextParameters,
+) -> BidiResult<CreateUserContextResult> {
+    if let Some(proxy) = &params.proxy {
+        validate_proxy(proxy)?;
         #[cfg(target_family = "wasm")]
         wasm_proxy(proxy)?;
     }
-    let prompt_behavior = map
-        .get("unhandledPromptBehavior")
-        .map(parse_bidi_prompt_handler)
-        .transpose()
-        .map_err(capability_error)?;
+    let prompt_behavior = params
+        .unhandled_prompt_behavior
+        .as_ref()
+        .map(prompt_behavior_map);
     let options = UserContextOptions {
-        accept_insecure_certs,
+        accept_insecure_certs: params.accept_insecure_certs,
         prompt_behavior,
         ..UserContextOptions::default()
     };
     #[cfg(not(target_family = "wasm"))]
     let options = UserContextOptions {
-        proxy: map.get("proxy").map(proxy_rules).transpose()?.flatten(),
+        proxy: params
+            .proxy
+            .as_ref()
+            .map(proxy_rules)
+            .transpose()?
+            .flatten(),
         ..options
     };
     let id = state
@@ -52,15 +90,9 @@ pub(crate) async fn create_user_context(state: &Arc<BidiState>, params: &Value) 
         .await
         .map_err(user_context_error)?;
     crate::bidi::script::apply_global_preload_scripts(state, &id).await;
-    Ok(json!({ "userContext": id.as_str() }))
-}
-
-fn capability_error(err: CapabilityError) -> BidiError {
-    match err {
-        CapabilityError::InvalidArgument(msg) | CapabilityError::SessionNotCreated(msg) => {
-            BidiError::invalid_argument(msg)
-        }
-    }
+    Ok(UserContextInfo {
+        user_context: user_context_id(&id),
+    })
 }
 
 fn user_context_error(error: browser::BrowserError) -> BidiError {
@@ -82,12 +114,73 @@ fn user_context_error(error: browser::BrowserError) -> BidiError {
     }
 }
 
+// https://w3c.github.io/webdriver-bidi/#type-session-UserPromptHandler
+fn prompt_behavior_map(handler: &UserPromptHandler) -> PromptBehaviorMap {
+    fn behavior(handler: UserPromptHandlerType) -> PromptBehavior {
+        match handler {
+            UserPromptHandlerType::Accept => PromptBehavior::Accept,
+            UserPromptHandlerType::Dismiss => PromptBehavior::Dismiss,
+            UserPromptHandlerType::Ignore => PromptBehavior::Ignore,
+        }
+    }
+    PromptBehaviorMap {
+        alert: handler.alert.map(behavior),
+        before_unload: handler.before_unload.map(behavior),
+        confirm: handler.confirm.map(behavior),
+        default: handler.default.map(behavior),
+        file: handler.file.map(behavior),
+        prompt: handler.prompt.map(behavior),
+        fallback_default: None,
+    }
+}
+
+// https://w3c.github.io/webdriver/#proxy
+// https://w3c.github.io/webdriver-bidi/#type-session-ProxyConfiguration — socksProxy and socksVersion are a pair in the CDDL group, which the generated type splits into two optional fields.
+fn validate_proxy(proxy: &ProxyConfiguration) -> Result<(), BidiError> {
+    match proxy {
+        ProxyConfiguration::ManualProxyConfiguration(manual) => {
+            for (field, host) in [
+                ("httpProxy", manual.http_proxy.as_deref()),
+                ("sslProxy", manual.ssl_proxy.as_deref()),
+            ] {
+                if let Some(host) = host
+                    && !is_valid_proxy_host(host)
+                {
+                    return Err(BidiError::invalid_argument(format!(
+                        "invalid {field}: {host}"
+                    )));
+                }
+            }
+            if manual.socks_proxy.is_some() != manual.socks_version.is_some() {
+                return Err(BidiError::invalid_argument(
+                    "socksProxy and socksVersion must be provided together",
+                ));
+            }
+            if let Some(host) = manual.socks_proxy.as_deref()
+                && !is_valid_proxy_host(host)
+            {
+                return Err(BidiError::invalid_argument(format!(
+                    "invalid socksProxy: {host}"
+                )));
+            }
+            Ok(())
+        }
+        ProxyConfiguration::AutodetectProxyConfiguration(_)
+        | ProxyConfiguration::DirectProxyConfiguration(_)
+        | ProxyConfiguration::PacProxyConfiguration(_)
+        | ProxyConfiguration::SystemProxyConfiguration(_) => Ok(()),
+    }
+}
+
 // https://w3c.github.io/webdriver-bidi/#command-browser-createUserContext
 #[cfg(target_family = "wasm")]
-fn wasm_proxy(value: &Value) -> Result<(), BidiError> {
-    match value.get("proxyType").and_then(Value::as_str) {
-        Some("system" | "direct") => Ok(()),
-        _ => Err(BidiError::unsupported_operation(
+fn wasm_proxy(proxy: &ProxyConfiguration) -> Result<(), BidiError> {
+    match proxy {
+        ProxyConfiguration::SystemProxyConfiguration(_)
+        | ProxyConfiguration::DirectProxyConfiguration(_) => Ok(()),
+        ProxyConfiguration::AutodetectProxyConfiguration(_)
+        | ProxyConfiguration::ManualProxyConfiguration(_)
+        | ProxyConfiguration::PacProxyConfiguration(_) => Err(BidiError::unsupported_operation(
             "this build cannot configure a proxy per user context",
         )),
     }
@@ -96,29 +189,26 @@ fn wasm_proxy(value: &Value) -> Result<(), BidiError> {
 // https://w3c.github.io/webdriver/#proxy
 // https://w3c.github.io/webdriver-bidi/#type-session-ProxyConfiguration — None keeps the browser's own proxy settings.
 #[cfg(not(target_family = "wasm"))]
-fn proxy_rules(value: &Value) -> Result<Option<ProxyRules>, BidiError> {
-    let proxy_type = value
-        .get("proxyType")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    match proxy_type {
-        "system" => Ok(None),
-        "direct" => Ok(Some(ProxyRules::default())),
-        "manual" => {
-            let http_proxy = |field: &str| -> Result<Option<Proxy>, BidiError> {
-                value
-                    .get(field)
-                    .and_then(Value::as_str)
-                    .map(|host| {
+fn proxy_rules(proxy: &ProxyConfiguration) -> Result<Option<ProxyRules>, BidiError> {
+    match proxy {
+        ProxyConfiguration::SystemProxyConfiguration(_) => Ok(None),
+        ProxyConfiguration::DirectProxyConfiguration(_) => Ok(Some(ProxyRules::default())),
+        ProxyConfiguration::ManualProxyConfiguration(manual) => {
+            let http_proxy =
+                |field: &str, host: Option<&str>| -> Result<Option<Proxy>, BidiError> {
+                    host.map(|host| {
                         format!("http://{host}").parse::<Proxy>().map_err(|_| {
                             BidiError::unsupported_operation(format!("unsupported {field}: {host}"))
                         })
                     })
                     .transpose()
-            };
-            let socks = match value.get("socksProxy").and_then(Value::as_str) {
+                };
+            let socks = match manual.socks_proxy.as_deref() {
                 Some(host) => {
-                    let version = match value.get("socksVersion").and_then(Value::as_u64) {
+                    let version = match manual
+                        .socks_version
+                        .map(bidi_protocol::session::ManualProxyConfigurationSocksVersion::get)
+                    {
                         Some(4) => SocksVersion::V4,
                         Some(5) => SocksVersion::V5,
                         other => {
@@ -134,48 +224,46 @@ fn proxy_rules(value: &Value) -> Result<Option<ProxyRules>, BidiError> {
                 }
                 None => None,
             };
-            let bypass =
-                value
-                    .get("noProxy")
-                    .and_then(Value::as_array)
-                    .map_or_else(Vec::new, |entries| {
-                        entries
-                            .iter()
-                            .filter_map(Value::as_str)
-                            .map(str::to_owned)
-                            .collect()
-                    });
             Ok(Some(ProxyRules {
-                http: http_proxy("httpProxy")?,
-                https: http_proxy("sslProxy")?,
+                http: http_proxy("httpProxy", manual.http_proxy.as_deref())?,
+                https: http_proxy("sslProxy", manual.ssl_proxy.as_deref())?,
                 socks,
-                bypass,
+                bypass: manual.no_proxy.clone().unwrap_or_default(),
             }))
         }
-        other => Err(BidiError::unsupported_operation(format!(
-            "proxyType {other} is not supported"
-        ))),
+        ProxyConfiguration::AutodetectProxyConfiguration(_) => Err(
+            BidiError::unsupported_operation("proxyType autodetect is not supported"),
+        ),
+        ProxyConfiguration::PacProxyConfiguration(_) => Err(BidiError::unsupported_operation(
+            "proxyType pac is not supported",
+        )),
     }
 }
 
 // https://w3c.github.io/webdriver-bidi/#command-browser-getUserContexts
-pub(crate) fn get_user_contexts(state: &Arc<BidiState>) -> BidiResult {
+pub(crate) fn get_user_contexts(state: &Arc<BidiState>) -> BidiResult<GetUserContextsResult> {
     let contexts = state
         .browser
         .user_contexts()
         .map_err(|err| BidiError::unknown_error(err.to_string()))?;
-    let list: Vec<Value> = contexts
+    let list: Vec<UserContextInfo> = contexts
         .into_iter()
-        .map(|uc| json!({ "userContext": uc.as_str() }))
+        .map(|uc| UserContextInfo {
+            user_context: user_context_id(&uc),
+        })
         .collect();
-    Ok(json!({ "userContexts": list }))
+    let user_contexts =
+        NonEmpty::new(list).ok_or_else(|| BidiError::unknown_error("no user contexts"))?;
+    Ok(GetUserContextsResult { user_contexts })
 }
 
 // https://w3c.github.io/webdriver-bidi/#command-browser-removeUserContext
-pub(crate) async fn remove_user_context(state: &Arc<BidiState>, params: &Value) -> BidiResult {
-    let map = require_object(params, "params")?;
-    let raw = require_str(map, "userContext")?;
-    let Some(id) = UserContextId::parse(raw) else {
+pub(crate) async fn remove_user_context(
+    state: &Arc<BidiState>,
+    params: RemoveUserContextParameters,
+) -> BidiResult<EmptyResult> {
+    let raw = params.user_context.0;
+    let Some(id) = UserContextId::parse(raw.as_str()) else {
         return Err(BidiError::no_such_user_context(format!(
             "unknown user context: {raw}"
         )));
@@ -195,7 +283,7 @@ pub(crate) async fn remove_user_context(state: &Arc<BidiState>, params: &Value) 
             }
             other => BidiError::unknown_error(other.to_string()),
         })?;
-    Ok(json!({}))
+    Ok(EmptyResult::default())
 }
 
 // https://w3c.github.io/webdriver-bidi/#type-browser-ClientWindowInfo
@@ -208,12 +296,12 @@ pub(crate) enum WindowState {
 }
 
 impl WindowState {
-    const fn as_str(self) -> &'static str {
+    const fn info_state(self) -> ClientWindowInfoState {
         match self {
-            Self::Fullscreen { .. } => "fullscreen",
-            Self::Maximized { .. } => "maximized",
-            Self::Minimized => "minimized",
-            Self::Normal => "normal",
+            Self::Fullscreen { .. } => ClientWindowInfoState::Fullscreen,
+            Self::Maximized { .. } => ClientWindowInfoState::Maximized,
+            Self::Minimized => ClientWindowInfoState::Minimized,
+            Self::Normal => ClientWindowInfoState::Normal,
         }
     }
 
@@ -242,18 +330,6 @@ pub(crate) enum RequestedState {
     Maximized,
     Minimized,
     Normal,
-}
-
-impl RequestedState {
-    fn parse(raw: &str) -> Option<Self> {
-        match raw {
-            "fullscreen" => Some(Self::Fullscreen),
-            "maximized" => Some(Self::Maximized),
-            "minimized" => Some(Self::Minimized),
-            "normal" => Some(Self::Normal),
-            _ => None,
-        }
-    }
 }
 
 // https://w3c.github.io/webdriver-bidi/#cddl-type-browserclientwindowrectstate
@@ -400,20 +476,27 @@ fn client_window_info(
     window: ClientWindow,
     viewport: browser::Viewport,
     active: bool,
-) -> Value {
-    json!({
-        "active": active,
-        "clientWindow": format_context_id(tab, FrameId::MAIN),
-        "height": viewport.height,
-        "state": window.state.as_str(),
-        "width": viewport.width,
-        "x": if window.state.fills_screen() { 0 } else { window.x },
-        "y": if window.state.fills_screen() { 0 } else { window.y },
-    })
+) -> ClientWindowInfo {
+    let (x, y) = if window.state.fills_screen() {
+        (0, 0)
+    } else {
+        (window.x, window.y)
+    };
+    ClientWindowInfo {
+        active,
+        client_window: bidi_protocol::browser::ClientWindow(format_context_id(tab, FrameId::MAIN)),
+        height: JsUint::from(viewport.height),
+        state: window.state.info_state(),
+        width: JsUint::from(viewport.width),
+        x: JsInt::saturating(x),
+        y: JsInt::saturating(y),
+    }
 }
 
 // https://w3c.github.io/webdriver-bidi/#command-browser-getClientWindows
-pub(crate) async fn get_client_windows(state: &Arc<BidiState>) -> BidiResult {
+pub(crate) async fn get_client_windows(
+    state: &Arc<BidiState>,
+) -> BidiResult<GetClientWindowsResult> {
     let ids = state
         .browser
         .all_tabs()
@@ -434,63 +517,53 @@ pub(crate) async fn get_client_windows(state: &Arc<BidiState>) -> BidiResult {
         };
         out.push(client_window_info(id, window, viewport, active == Some(id)));
     }
-    Ok(json!({ "clientWindows": out }))
+    Ok(GetClientWindowsResult {
+        client_windows: out,
+    })
 }
 
-fn parse_js_int(val: &Value, field: &str, non_negative: bool) -> Result<i64, BidiError> {
-    let n = parse_safe_integer(val, IntegralFloat::Reject).map_err(|error| match error {
-        SafeIntegerError::NotInteger => {
-            BidiError::invalid_argument(format!("{field} must be an integer"))
-        }
-        SafeIntegerError::OutOfRange { .. } => {
-            BidiError::invalid_argument(format!("{field} out of range"))
-        }
-    })?;
-    if non_negative && n < 0 {
-        return Err(BidiError::invalid_argument(format!("{field} out of range")));
-    }
-    Ok(n)
-}
-
-fn parse_optional_int(
-    val: Option<&Value>,
-    field: &str,
-    non_negative: bool,
-) -> Result<Option<i64>, BidiError> {
-    val.map(|v| parse_js_int(v, field, non_negative))
-        .transpose()
-}
-
-fn parse_window_size(val: Option<&Value>, field: &str) -> Result<Option<u32>, BidiError> {
-    let Some(n) = parse_optional_int(val, field, true)? else {
+fn window_size(value: Option<JsUint>, field: &str) -> Result<Option<u32>, BidiError> {
+    let Some(value) = value else {
         return Ok(None);
     };
-    let size = u32::try_from(n)
+    let size = u32::try_from(value.get())
         .map_err(|_| BidiError::invalid_argument(format!("{field} out of range")))?;
     Ok((size > 0).then_some(size))
 }
 
 // https://w3c.github.io/webdriver-bidi/#command-browser-setClientWindowState — WPT set_client_window_state/invalid.py expects "unknown error", not "no such client window", for an unknown clientWindow.
-pub(crate) async fn set_client_window_state(state: &Arc<BidiState>, params: &Value) -> BidiResult {
-    let map = require_object(params, "params")?;
-    let window_id = require_str(map, "clientWindow")?;
-    let raw_state = require_str(map, "state")?;
-    let Some(target) = RequestedState::parse(raw_state) else {
-        return Err(BidiError::invalid_argument(format!(
-            "invalid client window state: {raw_state}"
-        )));
+pub(crate) async fn set_client_window_state(
+    state: &Arc<BidiState>,
+    params: SetClientWindowStateParameters,
+) -> BidiResult<ClientWindowInfo> {
+    let (window_id, target, rect) = match params {
+        SetClientWindowStateParameters::Variant1(variant) => (
+            variant.client_window.0,
+            match variant.state {
+                bidi_protocol::browser::SetClientWindowStateParametersVariant1State::Fullscreen => {
+                    RequestedState::Fullscreen
+                }
+                bidi_protocol::browser::SetClientWindowStateParametersVariant1State::Maximized => {
+                    RequestedState::Maximized
+                }
+                bidi_protocol::browser::SetClientWindowStateParametersVariant1State::Minimized => {
+                    RequestedState::Minimized
+                }
+            },
+            ClientWindowRect::default(),
+        ),
+        SetClientWindowStateParameters::Variant2(variant) => (
+            variant.client_window.0,
+            RequestedState::Normal,
+            ClientWindowRect {
+                width: window_size(variant.width, "width")?,
+                height: window_size(variant.height, "height")?,
+                x: variant.x.map(bidi_protocol::JsInt::get),
+                y: variant.y.map(bidi_protocol::JsInt::get),
+            },
+        ),
     };
-    let rect = if target == RequestedState::Normal {
-        ClientWindowRect {
-            width: parse_window_size(map.get("width"), "width")?,
-            height: parse_window_size(map.get("height"), "height")?,
-            x: parse_optional_int(map.get("x"), "x", false)?,
-            y: parse_optional_int(map.get("y"), "y", false)?,
-        }
-    } else {
-        ClientWindowRect::default()
-    };
-    let Some((tab_id, FrameId::MAIN)) = parse_context_id(window_id) else {
+    let Some((tab_id, FrameId::MAIN)) = parse_context_id(&window_id) else {
         return Err(BidiError::unknown_error(format!(
             "unknown clientWindow: {window_id}"
         )));
@@ -532,37 +605,27 @@ pub(crate) async fn set_client_window_state(state: &Arc<BidiState>, params: &Val
 }
 
 // https://w3c.github.io/webdriver-bidi/#command-browser-setDownloadBehavior
-pub(crate) async fn set_download_behavior(state: &Arc<BidiState>, params: &Value) -> BidiResult {
-    let map = require_object(params, "params")?;
-    let Some(behavior) = map.get("downloadBehavior") else {
-        return Err(BidiError::invalid_argument("downloadBehavior is required"));
-    };
-    let behavior = match behavior {
-        Value::Null => None,
-        Value::Object(obj) => {
-            let kind = require_str(obj, "type")?;
-            match kind {
-                "allowed" => {
-                    let folder = require_str(obj, "destinationFolder")?;
-                    Some(browser::DownloadBehavior::Allowed {
-                        destination_folder: std::path::PathBuf::from(folder),
-                    })
-                }
-                "denied" => Some(browser::DownloadBehavior::Denied),
-                other => {
-                    return Err(BidiError::invalid_argument(format!(
-                        "invalid downloadBehavior type: {other}"
-                    )));
-                }
-            }
-        }
-        _ => {
-            return Err(BidiError::invalid_argument(
-                "downloadBehavior must be an object or null",
-            ));
+pub(crate) async fn set_download_behavior(
+    state: &Arc<BidiState>,
+    params: SetDownloadBehaviorParameters,
+) -> BidiResult<EmptyResult> {
+    let behavior = match params.download_behavior {
+        Nullable::Null => None,
+        Nullable::Value(bidi_protocol::browser::DownloadBehavior::DownloadBehaviorAllowed(
+            allowed,
+        )) => Some(browser::DownloadBehavior::Allowed {
+            destination_folder: std::path::PathBuf::from(allowed.destination_folder),
+        }),
+        Nullable::Value(bidi_protocol::browser::DownloadBehavior::DownloadBehaviorDenied(_)) => {
+            Some(browser::DownloadBehavior::Denied)
         }
     };
-    let targets = crate::bidi::emulation::resolve_configuration_targets(state, map).await?;
+    let targets = crate::bidi::emulation::resolve_configuration_targets(
+        state,
+        None,
+        params.user_contexts.as_ref(),
+    )
+    .await?;
     #[cfg(target_family = "wasm")]
     if matches!(behavior, Some(browser::DownloadBehavior::Allowed { .. })) {
         return Err(BidiError::unsupported_operation(
@@ -613,31 +676,34 @@ mod tests {
             ..ClientWindow::default()
         };
         let info = client_window_info(tab, window, viewport, true);
-        assert_eq!(
-            (info["x"].as_i64(), info["y"].as_i64()),
-            (Some(150), Some(250))
-        );
-        assert_eq!(info["state"], "normal");
-        for (state, pinned) in [
+        assert_eq!((info.x.get(), info.y.get()), (150, 250));
+        assert_eq!(info.state, ClientWindowInfoState::Normal);
+        for (state, pinned, expected) in [
             (
                 WindowState::Maximized {
                     restore_size: NORMAL_SIZE,
                 },
                 true,
+                ClientWindowInfoState::Maximized,
             ),
             (
                 WindowState::Fullscreen {
                     restore_size: NORMAL_SIZE,
                 },
                 true,
+                ClientWindowInfoState::Fullscreen,
             ),
-            (WindowState::Minimized, false),
+            (
+                WindowState::Minimized,
+                false,
+                ClientWindowInfoState::Minimized,
+            ),
         ] {
             window.state = state;
             let info = client_window_info(tab, window, viewport, false);
-            assert_eq!(info["state"], state.as_str());
-            assert_eq!(info["x"].as_i64() == Some(0), pinned);
-            assert_eq!(info["active"], false);
+            assert_eq!(info.state, expected);
+            assert_eq!(info.x.get() == 0, pinned);
+            assert!(!info.active);
         }
     }
 

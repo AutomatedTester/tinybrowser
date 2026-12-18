@@ -1,22 +1,80 @@
 // https://w3c.github.io/webdriver-bidi/#module-browsingContext
 
+use crate::bidi::protocol::encode;
 use std::sync::Arc;
 use std::time::Duration;
 
+use bidi_protocol::browser::{ClientWindow, UserContext};
+use bidi_protocol::browsing_context::{
+    ActivateParameters, CaptureScreenshotParameters, CaptureScreenshotParametersOrigin,
+    CaptureScreenshotResult, ClipRectangle, CloseParameters, CreateParameters, CreateResult,
+    GetTreeParameters, GetTreeResult, HandleUserPromptParameters, ImageFormat, Info,
+    LocateNodesParameters, LocateNodesResult, Locator, NavigateParameters, NavigateResult,
+    Navigation, ReloadParameters, SetBypassCspParameters, SetBypassCspParametersBypass,
+    SetViewportParameters, TraverseHistoryParameters,
+};
+use bidi_protocol::script::NodeRemoteValue;
+use bidi_protocol::{EmptyResult, ErrorCode, NonEmpty, Nullable};
 use browser::{
-    EmulationUpdate, FrameId, FrameInfo, GotoOutcome, RemoteValue, ScreenshotClip,
-    ScreenshotFormat, ScreenshotRequest, TabError, TabEvent, TabHandle, TabId, UnloadCheck,
-    UserContextId,
+    EmulationUpdate, FrameId, FrameInfo, RemoteValue, ScreenshotClip, ScreenshotFormat,
+    ScreenshotRequest, TabError, TabHandle, TabId, UnloadCheck, UserContextId,
 };
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
-use crate::bidi::emulation::{Configuration, resolve_configuration_targets, store_configuration};
-use crate::bidi::protocol::{
-    BidiError, BidiResult, optional_bool, optional_str, require_object, require_str, runtime_js,
+use crate::bidi::emulation::{
+    Configuration, Targets, resolve_configuration_targets, store_configuration,
 };
-use crate::bidi::{BidiState, NavigationEnd};
-use crate::navigation::{self, ReadinessError};
+use crate::bidi::protocol::{
+    BidiError, BidiResult, browsing_context_id, runtime_js, user_context_id,
+};
+use crate::bidi::script::{SerializationDefaults, serialization_options};
+use crate::bidi::{BidiState, NavigationEnd, WaitCondition};
 use crate::session::{format_context_id, parse_context_id};
+
+// https://w3c.github.io/webdriver-bidi/#module-browsingContext
+pub(crate) async fn dispatch(
+    state: &Arc<BidiState>,
+    command: bidi_protocol::browsing_context::Command,
+) -> BidiResult<Value> {
+    match command {
+        bidi_protocol::browsing_context::Command::Create(params) => {
+            encode(create(state, params).await)
+        }
+        bidi_protocol::browsing_context::Command::Close(params) => {
+            encode(close(state, params).await)
+        }
+        bidi_protocol::browsing_context::Command::GetTree(params) => {
+            encode(get_tree(state, params).await)
+        }
+        bidi_protocol::browsing_context::Command::Navigate(params) => {
+            encode(navigate(state, params).await)
+        }
+        bidi_protocol::browsing_context::Command::Reload(params) => {
+            encode(reload(state, params).await)
+        }
+        bidi_protocol::browsing_context::Command::TraverseHistory(params) => {
+            encode(traverse_history(state, params).await)
+        }
+        bidi_protocol::browsing_context::Command::Activate(params) => {
+            encode(activate(state, params).await)
+        }
+        bidi_protocol::browsing_context::Command::SetViewport(params) => {
+            encode(set_viewport(state, params).await)
+        }
+        bidi_protocol::browsing_context::Command::CaptureScreenshot(params) => {
+            encode(capture_screenshot(state, params).await)
+        }
+        bidi_protocol::browsing_context::Command::LocateNodes(params) => {
+            encode(locate_nodes(state, params).await)
+        }
+        bidi_protocol::browsing_context::Command::HandleUserPrompt(params) => {
+            encode(handle_user_prompt(state, params).await)
+        }
+        bidi_protocol::browsing_context::Command::SetBypassCsp(params) => {
+            encode(set_bypass_csp(state, params).await)
+        }
+    }
+}
 
 pub(crate) async fn resolve_context(
     state: &Arc<BidiState>,
@@ -42,15 +100,13 @@ pub(crate) async fn resolve_context(
 }
 
 // https://w3c.github.io/webdriver-bidi/#command-browsingContext-create
-pub(crate) async fn create(state: &Arc<BidiState>, params: &Value) -> BidiResult {
-    let map = require_object(params, "params")?;
-    let kind = require_str(map, "type")?;
-    if !matches!(kind, "tab" | "window") {
-        return Err(BidiError::invalid_argument(format!("invalid type: {kind}")));
-    }
-    let background = optional_bool(map, "background")?.unwrap_or(false);
-    let ref_tab = if let Some(ref_ctx) = optional_str(map, "referenceContext")? {
-        let (tab, frame) = resolve_context(state, ref_ctx).await?;
+pub(crate) async fn create(
+    state: &Arc<BidiState>,
+    params: CreateParameters,
+) -> BidiResult<CreateResult> {
+    let background = params.background.unwrap_or(false);
+    let ref_tab = if let Some(ref_ctx) = params.reference_context.as_ref() {
+        let (tab, frame) = resolve_context(state, &ref_ctx.0).await?;
         if frame != FrameId::MAIN {
             return Err(BidiError::invalid_argument(
                 "referenceContext must be a top-level browsing context",
@@ -60,17 +116,19 @@ pub(crate) async fn create(state: &Arc<BidiState>, params: &Value) -> BidiResult
     } else {
         None
     };
-    let user_context = match optional_str(map, "userContext")? {
+    let user_context = match params.user_context {
         Some(raw) => {
-            let Some(uc) = UserContextId::parse(raw) else {
+            let Some(uc) = UserContextId::parse(raw.0.clone()) else {
                 return Err(BidiError::no_such_user_context(format!(
-                    "unknown user context: {raw}"
+                    "unknown user context: {}",
+                    raw.0
                 )));
             };
             let known = state.browser.user_contexts().unwrap_or_default();
             if !known.contains(&uc) {
                 return Err(BidiError::no_such_user_context(format!(
-                    "unknown user context: {raw}"
+                    "unknown user context: {}",
+                    raw.0
                 )));
             }
             uc
@@ -89,17 +147,19 @@ pub(crate) async fn create(state: &Arc<BidiState>, params: &Value) -> BidiResult
     if !background {
         crate::lock(&state.client_windows).activate(tab.id());
     }
-    Ok(json!({
-        "context": format_context_id(tab.id(), FrameId::MAIN),
-        "userContext": user_context.as_str(),
-    }))
+    Ok(CreateResult {
+        context: browsing_context_id(tab.id(), FrameId::MAIN),
+        user_context: Some(user_context_id(&user_context)),
+    })
 }
 
 // https://w3c.github.io/webdriver-bidi/#command-browsingContext-close
-pub(crate) async fn close(state: &Arc<BidiState>, params: &Value) -> BidiResult {
-    let map = require_object(params, "params")?;
-    let ctx = require_str(map, "context")?;
-    let prompt_unload = optional_bool(map, "promptUnload")?.unwrap_or(false);
+pub(crate) async fn close(
+    state: &Arc<BidiState>,
+    params: CloseParameters,
+) -> BidiResult<EmptyResult> {
+    let ctx = params.context.0.as_str();
+    let prompt_unload = params.prompt_unload.unwrap_or(false);
     let (tab, frame) = resolve_context(state, ctx).await?;
     if frame != FrameId::MAIN {
         return Err(BidiError::invalid_argument(
@@ -113,31 +173,25 @@ pub(crate) async fn close(state: &Arc<BidiState>, params: &Value) -> BidiResult 
             Ok(UnloadCheck::Canceled)
         )
     {
-        return Ok(json!({}));
+        return Ok(EmptyResult::default());
     }
     state
         .browser
         .close_tab(tab.id())
         .await
         .map_err(|_| BidiError::no_such_frame(format!("unknown context: {ctx}")))?;
-    Ok(json!({}))
+    Ok(EmptyResult::default())
 }
 
 // https://w3c.github.io/webdriver-bidi/#command-browsingContext-getTree
-pub(crate) async fn get_tree(state: &Arc<BidiState>, params: &Value) -> BidiResult {
-    let map = require_object(params, "params")?;
-    let max_depth = match map.get("maxDepth") {
-        None => None,
-        Some(v) => {
-            let Some(n) = v.as_u64().filter(|&n| n <= crate::session::MAX_SAFE_INT) else {
-                return Err(BidiError::invalid_argument(
-                    "maxDepth must be an integer between 0 and 2^53 - 1",
-                ));
-            };
-            Some(usize::try_from(n).unwrap_or(usize::MAX))
-        }
-    };
-    let root = optional_str(map, "root")?;
+pub(crate) async fn get_tree(
+    state: &Arc<BidiState>,
+    params: GetTreeParameters,
+) -> BidiResult<GetTreeResult> {
+    let max_depth = params
+        .max_depth
+        .map(|depth| usize::try_from(depth.get()).unwrap_or(usize::MAX));
+    let root = params.root.as_ref().map(|root| root.0.as_str());
     let contexts = if let Some(root_id) = root {
         let (tab, frame) = resolve_context(state, root_id).await?;
         vec![build_tree_info(state, &tab, frame, max_depth, 0).await?]
@@ -154,7 +208,7 @@ pub(crate) async fn get_tree(state: &Arc<BidiState>, params: &Value) -> BidiResu
         }
         out
     };
-    Ok(json!({ "contexts": contexts }))
+    Ok(GetTreeResult { contexts })
 }
 
 async fn build_tree_info(
@@ -163,14 +217,14 @@ async fn build_tree_info(
     root: FrameId,
     max_depth: Option<usize>,
     depth: usize,
-) -> Result<Value, BidiError> {
+) -> Result<Info, BidiError> {
     let frames = tab
         .frames()
         .await
         .map_err(|err| BidiError::unknown_error(err.to_string()))?;
     let tab_id = tab.id();
     let opener = state.browser.original_opener(tab_id);
-    let uc = tab.user_context().as_str();
+    let uc = tab.user_context();
     let Some(node) = frames.iter().find(|f| f.id == root) else {
         return Err(BidiError::no_such_frame("frame not found"));
     };
@@ -182,67 +236,72 @@ async fn build_tree_info(
 // https://w3c.github.io/webdriver-bidi/#get-the-navigable-info — depth 0 is the root, which carries its parent id; max_depth None is no limit.
 pub(crate) fn navigable_info(
     tab_id: TabId,
-    user_context: &str,
+    user_context: &UserContextId,
     original_opener: Option<(TabId, FrameId)>,
     frame: &FrameInfo,
     all: &[FrameInfo],
     max_depth: Option<usize>,
     depth: usize,
-) -> Value {
+) -> Info {
     let children = if max_depth.is_some_and(|max| depth >= max) {
-        Value::Null
+        Nullable::Null
     } else {
-        let kids: Vec<Value> = all
-            .iter()
-            .filter(|f| f.parent == Some(frame.id))
-            .map(|child| {
-                navigable_info(tab_id, user_context, None, child, all, max_depth, depth + 1)
-            })
-            .collect();
-        Value::Array(kids)
+        Nullable::Value(
+            all.iter()
+                .filter(|f| f.parent == Some(frame.id))
+                .map(|child| {
+                    navigable_info(tab_id, user_context, None, child, all, max_depth, depth + 1)
+                })
+                .collect(),
+        )
     };
-    let mut obj = Map::new();
-    obj.insert("context".into(), json!(format_context_id(tab_id, frame.id)));
-    obj.insert("url".into(), json!(frame.url));
-    obj.insert("children".into(), children);
-    if depth == 0 {
-        obj.insert(
-            "parent".into(),
-            match frame.parent {
-                Some(p) => json!(format_context_id(tab_id, p)),
-                None => Value::Null,
-            },
-        );
-    }
-    obj.insert("userContext".into(), json!(user_context));
+    let parent = (depth == 0).then(|| match frame.parent {
+        Some(parent) => Nullable::Value(browsing_context_id(tab_id, parent)),
+        None => Nullable::Null,
+    });
     // https://w3c.github.io/webdriver-bidi/#original-opener
-    obj.insert(
-        "originalOpener".into(),
-        match original_opener {
-            Some((tab, opener_frame)) if frame.id == FrameId::MAIN => {
-                json!(format_context_id(tab, opener_frame))
-            }
-            _ => Value::Null,
-        },
-    );
-    obj.insert(
-        "clientWindow".into(),
-        json!(format_context_id(tab_id, FrameId::MAIN)),
-    );
-    Value::Object(obj)
+    let original_opener = match original_opener {
+        Some((tab, opener_frame)) if frame.id == FrameId::MAIN => {
+            Nullable::Value(browsing_context_id(tab, opener_frame))
+        }
+        _ => Nullable::Null,
+    };
+    Info {
+        children,
+        client_window: ClientWindow(format_context_id(tab_id, FrameId::MAIN)),
+        context: browsing_context_id(tab_id, frame.id),
+        original_opener,
+        url: frame.url.clone(),
+        user_context: user_context_id(user_context),
+        parent,
+        title: None,
+    }
+}
+
+// https://w3c.github.io/webdriver-bidi/#type-browser-UserContext
+pub(crate) fn resolve_user_contexts(
+    state: &Arc<BidiState>,
+    user_contexts: &NonEmpty<UserContext>,
+) -> Result<Vec<UserContextId>, BidiError> {
+    let known = state.browser.user_contexts().unwrap_or_default();
+    user_contexts
+        .as_slice()
+        .iter()
+        .map(|user_context| {
+            UserContextId::parse(&user_context.0)
+                .filter(|id| known.contains(id))
+                .ok_or_else(|| BidiError::no_such_user_context(user_context.0.as_str()))
+        })
+        .collect()
 }
 
 // https://w3c.github.io/webdriver-bidi/#command-browsingContext-navigate
-pub(crate) async fn navigate(state: &Arc<BidiState>, params: &Value) -> BidiResult {
-    let map = require_object(params, "params")?;
-    let ctx = require_str(map, "context")?;
-    let url_spec = require_str(map, "url")?;
-    let wait = optional_str(map, "wait")?.unwrap_or("none");
-    if !matches!(wait, "none" | "interactive" | "complete") {
-        return Err(BidiError::invalid_argument(format!(
-            "invalid wait readiness: {wait}"
-        )));
-    }
+pub(crate) async fn navigate(
+    state: &Arc<BidiState>,
+    params: NavigateParameters,
+) -> BidiResult<NavigateResult> {
+    let ctx = params.context.0.as_str();
+    let url_spec = params.url.as_str();
     let (tab, frame) = resolve_context(state, ctx).await?;
     let base_str = tab
         .document_url(frame)
@@ -251,230 +310,103 @@ pub(crate) async fn navigate(state: &Arc<BidiState>, params: &Value) -> BidiResu
     let resolved = url::Url::parse(url_spec)
         .or_else(|_| url::Url::parse(&base_str).and_then(|base| base.join(url_spec)))
         .map_err(|_| BidiError::invalid_argument(format!("invalid url: {url_spec}")))?;
-    let (nav_id, ended) =
-        state
-            .navigations
-            .lock()
-            .await
-            .request(tab.id(), frame, resolved.as_str(), wait == "none");
-    let events = tab.subscribe().ok();
+    let (nav_id, ended) = state.navigations.lock().await.request(
+        tab.id(),
+        frame,
+        resolved.as_str(),
+        WaitCondition::from_readiness(params.wait),
+    );
 
-    let begun = async {
-        if frame == FrameId::MAIN {
-            tab.goto(resolved.as_str())
-                .await
-                .map(|outcome| outcome == GotoOutcome::Fragment)
-                .map_err(|err| match err {
-                    TabError::InvalidUrl { spec } => (BidiError::unknown_error(spec), false),
-                    TabError::NavigationCanceled => {
-                        (BidiError::unknown_error(err.to_string()), true)
-                    }
-                    other => (BidiError::unknown_error(other.to_string()), false),
-                })
-        } else {
-            // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
-            tab.navigate_frame(frame, resolved.as_str())
-                .await
-                .map(|()| false)
-                .map_err(|err| match err {
-                    TabError::NavigationCanceled => {
-                        (BidiError::unknown_error(err.to_string()), true)
-                    }
-                    other => (BidiError::unknown_error(other.to_string()), false),
-                })
-        }
-    }
-    .await;
-    let fragment = match begun {
-        Ok(fragment) => fragment,
-        Err((err, canceled)) => {
-            if canceled {
-                // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationFailed
-                let _ = rt::timeout(Duration::from_secs(5), ended).await;
-            }
-            state.navigations.lock().await.forget_request(&nav_id);
-            return Err(err);
-        }
-    };
-
-    let final_url = if fragment {
-        let url = if wait == "none" {
-            Ok(resolved.to_string())
-        } else {
-            // https://w3c.github.io/webdriver-bidi/#event-browsingContext-fragmentNavigated
-            match events {
-                Some(mut events) => {
-                    navigation::wait_fragment(frame, &mut events, Duration::from_secs(30))
-                        .await
-                        .map_err(readiness_error)
-                }
-                None => Err(BidiError::unknown_error(
-                    "the navigation events are unavailable",
-                )),
-            }
-        };
-        state.navigations.lock().await.finish_command(&nav_id);
-        url?
+    let begun = if frame == FrameId::MAIN {
+        tab.goto(resolved.as_str()).await.map(|_outcome| ())
     } else {
-        let aborted = wait_unless_aborted(&tab, frame, wait, events, ended).await;
-        state.navigations.lock().await.finish_command(&nav_id);
-        match aborted? {
-            Some(url) => url,
-            None if wait == "none" => resolved.to_string(),
-            None => tab
-                .document_url(frame)
-                .await
-                .unwrap_or_else(|_| resolved.to_string()),
-        }
+        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
+        tab.navigate_frame(frame, resolved.as_str()).await
     };
-    Ok(json!({
-        "navigation": nav_id,
-        "url": final_url,
-    }))
+    if let Err(err) = begun {
+        if matches!(err, TabError::NavigationCanceled) {
+            // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationFailed
+            let _ = rt::timeout(Duration::from_secs(5), ended).await;
+        }
+        state.navigations.lock().await.forget_request(&nav_id);
+        return Err(match err {
+            TabError::InvalidUrl { spec } => BidiError::unknown_error(spec),
+            other => BidiError::unknown_error(other.to_string()),
+        });
+    }
+    let url = await_navigation(state, &nav_id, ended).await?;
+    Ok(NavigateResult {
+        navigation: Nullable::Value(Navigation(nav_id)),
+        url,
+    })
 }
 
-fn readiness_error(error: ReadinessError) -> BidiError {
-    match error {
-        ReadinessError::TimedOut => BidiError::unknown_error("navigation timed out"),
-        ReadinessError::Failed => BidiError::unknown_error("navigation failed"),
-    }
+// https://w3c.github.io/webdriver-bidi/#await-a-navigation
+async fn await_navigation(
+    state: &Arc<BidiState>,
+    nav_id: &str,
+    ended: tokio::sync::oneshot::Receiver<NavigationEnd>,
+) -> Result<String, BidiError> {
+    let end = ended.await;
+    state.navigations.lock().await.finish_command(nav_id);
+    navigation_end(
+        end.map_err(|_| BidiError::unknown_error("the navigation ended without a status"))?,
+    )
 }
 
-// https://w3c.github.io/webdriver-bidi/#command-browsingContext-navigate
-async fn wait_unless_aborted(
-    tab: &TabHandle,
-    frame: FrameId,
-    wait: &str,
-    events: Option<tokio::sync::mpsc::Receiver<TabEvent>>,
-    mut ended: tokio::sync::oneshot::Receiver<NavigationEnd>,
-) -> Result<Option<String>, BidiError> {
-    // https://w3c.github.io/webdriver-bidi/#await-a-navigation — `wait: none` waits for "committed", and a failed navigation ends the wait with an error.
-    if wait == "none" {
-        return navigation_end(
-            ended
-                .await
-                .map_err(|_| BidiError::unknown_error("the navigation ended without a status"))?,
-        );
-    }
-    if let Ok(end) = ended.try_recv() {
-        return navigation_end(end);
-    }
-    tokio::select! {
-        biased;
-        Ok(end) = &mut ended => navigation_end(end),
-        result = wait_readiness(tab, frame, wait, events) => result.map(|()| None),
-    }
-}
-
-fn navigation_end(end: NavigationEnd) -> Result<Option<String>, BidiError> {
+fn navigation_end(end: NavigationEnd) -> Result<String, BidiError> {
     match end {
         NavigationEnd::Aborted { url }
         | NavigationEnd::Committed { url }
-        | NavigationEnd::DownloadStarted { url } => Ok(Some(url)),
+        | NavigationEnd::DomContentLoaded { url }
+        | NavigationEnd::Loaded { url }
+        | NavigationEnd::FragmentNavigated { url }
+        | NavigationEnd::DownloadStarted { url } => Ok(url),
         NavigationEnd::Failed => Err(BidiError::unknown_error("navigation failed")),
     }
 }
 
-async fn wait_readiness(
-    tab: &TabHandle,
-    frame: FrameId,
-    wait: &str,
-    mut events: Option<tokio::sync::mpsc::Receiver<TabEvent>>,
-) -> Result<(), BidiError> {
-    match wait {
-        "interactive" => {
-            if let Some(rx) = events.as_mut() {
-                navigation::wait_interactive(frame, rx, Duration::from_secs(30))
-                    .await
-                    .map_err(readiness_error)?;
-            }
-            Ok(())
-        }
-        "complete" => {
-            if frame == FrameId::MAIN {
-                let loaded = navigation::wait_complete(tab, Duration::from_secs(30))
-                    .await
-                    .map_err(|err| BidiError::unknown_error(err.to_string()))?;
-                if loaded.timed_out {
-                    return Err(BidiError::unknown_error("navigation timed out"));
-                }
-                if loaded.navigation_failed.unwrap_or(false) {
-                    return Err(BidiError::unknown_error("navigation failed"));
-                }
-            } else if let Some(rx) = events.as_mut() {
-                navigation::wait_frame_load(frame, rx, Duration::from_secs(30))
-                    .await
-                    .map_err(readiness_error)?;
-            }
-            Ok(())
-        }
-        _ => Ok(()),
-    }
-}
-
 // https://w3c.github.io/webdriver-bidi/#command-browsingContext-reload
-pub(crate) async fn reload(state: &Arc<BidiState>, params: &Value) -> BidiResult {
-    let map = require_object(params, "params")?;
-    let ctx = require_str(map, "context")?;
-    let _ignore_cache = optional_bool(map, "ignoreCache")?;
-    let wait = optional_str(map, "wait")?.unwrap_or("none");
-    if !matches!(wait, "none" | "interactive" | "complete") {
-        return Err(BidiError::invalid_argument(format!(
-            "invalid wait readiness: {wait}"
-        )));
-    }
+pub(crate) async fn reload(
+    state: &Arc<BidiState>,
+    params: ReloadParameters,
+) -> BidiResult<NavigateResult> {
+    let ctx = params.context.0.as_str();
     let (tab, frame) = resolve_context(state, ctx).await?;
     let url = tab
         .document_url(frame)
         .await
         .map_err(|err| BidiError::unknown_error(err.to_string()))?;
-    let (nav_id, ended) =
-        state
-            .navigations
-            .lock()
-            .await
-            .request(tab.id(), frame, &url, wait == "none");
-    let events = tab.subscribe().ok();
-    let begun = async {
-        if frame == FrameId::MAIN {
-            tab.reload()
-                .await
-                .map_err(|err| BidiError::unknown_error(err.to_string()))
-        } else {
-            tab.reload_frame(frame)
-                .await
-                .map_err(|err| BidiError::unknown_error(err.to_string()))
-        }
-    }
-    .await;
+    let (nav_id, ended) = state.navigations.lock().await.request(
+        tab.id(),
+        frame,
+        &url,
+        WaitCondition::from_readiness(params.wait),
+    );
+    let begun = if frame == FrameId::MAIN {
+        tab.reload().await
+    } else {
+        tab.reload_frame(frame).await
+    };
     if let Err(err) = begun {
         state.navigations.lock().await.forget_request(&nav_id);
-        return Err(err);
+        return Err(BidiError::unknown_error(err.to_string()));
     }
-    let aborted = wait_unless_aborted(&tab, frame, wait, events, ended).await;
-    state.navigations.lock().await.finish_command(&nav_id);
-    let final_url = match aborted? {
-        Some(url) => url,
-        None => tab
-            .document_url(frame)
-            .await
-            .map_err(|err| BidiError::unknown_error(err.to_string()))?,
-    };
-    Ok(json!({
-        "navigation": nav_id,
-        "url": final_url,
-    }))
+    let url = await_navigation(state, &nav_id, ended).await?;
+    Ok(NavigateResult {
+        navigation: Nullable::Value(Navigation(nav_id)),
+        url,
+    })
 }
 
 // https://w3c.github.io/webdriver-bidi/#command-browsingContext-traverseHistory
-pub(crate) async fn traverse_history(state: &Arc<BidiState>, params: &Value) -> BidiResult {
-    let map = require_object(params, "params")?;
-    let ctx = require_str(map, "context")?;
-    let Some(delta) = map.get("delta").and_then(Value::as_i64) else {
-        return Err(BidiError::invalid_argument("delta must be an integer"));
-    };
-    let delta =
-        i32::try_from(delta).map_err(|_| BidiError::invalid_argument("delta out of i32 range"))?;
+pub(crate) async fn traverse_history(
+    state: &Arc<BidiState>,
+    params: TraverseHistoryParameters,
+) -> BidiResult<EmptyResult> {
+    let ctx = params.context.0.as_str();
+    let delta = i32::try_from(params.delta.get())
+        .map_err(|_| BidiError::invalid_argument("delta out of i32 range"))?;
     let (tab, frame) = resolve_context(state, ctx).await?;
     if frame != FrameId::MAIN {
         return Err(BidiError::invalid_argument(
@@ -490,7 +422,7 @@ pub(crate) async fn traverse_history(state: &Arc<BidiState>, params: &Value) -> 
     let len = i64::try_from(history.entries().len()).unwrap_or(0);
     if target < 0 || target >= len {
         return Err(BidiError::new(
-            "no such history entry",
+            ErrorCode::NoSuchHistoryEntry,
             "history delta out of bounds",
         ));
     }
@@ -499,13 +431,15 @@ pub(crate) async fn traverse_history(state: &Arc<BidiState>, params: &Value) -> 
             .await
             .map_err(|err| BidiError::unknown_error(err.to_string()))?;
     }
-    Ok(json!({}))
+    Ok(EmptyResult::default())
 }
 
 // https://w3c.github.io/webdriver-bidi/#command-browsingContext-activate
-pub(crate) async fn activate(state: &Arc<BidiState>, params: &Value) -> BidiResult {
-    let map = require_object(params, "params")?;
-    let ctx = require_str(map, "context")?;
+pub(crate) async fn activate(
+    state: &Arc<BidiState>,
+    params: ActivateParameters,
+) -> BidiResult<EmptyResult> {
+    let ctx = params.context.0.as_str();
     let (tab, frame) = resolve_context(state, ctx).await?;
     if frame != FrameId::MAIN {
         return Err(BidiError::invalid_argument(
@@ -514,114 +448,74 @@ pub(crate) async fn activate(state: &Arc<BidiState>, params: &Value) -> BidiResu
     }
     let _transition = state.client_window_transition.lock().await;
     crate::lock(&state.client_windows).activate(tab.id());
-    Ok(json!({}))
+    Ok(EmptyResult::default())
 }
 
 // https://w3c.github.io/webdriver-bidi/#command-browsingContext-setViewport
-fn parse_viewport_param(map: &Map<String, Value>) -> Result<Option<(u32, u32)>, BidiError> {
-    match map.get("viewport") {
-        None => Ok(None),
-        Some(Value::Null) => Ok(Some((
+pub(crate) async fn set_viewport(
+    state: &Arc<BidiState>,
+    params: SetViewportParameters,
+) -> BidiResult<EmptyResult> {
+    let device_scale_factor = match params.device_pixel_ratio {
+        None => None,
+        Some(Nullable::Null) => Some(browser::DeviceScaleFactor::DEFAULT),
+        Some(Nullable::Value(ratio)) => {
+            Some(browser::DeviceScaleFactor::new(ratio.get()).ok_or_else(|| {
+                BidiError::invalid_argument("devicePixelRatio must be a positive number or null")
+            })?)
+        }
+    };
+    let viewport = match params.viewport {
+        None => None,
+        Some(Nullable::Null) => Some((
             browser::DEFAULT_VIEWPORT.width,
             browser::DEFAULT_VIEWPORT.height,
-        ))),
-        Some(Value::Object(vp)) => {
-            let Some(w) = vp.get("width").and_then(Value::as_u64) else {
-                return Err(BidiError::invalid_argument(
-                    "viewport.width must be a non-negative integer",
-                ));
-            };
-            let Some(h) = vp.get("height").and_then(Value::as_u64) else {
-                return Err(BidiError::invalid_argument(
-                    "viewport.height must be a non-negative integer",
-                ));
-            };
-            let w = u32::try_from(w)
+        )),
+        Some(Nullable::Value(viewport)) => {
+            let width = u32::try_from(viewport.width.get())
                 .ok()
                 .filter(|v| *v > 0)
                 .ok_or_else(|| BidiError::invalid_argument("viewport.width out of range"))?;
-            let h = u32::try_from(h)
+            let height = u32::try_from(viewport.height.get())
                 .ok()
                 .filter(|v| *v > 0)
                 .ok_or_else(|| BidiError::invalid_argument("viewport.height out of range"))?;
-            Ok(Some((w, h)))
+            Some((width, height))
         }
-        Some(_) => Err(BidiError::invalid_argument(
-            "viewport must be an object or null",
-        )),
-    }
-}
-
-pub(crate) async fn set_viewport(state: &Arc<BidiState>, params: &Value) -> BidiResult {
-    let map = require_object(params, "params")?;
-    let ctx = optional_str(map, "context")?;
-    let user_contexts = map.get("userContexts");
-    if ctx.is_some() && user_contexts.is_some() {
-        return Err(BidiError::invalid_argument(
-            "cannot specify both context and userContexts",
-        ));
-    }
-    let device_scale_factor = match map.get("devicePixelRatio") {
-        None => None,
-        Some(Value::Null) => Some(browser::DeviceScaleFactor::DEFAULT),
-        Some(value) => Some(
-            value
-                .as_f64()
-                .and_then(browser::DeviceScaleFactor::new)
-                .ok_or_else(|| {
-                    BidiError::invalid_argument(
-                        "devicePixelRatio must be a positive number or null",
-                    )
-                })?,
-        ),
     };
-    let viewport = parse_viewport_param(map)?;
-    if let Some(ctx) = ctx {
-        let (tab, frame) = resolve_context(state, ctx).await?;
-        if frame != FrameId::MAIN {
-            return Err(BidiError::invalid_argument(
-                "setViewport requires a top-level context",
-            ));
-        }
-        apply_viewport(&tab, viewport, device_scale_factor).await?;
-    } else if let Some(ucs) = user_contexts {
-        let Some(arr) = ucs.as_array() else {
-            return Err(BidiError::invalid_argument("userContexts must be an array"));
-        };
-        if arr.is_empty() {
-            return Err(BidiError::invalid_argument(
-                "userContexts must not be empty",
-            ));
-        }
-        let known = state.browser.user_contexts().unwrap_or_default();
-        for item in arr {
-            let Some(raw) = item.as_str() else {
-                return Err(BidiError::invalid_argument("userContext must be a string"));
-            };
-            let Some(uc) = UserContextId::parse(raw) else {
-                return Err(BidiError::no_such_user_context(format!(
-                    "unknown user context: {raw}"
-                )));
-            };
-            if !known.contains(&uc) {
-                return Err(BidiError::no_such_user_context(raw));
+    let contexts = params
+        .context
+        .as_ref()
+        .and_then(|context| NonEmpty::new(vec![context.clone()]));
+    let targets =
+        resolve_configuration_targets(state, contexts.as_ref(), params.user_contexts.as_ref())
+            .await?;
+    match targets {
+        Some(Targets::Contexts(tabs)) => {
+            for tab in &tabs {
+                apply_viewport(tab, viewport, device_scale_factor).await?;
             }
-            if (viewport.is_some() || device_scale_factor.is_some())
-                && let Ok(tabs) = state.browser.tabs(&uc)
-            {
-                for id in tabs {
-                    if let Ok(tab) = state.browser.tab(id) {
-                        let _ = apply_viewport(&tab, viewport, device_scale_factor).await;
+        }
+        Some(Targets::UserContexts(user_contexts)) => {
+            if viewport.is_some() || device_scale_factor.is_some() {
+                for user_context in &user_contexts {
+                    if let Ok(tabs) = state.browser.tabs(user_context) {
+                        for id in tabs {
+                            if let Ok(tab) = state.browser.tab(id) {
+                                let _ = apply_viewport(&tab, viewport, device_scale_factor).await;
+                            }
+                        }
                     }
                 }
             }
         }
-    } else {
-        return Err(BidiError::invalid_argument(
-            "either context or userContexts is required",
-        ));
+        None => {
+            return Err(BidiError::invalid_argument(
+                "either context or userContexts is required",
+            ));
+        }
     }
-    Ok(json!({}))
+    Ok(EmptyResult::default())
 }
 
 async fn apply_viewport(
@@ -643,77 +537,43 @@ async fn apply_viewport(
         .map_err(|err| BidiError::unknown_error(err.to_string()))
 }
 
-fn parse_screenshot_format(map: &Map<String, Value>) -> Result<ScreenshotFormat, BidiError> {
-    match map.get("format") {
+fn parse_screenshot_format(format: Option<ImageFormat>) -> Result<ScreenshotFormat, BidiError> {
+    match format {
         None => Ok(ScreenshotFormat::Png),
-        Some(Value::Object(fmt)) => {
-            let mime = require_str(fmt, "type")?;
-            match mime {
-                "image/png" => Ok(ScreenshotFormat::Png),
-                "image/jpeg" => {
-                    let quality = match fmt.get("quality") {
-                        None => 80,
-                        Some(v) => {
-                            let Some(q) = v.as_f64() else {
-                                return Err(BidiError::invalid_argument(
-                                    "quality must be a number",
-                                ));
-                            };
-                            if !(0.0..=1.0).contains(&q) {
-                                return Err(BidiError::invalid_argument(
-                                    "quality must be in [0, 1]",
-                                ));
-                            }
-                            #[expect(
-                                clippy::cast_possible_truncation,
-                                clippy::cast_sign_loss,
-                                reason = "quality is validated within [0.0, 1.0]"
-                            )]
-                            {
-                                (q * 100.0).round() as u8
-                            }
+        Some(format) => match format.r#type.as_str() {
+            "image/png" => Ok(ScreenshotFormat::Png),
+            "image/jpeg" => {
+                let quality = match format.quality {
+                    None => 80,
+                    Some(q) => {
+                        #[expect(
+                            clippy::cast_possible_truncation,
+                            clippy::cast_sign_loss,
+                            reason = "quality is validated within [0.0, 1.0]"
+                        )]
+                        {
+                            (q.get() * 100.0).round() as u8
                         }
-                    };
-                    Ok(ScreenshotFormat::Jpeg { quality })
-                }
-                other => Err(BidiError::invalid_argument(format!(
-                    "unsupported image format: {other}"
-                ))),
+                    }
+                };
+                Ok(ScreenshotFormat::Jpeg { quality })
             }
-        }
-        Some(_) => Err(BidiError::invalid_argument("format must be an object")),
+            other => Err(BidiError::invalid_argument(format!(
+                "unsupported image format: {other}"
+            ))),
+        },
     }
 }
 
 async fn resolve_screenshot_clip(
-    map: &Map<String, Value>,
+    clip: Option<ClipRectangle>,
     tab: &TabHandle,
     frame: FrameId,
 ) -> Result<Option<ScreenshotClip>, BidiError> {
-    let Some(clip_val) = map.get("clip") else {
-        return Ok(None);
-    };
-    let clip_obj = require_object(clip_val, "clip")?;
-    let clip_type = require_str(clip_obj, "type")?;
-    match clip_type {
-        "box" => {
-            let x = clip_obj
-                .get("x")
-                .and_then(Value::as_f64)
-                .ok_or_else(|| BidiError::invalid_argument("clip.x must be a number"))?;
-            let y = clip_obj
-                .get("y")
-                .and_then(Value::as_f64)
-                .ok_or_else(|| BidiError::invalid_argument("clip.y must be a number"))?;
-            let width = clip_obj
-                .get("width")
-                .and_then(Value::as_f64)
-                .ok_or_else(|| BidiError::invalid_argument("clip.width must be a number"))?;
-            let height = clip_obj
-                .get("height")
-                .and_then(Value::as_f64)
-                .ok_or_else(|| BidiError::invalid_argument("clip.height must be a number"))?;
-            if width <= 0.0 || height <= 0.0 {
+    match clip {
+        None => Ok(None),
+        Some(ClipRectangle::BoxClipRectangle(rect)) => {
+            if rect.width <= 0.0 || rect.height <= 0.0 {
                 return Err(BidiError::unable_to_capture_screen(
                     "clip rectangle has non-positive size",
                 ));
@@ -723,31 +583,25 @@ async fn resolve_screenshot_clip(
                 reason = "CSS pixel clip coordinates fit in f32"
             )]
             Ok(Some(ScreenshotClip {
-                x: x.max(0.0) as f32,
-                y: y.max(0.0) as f32,
-                width: width as f32,
-                height: height as f32,
+                x: rect.x.max(0.0) as f32,
+                y: rect.y.max(0.0) as f32,
+                width: rect.width as f32,
+                height: rect.height as f32,
             }))
         }
-        "element" => resolve_element_clip(clip_obj, tab, frame).await.map(Some),
-        other => Err(BidiError::invalid_argument(format!(
-            "invalid clip type: {other}"
-        ))),
+        Some(ClipRectangle::ElementClipRectangle(element)) => {
+            resolve_element_clip(&element.element.shared_id.0, tab, frame)
+                .await
+                .map(Some)
+        }
     }
 }
 
 async fn resolve_element_clip(
-    clip_obj: &Map<String, Value>,
+    shared_id: &str,
     tab: &TabHandle,
     frame: FrameId,
 ) -> Result<ScreenshotClip, BidiError> {
-    let el = clip_obj
-        .get("element")
-        .ok_or_else(|| BidiError::invalid_argument("clip.element is required"))?;
-    let shared_id = el
-        .get("sharedId")
-        .and_then(Value::as_str)
-        .ok_or_else(|| BidiError::invalid_argument("sharedId is required"))?;
     let runtime = runtime_js();
     let script = format!(
         "(() => {{ {runtime}\n\
@@ -799,38 +653,20 @@ async fn resolve_element_clip(
 }
 
 // https://w3c.github.io/webdriver-bidi/#command-browsingContext-captureScreenshot
-pub(crate) async fn capture_screenshot(state: &Arc<BidiState>, params: &Value) -> BidiResult {
-    let map = require_object(params, "params")?;
-    let ctx = require_str(map, "context")?;
+pub(crate) async fn capture_screenshot(
+    state: &Arc<BidiState>,
+    params: CaptureScreenshotParameters,
+) -> BidiResult<CaptureScreenshotResult> {
+    let ctx = params.context.0.as_str();
     let (tab, frame) = resolve_context(state, ctx).await?;
-    let origin = optional_str(map, "origin")?.unwrap_or("viewport");
-    if !matches!(origin, "viewport" | "document") {
-        return Err(BidiError::invalid_argument(format!(
-            "invalid origin: {origin}"
-        )));
-    }
-    let format = parse_screenshot_format(map)?;
-    let clip = resolve_screenshot_clip(map, &tab, frame).await?;
-    if let Some(img_size) = map.get("imageSize") {
-        let size_obj = require_object(img_size, "imageSize")?;
-        for field in ["maxWidth", "maxHeight"] {
-            if let Some(v) = size_obj.get(field) {
-                let Some(n) = v.as_u64() else {
-                    return Err(BidiError::invalid_argument(format!(
-                        "imageSize.{field} must be a positive integer"
-                    )));
-                };
-                if n == 0 || n > crate::session::MAX_SAFE_INT {
-                    return Err(BidiError::invalid_argument(format!(
-                        "imageSize.{field} out of range"
-                    )));
-                }
-            }
-        }
-    }
+    let origin = params
+        .origin
+        .unwrap_or(CaptureScreenshotParametersOrigin::Viewport);
+    let format = parse_screenshot_format(params.format)?;
+    let clip = resolve_screenshot_clip(params.clip, &tab, frame).await?;
     let viewport = tab.viewport().await.unwrap_or(browser::DEFAULT_VIEWPORT);
     let (vw, vh) = (viewport.width, viewport.height);
-    let (vw, vh) = if origin == "document" {
+    let (vw, vh) = if origin == CaptureScreenshotParametersOrigin::Document {
         if let Ok((cw, ch)) = tab.content_size(FrameId::MAIN).await {
             #[expect(
                 clippy::cast_possible_truncation,
@@ -860,7 +696,9 @@ pub(crate) async fn capture_screenshot(state: &Arc<BidiState>, params: &Value) -
         )
         .await
         .map_err(|err| BidiError::unable_to_capture_screen(err.to_string()))?;
-    Ok(json!({ "data": crate::session::encode_base64(&bytes) }))
+    Ok(CaptureScreenshotResult {
+        data: crate::session::encode_base64(&bytes),
+    })
 }
 
 fn build_locate_nodes_script(
@@ -951,154 +789,24 @@ fn build_locate_nodes_script(
     )
 }
 
-// https://w3c.github.io/webdriver-bidi/#type-browsingContext-Locator
-enum LocatorKind {
-    Css,
-    Xpath,
-    InnerText,
-    Accessibility,
-    Context(String),
-}
-
-fn validate_locator(locator_obj: &Map<String, Value>) -> Result<LocatorKind, BidiError> {
-    let loc_type = require_str(locator_obj, "type")?;
-    let loc_value = locator_obj
-        .get("value")
-        .ok_or_else(|| BidiError::invalid_argument("locator value is required"))?;
-    match loc_type {
-        "css" => {
-            if !loc_value.is_string() {
-                return Err(BidiError::invalid_argument(
-                    "css locator value must be a string",
-                ));
-            }
-            Ok(LocatorKind::Css)
-        }
-        "xpath" => {
-            if !loc_value.is_string() {
-                return Err(BidiError::invalid_argument(
-                    "xpath locator value must be a string",
-                ));
-            }
-            Ok(LocatorKind::Xpath)
-        }
-        "innerText" => {
-            if !loc_value.is_string() {
-                return Err(BidiError::invalid_argument(
-                    "innerText locator value must be a string",
-                ));
-            }
-            let _ignore_case = optional_bool(locator_obj, "ignoreCase")?;
-            if let Some(match_type) = optional_str(locator_obj, "matchType")?
-                && !matches!(match_type, "full" | "partial")
-            {
-                return Err(BidiError::invalid_argument(format!(
-                    "invalid matchType: {match_type}"
-                )));
-            }
-            if let Some(depth) = locator_obj.get("maxDepth")
-                && depth
-                    .as_u64()
-                    .is_none_or(|n| n > crate::session::MAX_SAFE_INT)
-            {
-                return Err(BidiError::invalid_argument(
-                    "maxDepth must be a non-negative integer",
-                ));
-            }
-            Ok(LocatorKind::InnerText)
-        }
-        "accessibility" => {
-            let value_obj = require_object(loc_value, "accessibility locator value")?;
-            let _name = optional_str(value_obj, "name")?;
-            let _role = optional_str(value_obj, "role")?;
-            Ok(LocatorKind::Accessibility)
-        }
-        "context" => {
-            let value_obj = require_object(loc_value, "context locator value")?;
-            let child_id = require_str(value_obj, "context")?;
-            Ok(LocatorKind::Context(child_id.to_owned()))
-        }
-        other => Err(BidiError::invalid_argument(format!(
-            "unsupported locator type: {other}"
-        ))),
-    }
-}
-
-struct LocateNodesParams {
-    locator: Value,
-    locator_kind: LocatorKind,
-    max_node_count: Option<u64>,
-    start_nodes: Value,
-    max_obj_depth: Value,
-    max_dom_depth: Value,
-    include_shadow: &'static str,
-}
-
-fn parse_locate_nodes_params(map: &Map<String, Value>) -> Result<LocateNodesParams, BidiError> {
-    let locator = map
-        .get("locator")
-        .ok_or_else(|| BidiError::invalid_argument("locator is required"))?;
-    let locator_obj = require_object(locator, "locator")?;
-    let locator_kind = validate_locator(locator_obj)?;
-    let max_node_count = match map.get("maxNodeCount") {
-        None => None,
-        Some(v) => {
-            let Some(n) = v.as_u64() else {
-                return Err(BidiError::invalid_argument(
-                    "maxNodeCount must be a positive integer",
-                ));
-            };
-            if n == 0 || n > crate::session::MAX_SAFE_INT {
-                return Err(BidiError::invalid_argument(
-                    "maxNodeCount must be between 1 and 2^53 - 1",
-                ));
-            }
-            Some(n)
-        }
-    };
-    let start_nodes = match map.get("startNodes") {
-        None => Value::Null,
-        Some(Value::Array(arr)) if !arr.is_empty() => {
-            for item in arr {
-                require_object(item, "startNode")?;
-            }
-            Value::Array(arr.clone())
-        }
-        Some(_) => {
-            return Err(BidiError::invalid_argument(
-                "startNodes must be a non-empty array",
-            ));
-        }
-    };
-    let (max_obj_depth, max_dom_depth, include_shadow) =
-        crate::bidi::script::validate_serialization_options(map)?;
-    Ok(LocateNodesParams {
-        locator: locator.clone(),
-        locator_kind,
-        max_node_count,
-        start_nodes,
-        max_obj_depth,
-        max_dom_depth,
-        include_shadow,
-    })
-}
-
 // https://w3c.github.io/webdriver-bidi/#command-browsingContext-locateNodes — WPT test_params_start_nodes_dom_node_not_element expects invalid argument for a start node that is not an element, document or fragment, which the spec text omits.
-pub(crate) async fn locate_nodes(state: &Arc<BidiState>, params: &Value) -> BidiResult {
-    let map = require_object(params, "params")?;
-    let ctx = require_str(map, "context")?;
-    let LocateNodesParams {
-        locator,
-        locator_kind,
-        max_node_count,
-        start_nodes,
-        max_obj_depth,
+pub(crate) async fn locate_nodes(
+    state: &Arc<BidiState>,
+    params: LocateNodesParameters,
+) -> BidiResult<LocateNodesResult> {
+    let ctx = params.context.0.as_str();
+    let SerializationDefaults {
+        max_object_depth: max_obj_depth,
         max_dom_depth,
-        include_shadow,
-    } = parse_locate_nodes_params(map)?;
+        include_shadow_tree: include_shadow,
+    } = serialization_options(params.serialization_options.as_ref());
+    let max_node_count = params
+        .max_node_count
+        .map(bidi_protocol::browsing_context::LocateNodesParametersMaxNodeCount::get);
     let (tab, frame) = resolve_context(state, ctx).await?;
-    let container_frame = match &locator_kind {
-        LocatorKind::Context(child_id) if start_nodes.is_null() => {
+    let container_frame = match &params.locator {
+        Locator::ContextLocator(locator) if params.start_nodes.is_none() => {
+            let child_id = locator.value.context.0.as_str();
             let (child_tab, child_frame) = resolve_context(state, child_id).await?;
             let is_child = child_tab.id() == tab.id()
                 && tab
@@ -1121,6 +829,10 @@ pub(crate) async fn locate_nodes(state: &Arc<BidiState>, params: &Value) -> Bidi
         "maxDomDepth": max_dom_depth,
         "includeShadowTree": include_shadow,
     });
+    let locator = serde_json::to_value(&params.locator)
+        .map_err(|err| BidiError::unknown_error(err.to_string()))?;
+    let start_nodes = serde_json::to_value(&params.start_nodes)
+        .map_err(|err| BidiError::unknown_error(err.to_string()))?;
     let script = build_locate_nodes_script(
         ctx,
         &locator,
@@ -1145,51 +857,59 @@ pub(crate) async fn locate_nodes(state: &Arc<BidiState>, params: &Value) -> Bidi
                     .get("message")
                     .and_then(Value::as_str)
                     .unwrap_or("locator failed");
-                let static_code = match code {
-                    "invalid selector" => "invalid selector",
-                    "no such node" => "no such node",
-                    "unknown error" => "unknown error",
-                    _ => "invalid argument",
+                let code = match code {
+                    "invalid selector" => ErrorCode::InvalidSelector,
+                    "no such node" => ErrorCode::NoSuchNode,
+                    "unknown error" => ErrorCode::UnknownError,
+                    _ => ErrorCode::InvalidArgument,
                 };
-                return Err(BidiError::new(static_code, msg));
+                return Err(BidiError::new(code, msg));
             }
-            Ok(parsed)
+            let nodes_value = parsed.get("nodes").cloned().unwrap_or(Value::Null);
+            let nodes: Vec<NodeRemoteValue> = serde_json::from_value(nodes_value)
+                .map_err(|err| BidiError::unknown_error(err.to_string()))?;
+            Ok(LocateNodesResult { nodes })
         }
-        Ok(_) => Ok(json!({ "nodes": [] })),
+        Ok(_) => Ok(LocateNodesResult { nodes: Vec::new() }),
         Err(err) => Err(BidiError::unknown_error(err.to_string())),
     }
 }
 
 // https://w3c.github.io/webdriver-bidi/#command-browsingContext-handleUserPrompt
-pub(crate) async fn handle_user_prompt(state: &Arc<BidiState>, params: &Value) -> BidiResult {
-    let map = require_object(params, "params")?;
-    let ctx = require_str(map, "context")?;
-    let accept = optional_bool(map, "accept")?.unwrap_or(true);
-    let user_text = optional_str(map, "userText")?.map(str::to_owned);
+pub(crate) async fn handle_user_prompt(
+    state: &Arc<BidiState>,
+    params: HandleUserPromptParameters,
+) -> BidiResult<EmptyResult> {
+    let ctx = params.context.0.as_str();
+    let accept = params.accept.unwrap_or(true);
     let (tab, _frame) = resolve_context(state, ctx).await?;
     if !state
         .browser
         .prompt_broker()
-        .handle_prompt(tab.id(), accept, user_text)
+        .handle_prompt(tab.id(), accept, params.user_text)
     {
         return Err(BidiError::no_such_alert("no user prompt is open"));
     }
-    Ok(json!({}))
+    Ok(EmptyResult::default())
 }
 
 // https://w3c.github.io/webdriver-bidi/#command-browsingContext-setBypassCSP
-pub(crate) async fn set_bypass_csp(state: &Arc<BidiState>, params: &Value) -> BidiResult {
-    let map = require_object(params, "params")?;
+pub(crate) async fn set_bypass_csp(
+    state: &Arc<BidiState>,
+    params: SetBypassCspParameters,
+) -> BidiResult<EmptyResult> {
     // https://w3c.github.io/webdriver-bidi/#webdriver-configuration-unset
-    let bypass = match map.get("bypass") {
-        Some(Value::Bool(true)) => Some(true),
-        Some(Value::Null) => None,
-        _ => {
-            return Err(BidiError::invalid_argument("bypass must be true or null"));
-        }
+    let bypass = match params.bypass {
+        Nullable::Null => None,
+        Nullable::Value(SetBypassCspParametersBypass::True) => Some(true),
     };
     // https://w3c.github.io/webdriver-bidi/#store-webdriver-configuration
-    let targets = resolve_configuration_targets(state, map).await?;
+    let targets = resolve_configuration_targets(
+        state,
+        params.contexts.as_ref(),
+        params.user_contexts.as_ref(),
+    )
+    .await?;
     store_configuration(
         state,
         targets,
@@ -1223,21 +943,38 @@ mod tests {
             frame(2, Some(0), "https://b.test/"),
             frame(4, Some(2), "https://c.test/"),
         ];
-        let info = navigable_info(tab, "default", opener, &frames[0], &frames, None, 0);
-        assert_eq!(info["context"], "t7");
-        assert_eq!(info["originalOpener"], "t3");
-        assert_eq!(info["parent"], Value::Null);
-        assert_eq!(info["clientWindow"], "t7");
-        let child = &info["children"][0];
-        assert_eq!(child["context"], "t7:f2");
-        assert!(child.get("parent").is_none());
-        assert_eq!(child["originalOpener"], Value::Null);
-        assert_eq!(child["children"][0]["url"], "https://c.test/");
+        let user_context = UserContextId::default_context();
+        let info = navigable_info(tab, &user_context, opener, &frames[0], &frames, None, 0);
+        assert_eq!(info.context.0, "t7");
+        assert_eq!(
+            info.original_opener,
+            Nullable::Value(bidi_protocol::browsing_context::BrowsingContext(
+                "t3".to_owned()
+            ))
+        );
+        assert_eq!(info.parent, Some(Nullable::Null));
+        assert_eq!(info.client_window.0, "t7");
+        let Nullable::Value(children) = &info.children else {
+            panic!("the root reports its children");
+        };
+        let child = &children[0];
+        assert_eq!(child.context.0, "t7:f2");
+        assert!(child.parent.is_none());
+        assert_eq!(child.original_opener, Nullable::Null);
+        let Nullable::Value(grandchildren) = &child.children else {
+            panic!("the child reports its children");
+        };
+        assert_eq!(grandchildren[0].url, "https://c.test/");
 
-        let shallow = navigable_info(tab, "default", opener, &frames[1], &frames, Some(0), 0);
-        assert_eq!(shallow["children"], Value::Null);
-        assert_eq!(shallow["parent"], "t7");
-        assert_eq!(shallow["originalOpener"], Value::Null);
+        let shallow = navigable_info(tab, &user_context, opener, &frames[1], &frames, Some(0), 0);
+        assert_eq!(shallow.children, Nullable::Null);
+        assert_eq!(
+            shallow.parent,
+            Some(Nullable::Value(
+                bidi_protocol::browsing_context::BrowsingContext("t7".to_owned())
+            ))
+        );
+        assert_eq!(shallow.original_opener, Nullable::Null);
     }
 
     #[test]
@@ -1246,7 +983,7 @@ mod tests {
             url: "https://example.test/a".to_owned(),
         })
         .expect("an aborted navigation resumes the command");
-        assert_eq!(end.as_deref(), Some("https://example.test/a"));
+        assert_eq!(end, "https://example.test/a");
     }
 
     #[test]

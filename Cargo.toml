@@ -44,6 +44,7 @@ license = "MIT"
 authors = ["Erick Christian <erickchristian48@gmail.com>"]
 
 [workspace.dependencies]
+bidi-protocol = { path = "crates/bidi-protocol" }
 browser = { path = "crates/browser" }
 cdp = { path = "crates/cdp" }
 cdp-protocol = { path = "crates/cdp-protocol" }

@@ -1,68 +1,65 @@
 // https://w3c.github.io/webdriver-bidi/#module-webExtension
 
+use crate::bidi::protocol::encode;
+use serde_json::Value;
 use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use browser::{
-    ExtensionId, ExtensionTriggerError, FrameId, GrantedPermissions, InstallLifetime, MatchPattern,
-    Permission, TabId,
+use bidi_protocol::tinybrowser_web_extension::{
+    ActionStateParameters, ActionStateResult, ExtensionData as VendorExtensionData, ExtensionInfo,
+    ExtensionInfoLifetime, ExtensionInfoSource, GetExtensionsResult, Grant,
+    InstallResult as VendorInstallResult, ListedGrant, TriggerActionResult,
 };
-use serde::Deserialize;
-use serde::de::DeserializeOwned;
-use serde_json::{Value, json};
+use bidi_protocol::web_extension::{
+    Extension as WebExtensionId, ExtensionData, InstallParameters, InstallResult,
+    UninstallParameters,
+};
+use bidi_protocol::{EmptyResult, JsUint, Nullable};
+use browser::{
+    ExtensionId, ExtensionSourceKind, ExtensionTriggerError, FrameId, GrantedPermissions,
+    InstallLifetime, MatchPattern, Permission, TabId,
+};
 
 use crate::bidi::BidiState;
-use crate::bidi::protocol::{BidiError, BidiResult, require_object, require_str};
+use crate::bidi::protocol::{BidiError, BidiResult};
 use crate::core::{ExtensionSourceError, ExtensionSources};
 use crate::session::{format_context_id, parse_context_id};
 
-// https://w3c.github.io/webdriver-bidi/#protocol-modules — a vendor module is prefixed with its vendor name
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct VendorInstall {
-    extension_data: ExtensionData,
-    grant: Value,
+// https://w3c.github.io/webdriver-bidi/#module-webExtension
+pub(crate) async fn dispatch(
+    state: &Arc<BidiState>,
+    command: bidi_protocol::web_extension::Command,
+) -> BidiResult<Value> {
+    match command {
+        bidi_protocol::web_extension::Command::Install(params) => {
+            encode(install(state, params).await)
+        }
+        bidi_protocol::web_extension::Command::Uninstall(params) => {
+            encode(uninstall(state, &params))
+        }
+    }
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
-enum ExtensionData {
-    Path { path: String },
-    ArchivePath { path: String },
-    Base64 { value: String },
-    WebStore { id: String },
-}
-
-#[derive(Debug)]
-enum VendorGrant {
-    Declared,
-    Listed(ListedGrant),
-}
-
-#[derive(Debug)]
-struct ListedGrant {
-    permissions: Vec<String>,
-    host_permissions: Vec<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct VendorTrigger {
-    extension: String,
-    context: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct VendorActionState {
-    extension: String,
-    tab: Option<u64>,
-}
-
-fn parse_params<T: DeserializeOwned>(params: &Value) -> Result<T, BidiError> {
-    serde_json::from_value(params.clone())
-        .map_err(|error| BidiError::invalid_argument(format!("params: {error}")))
+// https://w3c.github.io/webdriver-bidi/#protocol-modules — vendor-prefixed extension module commands
+pub(crate) async fn dispatch_vendor(
+    state: &Arc<BidiState>,
+    command: bidi_protocol::tinybrowser_web_extension::Command,
+) -> BidiResult<Value> {
+    match command {
+        bidi_protocol::tinybrowser_web_extension::Command::Install(params) => {
+            encode(vendor_install(state, params).await)
+        }
+        bidi_protocol::tinybrowser_web_extension::Command::GetExtensions(_) => {
+            encode(Ok(vendor_extensions(state)))
+        }
+        bidi_protocol::tinybrowser_web_extension::Command::TriggerAction(params) => {
+            encode(vendor_trigger_action(state, params).await)
+        }
+        bidi_protocol::tinybrowser_web_extension::Command::ActionState(params) => {
+            encode(vendor_action_state(state, &params))
+        }
+    }
 }
 
 fn decode_archive(value: &str) -> Result<browser::ExtensionInstallSource, base64::DecodeError> {
@@ -71,87 +68,30 @@ fn decode_archive(value: &str) -> Result<browser::ExtensionInstallSource, base64
         .map(|bytes| browser::ExtensionInstallSource::Archive { bytes })
 }
 
-// https://w3c.github.io/webdriver-bidi/#command-webExtension-install — "declared" grants the whole manifest; an object grants exactly the named permissions
-fn parse_grant(value: &Value) -> Result<VendorGrant, BidiError> {
-    if let Some(name) = value.as_str() {
-        return if name == "declared" {
-            Ok(VendorGrant::Declared)
-        } else {
-            Err(BidiError::invalid_argument(format!(
-                "grant: {name:?} is not a grant; use \"declared\" or an object with permissions and hostPermissions"
-            )))
-        };
-    }
-    let map = value
-        .as_object()
-        .ok_or_else(|| BidiError::invalid_argument("grant must be \"declared\" or an object"))?;
-    let mut permissions = None;
-    let mut host_permissions = None;
-    for (name, field) in map {
-        match name.as_str() {
-            "permissions" => permissions = Some(string_list(field, "grant.permissions")?),
-            "hostPermissions" => {
-                host_permissions = Some(string_list(field, "grant.hostPermissions")?);
-            }
-            other => {
-                return Err(BidiError::invalid_argument(format!(
-                    "grant has no field {other:?}"
-                )));
-            }
-        }
-    }
-    Ok(VendorGrant::Listed(ListedGrant {
-        permissions: permissions
-            .ok_or_else(|| BidiError::invalid_argument("grant.permissions is required"))?,
-        host_permissions: host_permissions
-            .ok_or_else(|| BidiError::invalid_argument("grant.hostPermissions is required"))?,
-    }))
-}
-
-fn string_list(value: &Value, field: &str) -> Result<Vec<String>, BidiError> {
-    let entries = value
-        .as_array()
-        .ok_or_else(|| BidiError::invalid_argument(format!("{field} must be an array")))?;
-    entries
-        .iter()
-        .map(|entry| {
-            entry
-                .as_str()
-                .map(ToOwned::to_owned)
-                .ok_or_else(|| BidiError::invalid_argument(format!("{field} must hold strings")))
-        })
-        .collect()
-}
-
 // https://w3c.github.io/webdriver-bidi/#command-webExtension-install
-pub(crate) async fn install(state: &Arc<BidiState>, params: &Value) -> BidiResult {
-    let params = require_object(params, "params")?;
-    let data = params
-        .get("extensionData")
-        .ok_or_else(|| BidiError::invalid_argument("extensionData is required"))?;
-    let data = require_object(data, "extensionData")?;
-    let source = match require_str(data, "type")? {
-        "path" => {
+pub(crate) async fn install(
+    state: &Arc<BidiState>,
+    params: InstallParameters,
+) -> BidiResult<InstallResult> {
+    let source = match params.extension_data {
+        ExtensionData::ExtensionPath(data) => {
             read(
                 &state.extension_sources,
-                ExtensionSource::Directory(require_str(data, "path")?),
+                ExtensionSource::Directory(&data.path),
             )
             .await?
         }
-        "archivePath" => {
+        ExtensionData::ExtensionArchivePath(data) => {
             read(
                 &state.extension_sources,
-                ExtensionSource::Archive(require_str(data, "path")?),
+                ExtensionSource::Archive(&data.path),
             )
             .await?
         }
-        "base64" => decode_archive(require_str(data, "value")?).map_err(|error| {
-            BidiError::invalid_web_extension(format!("value is not base64: {error}"))
-        })?,
-        other => {
-            return Err(BidiError::invalid_argument(format!(
-                "extensionData type {other:?} is not valid"
-            )));
+        ExtensionData::ExtensionBase64Encoded(data) => {
+            decode_archive(&data.value).map_err(|error| {
+                BidiError::invalid_web_extension(format!("value is not base64: {error}"))
+            })?
         }
     };
     let id = state
@@ -159,14 +99,17 @@ pub(crate) async fn install(state: &Arc<BidiState>, params: &Value) -> BidiResul
         .install_extension_declared(source, InstallLifetime::Session)
         .await
         .map_err(|error| install_error(&error))?;
-    Ok(json!({ "extension": id.to_string() }))
+    Ok(InstallResult {
+        extension: WebExtensionId(id.to_string()),
+    })
 }
 
 // https://w3c.github.io/webdriver-bidi/#command-webExtension-uninstall
-pub(crate) fn uninstall(state: &Arc<BidiState>, params: &Value) -> BidiResult {
-    let params = require_object(params, "params")?;
-    let raw = require_str(params, "extension")?;
-    let id = ExtensionId::parse(raw)
+pub(crate) fn uninstall(
+    state: &Arc<BidiState>,
+    params: &UninstallParameters,
+) -> BidiResult<EmptyResult> {
+    let id = ExtensionId::parse(&params.extension.0)
         .map_err(|error| BidiError::invalid_web_extension(error.to_string()))?;
     state
         .browser
@@ -179,34 +122,50 @@ pub(crate) fn uninstall(state: &Arc<BidiState>, params: &Value) -> BidiResult {
                 BidiError::unknown_error(error.to_string())
             }
         })?;
-    Ok(json!({}))
+    Ok(EmptyResult::default())
 }
 
-// https://w3c.github.io/webdriver-bidi/#command-webExtension-install
-pub(crate) async fn vendor_install(state: &Arc<BidiState>, params: &Value) -> BidiResult {
-    let params: VendorInstall = parse_params(params)?;
+// https://w3c.github.io/webdriver-bidi/#command-webExtension-install — "declared" grants the whole manifest; an object grants exactly the named permissions
+pub(crate) async fn vendor_install(
+    state: &Arc<BidiState>,
+    params: bidi_protocol::tinybrowser_web_extension::InstallParameters,
+) -> BidiResult<VendorInstallResult> {
     let source = match params.extension_data {
-        ExtensionData::Path { path } => {
-            read(&state.extension_sources, ExtensionSource::Directory(&path)).await?
+        VendorExtensionData::ExtensionPath(data) => {
+            read(
+                &state.extension_sources,
+                ExtensionSource::Directory(&data.path),
+            )
+            .await?
         }
-        ExtensionData::ArchivePath { path } => {
-            read(&state.extension_sources, ExtensionSource::Archive(&path)).await?
+        VendorExtensionData::ExtensionArchivePath(data) => {
+            read(
+                &state.extension_sources,
+                ExtensionSource::Archive(&data.path),
+            )
+            .await?
         }
-        ExtensionData::Base64 { value } => decode_archive(&value).map_err(|error| {
-            BidiError::invalid_argument(format!("extensionData.value is not base64: {error}"))
-        })?,
-        ExtensionData::WebStore { id } => {
-            read(&state.extension_sources, ExtensionSource::WebStore(&id)).await?
+        VendorExtensionData::ExtensionBase64(data) => {
+            decode_archive(&data.value).map_err(|error| {
+                BidiError::invalid_argument(format!("extensionData.value is not base64: {error}"))
+            })?
+        }
+        VendorExtensionData::ExtensionWebStore(data) => {
+            read(
+                &state.extension_sources,
+                ExtensionSource::WebStore(&data.id),
+            )
+            .await?
         }
     };
-    let id = match parse_grant(&params.grant)? {
-        VendorGrant::Declared => {
+    let id = match params.grant {
+        Grant::Declared => {
             state
                 .browser
                 .install_extension_declared(source, InstallLifetime::Persistent)
                 .await
         }
-        VendorGrant::Listed(listed) => {
+        Grant::ListedGrant(listed) => {
             let granted = granted_permissions(&listed)?;
             state
                 .browser
@@ -215,28 +174,39 @@ pub(crate) async fn vendor_install(state: &Arc<BidiState>, params: &Value) -> Bi
         }
     }
     .map_err(|error| install_error(&error))?;
-    Ok(json!({ "extension": id.to_string() }))
-}
-
-pub(crate) fn vendor_extensions(state: &Arc<BidiState>) -> Value {
-    json!({
-        "extensions": state
-            .browser
-            .extensions()
-            .into_iter()
-            .map(|extension| json!({
-                "id": extension.id.to_string(),
-                "name": extension.name,
-                "version": extension.version.as_str(),
-                "lifetime": extension.lifetime.as_str(),
-                "source": extension.source.protocol_name(),
-            }))
-            .collect::<Vec<_>>(),
+    Ok(VendorInstallResult {
+        extension: id.to_string(),
     })
 }
 
-pub(crate) async fn vendor_trigger_action(state: &Arc<BidiState>, params: &Value) -> BidiResult {
-    let params: VendorTrigger = parse_params(params)?;
+pub(crate) fn vendor_extensions(state: &Arc<BidiState>) -> GetExtensionsResult {
+    GetExtensionsResult {
+        extensions: state
+            .browser
+            .extensions()
+            .into_iter()
+            .map(|extension| ExtensionInfo {
+                id: extension.id.to_string(),
+                name: extension.name,
+                version: extension.version.as_str().to_owned(),
+                lifetime: match extension.lifetime {
+                    InstallLifetime::Persistent => ExtensionInfoLifetime::Persistent,
+                    InstallLifetime::Session => ExtensionInfoLifetime::Session,
+                },
+                source: match extension.source {
+                    ExtensionSourceKind::Unpacked => ExtensionInfoSource::Unpacked,
+                    ExtensionSourceKind::Archive => ExtensionInfoSource::Archive,
+                    ExtensionSourceKind::WebStore => ExtensionInfoSource::WebStore,
+                },
+            })
+            .collect(),
+    }
+}
+
+pub(crate) async fn vendor_trigger_action(
+    state: &Arc<BidiState>,
+    params: bidi_protocol::tinybrowser_web_extension::TriggerActionParameters,
+) -> BidiResult<TriggerActionResult> {
     let id = ExtensionId::parse(&params.extension)
         .map_err(|error| BidiError::invalid_argument(error.to_string()))?;
     let (tab, frame) = parse_context_id(&params.context)
@@ -249,10 +219,12 @@ pub(crate) async fn vendor_trigger_action(state: &Arc<BidiState>, params: &Value
         )));
     }
     match state.browser.trigger_extension_action(id, tab).await {
-        Ok(browser::ExtensionActionResult::Popup(popup)) => Ok(json!({
-            "context": format_context_id(popup.id(), FrameId::MAIN),
-        })),
-        Ok(browser::ExtensionActionResult::Clicked(_)) => Ok(json!({ "context": Value::Null })),
+        Ok(browser::ExtensionActionResult::Popup(popup)) => Ok(TriggerActionResult {
+            context: Nullable::Value(format_context_id(popup.id(), FrameId::MAIN)),
+        }),
+        Ok(browser::ExtensionActionResult::Clicked(_)) => Ok(TriggerActionResult {
+            context: Nullable::Null,
+        }),
         Err(ExtensionTriggerError::Extension(browser::ExtensionActionError::Unknown(_))) => {
             Err(BidiError::no_such_web_extension(format!(
                 "no extension {} is installed",
@@ -264,8 +236,10 @@ pub(crate) async fn vendor_trigger_action(state: &Arc<BidiState>, params: &Value
 }
 
 // https://developer.chrome.com/docs/extensions/reference/api/action — the embedder (a WebDriver client) reads the effective state it should draw.
-pub(crate) fn vendor_action_state(state: &Arc<BidiState>, params: &Value) -> BidiResult {
-    let params: VendorActionState = parse_params(params)?;
+pub(crate) fn vendor_action_state(
+    state: &Arc<BidiState>,
+    params: &ActionStateParameters,
+) -> BidiResult<ActionStateResult> {
     let id = ExtensionId::parse(&params.extension)
         .map_err(|error| BidiError::invalid_argument(error.to_string()))?;
     if state
@@ -283,23 +257,38 @@ pub(crate) fn vendor_action_state(state: &Arc<BidiState>, params: &Value) -> Bid
         && !state
             .browser
             .all_tabs()
-            .is_ok_and(|tabs| tabs.into_iter().any(|known| known == TabId::new(tab)))
+            .is_ok_and(|tabs| tabs.into_iter().any(|known| known == TabId::new(tab.get())))
     {
-        return Err(BidiError::no_such_frame(format!("no tab with id: {tab}")));
+        return Err(BidiError::no_such_frame(format!(
+            "no tab with id: {}",
+            tab.get()
+        )));
     }
     let view = state
         .browser
-        .extension_action_view(id, params.tab.map(TabId::new));
-    Ok(json!({
-        "extension": view.extension.to_string(),
-        "tab": params.tab,
-        "badgeText": view.badge_text,
-        "badgeBackgroundColor": view.badge_background_color,
-        "badgeTextColor": view.badge_text_color,
-        "title": view.title,
-        "popup": view.popup,
-        "enabled": view.enabled,
-    }))
+        .extension_action_view(id, params.tab.map(|tab| TabId::new(tab.get())));
+    Ok(ActionStateResult {
+        extension: view.extension.to_string(),
+        tab: params.tab.map_or(Nullable::Null, Nullable::Value),
+        badge_text: view.badge_text,
+        badge_background_color: nullable_color(view.badge_background_color),
+        badge_text_color: nullable_color(view.badge_text_color),
+        title: view.title.map_or(Nullable::Null, Nullable::Value),
+        popup: view.popup.map_or(Nullable::Null, Nullable::Value),
+        enabled: view.enabled,
+    })
+}
+
+fn nullable_color(color: Option<[u8; 4]>) -> Nullable<(JsUint, JsUint, JsUint, JsUint)> {
+    match color {
+        Some([red, green, blue, alpha]) => Nullable::Value((
+            JsUint::from(u32::from(red)),
+            JsUint::from(u32::from(green)),
+            JsUint::from(u32::from(blue)),
+            JsUint::from(u32::from(alpha)),
+        )),
+        None => Nullable::Null,
+    }
 }
 
 fn install_error(error: &browser::ExtensionInstallError) -> BidiError {

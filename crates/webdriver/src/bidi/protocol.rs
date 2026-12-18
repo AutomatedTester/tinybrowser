@@ -2,16 +2,23 @@
 
 use std::sync::OnceLock;
 
+use bidi_protocol::browsing_context::UserPromptType;
+use bidi_protocol::session::UserPromptHandlerType;
+use bidi_protocol::{CommandError, ErrorCode, Event};
+use browser::{FrameId, PromptBehavior, PromptKind, TabId, UserContextId};
+use serde::Serialize;
 use serde_json::{Value, json};
+
+use crate::session::format_context_id;
 
 #[derive(Clone, Debug)]
 pub(crate) struct BidiError {
-    pub(crate) code: &'static str,
+    pub(crate) code: ErrorCode,
     pub(crate) message: String,
 }
 
 impl BidiError {
-    pub(crate) fn new(code: &'static str, message: impl Into<String>) -> Self {
+    pub(crate) fn new(code: ErrorCode, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),
@@ -19,90 +26,107 @@ impl BidiError {
     }
 
     pub(crate) fn invalid_argument(message: impl Into<String>) -> Self {
-        Self::new("invalid argument", message)
+        Self::new(ErrorCode::InvalidArgument, message)
     }
 
     // https://w3c.github.io/webdriver-bidi/#handle-an-incoming-message
     pub(crate) fn invalid_session_id() -> Self {
-        Self::new("invalid session id", "no active session")
+        Self::new(ErrorCode::InvalidSessionId, "no active session")
     }
 
     pub(crate) fn no_such_frame(message: impl Into<String>) -> Self {
-        Self::new("no such frame", message)
+        Self::new(ErrorCode::NoSuchFrame, message)
     }
 
     pub(crate) fn unsupported_operation(message: impl Into<String>) -> Self {
-        Self::new("unsupported operation", message)
+        Self::new(ErrorCode::UnsupportedOperation, message)
     }
 
     // https://w3c.github.io/webdriver-bidi/#command-webExtension-install
     pub(crate) fn invalid_web_extension(message: impl Into<String>) -> Self {
-        Self::new("invalid web extension", message)
+        Self::new(ErrorCode::InvalidWebExtension, message)
     }
 
     // https://w3c.github.io/webdriver-bidi/#command-webExtension-install
     pub(crate) fn no_such_web_extension(message: impl Into<String>) -> Self {
-        Self::new("no such web extension", message)
+        Self::new(ErrorCode::NoSuchWebExtension, message)
     }
 
     pub(crate) fn no_such_node(message: impl Into<String>) -> Self {
-        Self::new("no such node", message)
+        Self::new(ErrorCode::NoSuchNode, message)
     }
 
     pub(crate) fn no_such_element(message: impl Into<String>) -> Self {
-        Self::new("no such element", message)
+        Self::new(ErrorCode::NoSuchElement, message)
     }
 
     pub(crate) fn move_target_out_of_bounds(message: impl Into<String>) -> Self {
-        Self::new("move target out of bounds", message)
+        Self::new(ErrorCode::MoveTargetOutOfBounds, message)
     }
 
     pub(crate) fn no_such_handle(message: impl Into<String>) -> Self {
-        Self::new("no such handle", message)
+        Self::new(ErrorCode::NoSuchHandle, message)
     }
 
     pub(crate) fn no_such_script(message: impl Into<String>) -> Self {
-        Self::new("no such script", message)
+        Self::new(ErrorCode::NoSuchScript, message)
     }
 
     pub(crate) fn no_such_intercept(message: impl Into<String>) -> Self {
-        Self::new("no such intercept", message)
+        Self::new(ErrorCode::NoSuchIntercept, message)
     }
 
     pub(crate) fn no_such_request(message: impl Into<String>) -> Self {
-        Self::new("no such request", message)
+        Self::new(ErrorCode::NoSuchRequest, message)
     }
 
     pub(crate) fn no_such_user_context(message: impl Into<String>) -> Self {
-        Self::new("no such user context", message)
+        Self::new(ErrorCode::NoSuchUserContext, message)
     }
 
     pub(crate) fn no_such_alert(message: impl Into<String>) -> Self {
-        Self::new("no such alert", message)
+        Self::new(ErrorCode::NoSuchAlert, message)
     }
 
     pub(crate) fn unable_to_capture_screen(message: impl Into<String>) -> Self {
-        Self::new("unable to capture screen", message)
+        Self::new(ErrorCode::UnableToCaptureScreen, message)
     }
 
     pub(crate) fn unable_to_set_cookie(message: impl Into<String>) -> Self {
-        Self::new("unable to set cookie", message)
+        Self::new(ErrorCode::UnableToSetCookie, message)
     }
 
     pub(crate) fn unknown_command(message: impl Into<String>) -> Self {
-        Self::new("unknown command", message)
+        Self::new(ErrorCode::UnknownCommand, message)
     }
 
     pub(crate) fn unknown_error(message: impl Into<String>) -> Self {
-        Self::new("unknown error", message)
+        Self::new(ErrorCode::UnknownError, message)
     }
 
     pub(crate) fn session_not_created(message: impl Into<String>) -> Self {
-        Self::new("session not created", message)
+        Self::new(ErrorCode::SessionNotCreated, message)
     }
 }
 
-pub(crate) type BidiResult = Result<Value, BidiError>;
+// https://w3c.github.io/webdriver-bidi/#handle-an-incoming-message
+impl From<CommandError> for BidiError {
+    fn from(error: CommandError) -> Self {
+        match error {
+            CommandError::UnknownCommand => Self::unknown_command("unknown command"),
+            CommandError::InvalidParams(error) => Self::invalid_argument(error.to_string()),
+        }
+    }
+}
+
+pub(crate) type BidiResult<T> = Result<T, BidiError>;
+
+// https://w3c.github.io/webdriver-bidi/#respond-with-data
+pub(crate) fn encode<T: Serialize>(result: BidiResult<T>) -> BidiResult<Value> {
+    result.and_then(|value| {
+        serde_json::to_value(value).map_err(|error| BidiError::unknown_error(error.to_string()))
+    })
+}
 
 #[must_use]
 pub(crate) fn ok_response(id: u64, result: &Value) -> Value {
@@ -123,56 +147,53 @@ pub(crate) fn error_response(id: Option<u64>, err: &BidiError) -> Value {
     })
 }
 
-#[must_use]
-pub(crate) fn event_message(method: &str, params: &Value) -> Value {
-    json!({
-        "type": "event",
-        "method": method,
-        "params": params,
-    })
+// https://w3c.github.io/webdriver-bidi/#type-browser-UserContext
+pub(crate) fn user_context_id(id: &UserContextId) -> bidi_protocol::browser::UserContext {
+    bidi_protocol::browser::UserContext(id.as_str().to_owned())
 }
 
-pub(crate) fn require_object<'a>(
-    value: &'a Value,
-    name: &str,
-) -> Result<&'a serde_json::Map<String, Value>, BidiError> {
-    value
-        .as_object()
-        .ok_or_else(|| BidiError::invalid_argument(format!("{name} must be an object")))
+// https://w3c.github.io/webdriver-bidi/#type-browsingContext-BrowsingContext
+pub(crate) fn browsing_context_id(
+    tab: TabId,
+    frame: FrameId,
+) -> bidi_protocol::browsing_context::BrowsingContext {
+    bidi_protocol::browsing_context::BrowsingContext(format_context_id(tab, frame))
 }
 
-pub(crate) fn require_str<'a>(
-    map: &'a serde_json::Map<String, Value>,
-    key: &str,
-) -> Result<&'a str, BidiError> {
-    map.get(key)
-        .and_then(Value::as_str)
-        .ok_or_else(|| BidiError::invalid_argument(format!("{key} must be a string")))
-}
-
-pub(crate) fn optional_str<'a>(
-    map: &'a serde_json::Map<String, Value>,
-    key: &str,
-) -> Result<Option<&'a str>, BidiError> {
-    match map.get(key) {
-        None => Ok(None),
-        Some(Value::String(s)) => Ok(Some(s.as_str())),
-        Some(_) => Err(BidiError::invalid_argument(format!(
-            "{key} must be a string"
-        ))),
+// https://w3c.github.io/webdriver-bidi/#type-browsingContext-UserPromptType
+pub(crate) const fn user_prompt_type(kind: PromptKind) -> UserPromptType {
+    match kind {
+        PromptKind::Alert => UserPromptType::Alert,
+        PromptKind::BeforeUnload => UserPromptType::Beforeunload,
+        PromptKind::Confirm => UserPromptType::Confirm,
+        PromptKind::Prompt => UserPromptType::Prompt,
     }
 }
 
-pub(crate) fn optional_bool(
-    map: &serde_json::Map<String, Value>,
-    key: &str,
-) -> Result<Option<bool>, BidiError> {
-    match map.get(key) {
-        None => Ok(None),
-        Some(Value::Bool(b)) => Ok(Some(*b)),
-        Some(_) => Err(BidiError::invalid_argument(format!(
-            "{key} must be a boolean"
-        ))),
+// https://w3c.github.io/webdriver-bidi/#type-session-UserPromptHandlerType
+pub(crate) const fn user_prompt_handler_type(behavior: PromptBehavior) -> UserPromptHandlerType {
+    match behavior {
+        PromptBehavior::Accept | PromptBehavior::AcceptAndNotify => UserPromptHandlerType::Accept,
+        PromptBehavior::Dismiss | PromptBehavior::DismissAndNotify => {
+            UserPromptHandlerType::Dismiss
+        }
+        PromptBehavior::Ignore => UserPromptHandlerType::Ignore,
+    }
+}
+
+// https://w3c.github.io/webdriver-bidi/#emit-an-event
+#[must_use]
+pub(crate) fn event_message<E: Event>(params: &E::Params) -> Option<Value> {
+    match serde_json::to_value(params) {
+        Ok(params) => Some(json!({
+            "type": "event",
+            "method": E::METHOD,
+            "params": params,
+        })),
+        Err(error) => {
+            logging::error!(target: "bidi", "{} params failed to serialize: {error}", E::METHOD);
+            None
+        }
     }
 }
 

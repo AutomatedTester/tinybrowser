@@ -3034,6 +3034,13 @@ impl Engine {
         match url.scheme() {
             "about" => {
                 self.install_sandbox(child, navigation);
+                if let Some(document) = self
+                    .frames
+                    .get_mut(&child)
+                    .filter(|document| !document.is_initial_blank())
+                {
+                    document.record_navigated(url);
+                }
                 self.keep_initial_blank(child, initiator);
             }
             "data" => {
@@ -3291,6 +3298,7 @@ impl Engine {
         if let Some(document) = self.frames.get_mut(&child) {
             // https://html.spec.whatwg.org/multipage/browsers.html#determining-navigation-params-policy-container
             let head = ResponseHead::local(url.clone(), Some(content_type), Some(policy));
+            document.record_navigated(url);
             document.set_document_referrer(referrer);
             document.install_frame_response(&head, &body, None);
         }
@@ -3326,6 +3334,7 @@ impl Engine {
                 content_type.as_deref().map(String::from),
                 Some(policy),
             );
+            document.record_navigated(url);
             document.set_document_referrer(referrer);
             document.install_frame_response(&head, &contents, Some(origin));
         }

@@ -2679,6 +2679,20 @@ impl Document {
         self.end_body();
     }
 
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation
+    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-frameNavigated
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#resetBCName
+    pub(crate) fn record_navigated(&mut self, url: &Url) {
+        let outgoing_name = {
+            let shared = self.shared.lock();
+            crate::protocol::ContextName::parse(shared.tree.name(self.frame))
+        };
+        self.record_event(RendererEvent::Browser(BrowserEvent::Navigated {
+            url: url.to_string(),
+            outgoing_name,
+        }));
+    }
+
     pub(crate) fn install_frame_response(
         &mut self,
         head: &ResponseHead,
@@ -4433,16 +4447,7 @@ impl Document {
         {
             return;
         }
-        // https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-frameNavigated
-        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#resetBCName
-        let outgoing_name = {
-            let shared = self.shared.lock();
-            crate::protocol::ContextName::parse(shared.tree.name(self.frame))
-        };
-        self.record_event(RendererEvent::Browser(BrowserEvent::Navigated {
-            url: url.to_string(),
-            outgoing_name,
-        }));
+        self.record_navigated(url);
         let crate::protocol::ResponseBody::Bytes(body) = &outcome.body else {
             return;
         };
