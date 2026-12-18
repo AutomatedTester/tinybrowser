@@ -151,10 +151,6 @@
     "expected": "FAIL",
     "reason": "Error: expect(received).toEqual(expected) // deep equality"
   },
-  "page-goto.spec.ts::should be able to navigate to a page controlled by service worker": {
-    "expected": "FAIL",
-    "reason": "Test timeout of 3000ms exceeded: clients.claim() never makes the page controlled (controllerchange) until service worker clients are implemented (#570)."
-  },
   "page-goto.spec.ts::should capture cross-process iframe navigation request": {
     "expected": "FAIL",
     "reason": "Error: expect(received).toBe(expected) // Object.is equality"
@@ -219,87 +215,87 @@
     "expected": "FAIL",
     "reason": "Test timeout of 3000ms exceeded."
   },
-  "page-screenshot.spec.ts::mask option › should mask in parallel": {
+  "page-screenshot.spec.ts::mask option \u203a should mask in parallel": {
     "expected": "FAIL",
     "reason": "Test timeout of 3000ms exceeded."
   },
-  "page-screenshot.spec.ts::mask option › should mask inside iframe": {
+  "page-screenshot.spec.ts::mask option \u203a should mask inside iframe": {
     "expected": "FAIL",
     "reason": "Test timeout of 3000ms exceeded."
   },
-  "page-screenshot.spec.ts::mask option › should work when subframe has stalled navigation": {
+  "page-screenshot.spec.ts::mask option \u203a should work when subframe has stalled navigation": {
     "expected": "FAIL",
     "reason": "Test timeout of 3000ms exceeded."
   },
-  "page-screenshot.spec.ts::mask option › should work with elementhandle": {
+  "page-screenshot.spec.ts::mask option \u203a should work with elementhandle": {
     "expected": "FAIL",
     "reason": "Error: expect(Buffer).toMatchSnapshot(expected) failed"
   },
-  "page-screenshot.spec.ts::mask option › should work with locator": {
+  "page-screenshot.spec.ts::mask option \u203a should work with locator": {
     "expected": "FAIL",
     "reason": "Error: expect(Buffer).toMatchSnapshot(expected) failed"
   },
-  "page-screenshot.spec.ts::page screenshot animations › should capture screenshots after layoutchanges in transitionend event": {
+  "page-screenshot.spec.ts::page screenshot animations \u203a should capture screenshots after layoutchanges in transitionend event": {
     "expected": "FAIL",
     "reason": "Error: expect(locator).toBeVisible() failed"
   },
-  "page-screenshot.spec.ts::page screenshot animations › should fire transitionend for finite transitions": {
+  "page-screenshot.spec.ts::page screenshot animations \u203a should fire transitionend for finite transitions": {
     "expected": "FAIL",
     "reason": "Error: expect(received).toBe(expected) // Object.is equality"
   },
-  "page-screenshot.spec.ts::page screenshot animations › should not capture css animations in shadow DOM": {
+  "page-screenshot.spec.ts::page screenshot animations \u203a should not capture css animations in shadow DOM": {
     "expected": "FAIL",
     "reason": "Error: expect(received).toBe(expected) // Object.is equality"
   },
-  "page-screenshot.spec.ts::page screenshot animations › should not capture infinite css animation": {
+  "page-screenshot.spec.ts::page screenshot animations \u203a should not capture infinite css animation": {
     "expected": "FAIL",
     "reason": "Error: expect(received).toBe(expected) // Object.is equality"
   },
-  "page-screenshot.spec.ts::page screenshot animations › should not capture infinite web animations": {
+  "page-screenshot.spec.ts::page screenshot animations \u203a should not capture infinite web animations": {
     "expected": "FAIL",
     "reason": "Error: expect(received).not.toBe(expected) // Object.is equality"
   },
-  "page-screenshot.spec.ts::page screenshot animations › should not capture pseudo element css animation": {
+  "page-screenshot.spec.ts::page screenshot animations \u203a should not capture pseudo element css animation": {
     "expected": "FAIL",
     "reason": "Error: expect(received).toBe(expected) // Object.is equality"
   },
-  "page-screenshot.spec.ts::page screenshot animations › should not change animation with playbackRate equal to 0": {
+  "page-screenshot.spec.ts::page screenshot animations \u203a should not change animation with playbackRate equal to 0": {
     "expected": "FAIL",
     "reason": "Error: page.evaluate: not a function"
   },
-  "page-screenshot.spec.ts::page screenshot animations › should stop animations that happen right before screenshot": {
+  "page-screenshot.spec.ts::page screenshot animations \u203a should stop animations that happen right before screenshot": {
     "expected": "FAIL",
     "reason": "Error: expect(received).toBe(expected) // Object.is equality"
   },
-  "page-screenshot.spec.ts::page screenshot animations › should trigger particular events for INfinite css animation": {
+  "page-screenshot.spec.ts::page screenshot animations \u203a should trigger particular events for INfinite css animation": {
     "expected": "FAIL",
     "reason": "Error: locator.evaluate: not a function"
   },
-  "page-screenshot.spec.ts::page screenshot animations › should trigger particular events for css transitions": {
+  "page-screenshot.spec.ts::page screenshot animations \u203a should trigger particular events for css transitions": {
     "expected": "FAIL",
     "reason": "Error: locator.evaluate: not a function"
   },
-  "page-screenshot.spec.ts::page screenshot animations › should trigger particular events for finite css animation": {
+  "page-screenshot.spec.ts::page screenshot animations \u203a should trigger particular events for finite css animation": {
     "expected": "FAIL",
     "reason": "Error: locator.evaluate: not a function"
   },
-  "page-screenshot.spec.ts::page screenshot › quality option should work for webp": {
+  "page-screenshot.spec.ts::page screenshot \u203a quality option should work for webp": {
     "expected": "FAIL",
     "reason": "Error: expect(received).toBeLessThan(expected)"
   },
-  "page-screenshot.spec.ts::page screenshot › should capture blinking caret if explicitly asked for": {
+  "page-screenshot.spec.ts::page screenshot \u203a should capture blinking caret if explicitly asked for": {
     "expected": "FAIL",
     "reason": "Error: expect(received).toBe(expected) // Object.is equality"
   },
-  "page-screenshot.spec.ts::page screenshot › should clip rect with fullPage": {
+  "page-screenshot.spec.ts::page screenshot \u203a should clip rect with fullPage": {
     "expected": "FAIL",
     "reason": "Error: expect(Buffer).toMatchSnapshot(expected) failed"
   },
-  "page-screenshot.spec.ts::page screenshot › should take fullPage screenshots during navigation": {
+  "page-screenshot.spec.ts::page screenshot \u203a should take fullPage screenshots during navigation": {
     "expected": "SKIP",
     "reason": "timing race against the 1500ms action budget: first screenshot needs ~1.45s while reloads destroy the utility realm; tracked in #334"
   },
-  "page-screenshot.spec.ts::page screenshot › webp screenshots should be lossless by default": {
+  "page-screenshot.spec.ts::page screenshot \u203a webp screenshots should be lossless by default": {
     "expected": "FAIL",
     "reason": "Error: expect(received).toBe(expected) // Object.is equality"
   }
